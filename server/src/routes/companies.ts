@@ -19,6 +19,8 @@ import {
   companyPortabilityImportSchema,
   companyPortabilityPreviewSchema,
   createCompanySchema,
+  emergencyResumeCompanySchema,
+  emergencyStopCompanySchema,
   feedbackTargetTypeSchema,
   feedbackTraceStatusSchema,
   feedbackVoteValueSchema,
@@ -50,6 +52,11 @@ import {
   writeImportTransferPart,
 } from "../services/company-import-transfers.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
+import {
+  emergencyResumeCompany,
+  emergencyStopCompany,
+  getCompanyStopStatus,
+} from "../services/company-emergency-stop.js";
 import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
 import { resolvePortableExportAgentSelection } from "../services/company-portability-agent-selection.js";
 import {
@@ -274,6 +281,8 @@ function wantsAsyncImport(req: Request) {
 export interface CompanyRoutesOptions {
   /** Overridable in tests; defaults to `<instance root>/import-transfers`. */
   importTransferSpoolRoot?: string;
+  /** The operator explicitly turned permanent company deletion off. */
+  companyDeletionDisabled?: boolean;
 }
 
 export function companyRoutes(db: Db, storage?: StorageService, options?: CompanyRoutesOptions) {
@@ -376,6 +385,18 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (actorAgent.role !== "ceo") {
       throw forbidden(`Only CEO agents can manage ${capability}`);
     }
+  }
+
+  /** Every route that archives, restores or deletes a company checks the caller's saved role here. */
+  async function assertCompanyLifecycleAccess(
+    req: Request,
+    companyId: string,
+    action: "company:archive" | "company:delete",
+  ) {
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const decision = await access.decide({ actor: req.actor, action, resource: { type: "company", companyId } });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
   router.get("/", async (req, res) => {
@@ -1180,27 +1201,34 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       // like the hire routes: the CEO role does not override a denial.
       ...(req.actor.type === "agent" ? { assertCanCreateAgents: async () => {
         const decision = await access.decide({ actor: req.actor, action: "agents:create", resource: { type: "company", companyId } });
-        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a board user can import them instead.`, authorizationDeniedDetails(decision));
+        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a user can import them instead.`, authorizationDeniedDetails(decision));
       } } : {}),
     });
-    await logActivity(db, {
-      companyId: result.company.id,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      entityType: "company",
-      entityId: result.company.id,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "company.imported",
-      details: {
-        include: body.include ?? null,
-        agentCount: result.agents.length,
-        warningCount: result.warnings.length,
-        companyAction: result.company.action,
-        importMode: "agent_safe",
-      },
-    });
+    try {
+      await logActivity(db, {
+        companyId: result.company.id,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        entityType: "company",
+        entityId: result.company.id,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "company.imported",
+        details: {
+          include: body.include ?? null,
+          agentCount: result.agents.length,
+          warningCount: result.warnings.length,
+          companyAction: result.company.action,
+          importMode: "agent_safe",
+        },
+      });
+    } catch (activityError) {
+      logger.warn(
+        { err: activityError, companyId: result.company.id },
+        "failed to write the company.imported activity entry for a committed import",
+      );
+    }
     res.json(result);
   });
 
@@ -1272,6 +1300,13 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       return;
     }
 
+    // A status change into or out of "archived" is the archive action.
+    const needsArchiveRole = body.status !== undefined
+      && (body.status === "archived" || existingCompany.status === "archived");
+    if (needsArchiveRole) {
+      await assertCompanyLifecycleAccess(req, companyId, "company:archive");
+    }
+
     // PAP-749 task 1d-lite: ownerless cards route to the default decision owner,
     // so it must be a person who is an active member of this company.
     if (typeof body.defaultDecisionOwnerUserId === "string") {
@@ -1325,7 +1360,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
-    const company = await svc.update(companyId, body, actor);
+    const company = body.status !== undefined && !needsArchiveRole
+      ? await svc.update(companyId, body, actor, { refuseStatusChangeIfArchived: true })
+      : await svc.update(companyId, body, actor);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1374,8 +1411,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
   router.post("/:companyId/archive", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
+    await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     const company = await svc.archive(companyId, getActorInfo(req));
     if (!company) {
       res.status(404).json({ error: "Company not found" });
@@ -1384,11 +1420,63 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     res.json(company);
   });
 
-  router.delete("/:companyId", async (req, res) => {
+  router.get("/:companyId/stop-status", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    const company = await svc.remove(companyId);
+    const status = await getCompanyStopStatus(db, companyId);
+    res.json(status);
+  });
+
+  router.post("/:companyId/emergency-stop", validate(emergencyStopCompanySchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const isViewer = req.actor.memberships?.some(
+      (member) => member.companyId === companyId && member.status === "active" && member.membershipRole === "viewer",
+    );
+    if (isViewer) {
+      throw forbidden("Viewers cannot trigger company Emergency STOP");
+    }
+    // Stopping an archived company moves it to "paused", which restores it.
+    const wasArchived = (await svc.getById(companyId))?.status === "archived";
+    if (wasArchived) {
+      await assertCompanyLifecycleAccess(req, companyId, "company:archive");
+    }
+    const heartbeat = heartbeatService(db);
+    const status = await emergencyStopCompany(
+      db,
+      companyId,
+      { reason: req.body.reason ?? null, actor: getActorInfo(req), refuseIfArchived: !wasArchived },
+      { cancelRun: heartbeat.cancelRun },
+    );
+    res.json(status);
+  });
+
+  router.post("/:companyId/emergency-resume", validate(emergencyResumeCompanySchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const isViewer = req.actor.memberships?.some(
+      (member) => member.companyId === companyId && member.status === "active" && member.membershipRole === "viewer",
+    );
+    if (isViewer) {
+      throw forbidden("Viewers cannot resume a stopped company");
+    }
+    const status = await emergencyResumeCompany(db, companyId, {
+      reason: req.body.reason ?? null,
+      actor: getActorInfo(req),
+    });
+    res.json(status);
+  });
+
+  router.delete("/:companyId", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    await assertCompanyLifecycleAccess(req, companyId, "company:delete");
+    if (options?.companyDeletionDisabled) {
+      throw forbidden("Organization deletion is turned off on this server.", { code: "company_deletion_disabled" });
+    }
+    const company = await svc.remove(companyId, req.actor.type === "board" ? req.actor.userId : undefined);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;

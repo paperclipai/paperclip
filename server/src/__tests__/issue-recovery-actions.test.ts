@@ -8,6 +8,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import type { AgentEnvConfig } from "@paperclipai/shared";
 import {
   costEvents,
   agents,
@@ -15,8 +16,6 @@ import {
   authUsers,
   agentWakeupRequests,
   activityLog,
-  caseHandoffs,
-  cases,
   companies,
   createDb,
   documentRevisions,
@@ -29,6 +28,9 @@ import {
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
+  projects,
+  projectWorkspaces,
+  routines,
   workspaceOperations,
   issues,
 } from "@paperclipai/db";
@@ -44,12 +46,14 @@ import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { issueService } from "../services/issues.js";
-import { caseHandoffService } from "../services/case-handoffs.js";
+import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/successful-run-handoff.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "../services/conversation-continuation.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import * as claudeCliCapabilities from "../../../packages/adapters/claude-local/src/server/cli-capabilities.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RECOVERY_ACTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -190,8 +194,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   afterEach(async () => {
     await heartbeatService(db).drainActiveRunExecutions();
-    await db.delete(caseHandoffs);
-    await db.delete(cases);
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(workspaceOperations);
@@ -206,6 +208,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(environments);
     await db.delete(issueInboxArchives);
     await db.delete(issues);
+    await db.delete(routines);
+    await db.delete(projects);
     await db.delete(agentRuntimeState);
     await db.delete(agents);
     await db.delete(companies);
@@ -782,61 +786,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
-  it.each(["awaiting_release", "pending_dispatch"] as const)("preserves an accepted %s agent transfer at both recovery boundaries", async state => {
-    const { companyId, coderId, managerId, sourceIssue } = await seedCompany();
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    if (state === "awaiting_release") {
-      const runId = randomUUID();
-      await seedHeartbeatRun({ companyId, agentId: coderId, runId, issueId: sourceIssue.id, status: "failed" });
-      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId })
-        .where(eq(issues.id, sourceIssue.id));
-    }
-    const [observed] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
-    const toAgentId = state === "awaiting_release" ? managerId : coderId;
-    const receipt = await caseHandoffService(db).handoff(companyId,
-      { type: "board", source: "local_implicit" }, {
-        idempotencyKey: randomUUID(),
-        case: { create: { caseType: "work", title: "Continue accepted work" } },
-        bindIssueId: observed!.id,
-        expectedIssueStatusVersion: observed!.statusVersion,
-        toAgentId,
-        phase: "verification",
-        instructions: "Verify the saved work after the source execution settles.",
-        workflow_document_text: "Implementation → verification → done.",
-      });
-    expect(receipt.state).toBe(state);
-    const [pending] = await db.select().from(issues).where(eq(issues.id, observed!.id));
-    if (state === "awaiting_release") expect(pending).toMatchObject({
-      status: observed!.status,
-      statusVersion: observed!.statusVersion,
-      lastStatusDecisionId: observed!.lastStatusDecisionId,
-      assigneeAgentId: observed!.assigneeAgentId,
-      executionRunId: observed!.executionRunId,
-      checkoutRunId: observed!.checkoutRunId,
-    });
-    else expect(pending).toMatchObject({ status: "todo", assigneeAgentId: coderId });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id));
-    const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id);
-    const enqueueWakeup = vi.fn(async () => null);
-    const recovery = recoveryService(db, { enqueueWakeup });
-    // A fresh issue snapshot alone cannot identify the ledger's successor.
-    // The locked mutation boundary must consult the accepted handoff too.
-    expect(await recovery.escalateStrandedAssignedIssue({
-      issue: pending!, previousStatus: state === "awaiting_release" ? "in_progress" : "todo", latestRun: null,
-      comment: "The original assignee is not invokable.",
-    })).toBeNull();
-    expect(await recovery.reconcileStrandedAssignedIssues()).toMatchObject({ escalated: 0, issueIds: [] });
-    expect(await db.select().from(issues).where(eq(issues.id, pending!.id))).toEqual([pending]);
-    expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))
-      .toMatchObject([{ state, toAgentId }]);
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id))).toEqual(comments);
-    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id)).toEqual(activities);
-    expect(await db.select().from(issueRecoveryActions)).toEqual([]);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
-  });
-
   it.each([false, true])("settles escalation on a one-connection pool (legacy recovery issue: %s)", async (legacyRecoveryIssue) => {
     const { sourceIssue } = await seedCompany();
     if (legacyRecoveryIssue) {
@@ -1103,6 +1052,123 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
+  it("holds a task with an incompatible bundled Claude Code until its configuration is repaired", async () => {
+    const bundle = vi.spyOn(claudeCliCapabilities, "readBundledClaudeCodeVersion").mockResolvedValue("2.1.257");
+    try {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = randomUUID();
+      await db.update(agents).set({ adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } })
+        .where(eq(agents.id, coderId));
+      const startedAt = new Date(Date.now() - 120_000);
+      await db.update(issues).set({ updatedAt: startedAt }).where(eq(issues.id, sourceIssueId));
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId: coderId, issueId: sourceIssueId, invocationSource: "manual",
+        status: "failed", error: null, errorCode: "claude_cli_version_incompatible",
+        resultJson: { requiredClaudeCodeVersion: "2.1.284", detectedClaudeCodeVersion: "2.1.257" },
+        createdAt: startedAt, startedAt, finishedAt: new Date(Date.now() - 90_000),
+        contextSnapshot: { issueId: sourceIssueId },
+      });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
+      expect(await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId }))
+        .toMatchObject({ escalated: 1, issueIds: [sourceIssueId] });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+      const getTask = async () => (await issueService(db).getById(sourceIssueId))!;
+      const task = await getTask();
+      expect(task).toMatchObject({ status: "blocked", monitorNextCheckAt: null });
+      const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+      expect(notice?.presentation?.title).toBe("Claude Code version is incompatible");
+      for (const detail of ["2.1.257", "2.1.284", "CLAUDE_CODE_EXECUTABLE", "engine: cli"]) {
+        expect(notice?.body).toContain(detail);
+      }
+      expect(notice?.body).not.toContain("Press Retry");
+      expect(await taskInterruptionPresentation(db, task)).toMatchObject({ canRetry: false });
+
+      const app = createApp();
+      const refused = await request(app).post(`/api/issues/${sourceIssueId}/retry`)
+        .send({ observedRunId: runId, idempotencyKey: randomUUID() }).expect(409);
+      expect(refused.body.error).toContain("This model requires Claude Code 2.1.284");
+      await request(app).post(`/api/issues/${sourceIssueId}/comments`)
+        .send({ body: "continue", resume: true }).expect(201);
+      await request(app).patch(`/api/issues/${sourceIssueId}`)
+        .send({ comment: "continue", resume: true }).expect(200);
+      expect((await getTask()).status).toBe("blocked");
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, coderId))).toHaveLength(0);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId))).toHaveLength(3);
+
+      await db.update(agents).set({ adapterConfig: { engine: "cli", model: "claude-sonnet-5-5" } })
+        .where(eq(agents.id, coderId));
+      expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      await db.update(agents).set({
+        adapterConfig: { model: "claude-sonnet-5-5", env: { CLAUDE_CODE_EXECUTABLE: "/usr/local/bin/claude" } },
+      }).where(eq(agents.id, coderId));
+      expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      bundle.mockResolvedValue("2.1.284");
+      await db.update(agents).set({ adapterConfig: { model: "claude-sonnet-5-5" } }).where(eq(agents.id, coderId));
+      expect(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+
+      bundle.mockResolvedValue("2.1.257");
+      const env = {
+        CLAUDE_CODE_EXECUTABLE: { type: "plain", value: "/usr/local/bin/claude" },
+      } satisfies AgentEnvConfig;
+      const [project] = await db.insert(projects).values({ companyId, name: "Claude repair", env }).returning();
+      await db.update(issues).set({ projectId: project!.id }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+
+      await db.update(projects).set({ env: {} }).where(eq(projects.id, project!.id));
+      const { id: environmentId } = await environmentService(db).ensureLocalEnvironment(companyId);
+      await db.update(environments).set({ envVars: env }).where(eq(environments.id, environmentId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+
+      await db.update(environments).set({ envVars: {} }).where(eq(environments.id, environmentId));
+      const [routine] = await db.insert(routines).values({ companyId, title: "Claude repair", assigneeAgentId: coderId, env }).returning();
+      await db.update(issues).set({ originKind: "routine_execution", originId: routine!.id }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      await db.update(routines).set({ env: {} }).where(eq(routines.id, routine!.id));
+
+      const [remote] = await db.insert(environments).values({ name: "Claude repair host", driver: "ssh", envVars: env }).returning();
+      await db.update(issues).set({ executionWorkspaceSettings: { environmentId: remote!.id } })
+        .where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: false });
+      const executionPolicy = { authorizationPolicy: {
+        trustPreset: "low_trust_review",
+        trustBoundary: { mode: "low_trust_review", companyId, issueIds: [sourceIssueId] },
+      } };
+      const [sourceProject] = await db.insert(projects).values({
+        companyId, name: "Review source", executionWorkspacePolicy: executionPolicy,
+      }).returning();
+      const [sourceWorkspace] = await db.insert(projectWorkspaces).values({
+        companyId, projectId: sourceProject!.id, name: "Review workspace", cwd: "/review",
+      }).returning();
+      await db.update(issues).set({ projectWorkspaceId: sourceWorkspace!.id }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      // The failed run retains that policy even if the source is cleared.
+      await db.update(heartbeatRuns).set({ contextSnapshot: {
+        issueId: sourceIssueId, executionPolicy,
+      } }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ projectWorkspaceId: null }).where(eq(issues.id, sourceIssueId));
+      expect.soft(await taskInterruptionPresentation(db, await getTask())).toMatchObject({ canRetry: true });
+      await db.update(issues).set({ executionWorkspaceSettings: null }).where(eq(issues.id, sourceIssueId));
+
+      // Exercise the real wake queue while keeping the only execution slot occupied.
+      await db.update(issues).set({ responsibleUserId: "local-board" }).where(eq(issues.id, sourceIssueId));
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, coderId));
+      await seedHeartbeatRun({ companyId, agentId: coderId, runId: randomUUID() });
+      const repaired = await request(app).patch(`/api/issues/${sourceIssueId}`)
+        .send({ comment: "Use the CLI installation", resume: true, assigneeAdapterOverrides: { adapterConfig: { engine: "cli" } } })
+        .expect(200);
+      expect(repaired.body.status).toBe("todo");
+      await vi.waitFor(async () => {
+        const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, coderId));
+        expect(wakes).toContainEqual(expect.objectContaining({
+          payload: expect.objectContaining({ issueId: sourceIssueId }),
+        }));
+      });
+    } finally {
+      bundle.mockRestore();
+    }
+  });
+
   it("stands down while the latest run was cancelled by a board operator", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     await db.insert(heartbeatRuns).values({
@@ -1111,7 +1177,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       invocationSource: "manual",
       status: "cancelled",
-      error: "Cancelled by a board operator",
+      error: "Cancelled by a user",
       errorCode: "cancelled",
       resultJson: { cancelledByActorType: "user", cancelledByUserId: "board-user" },
       startedAt: new Date("2026-07-15T20:00:00.000Z"),
@@ -1136,7 +1202,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       agentId: coderId,
       invocationSource: "manual",
       status: "cancelled",
-      error: "Interrupted by board comment",
+      error: "Interrupted by a user comment",
       errorCode: "operator_interrupted",
       startedAt: new Date("2026-07-15T20:00:00.000Z"),
       finishedAt: new Date("2026-07-15T20:01:00.000Z"),

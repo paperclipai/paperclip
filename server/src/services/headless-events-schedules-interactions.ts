@@ -3,6 +3,7 @@ import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
+import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   activityLog,
   agents,
@@ -1649,9 +1650,9 @@ export function createScheduledBoardPostsWorker(
 
               const issueNumber = company!.issueCounter;
               const identifier = `${company!.issuePrefix}-${issueNumber}`;
-              const { title, description } = splitMessageIntoTitleAndDescription(
-                row.message,
-              );
+              const split = splitMessageIntoTitleAndDescription(row.message);
+              const title = credentialSafeTaskTitle(split.title);
+              const description = split.description;
               const status = row.postOnly ? "backlog" : "todo";
               let issueVisibility: "open" | "private" =
                 ch.visibility === "private" ? "private" : "open";

@@ -20,6 +20,7 @@ import {
 import * as legacy from "../heartbeat.js";
 import { buildHostServices } from "../plugin-host-services.js";
 import * as extracted from "./run-state.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { decideQueuedCommentQueueSteering } from "../issue-queued-comment-queue.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
@@ -34,9 +35,9 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
   const execute = vi.fn(async () => [{ server_encoding: serverEncoding }]);
   const select = vi.fn((projection: Record<string, unknown> = {}) => {
     columns.push(projection);
-    const rows = results.shift() ?? [];
     const query = {
       from: () => query,
+      innerJoin: () => query,
       leftJoin: () => query,
       where: (condition: SQL) => {
         scopes.push(new PgDialect().sqlToQuery(condition).params);
@@ -48,11 +49,13 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
         offsets.push(value);
         return query;
       },
-      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+      then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(results.shift() ?? []).then(resolve),
     };
     return query;
   });
-  return { db: { execute, select } as unknown as Db, execute, select, columns, scopes, offsets };
+  const withCte = () => ({ select });
+  const declareCte = () => ({ as: (subquery: unknown) => subquery });
+  return { db: { execute, select, with: withCte, $with: declareCte } as unknown as Db, execute, select, columns, scopes, offsets };
 }
 
 describe("heartbeat run state module", () => {
@@ -457,6 +460,20 @@ describePostgres("heartbeat run state database wiring", () => {
     }
   });
 
+  it("projects routine dispatch provenance without returning other context sources", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [routine, assignment] = await db.insert(heartbeatRuns).values([
+      { companyId, agentId: agent.id, issueId: issue.id, invocationSource: "assignment", contextSnapshot: { source: "routine.dispatch" } },
+      { companyId, agentId: agent.id, issueId: issue.id, invocationSource: "assignment", contextSnapshot: { source: "issue.update" } },
+    ]).returning();
+
+    const rows = await state.listRuns(companyId, agent.id, 100, { summary: true });
+    expect(rows.find(row => row.id === routine.id)).toHaveProperty("triggeredByRoutine", true);
+    const assignmentRow = rows.find(row => row.id === assignment.id);
+    expect(assignmentRow).not.toHaveProperty("triggeredByRoutine");
+    expect(assignmentRow?.contextSnapshot).not.toHaveProperty("source");
+  });
+
   it("preserves controller lease cancellation when a large result is bounded", async () => {
     const { companyId, agent, state } = await fixture();
     const cancellation = {
@@ -687,6 +704,85 @@ describePostgres("heartbeat run state database wiring", () => {
       expect(await state.listRuns(companyId, failedAgent.id, 10, { summary, latestFailuresOnly: true }))
         .toEqual(latestFailedRunsByAgent(await state.listRuns(companyId, failedAgent.id, 10, { summary })));
     }
+  });
+
+  it("extracts resultJson and preloads secret redactions in a single pass without leaking registry data", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const secretValue = `sk-live-${randomBytes(12).toString("hex")}`;
+    const longSummary = "x".repeat(600);
+    const [withSecret] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      scopeKind: "issue",
+      issueId: issue.id,
+      status: "failed",
+      error: `boom ${secretValue}`,
+      resultJson: {
+        summary: `${longSummary} ${secretValue}`,
+        result: `res ${secretValue}`,
+        message: "msg",
+        error: "err",
+        total_cost_usd: 0.75,
+        cost_usd: 0.5,
+        costUsd: 0.25,
+      },
+      contextSnapshot: { issueId: issue.id, wakeReason: "issue_assigned" },
+    }).returning();
+    const nonObjectResults: unknown[] = [null, [], 123, "legacy", true];
+    const nonObjectRunIds: string[] = [];
+    for (const value of nonObjectResults) {
+      const [inserted] = await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: agent.id,
+        status: "succeeded",
+        resultJson: value as Record<string, unknown>,
+      }).returning();
+      nonObjectRunIds.push(inserted.id);
+    }
+
+    const redactions = createRunSecretRedactionRegistry(db);
+    await redactions.register(companyId, withSecret.id, secretValue);
+
+    const listed = await state.listRuns(companyId, agent.id, 20);
+    const targetRow = listed.find((row) => row.id === withSecret.id)!;
+    expect(targetRow).toBeDefined();
+    expect(targetRow.contextSnapshot ?? {}).not.toHaveProperty("paperclipSecretRedactions");
+    expect(targetRow).not.toHaveProperty("contextSecretRedactions");
+    expect(targetRow.resultJson).toEqual({
+      summary: "x".repeat(500),
+      result: `res ${secretValue}`,
+      message: "msg",
+      error: "err",
+      total_cost_usd: 0.75,
+      cost_usd: 0.5,
+      costUsd: 0.25,
+    });
+    expect(Number(targetRow.costUsd)).toBeCloseTo(0.25);
+
+    for (const runId of nonObjectRunIds) {
+      const row = listed.find((entry) => entry.id === runId)!;
+      expect(row.resultJson).toBeNull();
+      expect(row.costUsd).toBeNull();
+    }
+
+    const preloadedRegistries = extracted.readPreloadedHeartbeatRunRedactions(listed);
+    expect(preloadedRegistries).toBeDefined();
+    expect(preloadedRegistries?.size).toBe(listed.length);
+
+    const noDb = {
+      select: vi.fn(() => {
+        throw new Error("unexpected database query during preloaded redaction");
+      }),
+    } as unknown as Db;
+    const redacted = await createRunSecretRedactionRegistry(noDb).redactForRuns(
+      companyId,
+      listed,
+      null,
+      { preloadedRegistries },
+    );
+    const redactedTarget = redacted.find((row) => row.id === withSecret.id)!;
+    expect(redactedTarget.error).not.toContain(secretValue);
+    expect(JSON.stringify(redactedTarget)).not.toContain(secretValue);
   });
 
   it("does not re-create a plugin session row after the plugin closed the session", async () => {

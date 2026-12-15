@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "refiner",
+  "name": "Refiner",
+  "description": "Inspect Refiner in-product surveys, responses, contacts, segments, and team stats, and identify users or track events.",
+  "categories": [
+    "analytics",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/refiner.png"
+  },
+  "urlPatterns": [
+    "https://app.refiner.io/*",
+    "https://api.refiner.io/*"
+  ],
+  "docsUrl": "https://refiner.io/docs/api/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://refiner.io/docs/api/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "refiner_get_project",
+      "refiner_get_team_stats",
+      "refiner_list_forms",
+      "refiner_list_responses",
+      "refiner_list_contacts",
+      "refiner_list_segments"
+    ],
+    "write": [
+      "refiner_identify_user",
+      "refiner_track_event"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "refiner-default-v1",
+    "version": 1,
+    "title": "Refiner survey & feedback guidance",
+    "text": "Inspect the project's survey forms, segments, and existing contacts before identifying users or tracking events. If a write returns an unknown outcome, inspect the contact list before retrying to avoid duplicate event logs."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Refiner",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Refiner surveys, responses, and contacts with a Refiner API key.",
+      "defaults": {
+        "serverUrl": "https://api.refiner.io/v1"
+      },
+      "guidanceMd": "Create or copy a Refiner API key in Refiner under Settings → Integrations → API Keys (https://app.refiner.io/settings/api-keys) and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Refiner API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Refiner API key",
+          "secret": true,
+          "helperMd": "Create or copy a Refiner API key in Refiner under Settings → Integrations → API Keys (https://app.refiner.io/settings/api-keys)."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.refiner.io/settings/api-keys",
+        "docs": "https://refiner.io/docs/api/"
+      }
+    }
+  ]
+}

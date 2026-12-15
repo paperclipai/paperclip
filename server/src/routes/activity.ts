@@ -14,7 +14,6 @@ import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
-import { caseActivityReadSqlCondition } from "../services/case-activity-access.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -150,19 +149,15 @@ export function activityRoutes(db: Db) {
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
-    // Case history is available to the case's ordinary readers. Its public
-    // dimensions do not expose run/responsible-person attribution; the case
-    // predicate still filters every row before pagination and enrichment.
-    const caseScope = query.entityType === "case" || query.action?.startsWith("case.");
     return query.agentId !== undefined
       || query.responsibleUserId !== undefined
       || query.runId !== undefined
-      || (!caseScope && (query.entityType !== undefined
-        || query.entityId !== undefined
-        || query.action !== undefined
-        || query.actorType !== undefined
-        || query.from !== undefined
-        || query.to !== undefined));
+      || query.entityType !== undefined
+      || query.entityId !== undefined
+      || query.action !== undefined
+      || query.actorType !== undefined
+      || query.from !== undefined
+      || query.to !== undefined;
   }
 
   function stripAuditAttribution<T extends {
@@ -204,6 +199,9 @@ export function activityRoutes(db: Db) {
     assigneeAgentId: string | null;
     assigneeUserId: string | null;
     status: string;
+    originKind?: string | null;
+    originId?: string | null;
+    responsibleUserId?: string | null;
   }) {
     const decision = await access.decide({
       actor: req.actor,
@@ -217,6 +215,9 @@ export function activityRoutes(db: Db) {
         assigneeAgentId: issue.assigneeAgentId,
         assigneeUserId: issue.assigneeUserId,
         status: issue.status,
+        originKind: issue.originKind,
+        originId: issue.originId,
+        responsibleUserId: issue.responsibleUserId,
       },
     });
     if (decision.allowed) return true;
@@ -230,6 +231,13 @@ export function activityRoutes(db: Db) {
       return issueSvc.getByIdentifier(identifier);
     }
     return issueSvc.getById(rawId);
+  }
+
+  async function resolveIssueReadAccessContextByRef(rawId: string) {
+    if (typeof issueSvc.getReadAccessContextById === "function") {
+      return issueSvc.getReadAccessContextById(rawId);
+    }
+    return resolveIssueByRef(rawId);
   }
 
   router.get("/companies/:companyId/activity", async (req, res) => {
@@ -250,7 +258,6 @@ export function activityRoutes(db: Db) {
       limit: normalizeActivityLimit(Number(req.query.limit)),
       readCondition: await issueReadSqlCondition(db, req.actor),
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
-      caseReadCondition: await caseActivityReadSqlCondition(db, req.actor),
     };
     const result = await svc.list(filters);
     res.json(await svc.withActorNames(result));
@@ -277,8 +284,7 @@ export function activityRoutes(db: Db) {
     }
     if (parsedQuery.data.actorScope === "agents") {
       const result = await agentAudit.list({ companyId, ...parsedQuery.data,
-        dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
-        caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
+        dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
       res.json({ ...result, accessTier: "full" });
       return;
     }
@@ -288,8 +294,7 @@ export function activityRoutes(db: Db) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
     const result = await agentAudit.list({ companyId, ...parsedQuery.data,
-      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
-      caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
+      dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
     res.json({
       ...(canViewAttribution ? result : stripAuditAttribution(result)),
       accessTier: canViewAttribution ? "full" : "basic",
@@ -306,11 +311,10 @@ export function activityRoutes(db: Db) {
     // Drive our own pagination for the export; a client-supplied cursor/limit
     // would silently truncate the export, so ignore them.
     const { cursor: _cursor, limit: _limit, ...filters } = parsedQuery.data;
-    const caseReadCondition = await caseActivityReadSqlCondition(db, req.actor);
     const rows: Awaited<ReturnType<typeof agentAudit.list>>["items"] = [];
     let cursor: string | undefined;
     do {
-      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE, dashboardUserId: req.actor.userId, caseReadCondition });
+      const page = await agentAudit.list({ companyId, ...filters, cursor, limit: AUDIT_CSV_PAGE_SIZE, dashboardUserId: req.actor.userId });
       for (const item of page.items) {
         if (rows.length >= AUDIT_CSV_EXPORT_MAX_ROWS) break;
         rows.push(item);
@@ -366,7 +370,7 @@ export function activityRoutes(db: Db) {
 
   router.get("/issues/:id/activity", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (req.query.view === "comment-inputs") {
@@ -383,7 +387,7 @@ export function activityRoutes(db: Db) {
 
   router.get("/issues/:id/runs", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
+    const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
@@ -396,7 +400,7 @@ export function activityRoutes(db: Db) {
       return;
     }
     const result = await (req.query.view === "recent"
-      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2)
+      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
     res.json(result);
   });

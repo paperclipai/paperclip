@@ -514,6 +514,26 @@ describe("decideReleaseRecovery", () => {
       },
       expected: { kind: "queue_review_participant_recovery" },
     },
+    {
+      name: "released: review-participant recovery applies but a pending interaction will wake the assignee",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: { ...baseReleaseRecoveryFacts.reviewParticipant, applies: true, hasPendingWakeInteraction: true },
+      },
+      expected: { kind: "released" },
+    },
+    {
+      name: "released: a review-participant recovery run ends while a pending interaction will wake the assignee",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: {
+          applies: true,
+          isExecutionReviewParticipantRecoveryRun: true,
+          hasPendingWakeInteraction: true,
+        },
+      },
+      expected: { kind: "released" },
+    },
   ];
 
   for (const testCase of cases) {

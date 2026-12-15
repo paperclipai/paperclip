@@ -46,16 +46,19 @@ Link-local destinations remain denied even when explicitly listed.
 
 ## Company Deletion Toggle
 
-Company deletion is intended as a dev/debug capability and can be disabled at runtime:
+Permanent company deletion needs the company `owner` role, an instance admin or
+the local board. An operator can also turn it off for everyone:
 
 ```sh
 PAPERCLIP_ENABLE_COMPANY_DELETION=false
 ```
 
-Default behavior:
+With an explicit `false`, the server refuses every deletion request with a 403.
+When the variable is unset, the server accepts deletion from the people above.
 
-- `local_trusted`: enabled
-- `authenticated`: disabled
+`/api/health` reports the toggle as `features.companyDeletionEnabled`. When it
+is unset, that value is `true` for `local_trusted` and `false` for
+`authenticated`. An unset `false` is informational: it does not block an owner.
 
 ## Cloud startup configuration
 

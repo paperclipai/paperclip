@@ -7,6 +7,7 @@ import {
   mcpHttpRequestInit,
   negotiateMcpProtocolVersion,
   readMcpHttpResponse,
+  readMcpModernErrorResponse,
 } from "../../mcp-http.js";
 import {
   mcpDiscoveryHttpFailure,
@@ -49,6 +50,8 @@ type ProbeDependencies = {
     firstPartyOrigin?: string | null,
   ) => Promise<OAuthProviderEndpoints | null>;
   remoteHttpEndpointLookup?: RemoteHttpEndpointLookup;
+  /** Hard deadline for reading a failed response body; defaults to the reader's own. */
+  errorBodyTimeoutMs?: number;
 };
 
 export function createGenericMcpProbe({
@@ -56,12 +59,14 @@ export function createGenericMcpProbe({
   requestRemoteHttpEndpoint,
   discoverOAuthEndpoints,
   remoteHttpEndpointLookup,
+  errorBodyTimeoutMs,
 }: ProbeDependencies) {
   return async function probeGenericMcpEndpoint(
     companyId: string,
     input: {
       link: string;
       redirectUri?: string | null;
+      clientIdMetadataDocumentUrl?: string | null;
     },
   ): Promise<GenericMcpProbeResult> {
     const endpointUrl = await assertRemoteEndpointAllowed({ url: input.link });
@@ -121,6 +126,7 @@ export function createGenericMcpProbe({
           ? await resolveOAuthClientIdMetadataDocumentUrl(
               oauthCallbackUrl,
               remoteHttpEndpointLookup,
+              input.clientIdMetadataDocumentUrl,
             )
           : null;
       const registrationMethod = cimdUrl
@@ -189,6 +195,25 @@ export function createGenericMcpProbe({
         { code: "mcp_endpoint_invalid" },
       );
 
+    // A plain HTTP 400 to a standard MCP request means the URL is not an MCP
+    // endpoint Paperclip can use as entered: a web or REST URL, a legacy SSE
+    // message path that needs its own session, or a server that refuses new
+    // clients. That is the same answer as a non-MCP 200, so the person sees a
+    // URL problem rather than a Paperclip gateway failure. A 400 that carries
+    // a modern MCP protocol error says Paperclip's own request was wrong, so it
+    // stays a reportable remote failure. Other statuses keep their existing
+    // classification.
+    const failedListResponseError = async (response: Response): Promise<Error> => {
+      if (response.status !== 400) {
+        await response.body?.cancel().catch(() => undefined);
+        return mcpDiscoveryHttpFailure(response, `Remote app returned HTTP ${response.status}`);
+      }
+      if (await readMcpModernErrorResponse(response, { timeoutMs: errorBodyTimeoutMs })) {
+        return mcpDiscoveryHttpFailure(response, `Remote app returned HTTP ${response.status}`);
+      }
+      return invalidMcpEndpointError(`HTTP ${response.status}`);
+    };
+
     let negotiatedVersion: string = MCP_PROTOCOL_VERSION;
     try {
       negotiatedVersion = await negotiateMcpProtocolVersion({
@@ -238,11 +263,7 @@ export function createGenericMcpProbe({
           oauthCallbackUrl,
         };
       }
-      await listResponse.body?.cancel().catch(() => undefined);
-      throw mcpDiscoveryHttpFailure(
-        listResponse,
-        `Remote app returned HTTP ${listResponse.status}`,
-      );
+      throw await failedListResponseError(listResponse);
     }
 
     const initId = "paperclip-mcp-probe-init";
@@ -283,7 +304,7 @@ export function createGenericMcpProbe({
 
       let listConfirmed = false;
       let listError: string | null = null;
-      let listFailureResponse: Response | null = null;
+      let listFailure: Error | null = null;
 
       if (toolCount === null) {
         const listId = "paperclip-catalog-refresh";
@@ -310,19 +331,13 @@ export function createGenericMcpProbe({
               listError = listParsed.ok ? null : listParsed.errorMessage;
             }
           } else {
-            listFailureResponse = listResponse;
-            await listResponse.body?.cancel().catch(() => undefined);
+            listFailure = await failedListResponseError(listResponse);
           }
         }
       }
 
       if (!initConfirmed && !listConfirmed) {
-        if (listFailureResponse) {
-          throw mcpDiscoveryHttpFailure(
-            listFailureResponse,
-            `Remote app returned HTTP ${listFailureResponse.status}`,
-          );
-        }
+        if (listFailure) throw listFailure;
         throw invalidMcpEndpointError(listError ?? initError);
       }
 
@@ -369,11 +384,7 @@ export function createGenericMcpProbe({
           oauthCallbackUrl,
         };
       }
-      await listResponse.body?.cancel().catch(() => undefined);
-      throw mcpDiscoveryHttpFailure(
-        listResponse,
-        `Remote app returned HTTP ${listResponse.status}`,
-      );
+      throw await failedListResponseError(listResponse);
     }
 
     await initResponse.body?.cancel().catch(() => undefined);

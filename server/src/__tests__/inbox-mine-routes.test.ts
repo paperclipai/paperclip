@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
+import { agents, authUsers, chatConversations, chatEndpoints, companies, companyMemberships, heartbeatRuns, issueComments, issueInboxArchives, issueLabels, issues, labels, toolApplications, toolConnections } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -11,6 +11,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
 import * as heartbeatServices from "../services/heartbeat.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
@@ -94,6 +95,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const rich = await request(app).get(`/api/companies/${f.companyId}/issues`)
       .query({ view: "rows", ids: failureIds.join(","), includeRoutineExecutions: true, limit: 100 }).expect(200);
 
+    expect(snapshot.companyId).toBe(f.companyId);
     expect(snapshot.userId).toBe(f.userId);
     expect(snapshot.issues).toEqual(index.body);
     expect(snapshot.failureRuns).toEqual(failures.body);
@@ -362,5 +364,250 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       await aborted;
       await Promise.allSettled(requests);
     }
+  });
+
+  it("serves the Mine snapshot by case-insensitive company prefix with strict company access enforcement", async () => {
+    const f = await seed("Prefix snapshot");
+    const foreign = await seed("Foreign prefix snapshot");
+    const [companyRow] = await ctx.db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, f.companyId));
+    const [foreignRow] = await ctx.db
+      .select({ issuePrefix: companies.issuePrefix })
+      .from(companies)
+      .where(eq(companies.id, foreign.companyId));
+    await addTask(f.companyId, f.userId, { title: "Prefix task" });
+
+    const app = appFor(f.userId);
+    const byId = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+    const byPrefix = await request(app)
+      .get(`/api/companies/by-prefix/${companyRow!.issuePrefix.toLowerCase()}/inbox/mine`)
+      .expect(200);
+    expect(byPrefix.body).toEqual(byId.body);
+    expect(byPrefix.body.companyId).toBe(f.companyId);
+    expect(byPrefix.headers["cache-control"]).toBe("private, no-store");
+
+    // Rejects unexpected query parameters just like the ID route.
+    await request(app)
+      .get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine?limit=10`)
+      .expect(400);
+
+    // Unknown or inaccessible company prefixes both return 404 (no prefix enumeration).
+    await request(app).get("/api/companies/by-prefix/NO_SUCH_PREFIX/inbox/mine").expect(404);
+    await request(app).get(`/api/companies/by-prefix/${foreignRow!.issuePrefix}/inbox/mine`).expect(404);
+
+    // Unauthenticated callers are rejected with 401.
+    const anonApp = appFor(null);
+    await request(anonApp).get(`/api/companies/by-prefix/${companyRow!.issuePrefix}/inbox/mine`).expect(401);
+  });
+
+  it("keeps Mine snapshot SQL count bounded without redundant eligible joins and preserves external conversation state", async () => {
+    const f = await seed("Snapshot fast path");
+    const app = appFor(f.userId);
+    const agent = await addAgent(f.companyId);
+    const [label] = await ctx.db.insert(labels).values({
+      companyId: f.companyId,
+      name: "urgent",
+      color: "#ef4444",
+    }).returning();
+    const archivedParent = await addTask(f.companyId, f.userId, { title: "Archived parent fast path", status: "done" });
+    await ctx.db.insert(issueInboxArchives).values({
+      companyId: f.companyId,
+      issueId: archivedParent.id,
+      userId: f.userId,
+    });
+    const childTask = await addTask(f.companyId, f.userId, {
+      title: "Child task fast path",
+      parentId: archivedParent.id,
+      assigneeAgentId: agent.id,
+    });
+    await ctx.db.insert(issueLabels).values([
+      { companyId: f.companyId, issueId: childTask.id, labelId: label!.id },
+      { companyId: f.companyId, issueId: archivedParent.id, labelId: label!.id },
+    ]);
+    await ctx.db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: archivedParent.id,
+      authorUserId: f.userId,
+      body: "Parent comment",
+    });
+
+    await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+
+    const captured = await captureClientQueries(ctx.db, async () =>
+      request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200),
+    );
+    const snapshot = captured.result.body as InboxMineSnapshot;
+    expect(snapshot.issues.map((row) => row.id)).toEqual([childTask.id]);
+    expect(snapshot.issues[0]?.labels?.map((row) => row.id)).toEqual([label!.id]);
+    expect(snapshot.issues[0]?.externalConversationState).toBeNull();
+    expect(snapshot.contextIssues.map((row) => row.id)).toEqual([archivedParent.id]);
+    expect(snapshot.contextIssues[0]?.labels?.map((row) => row.id)).toEqual([label!.id]);
+    expect(snapshot.contextIssues[0]?.lastActivityAt).toBeTruthy();
+
+    expect(captured.queries.length).toBeLessThanOrEqual(11);
+    const candidateQuery = captured.queries.find((q) => q.query.includes("direct_issue_participants"));
+    expect(candidateQuery).toBeDefined();
+    expect(candidateQuery!.query).not.toContain("LEFT JOIN eligible _pe");
+    expect(candidateQuery!.query).toContain("array_agg(");
+    const liveDescQuery = captured.queries.find((q) => q.query.includes("live_ancestors"));
+    expect(liveDescQuery).toBeDefined();
+    expect(liveDescQuery!.query).toContain("unnest(");
+    expect(captured.queries.some((q) => q.query.includes("chat_publications"))).toBe(false);
+
+    const slackWaitingTask = await addTask(f.companyId, f.userId, {
+      title: "Slack waiting task",
+      status: "in_review",
+      assigneeAgentId: agent.id,
+    });
+    const spekoEndpointId = randomUUID();
+    const spekoTask = await addTask(f.companyId, f.userId, {
+      title: "Speko active task",
+      assigneeAgentId: agent.id,
+      originId: spekoEndpointId,
+    });
+    const [appRow] = await ctx.db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "Chat",
+      type: "chat",
+    }).returning();
+    const slackConnId = randomUUID();
+    const spekoConnId = randomUUID();
+    await ctx.db.insert(toolConnections).values([
+      {
+        id: slackConnId,
+        companyId: f.companyId,
+        applicationId: appRow!.id,
+        uid: slackConnId,
+        name: "Slack",
+        transport: "chat_sdk",
+        connectionPurpose: "channel",
+      },
+      {
+        id: spekoConnId,
+        companyId: f.companyId,
+        applicationId: appRow!.id,
+        uid: spekoConnId,
+        name: "Speko",
+        transport: "chat_sdk",
+        connectionPurpose: "channel",
+      },
+    ]);
+    const slackEndpointId = randomUUID();
+    await ctx.db.insert(chatEndpoints).values([
+      {
+        id: slackEndpointId,
+        companyId: f.companyId,
+        connectionId: slackConnId,
+        provider: "slack",
+        publicId: slackEndpointId,
+        assignedAgentId: agent.id,
+        status: "active",
+      },
+      {
+        id: spekoEndpointId,
+        companyId: f.companyId,
+        connectionId: spekoConnId,
+        provider: "speko",
+        publicId: spekoEndpointId,
+        assignedAgentId: agent.id,
+        status: "active",
+      },
+    ]);
+    await ctx.db.insert(chatConversations).values([
+      {
+        companyId: f.companyId,
+        endpointId: slackEndpointId,
+        externalConversationId: "C123",
+        externalThreadId: "1700000000.000100",
+        externalLabel: "#inbox-active",
+        issueId: childTask.id,
+        state: "active",
+      },
+      {
+        companyId: f.companyId,
+        endpointId: slackEndpointId,
+        externalConversationId: "C123",
+        externalThreadId: "1700000000.000200",
+        externalLabel: "#inbox-waiting",
+        issueId: slackWaitingTask.id,
+        state: "waiting",
+      },
+      {
+        companyId: f.companyId,
+        endpointId: spekoEndpointId,
+        externalConversationId: "SP123",
+        externalThreadId: "sp-thread-1",
+        externalLabel: "Speko call",
+        issueId: spekoTask.id,
+        state: "active",
+      },
+    ]);
+
+    const withConversations = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
+    const fullDirect = await request(app).get(`/api/companies/${f.companyId}/issues`).query({
+      touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER,
+      sortField: "updated", sortDir: "desc", limit: 100,
+      includeRoutineExecutions: true, includeLiveDescendantSummary: true,
+    }).expect(200);
+    const directStateById = new Map(
+      (fullDirect.body as Array<{ id: string; externalConversationState: string | null }>)
+        .map((row) => [row.id, row.externalConversationState]),
+    );
+    const snapshotStateById = new Map(
+      (withConversations.body.issues as CompactIssue[])
+        .map((row) => [row.id, row.externalConversationState]),
+    );
+    expect(snapshotStateById).toEqual(directStateById);
+    expect(snapshotStateById.get(childTask.id)).toBe("active");
+    expect(snapshotStateById.get(slackWaitingTask.id)).toBe("waiting");
+    expect(snapshotStateById.get(spekoTask.id)).toBe("active");
+  });
+
+  it("preserves read and comment stats when view=index ids contain uppercase UUIDs", async () => {
+    const f = await seed("Uppercase ids read state");
+    const app = appFor(f.userId);
+    const agent = await addAgent(f.companyId);
+    const task = await addTask(f.companyId, f.userId, {
+      title: "Unread uppercase lookup",
+      createdAt: new Date("2026-11-01T00:00:00Z"),
+      updatedAt: new Date("2026-11-01T00:00:00Z"),
+    });
+    await ctx.db.insert(issueComments).values([
+      {
+        companyId: f.companyId,
+        issueId: task.id,
+        authorUserId: f.userId,
+        body: "User note",
+        createdAt: new Date("2026-11-01T00:00:01Z"),
+      },
+      {
+        companyId: f.companyId,
+        issueId: task.id,
+        authorAgentId: agent.id,
+        body: "Agent reply",
+        createdAt: new Date("2026-11-01T00:00:05Z"),
+      },
+    ]);
+
+    const lowerRes = await request(app).get(`/api/companies/${f.companyId}/issues`).query({
+      view: "index",
+      ids: task.id,
+      includeReadState: true,
+    }).expect(200);
+    const upperRes = await request(app).get(`/api/companies/${f.companyId}/issues`).query({
+      view: "index",
+      ids: task.id.toUpperCase(),
+      includeReadState: true,
+    }).expect(200);
+
+    expect(upperRes.body).toEqual(lowerRes.body);
+    expect(upperRes.body[0]).toMatchObject({
+      id: task.id,
+      isUnreadForMe: true,
+    });
+    expect(upperRes.body[0]?.myLastTouchAt).toBeTruthy();
+    expect(upperRes.body[0]?.lastExternalCommentAt).toBeTruthy();
   });
 });

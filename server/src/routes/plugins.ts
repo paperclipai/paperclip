@@ -19,6 +19,7 @@
  * @see doc/plugins/PLUGIN_SPEC.md for the full plugin specification
  */
 
+import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-constants";
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -674,7 +675,7 @@ export function pluginRoutes(
     }
     assertAuthenticated(req);
     if (req.actor.type !== "board" && req.actor.type !== "agent") {
-      throw forbidden("Board or agent access required");
+      throw forbidden("User or agent access required");
     }
   }
 
@@ -1970,7 +1971,10 @@ export function pluginRoutes(
         method: req.method,
         path: requestPath,
         params: match.params,
-        query: normalizeQuery(req.query),
+        // The board page's operator token authenticates the socket; it never reaches plugin code.
+        query: normalizeQuery(Object.fromEntries(
+          Object.entries(req.query).filter(([key]) => key !== LOCAL_OPERATOR_SOCKET_PARAM),
+        ) as typeof req.query),
         body: requestBody,
         actor: {
           actorType: actor.actorType,

@@ -232,8 +232,23 @@ function sanitizeCredentialText(input: string): string {
 }
 
 function truncateByCodePoint(input: string, limit: number): string {
+  if (limit <= 0) return "";
   if (input.length <= limit) return input;
-  return Array.from(input).slice(0, limit).join("");
+  let codePoints = 0;
+  let index = 0;
+  const len = input.length;
+  while (index < len && codePoints < limit) {
+    const code = input.charCodeAt(index);
+    index +=
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      index + 1 < len &&
+      (input.charCodeAt(index + 1) & 0xfc00) === 0xdc00
+        ? 2
+        : 1;
+    codePoints += 1;
+  }
+  return index >= len ? input : input.slice(0, index);
 }
 
 /**
@@ -326,6 +341,8 @@ function projectCard(
 
   const selection = input.card.selection;
   if (selection && (typeof selection.actionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.actionId) ||
+    (selection.prevActionId !== undefined && (typeof selection.prevActionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.prevActionId))) ||
+    (selection.nextActionId !== undefined && (typeof selection.nextActionId !== "string" || !SAFE_IDENTIFIER_RE.test(selection.nextActionId))) ||
     !Array.isArray(selection.options) || selection.options.length < 1 || selection.options.length > 100 ||
     selection.options.some(option => !option || typeof option.actionId !== "string" || !SAFE_IDENTIFIER_RE.test(option.actionId)) ||
     new Set(selection.options.map(option => option.actionId)).size !== selection.options.length)) {
@@ -334,6 +351,8 @@ function projectCard(
   const safeSelection = selection ? {
     actionId: selection.actionId,
     ...(selection.multiple ? { multiple: true, submitLabel: truncateByCodePoint(projectSafeChatPublicationText(selection.submitLabel ?? "Submit"), 75) } : {}),
+    ...(selection.prevActionId ? { prevActionId: selection.prevActionId } : {}),
+    ...(selection.nextActionId ? { nextActionId: selection.nextActionId } : {}),
     label: truncateByCodePoint(projectSafeChatPublicationText(selection.label), 150),
     options: selection.options.map(option => ({
       ...(option.selected === true ? { selected: true } : {}),

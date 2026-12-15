@@ -177,6 +177,22 @@ describe("workspace provider call failures", () => {
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });
 
+  it.each([true, false])("names an unfinished project authentication check and claims an automatic retry only when one continues (%s)", continuesAutomatically => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(16),
+      recoveryOwner: null,
+      continuesAutomatically,
+      sourceRun: { id: id(17), status: "failed", errorCode: "managed_project_auth_check_unavailable" },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Environment check did not finish");
+    expect(notice.body).toContain("no agent work started");
+    if (continuesAutomatically) expect(notice.body).toContain("Paperclip tries again automatically.");
+    else {
+      expect(notice.body).not.toMatch(/tries again automatically/);
+      expect(notice.body).toContain("Press Retry to start it again.");
+    }
+  });
+
   it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
     const saved = readWorkspaceProviderFailure({
       workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
@@ -196,6 +212,16 @@ describe("workspace provider call failures", () => {
     expect(JSON.stringify(notice.metadata)).toContain("Workspace storage operation is incomplete");
     expect(notice.body).toContain("no agent work started");
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("retries a timed-out workspace provider call as incomplete storage, but not a call with an unknown outcome", () => {
+    const timedOut = workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "private timeout text" }));
+    expect(timedOut.summary()).toEqual({ kind: "timeout", reason: null, retryable: true });
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: timedOut }))).toBe("workspace_storage_incomplete");
+    for (const failure of [
+      workspaceProviderCallFailure(new Error("Workspace provider changed the preparation deadline")),
+      workspaceProviderCallFailure(new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_UNAVAILABLE, message: "worker exited" })),
+    ]) expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
   });
 
   it("waits for an updating runtime in its own setup lane and names it when that wait ends", async () => {

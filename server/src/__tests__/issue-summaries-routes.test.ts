@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "@paperclipai/db/schema/index";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import { issueRoutes } from "../routes/issues.js";
+import { listIssueNavigationState } from "../services/issue-summaries.js";
 import * as issueServices from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
@@ -341,6 +343,7 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       parentId: f.rows[1]!.id, view: "rows", includeRoutineExecutions: "true", includeReadState: "true",
     }).expect(200);
     expect(children.body.map((row: { id: string }) => row.id)).toEqual([issue.id]);
+    expect(children.body[0].reviewAttention?.state).toBe("none");
     const count = await request(app(f.actor)).get(url(f.companyId)).query({ ids: f.rows[1]!.id, navigation: "true" }).expect(200);
     expect(count.body[0].subtaskCount).toBe(children.body.length);
     expect((await issueServices.issueService(ctx.db).getById(issue.id))?.externalConversationState).toBe("waiting");
@@ -348,6 +351,10 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     const active = (await read()).body[0];
     expect(active.externalConversationState).toBe("active");
     expect(active.updatedAt).toBe(waiting.updatedAt);
+    const activeRows = await request(app(f.actor)).get(`/api/companies/${f.companyId}/issues`).query({
+      parentId: f.rows[1]!.id, view: "rows", includeRoutineExecutions: "true", includeReadState: "true",
+    }).expect(200);
+    expect(activeRows.body[0].reviewAttention?.state).toBe("stalled");
   });
 
   it("projects the covered-blocker state so every task view picks the same queued glyph (BUG-07)", async () => {
@@ -612,7 +619,23 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       .query({ ids: `${blockedByVisible!.id},${visibleBlocker!.id}` })
       .expect(200);
     expect(onlyVisibleRes.body[0].blockerAttention).toMatchObject({ sampleBlockerIdentifier: "VIS-1" });
+    expect(onlyVisibleRes.body[0]).not.toHaveProperty("executionRunId");
     expect(queries.filter((q) => q.includes("chat_conversations"))).toHaveLength(1);
+    // Blocked summary rows already carry node fields, so blocker attention does not re-query issues for blocked roots.
+    expect(
+      queries.filter((q) => q.startsWith('select "id", "company_id", "parent_id", "identifier", "title", "status", "execution_run_id"')),
+    ).toHaveLength(0);
+    const plainTiming = onlyVisibleRes.headers["server-timing"] ?? "";
+    expect(plainTiming).toMatch(/paperclip_summaries;dur=\d+\.\d/);
+    expect(plainTiming).toMatch(/summaries_access;dur=\d+\.\d/);
+    expect(plainTiming).toMatch(/summaries_summaries;dur=\d+\.\d/);
+    expect(plainTiming).toMatch(/summaries_blocker_attention;dur=\d+\.\d/);
+
+    const navTimingRes = await request(observedApp)
+      .get(url(f.companyId))
+      .query({ ids: `${blockedByVisible!.id},${visibleBlocker!.id}`, navigation: "true" })
+      .expect(200);
+    expect(navTimingRes.headers["server-timing"] ?? "").toMatch(/summaries_navigation;dur=\d+\.\d/);
 
     // 2. Mix of visible, unrequested-readable, and private blockers: still only ONE display-status summary query.
     queries.length = 0;
@@ -629,5 +652,72 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     expect(JSON.stringify(mixedRes.body)).not.toContain("SEC-3");
     // Only the initial listIssueSummaries query computes displayStatus/externalConversationState.
     expect(queries.filter((q) => q.includes("chat_conversations"))).toHaveLength(1);
+  });
+
+  it("uses activity_log_company_handled_for_created_idx in navigation flags under force_generic_plan", async () => {
+    const f = await fixture();
+    const user = f.actor.userId!;
+    const [task] = await ctx.db.insert(issues).values({
+      companyId: f.companyId,
+      title: "Withdrawn receipt navigation task",
+      status: "todo",
+      createdByUserId: user,
+      responsibleUserId: user,
+    }).returning();
+    await ctx.db.insert(issueReadStates).values({
+      companyId: f.companyId,
+      issueId: task!.id,
+      userId: user,
+      lastReadAt: new Date(Date.now() - 3600_000),
+    });
+    await ctx.db.execute(sql`
+      insert into ${activityLog} (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select ${f.companyId}::uuid, 'user', 'other', 'issue.updated', 'issue', ${task!.id}, '{"status":"todo"}'::jsonb,
+        now() - (n * interval '1 second')
+      from generate_series(1, 1500) n
+    `);
+    await ctx.db.insert(activityLog).values({
+      companyId: f.companyId,
+      actorType: "user",
+      actorId: "other",
+      action: "issue.thread_interaction_withdrawn",
+      entityType: "issue",
+      entityId: task!.id,
+      details: { handledForUserId: user, receipt: { outcome: "withdrawn", issueId: task!.id } },
+    });
+    await ctx.db.execute(sql`analyze ${activityLog}`);
+
+    let capturedSql: SQL | null = null;
+    const executeSpy = vi.spyOn(ctx.db, "execute").mockImplementation((async (query: unknown) => {
+      capturedSql = query as SQL;
+      return [] as never;
+    }) as unknown as typeof ctx.db.execute);
+    try {
+      await listIssueNavigationState(ctx.db, f.companyId, [task!.id], sql`true`, user);
+    } finally {
+      executeSpy.mockRestore();
+    }
+
+    expect(capturedSql).not.toBeNull();
+    const dialect = new PgDialect();
+    const { sql: queryText, params } = dialect.sqlToQuery(capturedSql!);
+    const formattedParams = params.map((param) => {
+      if (typeof param === "number") return String(param);
+      if (typeof param === "boolean") return param ? "true" : "false";
+      if (param instanceof Date) return `'${param.toISOString()}'`;
+      if (Array.isArray(param)) return `'{${param.map((p) => `"${String(p).replaceAll('"', '\\"').replaceAll("'", "''")}"`).join(",")}}'`;
+      if (typeof param === "string") return `'${param.replaceAll("'", "''")}'`;
+      throw new Error(`Unsupported param type: ${typeof param}`);
+    }).join(", ");
+
+    const plan = await ctx.db.transaction(async (tx) => {
+      await tx.execute(sql.raw("SET LOCAL plan_cache_mode = force_generic_plan"));
+      await tx.execute(sql.raw(`PREPARE q_nav_flags_generic AS ${queryText}`));
+      const rows = await tx.execute(sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE q_nav_flags_generic(${formattedParams})`));
+      await tx.execute(sql.raw("DEALLOCATE q_nav_flags_generic"));
+      return rows.map((row) => String(Object.values(row)[0])).join("\n");
+    });
+
+    expect(plan).toContain("activity_log_company_handled_for_created_idx");
   });
 });

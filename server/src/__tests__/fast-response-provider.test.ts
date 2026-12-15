@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiConnectionMetadata } from "@paperclipai/shared";
 import {
+  FAST_RESPONSE_OPENROUTER_TRACE,
   fastResponsePrompt,
   fastResponseReceipt,
   runFastResponseProvider,
+  runTextGenerationProvider,
 } from "../services/fast-response-provider.js";
 const ack =
   "I’ll check the settings panel’s border styling and work on the fix.";
@@ -116,6 +118,16 @@ describe("fast response provider", () => {
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(4096);
     expect(prompt).toContain("Fix the border");
   });
+  it("instructs referencing the concrete user request instead of generic filler boilerplate", () => {
+    const prompt = fastResponsePrompt({
+      agentName: "Ponytail",
+      title: "Provide the letter A",
+      recent: ["GIVE ME A B", "B"],
+      message: "what's that spell??",
+    });
+    expect(prompt).toContain("generic filler");
+    expect(prompt).not.toContain("Speak in the affirmative that you will be able to help/assist/answer the user");
+  });
   it("calls OpenRouter through the SDK with latency routing and records the charge", async () => {
     const fetch = vi.fn(async () => response(chatResponse()));
     const result = await runFastResponseProvider(
@@ -137,9 +149,31 @@ describe("fast response provider", () => {
       model: "test-model",
       max_tokens: 256,
       provider: { sort: "latency" },
+      trace: FAST_RESPONSE_OPENROUTER_TRACE,
     });
     expect(body.tools).toBeUndefined();
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("does not tag non-fast-response text generation callers as fast-responses", async () => {
+    const fetch = vi.fn(async () => response(chatResponse()));
+    const result = await runTextGenerationProvider(
+      {
+        metadata: { provider: "openrouter", method: "api_key" },
+        credential: "secret-key",
+        model: "test-model",
+        system: "Summarize briefly.",
+        prompt: "Summarize this responsibility.",
+        maxOutputTokens: 128,
+        signal: new AbortController().signal,
+        accept: () => true,
+      },
+      { fetch },
+    );
+    expect(result.text).toBe(ack);
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expectAttribution(url, init);
+    const body = JSON.parse(String(init.body));
+    expect(body.trace).toBeUndefined();
   });
   it.each<[AiConnectionMetadata, string, string | null]>([
     [
@@ -468,6 +502,7 @@ function expectAttribution(url: string, init: RequestInit) {
   const headers = new Headers(init.headers);
   const expected = new URL(url).hostname === "openrouter.ai";
   expect(headers.get("http-referer")).toBe(expected ? "https://paperclip.ing" : null);
+  expect(headers.get("x-title")).toBe(expected ? "Paperclip" : null);
   expect(headers.get("x-openrouter-title")).toBe(expected ? "Paperclip" : null);
   expect(headers.get("x-openrouter-categories")).toBe(expected ? "cloud-agent,programming-app" : null);
 }

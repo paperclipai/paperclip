@@ -2,7 +2,10 @@ import { existsSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { posix, resolve } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
+import {
+  materializeNativeRuntimeSkills,
+  type NativeRuntimeContextSnapshot,
+} from "../../vendor/paperclip-runner/index.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
 import { remoteStagingFailure } from "./remote-runner-disk-reserve.js";
 
@@ -34,22 +37,98 @@ type LaunchAssetsInput = {
   trace?: NativeRunTrace;
 };
 
+const SKILLS_TREE_VERIFY_CONCURRENCY = 16;
+const RUNTIME_CONTEXT_STAGE_CONCURRENCY = 8;
+
+function createConcurrencyLimiter(limit: number) {
+  const maxActive = Math.max(1, limit);
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  return async <T>(work: () => Promise<T>): Promise<T> => {
+    if (active >= maxActive) {
+      await new Promise<void>((resolve) => {
+        waiters.push(resolve);
+      });
+    }
+    active += 1;
+    try {
+      return await work();
+    } finally {
+      active -= 1;
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  let failed = false;
+  const runWorker = async () => {
+    while (!failed) {
+      const current = nextIndex;
+      if (current >= items.length) return;
+      nextIndex = current + 1;
+      try {
+        await worker(items[current]!, current);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.allSettled(Array.from({ length: workerCount }, () => runWorker()));
+  if (failed) throw firstError;
+}
+
 async function assertSelectedSkillsTree(root: string, names: string[]): Promise<void> {
-  const found = new Set<string>();
-  const reject = () => { throw new Error("runner_remote_codex_skills_invalid"); };
-  async function visit(relativePath: string) {
-    const path = relativePath ? resolve(root, relativePath) : root;
-    const stat = await lstat(path);
-    if (stat.isSymbolicLink()) reject();
-    if (stat.isDirectory()) {
-      if (relativePath && !names.some(name => relativePath === name || relativePath.startsWith(`${name}/`) || name.startsWith(`${relativePath}/`))) reject();
-      for (const entry of await readdir(path)) await visit(relativePath ? `${relativePath}/${entry}` : entry);
-    } else {
-      if (!stat.isFile() || (stat.mode & 0o222) !== 0 || !names.some(name => relativePath.startsWith(`${name}/`))) reject();
-      for (const name of names) if (relativePath === `${name}/SKILL.md`) found.add(name);
+  const nameSet = new Set(names);
+  const ancestorDirs = new Set<string>();
+  for (const name of names) {
+    const segments = name.split("/");
+    for (let length = 1; length < segments.length; length += 1) {
+      ancestorDirs.add(segments.slice(0, length).join("/"));
     }
   }
-  await visit("");
+  const found = new Set<string>();
+  const reject = (): never => { throw new Error("runner_remote_codex_skills_invalid"); };
+  const limit = createConcurrencyLimiter(SKILLS_TREE_VERIFY_CONCURRENCY);
+  async function visit(relativePath: string, insideSkillName: string | null): Promise<void> {
+    const path = relativePath ? resolve(root, relativePath) : root;
+    const stat = await limit(() => lstat(path));
+    if (stat.isSymbolicLink()) return reject();
+    if (stat.isDirectory()) {
+      let nextSkillName = insideSkillName;
+      if (relativePath && insideSkillName === null) {
+        if (nameSet.has(relativePath)) {
+          nextSkillName = relativePath;
+        } else if (!ancestorDirs.has(relativePath)) {
+          return reject();
+        }
+      }
+      const entries = await limit(() => readdir(path));
+      const outcomes = await Promise.allSettled(
+        entries.map((entry) => visit(relativePath ? `${relativePath}/${entry}` : entry, nextSkillName)),
+      );
+      for (const outcome of outcomes) {
+        if (outcome.status === "rejected") throw outcome.reason;
+      }
+    } else {
+      if (!stat.isFile() || (stat.mode & 0o222) !== 0 || insideSkillName === null) return reject();
+      if (relativePath === `${insideSkillName}/SKILL.md`) found.add(insideSkillName);
+    }
+  }
+  await visit("", null);
   if (found.size !== names.length) reject();
 }
 
@@ -100,6 +179,10 @@ fs.chmodSync(skills, 0o700);
 
 const prepareRemoteCodexRecoveryHome = `${validateRemoteCodexHome}
 if (process.argv[3] === "remove-auth") fs.rmSync(path.join(current, "auth.json"), { force: true });
+const skills = path.join(current, "skills");
+const skillsStat = fs.lstatSync(skills, { throwIfNoEntry: false });
+if (skillsStat && (skillsStat.isSymbolicLink() || !skillsStat.isDirectory())) throw Error("unsafe_skills_root");
+process.stdout.write(skillsStat ? "skills_present\\n" : "skills_absent\\n");
 `;
 
 export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise<void> {
@@ -142,8 +225,40 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
     });
     if (validated.exitCode !== 0 || validated.timedOut) throw new Error("runner_remote_codex_credentials_path_invalid");
     await materializeLaunchState();
+    const localSkillsPath = resolve(input.root, "codex-home", "skills");
+    if (validated.stdout.trim() === "skills_absent") {
+      if (!existsSync(localSkillsPath) && input.runtimeContext && input.runtimeContext.source.skills.length > 0) {
+        await materializeNativeRuntimeSkills(input.runtimeContext.source, localSkillsPath);
+      }
+      if (existsSync(localSkillsPath)) {
+        if (input.runtimeContext) {
+          await measure("stage.asset.codex_skills.verify", () =>
+            assertSelectedSkillsTree(
+              localSkillsPath,
+              input.runtimeContext!.source.skills.map(skill => skill.runtimeName),
+            ),
+          );
+        }
+        await measure("stage.asset.codex_skills", async () => {
+          const cleared = await input.runner.execute({
+            command: "node",
+            args: ["-e", clearRemoteCodexSkills, home.targetPath!, input.isolatedCodexSkills!.workspaceRoot],
+            bypassSession: true,
+            timeoutMs: 10_000,
+          });
+          if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+          await input.stageDirectory({
+            sourcePath: localSkillsPath,
+            targetPath: posix.join(home.targetPath!, "skills"),
+            mode: 0o555,
+          });
+        });
+      }
+    }
     return;
   }
+  const allowConcurrent =
+    input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true;
   const stageRuntimeContext = async () => {
     const context = input.runtimeContext;
     if (!context) return;
@@ -153,12 +268,26 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
         targetPath: context.target.instructions.bundle.rootPath,
         mode: 0o555,
       });
-      for (let index = 0; index < context.source.skills.length; index += 1) {
-        await input.stageDirectory({
-          sourcePath: context.source.skills[index]!.bundle.rootPath,
-          targetPath: context.target.skills[index]!.bundle.rootPath,
-          mode: 0o555,
-        });
+      if (allowConcurrent) {
+        await runWithConcurrency(
+          context.source.skills,
+          RUNTIME_CONTEXT_STAGE_CONCURRENCY,
+          async (skill, index) => {
+            await input.stageDirectory({
+              sourcePath: skill.bundle.rootPath,
+              targetPath: context.target.skills[index]!.bundle.rootPath,
+              mode: 0o555,
+            });
+          },
+        );
+      } else {
+        for (let index = 0; index < context.source.skills.length; index += 1) {
+          await input.stageDirectory({
+            sourcePath: context.source.skills[index]!.bundle.rootPath,
+            targetPath: context.target.skills[index]!.bundle.rootPath,
+            mode: 0o555,
+          });
+        }
       }
       await input.stageFile({
         sourcePath: resolve(input.root, "runtime-context.json"),
@@ -167,35 +296,71 @@ export async function stageRemoteLaunchAssets(input: LaunchAssetsInput): Promise
       });
     });
   };
-  const stageCodexSkills = async () => {
-    if (!input.isolatedCodexSkills) return;
+  const codexSkillsContext = (() => {
+    if (!input.isolatedCodexSkills) return null;
     const directory = input.persistenceDirectories.find(entry => entry.name === "codex-home" && entry.location === "filesystem");
     if (!directory?.targetPath) throw new Error("runner_harness_state_mismatch: bootstrap_target_unavailable");
-    const sourcePath = resolve(input.root, "codex-home", "skills");
+    return {
+      targetPath: directory.targetPath,
+      sourcePath: resolve(input.root, "codex-home", "skills"),
+      workspaceRoot: input.isolatedCodexSkills.workspaceRoot,
+    };
+  })();
+  const verifyCodexSkills = async () => {
+    if (!codexSkillsContext) return;
     await measure("stage.asset.codex_skills.verify", () =>
-      assertSelectedSkillsTree(sourcePath, input.runtimeContext?.source.skills.map(skill => skill.runtimeName) ?? []));
-    await measure("stage.asset.codex_skills", async () => {
-      const cleared = await input.runner.execute({
-        command: "node",
-        args: ["-e", clearRemoteCodexSkills, directory.targetPath!, input.isolatedCodexSkills!.workspaceRoot],
-        bypassSession: true,
-        timeoutMs: 10_000,
-      });
-      if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
-      // Match prepareIsolatedCodexHome: the discovery root is private/writable
-      // for Codex's own built-ins; each selected package remains sealed.
-      await input.stageDirectory({ sourcePath, targetPath: posix.join(directory.targetPath!, "skills"), mode: 0o700 });
+      assertSelectedSkillsTree(
+        codexSkillsContext.sourcePath,
+        input.runtimeContext?.source.skills.map(skill => skill.runtimeName) ?? [],
+      ));
+  };
+  const clearCodexSkills = async () => {
+    if (!codexSkillsContext) return;
+    const cleared = await input.runner.execute({
+      command: "node",
+      args: ["-e", clearRemoteCodexSkills, codexSkillsContext.targetPath, codexSkillsContext.workspaceRoot],
+      bypassSession: true,
+      timeoutMs: 10_000,
+    });
+    if (cleared.exitCode !== 0 || cleared.timedOut) throw new Error("runner_remote_codex_skills_reset_failed");
+  };
+  const uploadCodexSkills = async () => {
+    if (!codexSkillsContext) return;
+    // Match prepareIsolatedCodexHome: the discovery root is private/writable
+    // for Codex's own built-ins; each selected package remains sealed.
+    await input.stageDirectory({
+      sourcePath: codexSkillsContext.sourcePath,
+      targetPath: posix.join(codexSkillsContext.targetPath, "skills"),
+      mode: 0o700,
     });
   };
-  // Resolve the owned home and remove obsolete assignments before any launch
-  // file can be written through a retained, redirected path.
-  await stageCodexSkills();
-  if (input.transport === "sandbox" && input.runner.allowConcurrentSyncOperations === true) {
-    const outcomes = await Promise.allSettled([materializeLaunchState(), stageRuntimeContext()]);
+  await verifyCodexSkills();
+  if (allowConcurrent) {
+    const stageCodexHome = async () => {
+      if (!codexSkillsContext) {
+        await materializeLaunchState();
+        return;
+      }
+      await clearCodexSkills();
+      const nestedOutcomes = await Promise.allSettled([
+        materializeLaunchState(),
+        measure("stage.asset.codex_skills", () => uploadCodexSkills()),
+      ]);
+      for (const outcome of nestedOutcomes) {
+        if (outcome.status === "rejected") throw outcome.reason;
+      }
+    };
+    const outcomes = await Promise.allSettled([stageCodexHome(), stageRuntimeContext()]);
     for (const outcome of outcomes) {
       if (outcome.status === "rejected") throw outcome.reason;
     }
   } else {
+    if (codexSkillsContext) {
+      await measure("stage.asset.codex_skills", async () => {
+        await clearCodexSkills();
+        await uploadCodexSkills();
+      });
+    }
     await materializeLaunchState();
     await stageRuntimeContext();
   }

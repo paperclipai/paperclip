@@ -312,9 +312,23 @@ async function executeWantedChunks(
   ordered: readonly Wanted[],
   options: { signal?: AbortSignal; background?: boolean },
 ) {
-  for (let start = 0; start < ordered.length; start += ISSUE_CHAT_BOOTSTRAP_MAX_IDS) {
+  let remaining = [...ordered];
+  let chunkIndex = 0;
+  while (remaining.length > 0) {
     if (options.signal?.aborted) return;
-    const chunk = ordered.slice(start, start + ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
+    if (chunkIndex > 0) {
+      const now = Date.now();
+      remaining = remaining.filter(({ refs }) => {
+        if (refs.some((ref) => currentEntry(queryClient, ref, now))) return false;
+        if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) return false;
+        if (options.background && preloadedInBackgroundRecently(queryClient, refs, now)) return false;
+        return true;
+      });
+      if (remaining.length === 0) return;
+    }
+    const chunk = remaining.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
+    remaining = remaining.slice(chunk.length);
+    chunkIndex += 1;
     if (options.background) rememberBackgroundPreload(queryClient, chunk.flatMap((target) => target.refs), Date.now());
     await startChunk(queryClient, companyId, chunk, { background: options.background });
     // A failed or partial answer leaves those tasks cold: the next preload may retry them.

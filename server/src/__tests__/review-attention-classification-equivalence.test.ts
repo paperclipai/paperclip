@@ -4,11 +4,14 @@ import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   approvals,
   authUsers,
   budgetIncidents,
   budgetPolicies,
+  chatConversations,
+  chatEndpoints,
   companies,
   companyMemberships,
   createDb,
@@ -19,9 +22,12 @@ import {
   heartbeatRuns,
   inboxDismissals,
   issueComments,
+  issueRelations,
   issueThreadInteractions,
   issues,
   projects,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import type { AttentionFeed, AttentionSummary, AttentionTaskIndex, Issue } from "@paperclipai/shared";
 import {
@@ -301,11 +307,12 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       projectId: inactiveProjectId,
     })));
 
-    // Project-owner escalated review + archived review + future-snoozed review + expired-snoozed review.
+    // Project-owner escalated review + archived review + future-snoozed review + expired-snoozed review + idle Slack review.
     const projectReviewId = randomUUID();
     const archivedReviewId = randomUUID();
     const snoozedReviewId = randomUUID();
     const expiredSnoozeReviewId = randomUUID();
+    const idleSlackReviewId = randomUUID();
     const openRunIssueId = randomUUID();
     const doneRunIssues = Array.from({ length: 50 }, (_, idx) => ({
       id: randomUUID(),
@@ -369,8 +376,39 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
         priority: "medium",
         assigneeAgentId: workerId,
       },
+      {
+        id: idleSlackReviewId,
+        companyId,
+        issueNumber: 15,
+        identifier: "SRO-15",
+        title: "Idle waiting Slack review",
+        status: "in_review",
+        priority: "medium",
+        assigneeAgentId: workerId,
+      },
       ...doneRunIssues,
     ]);
+
+    // Idle waiting Slack conversation bound to `workerId` must be excluded from
+    // both /attention/summary and /attention via `loadIdleExternalChatIssueIds`.
+    const slackAppId = randomUUID();
+    const slackConnId = randomUUID();
+    const slackEpId = randomUUID();
+    await db.insert(toolApplications).values({
+      id: slackAppId, companyId, name: "Slack", type: "chat",
+    });
+    await db.insert(toolConnections).values({
+      id: slackConnId, companyId, applicationId: slackAppId, name: "Slack",
+      uid: slackConnId, transport: "chat_sdk", connectionPurpose: "channel", enabled: true, status: "active",
+    });
+    await db.insert(chatEndpoints).values({
+      id: slackEpId, companyId, connectionId: slackConnId, provider: "slack",
+      publicId: slackEpId, assignedAgentId: workerId, status: "active", providerAccountId: "slack-sro",
+    });
+    await db.insert(chatConversations).values({
+      companyId, endpointId: slackEpId, issueId: idleSlackReviewId,
+      externalConversationId: "C-SRO", externalThreadId: "T-SRO", externalLabel: "SRO Slack", state: "waiting",
+    });
 
     // Active question on depth-4 leaf + historical answered question (must be filtered in SQL).
     const activeQuestionId = randomUUID();
@@ -641,6 +679,22 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       assertReadOnly("summary", afterSummary.transactions - beforeSummary.transactions, afterSummary.waits - beforeSummary.waits, summaryLog);
       assertReadOnly("taskIndex", afterTasks.transactions - beforeTasks.transactions, afterTasks.waits - beforeTasks.waits, tasksLog);
 
+      const assertServerTiming = (label: string, headerValue: unknown, expectedPhases: string[]) => {
+        const header = String(headerValue ?? "");
+        expect(header, `${label} Server-Timing header`).toContain("paperclip_attention;dur=");
+        for (const phase of expectedPhases) {
+          expect(header, `${label} Server-Timing phase ${phase}`).toContain(`attention_${phase};dur=`);
+        }
+        expect(header, `${label} Server-Timing omits companyId`).not.toContain(companyId);
+        expect(header, `${label} Server-Timing omits viewerId`).not.toContain(viewerId);
+      };
+      assertServerTiming("summary", summaryRes.headers["server-timing"], [
+        "bootstrap", "sources", "lane_idle_chat", "lane_reviews", "audience", "enrichment",
+      ]);
+      assertServerTiming("taskIndex", tasksRes.headers["server-timing"], [
+        "bootstrap", "sources", "audience", "enrichment",
+      ]);
+
       // Neither /attention/summary nor /attention/tasks should materialize queues or retention rows.
       const queuesAfterSummary = await db.select().from(decisionQueues).where(eq(decisionQueues.companyId, companyId));
       expect(queuesAfterSummary).toEqual([]);
@@ -652,6 +706,48 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       const summary = summaryRes.body as AttentionSummary;
       const taskIndex = tasksRes.body as AttentionTaskIndex;
       const feed = feedRes.body as AttentionFeed;
+
+      // Once initial queues/retention exist, a steady-state mine feed read must
+      // perform zero write or FOR UPDATE lock statements (only budgetService's
+      // read-only accounting snapshot when open budget incidents exist), while
+      // preserving deferred presentation fields (project context) and emitting
+      // Server-Timing.
+      const firstMineRes = await request(meteredApp).get(`/api/companies/${companyId}/attention?all=true&view=mine`).expect(200);
+      resetPeak();
+      meter.startLog();
+      const beforeSteadyFeed = meter.read();
+      const steadyFeedRes = await request(meteredApp).get(`/api/companies/${companyId}/attention?all=true&view=mine`).expect(200);
+      const afterSteadyFeed = meter.read();
+      const steadyFeedLog = meter.stopLog();
+      const steadyWrites = steadyFeedLog.filter((entry) =>
+        /^\s*(insert|update|delete)\b/i.test(entry.sql) || /\bfor\s+update\b/i.test(entry.sql),
+      );
+      expect(steadyWrites, "steady feed_mine write/lock statements").toEqual([]);
+      expect(afterSteadyFeed.transactions - beforeSteadyFeed.transactions, "steady feed_mine read-only accounting snapshot").toBeLessThanOrEqual(1);
+      assertServerTiming("steady feed_mine", steadyFeedRes.headers["server-timing"], [
+        "bootstrap", "sources", "audience", "enrichment", "presentation", "receipts",
+      ]);
+      expect({ ...(steadyFeedRes.body as AttentionFeed), generatedAt: null }).toEqual({
+        ...(firstMineRes.body as AttentionFeed),
+        generatedAt: null,
+      });
+      expect((steadyFeedRes.body as AttentionFeed).items.find((item) => item.subject.id === projectReviewId)?.project?.name)
+        .toBe("Active Owner Project");
+
+      // On the 640-task fixture company (zero open budget incidents), steady-state
+      // feed_mine executes zero transactions and zero write/lock statements.
+      await request(meteredApp).get(`/api/companies/${fixture.companyId}/attention?all=true&view=mine`).expect(200);
+      meter.startLog();
+      const beforeFixtureSteadyFeed = meter.read();
+      await request(meteredApp).get(`/api/companies/${fixture.companyId}/attention?all=true&view=mine`).expect(200);
+      const afterFixtureSteadyFeed = meter.read();
+      const fixtureSteadyFeedLog = meter.stopLog();
+      assertReadOnly(
+        "fixture steady feed_mine",
+        afterFixtureSteadyFeed.transactions - beforeFixtureSteadyFeed.transactions,
+        afterFixtureSteadyFeed.waits - beforeFixtureSteadyFeed.waits,
+        fixtureSteadyFeedLog,
+      );
 
       expect(summary.totalCount).toBe(feed.totalCount);
       expect(summary.deskBadgeCount).toBe(feed.deskBadgeCount);
@@ -674,6 +770,7 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
       expect(feedSubjectIds.has(historicalQuestionId)).toBe(false);
       expect(feedSubjectIds.has(archivedReviewId)).toBe(false);
       expect(feedSubjectIds.has(snoozedReviewId)).toBe(false);
+      expect(feedSubjectIds.has(idleSlackReviewId)).toBe(false);
       expect(feedSubjectIds.has(expiredSnoozeReviewId)).toBe(true);
       expect(feedSubjectIds.has(projectReviewId)).toBe(true);
       expect(feedSubjectIds.has(openRunId)).toBe(true);
@@ -697,6 +794,120 @@ describeEmbeddedPostgres("review attention through the routes: indexed classific
         reason: "budget_owner",
         alsoInCompany: true,
       });
+
+      // Equal-priority, equal-updatedAt blocked tasks sharing a terminal blocker
+      // must break ties using `issueLatestLogAtExpr` rules: local inbox actions
+      // and automatic read-projection recovery cleanup must NOT shift the winner,
+      // while a real task activity entry MUST shift it.
+      const terminalBlockerId = randomUUID();
+      const [lowerBlockedId, higherBlockedId] = [randomUUID(), randomUUID()].sort();
+      const tiedUpdatedAt = new Date(now - 60 * 60_000);
+      await db.insert(issues).values([
+        {
+          id: terminalBlockerId,
+          companyId,
+          issueNumber: 901,
+          identifier: "SRO-901",
+          title: "Unassigned terminal blocker",
+          status: "backlog",
+          priority: "high",
+          originKind: "manual",
+          createdByUserId: viewerId,
+          createdAt: tiedUpdatedAt,
+          updatedAt: tiedUpdatedAt,
+        },
+        {
+          id: lowerBlockedId!,
+          companyId,
+          issueNumber: 902,
+          identifier: "SRO-902",
+          title: "Tied blocked task A",
+          status: "blocked",
+          priority: "high",
+          originKind: "manual",
+          createdByUserId: viewerId,
+          assigneeAgentId: workerId,
+          createdAt: tiedUpdatedAt,
+          updatedAt: tiedUpdatedAt,
+        },
+        {
+          id: higherBlockedId!,
+          companyId,
+          issueNumber: 903,
+          identifier: "SRO-903",
+          title: "Tied blocked task B",
+          status: "blocked",
+          priority: "high",
+          originKind: "manual",
+          createdByUserId: viewerId,
+          assigneeAgentId: workerId,
+          createdAt: tiedUpdatedAt,
+          updatedAt: tiedUpdatedAt,
+        },
+      ]);
+      await db.insert(issueRelations).values([
+        { companyId, issueId: terminalBlockerId, relatedIssueId: lowerBlockedId!, type: "blocks" },
+        { companyId, issueId: terminalBlockerId, relatedIssueId: higherBlockedId!, type: "blocks" },
+      ]);
+      await db.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "user",
+          actorId: viewerId,
+          action: "issue.read_marked",
+          entityType: "issue",
+          entityId: lowerBlockedId!,
+          details: {},
+          createdAt: new Date(tiedUpdatedAt.getTime() + 10 * 60_000),
+        },
+        {
+          companyId,
+          actorType: "user",
+          actorId: viewerId,
+          action: "issue.inbox_archived",
+          entityType: "issue",
+          entityId: lowerBlockedId!,
+          details: {},
+          createdAt: new Date(tiedUpdatedAt.getTime() + 11 * 60_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "issue.recovery_action_resolved",
+          entityType: "issue",
+          entityId: lowerBlockedId!,
+          details: { source: "source_revalidation", trigger: "read_projection" },
+          createdAt: new Date(tiedUpdatedAt.getTime() + 12 * 60_000),
+        },
+      ]);
+
+      const feedWithIgnoredActivity = (await request(meteredApp)
+        .get(`/api/companies/${companyId}/attention?all=true`)
+        .expect(200)).body as AttentionFeed;
+      const blockerCardBefore = feedWithIgnoredActivity.items.find(
+        (item) => item.sourceKind === "blocker_attention" && item.subject.id === terminalBlockerId,
+      );
+      expect(blockerCardBefore?.relatedIssue?.id).toBe(higherBlockedId);
+
+      // A genuine task activity entry on `lowerBlockedId` overrides the id tie-break.
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "user",
+        actorId: viewerId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: lowerBlockedId!,
+        details: { field: "description" },
+        createdAt: new Date(tiedUpdatedAt.getTime() + 13 * 60_000),
+      });
+      const feedWithRealActivity = (await request(meteredApp)
+        .get(`/api/companies/${companyId}/attention?all=true`)
+        .expect(200)).body as AttentionFeed;
+      const blockerCardAfter = feedWithRealActivity.items.find(
+        (item) => item.sourceKind === "blocker_attention" && item.subject.id === terminalBlockerId,
+      );
+      expect(blockerCardAfter?.relatedIssue?.id).toBe(lowerBlockedId);
     } finally {
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });

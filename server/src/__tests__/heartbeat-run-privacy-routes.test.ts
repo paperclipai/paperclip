@@ -28,7 +28,23 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { errorHandler } from "../middleware/index.js";
+
+// Lets one test mark a run as having used Google Workspace; every other
+// lookup is the real one.
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { authorizationService } from "../services/authorization.js";
@@ -246,7 +262,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     return app;
   }
 
-  function createBoardApp(companyId: string, userId: string) {
+  function createBoardApp(companyId: string, userId: string, actorOverrides: Partial<Express.Request["actor"]> = {}) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -256,6 +272,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         companyIds: [companyId],
         source: "session",
         isInstanceAdmin: false,
+        ...actorOverrides,
       };
       next();
     });
@@ -289,7 +306,10 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
 
   it.each(["local_file", "s3_segments"])("returns 404 for private %s run content and metadata-only list stubs", async (logStore) => {
     const fixture = await seedFixture();
-    await db.update(heartbeatRuns).set({ logStore }).where(eq(heartbeatRuns.id, fixture.privateRunId));
+    await db.update(heartbeatRuns).set({
+      logStore,
+      contextSnapshot: { issueId: fixture.issueId, title: "Confidential email triage", source: "routine.dispatch" },
+    }).where(eq(heartbeatRuns.id, fixture.privateRunId));
     const app = createApp(fixture.companyId, fixture.otherAgentId);
 
     for (const path of [
@@ -325,6 +345,12 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const summarizedStub = summarizedHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
     expect(summarizedStub).toMatchObject({ redacted: true, durationMs: 60_000, costUsd: 0.42 });
     expect(summarizedStub.usageJson).toMatchObject({ inputTokens: 11, outputTokens: 7 });
+    expect(summarizedStub).not.toHaveProperty("triggeredByRoutine");
+
+    const readableHistory = await request(createApp(fixture.companyId, fixture.grantedAgentId))
+      .get(`/api/companies/${fixture.companyId}/heartbeat-runs?summary=true`).expect(200);
+    const readableRun = readableHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+    expect(readableRun).toMatchObject({ issueId: fixture.issueId, triggeredByRoutine: true });
 
     const live = await request(app).get(`/api/companies/${fixture.companyId}/live-runs`);
     expect(live.status).toBe(200);
@@ -385,6 +411,35 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     }
     await request(createApp(fixture.companyId, fixture.otherAgentId)).get(reference).expect(404);
     await request(createApp(randomUUID(), fixture.otherAgentId)).get(reference).expect(404);
+  });
+
+  it("gives a Paperclip support session only metadata for a run that used Google Workspace", async () => {
+    const fixture = await seedFixture();
+    googleRunIds.add(fixture.privateRunId);
+    try {
+      const support = createBoardApp(fixture.companyId, fixture.ownerUserId, { source: "cloud_tenant", supportSession: true });
+      const owner = createBoardApp(fixture.companyId, fixture.ownerUserId, { source: "cloud_tenant" });
+      for (const path of [
+        `/api/heartbeat-runs/${fixture.privateRunId}`,
+        `/api/heartbeat-runs/${fixture.privateRunId}/events`,
+        `/api/heartbeat-runs/${fixture.privateRunId}/log`,
+      ]) {
+        const response = await request(support).get(path);
+        expect(response.status, path).toBe(403);
+        expect(response.body.code, path).toBe("support_session_google_data_restricted");
+      }
+      const supportHistory = await request(support).get(`/api/companies/${fixture.companyId}/heartbeat-runs`).expect(200);
+      const stub = supportHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+      expect(stub).toMatchObject({ redacted: true });
+      expect(stub).not.toHaveProperty("resultJson");
+      expect(JSON.stringify(stub)).not.toContain("Read the confidential email");
+      const ownerHistory = await request(owner).get(`/api/companies/${fixture.companyId}/heartbeat-runs`).expect(200);
+      const full = ownerHistory.body.find((run: { id: string }) => run.id === fixture.privateRunId);
+      expect(full.resultJson.summary).toBe("Read the confidential email");
+      expect((await request(owner).get(`/api/heartbeat-runs/${fixture.privateRunId}`)).status).toBe(200);
+    } finally {
+      googleRunIds.clear();
+    }
   });
 
   it("returns full private-run content to the owner and an explicitly granted agent", async () => {
@@ -547,6 +602,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       .post(`/api/heartbeat-runs/${fixture.privateRunId}/cancel`).send({});
     expect(stopped.status).toBe(200);
     expect(stopped.body.status).toBe("cancelled");
+    expect(stopped.body.resultJson?.executionCancellation).toMatchObject({
+      state: "acknowledged",
+      proof: "cancelled_before_start",
+      acknowledgedAt: expect.any(String),
+    });
     expect((await db.select().from(issues).where(eq(issues.id, fixture.issueId)))[0])
       .toMatchObject({ status: "todo", executionRunId: null });
     const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, fixture.companyId));
@@ -554,6 +614,53 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(activity.find((row) => row.action === "issue.updated")).toMatchObject({ actorType: "user",
       actorId: fixture.ownerUserId, entityId: fixture.issueId, details: expect.objectContaining({ status: "todo",
         previousStatus: "in_progress", reason: "stopped_while_waiting" }) });
+
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "scheduled_retry",
+      runtimeMode: "legacy", startedAt: null, finishedAt: null, resultJson: null,
+      contextSnapshot: { issueId: fixture.issueId },
+    }).returning();
+    const stoppedRetry = await request(createBoardApp(fixture.companyId, fixture.ownerUserId))
+      .post(`/api/heartbeat-runs/${retryRun!.id}/cancel`).send({});
+    expect(stoppedRetry.status).toBe(200);
+    expect(stoppedRetry.body.status).toBe("cancelled");
+    expect(stoppedRetry.body.resultJson?.executionCancellation).toMatchObject({
+      state: "acknowledged",
+      proof: "cancelled_before_start",
+      acknowledgedAt: expect.any(String),
+    });
+
+    const [racedRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.ownerAgentId, status: "queued",
+      runtimeMode: "legacy", startedAt: null, finishedAt: null, resultJson: null,
+      contextSnapshot: { issueId: fixture.issueId },
+    }).returning();
+    let txCalls = 0;
+    const racingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof db.transaction>) => {
+            txCalls += 1;
+            if (txCalls === 3) {
+              await target.update(heartbeatRuns)
+                .set({ status: "running", startedAt: new Date() })
+                .where(eq(heartbeatRuns.id, racedRun!.id));
+            }
+            return target.transaction(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const racedResult = await heartbeatService(racingDb).cancelRun(racedRun!.id, "Cancelled by a user", {
+      resultJson: { cancelledByActorType: "user", cancelledByUserId: fixture.ownerUserId },
+    });
+    expect(racedResult?.status).toBe("running");
+    const [persistedRaced] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, racedRun!.id));
+    expect(persistedRaced?.status).toBe("running");
+    expect((persistedRaced?.resultJson as Record<string, any>)?.executionCancellation?.state).toBe("requested");
+    expect((persistedRaced?.resultJson as Record<string, any>)?.executionCancellation?.proof).not.toBe("cancelled_before_start");
   });
 
   it("conceals private runs from unauthorized cancellation and watchdog mutations", async () => {

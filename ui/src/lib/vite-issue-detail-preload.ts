@@ -1,5 +1,10 @@
 import type { Plugin } from "vite";
-import { EARLY_CHAT_BOOTSTRAP_GLOBAL, TASK_COLLECTION_PAINTED_EVENT } from "./issue-detail-preload-events";
+import {
+  EARLY_CHAT_BOOTSTRAP_GLOBAL,
+  EARLY_MINE_BOOTSTRAP_GLOBAL,
+  TASK_COLLECTION_PAINTED_EVENT,
+} from "./issue-detail-preload-events";
+import { ORGANIZATION_SCOPED_PARAMS, TASK_VIEW_PARAM } from "./task-views";
 
 export function preloadIssueDetail(): Plugin {
   return {
@@ -12,6 +17,12 @@ export function preloadIssueDetail(): Plugin {
       if (!issueDetail) return [];
       const agentChat = Object.values(bundle ?? {}).find((chunk) =>
         chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/AgentChat.tsx")),
+      );
+      const issuesCollection = Object.values(bundle ?? {}).find((chunk) =>
+        chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/Issues.tsx")),
+      );
+      const inboxCollection = Object.values(bundle ?? {}).find((chunk) =>
+        chunk.type === "chunk" && chunk.moduleIds.some((id) => id.endsWith("/src/pages/Inbox.tsx")),
       );
       const chunks = new Map(Object.values(bundle ?? {}).filter(chunk => chunk.type === "chunk").map(chunk => [chunk.fileName, chunk]));
       const collectDependencies = (rootFileName: string) => {
@@ -28,6 +39,8 @@ export function preloadIssueDetail(): Plugin {
       const chatDependencies = agentChat
         ? [...new Set([...collectDependencies(agentChat.fileName), ...issueDependencies])]
         : issueDependencies;
+      const issuesCollectionDependencies = issuesCollection ? collectDependencies(issuesCollection.fileName) : [];
+      const inboxCollectionDependencies = inboxCollection ? collectDependencies(inboxCollection.fileName) : [];
       return [{
         tag: "script",
         injectTo: "head-prepend",
@@ -37,6 +50,37 @@ export function preloadIssueDetail(): Plugin {
             const route = parts.length === 3 ? parts[1] : parts.length === 2 ? parts[0] : null;
             if (route === "chats") return "chats";
             if (route === "issues" && !["all", "active", "backlog", "done", "recent"].includes(parts[parts.length - 1])) return "issues";
+            return null;
+          };
+          const collectionRoute = pathname => {
+            const parts = pathname.split("/").filter(Boolean);
+            const second = parts.length >= 2 ? parts[1] : null;
+            const first = parts[0] ?? null;
+            if (first === "inbox" || second === "inbox") return "inbox";
+            if ((parts.length === 1 && (first === "issues" || first === "tasks")) || (parts.length === 2 && (second === "issues" || second === "tasks"))) return "issues_collection";
+            if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
+            return null;
+          };
+          const orgScopedParams = ${JSON.stringify(ORGANIZATION_SCOPED_PARAMS)};
+          const minePrefix = (pathname, search) => {
+            const parts = pathname.split("/").filter(Boolean);
+            if (parts.length < 2) return null;
+            const prefix = parts[0];
+            const second = parts[1];
+            if (second === "inbox") {
+              return parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
+            }
+            if (parts.length === 2 && (second === "issues" || second === "tasks")) {
+              try {
+                const params = new URLSearchParams(search || "");
+                const view = params.get(${JSON.stringify(TASK_VIEW_PARAM)});
+                if (view === "mine" || view === "inbox") return prefix;
+                if (view !== null) return null;
+                return orgScopedParams.some(param => (params.get(param) ?? "").length > 0) ? null : prefix;
+              } catch {
+                return null;
+              }
+            }
             return null;
           };
           const append = href => {
@@ -74,6 +118,33 @@ export function preloadIssueDetail(): Plugin {
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
+            }
+          } else {
+            const currentCollection = collectionRoute(location.pathname);
+            if (currentCollection === "inbox") {
+              for (const href of ${JSON.stringify(inboxCollectionDependencies)}) append(href);
+            } else if (currentCollection === "issues_collection") {
+              for (const href of ${JSON.stringify(issuesCollectionDependencies)}) append(href);
+            }
+            const prefix = minePrefix(location.pathname, location.search);
+            if (prefix) {
+              // A hard load of Mine starts the snapshot fetch in parallel with
+              // downloading and evaluating the app's JavaScript.
+              try {
+                const decodedPrefix = decodeURIComponent(prefix);
+                if (decodedPrefix && !decodedPrefix.includes("/")) {
+                  window[${JSON.stringify(EARLY_MINE_BOOTSTRAP_GLOBAL)}] = {
+                    prefix: decodedPrefix.toUpperCase(),
+                    startedAt: Date.now(),
+                    promise: fetch("/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/inbox/mine", {
+                      credentials: "include",
+                      headers: { Accept: "application/json" },
+                    })
+                      .then(response => response.ok ? response.json() : null)
+                      .catch(() => null),
+                  };
+                }
+              } catch {}
             }
           }
           window.addEventListener(${JSON.stringify(TASK_COLLECTION_PAINTED_EVENT)}, () => preload(true), { once: true });

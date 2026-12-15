@@ -23,6 +23,14 @@ export interface InvalidationBatcher {
   schedule: (filters: InvalidateQueryFilters, options?: InvalidateOptions) => Promise<void>;
   /** Flush any buffered invalidations immediately (e.g. before teardown). */
   flush: () => Promise<void>;
+  /**
+   * Record a fresh baseline time for spaced lanes (for example right after an
+   * initial boot load) so the first live event does not trigger an immediate
+   * duplicate refetch wave on top of data that just loaded.
+   */
+  markBaseline?: (at?: number) => void;
+  /** Drop queued entries and cancel any armed timer without disturbing in-flight flushes. */
+  clearPending?: () => void;
   dispose: () => void;
 }
 
@@ -75,6 +83,24 @@ function mergeInvalidateOptions(
  * lane flushes at most once per interval instead of on every batch.
  */
 export const AMBIENT_INVALIDATION_SPACING_MS = 10_000;
+
+/**
+ * Minimum time between two off-surface ambient refreshes of the sidebar
+ * attention summary (`GET /attention/summary`) triggered by background run or
+ * company events while the user is not viewing `/decisions` or
+ * `/issues?view=needs_attention`. On-surface views, the current user's own
+ * attention mutations, and permission/audience resets remain immediate.
+ */
+export const OFF_SURFACE_ATTENTION_SPACING_MS = 45_000;
+
+/**
+ * Minimum time between two calm background refreshes of `GET /inbox/mine` when
+ * an untracked company event omits enough detail (e.g. stripped authenticated
+ * activity payloads on non-toast-classified actions) to prove non-relevance.
+ * Events affecting tracked Mine tasks, subtasks, or the current user continue
+ * to refresh on the regular ambient lane.
+ */
+export const CALM_INBOX_MINE_SPACING_MS = 60_000;
 
 export function createInvalidationBatcher(
   queryClient: Pick<QueryClient, "invalidateQueries">,
@@ -175,20 +201,32 @@ export function createInvalidationBatcher(
     return windowDeferred.promise;
   };
 
-  const dispose = () => {
-    generation += 1;
-    inFlightFlushes = 0;
+  const markBaseline = (at: number = Date.now()) => {
+    if (minSpacingMs <= 0) return;
+    lastFlushAt = Math.max(lastFlushAt, at);
+    if (timer !== null && inFlightFlushes === 0 && pending.size > 0) {
+      armTimer();
+    }
+  };
+
+  const clearPending = () => {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
     pending.clear();
-    // Release any awaiters so they don't hang forever after teardown or tab hide.
+    // Release any awaiters so callers do not hang when a faster lane supersedes this entry.
     windowDeferred?.resolve();
     windowDeferred = null;
   };
 
-  return { schedule, flush, dispose };
+  const dispose = () => {
+    generation += 1;
+    inFlightFlushes = 0;
+    clearPending();
+  };
+
+  return { schedule, flush, markBaseline, clearPending, dispose };
 }
 
 let uniqueFilterCounter = 0;
@@ -319,25 +357,32 @@ export function createCoalescingQueryClient(
   });
 }
 
+export interface MultiLaneInvalidationBatcher<Lane extends string> extends InvalidationBatcher {
+  flushLane: (lane: Lane) => Promise<void>;
+  markBaseline: (at?: number) => void;
+}
+
 /**
- * Route invalidations to one of two batchers by query key. `isAmbient` selects
- * the slower lane (see `AMBIENT_INVALIDATION_SPACING_MS`). Every other filter,
- * including one without a query key, uses the fast lane.
+ * Route invalidations across named lanes (e.g. fast, ambient, calmAttention).
  */
-export function createLaneRoutingBatcher(
-  fast: InvalidationBatcher,
-  ambient: InvalidationBatcher,
-  isAmbient: (queryKey: readonly unknown[]) => boolean,
-): InvalidationBatcher {
+export function createMultiLaneBatcher<Lane extends string>(
+  lanes: Record<Lane, InvalidationBatcher>,
+  selectLane: (filters: InvalidateQueryFilters) => Lane,
+): MultiLaneInvalidationBatcher<Lane> {
+  const allLanes = Object.values(lanes) as InvalidationBatcher[];
   return {
-    schedule: (filters, options) =>
-      (filters.queryKey && isAmbient(filters.queryKey) ? ambient : fast).schedule(filters, options),
+    schedule: (filters, options) => lanes[selectLane(filters)].schedule(filters, options),
     flush: async () => {
-      await Promise.all([fast.flush(), ambient.flush()]);
+      await Promise.all(allLanes.map((lane) => lane.flush()));
+    },
+    flushLane: async (lane) => {
+      await lanes[lane].flush();
+    },
+    markBaseline: (at?: number) => {
+      for (const lane of allLanes) lane.markBaseline?.(at);
     },
     dispose: () => {
-      fast.dispose();
-      ambient.dispose();
+      for (const lane of allLanes) lane.dispose();
     },
   };
 }

@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { JourneyError } from "./product-journeys/types.js";
 import { sendChatMessage } from "./chat-flow.js";
 import { hireHandoffMentions } from "./product-journeys/hire-delegate-flow.js";
 import { sendHireHandoffMessage } from "./product-journeys/hire-delegate-composer.js";
@@ -38,8 +40,49 @@ for (const [review, mode] of [[false, "production"], [true, "streamlined"]] as c
     expect(await saved(page, key)).toEqual([{ id: "1", body: text }]);
   });
 }
+
+test("handoff waits for the composer when chat history takes more than five seconds to reveal", async ({ page }) => {
+  const key = "slow-history";
+  await open(page, key, "valid", "streamlined");
+  const composer = page.getByTestId("task-chat-composer-input");
+  await composer.evaluate(element => {
+    element.style.visibility = "hidden";
+    window.setTimeout(() => { element.style.visibility = ""; }, 6_000);
+  });
+  await expect(composer).toBeHidden();
+
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000, async () => {
+    expect(await saved(page, key)).toEqual([]);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("handoff preserves the journey deadline while waiting for the editor", async ({ page }, testInfo) => {
+  const key = "history-deadline";
+  await open(page, key);
+  await page.getByTestId("task-chat-composer-input").evaluate(element => {
+    element.style.visibility = "hidden";
+    window.setTimeout(() => { element.style.visibility = ""; }, 2_000);
+  });
+
+  let intentSaved = false;
+  const failure = await sendHireHandoffMessage(page, message(), references, Date.now() + 500, async () => {
+    intentSaved = true;
+  }).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ code: "journey_operation_failed", retainFailure: expect.any(Function) });
+  if (!(failure instanceof JourneyError)) throw failure;
+  const directory = testInfo.outputPath("private");
+  await failure.retainFailure!(directory);
+  expect(JSON.parse(await readFile(`${directory}/hire-handoff-failure.json`, "utf8"))).toEqual({
+    operation: "wait-for-editor", cause: "timeout",
+  });
+  expect(intentSaved).toBe(false);
+  expect(await saved(page, key)).toEqual([]);
+});
+
 for (const variant of ["wrong-agent", "duplicate", "missing-project"] as const) {
-  test(`normal mention controls reject ${variant} without sending`, async ({ page }) => {
+  test(`normal mention controls reject ${variant} without sending`, async ({ page }, testInfo) => {
     await open(page, variant, variant);
     let intentSaved = false;
     const send = sendHireHandoffMessage(page, message(), references, Date.now() + (variant === "missing-project" ? 5_000 : 10_000), async () => { intentSaved = true; });
@@ -47,7 +90,15 @@ for (const variant of ["wrong-agent", "duplicate", "missing-project"] as const) 
       code: variant === "wrong-agent" ? "hire_handoff_mention_mismatch" : "hire_handoff_mention_ambiguous",
     });
     else {
-      await expect(send).rejects.toThrow();
+      const error = await send.catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ outcome: "failed", code: "journey_operation_failed",
+        retainFailure: expect.any(Function) });
+      const directory = testInfo.outputPath("private");
+      if (!(error instanceof JourneyError)) throw error;
+      await error.retainFailure!(directory);
+      expect(JSON.parse(await readFile(`${directory}/hire-handoff-failure.json`, "utf8"))).toEqual({
+        operation: "select-project-mention", cause: "timeout",
+      });
       await expect(page.locator('a[data-mention-kind="agent"]')).toHaveCount(1);
       await expect(page.locator('a[data-mention-kind="project"]')).toHaveCount(0);
     }
@@ -74,7 +125,7 @@ test("page loss after intent persistence keeps the intent without replaying Send
   await expect(sendHireHandoffMessage(page, message(true), references, Date.now() + 10_000, async () => {
     intents.push("review");
     await page.close();
-  })).rejects.toThrow(/closed/);
+  })).rejects.toMatchObject({ code: "journey_operation_failed" });
   expect(intents).toEqual(["review"]);
   expect(await saved(page, "page-loss-after-intent")).toEqual([]);
 });
