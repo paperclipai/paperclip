@@ -374,6 +374,7 @@ import {
 } from "../attachment-types.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
+import { resolveResponsibleUserIdForAssignmentUpdate } from "../services/issue-responsible-user.js";
 import {
   getDefaultCloudTrialInferenceController,
   isCloudTrialWorkGateExecutableStatus,
@@ -11649,6 +11650,7 @@ export function issueRoutes(
             status: sourceIssueStatus,
             ...(repairedWorkspaceSettings ? { executionWorkspaceSettings: repairedWorkspaceSettings } : {}),
           };
+          let workflowControlledAssignment = false;
           if (!safeHandBack) {
             await assertInReviewReviewPath({
               existing: lockedIssue,
@@ -11675,6 +11677,9 @@ export function issueRoutes(
               commentBody: resolutionNote ?? null,
             });
             Object.assign(updateFields, transition.patch);
+            if (transition.workflowControlledAssignment) {
+              workflowControlledAssignment = true;
+            }
             if (transition.decision) {
               const decisionId = randomUUID();
               const nextExecutionState = updateFields.executionState;
@@ -11709,6 +11714,7 @@ export function issueRoutes(
             ...updateFields,
             actorAgentId: actor.agentId ?? null,
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
+            ...(workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
           };
           const updatedIssue =
             sourceIssueStatus === "done" || sourceIssueStatus === "cancelled"
@@ -16042,23 +16048,11 @@ export function issueRoutes(
       const parentAdjustedActivityDetails = parentAdjusted
         ? { parentId: plannedParentId ?? null, requestedParentId: parentAdjusted.requestedParent?.id ?? null, parentAdjusted }
         : {};
-    if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
-      const responsibleUserId = existing.responsibleUserId ?? (req.actor.type === "board"
-        ? req.actor.userId ?? null
-        : req.actor.onBehalfOfUserId ?? null);
-      if (!responsibleUserId) {
-        res.status(422).json({ error: "Private tasks require a responsible user" });
-        return;
-      }
-      const personalProject = await db.transaction((tx) =>
-        ensurePersonalPrivateProject(tx, existing.companyId, responsibleUserId));
-      updateFields.projectId = personalProject.id;
-    }
-    if (updateFields.projectId) {
-      const selectedProject = await projectsSvc.getById(updateFields.projectId as string);
+    const validateSelectedProject = async (projectId: string) => {
+      const selectedProject = await projectsSvc.getById(projectId);
       if (!selectedProject || selectedProject.companyId !== existing.companyId) {
         res.status(404).json({ error: "Project not found" });
-        return;
+        return false;
       }
       const projectDecision = await access.decide({
         actor: req.actor,
@@ -16067,6 +16061,12 @@ export function issueRoutes(
       });
       if (!projectDecision.allowed) {
         res.status(404).json({ error: "Project not found" });
+        return false;
+      }
+      return true;
+    };
+    if (updateFields.projectId) {
+      if (!(await validateSelectedProject(updateFields.projectId as string))) {
         return;
       }
     }
@@ -16694,6 +16694,36 @@ export function issueRoutes(
         updateFields.assigneeUserId === undefined
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
+      let expectedPersonalProjectResponsibleUserId: string | undefined;
+      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+        const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
+          previousAssigneeAgentId: existing.assigneeAgentId,
+          previousAssigneeUserId: existing.assigneeUserId,
+          nextAssigneeAgentId,
+          nextAssigneeUserId,
+          nextStatus,
+          previousResponsibleUserId: existing.responsibleUserId,
+          actorUserId: actor.actorType === "user" ? actor.actorId : null,
+          actorAgentId: actor.agentId ?? null,
+          conversationAgentId: existing.conversationAgentId,
+          originKind: existing.originKind,
+          workflowControlledAssignment: transition.workflowControlledAssignment === true,
+        });
+        const responsibleUserId = claimedResponsibleUserId ?? existing.responsibleUserId ?? (req.actor.type === "board"
+          ? req.actor.userId ?? null
+          : req.actor.onBehalfOfUserId ?? null);
+        if (!responsibleUserId) {
+          res.status(422).json({ error: "Private tasks require a responsible user" });
+          return;
+        }
+        const personalProject = await db.transaction((tx) =>
+          ensurePersonalPrivateProject(tx, existing.companyId, responsibleUserId));
+        updateFields.projectId = personalProject.id;
+        expectedPersonalProjectResponsibleUserId = responsibleUserId;
+        if (!(await validateSelectedProject(personalProject.id))) {
+          return;
+        }
+      }
       const assigneeWillChange =
         nextAssigneeAgentId !== existing.assigneeAgentId ||
         nextAssigneeUserId !== existing.assigneeUserId;
@@ -17076,6 +17106,10 @@ export function issueRoutes(
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
+        ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
+        ...(expectedPersonalProjectResponsibleUserId !== undefined
+          ? { expectedPersonalProjectResponsibleUserId }
+          : {}),
       };
       const shouldCollectCompletionPublication =
         actor.actorType === "user" &&
@@ -18711,13 +18745,22 @@ export function issueRoutes(
         generation: reopenedGeneration,
         finalIssueStatus: () => updated?.status,
       });
+      const actor = getActorInfo(req);
       try {
-        updated = await svc.checkout(
-          id,
-          req.body.agentId,
-          req.body.expectedStatuses,
-          checkoutRunId,
-        );
+        updated = actor.actorType === "user"
+          ? await svc.checkout(
+              id,
+              req.body.agentId,
+              req.body.expectedStatuses,
+              checkoutRunId,
+              { actorUserId: actor.actorId },
+            )
+          : await svc.checkout(
+              id,
+              req.body.agentId,
+              req.body.expectedStatuses,
+              checkoutRunId,
+            );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
           res.status(409).json({
@@ -18727,7 +18770,6 @@ export function issueRoutes(
         }
         throw error;
       }
-      const actor = getActorInfo(req);
       if (updated?.harnessKind === "skill_test") {
         await companySkillsSvc.markTestRunRunning(
           updated.companyId,
@@ -18735,6 +18777,8 @@ export function issueRoutes(
         );
       }
 
+      const checkoutResponsibleUserChange =
+        updated?.checkoutChanges?.responsibleUserId ?? null;
       await logActivity(db, {
         companyId: issue.companyId,
         actorType: actor.actorType,
@@ -18745,7 +18789,24 @@ export function issueRoutes(
         action: "issue.checked_out",
         entityType: "issue",
         entityId: issue.id,
-        details: { agentId: req.body.agentId, status: updated?.status, _previous: { status: issue.status } },
+        details: {
+          agentId: req.body.agentId,
+          status: updated?.status,
+          ...(checkoutResponsibleUserChange
+            ? {
+                responsibleUserId: checkoutResponsibleUserChange.to,
+                changes: {
+                  responsibleUserId: checkoutResponsibleUserChange,
+                },
+              }
+            : {}),
+          _previous: {
+            status: issue.status,
+            ...(checkoutResponsibleUserChange
+              ? { responsibleUserId: checkoutResponsibleUserChange.from }
+              : {}),
+          },
+        },
       });
 
       if (
@@ -18775,7 +18836,13 @@ export function issueRoutes(
           );
       }
 
-      res.json(updated ? stripIssueClaimTokenHash(updated) : updated);
+      const checkoutResponse = updated
+        ? (() => {
+            const { checkoutChanges: _checkoutChanges, ...issueResponse } = updated;
+            return stripIssueClaimTokenHash(issueResponse);
+          })()
+        : updated;
+      res.json(checkoutResponse);
     },
   );
 
@@ -21397,6 +21464,7 @@ export function issueRoutes(
               : "done",
           actorAgentId: actor.agentId ?? null,
           actorUserId: actor.actorType === "user" ? actor.actorId : null,
+          ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
         };
 
         const sourceTrust = await sourceTrustForActorWrite(currentIssue, actor);

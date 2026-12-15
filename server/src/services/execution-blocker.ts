@@ -27,6 +27,7 @@ import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-loc
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
+import { withoutSupersededLostFilesHolds } from "./superseded-lost-files-hold.js";
 
 const sqlStringList = (values: readonly string[]) =>
   sql.join(values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)), sql`, `);
@@ -626,7 +627,7 @@ export async function listExecutionBlockersForIssues(
   let chatBindingRows: Awaited<ReturnType<typeof loadChatBindings>>;
 
   if (options?.restoreHoldsOnly) {
-    const candidateActions = await loadCandidateRecoveryActions(true);
+    const candidateActions = await withoutSupersededLostFilesHolds(db, companyId, await loadCandidateRecoveryActions(true));
     if (!candidateActions.length) return result;
     const entries = candidateActions.map((action) => ({ action, meta: classifyBlockerCandidate(action) }));
     const toVerify = entries.filter((entry) => entry.meta.needsSqlVerification);
@@ -672,7 +673,7 @@ export async function listExecutionBlockersForIssues(
     chatBindingRows = fetchedChatBindings;
   } else {
     const [candidateActions, issueRows, ownershipByIssue] = await Promise.all([
-      loadCandidateRecoveryActions(false),
+      loadCandidateRecoveryActions(false).then((actions) => withoutSupersededLostFilesHolds(db, companyId, actions)),
       loadIssues(uniqueIds),
       options?.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, uniqueIds),
     ]);
