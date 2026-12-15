@@ -29,20 +29,20 @@ import { agentAvatarRoutes } from "../routes/agent-avatars.js";
 const request: AgentAvatarRequest = { appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false };
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { await Promise.all(cleanups.splice(0).map(fn => fn())); });
-async function consume(stream: Readable) {
-  for await (const _ of stream) { /* Finish reads before deleting their cache files. */ }
-}
+
 async function storage() {
   const dir = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-test-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   return createLocalDiskStorageProvider(dir);
 }
+
 async function serve(service: ReturnType<typeof createAgentAvatarService>) {
   const app = express(); app.use("/api", agentAvatarRoutes(service).router);
   const server = await new Promise<Server>(resolve => { const running = app.listen(0, "127.0.0.1", () => resolve(running)); });
   cleanups.push(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   return `http://127.0.0.1:${(server.address() as { port: number }).port}/api/agent-avatars/cap-v1/arctic-blue/rest.png`;
 }
+
 describe("on-demand agent avatars", () => {
   it("coalesces cold requests, survives restarts, serves warm hits from memory, and regenerates deleted storage entries after restart", async () => {
     const provider = await storage();
@@ -56,7 +56,9 @@ describe("on-demand agent avatars", () => {
     expect(headSpy).toHaveBeenCalledTimes(0);
     expect(getSpy).toHaveBeenCalledTimes(1);
     expect(new Set(results.map(result => result.etag)).size).toBe(1);
-    await Promise.all(results.map(async result => { for await (const _ of result.stream) { /* consume */ } }));
+    for (const result of results) {
+      expect(result.bytes).toEqual(Buffer.from("png-bytes"));
+    }
 
     // Warm hit on the same service instance hits memory only (0 new storage calls).
     getSpy.mockClear();
@@ -80,6 +82,7 @@ describe("on-demand agent avatars", () => {
     expect((await createAgentAvatarService(provider, render).get(request)).bytes).toEqual(Buffer.from("png-bytes"));
     expect(render).toHaveBeenCalledTimes(2);
   });
+
   it("serves warm 200, 304, and HEAD HTTP requests with zero storage calls and evicts oldest LRU entries beyond maxCacheBytes", async () => {
     const provider = await storage();
     const headSpy = vi.spyOn(provider, "headObject");
@@ -141,6 +144,7 @@ describe("on-demand agent avatars", () => {
     expect(headSpy).toHaveBeenCalledTimes(0);
     expect(getSpy).toHaveBeenCalledTimes(1);
   });
+
   it("limits cold keys per client while admitting warm hits, joiners and other clients", async () => {
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
@@ -156,12 +160,13 @@ describe("on-demand agent avatars", () => {
       pending.push(service.get(keys[32], "two")); // Another client still has room.
       await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(33));
     } finally { release(); }
-    for (const result of await Promise.all(pending)) await consume(result.stream);
-    await consume((await service.get(keys[0], "one")).stream);
+    await Promise.all(pending);
+    await service.get(keys[0], "one");
     expect(render).toHaveBeenCalledTimes(33);
-    await consume((await service.get(keys[33], "one")).stream); // Completed renders release slots.
+    await service.get(keys[33], "one"); // Completed renders release slots.
     expect(render).toHaveBeenCalledTimes(34);
   });
+
   it("returns retryable admission errors without caching them", async () => {
     const service = createAgentAvatarService(await storage(), async () => Buffer.from("png"));
     const { AvatarAdmissionError } = await import("../services/agent-avatars.js");
@@ -174,6 +179,7 @@ describe("on-demand agent avatars", () => {
     await denied.text();
     const retry = await fetch(url); expect(retry.status).toBe(200); await retry.arrayBuffer();
   });
+
   it("uses the configured S3 prefix and reuses bytes across service instances", async () => {
     const objects = new Map<string, Buffer>();
     const send = vi.spyOn(S3Client.prototype, "send").mockImplementation(async (command: any) => {
@@ -193,10 +199,10 @@ describe("on-demand agent avatars", () => {
       const render = vi.fn(async () => Buffer.from("s3-avatar"));
       const firstService = createAgentAvatarService(provider, render);
       const first = await firstService.get(request);
-      // Cold miss probes GetObject once (NoSuchKey), writes PutObject, and serves directly from Buffer (0 HeadObject, 0 post-PutObject GetObject).
+      // Cold miss probes GetObject once (NoSuchKey), writes 1 PNG PutObject, and serves directly from Buffer (0 HeadObject, 0 post-PutObject GetObject).
       expect(send.mock.calls.filter(([cmd]) => cmd instanceof HeadObjectCommand)).toHaveLength(0);
       expect(send.mock.calls.filter(([cmd]) => cmd instanceof GetObjectCommand)).toHaveLength(1);
-      expect(send.mock.calls.filter(([cmd]) => cmd instanceof PutObjectCommand)).toHaveLength(2);
+      expect(send.mock.calls.filter(([cmd]) => cmd instanceof PutObjectCommand)).toHaveLength(1);
 
       // Warm hit on the same service makes 0 S3 calls.
       const callsAfterCold = send.mock.calls.length;
@@ -209,21 +215,20 @@ describe("on-demand agent avatars", () => {
       expect(second.etag).toEqual(first.etag);
       expect(send.mock.calls.filter(([cmd]) => cmd instanceof HeadObjectCommand)).toHaveLength(0);
       expect(send.mock.calls.filter(([cmd]) => cmd instanceof GetObjectCommand)).toHaveLength(2);
-      const firstBytes: Buffer[] = [], secondBytes: Buffer[] = [];
-      for await (const chunk of first.stream) firstBytes.push(Buffer.from(chunk));
-      for await (const chunk of second.stream) secondBytes.push(Buffer.from(chunk));
-      expect(Buffer.concat(secondBytes)).toEqual(Buffer.concat(firstBytes));
+      expect(second.bytes).toEqual(first.bytes);
       expect(render).toHaveBeenCalledTimes(1);
       await provider.deleteObject({ objectKey: avatarCacheKey(request) });
-      await consume((await createAgentAvatarService(provider, render).get(request)).stream);
+      await createAgentAvatarService(provider, render).get(request);
       expect(render).toHaveBeenCalledTimes(2);
     } finally { send.mockRestore(); }
   });
+
   it("renders a PNG in an isolated worker without DOM or WebGL", async () => {
     const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
     const png = await pool.render(request);
     expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
   }, 20_000);
+
   it("serves angled portraits separately while keeping the default front cache intact", async () => {
     const service = createAgentAvatarService(await storage()); cleanups.push(() => service.close());
     const url = await serve(service);
@@ -242,6 +247,7 @@ describe("on-demand agent avatars", () => {
     expect(avatarCacheKey({ ...request, view: "portrait" })).not.toBe(avatarCacheKey(request));
     expect(avatarCacheKey({ ...request, view: "front" })).toBe(avatarCacheKey(request));
   }, 20_000);
+
   it("preserves transparent background pixels in ordinary 512px avatars", async () => {
     const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
     const png = await pool.render({ ...request, size: 512, scale: 1 });
@@ -252,6 +258,7 @@ describe("on-demand agent avatars", () => {
     }
     expect(data[(256 * info.width + 256) * info.channels + 3]).toBe(255);
   }, 20_000);
+
   it("serves Slack exports on the Paperclip dark-mode color in a separate cache", async () => {
     const css = await readFile(new URL("../../../ui/src/index.css", import.meta.url), "utf8");
     const lightness = Number(css.match(/\.dark\s*\{\s*--background:\s*oklch\(([\d.]+) 0 0\)/)?.[1]);
@@ -273,6 +280,7 @@ describe("on-demand agent avatars", () => {
     const invalid = await fetch(url + "?background=white");
     expect(invalid.status).toBe(400); await invalid.text();
   }, 20_000);
+
   it("serves public images with content ETags and validates the finite request space", async () => {
     const render = vi.fn(async () => Buffer.from("png-bytes"));
     const url = await serve(createAgentAvatarService(await storage(), render));
@@ -288,25 +296,15 @@ describe("on-demand agent avatars", () => {
     }
     expect(render).toHaveBeenCalledTimes(1);
   });
-  it("settles stream disposal on a 304 even if the cached file disappears during open", async () => {
-    const service = createAgentAvatarService(await storage(), async () => Buffer.from("png"));
-    const stream = new Readable({
-      read() {},
-      destroy(_error, callback) { setImmediate(() => callback(new Error("cached file removed during open"))); },
-    });
-    vi.spyOn(service, "get").mockResolvedValueOnce({ stream, byteSize: 3, etag: '"cached"' } as never);
-    const url = await serve(service);
-    const response = await fetch(url, { headers: { "If-None-Match": '"cached"' } });
-    expect(response.status).toBe(304);
-    expect(stream.closed).toBe(true);
-  });
+
   it("does not cache rendering failures and permits retry", async () => {
     const render = vi.fn().mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue(Buffer.from("png"));
     const url = await serve(createAgentAvatarService(await storage(), render));
     const first = await fetch(url); expect(first.status).toBe(503); expect(first.headers.get("cache-control")).toBe("no-store"); await first.text();
     const retry = await fetch(url); expect(retry.status).toBe(200); await retry.arrayBuffer();
   });
-  it("streams through the global request middleware chain without emitting MaxListenersExceededWarning", async () => {
+
+  it("serves through the global request middleware chain without emitting MaxListenersExceededWarning", async () => {
     const service = createAgentAvatarService(await storage(), async () => Buffer.from("png-bytes"));
     const app = express();
     app.use(idleAdmissionMiddleware);
@@ -334,6 +332,7 @@ describe("on-demand agent avatars", () => {
       process.off("warning", onWarning);
     }
   });
+
   it("mounts /api/agent-avatars/* pre-auth after hostname and standby guards so session cookies skip actorMiddleware DB lookups", async () => {
     const source = await readFile(new URL("../app.ts", import.meta.url), "utf8");
     const avatarMount = source.indexOf('app.use("/api", agentAvatars.router)');

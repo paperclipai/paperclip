@@ -1,10 +1,11 @@
 import { useMemo } from "react";
-import { useQueries, useQueryClient, type QueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { useQueries, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { isUuidLike, type CompactIssue, type HeartbeatRun } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { QueryErrorState, queryViewKind } from "@/components/QueryView";
 import { StatusBadge } from "@/components/StatusBadge";
 import { routinePath } from "@/components/routine-page/routine-routes";
+import { collectCachedIssuesById, type CachedIssueRow } from "@/lib/cached-issues";
 import { useConnectivity, useConnectivityStore } from "@/lib/connectivity";
 import { formatRunDuration, getRunSnapshotIssueReference, invocationSourceLabel, runInvocationSource } from "@/lib/heartbeat-runs";
 import { queryKeys } from "@/lib/queryKeys";
@@ -12,98 +13,18 @@ import { Link } from "@/lib/router";
 import { formatDateTime, issueOriginRoutineId, issueUrl, relativeTime } from "@/lib/utils";
 
 const TASK_BATCH_SIZE = 100;
-const ISSUE_DETAIL_PREFIX = ["issues", "detail"] as const;
+const EXCLUDED_RUN_TASK_SUBKEYS = ["agent-run-tasks"] as const;
+const EMPTY_SEEDED_TASKS = new Map<string, CachedIssueRow>();
 const linkClass = "text-foreground underline decoration-border underline-offset-4 hover:decoration-current";
 const columnsClass = "grid grid-cols-3 gap-3 @2xl:w-72 @2xl:shrink-0";
 
 type AgentRunTask = Pick<CompactIssue, "id" | "companyId" | "title" | "identifier"> &
   Partial<Pick<CompactIssue, "status" | "originKind" | "originId">>;
 
-const EMPTY_SEEDED_TASKS = new Map<string, AgentRunTask>();
-
 function runTaskId(run: HeartbeatRun) {
   if (run.redacted) return null;
   const id = run.issueId ?? getRunSnapshotIssueReference(run);
   return typeof id === "string" && isUuidLike(id) ? id.trim().toLowerCase() : null;
-}
-
-function collectCachedRunTasks(
-  queryClient: QueryClient,
-  companyId: string,
-  wantedIds: ReadonlySet<string>,
-): Map<string, AgentRunTask> {
-  if (!companyId || wantedIds.size === 0) return EMPTY_SEEDED_TASKS;
-
-  const found = new Map<string, AgentRunTask>();
-  const needsOrigin = new Set(wantedIds);
-
-  const mergeCandidate = (value: unknown, requireMatchingCompany: boolean) => {
-    if (!value || typeof value !== "object") return;
-    const row = value as Record<string, unknown>;
-    const rowCompanyId = typeof row.companyId === "string" ? row.companyId : null;
-    if (requireMatchingCompany ? rowCompanyId !== companyId : (rowCompanyId !== null && rowCompanyId !== companyId)) {
-      return;
-    }
-    const rawId = row.id;
-    if (typeof rawId !== "string") return;
-    const id = rawId.trim().toLowerCase();
-    if (!wantedIds.has(id)) return;
-    const title = typeof row.title === "string" ? row.title : null;
-    const existing = found.get(id);
-    const mergedTitle = title ?? existing?.title;
-    if (mergedTitle === undefined) return;
-    const hasOrigin = typeof row.originKind === "string" || row.originId !== undefined;
-    found.set(id, {
-      id,
-      companyId,
-      title: mergedTitle,
-      identifier: (typeof row.identifier === "string" ? row.identifier : null) ?? existing?.identifier ?? null,
-      status: ((typeof row.status === "string" ? row.status : undefined) ?? existing?.status) as CompactIssue["status"] | undefined,
-      originKind: ((typeof row.originKind === "string" ? row.originKind : undefined) ?? existing?.originKind) as CompactIssue["originKind"],
-      originId: (typeof row.originId === "string" ? row.originId : row.originId === null ? null : undefined) ?? existing?.originId,
-    });
-    if (hasOrigin) {
-      needsOrigin.delete(id);
-    }
-  };
-
-  for (const id of wantedIds) {
-    mergeCandidate(queryClient.getQueryData<unknown>(queryKeys.issues.detail(id)), true);
-    if (needsOrigin.has(id)) {
-      mergeCandidate(queryClient.getQueryData<unknown>([...queryKeys.issues.detail(id), "core"]), true);
-    }
-  }
-  if (needsOrigin.size === 0) return found;
-
-  for (const [, cached] of queryClient.getQueriesData<unknown>({ queryKey: ISSUE_DETAIL_PREFIX })) {
-    mergeCandidate(cached, true);
-    if (needsOrigin.size === 0) return found;
-  }
-
-  for (const [key, cached] of queryClient.getQueriesData<unknown>({ queryKey: queryKeys.issues.list(companyId) })) {
-    if (Array.isArray(key) && key[2] === "agent-run-tasks") continue;
-    const collections = Array.isArray(cached)
-      ? [cached]
-      : Array.isArray((cached as { issues?: unknown } | null)?.issues)
-        ? [(cached as { issues: unknown[] }).issues]
-        : Array.isArray((cached as { pages?: unknown } | null)?.pages)
-          ? (cached as { pages: unknown[] }).pages.flatMap((page) =>
-              Array.isArray(page)
-                ? [page]
-                : Array.isArray((page as { issues?: unknown } | null)?.issues)
-                  ? [(page as { issues: unknown[] }).issues]
-                  : [],
-            )
-          : [];
-    for (const rows of collections) {
-      for (const entry of rows) {
-        mergeCandidate(entry, false);
-        if (needsOrigin.size === 0) return found;
-      }
-    }
-  }
-
-  return found;
 }
 
 function combineTaskBatches(results: UseQueryResult<CompactIssue[]>[]) {
@@ -215,7 +136,13 @@ export function AgentScopedRuns({ companyId, runs }: { companyId: string; runs: 
     batches.flatMap((ids, index) => pendingBatchMask[index] === "1" ? ids : []),
   ), [batches, pendingBatchMask]);
   const seededTasksById = useMemo(
-    () => collectCachedRunTasks(queryClient, companyId, pendingTaskIds),
+    () => pendingTaskIds.size === 0
+      ? EMPTY_SEEDED_TASKS
+      : collectCachedIssuesById(queryClient, companyId, pendingTaskIds, {
+          includeOrigin: true,
+          includeConversationState: false,
+          excludeListSubkeys: EXCLUDED_RUN_TASK_SUBKEYS,
+        }),
     [queryClient, companyId, pendingTaskIds],
   );
 

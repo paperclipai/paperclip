@@ -381,7 +381,10 @@ it("seeds 200 pending run rows across 600 cached tasks in multiple queries with 
 
   const { container, render } = await renderRuns(runs, (queryClient) => {
     queryClient.setQueryData([...queryKeys.issues.list(companyId), "list-index"], listQueryA);
-    queryClient.setQueryData([...queryKeys.issues.list(companyId), "participant-agent", "agent"], listQueryB);
+    queryClient.setQueryData(
+      [...queryKeys.issues.list(companyId), "participant-agent", "agent"],
+      { pages: [listQueryB.slice(0, 125), { issues: listQueryB.slice(125) }] },
+    );
     queryClient.setQueryData(queryKeys.issues.summaryBatch(companyId, null, ["batch"]), summaryQueryC);
   });
 
