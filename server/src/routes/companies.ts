@@ -1301,7 +1301,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     }
 
     // A status change into or out of "archived" is the archive action.
-    if (body.status !== undefined && (body.status === "archived" || existingCompany.status === "archived")) {
+    const needsArchiveRole = body.status !== undefined
+      && (body.status === "archived" || existingCompany.status === "archived");
+    if (needsArchiveRole) {
       await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     }
 
@@ -1358,7 +1360,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
-    const company = await svc.update(companyId, body, actor);
+    const company = await svc.update(companyId, body, actor, {
+      refuseStatusChangeIfArchived: !needsArchiveRole,
+    });
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1435,14 +1439,15 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       throw forbidden("Viewers cannot trigger company Emergency STOP");
     }
     // Stopping an archived company moves it to "paused", which restores it.
-    if ((await svc.getById(companyId))?.status === "archived") {
+    const wasArchived = (await svc.getById(companyId))?.status === "archived";
+    if (wasArchived) {
       await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     }
     const heartbeat = heartbeatService(db);
     const status = await emergencyStopCompany(
       db,
       companyId,
-      { reason: req.body.reason ?? null, actor: getActorInfo(req) },
+      { reason: req.body.reason ?? null, actor: getActorInfo(req), refuseIfArchived: !wasArchived },
       { cancelRun: heartbeat.cancelRun },
     );
     res.json(status);

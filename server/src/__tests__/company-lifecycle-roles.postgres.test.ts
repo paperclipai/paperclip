@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles, type Db,
 } from "@paperclipai/db";
@@ -118,6 +118,26 @@ const hash = (token: string) => createHash("sha256").update(token).digest("hex")
     expect(await status(companyId)).toBe("archived");
     await db.update(companies).set({ status: "active" }).where(eq(companies.id, companyId));
     await stop().expect(200);
+  });
+
+  it.each(["patch", "emergency-stop"])("refuses a member's %s when the company is archived during the request", async (operation) => {
+    const companyId = await company();
+    const headers = { "x-test-session": await user(companyId, "member") };
+    let response!: Promise<request.Response>;
+    await db.transaction(async (tx) => {
+      await tx.update(companies).set({ status: "archived" }).where(eq(companies.id, companyId));
+      response = (operation === "patch"
+        ? request(app()).patch(`/api/companies/${companyId}`).set(headers).send({ status: "active" })
+        : request(app()).post(`/api/companies/${companyId}/emergency-stop`).set(headers).send({})
+      ).then((result) => result);
+      // The route has read the old status once its write waits for this row lock.
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+        expect(waiting.length).toBeGreaterThan(0);
+      }, { timeout: 15_000 });
+    });
+    expect((await response).status).toBe(409);
+    expect(await status(companyId)).toBe("archived");
   });
 
   it("keeps ordinary updates available to members", async () => {

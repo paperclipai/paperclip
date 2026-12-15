@@ -86,8 +86,8 @@ describe("Companies lifecycle actions", () => {
 
   it("allows the local board and instance admins, and nobody before access is known", () => {
     const all = { canArchive: true, canDelete: true };
-    expect(companyLifecycleAccess("company-1", access(null, { source: "local_implicit", memberships: [] }))).toEqual(all);
-    expect(companyLifecycleAccess("company-1", access("member", { isInstanceAdmin: true }))).toEqual(all);
-    expect(companyLifecycleAccess("company-1", undefined)).toEqual({ canArchive: false, canDelete: false });
+    expect(companyLifecycleAccess(access(null, { source: "local_implicit", memberships: [] }))("company-1")).toEqual(all);
+    expect(companyLifecycleAccess(access("member", { isInstanceAdmin: true }))("company-1")).toEqual(all);
+    expect(companyLifecycleAccess(undefined)("company-1")).toEqual({ canArchive: false, canDelete: false });
   });
 });
