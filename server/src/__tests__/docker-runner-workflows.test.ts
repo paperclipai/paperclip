@@ -196,6 +196,8 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(permissions(resolver)).toEqual(["contents: read", "actions: read", "attestations: read"]);
     expect(resolver.slice(0, resolver.indexOf("\n    steps:\n"))).not.toMatch(credential);
     expect(steps(resolver).filter((step) => credential.test(step)).map((step) => /- name: (.+)/.exec(step)![1])).toEqual([
+      "Check release CI reader app credentials",
+      "Create read-only GitHub App token for Runner image wait",
       "Find the published Runner image of these inputs",
       "Verify the attestation of the Runner image",
     ]);
