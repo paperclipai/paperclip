@@ -34,7 +34,9 @@ import {
   routineRevisions,
   routineRuns,
   routineDocuments,
+  routineEventTriggers,
   routines,
+  routineTriggerEventBuffer,
   routineTriggers,
   routineWebhookTestReceipts,
   userWorkspacePreferences,
@@ -1134,6 +1136,46 @@ export function routineService(
   function toNullableRoutineDate(value: Date | string | null | undefined): Date | null {
     if (value == null) return null;
     return value instanceof Date ? value : new Date(value);
+  }
+
+  async function wakePendingEventTriggersOnRoutineResume(
+    executor: Db,
+    companyId: string,
+    routineId: string,
+  ) {
+    const enabledTriggers = await executor
+      .select({
+        id: routineEventTriggers.id,
+        nextFlushAt: routineEventTriggers.nextFlushAt,
+        hasBufferedEvents: sql<boolean>`EXISTS (
+          SELECT 1 FROM ${routineTriggerEventBuffer}
+          WHERE ${routineTriggerEventBuffer.triggerId} = ${routineEventTriggers.id}
+        )`,
+      })
+      .from(routineEventTriggers)
+      .where(
+        and(
+          eq(routineEventTriggers.companyId, companyId),
+          eq(routineEventTriggers.routineId, routineId),
+          eq(routineEventTriggers.enabled, true),
+        ),
+      );
+    let hasPendingWork = false;
+    const now = new Date();
+    for (const trig of enabledTriggers) {
+      if (trig.nextFlushAt !== null) {
+        hasPendingWork = true;
+      } else if (trig.hasBufferedEvents) {
+        await executor
+          .update(routineEventTriggers)
+          .set({ nextFlushAt: now, updatedAt: now })
+          .where(eq(routineEventTriggers.id, trig.id));
+        hasPendingWork = true;
+      }
+    }
+    if (hasPendingWork) {
+      await notifyDeliveryWork(executor, DELIVERY_QUEUES.coordinationDeadlines, companyId);
+    }
   }
 
   async function updateRoutineTouchedState(input: {
@@ -2962,6 +3004,9 @@ export function routineService(
           .where(eq(routines.id, id))
           .returning();
         if (!updated) return null;
+        if (locked.status !== "active" && updated.status === "active") {
+          await wakePendingEventTriggersOnRoutineResume(txDb, updated.companyId, updated.id);
+        }
         const { routine } = await appendRoutineRevision(txDb, updated, actor, {
           changeSummary: !scheduleChanged ? "Updated routine" : fieldsMatch ? "Updated schedule" : "Updated routine and schedule",
         });
@@ -3345,6 +3390,9 @@ export function routineService(
           })
           .where(eq(routines.id, locked.id))
           .returning();
+        if (locked.status !== "active" && restoredRoutine?.status === "active") {
+          await wakePendingEventTriggersOnRoutineResume(txDb, locked.companyId, locked.id);
+        }
 
         const snapshotTriggerIds = new Set(snapshot.triggers.map((trigger) => trigger.id));
         if (snapshotTriggerIds.size === 0) {
