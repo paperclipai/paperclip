@@ -336,6 +336,7 @@ import {
   dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
+import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -11727,6 +11728,10 @@ const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
   "acpx.spawn",
   "acpx.initialize",
   "acpx.session_open",
+  "acpx.ensure_session",
+  "acpx.config_admission",
+  "acpx.plan_mode",
+  "acpx.lifetime_ownership",
   "acpx.runtime_open",
   "acpx.identity",
 ]);
@@ -18174,14 +18179,22 @@ async function createRunnerdBackendWithinSessionClaim(
       )).limit(1).then((rows) => rows[0]),
     Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
     Promise.resolve().then(() => !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
-      ? timeController("assigned_mcp", () => createAssignedMcpTools({
-        gateway: getAssignedMcpGateway(input.db),
-        gatewayPublicId: assignedGatewayPublicId!,
-        bearerToken: assignedMcpToken,
-        companyId: input.execution.binding.companyId,
-        workMode: input.execution.task.workMode,
-        ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
-      }))
+      ? timeController("assigned_mcp", () => withToolDiscoveryScope(
+        input.db,
+        {
+          companyId: input.execution.binding.companyId,
+          agentId: input.execution.binding.agentId,
+          runId: input.execution.binding.runId,
+        },
+        () => createAssignedMcpTools({
+          gateway: getAssignedMcpGateway(input.db),
+          gatewayPublicId: assignedGatewayPublicId!,
+          bearerToken: assignedMcpToken,
+          companyId: input.execution.binding.companyId,
+          workMode: input.execution.task.workMode,
+          ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+        }),
+      ))
       : undefined),
     earlyPluginTaskOwner,
     input.execution.schema === "paperclip.native-execution-input.v6"
