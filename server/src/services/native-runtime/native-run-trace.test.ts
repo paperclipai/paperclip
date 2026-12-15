@@ -774,6 +774,40 @@ describe("deferred diagnostics", () => {
     expect(batchWriteCalls).toBeGreaterThanOrEqual(4);
   });
 
+  it("flushes buffered spans at the 250ms timer deadline without waiting for batch size, milestone, or finish", async () => {
+    vi.useFakeTimers();
+    try {
+      const batchCalls: AdapterRuntimeEvent[][] = [];
+      const trace = createNativeRunTrace({
+        runId: "batch-timer-deadline",
+        startedAtMs: 1_000,
+        traceContext: createRecordingTraceContext().traceContext,
+        onEventBatch: async (events) => {
+          batchCalls.push([...events]);
+        },
+      });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_000, endedAtMs: 1_002 });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_002, endedAtMs: 1_004 });
+      await trace.record({ name: "runner.event.persist", startedAtMs: 1_004, endedAtMs: 1_006 });
+
+      await vi.advanceTimersByTimeAsync(249);
+      expect(batchCalls).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(batchCalls).toHaveLength(1);
+      expect(batchCalls[0]).toHaveLength(3);
+      expect(batchCalls[0]?.map((e) => (e.payload as Record<string, unknown>)?.wallStartedAtMs)).toEqual([
+        1_000,
+        1_002,
+        1_004,
+      ]);
+
+      await trace.finish("ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("flushes buffered spans immediately on flushRestartRecovery without waiting for finish", async () => {
     const batchCalls: AdapterRuntimeEvent[][] = [];
     const trace = createNativeRunTrace({
