@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { controllerInstances, createDb, type Db } from "@paperclipai/db";
+import {
+  controllerInstances,
+  createDb,
+  pluginJobRuns,
+  pluginJobs,
+  plugins,
+  type Db,
+} from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -13,10 +20,15 @@ import {
   selectSingletonLeaderBootId,
   singletonLeaderAdvisoryLockKey,
 } from "./singleton-leader-lease.js";
-import { createPluginJobCoordinator } from "./plugin-job-coordinator.js";
+import {
+  createLeaderGatedPluginJobScheduler,
+  createPluginJobCoordinator,
+} from "./plugin-job-coordinator.js";
+import { createPluginJobScheduler } from "./plugin-job-scheduler.js";
+import { pluginJobStore } from "./plugin-job-store.js";
 import type { PluginLifecycleManager } from "./plugin-lifecycle.js";
-import type { PluginJobScheduler } from "./plugin-job-scheduler.js";
-import type { PluginJobStore } from "./plugin-job-store.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -58,7 +70,6 @@ describe("singleton-leader-lease pure selection and validation", () => {
     expect(rendezvous1).toBeTruthy();
     expect(rendezvous1).toBe(rendezvous2);
 
-    // Removing the current leader deterministically fails over to another candidate.
     const remaining = candidates.filter((c) => c.bootId !== rendezvous1);
     const failover = selectSingletonLeaderBootId(
       remaining,
@@ -69,7 +80,6 @@ describe("singleton-leader-lease pure selection and validation", () => {
     expect(failover).not.toBe(rendezvous1);
     expect(remaining.map((c) => c.bootId)).toContain(failover);
 
-    // lowest_epoch strategy picks the smallest epoch deterministically.
     expect(
       selectSingletonLeaderBootId(
         candidates,
@@ -80,7 +90,7 @@ describe("singleton-leader-lease pure selection and validation", () => {
     expect(selectSingletonLeaderBootId([], "routines_and_sweeps")).toBeNull();
   });
 
-  it("emits zero SQL statements and registers zero timers while idle or disarmed", async () => {
+  it("emits zero SQL statements and registers zero timers while idle, disarmed, or processRole=web", async () => {
     vi.useFakeTimers();
     try {
       const sqlCalls: string[] = [];
@@ -103,12 +113,10 @@ describe("singleton-leader-lease pure selection and validation", () => {
         bootId: "boot-idle-check",
       });
 
-      // Advancing wall clock across hours produces zero timers and zero SQL.
       await vi.advanceTimersByTimeAsync(6 * 60 * 60_000);
       expect(vi.getTimerCount()).toBe(0);
       expect(sqlCalls).toHaveLength(0);
 
-      // Disarming causes all calls to short-circuit with zero SQL.
       elector.disarm();
       expect(elector.isArmed()).toBe(false);
       expect(await elector.resolveLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBeNull();
@@ -132,6 +140,31 @@ describe("singleton-leader-lease pure selection and validation", () => {
         reason: "disarmed",
         leaderBootId: null,
       });
+
+      // processRole="web" short-circuits with zero SQL as role_ineligible.
+      const webElector = createSingletonLeaderElector(mockDb, {
+        bootId: "boot-web-check",
+        processRole: "web",
+      });
+      expect(await webElector.isLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBe(false);
+      expect(
+        await webElector.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+      ).toMatchObject({
+        isLeader: false,
+        leaderBootId: null,
+        reason: "role_ineligible",
+      });
+      expect(
+        await webElector.withSingletonLeadership(
+          SINGLETON_LEADER_SCOPES.routinesAndSweeps,
+          work,
+        ),
+      ).toEqual({
+        acquired: false,
+        reason: "role_ineligible",
+        leaderBootId: null,
+      });
+
       expect(work).not.toHaveBeenCalled();
       expect(sqlCalls).toHaveLength(0);
       expect(vi.getTimerCount()).toBe(0);
@@ -166,6 +199,9 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
   }, 30_000);
 
   afterEach(async () => {
+    await db.delete(pluginJobRuns);
+    await db.delete(pluginJobs);
+    await db.delete(plugins);
     await db.delete(controllerInstances);
   });
 
@@ -219,7 +255,12 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       select count(*)::int as count
       from pg_stat_activity
       where datname = current_database()
-        and application_name in ('singleton-lease-worker-a', 'singleton-lease-worker-b')
+        and application_name in (
+          'singleton-lease-worker-a',
+          'singleton-lease-worker-b',
+          'singleton-lease-single-conn',
+          'paperclip-workspace-finalization-lock'
+        )
         and state in ('active', 'idle in transaction', 'idle in transaction (aborted)')
     `)) as unknown as Array<{ count: number }>;
     return Number(rows[0]?.count ?? 0);
@@ -283,7 +324,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       async (ctx) => {
         expect(ctx.scope).toBe(SINGLETON_LEADER_SCOPES.routinesAndSweeps);
         expect(ctx.bootId).toBe(bootId);
-        // Advisory lock is actively held while executing.
         expect(await countHeldAdvisoryLocks()).toBe(1);
         return "swept-standalone";
       },
@@ -295,9 +335,196 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       value: "swept-standalone",
       leaderBootId: bootId,
     });
-    // Zero advisory locks and zero active/idle-in-tx sessions once the sweep finishes.
     expect(await countHeldAdvisoryLocks()).toBe(0);
     expect(await countOpenTransactionsForWorkers()).toBe(0);
+  });
+
+  it("does not deadlock on maxConnections=1 when the callback queries the main db or real pluginJobStore", async () => {
+    const singleConnDb = createDb(temporary!.connectionString, {
+      maxConnections: 1,
+      applicationName: "singleton-lease-single-conn",
+    });
+    try {
+      const bootId = await insertControllerInstance({ liveForMs: 90_000 });
+      const elector = createSingletonLeaderElector(singleConnDb, { bootId });
+
+      // Direct main-pool query inside withSingletonLeadership completes cleanly.
+      const directResult = await elector.withSingletonLeadership(
+        SINGLETON_LEADER_SCOPES.routinesAndSweeps,
+        async () => {
+          const rows = await singleConnDb
+            .select({ bootId: controllerInstances.bootId })
+            .from(controllerInstances)
+            .where(eq(controllerInstances.bootId, bootId));
+          return rows[0]?.bootId ?? null;
+        },
+        { requireElectedLeader: true },
+      );
+      expect(directResult).toEqual({
+        acquired: true,
+        reason: "acquired",
+        value: bootId,
+        leaderBootId: bootId,
+      });
+
+      // Real pluginJobStore.syncJobDeclarations() inside PluginJobCoordinator on maxConnections=1.
+      const pluginId = randomUUID();
+      const manifestJson = {
+        id: "acme.single-conn-cron",
+        apiVersion: 1 as const,
+        version: "1.0.0",
+        displayName: "Single Conn Cron",
+        description: "Tests maxConnections=1 job sync",
+        author: "Acme",
+        categories: ["automation" as const],
+        capabilities: ["jobs.schedule" as const],
+        entrypoints: { worker: "./dist/worker.js" },
+        jobs: [{ jobKey: "hourly", displayName: "Hourly", schedule: "0 * * * *" }],
+      };
+      await db.insert(plugins).values({
+        id: pluginId,
+        pluginKey: manifestJson.id,
+        packageName: "acme-single-conn-cron",
+        version: "1.0.0",
+        apiVersion: 1,
+        categories: ["automation"],
+        manifestJson,
+        status: "ready",
+      });
+
+      const listeners = new Map<string, Set<(payload: any) => void>>();
+      const lifecycle = {
+        on(event: string, fn: (payload: any) => void) {
+          let set = listeners.get(event);
+          if (!set) {
+            set = new Set();
+            listeners.set(event, set);
+          }
+          set.add(fn);
+        },
+        off(event: string, fn: (payload: any) => void) {
+          listeners.get(event)?.delete(fn);
+        },
+      };
+      const registerPlugin = vi.fn(async () => {});
+      const store = pluginJobStore(singleConnDb);
+      const coordinator = createPluginJobCoordinator({
+        db: singleConnDb,
+        lifecycle: lifecycle as unknown as PluginLifecycleManager,
+        scheduler: {
+          registerPlugin,
+          unregisterPlugin: vi.fn(async () => {}),
+        } as unknown as ReturnType<typeof createPluginJobScheduler>,
+        jobStore: store,
+        leaderGuard: elector,
+        processRole: "worker",
+      });
+      coordinator.start();
+      for (const fn of listeners.get("plugin.loaded") ?? []) {
+        fn({ pluginId, pluginKey: manifestJson.id });
+      }
+      await coordinator.flush();
+      coordinator.stop();
+
+      expect(registerPlugin).toHaveBeenCalledWith(pluginId);
+      const syncedJobs = await db
+        .select()
+        .from(pluginJobs)
+        .where(eq(pluginJobs.pluginId, pluginId));
+      expect(syncedJobs).toHaveLength(1);
+      expect(syncedJobs[0]?.jobKey).toBe("hourly");
+      expect(await countHeldAdvisoryLocks()).toBe(0);
+      expect(await countOpenTransactionsForWorkers()).toBe(0);
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 }).catch(() => {});
+    }
+  });
+
+  it("excludes web processes from winning leadership in both election queries", async () => {
+    const webBoot = await insertControllerInstance({ liveForMs: 90_000, epoch: 1 });
+    const workerBoot = await insertControllerInstance({ liveForMs: 90_000, epoch: 2 });
+
+    // 1. Explicit excludeBootIds works even without a process_role column.
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
+        strategy: "lowest_epoch",
+        excludeBootIds: [webBoot],
+      }),
+    ).toBe(workerBoot);
+
+    const workerWithExclude = createSingletonLeaderElector(workerDbB, {
+      bootId: workerBoot,
+      strategy: "lowest_epoch",
+      excludeBootIds: [webBoot],
+    });
+    expect(await workerWithExclude.isLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBe(true);
+
+    // 2. When controller_instances.process_role exists, SQL filters process_role='web'
+    // automatically in both resolveSingletonLeaderBootId and evaluateLeadership / withSingletonLeadership.
+    await db.execute(sql`alter table controller_instances add column if not exists process_role text`);
+    try {
+      await db.execute(sql`
+        update controller_instances set process_role = 'web' where boot_id = ${webBoot}
+      `);
+      await db.execute(sql`
+        update controller_instances set process_role = 'worker' where boot_id = ${workerBoot}
+      `);
+
+      // Even though webBoot has the lower epoch (1 < 2), it MUST NOT win lowest_epoch or rendezvous.
+      expect(
+        await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
+          strategy: "lowest_epoch",
+        }),
+      ).toBe(workerBoot);
+      expect(
+        await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.inboundChatGateways, {
+          strategy: "rendezvous",
+        }),
+      ).toBe(workerBoot);
+
+      const workerElector = createSingletonLeaderElector(workerDbB, {
+        bootId: workerBoot,
+        strategy: "lowest_epoch",
+      });
+      expect(
+        await workerElector.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+      ).toMatchObject({
+        isLeader: true,
+        leaderBootId: workerBoot,
+        reason: "elected_live_leader",
+        liveCandidateCount: 1,
+      });
+
+      const workerRun = await workerElector.withSingletonLeadership(
+        SINGLETON_LEADER_SCOPES.routinesAndSweeps,
+        async () => "worker-ran",
+        { requireElectedLeader: true },
+      );
+      expect(workerRun).toEqual({
+        acquired: true,
+        reason: "acquired",
+        value: "worker-ran",
+        leaderBootId: workerBoot,
+      });
+
+      // Even if a web boot forgets to pass processRole:"web", its DB row process_role='web' still fences it out.
+      const misconfiguredWebElector = createSingletonLeaderElector(workerDbA, {
+        bootId: webBoot,
+        strategy: "lowest_epoch",
+      });
+      expect(
+        await misconfiguredWebElector.withSingletonLeadership(
+          SINGLETON_LEADER_SCOPES.routinesAndSweeps,
+          async () => "web-must-not-run",
+        ),
+      ).toEqual({
+        acquired: false,
+        reason: "role_ineligible",
+        leaderBootId: null,
+      });
+    } finally {
+      await db.execute(sql`alter table controller_instances drop column if exists process_role`);
+    }
   });
 
   it("elects strictly one executor when two concurrent workers race on the same scope, while allowing independent scopes concurrently", async () => {
@@ -323,8 +550,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
 
     await entered.promise;
 
-    // While A holds the transaction-scoped advisory lock, B attempting the same scope
-    // immediately fails non-blockingly with lock_contended.
     const runB = await electorB.withSingletonLeadership(
       SINGLETON_LEADER_SCOPES.routinesAndSweeps,
       async () => {
@@ -338,7 +563,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       leaderBootId: null,
     });
 
-    // Meanwhile B CAN execute an independent scope concurrently without blocking.
     const runBOtherScope = await electorB.withSingletonLeadership(
       SINGLETON_LEADER_SCOPES.pluginScheduledJobs,
       async () => "other-scope-ok",
@@ -360,7 +584,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     });
     expect(executedBy).toEqual([bootA]);
 
-    // After A commits, lock is released and B can now run the next sweep cleanly.
     expect(await countHeldAdvisoryLocks()).toBe(0);
     const resBNext = await electorB.withSingletonLeadership(
       SINGLETON_LEADER_SCOPES.routinesAndSweeps,
@@ -419,7 +642,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     expect(await leaderElector.isLeader(scope)).toBe(true);
     expect(await followerElector.isLeader(scope)).toBe(false);
 
-    // Follower with requireElectedLeader yields to the live leader.
     const followerAttempt = await followerElector.withSingletonLeadership(
       scope,
       async () => "should-not-run",
@@ -431,7 +653,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       leaderBootId: leaderBoot,
     });
 
-    // Leader stops gracefully -> failover immediately elects followerBoot.
     await db
       .update(controllerInstances)
       .set({ stoppedAt: sql`now()` })
@@ -441,7 +662,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     expect(await followerElector.isLeader(scope)).toBe(true);
     expect(await leaderElector.isLeader(scope)).toBe(false);
 
-    // Stopped boot MUST be refused even on advisory-lock sweep path.
     const stoppedRun = await leaderElector.withSingletonLeadership(scope, async () => "bad");
     expect(stoppedRun).toEqual({
       acquired: false,
@@ -449,7 +669,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       leaderBootId: null,
     });
 
-    // Follower takes over immediately.
     const takeover = await followerElector.withSingletonLeadership(
       scope,
       async () => "follower-took-over",
@@ -462,7 +681,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       leaderBootId: followerBoot,
     });
 
-    // Now fence followerBoot and bring up bootC -> failover to bootC, followerBoot blocked as boot_fenced.
     const bootC = await insertControllerInstance({ liveForMs: 90_000, epoch: 30 });
     await db
       .update(controllerInstances)
@@ -477,7 +695,6 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
       leaderBootId: null,
     });
 
-    // Lease expiration drops bootC from live leader resolution.
     await db
       .update(controllerInstances)
       .set({ leaseExpiresAt: sql`now() - interval '5 seconds'` })
@@ -485,7 +702,7 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     expect(await resolveSingletonLeaderBootId(db, scope)).toBeNull();
   });
 
-  it("coordinates two workers running PluginJobCoordinator so only the singleton leader registers jobs and fails over cleanly", async () => {
+  it("gates real createPluginJobScheduler dispatch across web, follower, and leader processes and fails over cleanly", async () => {
     const bootA = await insertControllerInstance({ liveForMs: 90_000, epoch: 100 });
     const bootB = await insertControllerInstance({ liveForMs: 90_000, epoch: 200 });
     const scope = SINGLETON_LEADER_SCOPES.pluginScheduledJobs;
@@ -496,119 +713,127 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     const leaderElector = createSingletonLeaderElector(workerDbA, { bootId: leaderBoot });
     const followerElector = createSingletonLeaderElector(workerDbB, { bootId: followerBoot });
 
-    const createFakeLifecycle = () => {
-      const listeners = new Map<string, Set<(payload: any) => void>>();
-      return {
-        on(event: string, fn: (payload: any) => void) {
-          let set = listeners.get(event);
-          if (!set) {
-            set = new Set();
-            listeners.set(event, set);
-          }
-          set.add(fn);
-        },
-        off(event: string, fn: (payload: any) => void) {
-          listeners.get(event)?.delete(fn);
-        },
-        emit(event: string, payload: any) {
-          for (const fn of listeners.get(event) ?? []) fn(payload);
-        },
-      };
+    // Seed a real plugin and an active, immediately due scheduled job in Postgres.
+    const pluginId = randomUUID();
+    const manifestJson = {
+      id: "acme.real-scheduler-cron",
+      apiVersion: 1 as const,
+      version: "1.0.0",
+      displayName: "Real Scheduler Cron",
+      description: "Proves real PluginJobScheduler dispatch gating",
+      author: "Acme",
+      categories: ["automation" as const],
+      capabilities: ["jobs.schedule" as const],
+      entrypoints: { worker: "./dist/worker.js" },
+      jobs: [{ jobKey: "due-job", displayName: "Due Job", schedule: "0 * * * *" }],
+    };
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey: manifestJson.id,
+      packageName: "acme-real-scheduler-cron",
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson,
+      status: "ready",
+    });
+
+    const jobStoreA = pluginJobStore(workerDbA);
+    const jobStoreB = pluginJobStore(workerDbB);
+    await jobStoreA.syncJobDeclarations(pluginId, manifestJson.jobs);
+    await db
+      .update(pluginJobs)
+      .set({ nextRunAt: sql`now() - interval '1 minute'` })
+      .where(eq(pluginJobs.pluginId, pluginId));
+
+    const makeWorkerManager = () => {
+      const call = vi.fn(async () => ({ ok: true }));
+      const manager = {
+        isRunning: vi.fn(() => true),
+        getWorker: vi.fn(() => null),
+        call,
+      } as unknown as PluginWorkerManager;
+      return { manager, call };
     };
 
-    const lifecycleLeader = createFakeLifecycle();
-    const lifecycleFollower = createFakeLifecycle();
-    const schedulerLeader = {
-      registerPlugin: vi.fn(async () => {}),
-      unregisterPlugin: vi.fn(async () => {}),
-    } as unknown as PluginJobScheduler;
-    const schedulerFollower = {
-      registerPlugin: vi.fn(async () => {}),
-      unregisterPlugin: vi.fn(async () => {}),
-    } as unknown as PluginJobScheduler;
-    const jobStoreLeader = {
-      syncJobDeclarations: vi.fn(async () => {}),
-      deleteAllJobs: vi.fn(async () => {}),
-    } as unknown as PluginJobStore;
-    const jobStoreFollower = {
-      syncJobDeclarations: vi.fn(async () => {}),
-      deleteAllJobs: vi.fn(async () => {}),
-    } as unknown as PluginJobStore;
+    const webWorker = makeWorkerManager();
+    const followerWorker = makeWorkerManager();
+    const leaderWorker = makeWorkerManager();
 
-    const fakeManifestLookup = async (pluginId: string) => ({
-      id: pluginId,
-      pluginKey: "acme.cron-sync",
-      manifestJson: {
-        id: "acme.cron-sync",
-        apiVersion: 1 as const,
-        version: "1.0.0",
-        displayName: "Cron Sync",
-        description: "Scheduled sync plugin",
-        author: "Acme",
-        categories: ["automation" as const],
-        capabilities: ["jobs.schedule" as const],
-        entrypoints: { worker: "./dist/worker.js" },
-        jobs: [{ jobKey: "hourly", displayName: "Hourly", schedule: "0 * * * *" }],
-      },
-    });
+    const makeStubDeliveryCoordinator = () =>
+      ({
+        register: () => ({ ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} }),
+      }) as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
 
-    const coordLeader = createPluginJobCoordinator({
-      db: workerDbA,
-      lifecycle: lifecycleLeader as unknown as PluginLifecycleManager,
-      scheduler: schedulerLeader,
-      jobStore: jobStoreLeader,
-      leaderGuard: leaderElector,
-      processRole: "worker",
-      getPluginById: fakeManifestLookup,
-    });
-    const coordFollower = createPluginJobCoordinator({
-      db: workerDbB,
-      lifecycle: lifecycleFollower as unknown as PluginLifecycleManager,
-      scheduler: schedulerFollower,
-      jobStore: jobStoreFollower,
-      leaderGuard: followerElector,
-      processRole: "worker",
-      getPluginById: fakeManifestLookup,
-    });
+    // Real PluginJobScheduler instances wrapped with createLeaderGatedPluginJobScheduler.
+    const webScheduler = createLeaderGatedPluginJobScheduler(
+      createPluginJobScheduler({
+        db: workerDbA,
+        jobStore: jobStoreA,
+        workerManager: webWorker.manager,
+      }),
+      { processRole: "web" },
+    );
+    const followerScheduler = createLeaderGatedPluginJobScheduler(
+      createPluginJobScheduler({
+        db: workerDbB,
+        jobStore: jobStoreB,
+        workerManager: followerWorker.manager,
+      }),
+      { processRole: "worker", leaderGuard: followerElector },
+    );
+    const leaderScheduler = createLeaderGatedPluginJobScheduler(
+      createPluginJobScheduler({
+        db: workerDbA,
+        jobStore: jobStoreA,
+        workerManager: leaderWorker.manager,
+      }),
+      { processRole: "worker", leaderGuard: leaderElector },
+    );
 
-    coordLeader.start();
-    coordFollower.start();
+    await webScheduler.start(makeStubDeliveryCoordinator());
+    await followerScheduler.start(makeStubDeliveryCoordinator());
+    await leaderScheduler.start(makeStubDeliveryCoordinator());
 
-    lifecycleLeader.emit("plugin.loaded", { pluginId: "plug-1", pluginKey: "acme.cron-sync" });
-    lifecycleFollower.emit("plugin.loaded", { pluginId: "plug-1", pluginKey: "acme.cron-sync" });
+    try {
+      // 1. Even with running local workers and empty `unregistered` sets, web and follower
+      // dispatch ZERO jobs when ticked directly.
+      await webScheduler.tick();
+      await followerScheduler.tick();
+      expect(webWorker.call).not.toHaveBeenCalled();
+      expect(followerWorker.call).not.toHaveBeenCalled();
+      expect(await db.select().from(pluginJobRuns)).toHaveLength(0);
 
-    await coordLeader.flush();
-    await coordFollower.flush();
+      // 2. Leader tick dispatches exactly one job and records one succeeded run.
+      await leaderScheduler.tick();
+      await leaderScheduler.stop();
+      expect(leaderWorker.call).toHaveBeenCalledTimes(1);
+      const runsAfterLeader = await db.select().from(pluginJobRuns);
+      expect(runsAfterLeader).toHaveLength(1);
+      expect(runsAfterLeader[0]?.status).toBe("succeeded");
 
-    expect(schedulerLeader.registerPlugin).toHaveBeenCalledTimes(1);
-    expect(schedulerLeader.registerPlugin).toHaveBeenCalledWith("plug-1");
-    expect(schedulerFollower.registerPlugin).not.toHaveBeenCalled();
+      // 3. Leader stops -> make job due again -> follower takes over and dispatches cleanly!
+      await db
+        .update(controllerInstances)
+        .set({ stoppedAt: sql`now()` })
+        .where(eq(controllerInstances.bootId, leaderBoot));
+      await db
+        .update(pluginJobs)
+        .set({ nextRunAt: sql`now() - interval '1 minute'` })
+        .where(eq(pluginJobs.pluginId, pluginId));
 
-    // Leader stops -> follower syncs leadership and takes over plugin job scheduling!
-    await db
-      .update(controllerInstances)
-      .set({ stoppedAt: sql`now()` })
-      .where(eq(controllerInstances.bootId, leaderBoot));
+      await followerScheduler.tick();
+      await followerScheduler.stop();
+      expect(followerWorker.call).toHaveBeenCalledTimes(1);
+      const runsAfterFailover = await db.select().from(pluginJobRuns);
+      expect(runsAfterFailover).toHaveLength(2);
+      expect(runsAfterFailover.every((r) => r.status === "succeeded")).toBe(true);
+    } finally {
+      await webScheduler.stop().catch(() => {});
+      await followerScheduler.stop().catch(() => {});
+      await leaderScheduler.stop().catch(() => {});
+    }
 
-    const leaderDemotion = await coordLeader.syncLeadership();
-    expect(leaderDemotion).toEqual({
-      isLeader: false,
-      registeredCount: 0,
-      unregisteredCount: 1,
-    });
-    expect(schedulerLeader.unregisterPlugin).toHaveBeenCalledWith("plug-1");
-
-    const followerTakeover = await coordFollower.syncLeadership();
-    expect(followerTakeover).toEqual({
-      isLeader: true,
-      registeredCount: 1,
-      unregisteredCount: 0,
-    });
-    expect(schedulerFollower.registerPlugin).toHaveBeenCalledTimes(1);
-    expect(schedulerFollower.registerPlugin).toHaveBeenCalledWith("plug-1");
-
-    coordLeader.stop();
-    coordFollower.stop();
     expect(await countHeldAdvisoryLocks()).toBe(0);
     expect(await countOpenTransactionsForWorkers()).toBe(0);
   });

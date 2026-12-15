@@ -11,12 +11,19 @@
  * - **plugin.disabled / plugin.unloaded** → unregister the plugin from the
  *   scheduler (cancels in-flight runs, clears tracking state).
  *
- * ## Why a separate coordinator?
+ * ## Multi-worker singleton leadership
  *
- * The lifecycle manager, scheduler, and job store are independent services
- * with clean single-responsibility boundaries. The coordinator provides
- * the "glue" between them without adding coupling. This pattern is used
- * throughout Paperclip (e.g. heartbeat service coordinates timers + runs).
+ * When `leaderGuard` or `processRole` is supplied, scheduled job coordination
+ * and actual scheduler dispatch are gated by singleton leadership:
+ * - `processRole: "web"` operates in `web_metadata_only` mode (never starts or
+ *   dispatches scheduled plugin jobs).
+ * - `createLeaderGatedPluginJobScheduler` wraps a `PluginJobScheduler` so both
+ *   coordinator-driven deadline ticks and direct `scheduler.tick()` calls run
+ *   strictly under singleton leadership (`requireElectedLeader: true`),
+ *   preventing follower workers from dispatching active jobs even when their
+ *   local `unregistered` set is empty.
+ * - Omitting `leaderGuard` and `processRole` preserves 100% backwards-compatible
+ *   standalone (`N=1`) behavior with zero extra queries.
  *
  * @see PLUGIN_SPEC.md §17 — Scheduled Jobs
  * @see ./plugin-job-scheduler.ts — Scheduler service
@@ -34,6 +41,7 @@ import { logger } from "../middleware/logger.js";
 import {
   SINGLETON_LEADER_SCOPES,
   type SingletonLeaderScope,
+  type WithSingletonLeadershipOptions,
 } from "./singleton-leader-lease.js";
 import {
   classifyBackgroundDutyTopology,
@@ -56,6 +64,7 @@ export interface PluginJobLeaderGuard {
   withSingletonLeadership<T>(
     scope: SingletonLeaderScope,
     fn: () => Promise<T>,
+    options?: WithSingletonLeadershipOptions,
   ): Promise<
     | { acquired: true; value: T }
     | { acquired: false; reason?: string }
@@ -67,6 +76,168 @@ export interface PluginJobLeadershipSyncResult {
   isLeader: boolean;
   registeredCount: number;
   unregisteredCount: number;
+}
+
+export interface LeaderGatedPluginJobSchedulerOptions {
+  /** Optional singleton leader guard; when omitted on non-web roles, ticks run directly. */
+  leaderGuard?: PluginJobLeaderGuard;
+  /** Singleton leader scope name (defaults to `"plugin_scheduled_jobs"`). */
+  leaderScope?: SingletonLeaderScope;
+  /**
+   * Process role override (`"all" | "web" | "worker"`). Defaults to
+   * `resolvePaperclipProcessRole()`. On `"web"`, `start()` and `tick()` are
+   * no-ops so web processes never dispatch scheduled plugin jobs.
+   */
+  processRole?: PaperclipProcessRole;
+}
+
+/**
+ * Wraps a `PluginJobScheduler` so actual scheduled job dispatch (`start()`'s
+ * coordinator callback and direct `tick()` calls) is gated by `processRole` and
+ * `leaderGuard` (`requireElectedLeader: true`).
+ *
+ * Why this is required in addition to `PluginJobCoordinator`:
+ * `createPluginJobScheduler()` tracks an `unregistered` denylist (starting empty)
+ * and scans all active `plugin_jobs` rows for any running local plugin worker.
+ * Gating only `registerPlugin()` is insufficient because a follower or `web`
+ * process whose `unregistered` set is empty would still dispatch active jobs on
+ * `tick()`. Wrapping the scheduler gates the actual dispatch path without
+ * calling `unregisterPlugin()` on followers (which would cancel the leader's
+ * in-flight `plugin_job_runs` rows in the shared database).
+ */
+export function createLeaderGatedPluginJobScheduler(
+  scheduler: PluginJobScheduler,
+  options: LeaderGatedPluginJobSchedulerOptions = {},
+): PluginJobScheduler {
+  const { leaderGuard } = options;
+  const leaderScope: SingletonLeaderScope =
+    options.leaderScope ?? SINGLETON_LEADER_SCOPES.pluginScheduledJobs;
+  const processRole = options.processRole ?? resolvePaperclipProcessRole();
+  const dutyTopology = classifyBackgroundDutyTopology("plugin_scheduled_jobs", {
+    role: processRole,
+  });
+  const log = logger.child({ service: "plugin-job-scheduler-gate" });
+  let suppressedAsNonLeader = false;
+
+  async function runGuardedTick(
+    run: () => Promise<unknown>,
+  ): Promise<boolean> {
+    if (!dutyTopology.shouldRun) {
+      return false;
+    }
+    if (!leaderGuard) {
+      await run();
+      return true;
+    }
+    const guarded = await leaderGuard.withSingletonLeadership(
+      leaderScope,
+      async () => {
+        await run();
+      },
+      { requireElectedLeader: true },
+    );
+    if (!guarded.acquired) {
+      log.debug(
+        { leaderScope, reason: guarded.reason },
+        "skipping scheduled plugin job tick on non-leader process",
+      );
+      return false;
+    }
+    return true;
+  }
+
+  return {
+    async start(coordinator) {
+      if (!dutyTopology.shouldRun) {
+        log.debug(
+          { processRole },
+          "skipping plugin job scheduler startup on web_metadata_only process role",
+        );
+        return;
+      }
+      if (!leaderGuard) {
+        await scheduler.start(coordinator);
+        return;
+      }
+
+      // Proxy the delivery coordinator's `register()` so the real scheduler's
+      // deadline worker invokes `tick` exclusively under singleton leadership.
+      // When skipped on a non-leader worker, suppress `hasPending`/`nextRunAt`
+      // until a wake or leadership change so followers stay 100% quiet and
+      // never spin in a retry loop.
+      const gatedCoordinator = new Proxy(coordinator, {
+        get(target, prop, receiver) {
+          if (prop === "register") {
+            return (
+              queue: Parameters<typeof coordinator.register>[0],
+              spec: Parameters<typeof coordinator.register>[1],
+            ) =>
+              target.register(queue, {
+                ...spec,
+                run: async (signal) => {
+                  const ran = await runGuardedTick(() => spec.run(signal));
+                  suppressedAsNonLeader = !ran;
+                },
+                hasPending: async () =>
+                  suppressedAsNonLeader ? false : spec.hasPending(),
+                nextRunAt: () =>
+                  suppressedAsNonLeader ? null : (spec.nextRunAt?.() ?? null),
+                onSettled: (hints) => {
+                  suppressedAsNonLeader = false;
+                  spec.onSettled?.(hints);
+                },
+              });
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+      await scheduler.start(gatedCoordinator);
+    },
+
+    async stop() {
+      suppressedAsNonLeader = false;
+      if (!dutyTopology.shouldRun) return;
+      await scheduler.stop();
+    },
+
+    async registerPlugin(pluginId) {
+      if (!dutyTopology.shouldRun) return;
+      suppressedAsNonLeader = false;
+      await scheduler.registerPlugin(pluginId);
+    },
+
+    async unregisterPlugin(pluginId) {
+      if (!dutyTopology.shouldRun) return;
+      await scheduler.unregisterPlugin(pluginId);
+    },
+
+    async triggerJob(jobId, trigger = "manual") {
+      if (!dutyTopology.shouldRun) {
+        throw new Error("Plugin job scheduler is disabled on web_metadata_only process role");
+      }
+      return scheduler.triggerJob(jobId, trigger);
+    },
+
+    async tick(signal) {
+      suppressedAsNonLeader = false;
+      await runGuardedTick(() => scheduler.tick(signal));
+    },
+
+    diagnostics() {
+      if (!dutyTopology.shouldRun) {
+        return {
+          running: false,
+          activeJobCount: 0,
+          activeJobIds: [],
+          tickCount: 0,
+          lastTickAt: null,
+        };
+      }
+      return scheduler.diagnostics();
+    },
+  };
 }
 
 /**
@@ -123,8 +294,9 @@ export interface PluginJobCoordinator {
   /**
    * Event-driven leadership reconciliation for multi-worker failover/demotion.
    * Registers known loaded plugins when this worker becomes the singleton
-   * leader and unregisters them when leadership moves elsewhere. Issues zero
-   * background timers.
+   * leader and releases local registration tracking on demotion (without
+   * cancelling in-flight shared DB runs belonging to the new leader). Issues
+   * zero background timers.
    */
   syncLeadership(): Promise<PluginJobLeadershipSyncResult>;
 
@@ -250,6 +422,13 @@ export function createPluginJobCoordinator(
       await jobStore.syncJobDeclarations(pluginId, jobDeclarations);
       if (!isCurrentGeneration(pluginId, generation)) return false;
       await scheduler.registerPlugin(pluginId);
+      // Re-check after registerPlugin resolves: if stop(), plugin.disabled, or
+      // plugin.unloaded arrived while registerPlugin was in flight, clean up
+      // the stale registration rather than leaking it into `registeredPlugins`.
+      if (!isCurrentGeneration(pluginId, generation)) {
+        await scheduler.unregisterPlugin(pluginId);
+        return false;
+      }
       registeredPlugins.add(pluginId);
       return true;
     };
@@ -258,9 +437,13 @@ export function createPluginJobCoordinator(
       return executeSyncAndRegister();
     }
 
+    // Re-verify elected leadership atomically inside the advisory-lock
+    // transaction to close any TOCTOU window between `isLeader()` and lock
+    // acquisition.
     const guarded = await leaderGuard.withSingletonLeadership(
       leaderScope,
       executeSyncAndRegister,
+      { requireElectedLeader: true },
     );
     if (!guarded.acquired) {
       log.debug(
@@ -359,9 +542,26 @@ export function createPluginJobCoordinator(
       if (removeData && dutyTopology.shouldRun) {
         log.info({ pluginId, pluginKey }, "purging job data for uninstalled plugin");
         if (leaderGuard) {
-          await leaderGuard.withSingletonLeadership(leaderScope, async () => {
-            await jobStore.deleteAllJobs(pluginId);
-          });
+          const guarded = await leaderGuard.withSingletonLeadership(
+            leaderScope,
+            async () => {
+              await jobStore.deleteAllJobs(pluginId);
+            },
+            { requireElectedLeader: true },
+          );
+          if (!guarded.acquired) {
+            if (guarded.reason === "lock_contended") {
+              log.warn(
+                { pluginId, pluginKey, leaderScope, reason: guarded.reason },
+                "plugin job data purge skipped due to singleton lock contention",
+              );
+            } else {
+              log.debug(
+                { pluginId, pluginKey, leaderScope, reason: guarded.reason },
+                "plugin job data purge skipped on non-leader worker",
+              );
+            }
+          }
         } else {
           await jobStore.deleteAllJobs(pluginId);
         }
@@ -388,22 +588,13 @@ export function createPluginJobCoordinator(
       : true;
 
     if (!eligible) {
-      let unregisteredCount = 0;
-      for (const pluginId of [...registeredPlugins]) {
-        try {
-          await scheduler.unregisterPlugin(pluginId);
-          registeredPlugins.delete(pluginId);
-          unregisteredCount += 1;
-        } catch (err) {
-          log.error(
-            {
-              pluginId,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            "failed to unregister plugin from scheduler during leadership demotion",
-          );
-        }
-      }
+      // Do NOT call `scheduler.unregisterPlugin(pluginId)` during leadership
+      // demotion: `PluginJobScheduler.unregisterPlugin` cancels in-flight
+      // `plugin_job_runs` rows in the shared DB, which would abort runs already
+      // started by the new leader. Actual dispatch suppression on non-leaders
+      // is enforced by `createLeaderGatedPluginJobScheduler`.
+      const unregisteredCount = registeredPlugins.size;
+      registeredPlugins.clear();
       return { isLeader: false, registeredCount: 0, unregisteredCount };
     }
 

@@ -2,18 +2,21 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
+  createLeaderGatedPluginJobScheduler,
   createPluginJobCoordinator,
   type PluginJobLeaderGuard,
 } from "./plugin-job-coordinator.js";
 import type { PluginLifecycleManager } from "./plugin-lifecycle.js";
 import type { PluginJobScheduler } from "./plugin-job-scheduler.js";
 import type { PluginJobStore } from "./plugin-job-store.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { SINGLETON_LEADER_SCOPES } from "./singleton-leader-lease.js";
 
 function createHarness(options: {
   leaderGuard?: PluginJobLeaderGuard;
   processRole?: "all" | "web" | "worker";
   manifests?: Record<string, PaperclipPluginManifestV1>;
+  registerPluginImpl?: (pluginId: string) => Promise<void>;
 } = {}) {
   const listeners = new Map<string, Set<(payload: any) => void>>();
   const lifecycle = {
@@ -33,7 +36,7 @@ function createHarness(options: {
     for (const fn of listeners.get(event) ?? []) fn(payload);
   };
   const scheduler = {
-    registerPlugin: vi.fn(async () => {}),
+    registerPlugin: vi.fn(options.registerPluginImpl ?? (async () => {})),
     unregisterPlugin: vi.fn(async () => {}),
   };
   const jobStore = {
@@ -120,12 +123,13 @@ describe("createPluginJobCoordinator", () => {
     coordinator.stop();
   });
 
-  it("gates plugin job sync and registration behind leaderGuard and handles leadership failover cleanly", async () => {
+  it("enforces requireElectedLeader on sync and unload, and demotes without cancelling shared runs", async () => {
     let leader = false;
+    const leadershipCalls: Array<{ scope: string; requireElectedLeader?: boolean }> = [];
     const leaderGuard: PluginJobLeaderGuard = {
       isLeader: vi.fn(async () => leader),
-      withSingletonLeadership: vi.fn(async (scope, fn) => {
-        expect(scope).toBe(SINGLETON_LEADER_SCOPES.pluginScheduledJobs);
+      withSingletonLeadership: vi.fn(async (scope, fn, opts) => {
+        leadershipCalls.push({ scope, requireElectedLeader: opts?.requireElectedLeader });
         if (!leader) return { acquired: false as const, reason: "peer_is_leader" };
         const value = await fn();
         return { acquired: true as const, value };
@@ -155,10 +159,13 @@ describe("createPluginJobCoordinator", () => {
       unregisteredCount: 0,
     });
     expect(scheduler.registerPlugin).toHaveBeenCalledTimes(2);
-    expect(scheduler.registerPlugin).toHaveBeenNthCalledWith(1, "p-1");
-    expect(scheduler.registerPlugin).toHaveBeenNthCalledWith(2, "p-2");
+    expect(leadershipCalls).toEqual([
+      { scope: SINGLETON_LEADER_SCOPES.pluginScheduledJobs, requireElectedLeader: true },
+      { scope: SINGLETON_LEADER_SCOPES.pluginScheduledJobs, requireElectedLeader: true },
+    ]);
 
-    // Demotion: another worker becomes leader -> local scheduler unregisters all plugins.
+    // Demotion clears local tracking WITHOUT calling unregisterPlugin (which would
+    // cancel the new leader's in-flight shared DB runs).
     leader = false;
     const demoted = await coordinator.syncLeadership();
     expect(demoted).toEqual({
@@ -166,8 +173,38 @@ describe("createPluginJobCoordinator", () => {
       registeredCount: 0,
       unregisteredCount: 2,
     });
-    expect(scheduler.unregisterPlugin).toHaveBeenCalledTimes(2);
+    expect(scheduler.unregisterPlugin).not.toHaveBeenCalled();
 
+    // Unload with removeData passes requireElectedLeader: true and skips purge when non-leader.
+    emit("plugin.unloaded", { pluginId: "p-1", pluginKey: "acme.cron", removeData: true });
+    await coordinator.flush();
+    expect(jobStore.deleteAllJobs).not.toHaveBeenCalled();
+    expect(leadershipCalls.at(-1)).toEqual({
+      scope: SINGLETON_LEADER_SCOPES.pluginScheduledJobs,
+      requireElectedLeader: true,
+    });
+
+    coordinator.stop();
+  });
+
+  it("handles lock_contended during plugin.unloaded data purge without throwing", async () => {
+    const leaderGuard: PluginJobLeaderGuard = {
+      isLeader: async () => true,
+      withSingletonLeadership: vi.fn(async () => ({
+        acquired: false as const,
+        reason: "lock_contended",
+      })),
+    };
+    const { coordinator, emit, jobStore } = createHarness({
+      processRole: "worker",
+      leaderGuard,
+    });
+    coordinator.start();
+
+    emit("plugin.unloaded", { pluginId: "p-contended", pluginKey: "acme.cron", removeData: true });
+    await coordinator.flush();
+
+    expect(jobStore.deleteAllJobs).not.toHaveBeenCalled();
     coordinator.stop();
   });
 
@@ -192,12 +229,154 @@ describe("createPluginJobCoordinator", () => {
     coordinator.start();
 
     emit("plugin.loaded", { pluginId: "p-race", pluginKey: "acme.cron" });
-    // Disable arrives before the loaded handler finishes awaiting leadership.
     emit("plugin.disabled", { pluginId: "p-race", pluginKey: "acme.cron", reason: "disabled" });
     releaseLock();
     await coordinator.flush();
 
     expect(scheduler.registerPlugin).not.toHaveBeenCalled();
     coordinator.stop();
+  });
+
+  it("cleans up a stale registration if stop() arrives while scheduler.registerPlugin is in flight", async () => {
+    let enteredRegister!: () => void;
+    const registerEntered = new Promise<void>((resolve) => {
+      enteredRegister = resolve;
+    });
+    let releaseRegister!: () => void;
+    const registerGate = new Promise<void>((resolve) => {
+      releaseRegister = resolve;
+    });
+
+    const leaderGuard: PluginJobLeaderGuard = {
+      isLeader: async () => true,
+      withSingletonLeadership: async (_scope, fn) => {
+        const value = await fn();
+        return { acquired: true as const, value };
+      },
+    };
+
+    const { coordinator, emit, scheduler } = createHarness({
+      processRole: "worker",
+      leaderGuard,
+      registerPluginImpl: async () => {
+        enteredRegister();
+        await registerGate;
+      },
+    });
+    coordinator.start();
+
+    emit("plugin.loaded", { pluginId: "p-stop-race", pluginKey: "acme.cron" });
+    await registerEntered;
+
+    // stop() fires while scheduler.registerPlugin() is still awaiting.
+    coordinator.stop();
+    releaseRegister();
+    await coordinator.flush();
+
+    expect(scheduler.registerPlugin).toHaveBeenCalledWith("p-stop-race");
+    expect(scheduler.unregisterPlugin).toHaveBeenCalledWith("p-stop-race");
+  });
+});
+
+describe("createLeaderGatedPluginJobScheduler", () => {
+  it("disables start, tick, and triggerJob on processRole=web with zero scheduler calls", async () => {
+    const inner: PluginJobScheduler = {
+      start: vi.fn(async () => {}),
+      stop: vi.fn(async () => {}),
+      registerPlugin: vi.fn(async () => {}),
+      unregisterPlugin: vi.fn(async () => {}),
+      triggerJob: vi.fn(async () => ({ runId: "r-1", jobId: "j-1" })),
+      tick: vi.fn(async () => {}),
+      diagnostics: vi.fn(() => ({
+        running: true,
+        activeJobCount: 0,
+        activeJobIds: [],
+        tickCount: 1,
+        lastTickAt: null,
+      })),
+    };
+
+    const gated = createLeaderGatedPluginJobScheduler(inner, { processRole: "web" });
+    const deliveryCoordinator = {
+      register: vi.fn(),
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+
+    await gated.start(deliveryCoordinator);
+    await gated.tick();
+    await expect(gated.triggerJob("j-1")).rejects.toThrow(/web_metadata_only/);
+    expect(gated.diagnostics()).toEqual({
+      running: false,
+      activeJobCount: 0,
+      activeJobIds: [],
+      tickCount: 0,
+      lastTickAt: null,
+    });
+    expect(inner.start).not.toHaveBeenCalled();
+    expect(inner.tick).not.toHaveBeenCalled();
+    expect(inner.triggerJob).not.toHaveBeenCalled();
+  });
+
+  it("gates coordinator-registered runs and stays quiet on followers without retry loops", async () => {
+    let leader = false;
+    let registeredSpec: any;
+    const deliveryCoordinator = {
+      register: vi.fn((_queue: string, spec: any) => {
+        registeredSpec = spec;
+        return { ready: Promise.resolve(), wake: vi.fn(), stop: async () => {} };
+      }),
+    } as unknown as ReturnType<typeof createDeliveryWorkCoordinator>;
+
+    const innerRun = vi.fn(async () => {});
+    const inner: PluginJobScheduler = {
+      start: vi.fn(async (coord) => {
+        coord.register("plugin_schedules" as any, {
+          retryMs: 30_000,
+          run: innerRun,
+          hasPending: async () => true,
+          nextRunAt: () => Date.now() + 30_000,
+        });
+      }),
+      stop: vi.fn(async () => {}),
+      registerPlugin: vi.fn(async () => {}),
+      unregisterPlugin: vi.fn(async () => {}),
+      triggerJob: vi.fn(async () => ({ runId: "r-1", jobId: "j-1" })),
+      tick: vi.fn(async () => {}),
+      diagnostics: vi.fn(() => ({
+        running: true,
+        activeJobCount: 0,
+        activeJobIds: [],
+        tickCount: 0,
+        lastTickAt: null,
+      })),
+    };
+
+    const leaderGuard: PluginJobLeaderGuard = {
+      withSingletonLeadership: vi.fn(async (_scope, fn, opts) => {
+        expect(opts?.requireElectedLeader).toBe(true);
+        if (!leader) return { acquired: false as const, reason: "peer_is_leader" };
+        const value = await fn();
+        return { acquired: true as const, value };
+      }),
+    };
+
+    const gated = createLeaderGatedPluginJobScheduler(inner, {
+      processRole: "worker",
+      leaderGuard,
+    });
+    await gated.start(deliveryCoordinator);
+
+    // Follower run skips innerRun and suppresses hasPending/nextRunAt so it stays quiet.
+    await registeredSpec.run(new AbortController().signal);
+    expect(innerRun).not.toHaveBeenCalled();
+    expect(await registeredSpec.hasPending()).toBe(false);
+    expect(registeredSpec.nextRunAt()).toBeNull();
+
+    // After promotion + registerPlugin wake, leader runs innerRun normally.
+    leader = true;
+    await gated.registerPlugin("p-1");
+    await registeredSpec.run(new AbortController().signal);
+    expect(innerRun).toHaveBeenCalledTimes(1);
+    expect(await registeredSpec.hasPending()).toBe(true);
+    expect(registeredSpec.nextRunAt()).not.toBeNull();
   });
 });

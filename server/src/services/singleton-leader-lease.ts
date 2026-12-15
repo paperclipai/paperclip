@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
-import { controllerInstances, type Db } from "@paperclipai/db";
+import {
+  controllerInstances,
+  dedicatedDbConnectionStats,
+  withDedicatedDbConnection,
+  type Db,
+} from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
 
 /**
@@ -13,13 +18,15 @@ import { currentControllerBootId } from "./controller-process-identity.js";
  * - Zero session-level advisory locks (`pg_advisory_lock`) or long-lived open
  *   connections. Short sweeps use transaction-scoped non-blocking
  *   `pg_try_advisory_xact_lock(hashtextextended('singleton_leader:' || scope, 0))`
- *   combined with a `controller_instances` liveness check, releasing both lock
- *   and connection immediately when the transaction commits or rolls back.
+ *   on a dedicated lock connection (preventing main-pool deadlocks even when
+ *   `DATABASE_POOL_MAX=1`), combined with a `controller_instances` liveness
+ *   check, releasing both lock and transaction immediately on commit/rollback.
  * - Stateful long-lived duties (such as inbound chat gateways) query
- *   deterministic live leadership (`resolveSingletonLeaderBootId`) over live
- *   `controller_instances` rows (`stopped_at is null and fenced_at is null and
- *   lease_expires_at > now()`) on demand, failing over automatically when the
- *   previous leader stops, is fenced, or expires.
+ *   deterministic live leadership (`resolveSingletonLeaderBootId`) over live,
+ *   singleton-eligible `controller_instances` rows (`stopped_at is null and
+ *   fenced_at is null and lease_expires_at > now()`, excluding `process_role = 'web'`)
+ *   on demand, failing over automatically when the previous leader stops, is
+ *   fenced, or expires.
  * - Standalone `N=1` deployments work automatically with zero env flags even
  *   when `controller_instances` has no live rows yet.
  */
@@ -36,6 +43,8 @@ export type KnownSingletonLeaderScope =
 export type SingletonLeaderScope = KnownSingletonLeaderScope | (string & {});
 
 export type SingletonLeaderElectionStrategy = "rendezvous" | "lowest_epoch";
+
+export type SingletonLeaderProcessRole = "all" | "web" | "worker";
 
 export interface SingletonLeaderCandidate {
   bootId: string;
@@ -54,6 +63,7 @@ export interface SingletonLeadershipContext {
 
 export type SingletonLeadershipSkipReason =
   | "disarmed"
+  | "role_ineligible"
   | "boot_stopped"
   | "boot_fenced"
   | "no_live_candidates"
@@ -85,20 +95,31 @@ export interface SingletonLeadershipEvaluation {
     | "peer_is_leader"
     | "boot_stopped"
     | "boot_fenced"
+    | "role_ineligible"
     | "disarmed";
   liveCandidateCount: number;
 }
 
 export interface ResolveSingletonLeaderOptions {
   strategy?: SingletonLeaderElectionStrategy;
+  /**
+   * Optional allowlist of boot IDs eligible to lead this scope. When provided,
+   * live `controller_instances` rows outside this set are ignored.
+   */
+  eligibleBootIds?: readonly string[];
+  /**
+   * Optional denylist of boot IDs excluded from leading this scope (for example
+   * known `web`-only boots in deployments without a `process_role` column).
+   */
+  excludeBootIds?: readonly string[];
 }
 
 export interface WithSingletonLeadershipOptions {
   /**
-   * When true, also enforces deterministic live-leader election over active
-   * `controller_instances` rows before acquiring the transaction-scoped
-   * advisory lock (falling back to standalone execution when no live rows
-   * exist unless `allowStandaloneFallback` is false).
+   * When true, also enforces deterministic live-leader election over active,
+   * singleton-eligible `controller_instances` rows before acquiring the
+   * transaction-scoped advisory lock (falling back to standalone execution when
+   * no live eligible rows exist unless `allowStandaloneFallback` is false).
    */
   requireElectedLeader?: boolean;
 }
@@ -108,15 +129,25 @@ export interface CreateSingletonLeaderElectorOptions {
   bootId?: string;
   /** Deterministic leader selection strategy over live `controller_instances`. */
   strategy?: SingletonLeaderElectionStrategy;
+  /**
+   * Process role for this instance (`"all" | "web" | "worker"`). When `"web"`,
+   * this elector is never eligible to hold singleton leadership and short-circuits
+   * with zero SQL statements. Defaults to `"all"` when omitted.
+   */
+  processRole?: SingletonLeaderProcessRole;
   /** Start disarmed so calls short-circuit with zero SQL until `arm()` is called. */
   startDisarmed?: boolean;
   /**
    * Allow standalone `N=1` leadership when `controller_instances` has zero live
-   * rows (defaults to `true` so single-process setups work with zero env flags).
+   * eligible rows (defaults to `true` so single-process setups work with zero env flags).
    */
   allowStandaloneFallback?: boolean;
   /** Default `requireElectedLeader` posture for `withSingletonLeadership`. */
   requireElectedLeader?: boolean;
+  /** Optional dynamic or static allowlist of boot IDs eligible to hold leadership. */
+  eligibleBootIds?: readonly string[] | (() => readonly string[] | undefined);
+  /** Optional dynamic or static denylist of boot IDs excluded from leadership. */
+  excludeBootIds?: readonly string[] | (() => readonly string[] | undefined);
 }
 
 export interface SingletonLeaderElector {
@@ -136,6 +167,14 @@ export interface SingletonLeaderElector {
 }
 
 const ADVISORY_LOCK_KEY_PREFIX = "singleton_leader:";
+
+/**
+ * Excludes `web`-only rows from singleton leader elections whenever
+ * `controller_instances.process_role` is present in the schema, while staying
+ * schema-compatible when the column does not yet exist (`to_jsonb(...)->>'process_role'`
+ * returns `null` and defaults to `'all'`).
+ */
+const SINGLETON_ELIGIBLE_ROLE_SQL = sql`coalesce(lower(to_jsonb(controller_instances)->>'process_role'), 'all') <> 'web'`;
 
 function normalizeSingletonScope(scope: string): string {
   const normalized = typeof scope === "string" ? scope.trim() : "";
@@ -160,6 +199,27 @@ function compareAscii(left: string, right: string): number {
 
 function rendezvousWeight(scope: string, bootId: string): Buffer {
   return createHash("sha256").update(`${scope}\0${bootId}`).digest();
+}
+
+function resolveBootIdFilter(
+  value: readonly string[] | (() => readonly string[] | undefined) | undefined,
+): readonly string[] | undefined {
+  return typeof value === "function" ? value() : value;
+}
+
+function filterEligibleCandidates<T extends { bootId: string }>(
+  candidates: readonly T[],
+  eligibleBootIds?: readonly string[],
+  excludeBootIds?: readonly string[],
+): T[] {
+  const allow = eligibleBootIds ? new Set(eligibleBootIds) : null;
+  const deny = excludeBootIds && excludeBootIds.length > 0 ? new Set(excludeBootIds) : null;
+  if (!allow && !deny) return [...candidates];
+  return candidates.filter((candidate) => {
+    if (allow && !allow.has(candidate.bootId)) return false;
+    if (deny && deny.has(candidate.bootId)) return false;
+    return true;
+  });
 }
 
 /**
@@ -246,6 +306,7 @@ interface ControllerCandidateRow {
   stopped: boolean;
   fenced: boolean;
   live: boolean;
+  roleEligible: boolean;
 }
 
 async function queryOwnAndLiveCandidates(
@@ -259,6 +320,7 @@ async function queryOwnAndLiveCandidates(
       stopped: sql<boolean>`${controllerInstances.stoppedAt} is not null`,
       fenced: sql<boolean>`${controllerInstances.fencedAt} is not null`,
       live: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
+      roleEligible: SINGLETON_ELIGIBLE_ROLE_SQL.mapWith(Boolean),
     })
     .from(controllerInstances)
     .where(
@@ -268,6 +330,7 @@ async function queryOwnAndLiveCandidates(
           isNull(controllerInstances.stoppedAt),
           isNull(controllerInstances.fencedAt),
           sql`${controllerInstances.leaseExpiresAt} > now()`,
+          SINGLETON_ELIGIBLE_ROLE_SQL,
         ),
       ),
     )
@@ -280,13 +343,35 @@ function evaluateRows(
   normalizedScope: string,
   strategy: SingletonLeaderElectionStrategy,
   allowStandaloneFallback: boolean,
+  eligibleBootIds?: readonly string[],
+  excludeBootIds?: readonly string[],
 ): SingletonLeadershipEvaluation {
   const ownRow = rows.find((row) => row.bootId === bootId);
-  const liveCandidates: SingletonLeaderCandidate[] = rows
-    .filter((row) => !row.stopped && !row.fenced && row.live)
+  const rawLiveCandidates: SingletonLeaderCandidate[] = rows
+    .filter((row) => !row.stopped && !row.fenced && row.live && row.roleEligible)
     .map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) }));
+  const liveCandidates = filterEligibleCandidates(
+    rawLiveCandidates,
+    eligibleBootIds,
+    excludeBootIds,
+  );
   const elected = selectSingletonLeaderBootId(liveCandidates, normalizedScope, strategy);
 
+  const ownFilteredOut =
+    (ownRow && !ownRow.roleEligible)
+    || (eligibleBootIds !== undefined && !eligibleBootIds.includes(bootId))
+    || (excludeBootIds !== undefined && excludeBootIds.includes(bootId));
+
+  if (ownFilteredOut) {
+    return {
+      scope: normalizedScope,
+      bootId,
+      leaderBootId: elected,
+      isLeader: false,
+      reason: "role_ineligible",
+      liveCandidateCount: liveCandidates.length,
+    };
+  }
   if (ownRow?.stopped) {
     return {
       scope: normalizedScope,
@@ -348,11 +433,13 @@ function evaluateRows(
 }
 
 /**
- * Deterministic live-leader query over live `controller_instances` rows
- * (`stopped_at is null and fenced_at is null and lease_expires_at > now()`).
+ * Deterministic live-leader query over live, singleton-eligible
+ * `controller_instances` rows (`stopped_at is null and fenced_at is null and
+ * lease_expires_at > now()` and `process_role <> 'web'`).
  *
- * Returns the elected `bootId` or `null` when no live controller instances exist.
- * Issues a single read query on demand with zero background timers or open sockets.
+ * Returns the elected `bootId` or `null` when no live eligible controller
+ * instances exist. Issues a single read query on demand with zero background
+ * timers or open sockets.
  */
 export async function resolveSingletonLeaderBootId(
   db: Pick<Db, "select">,
@@ -371,12 +458,18 @@ export async function resolveSingletonLeaderBootId(
         isNull(controllerInstances.stoppedAt),
         isNull(controllerInstances.fencedAt),
         sql`${controllerInstances.leaseExpiresAt} > now()`,
+        SINGLETON_ELIGIBLE_ROLE_SQL,
       ),
     )
     .orderBy(asc(controllerInstances.epoch), asc(controllerInstances.bootId));
 
-  return selectSingletonLeaderBootId(
+  const eligible = filterEligibleCandidates(
     rows.map((row) => ({ bootId: row.bootId, epoch: Number(row.epoch) })),
+    options.eligibleBootIds,
+    options.excludeBootIds,
+  );
+  return selectSingletonLeaderBootId(
+    eligible,
     normalizedScope,
     options.strategy ?? "rendezvous",
   );
@@ -385,8 +478,9 @@ export async function resolveSingletonLeaderBootId(
 /**
  * Creates a sleep-aware singleton leader elector bound to a database client.
  *
- * Never registers timers or persistent Postgres connections. When idle or
- * disarmed, it performs zero SQL statements.
+ * Never registers timers or persistent Postgres connections. When idle,
+ * disarmed, or configured with `processRole: "web"`, it performs zero SQL
+ * statements.
  */
 export function createSingletonLeaderElector(
   db: SingletonLeaderDb,
@@ -394,9 +488,24 @@ export function createSingletonLeaderElector(
 ): SingletonLeaderElector {
   const bootId = options.bootId?.trim() || currentControllerBootId();
   const strategy: SingletonLeaderElectionStrategy = options.strategy ?? "rendezvous";
+  const processRole: SingletonLeaderProcessRole = options.processRole ?? "all";
   const allowStandaloneFallback = options.allowStandaloneFallback ?? true;
   const defaultRequireElectedLeader = options.requireElectedLeader ?? false;
   let armed = !(options.startDisarmed ?? false);
+
+  function runLockTransaction<T>(
+    action: (tx: SingletonLeaderTransaction) => Promise<T>,
+  ): Promise<T> {
+    // Use Paperclip's shared dedicated-connection facility for `createDb`
+    // clients so holding the transaction-scoped advisory lock across `fn`
+    // cannot deadlock when `fn` queries the main `db` pool with `maxConnections: 1`.
+    if (dedicatedDbConnectionStats(db as Db) !== null) {
+      return withDedicatedDbConnection(db as Db, (dedicated) =>
+        dedicated.transaction(action),
+      );
+    }
+    return db.transaction(action);
+  }
 
   async function evaluateLeadership(
     scope: SingletonLeaderScope,
@@ -412,8 +521,26 @@ export function createSingletonLeaderElector(
         liveCandidateCount: 0,
       };
     }
+    if (processRole === "web") {
+      return {
+        scope: normalizedScope,
+        bootId,
+        leaderBootId: null,
+        isLeader: false,
+        reason: "role_ineligible",
+        liveCandidateCount: 0,
+      };
+    }
     const rows = await queryOwnAndLiveCandidates(db, bootId);
-    return evaluateRows(rows, bootId, normalizedScope, strategy, allowStandaloneFallback);
+    return evaluateRows(
+      rows,
+      bootId,
+      normalizedScope,
+      strategy,
+      allowStandaloneFallback,
+      resolveBootIdFilter(options.eligibleBootIds),
+      resolveBootIdFilter(options.excludeBootIds),
+    );
   }
 
   return {
@@ -431,7 +558,11 @@ export function createSingletonLeaderElector(
     async resolveLeader(scope: SingletonLeaderScope): Promise<string | null> {
       const normalizedScope = normalizeSingletonScope(scope);
       if (!armed) return null;
-      return resolveSingletonLeaderBootId(db, normalizedScope, { strategy });
+      return resolveSingletonLeaderBootId(db, normalizedScope, {
+        strategy,
+        eligibleBootIds: resolveBootIdFilter(options.eligibleBootIds),
+        excludeBootIds: resolveBootIdFilter(options.excludeBootIds),
+      });
     },
     evaluateLeadership,
     async isLeader(scope: SingletonLeaderScope): Promise<boolean> {
@@ -447,11 +578,16 @@ export function createSingletonLeaderElector(
       if (!armed) {
         return { acquired: false, reason: "disarmed", leaderBootId: null };
       }
+      if (processRole === "web") {
+        return { acquired: false, reason: "role_ineligible", leaderBootId: null };
+      }
 
       const requireElected = callOptions.requireElectedLeader ?? defaultRequireElectedLeader;
       const lockKey = singletonLeaderAdvisoryLockKey(normalizedScope);
+      const eligibleBootIds = resolveBootIdFilter(options.eligibleBootIds);
+      const excludeBootIds = resolveBootIdFilter(options.excludeBootIds);
 
-      return db.transaction(async (tx): Promise<SingletonLeadershipResult<T>> => {
+      return runLockTransaction(async (tx): Promise<SingletonLeadershipResult<T>> => {
         if (requireElected) {
           const rows = await queryOwnAndLiveCandidates(tx, bootId);
           const evaluation = evaluateRows(
@@ -460,21 +596,27 @@ export function createSingletonLeaderElector(
             normalizedScope,
             strategy,
             allowStandaloneFallback,
+            eligibleBootIds,
+            excludeBootIds,
           );
           if (!evaluation.isLeader) {
             const skipReason: SingletonLeadershipSkipReason =
-              evaluation.reason === "boot_stopped"
-                ? "boot_stopped"
-                : evaluation.reason === "boot_fenced"
-                  ? "boot_fenced"
-                  : evaluation.reason === "no_live_candidates"
-                    ? "no_live_candidates"
-                    : "peer_is_leader";
+              evaluation.reason === "role_ineligible"
+                ? "role_ineligible"
+                : evaluation.reason === "boot_stopped"
+                  ? "boot_stopped"
+                  : evaluation.reason === "boot_fenced"
+                    ? "boot_fenced"
+                    : evaluation.reason === "no_live_candidates"
+                      ? "no_live_candidates"
+                      : "peer_is_leader";
             return {
               acquired: false,
               reason: skipReason,
               leaderBootId:
-                skipReason === "boot_stopped" || skipReason === "boot_fenced"
+                skipReason === "boot_stopped"
+                || skipReason === "boot_fenced"
+                || skipReason === "role_ineligible"
                   ? null
                   : evaluation.leaderBootId,
             };
@@ -501,31 +643,49 @@ export function createSingletonLeaderElector(
           };
         }
 
+        if (
+          (eligibleBootIds !== undefined && !eligibleBootIds.includes(bootId))
+          || (excludeBootIds !== undefined && excludeBootIds.includes(bootId))
+        ) {
+          return { acquired: false, reason: "role_ineligible", leaderBootId: null };
+        }
+
         // Fast single-round-trip path for short/periodic sweeps: verify this boot is
-        // neither stopped nor fenced in `controller_instances` before attempting the
-        // non-blocking transaction-scoped advisory lock.
+        // singleton-eligible and neither stopped nor fenced in `controller_instances`
+        // before attempting the non-blocking transaction-scoped advisory lock.
         const gateRows = readExecutedRows<{
           bootStopped: boolean;
           bootFenced: boolean;
+          roleIneligible: boolean;
           acquired: boolean;
         }>(
           await tx.execute(sql`
             with own as (
-              select stopped_at, fenced_at
+              select
+                stopped_at,
+                fenced_at,
+                not (${SINGLETON_ELIGIBLE_ROLE_SQL}) as role_ineligible
               from controller_instances
               where boot_id = ${bootId}
             )
             select
               coalesce((select stopped_at is not null from own limit 1), false) as "bootStopped",
               coalesce((select fenced_at is not null from own limit 1), false) as "bootFenced",
+              coalesce((select role_ineligible from own limit 1), false) as "roleIneligible",
               case
-                when coalesce((select stopped_at is not null or fenced_at is not null from own limit 1), false)
+                when coalesce(
+                  (select stopped_at is not null or fenced_at is not null or role_ineligible from own limit 1),
+                  false
+                )
                   then false
                 else pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0))
               end as "acquired"
           `),
         );
         const gate = gateRows[0];
+        if (gate?.roleIneligible) {
+          return { acquired: false, reason: "role_ineligible", leaderBootId: null };
+        }
         if (gate?.bootStopped) {
           return { acquired: false, reason: "boot_stopped", leaderBootId: null };
         }
