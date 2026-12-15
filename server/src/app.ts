@@ -82,6 +82,7 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import {
@@ -735,6 +736,7 @@ export async function createApp(
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
   app.use(authorizationReadScope);
+  app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);

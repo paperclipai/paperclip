@@ -419,8 +419,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         for (const key of [...runScopedMentionedSkillKeys.filter(key => !shadowedSkills?.some(skill => skill.key === key)), ...(hasStoredVersions ? [] : environmentSkills)]) {
           const entry = entries.find(candidate => candidate.key === key);
           if (!entry || entry.sourceStatus === "missing") {
-            throw new ConfigurationIncompleteFailure("A referenced skill is unavailable. Restore its installed version or update the task's skill reference.", {
-              configurationIncomplete: { reason: "skill_unavailable", skillKey: key, actionUrl: "/skills" },
+            identityRedactor.addSecretValues(collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
+            const detail = identityRedactor.redact(entry?.missingDetail?.trim());
+            throw new ConfigurationIncompleteFailure(`A referenced skill is unavailable.${detail ? ` ${detail}` : " Restore its installed version or update the task's skill reference."}`, {
+              configurationIncomplete: { reason: "skill_unavailable", skillKey: key, actionUrl: "/skills",
+                ...(entry?.versionId ? { skillVersionId: entry.versionId } : {}), ...(detail ? { detail } : {}) },
             });
           }
         }
