@@ -97,11 +97,11 @@ export interface TerminalResultCleanupEvidence {
   forceKilled: boolean;
 }
 
-interface RunningProcess {
+export interface RunningProcess {
   child: ChildProcess;
   graceSec: number;
   processGroupId: number | null;
-  remoteSignal?: (signal: NodeJS.Signals) => Promise<boolean>;
+  remoteStop?: (signal: NodeJS.Signals, graceMs: number) => Promise<boolean>;
 }
 
 interface SpawnTarget {
@@ -111,7 +111,7 @@ interface SpawnTarget {
   env?: Record<string, string | undefined>;
   cleanup?: () => Promise<void>;
   stdinPrefix?: string;
-  remoteSignal?: (signal: NodeJS.Signals) => Promise<boolean>;
+  remoteStop?: (signal: NodeJS.Signals, graceMs: number) => Promise<boolean>;
 }
 
 type RemoteExecutionSpec = SshRemoteExecutionSpec;
@@ -156,6 +156,23 @@ export function signalRunningProcess(
   if (running.child.exitCode === null && running.child.signalCode === null) {
     running.child.kill(signal);
   }
+}
+
+export async function stopRunningProcess(
+  running: Pick<RunningProcess, "child" | "processGroupId" | "graceSec" | "remoteStop">,
+  options: {
+    signal?: NodeJS.Signals;
+    remoteSignal?: NodeJS.Signals;
+    graceMs?: number;
+    stopLocal?: (signal: NodeJS.Signals | undefined, graceMs: number) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const graceMs = options.graceMs ?? Math.max(1, running.graceSec) * 1000;
+  if (running.remoteStop) {
+    await running.remoteStop(options.remoteSignal ?? options.signal ?? "SIGTERM", graceMs).catch(() => false);
+  }
+  if (options.stopLocal) await options.stopLocal(options.signal, graceMs);
+  else signalRunningProcess(running, options.signal ?? "SIGTERM");
 }
 
 const RUNNING_PROCESSES_KEY: unique symbol = Symbol.for("paperclipai.adapter-utils.runningProcesses");
@@ -3940,7 +3957,7 @@ async function resolveSpawnTarget(
       cwd: process.cwd(),
       cleanup: spawnTarget.cleanup,
       stdinPrefix: spawnTarget.stdinPrefix,
-      remoteSignal: spawnTarget.remoteSignal,
+      remoteStop: spawnTarget.remoteStop,
     };
   }
 
@@ -5096,21 +5113,16 @@ export async function runChildProcess(
                 })
             : Promise.resolve();
 
-        runningProcesses.set(runId, {
+        const running: RunningProcess = {
           child,
           graceSec: opts.graceSec,
           processGroupId,
-          ...(target.remoteSignal ? { remoteSignal: target.remoteSignal } : {}),
-        });
+          ...(target.remoteStop ? { remoteStop: target.remoteStop } : {}),
+        };
+        runningProcesses.set(runId, running);
 
         const stopProcess = (signal: NodeJS.Signals) => {
-          if (!target.remoteSignal) {
-            signalRunningProcess({ child, processGroupId }, signal);
-            return;
-          }
-          void target
-            .remoteSignal(signal)
-            .finally(() => signalRunningProcess({ child, processGroupId }, signal));
+          void stopRunningProcess(running, { signal });
         };
 
         let timedOut = false;

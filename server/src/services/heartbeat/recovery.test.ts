@@ -1039,7 +1039,7 @@ describePostgres("heartbeat recovery module ownership", () => {
     }
   });
 
-  it("signals an SSH run's remote process group before stopping its local ssh client on shutdown", async () => {
+  it("signals an SSH run's remote process group, with its SIGKILL escalation, before stopping its local ssh client on shutdown", async () => {
     const run = await seedRun();
     const deps = callbacks(db);
     deps.setRunStatusIfRunning.mockImplementation(async (id, status, patch) => {
@@ -1047,13 +1047,14 @@ describePostgres("heartbeat recovery module ownership", () => {
       return { updated: true, run: updated };
     });
     const calls: string[] = [];
-    const remoteSignal = vi.fn(async (signal: NodeJS.Signals) => { calls.push(`remote:${signal}`); return true; });
+    const remoteStop = vi.fn(async (signal: NodeJS.Signals, graceMs: number) => { calls.push(`remote:${signal}:${graceMs}`); return true; });
     deps.terminateHeartbeatRunProcess.mockImplementation(async () => { calls.push("local"); });
-    runningProcesses.set(run.id, { child: { pid: 424243 } as never, graceSec: 1, processGroupId: 424243, remoteSignal });
+    runningProcesses.set(run.id, { child: { pid: 424243 } as never, graceSec: 1, processGroupId: 424243, remoteStop });
     try {
       await createHeartbeatRecovery(db, deps).drainRunningRunsForShutdown("SIGTERM", new Date(), [run.id]);
-      expect(remoteSignal).toHaveBeenCalledTimes(1);
-      expect(calls).toEqual(["remote:SIGTERM", "local"]);
+      expect(remoteStop).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(["remote:SIGTERM:1000", "local"]);
+      expect(deps.terminateHeartbeatRunProcess).toHaveBeenCalledWith({ pid: 424243, processGroupId: 424243, graceMs: 1000 });
     } finally {
       runningProcesses.delete(run.id);
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));

@@ -1452,7 +1452,7 @@ export async function buildSshSpawnTarget(input: {
   args: string[];
   stdinPrefix: string;
   cleanup: () => Promise<void>;
-  remoteSignal: (signal: NodeJS.Signals) => Promise<boolean>;
+  remoteStop: (signal: NodeJS.Signals, graceMs: number) => Promise<boolean>;
 }> {
   for (const key of Object.keys(input.env)) {
     if (!isValidShellEnvKey(key)) {
@@ -1498,9 +1498,11 @@ export async function buildSshSpawnTarget(input: {
     args: sshArgs,
     stdinPrefix: Buffer.from(remoteScript).toString("base64") + "\n",
     cleanup: auth.cleanup,
-    remoteSignal: async (signal) => {
+    remoteStop: async (signal, graceMs) => {
       try {
-        await runSshCommand(input.spec, buildSshRemoteSignalScript(pidFile, signal), { timeoutMs: 10_000 });
+        await runSshCommand(input.spec, buildSshRemoteStopScript(pidFile, signal, graceMs), {
+          timeoutMs: graceMs + 15_000,
+        });
         return true;
       } catch {
         return false;
@@ -1515,20 +1517,26 @@ export function buildSshProcessGroupLauncher(pidFile: string, command: string): 
     "if command -v setsid >/dev/null 2>&1; then paperclip_setsid=setsid; else paperclip_setsid=; fi",
     `$paperclip_setsid sh -c ${shellQuote('echo "$$" > "$1"; shift; exec "$@"')} paperclip-run "$paperclip_pgid_file" ${command}`,
     "paperclip_status=$?",
-    'rm -f "$paperclip_pgid_file"',
+    'paperclip_pgid=$(cat "$paperclip_pgid_file" 2>/dev/null)',
+    'case "$paperclip_pgid" in ""|*[!0-9]*) rm -f "$paperclip_pgid_file";; *) kill -0 -"$paperclip_pgid" 2>/dev/null || rm -f "$paperclip_pgid_file";; esac',
     'exit "$paperclip_status"',
   ].join("; ")}; }`;
 }
 
-export function buildSshRemoteSignalScript(pidFile: string, signal: NodeJS.Signals): string {
+export function buildSshRemoteStopScript(pidFile: string, signal: NodeJS.Signals, graceMs: number): string {
   const sig = signal.replace(/^SIG/, "");
   if (!/^[A-Z0-9]+$/.test(sig)) throw new Error(`Invalid signal: ${signal}`);
+  const graceSec = sig === "KILL" ? 0 : Math.max(1, Math.ceil(graceMs / 1000));
   return [
     `f=${pidFile}`,
     '[ -f "$f" ] || exit 0',
     'p=$(cat "$f" 2>/dev/null)',
-    'case "$p" in ""|*[!0-9]*) exit 0;; esac',
-    `kill -${sig} "-$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`,
+    'case "$p" in ""|*[!0-9]*) rm -f "$f"; exit 0;; esac',
+    'alive() { kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; }',
+    `kill -${sig} -"$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`,
+    `i=0; while [ "$i" -lt ${graceSec} ] && alive; do sleep 1; i=$((i+1)); done`,
+    'if alive; then kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; fi',
+    'rm -f "$f"',
   ].join("; ");
 }
 

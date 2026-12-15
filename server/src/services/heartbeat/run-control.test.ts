@@ -938,11 +938,11 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);
     const calls: string[] = [];
-    const remoteSignal = vi.fn(async (signal: NodeJS.Signals) => { calls.push(`remote:${signal}`); return true; });
-    runningProcesses.set(run.id, { ...runningProcesses.get(run.id)!, remoteSignal });
+    const remoteStop = vi.fn(async (signal: NodeJS.Signals, _graceMs: number) => { calls.push(`remote:${signal}`); return true; });
+    runningProcesses.set(run.id, { ...runningProcesses.get(run.id)!, remoteStop });
     vi.mocked(terminateLocalService).mockImplementationOnce(async () => { calls.push("local"); });
     expect(await createHeartbeatRunControl(db, callbacks(db)).cancelRunInternal(run.id)).toMatchObject({ status: "cancelled" });
-    expect(remoteSignal).toHaveBeenCalledTimes(1);
+    expect(remoteStop).toHaveBeenCalledTimes(1);
     expect(calls).toEqual(["remote:SIGTERM", "local"]);
   });
 
