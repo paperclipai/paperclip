@@ -312,12 +312,13 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     }
     selectedEnvironmentId = kubernetesEnvironment.id;
   }
-  const knownEnvironments = new Map<string, Environment>([[localEnvironment.id, localEnvironment]]);
-  if (kubernetesEnvironment) knownEnvironments.set(kubernetesEnvironment.id, kubernetesEnvironment);
-  if (managedSandboxEnvironment) knownEnvironments.set(managedSandboxEnvironment.id, managedSandboxEnvironment);
+  const knownEnvironments = new Map<string, Environment>();
   if (prefetchedCandidateEnvironmentResult.status === "fulfilled" && prefetchedCandidateEnvironmentResult.value) {
     knownEnvironments.set(prefetchedCandidateEnvironmentResult.value.id, prefetchedCandidateEnvironmentResult.value);
   }
+  knownEnvironments.set(localEnvironment.id, localEnvironment);
+  if (managedSandboxEnvironment) knownEnvironments.set(managedSandboxEnvironment.id, managedSandboxEnvironment);
+  if (kubernetesEnvironment) knownEnvironments.set(kubernetesEnvironment.id, kubernetesEnvironment);
   let selectedEnvironmentForConfig: Environment | null = null;
   if (selectedEnvironmentId) {
     const known = knownEnvironments.get(selectedEnvironmentId);
