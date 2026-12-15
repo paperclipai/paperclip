@@ -87,30 +87,16 @@ export async function hydrateRequirementDtosInTx(
 
   const [respRows, dbRows, userRows, agentRows, countRows, localRecRows] = await Promise.all([
     respIds.length > 0
-      ? tx
-          .select({ id: responsibilities.id, title: responsibilities.title })
-          .from(responsibilities)
-          .where(and(eq(responsibilities.companyId, companyId), inArray(responsibilities.id, respIds)))
+      ? tx.select({ id: responsibilities.id, title: responsibilities.title }).from(responsibilities).where(and(eq(responsibilities.companyId, companyId), inArray(responsibilities.id, respIds)))
       : Promise.resolve([]),
     dbIds.length > 0
-      ? tx
-          .select({
-            id: recordDatabases.id,
-            name: recordDatabases.name,
-            singularName: recordDatabases.singularName,
-            path: recordDatabases.path,
-          })
-          .from(recordDatabases)
-          .where(and(eq(recordDatabases.companyId, companyId), inArray(recordDatabases.id, dbIds)))
+      ? tx.select({ id: recordDatabases.id, name: recordDatabases.name, singularName: recordDatabases.singularName, path: recordDatabases.path }).from(recordDatabases).where(and(eq(recordDatabases.companyId, companyId), inArray(recordDatabases.id, dbIds)))
       : Promise.resolve([]),
     userIds.length > 0
       ? tx.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, userIds))
       : Promise.resolve([]),
     agentIds.length > 0
-      ? tx
-          .select({ id: agents.id, name: agents.name })
-          .from(agents)
-          .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)))
+      ? tx.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds)))
       : Promise.resolve([]),
     tx
       .select({
@@ -123,10 +109,7 @@ export async function hydrateRequirementDtosInTx(
       .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.requirementId, reqIds)))
       .groupBy(recordRequirements.requirementId),
     actor && localRecIds.length > 0
-      ? tx
-          .select({ id: records.id, databaseId: records.databaseId })
-          .from(records)
-          .where(and(eq(records.companyId, companyId), inArray(records.id, localRecIds)))
+      ? tx.select({ id: records.id, databaseId: records.databaseId }).from(records).where(and(eq(records.companyId, companyId), inArray(records.id, localRecIds)))
       : Promise.resolve([]),
   ]);
 
@@ -746,6 +729,34 @@ export async function upsertRequirement(
       const attachDbId = input.autoAttach.databaseId ?? ownerDatabaseId;
       if (!attachDbId) {
         throw badRequest("autoAttach requires databaseId or ownerDatabaseId");
+      }
+      if (actor?.actorType === "agent") {
+        const [existingRule] = await tx
+          .select()
+          .from(databaseRequirementRules)
+          .where(
+            and(
+              eq(databaseRequirementRules.companyId, companyId),
+              eq(databaseRequirementRules.databaseId, attachDbId),
+              eq(databaseRequirementRules.requirementId, saved.id),
+              eq(databaseRequirementRules.enabled, true),
+            ),
+          )
+          .limit(1);
+        const isProtected =
+          (existing?.strength ?? saved.strength) === "required" ||
+          (existing?.reviewConfig ?? saved.reviewConfig)?.reviewerKind === "human";
+        if (
+          existingRule &&
+          isProtected &&
+          (input.autoAttach.enabled === false ||
+            (input.autoAttach.appliesWhenCel ?? "true") !== existingRule.appliesWhenCel)
+        ) {
+          throw forbidden(
+            "Only a human user can remove, disable, or narrow an existing required or human-reviewed standing rule",
+            { code: "human_gate_invariant" },
+          );
+        }
       }
       await tx
         .insert(databaseRequirementRules)

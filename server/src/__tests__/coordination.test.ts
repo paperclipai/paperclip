@@ -3475,5 +3475,252 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(deniedDep?.outcome).toBe("unmet");
     expect(deniedDep?.reason).toContain("outside this database's read scope");
     expect(deniedDep?.reason).not.toContain("Confidential Marketer Rubric");
+
+    // 12. Routine event triggers emit opaque IDs only (never leaking restricted record titles/props/notes in routineRuns.triggerPayload); agents cannot disable inline autoAttach human gates; deferred cycles finish in tickDeadlines
+    const inlineHumanGate = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "inline_human_gate_r21",
+        title: "Inline Human Gate",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: openDbId,
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+        autoAttach: { databaseId: openDbId, enabled: true, appliesWhenCel: "true" },
+      })
+      .expect(201);
+    const inlineHumanGateId = inlineHumanGate.body.requirement.id as string;
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        requirementId: inlineHumanGateId,
+        key: "inline_human_gate_r21",
+        title: "Inline Human Gate",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: openDbId,
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+        autoAttach: { databaseId: openDbId, enabled: false, appliesWhenCel: "true" },
+      })
+      .expect(403);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({
+        requirementId: inlineHumanGateId,
+        key: "inline_human_gate_r21",
+        title: "Inline Human Gate",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: openDbId,
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+        autoAttach: { databaseId: openDbId, enabled: true, appliesWhenCel: "false" },
+      })
+      .expect(403);
+
+    const [restrictedWatchRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Restricted Watch Routine",
+        description: "Watches restricted DB",
+        assigneeAgentId: reviewerAgentId,
+        status: "active",
+        priority: "medium",
+        createdByUserId: ownerUserId,
+        responsibleUserId: ownerUserId,
+      })
+      .returning();
+    await request(app)
+      .post(`/api/routines/${restrictedWatchRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "record_event",
+        watchDatabaseId: marketerDb.body.id,
+        eventTypes: ["created"],
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/routines/${restrictedWatchRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "review_event",
+        watchDatabaseId: marketerDb.body.id,
+        eventTypes: ["pending_review"],
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "mkt_secret_review",
+        title: "Secret M&A Review",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: marketerDb.body.id,
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+        autoAttach: { databaseId: marketerDb.body.id },
+      })
+      .expect(201);
+    const secretMktRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${marketerDb.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "TopSecretProjectPhoenix" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${secretMktRec.body.id}/reviews/request`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ requirementKeys: ["mkt_secret_review"], note: "ConfidentialValuationNote99" })
+      .expect(200);
+
+    const capturedRestrictedPayloads: Array<Record<string, unknown>> = [];
+    const opaqueDeadlines = coordinationDeadlinesService(db, {
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async ({ routineId, payload, idempotencyKey }) => {
+        capturedRestrictedPayloads.push(payload);
+        await routineService(db).runRoutine(routineId, { source: "api", payload, idempotencyKey });
+      },
+    });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, reviewerAgentId));
+    await opaqueDeadlines.tickDeadlines(new Date(Date.now() + 2_000));
+    expect(capturedRestrictedPayloads.length).toBeGreaterThanOrEqual(2);
+    const serializedPayloads = JSON.stringify(capturedRestrictedPayloads);
+    expect(serializedPayloads).not.toContain("TopSecretProjectPhoenix");
+    expect(serializedPayloads).not.toContain("ConfidentialValuationNote99");
+    expect(serializedPayloads).not.toContain("Marketer Role DB");
+    expect(serializedPayloads).not.toContain("mkt/role-scoped");
+    const savedRuns = await routineService(db).listRuns(restrictedWatchRoutine!.id, 20);
+    const serializedRuns = JSON.stringify(savedRuns);
+    expect(serializedRuns).not.toContain("TopSecretProjectPhoenix");
+    expect(serializedRuns).not.toContain("ConfidentialValuationNote99");
+
+    // Deferred valid cycle converges in tickDeadlines and unblocks waiting task
+    const cycSeedTask = await issueService(db).create(companyId, {
+      title: "Cycle Seed Task",
+      status: "done",
+      createdByUserId: ownerUserId,
+    });
+    const [defCycReq0] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "def_cyc_0",
+        title: "Def Cyc 0",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "task", issueId: cycSeedTask.id },
+      })
+      .returning();
+    const [defCycRr0] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: defCycReq0!.id, cachedOutcome: "unmet", position: 980 })
+      .returning();
+    await db.insert(edgesTable).values({
+      companyId,
+      dependentRecordRequirementId: defCycRr0!.id,
+      watchKind: "issue",
+      watchIssueId: cycSeedTask.id,
+    });
+    const [defCycReq1] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "def_cyc_1",
+        title: "Def Cyc 1",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "record", recordId: "self", cel: "false" },
+      })
+      .returning();
+    const [defCycRr1] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: defCycReq1!.id, cachedOutcome: "unmet", position: 981 })
+      .returning();
+    const [defCycReq2] = await db
+      .insert(requirements)
+      .values({
+        companyId,
+        scope: "record_local",
+        localRecordId: recId,
+        key: "def_cyc_2",
+        title: "Def Cyc 2",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "requirement", recordRequirementId: defCycRr1!.id },
+      })
+      .returning();
+    const [defCycRr2] = await db
+      .insert(rrTable)
+      .values({ companyId, recordId: recId, requirementId: defCycReq2!.id, cachedOutcome: "unmet", position: 982 })
+      .returning();
+    await db
+      .update(requirements)
+      .set({
+        predicate: {
+          kind: "any",
+          predicates: [
+            { kind: "requirement", recordRequirementId: defCycRr0!.id },
+            { kind: "requirement", recordRequirementId: defCycRr2!.id },
+          ],
+        },
+      })
+      .where(eq(requirements.id, defCycReq1!.id));
+    await db.insert(edgesTable).values([
+      {
+        companyId,
+        dependentRecordRequirementId: defCycRr1!.id,
+        watchKind: "record_requirement",
+        watchRecordRequirementId: defCycRr0!.id,
+      },
+      {
+        companyId,
+        dependentRecordRequirementId: defCycRr1!.id,
+        watchKind: "record_requirement",
+        watchRecordRequirementId: defCycRr2!.id,
+      },
+      {
+        companyId,
+        dependentRecordRequirementId: defCycRr2!.id,
+        watchKind: "record_requirement",
+        watchRecordRequirementId: defCycRr1!.id,
+      },
+    ]);
+    const gatedByDefCycle = await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ tasks: [{ title: "Gated By Deferred Cycle", blockedByRecordRequirementIds: [defCycRr2!.id] }] })
+      .expect(201);
+    const gatedByDefCycleId = gatedByDefCycle.body.tasks[0].issueId as string;
+
+    await db.transaction(async (rawTx) => {
+      await reconcileDependentsForEntityInTx({
+        tx: rawTx as unknown as Parameters<typeof reconcileDependentsForEntityInTx>[0]["tx"],
+        companyId,
+        issueId: cycSeedTask.id,
+        maxSyncEvaluations: 1,
+      });
+    });
+    const [cyc1Pending] = await db.select().from(rrTable).where(eq(rrTable.id, defCycRr1!.id));
+    const [cyc2Pending] = await db.select().from(rrTable).where(eq(rrTable.id, defCycRr2!.id));
+    expect(cyc1Pending!.cachedReason).toBe(PENDING_RECONCILE_REASON);
+    expect(cyc2Pending!.cachedReason).toBe(PENDING_RECONCILE_REASON);
+    expect((await issueService(db).getDependencyReadiness(gatedByDefCycleId)).isDependencyReady).toBe(false);
+
+    await opaqueDeadlines.tickDeadlines(new Date(Date.now() + 5_000));
+    const [cyc1Done] = await db.select().from(rrTable).where(eq(rrTable.id, defCycRr1!.id));
+    const [cyc2Done] = await db.select().from(rrTable).where(eq(rrTable.id, defCycRr2!.id));
+    expect(cyc1Done!.cachedOutcome).toBe("met");
+    expect(cyc2Done!.cachedOutcome).toBe("met");
+    expect(cyc1Done!.nextEvalAt).toBeNull();
+    expect(cyc2Done!.nextEvalAt).toBeNull();
+    expect((await issueService(db).getDependencyReadiness(gatedByDefCycleId)).isDependencyReady).toBe(true);
   });
 });

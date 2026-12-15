@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import {
   companies,
+  coordinationDependencyEdges,
   recordDatabases,
   recordRequirements,
   requirements,
@@ -132,33 +133,19 @@ export async function upsertRoutineEventTrigger(
     const watchDb = await resolveDatabaseOrThrow(tx, routine.companyId, input.watchDatabaseId);
     await assertDatabasePermission(tx, watchDb, actor, "read");
     await validateCelPropertyKeysForDatabaseInTx({
-      tx,
-      companyId: routine.companyId,
-      databaseId: watchDb.id,
-      expressions: [input.filterCel, input.enteredCel],
+      tx, companyId: routine.companyId, databaseId: watchDb.id, expressions: [input.filterCel, input.enteredCel],
     });
 
     let reqTitle: string | null = null;
     if (input.watchRequirementId) {
       const [reqRow] = await tx
-        .select({
-          id: requirements.id,
-          title: requirements.title,
-          ownerDatabaseId: requirements.ownerDatabaseId,
-        })
+        .select({ id: requirements.id, title: requirements.title, ownerDatabaseId: requirements.ownerDatabaseId })
         .from(requirements)
-        .where(
-          and(
-            eq(requirements.companyId, routine.companyId),
-            eq(requirements.id, input.watchRequirementId),
-          ),
-        )
+        .where(and(eq(requirements.companyId, routine.companyId), eq(requirements.id, input.watchRequirementId)))
         .limit(1);
       if (!reqRow) throw notFound("Watched requirement not found");
       if (reqRow.ownerDatabaseId && reqRow.ownerDatabaseId !== watchDb.id) {
-        const reqDb = await resolveDatabaseOrThrow(tx, routine.companyId, reqRow.ownerDatabaseId, {
-          includeArchived: true,
-        });
+        const reqDb = await resolveDatabaseOrThrow(tx, routine.companyId, reqRow.ownerDatabaseId, { includeArchived: true });
         await assertDatabasePermission(tx, reqDb, actor, "read");
       }
       reqTitle = reqRow.title;
@@ -171,79 +158,41 @@ export async function upsertRoutineEventTrigger(
       const [updated] = await tx
         .update(routineEventTriggers)
         .set({
-          kind: input.kind,
-          label: input.label ?? null,
-          enabled: input.enabled ?? true,
-          watchDatabaseId: watchDb.id,
-          watchRequirementId: input.watchRequirementId ?? null,
-          eventTypes: input.eventTypes,
-          enteredCel: input.enteredCel ?? null,
-          filterCel: input.filterCel ?? null,
-          batchWindowSeconds: input.batchWindowSeconds ?? 15,
-          maxBatchSize: input.maxBatchSize ?? 50,
-          updatedAt: now,
+          kind: input.kind, label: input.label ?? null, enabled: input.enabled ?? true,
+          watchDatabaseId: watchDb.id, watchRequirementId: input.watchRequirementId ?? null,
+          eventTypes: input.eventTypes, enteredCel: input.enteredCel ?? null, filterCel: input.filterCel ?? null,
+          batchWindowSeconds: input.batchWindowSeconds ?? 15, maxBatchSize: input.maxBatchSize ?? 50, updatedAt: now,
         })
-        .where(
-          and(
-            eq(routineEventTriggers.companyId, routine.companyId),
-            eq(routineEventTriggers.routineId, routine.id),
-            eq(routineEventTriggers.id, input.triggerId),
-          ),
-        )
+        .where(and(eq(routineEventTriggers.companyId, routine.companyId), eq(routineEventTriggers.routineId, routine.id), eq(routineEventTriggers.id, input.triggerId)))
         .returning();
       if (!updated) throw notFound("Routine event trigger not found");
       saved = updated;
       if (saved.enabled) {
         let hasPendingFlush = saved.nextFlushAt !== null;
         if (!hasPendingFlush) {
-          const [buffered] = await tx
-            .select({ id: routineTriggerEventBuffer.id })
-            .from(routineTriggerEventBuffer)
-            .where(eq(routineTriggerEventBuffer.triggerId, saved.id))
-            .limit(1);
+          const [buffered] = await tx.select({ id: routineTriggerEventBuffer.id }).from(routineTriggerEventBuffer).where(eq(routineTriggerEventBuffer.triggerId, saved.id)).limit(1);
           if (buffered) {
-            const [withFlush] = await tx
-              .update(routineEventTriggers)
-              .set({ nextFlushAt: now, updatedAt: now })
-              .where(eq(routineEventTriggers.id, saved.id))
-              .returning();
+            const [withFlush] = await tx.update(routineEventTriggers).set({ nextFlushAt: now, updatedAt: now }).where(eq(routineEventTriggers.id, saved.id)).returning();
             if (withFlush) saved = withFlush;
             hasPendingFlush = true;
           }
         }
-        if (hasPendingFlush) {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, routine.companyId);
-        }
+        if (hasPendingFlush) await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, routine.companyId);
       }
     } else {
       const [inserted] = await tx
         .insert(routineEventTriggers)
         .values({
-          companyId: routine.companyId,
-          routineId: routine.id,
-          kind: input.kind,
-          label: input.label ?? null,
-          enabled: input.enabled ?? true,
-          watchDatabaseId: watchDb.id,
-          watchRequirementId: input.watchRequirementId ?? null,
-          eventTypes: input.eventTypes,
-          enteredCel: input.enteredCel ?? null,
-          filterCel: input.filterCel ?? null,
-          batchWindowSeconds: input.batchWindowSeconds ?? 15,
-          maxBatchSize: input.maxBatchSize ?? 50,
-          createdAt: now,
-          updatedAt: now,
+          companyId: routine.companyId, routineId: routine.id, kind: input.kind, label: input.label ?? null,
+          enabled: input.enabled ?? true, watchDatabaseId: watchDb.id, watchRequirementId: input.watchRequirementId ?? null,
+          eventTypes: input.eventTypes, enteredCel: input.enteredCel ?? null, filterCel: input.filterCel ?? null,
+          batchWindowSeconds: input.batchWindowSeconds ?? 15, maxBatchSize: input.maxBatchSize ?? 50, createdAt: now, updatedAt: now,
         })
         .returning();
       saved = inserted!;
     }
 
-    return mapRoutineEventTriggerRow({
-      row: saved,
-      databaseName: watchDb.name,
-      databasePath: watchDb.path,
-      requirementTitle: reqTitle,
-    });
+    return mapRoutineEventTriggerRow({ row: saved, databaseName: watchDb.name, databasePath: watchDb.path, requirementTitle: reqTitle });
   });
 }
 
@@ -406,15 +355,7 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
       trigger,
       recordId,
       eventType,
-      payload: {
-        recordId,
-        recordKey: afterView.recordKey,
-        title: afterView.title,
-        databaseId,
-        databasePath: afterView.databasePath,
-        eventType,
-        props: afterView.props,
-      },
+      payload: { recordId, databaseId, eventType },
       now,
     });
   }
@@ -487,17 +428,7 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
       trigger,
       recordId,
       eventType: reviewEventType,
-      payload: {
-        recordId,
-        recordKey: afterView.recordKey,
-        title: afterView.title,
-        databaseId,
-        databasePath: afterView.databasePath,
-        requirementId,
-        recordRequirementId,
-        reviewEventType,
-        note: params.note ?? null,
-      },
+      payload: { recordId, databaseId, requirementId, recordRequirementId, reviewEventType },
       now,
     });
   }
@@ -679,7 +610,79 @@ export function coordinationDeadlinesService(
         .orderBy(asc(recordRequirements.nextEvalAt))
         .limit(100);
 
-      for (const { rr, req } of dueRequirements) {
+      const pendingIdsByCompany = new Map<string, string[]>();
+      const temporalDue: typeof dueRequirements = [];
+      for (const item of dueRequirements) {
+        if (item.rr.cachedReason === PENDING_RECONCILE_REASON) {
+          const list = pendingIdsByCompany.get(item.rr.companyId) ?? [];
+          list.push(item.rr.id);
+          pendingIdsByCompany.set(item.rr.companyId, list);
+        } else {
+          temporalDue.push(item);
+        }
+      }
+
+      for (const [compId, pendingIds] of pendingIdsByCompany) {
+        if (!canContinue()) break;
+        const newlySatisfiedByCompany: string[] = [];
+        await db.transaction(async (rawTx) => {
+          const tx = rawTx as unknown as DbOrTx;
+          const stillDue = await tx
+            .select({ id: recordRequirements.id })
+            .from(recordRequirements)
+            .where(
+              and(
+                eq(recordRequirements.companyId, compId),
+                inArray(recordRequirements.id, pendingIds),
+                eq(recordRequirements.cachedReason, PENDING_RECONCILE_REASON),
+                isNotNull(recordRequirements.nextEvalAt),
+                lte(recordRequirements.nextEvalAt, now),
+              ),
+            );
+          if (stillDue.length === 0) return;
+          const seedPendingSet = new Set(stillDue.map((r) => r.id));
+          let frontier = [...seedPendingSet];
+          while (frontier.length > 0 && seedPendingSet.size < 1_000) {
+            const upEdges = await tx
+              .select({ upId: coordinationDependencyEdges.watchRecordRequirementId })
+              .from(coordinationDependencyEdges)
+              .innerJoin(recordRequirements, eq(recordRequirements.id, coordinationDependencyEdges.watchRecordRequirementId))
+              .where(
+                and(
+                  eq(coordinationDependencyEdges.companyId, compId),
+                  inArray(coordinationDependencyEdges.dependentRecordRequirementId, frontier),
+                  eq(recordRequirements.cachedReason, PENDING_RECONCILE_REASON),
+                  isNotNull(recordRequirements.nextEvalAt),
+                ),
+              );
+            frontier = [];
+            for (const e of upEdges) {
+              if (e.upId && !seedPendingSet.has(e.upId)) {
+                seedPendingSet.add(e.upId);
+                frontier.push(e.upId);
+              }
+            }
+          }
+          evaluatedRequirements += stillDue.length;
+          const depRes = await reconcileDependentsForEntityInTx({
+            tx,
+            companyId: compId,
+            directDependentIds: [...seedPendingSet],
+            now,
+            allowOversizedFirstScc: true,
+            onNonConvergentCycle: "mark_unmet",
+          });
+          newlySatisfiedByCompany.push(...depRes.newlySatisfiedRecordRequirementIds);
+        });
+        if (newlySatisfiedByCompany.length > 0) {
+          await wakeTasksUnblockedByRequirements({
+            db, companyId: compId, satisfiedRecordRequirementIds: newlySatisfiedByCompany,
+            heartbeat: deps.heartbeat, checkIssueReady: deps.checkIssueReady,
+          });
+        }
+      }
+
+      for (const { rr, req } of temporalDue) {
         if (!canContinue()) break;
         const newlySatisfiedByCompany: string[] = [];
         await db.transaction(async (rawTx) => {
@@ -690,7 +693,6 @@ export function coordinationDeadlinesService(
             .where(and(eq(recordRequirements.id, rr.id), isNotNull(recordRequirements.nextEvalAt), lte(recordRequirements.nextEvalAt, now)))
             .limit(1);
           if (!freshRr) return;
-          const wasPending = freshRr.cachedReason === PENDING_RECONCILE_REASON;
           const batchCtx = createEvaluationBatchContext();
           const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
             tx, companyId: freshRr.companyId, recordRequirement: freshRr, requirement: req, now, batchCtx,
@@ -698,7 +700,7 @@ export function coordinationDeadlinesService(
           evaluatedRequirements += 1;
           const prevMs = (freshRr.resolvedAt ?? freshRr.lastReviewedAt)?.getTime() ?? null;
           const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
-          if (!evaluated.deferred && (wasPending || previousOutcome !== evaluated.outcome || prevMs !== nextMs)) {
+          if (!evaluated.deferred && (previousOutcome !== evaluated.outcome || prevMs !== nextMs)) {
             if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
               newlySatisfiedByCompany.push(freshRr.id);
             }
@@ -719,11 +721,7 @@ export function coordinationDeadlinesService(
 
       // 2. Flush due routine_event_triggers batches
       const dueTriggers = await db
-        .select({
-          trigger: routineEventTriggers,
-          dbPath: recordDatabases.path,
-          dbName: recordDatabases.name,
-        })
+        .select({ trigger: routineEventTriggers })
         .from(routineEventTriggers)
         .innerJoin(companies, eq(companies.id, routineEventTriggers.companyId))
         .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
@@ -740,7 +738,7 @@ export function coordinationDeadlinesService(
         .orderBy(asc(routineEventTriggers.nextFlushAt))
         .limit(50);
 
-      for (const { trigger, dbPath, dbName } of dueTriggers) {
+      for (const { trigger } of dueTriggers) {
         if (!canContinue()) break;
 
         // 2a. Non-destructively read the batch under a FOR UPDATE lock on the trigger row.
@@ -854,23 +852,15 @@ export function coordinationDeadlinesService(
               coordinationTriggerId: trigger.id,
               kind: trigger.kind,
               databaseId: trigger.watchDatabaseId,
-              databaseName: dbName,
-              databasePath: dbPath,
               eventCount: claimed.length,
-              events: claimed.map((e) => {
-                const {
-                  _seq: _ignoredSeq,
-                  _retry: _ignoredRetry,
-                  _attempt: _ignoredAttempt,
-                  ...cleanPayload
-                } = e.payload;
-                return {
-                  recordId: e.recordId,
-                  eventType: e.eventType,
-                  bufferedAt: e.bufferedAt.toISOString(),
-                  ...cleanPayload,
-                };
-              }),
+              events: claimed.map((e) => ({
+                recordId: e.recordId,
+                eventType: e.eventType,
+                bufferedAt: e.bufferedAt.toISOString(),
+                ...(typeof e.payload.requirementId === "string" ? { requirementId: e.payload.requirementId } : {}),
+                ...(typeof e.payload.recordRequirementId === "string" ? { recordRequirementId: e.payload.recordRequirementId } : {}),
+                ...(typeof e.payload.reviewEventType === "string" ? { reviewEventType: e.payload.reviewEventType } : {}),
+              })),
             },
           });
           dispatchSucceeded = true;

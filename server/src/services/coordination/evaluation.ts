@@ -49,6 +49,7 @@ export const PENDING_RECONCILE_REASON = "Pending background requirement re-evalu
 export interface EvaluationBatchContext {
   snapshotCache: CollectionSnapshotCache;
   scopeGuardsByDbId: Map<string, ReturnType<typeof createSubjectDatabaseScopeGuard>>;
+  activeSccIds?: ReadonlySet<string>;
 }
 
 export function createEvaluationBatchContext(snapshotCache?: CollectionSnapshotCache): EvaluationBatchContext {
@@ -331,7 +332,11 @@ export async function evaluateRecordRequirementLiveInTx(params: {
             : false;
           if (!allowed) throw new Error("Referenced requirement is outside this database's read scope.");
         }
-        if (found.rr.cachedReason === PENDING_RECONCILE_REASON && found.rr.nextEvalAt !== null) {
+        if (
+          found.rr.cachedReason === PENDING_RECONCILE_REASON &&
+          found.rr.nextEvalAt !== null &&
+          !params.batchCtx?.activeSccIds?.has(targetRrId)
+        ) {
           throw new CollectionBudgetDeferredError();
         }
         if (found.reqArchivedAt !== null) {
@@ -551,6 +556,8 @@ export async function reconcileDependentsForEntityInTx(params: {
   directDependentIds?: readonly string[];
   now?: Date;
   maxSyncEvaluations?: number;
+  allowOversizedFirstScc?: boolean;
+  onNonConvergentCycle?: "throw" | "mark_unmet";
   snapshotCache?: CollectionSnapshotCache;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const { tx, companyId } = params;
@@ -729,11 +736,10 @@ export async function reconcileDependentsForEntityInTx(params: {
       scc.some((id) => seedSet.has(id) || [...(upstreamById.get(id) ?? [])].some((upId) => changedSet.has(upId)));
     if (!needsEval) continue;
 
-    if (
-      hasDeferredUpstream ||
+    const exceedsSyncCap =
       syncEvaluations >= maxSyncEvals ||
-      (syncEvaluations > 0 && syncEvaluations + scc.length > maxSyncEvals)
-    ) {
+      ((syncEvaluations > 0 || !params.allowOversizedFirstScc) && syncEvaluations + scc.length > maxSyncEvals);
+    if (hasDeferredUpstream || exceedsSyncCap) {
       for (const id of scc) deferredSet.add(id);
       continue;
     }
@@ -768,53 +774,73 @@ export async function reconcileDependentsForEntityInTx(params: {
         return `${r.cachedOutcome}:${(r.resolvedAt ?? r.lastReviewedAt)?.getTime() ?? ""}`;
       }).join("|");
     const seenSccStates = new Set<string>([snapshotSccState()]);
+    batchCtx.activeSccIds = new Set(scc);
     let settled = false;
-    for (let pass = 0; pass < maxPasses; pass += 1) {
-      if (pass > 0 && syncEvaluations + scc.length > maxSyncEvals) {
-        for (const id of scc) deferredSet.add(id);
-        settled = true;
-        break;
-      }
-      let anyPassChange = false;
-      let deferredInPass = false;
-      for (const id of [...scc].reverse()) {
-        const pair = pairById.get(id)!;
-        if (!initialOutcomeById.has(id)) initialOutcomeById.set(id, pair.rr.cachedOutcome);
-        syncEvaluations += 1;
-        const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
-          tx, companyId, recordRequirement: pair.rr, requirement: pair.req,
-          subjectView: preloadedSubjectViews.get(pair.rr.recordId), now, batchCtx,
-        });
-        pairById.set(id, { rr: updatedRow, req: pair.req });
-        if (evaluated.deferred) {
-          deferredInPass = true;
+    try {
+      for (let pass = 0; pass < maxPasses; pass += 1) {
+        if (pass > 0 && !params.allowOversizedFirstScc && syncEvaluations + scc.length > maxSyncEvals) {
+          for (const id of scc) deferredSet.add(id);
+          settled = true;
           break;
         }
-        finalOutcomeById.set(id, evaluated.outcome);
-        const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
-        const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
-        if (previousOutcome !== evaluated.outcome || prevMs !== nextMs) {
-          anyPassChange = true;
-          changedSet.add(id);
+        let anyPassChange = false;
+        let deferredInPass = false;
+        for (const id of [...scc].reverse()) {
+          const pair = pairById.get(id)!;
+          if (!initialOutcomeById.has(id)) initialOutcomeById.set(id, pair.rr.cachedOutcome);
+          syncEvaluations += 1;
+          const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
+            tx, companyId, recordRequirement: pair.rr, requirement: pair.req,
+            subjectView: preloadedSubjectViews.get(pair.rr.recordId), now, batchCtx,
+          });
+          pairById.set(id, { rr: updatedRow, req: pair.req });
+          if (evaluated.deferred) {
+            deferredInPass = true;
+            break;
+          }
+          finalOutcomeById.set(id, evaluated.outcome);
+          const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
+          const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
+          if (previousOutcome !== evaluated.outcome || prevMs !== nextMs) {
+            anyPassChange = true;
+            changedSet.add(id);
+          }
         }
+        if (deferredInPass) {
+          for (const id of scc) deferredSet.add(id);
+          settled = true;
+          break;
+        }
+        if (!anyPassChange) {
+          settled = true;
+          break;
+        }
+        const nextState = snapshotSccState();
+        if (seenSccStates.has(nextState)) break;
+        seenSccStates.add(nextState);
       }
-      if (deferredInPass) {
-        for (const id of scc) deferredSet.add(id);
-        settled = true;
-        break;
-      }
-      if (!anyPassChange) {
-        settled = true;
-        break;
-      }
-      const nextState = snapshotSccState();
-      if (seenSccStates.has(nextState)) break;
-      seenSccStates.add(nextState);
+    } finally {
+      batchCtx.activeSccIds = undefined;
     }
     if (!settled) {
-      throw new HttpError(409, "Requirement dependency cycle failed to converge during reconciliation", {
-        code: "requirement_reconciliation_cycle",
-      });
+      if (params.onNonConvergentCycle === "mark_unmet") {
+        for (const id of scc) finalOutcomeById.set(id, "unmet");
+        await tx
+          .update(recordRequirements)
+          .set({
+            cachedOutcome: "unmet",
+            cachedReason: "Requirement dependency cycle failed to converge.",
+            cachedProgressLabel: null,
+            resolvedAt: null,
+            nextEvalAt: null,
+            updatedAt: now,
+          })
+          .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, scc), isNull(recordRequirements.overrideOutcome)));
+      } else {
+        throw new HttpError(409, "Requirement dependency cycle failed to converge during reconciliation", {
+          code: "requirement_reconciliation_cycle",
+        });
+      }
     }
   }
 
@@ -900,32 +926,22 @@ export async function wakeTasksUnblockedByRequirements(params: {
 }
 
 export async function flushCoordinationUnblocksAfterRecordTx(params: {
-  db: Db;
-  companyId: string;
-  newlySatisfiedRecordRequirementIds: readonly string[];
-  heartbeat?: IssueAssignmentWakeupDeps;
-  checkIssueReady?: (issueId: string) => Promise<boolean>;
+  db: Db; companyId: string; newlySatisfiedRecordRequirementIds: readonly string[];
+  heartbeat?: IssueAssignmentWakeupDeps; checkIssueReady?: (issueId: string) => Promise<boolean>;
 }): Promise<void> {
   if (params.newlySatisfiedRecordRequirementIds.length === 0) return;
   const heartbeat = params.heartbeat ?? (await import("../heartbeat.js")).heartbeatService(params.db);
   const issuesSvc = params.checkIssueReady ? null : (await import("../issues.js")).issueService(params.db);
   const checkIssueReady =
-    params.checkIssueReady ??
-    (async (issueId: string) => (await issuesSvc!.getDependencyReadiness(issueId)).isDependencyReady);
+    params.checkIssueReady ?? (async (issueId: string) => (await issuesSvc!.getDependencyReadiness(issueId)).isDependencyReady);
   await wakeTasksUnblockedByRequirements({
-    db: params.db,
-    companyId: params.companyId,
-    satisfiedRecordRequirementIds: params.newlySatisfiedRecordRequirementIds,
-    heartbeat,
-    checkIssueReady,
+    db: params.db, companyId: params.companyId, satisfiedRecordRequirementIds: params.newlySatisfiedRecordRequirementIds,
+    heartbeat, checkIssueReady,
   });
 }
 
 export async function refreshActiveAttachedRecordRequirementsInTx(
-  tx: DbOrTx,
-  companyId: string,
-  requirement: RequirementRow,
-  now: Date,
+  tx: DbOrTx, companyId: string, requirement: RequirementRow, now: Date,
   options: { forceReconcileDependents?: boolean } = {},
 ): Promise<string[]> {
   const newlySatisfied = new Set<string>();
@@ -934,16 +950,11 @@ export async function refreshActiveAttachedRecordRequirementsInTx(
     .select()
     .from(recordRequirements)
     .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.requirementId, requirement.id)));
-  const batchCtx: EvaluationBatchContext = {
-    snapshotCache: createCollectionSnapshotCache(),
-    scopeGuardsByDbId: new Map(),
-  };
+  const batchCtx = createEvaluationBatchContext();
   const subjectRecordIds = [...new Set(attachedRows.map((rr) => rr.recordId))];
   const preloadedViews = new Map<string, CanonicalRecordView>();
   for (let i = 0; i < subjectRecordIds.length; i += 500) {
-    const loaded = await loadCanonicalRecordViewsBatchInTx(tx, companyId, subjectRecordIds.slice(i, i + 500), {
-      includeArchived: true,
-    });
+    const loaded = await loadCanonicalRecordViewsBatchInTx(tx, companyId, subjectRecordIds.slice(i, i + 500), { includeArchived: true });
     for (const [recId, item] of loaded) preloadedViews.set(recId, item.view);
   }
   for (const rr of attachedRows) {
