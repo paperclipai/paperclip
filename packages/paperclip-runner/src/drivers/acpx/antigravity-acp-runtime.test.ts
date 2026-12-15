@@ -611,6 +611,24 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     try {
       expect(first.identity().mode).toBeUndefined();
       expect(first.identity().backendSessionId).toBe("sess-ordinary-1");
+      const timing = first.bootstrapTiming();
+      expect(timing.totalMs).toBeGreaterThanOrEqual(0);
+      expect(timing.spans.map(span => span.name)).toEqual(
+        expect.arrayContaining([
+          "acpx.verify_installation",
+          "acpx.sandbox",
+          "acpx.command_and_bridge",
+          "acpx.spawn",
+          "acpx.initialize",
+          "acpx.session_open",
+          "acpx.runtime_open",
+          "acpx.identity",
+        ]),
+      );
+      for (const span of timing.spans) {
+        expect(span.startOffsetMs).toBeGreaterThanOrEqual(0);
+        expect(span.durationMs).toBeGreaterThanOrEqual(0);
+      }
       expectedIdentity = acpxProviderSessionIdentity(first.identity(), first.binding());
       expect(expectedIdentity.mode).toBeUndefined();
       expect(capturedBridge).not.toBeNull();
