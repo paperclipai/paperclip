@@ -1,12 +1,13 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Inbox, Boxes, CircleCheck, Compass, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
+import { Inbox, Boxes, ChevronRight, CircleCheck, Compass, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useOpenSubtasks } from "@/hooks/useOpenSubtasks";
+import { subtaskPreview } from "@/lib/open-subtasks";
 import { parseIssuePathIdFromPath } from "@/lib/issue-reference";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
@@ -184,14 +185,46 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     scope,
   }), [agentList, chatList, recentTasks, projectList, projectVisits, scope]);
   const activeRef = parseIssuePathIdFromPath(location.pathname);
-  const parent = session.isSuccess && activeRef
+  const active = session.isSuccess && activeRef
     ? recentTasks.find(task => task.id === activeRef || task.identifier === activeRef)
     : undefined;
-  const open = useOpenSubtasks(parent);
+  const parent = active?.parentId ? recentTasks.find(task => task.id === active.parentId) : undefined;
+  const group = useOpenSubtasks(active, parent);
+  const groupedIds = useMemo(() => new Set(group?.rows.map(task => task.id)), [group]);
   const [expandedFor, setExpandedFor] = useState<string | null>(null);
-  const expanded = expandedFor === parent?.id;
-  const preview = expanded ? open : open.slice(0, 10);
-  const previewIds = new Set(preview.map(task => task.id));
+  const [foldedFor, setFoldedFor] = useState<string | null>(null);
+  const childListId = useId();
+  function taskRow(task: RecentTaskEntry) {
+    const key = `${scope}:${task.id}`;
+    const row = <RecentTaskPinRow key={key} task={task} pins={pinnedNavigation} />;
+    if (!group || task.id !== group.parentId) return row;
+    const folded = foldedFor === key;
+    const expanded = expandedFor === key && group.rows.length > 10;
+    const shown = expanded ? group.rows : subtaskPreview(group.rows, group.selectedId);
+    const remaining = group.rows.length - shown.length;
+    const hiddenUnread = group.rows.filter(child => child.isUnreadForMe).length
+      - shown.filter(child => child.isUnreadForMe).length;
+    return <div key={key} className="min-w-0">
+      <div className="relative">
+        <button type="button" aria-expanded={!folded} aria-controls={childListId}
+          aria-label={`${folded ? "Expand" : "Collapse"} subtasks of ${task.title}`}
+          className="absolute left-0 top-1/2 flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-sidebar-accent"
+          onClick={() => { setFoldedFor(folded ? null : key); setExpandedFor(null); }}>
+          <ChevronRight aria-hidden className={folded ? "size-3" : "size-3 rotate-90"} />
+        </button>
+        <div className="pl-3">{row}</div>
+      </div>
+      <div id={childListId} hidden={folded} role="group" aria-label={`Subtasks of ${task.title}`}
+        className="ml-6 min-w-0 border-l border-border pl-1">
+        {!folded && shown.map(child => <RecentTaskPinRow key={child.id} task={child} pins={pinnedNavigation} />)}
+        {!folded && (remaining > 0 || expanded) && <button type="button" aria-expanded={expanded}
+          className="mx-2 rounded-md px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+          onClick={() => setExpandedFor(expanded ? null : key)}>
+          {expanded ? "Show less" : `Show more (${remaining})`}{hiddenUnread > 0 ? ` · ${hiddenUnread} unread` : ""}
+        </button>}
+      </div>
+    </div>;
+  }
   const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>
@@ -233,17 +266,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList>
-        {parent && open.length > 0 && <div role="group" aria-label={`Open subtasks of ${parent.title}`} className="mb-1 border-b border-border pb-1">
-          <div className="px-3 py-1 text-xs text-muted-foreground">Open subtasks ({open.length})</div>
-          {preview.map(task => <RecentTaskPinRow key={`${scope}:${task.id}`} task={task} pins={pinnedNavigation} />)}
-          {open.length > 10 && <button type="button" aria-expanded={expanded}
-            className="design-sidebar-item w-full text-left text-xs"
-            onClick={() => setExpandedFor(expanded ? null : parent.id)}>
-            {expanded ? "Show less" : `Show ${open.length - preview.length} more open subtasks`}
-          </button>}
-        </div>}
-        {recents.filter(item => item.kind !== "task" || !previewIds.has(item.id)).map(item => item.kind === "task"
-          ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />
+        {recents.filter(item => item.kind !== "task" || !groupedIds.has(item.id)).map(item => item.kind === "task"
+          ? taskRow(item.task)
           : item.kind === "chat"
             ? <RecentPinRow key={item.id} pinKey={agentChatPinKey(item.agent.companyId, item.agent.id)} label={item.agent.name} pins={pinnedNavigation}>
                 <SidebarNavItem className="design-sidebar-item" to={`/chats/${encodeURIComponent(agentRouteRef(item.agent))}`} label={item.agent.name} iconNode={<AgentAvatar agent={item.agent} size={16} />} />
