@@ -47,43 +47,72 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     expect(result.newlyCreatedIssues[0]!.id).not.toBe(existing.issue.id);
     const publicInput = createAcceptedPlanDecompositionSchema.parse({ acceptedPlanRevisionId: ctx.revisionId,
       children: [{ ...keyed, conversationAgentId: ctx.agentAId, conversationUserId: ctx.userId }] });
-    for (const unsupported of ["idempotencyKey", "conversationAgentId", "conversationUserId"]) expect(publicInput.children[0]).not.toHaveProperty(unsupported);
+    expect(publicInput.children[0]).toHaveProperty("idempotencyKey", keyed.idempotencyKey);
+    for (const unsupported of ["conversationAgentId", "conversationUserId"]) expect(publicInput.children[0]).not.toHaveProperty(unsupported);
   });
 
-  it("keeps the existing serialized watchdog blocker while supported public plan inputs create a fresh child", async () => {
+  it("reuses the existing serialized watchdog child for a keyed public plan input and chains the next child to it", async () => {
     const db = f.getDb(); const ctx = await acceptedPlanContext(true); const svc = issueService(db);
     const keyed = { title: "Existing serialized child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
     const existing = await svc.createChild(ctx.sourceId, { ...keyed, createdByUserId: ctx.userId });
     const response = await request(f.createApp(ctx.userId, true)).post(`/api/issues/${ctx.sourceId}/accepted-plan-decompositions`)
-      .send({ acceptedPlanRevisionId: ctx.revisionId, children: [keyed] });
+      .send({ acceptedPlanRevisionId: ctx.revisionId, children: [keyed, { title: "Next serialized child", status: "todo", assigneeAgentId: ctx.agentBId }] });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(response.body.childIssueIds).toHaveLength(1);
-    const freshId = response.body.childIssueIds[0];
+    expect(response.body.childIssueIds).toHaveLength(2);
+    const [reusedId, freshId] = response.body.childIssueIds;
+    expect(reusedId).toBe(existing.issue.id);
     expect(freshId).not.toBe(existing.issue.id);
     expect(response.body.newlyCreatedChildIssueIds).toEqual([freshId]);
-    expect((await svc.getRelationSummaries(freshId)).blockedBy).toContainEqual(expect.objectContaining({ id: existing.issue.id }));
+    expect((await svc.getRelationSummaries(freshId)).blockedBy).toEqual([expect.objectContaining({ id: existing.issue.id })]);
+    expect((await svc.getById(freshId))!.status).toBe("blocked");
     const parent = await svc.getById(ctx.sourceId);
     expect(parent!.status).toBe("blocked");
     expect((await svc.getRelationSummaries(ctx.sourceId)).blockedBy).toContainEqual(expect.objectContaining({ id: existing.issue.id }));
     const logs = await db.select().from(activityLog);
     expect(logs.filter(row => row.entityId === existing.issue.id && row.action === "issue.child_created")).toEqual([]);
-    expect(logs).toContainEqual(expect.objectContaining({ entityId: freshId, action: "issue.child_created", details: expect.objectContaining({ createdByRequest: true }) }));
+    expect(logs).toContainEqual(expect.objectContaining({ entityId: freshId, action: "issue.child_created", details: expect.objectContaining({ createdByRequest: true, serializedBlocked: true }) }));
     expect(logs).toContainEqual(expect.objectContaining({ action: "issue.accepted_plan_decomposition_updated", details: expect.objectContaining({
-      childIssueIds: [freshId], newlyCreatedChildIssueIds: [freshId], currentSerializedChildIssueId: existing.issue.id,
+      childIssueIds: [existing.issue.id, freshId], newlyCreatedChildIssueIds: [freshId], currentSerializedChildIssueId: existing.issue.id,
+      serializedBlockedChildIssueIds: [freshId],
     }) }));
     expect(await db.select().from(heartbeatRuns)).toEqual([]);
   });
 
-  it("projects actual public child creation receipts without admitting unsupported replay keys", async () => {
+  it("does not chain the next serialized plan child behind a reused keyed child that is already done", async () => {
+    const db = f.getDb(); const ctx = await acceptedPlanContext(true); const svc = issueService(db);
+    const keyed = { title: "Finished serialized child", status: "todo" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
+    const existing = await svc.createChild(ctx.sourceId, { ...keyed, createdByUserId: ctx.userId });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, existing.issue.id));
+    const response = await request(f.createApp(ctx.userId, true)).post(`/api/issues/${ctx.sourceId}/accepted-plan-decompositions`)
+      .send({ acceptedPlanRevisionId: ctx.revisionId, children: [keyed, { title: "Next serialized child", status: "todo", assigneeAgentId: ctx.agentBId }] });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const [reusedId, freshId] = response.body.childIssueIds;
+    expect(reusedId).toBe(existing.issue.id);
+    expect(response.body.newlyCreatedChildIssueIds).toEqual([freshId]);
+    expect((await svc.getById(freshId))!.status).toBe("todo");
+    expect((await svc.getRelationSummaries(freshId)).blockedBy).toEqual([]);
+    const logs = await db.select().from(activityLog);
+    expect(logs).toContainEqual(expect.objectContaining({ entityId: freshId, action: "issue.child_created", details: expect.objectContaining({ serializedBlocked: false }) }));
+    expect(logs).toContainEqual(expect.objectContaining({ action: "issue.accepted_plan_decomposition_updated", details: expect.objectContaining({
+      childIssueIds: [existing.issue.id, freshId], newlyCreatedChildIssueIds: [freshId], serializedBlockedChildIssueIds: [],
+    }) }));
+  });
+
+  it("projects actual public child creation receipts once, excluding keyed replays", async () => {
     const db = f.getDb(); const { companyId, userId, agentAId, agentBId } = await f.seedBase();
     const parentId = randomUUID(), from = new Date(Date.now() - 1000);
     await db.update(agents).set({ status: "idle" }).where(eq(agents.companyId, companyId));
     await db.insert(issues).values({ id: parentId, companyId, title: "Parent", status: "backlog", assigneeAgentId: agentAId, createdByUserId: userId, createdAt: from });
     const body = { title: "Canonical child", status: "backlog", assigneeAgentId: agentBId, idempotencyKey: randomUUID() };
-    expect(createChildIssueSchema.parse(body)).not.toHaveProperty("idempotencyKey");
-    const created = await request(f.createApp(userId, true, { companyId, agentId: agentAId })).post(`/api/issues/${parentId}/children`).send(body);
+    expect(createChildIssueSchema.parse(body)).toHaveProperty("idempotencyKey", body.idempotencyKey);
+    const app = f.createApp(userId, true, { companyId, agentId: agentAId });
+    const created = await request(app).post(`/api/issues/${parentId}/children`).send(body);
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const id = created.body.id;
+    const replayed = await request(app).post(`/api/issues/${parentId}/children`).send(body);
+    expect(replayed.status, JSON.stringify(replayed.body)).toBe(200);
+    expect(replayed.body).toMatchObject({ id, deduplicated: true });
+    expect((await db.select().from(activityLog).where(eq(activityLog.entityId, id))).filter(row => row.action === "issue.child_created")).toHaveLength(1);
     const receipt = (await db.select().from(activityLog).where(eq(activityLog.entityId, id))).find(row => row.action === "issue.child_created")!;
     expect(receipt).toMatchObject({ actorType: "agent", actorId: agentAId, details: { parentId, assigneeAgentId: agentBId, assigneeUserId: null, createdByRequest: true } });
     const response = await request(f.createApp(userId)).get(`/api/companies/${companyId}/timeline`).query({ from: from.toISOString(), to: new Date().toISOString() });

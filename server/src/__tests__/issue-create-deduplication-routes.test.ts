@@ -357,4 +357,91 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
     expect(created.originKind).toBe("manual");
     expect(created.originRunId).toBe(runId);
   });
+
+  describe("child creation via /issues/:id/children", () => {
+    it("replays the existing child for the same idempotency key", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+
+      const first = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Stage slice A", idempotencyKey: "comment-1:slice-a" })
+        .expect(201);
+      const replay = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Stage slice A (retry)", idempotencyKey: "comment-1:slice-a" })
+        .expect(200);
+
+      expect(replay.body).toMatchObject({
+        id: first.body.id,
+        title: "Stage slice A",
+        deduplicated: true,
+        deduplicationReason: "idempotency_key",
+      });
+      expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(1);
+      expect(
+        await db.select().from(activityLog).where(eq(activityLog.action, "issue.child_created")),
+      ).toHaveLength(1);
+    });
+
+    it("returns a recent open sibling with the same normalized title", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+
+      const first = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Build   the programme" })
+        .expect(201);
+      const duplicate = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: " build the PROGRAMME " })
+        .expect(200);
+
+      expect(duplicate.body).toMatchObject({
+        id: first.body.id,
+        deduplicated: true,
+        deduplicationReason: "recent_open_title",
+      });
+      expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(1);
+    });
+
+    it("creates a second child when allowDuplicate is true", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+
+      const first = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Repeatable check" })
+        .expect(201);
+      const second = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Repeatable check", allowDuplicate: true })
+        .expect(201);
+
+      expect(second.body.id).not.toBe(first.body.id);
+      expect(second.body.deduplicated).toBeUndefined();
+    });
+
+    it("rejects the same idempotency key under a different parent", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const otherParent = await seedParent(companyId);
+      const app = createApp();
+
+      await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Keyed slice", idempotencyKey: "comment-2:slice-b" })
+        .expect(201);
+      const conflict = await request(app)
+        .post(`/api/issues/${otherParent.id}/children`)
+        .send({ title: "Keyed slice", idempotencyKey: "comment-2:slice-b" })
+        .expect(409);
+
+      expect(conflict.body.error).toContain("belongs to another parent issue");
+      expect(await db.select().from(issues).where(eq(issues.parentId, otherParent.id))).toHaveLength(0);
+    });
+  });
 });
