@@ -2026,6 +2026,31 @@ describeEmbeddedPostgres("heartbeat stale queued-run invalidation", () => {
     expect(claimedIssue).toEqual({ status: "in_progress", executionRunId: runId });
   });
 
+  it.each(["issue_commented", "issue_assigned"])("moves a review task to in progress while a %s run works on it", async (wakeReason) => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    let issueDuringRun: { status: string; executionRunId: string | null } | null = null;
+    let signalAdapterStarted!: () => void;
+    const adapterStarted = new Promise<void>(resolve => { signalAdapterStarted = resolve; });
+    const execute = mockAdapterExecute.getMockImplementation()!;
+    mockAdapterExecute.mockImplementation(async (...args: Parameters<typeof execute>) => {
+      signalAdapterStarted();
+      issueDuringRun = await db
+        .select({ status: issues.status, executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0] ?? null);
+      return execute(...args);
+    });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for review", status: "in_review", priority: "medium", assigneeAgentId: agentId });
+    const { runId } = await seedQueuedRun({ companyId, agentId, issueId, wakeReason });
+    await heartbeat.resumeQueuedRuns();
+    await adapterStarted;
+    await heartbeat.waitForRunExecutionDrain(runId);
+    expect(countExecuteCallsForRun(runId)).toBe(1);
+    expect(issueDuringRun).toEqual({ status: "in_progress", executionRunId: runId });
+  });
+
   async function seedAnsweredQuestion(input: {
     companyId: string;
     issueId: string;
