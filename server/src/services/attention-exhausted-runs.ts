@@ -95,16 +95,22 @@ export function listAttentionExhaustedRuns(
           and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
           and hold.status in ('resolved','cancelled'))`,
       boundTaskId: sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
-      // Preserve JSON types and issueId/taskId fallback semantics without
-      // detoasting `context_snapshot` when `issue_id` or `native_issue_id` is already bound.
-      contextSnapshot: sql<Record<string, unknown>>`case
-        when ${heartbeatRuns.issueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.issueId}::text)
-        when ${heartbeatRuns.nativeIssueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.nativeIssueId}::text)
-        else jsonb_build_object(
-          'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
-          'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
-        )
-      end`,
+      // Preserve JSON types and issueId/taskId fallback semantics while avoiding
+      // `context_snapshot` detoast on compact summary reads when `issue_id` or
+      // `native_issue_id` is already bound.
+      contextSnapshot: options.compact
+        ? sql<Record<string, unknown>>`case
+            when ${heartbeatRuns.issueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.issueId}::text, 'taskId', null)
+            when ${heartbeatRuns.nativeIssueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.nativeIssueId}::text, 'taskId', null)
+            else jsonb_build_object(
+              'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+              'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+            )
+          end`
+        : sql<Record<string, unknown>>`jsonb_build_object(
+            'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+            'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+          )`,
       createdAt: heartbeatRuns.createdAt,
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
