@@ -1268,6 +1268,7 @@ type IssueDetailChatTabProps = {
   onExpandHistory?: () => void;
   hasEarlierMessages?: boolean;
   initialHistoryPending?: boolean;
+  preferImmediateReveal?: boolean;
   initialMetadataPending?: boolean;
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
@@ -1428,6 +1429,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onExpandHistory,
   hasEarlierMessages = false,
   initialHistoryPending = false,
+  preferImmediateReveal = false,
   initialMetadataPending = false,
   initialHistoryError = false,
   onRetryInitialHistory,
@@ -2721,6 +2723,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             browsers={browsers}
             onOpenBrowser={onOpenBrowser}
             hasOlderComments={hasOlderComments}
+            preferImmediateReveal={preferImmediateReveal}
             initialHistoryPending={!!issueId && (
               initialHistoryPending ||
               commentsInitialLoading ||
@@ -3471,6 +3474,20 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     Boolean(conversation || coreIssueQuery.data?.conversationAgentId),
   );
   const paginatedConversation = Boolean(conversation || coreIssueQuery.data?.conversationAgentId);
+  // The task page is loaded when its conversation content has painted: the
+  // same point as the `issue-detail:navigate→content-paint` measure. An agent
+  // chat with no saved task never records that mark, so it uses the generic rule.
+  const contentPaintedAt = useIssueDetailContentPaintedAt();
+  const [postPaintFallbackReady, setPostPaintFallbackReady] = useState(false);
+  useEffect(() => {
+    if (!issueId || contentPaintedAt !== null) {
+      setPostPaintFallbackReady(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setPostPaintFallbackReady(true), 1500);
+    return () => window.clearTimeout(timer);
+  }, [issueId, contentPaintedAt]);
+  const postPaintReady = !taskChatShellEnabled || contentPaintedAt !== null || postPaintFallbackReady;
   const issueQuery = useQuery({
     ...getIssueDetailQueryOptions(queryClient, issueId!, {
       placeholderIssue: issueHeaderSeed
@@ -3480,7 +3497,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           }
         : null,
     }),
-    enabled: !!issueId && (coreIssueQuery.isFetched || !!queryClient.getQueryData(queryKeys.issues.detail(issueId))),
+    enabled: !!issueId && postPaintReady && (coreIssueQuery.isFetched || !!queryClient.getQueryData(queryKeys.issues.detail(issueId))),
   });
   const {
     data: queriedIssue,
@@ -3543,7 +3560,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ));
   const resolvedCompanyId = issue?.companyId ?? selectedCompanyId;
   const hasLiveConnection = useTaskRunLiveUpdates({ companyId: resolvedCompanyId, issueId: issue?.id ?? issueId, issueQueryRef: issueId ?? "pending", assigneeAgentId: issue?.assigneeAgentId });
-  const externalObjectsState = useIssueExternalObjects(conversation && !conversation.issue ? null : issue?.id ?? null);
+  const externalObjectsState = useIssueExternalObjects(conversation && !conversation.issue ? null : postPaintReady ? (issue?.id ?? null) : null);
   // A closed isolated workspace no longer blocks the composer. The server reopens
   // the workspace when the next comment or resume arrives, so the composer stays
   // enabled and a hint tells the user what happens.
@@ -3619,10 +3636,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     contentNavigationStartedAt.current = performance.now();
     beginIssueDetailNavigation();
   }, [issueId]);
-  // The task page is loaded when its conversation content has painted: the
-  // same point as the `issue-detail:navigate→content-paint` measure. An agent
-  // chat with no saved task never records that mark, so it uses the generic rule.
-  const contentPaintedAt = useIssueDetailContentPaintedAt();
   usePageContentReady(contentPaintedAt !== null, contentPaintedAt, { enabled: Boolean(issueId) });
   useEffect(() => {
     if (contentPaintedAt !== null && contentPaintedAt >= contentNavigationStartedAt.current) conversation?.onReady?.();
@@ -3709,7 +3722,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     isLoading: workProductsLoading,
     isError: workProductsError,
     refetch: refetchWorkProducts,
-  } = useIssueWorkProducts(issueId);
+  } = useIssueWorkProducts(issueId, { enableProviderRefresh: postPaintReady });
   useEffect(() => {
     recordIssueDetailReadiness({ issue: !!loadedIssue, comments: !commentsLoading, interactions: !interactionsLoading, attachments: !attachmentsLoading, "work-products": !workProductsLoading });
   }, [issueId, loadedIssue, commentsLoading, interactionsLoading, attachmentsLoading, workProductsLoading]);
@@ -3791,7 +3804,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         descendantOf: issue!.id,
         includeBlockedBy: true,
       }),
-    enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:"),
+    enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady,
     placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
       issue?.id ?? "pending",
     ),
@@ -3806,7 +3819,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       createdFromIssueId: issue!.id,
       includeRoutineExecutions: true,
     }),
-    enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && (
+    enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady && (
       (taskChatShellEnabled && !conversation) || (streamlinedTaskDetailEnabled && !tasksTab)
     ),
   });
@@ -3825,7 +3838,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         parentId: issue!.parentId!,
         includeBlockedBy: true,
       }),
-    enabled: !!resolvedCompanyId && !!issue?.parentId,
+    enabled: !!resolvedCompanyId && !!issue?.parentId && postPaintReady,
   });
   const rawSiblingIssues: Issue[] = rawSiblingIssuesData ?? EMPTY_ISSUES;
   const companyLiveRunsQueryKey = resolvedCompanyId
@@ -3919,10 +3932,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ? issue
         : null;
   useEffect(() => {
-    if (!canTrackRecents || !loadedIssue || !isEligibleRecentTask(loadedIssue)) return;
+    if (!canTrackRecents || !loadedIssue || !isEligibleRecentTask(loadedIssue) || !postPaintReady) return;
     // Opening a task seeds it but never moves an existing row to the top.
     recordRecentTask(loadedIssue, currentUserId);
-  }, [canTrackRecents, loadedIssue, currentUserId]);
+  }, [canTrackRecents, loadedIssue, currentUserId, postPaintReady]);
   const { data: boardAccess } = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
@@ -3948,7 +3961,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: feedbackVotes } = useQuery({
     queryKey: queryKeys.issues.feedbackVotes(issueId!),
     queryFn: () => issuesApi.listFeedbackVotes(issueId!),
-    enabled: !!issueId && !!currentUserId,
+    enabled: !!issueId && !!currentUserId && postPaintReady,
   });
   const { data: instanceGeneralSettings } = useQuery({
     queryKey: queryKeys.instance.generalSettings,
@@ -4014,7 +4027,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const { data: treeControlState, error: treeControlStateError } = useQuery({
     queryKey: ["issues", "tree-control-state", issueId ?? "pending"],
     queryFn: () => issuesApi.getTreeControlState(issueId!),
-    enabled: !!issueId,
+    enabled: !!issueId && postPaintReady,
   });
   const { data: activeRootPauseHolds = [] } = useQuery({
     queryKey: [
@@ -4029,7 +4042,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         mode: "pause",
         includeMembers: true,
       }),
-    enabled: !!issueId && treeControlState?.activePauseHold?.isRoot === true,
+    enabled: !!issueId && postPaintReady && treeControlState?.activePauseHold?.isRoot === true,
   });
   const { data: activeCancelHolds = [] } = useQuery({
     queryKey: ["issues", "tree-holds", issueId ?? "pending", "active-cancel"],
@@ -4038,7 +4051,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         status: "active",
         mode: "cancel",
       }),
-    enabled: !!issueId && canManageTreeControl,
+    enabled: !!issueId && canManageTreeControl && postPaintReady,
   });
 
   const agentMap = useMemo(() => {
@@ -4261,7 +4274,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
   }, [coordinatorWorkspaceEnabled, issue?.id, location.hash, location.key]);
   const taskPanelAccountScope = coordinatorWorkspaceEnabled ? `coordinator:${currentUserId ?? "anonymous"}` : currentUserId ?? "anonymous";
-  const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled);
+  const { panels: pluginPanels, isLoading: pluginPanelsLoading } = useTaskPluginPanels(issue, taskChatShellEnabled && postPaintReady);
   const revealedPluginPanels = useRef(new Set<string>());
   const openedPluginPanelKeys = useRef(new Set<string>());
   const dismissedPluginPanelKeys = useRef(new Set<string>());
@@ -4276,7 +4289,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       if (isMobile) setMobilePropsOpen(true);
     }
   }, [pluginPanels, taskPanelAccountScope, issue?.companyId, issue?.id, openTaskSidePanel, isMobile]);
-  const browserQuery = useTaskBrowsers(issue?.id, issue?.companyId);
+  const browserQuery = useTaskBrowsers(postPaintReady ? issue?.id : undefined, postPaintReady ? issue?.companyId : undefined);
   const { openBrowserId, openBrowser: setOpenBrowserId, acknowledgeBrowserOpened: handleBrowserOpened } =
     useBrowserArrivals(currentUserId ?? "anonymous", issue?.id, browserQuery.data);
   useEffect(() => {
@@ -6436,7 +6449,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   useEffect(() => {
-    if (!issueId || !issue?.id) return;
+    if (!issueId || !issue?.id || !postPaintReady) return;
     if (issue.conversationAgentId) return;
     const receipt = readReceiptRef.current?.issueId === issue.id
       ? readReceiptRef.current
@@ -6448,7 +6461,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     receipt.attemptedSessionAt = sessionUpdatedAt;
     pendingReadReceiptsRef.current.set(issue.id, receipt);
     markIssueRead.mutate(receipt);
-  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, postPaintReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const mediaGalleryItems = useMemo<GalleryMediaItem[]>(() => {
     const items: GalleryMediaItem[] = [];
@@ -9016,6 +9029,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   historyExpanded={historyExpanded}
                   onExpandHistory={expandHistory}
                   hasEarlierMessages={recentComments.data?.hasMore ?? false}
+                  preferImmediateReveal={location.key !== "default"}
                   initialHistoryPending={linkedCommentPending}
                   initialMetadataPending={
                     interactionsLoading ||

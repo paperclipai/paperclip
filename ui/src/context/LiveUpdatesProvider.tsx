@@ -200,12 +200,29 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
   }, [queryClient, scope.issueQueryRef]);
+  const wasConnectedRef = useRef(connected);
   useEffect(() => {
     const owner = { active: true };
     refreshOwner.current = owner;
-    if (connected && scope.issueId && scope.assigneeAgentId) refreshRuns();
+    const transitionedToConnected = !wasConnectedRef.current && connected;
+    wasConnectedRef.current = connected;
+    if (connected && scope.issueId && scope.assigneeAgentId) {
+      if (transitionedToConnected) {
+        refreshRuns();
+      } else {
+        // When navigating within an already-connected SPA session, live events
+        // are already streaming. Avoid queuing a redundant second HTTP refetch
+        // while a read is already in flight, while still catching up idle caches
+        // in case a run started while this task was not visible.
+        for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
+          const query = queryClient.getQueryCache().find({ queryKey });
+          if (query?.state.fetchStatus === "fetching") continue;
+          void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+        }
+      }
+    }
     return () => { owner.active = false; };
-  }, [connected, refreshRuns, scope.companyId, scope.issueId, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
