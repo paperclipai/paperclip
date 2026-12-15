@@ -205,7 +205,9 @@ export type ProviderLimitWaitRelease =
   /** An account was revoked or removed, so limits reported on it no longer apply. */
   | "ai_connection_revoked"
   /** Someone replied on the task; the reply rechecks the wait now. */
-  | "user_reply";
+  | "user_reply"
+  /** A later run of the agent got a provider answer, so its allowance may be back. */
+  | "provider_recovered";
 
 /**
  * Makes waiting provider limit retries due now, so each rechecks availability
@@ -221,6 +223,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   runId?: string;
   /** Only waits whose limit was reported on one of these grants. */
   grantIds?: readonly string[];
+  /** Only waits whose limit was reported on the host's own account. */
+  hostOnly?: boolean;
   actor?: { actorType: "user" | "agent" | "system" | "plugin"; actorId: string };
   publications?: ActivityPublication[];
   now?: Date;
@@ -251,7 +255,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
         : eq(waitRun.errorCode, "provider_limit_wait"),
     ));
   let released = candidates;
-  if (input.grantIds) {
+  if (input.grantIds || input.hostOnly) {
     // Waits saved before the grant was recorded on them name their evidence run.
     const sourceRunIds = candidates.flatMap(row => !row.limitGrantId && row.sourceRunId && UUID.test(row.sourceRunId) ? [row.sourceRunId] : []);
     const sources = sourceRunIds.length === 0 ? [] : await db
@@ -263,7 +267,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     }));
     released = candidates.filter(row => {
       const grantId = row.limitGrantId ?? (row.sourceRunId ? sourceGrant.get(row.sourceRunId) : null);
-      return Boolean(grantId && input.grantIds!.includes(grantId));
+      return input.grantIds ? Boolean(grantId && input.grantIds.includes(grantId)) : !grantId;
     });
   }
   if (released.length === 0) return [];
@@ -307,6 +311,32 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   });
   if (!input.publications) publications.forEach(publishActivity);
   return releasedIds;
+}
+
+const PROVIDER_LIMIT_RUN_ERROR_CODES = ["native_provider_usage_limit", "provider_quota", "provider_limit_wait"];
+
+export function runShowsProviderRecovered(run: Pick<HeartbeatRun, "status" | "errorCode" | "usageJson" | "resultJson">): boolean {
+  if (run.status === "succeeded") return true;
+  const outputTokens = parseObject(run.usageJson).outputTokens;
+  if (typeof outputTokens !== "number" || outputTokens <= 0) return false;
+  if (parseObject(run.resultJson).providerFailure != null) return false;
+  return !PROVIDER_LIMIT_RUN_ERROR_CODES.includes(run.errorCode ?? "");
+}
+
+export async function releaseProviderLimitWaitsAfterRecovery(
+  db: Db,
+  run: Pick<HeartbeatRun, "companyId" | "agentId" | "status" | "errorCode" | "usageJson" | "resultJson" | "contextSnapshot">,
+  now?: Date,
+): Promise<string[]> {
+  if (!runShowsProviderRecovered(run)) return [];
+  const credential = runProviderLimitCredential(run.contextSnapshot);
+  return releaseProviderLimitWaits(db, {
+    companyId: run.companyId,
+    agentId: run.agentId,
+    reason: "provider_recovered",
+    ...(credential.kind === "grants" ? { grantIds: credential.grantIds } : credential.kind === "host" ? { hostOnly: true } : {}),
+    now,
+  });
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

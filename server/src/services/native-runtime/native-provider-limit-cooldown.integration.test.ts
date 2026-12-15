@@ -4,6 +4,8 @@ import { agents, companies, connectionGrants, createDb, heartbeatRuns, toolAppli
 import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { agentProviderLimitCooldown, planNativeStartupRetry } from "./native-startup-retry.js";
+import { releaseProviderLimitWaitsAfterRecovery } from "../heartbeat/provider-limit-wait.js";
+import { PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 
 const HOUR_MS = 60 * 60_000;
 /** These agents sign in with the host's own account. */
@@ -194,5 +196,44 @@ describe("native provider limit cooldown", () => {
       category: "quota_exhausted",
       grantId,
     });
+  });
+
+  it("clears a held limit after a later run with provider output and no limit failure", async () => {
+    const resetAt = new Date(Math.ceil((Date.now() + 20 * HOUR_MS) / HOUR_MS) * HOUR_MS);
+    const answered = await limitedAgent(resetAt);
+    const silent = await limitedAgent(resetAt);
+    const laterRun = (agentId: string, outputTokens: number) => ({
+      id: randomUUID(), companyId, agentId, invocationSource: "on_demand", triggerDetail: "manual", status: "cancelled",
+      startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(), usageJson: { inputTokens: 2, outputTokens },
+    });
+    await db.insert(heartbeatRuns).values([laterRun(answered, 823), laterRun(silent, 0)]);
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId: answered, credential: HOST, now: new Date() })).toBeNull();
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId: silent, credential: HOST, now: new Date() }))
+      .toMatchObject({ resetReported: true, category: "quota_exhausted" });
+  });
+
+  it("makes a waiting provider limit retry due once a later run of the agent got a provider answer", async () => {
+    const resetAt = new Date(Math.ceil((Date.now() + 20 * HOUR_MS) / HOUR_MS) * HOUR_MS);
+    const agentId = await limitedAgent(resetAt);
+    const waitRunId = randomUUID();
+    const retryId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: waitRunId, companyId, agentId, invocationSource: "assignment", triggerDetail: "system", status: "cancelled",
+      errorCode: "provider_limit_wait", finishedAt: new Date(), resultJson: { providerLimitWait: { resetAt: resetAt.toISOString() } },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: retryId, companyId, agentId, invocationSource: "assignment", triggerDetail: "system", status: "scheduled_retry",
+      retryOfRunId: waitRunId, scheduledRetryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, scheduledRetryAt: resetAt,
+    });
+    const now = new Date();
+    const base = { companyId, agentId, errorCode: null, resultJson: {}, contextSnapshot: {} };
+    expect(await releaseProviderLimitWaitsAfterRecovery(db, { ...base, status: "cancelled", usageJson: { outputTokens: 0 } }, now))
+      .toEqual([]);
+    expect(await releaseProviderLimitWaitsAfterRecovery(db,
+      { ...base, status: "failed", errorCode: "native_provider_usage_limit", usageJson: { outputTokens: 40 } }, now)).toEqual([]);
+    expect(await releaseProviderLimitWaitsAfterRecovery(db, { ...base, status: "cancelled", usageJson: { outputTokens: 823 } }, now))
+      .toEqual([retryId]);
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retryId));
+    expect(retry!.scheduledRetryAt!.getTime()).toBe(now.getTime());
   });
 });

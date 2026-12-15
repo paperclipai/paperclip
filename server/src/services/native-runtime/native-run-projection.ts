@@ -1,4 +1,6 @@
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
+import { releaseProviderLimitWaitsAfterRecovery } from "../heartbeat/provider-limit-wait.js";
+import { logger } from "../../middleware/logger.js";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -230,6 +232,11 @@ export async function projectCommittedRun(input: {
 
 
 
+  if (projected?.after.status === "succeeded") {
+    await releaseProviderLimitWaitsAfterRecovery(input.db, projected.after).catch((err) => {
+      logger.warn({ err, runId: input.run.id }, "failed to release provider limit waits after a recovered native run");
+    });
+  }
   if (projected && projected.after.status !== projected.before.status) {
     await emitAgentTaskRun(input.db, projected.after);
     void reportRunFailure(input.db, projected.after);
