@@ -143,7 +143,7 @@ export { createActionsReader };
 
 export async function waitForSourceVerification(sha, {
   api, now = Date.now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  timeoutMs = 90 * 60_000, intervalMs = 30_000, log = console.log, rerun, retryRunnerLoss,
+  timeoutMs = 90 * 60_000, intervalMs = 10_000, log = console.log, rerun, retryRunnerLoss,
 } = {}) {
   assertSha(sha);
   const deadline = now() + timeoutMs;
