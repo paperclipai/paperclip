@@ -132,6 +132,37 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
       expect(response.body.localOperatorSignInRequired).toBe(true);
     }, 90_000);
 
+    it("answers a real live-events handshake with the marker, never the token entry, and refuses the token in the address", async () => {
+      const { setupLiveEventsWebSocketServer } = await import("../realtime/live-events-ws.js");
+      const { WebSocket } = await import("ws");
+      const http = await import("node:http");
+      const server = http.createServer();
+      setupLiveEventsWebSocketServer(server as never, {} as never, { deploymentMode: "local_trusted" });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const base = `ws://127.0.0.1:${(server.address() as net.AddressInfo).port}/api/companies/company-1/events/ws`;
+      const opened: InstanceType<typeof WebSocket>[] = [];
+      try {
+        // Token entry first: the server must still answer with the marker, not the first offer.
+        const ws = new WebSocket(base, [`paperclip.operator.${token}`, "paperclip.operator"]);
+        opened.push(ws);
+        await new Promise<void>((resolve, reject) => { ws.once("open", () => resolve()); ws.once("error", reject); });
+        expect(ws.protocol).toBe("paperclip.operator");
+
+        const inAddress = new WebSocket(`${base}?operator=${encodeURIComponent(token)}`);
+        opened.push(inAddress);
+        const refused = await new Promise<boolean>((resolve) => {
+          inAddress.once("open", () => resolve(false));
+          inAddress.once("unexpected-response", (_req, res) => { res.resume(); resolve(true); });
+          inAddress.once("error", () => resolve(true));
+        });
+        expect(refused).toBe(true);
+      } finally {
+        for (const socket of opened) socket.terminate();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }, 90_000);
+
     it("opens the live-events socket only for the board page that holds the operator token", async () => {
       const { authorizeUpgrade } = await import("../realtime/live-events-ws.js");
       const server = net.createServer();

@@ -562,6 +562,31 @@ describe("plugin browser WebSockets", () => {
       await Promise.all([new Promise<void>(resolve => server.close(() => resolve())), new Promise<void>(resolve => upstream.close(() => resolve()))]);
     }
   });
+  it.each([
+    { offered: ["plugin.v1", "paperclip.operator", "paperclip.operator.v1.secret-token"], upstreamSees: "plugin.v1", browserGets: "plugin.v1" },
+    { offered: ["paperclip.operator", "paperclip.operator.v1.secret-token"], upstreamSees: undefined, browserGets: "paperclip.operator" },
+  ])("never relays the operator subprotocols to the plugin's server and completes the browser's handshake (%#)", async ({ offered, upstreamSees, browserGets }) => {
+    const upstream = createServer();
+    const upstreamWs = new WebSocketServer({ noServer: true });
+    let upstreamHeaders: Record<string, unknown> = {};
+    upstream.on("upgrade", (req, socket, head) => { upstreamHeaders = req.headers; upstreamWs.handleUpgrade(req, socket, head, ws => upstreamWs.emit("connection", ws)); });
+    const upstreamBase = await listen(upstream);
+    const { app } = await createApp({ actor: board, plugin, workerResult: { websocket: { url: upstreamBase.replace("http:", "wss:") + "/channels/build-output" } } });
+    const server = createServer(app); setupPluginApiWebSocketServer(server, app);
+    const base = await listen(server);
+    const ws = new WebSocket(`${base}${endpoint}`, offered, { origin: "http://localhost:3100" });
+    try {
+      await once(ws, "open");
+      expect(ws.protocol).toBe(browserGets);
+      expect(upstreamHeaders["sec-websocket-protocol"]).toBe(upstreamSees);
+      expect(JSON.stringify(upstreamHeaders)).not.toContain("secret-token");
+      expect(JSON.stringify(upstreamHeaders)).not.toContain("paperclip.operator");
+    } finally {
+      ws.terminate(); for (const client of upstreamWs.clients) client.terminate();
+      upstreamWs.close(); server.closeAllConnections(); upstream.closeAllConnections();
+      await Promise.all([new Promise<void>(resolve => server.close(() => resolve())), new Promise<void>(resolve => upstream.close(() => resolve()))]);
+    }
+  });
   it("only permits declared board GET WebSockets", () => {
     expect(pluginManifestV1Schema.safeParse(apiRoutes).success).toBe(true);
     const bad = structuredClone(apiRoutes); bad.apiRoutes![0].auth = "agent";
