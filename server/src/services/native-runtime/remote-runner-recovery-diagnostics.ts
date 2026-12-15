@@ -1,3 +1,5 @@
+import { UNCONNECTED_AUTHORITY_REFUSALS } from "./native-bootstrap-proof.js";
+
 export const REMOTE_RUNNER_RECOVERY_ERROR_CODE = "runner_remote_process_identity_unavailable";
 
 const stages = ["runner_state", "identity_marker", "process_verification"] as const;
@@ -37,8 +39,7 @@ export const REMOTE_RUNNER_EXIT_EVIDENCE_MAX_CHARS = 4_096;
 const RUNNER_DIAGNOSTIC_MAX_CHARS = 500;
 const RUNNER_DIAGNOSTIC_COUNT = 4;
 const RECOVERABLE_FAILURE_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
-const RELAUNCH_REFUSAL_PATTERN = /^[a-z_]{1,40}(:[A-Za-z]{1,40})?$/;
-const RELAUNCH_REFUSAL_COUNT = 16;
+const RELAUNCH_REFUSALS: ReadonlySet<string> = new Set(UNCONNECTED_AUTHORITY_REFUSALS);
 
 /**
  * Prints a bounded tail of the exited Runner's sandbox-local exit evidence: the
@@ -163,8 +164,8 @@ export function readRemoteRunnerRecoveryDiagnostic(value: unknown): RemoteRunner
 
 function readRelaunchRefusals(value: unknown): Pick<RemoteRunnerRecoveryDiagnostic, "freshRelaunchRefusedBy"> {
   if (!Array.isArray(value)) return {};
-  const refusals = value.filter((entry): entry is string => typeof entry === "string" && RELAUNCH_REFUSAL_PATTERN.test(entry))
-    .slice(0, RELAUNCH_REFUSAL_COUNT);
+  const refusals = [...new Set(value.filter((entry): entry is string =>
+    typeof entry === "string" && RELAUNCH_REFUSALS.has(entry)))];
   return refusals.length ? { freshRelaunchRefusedBy: refusals } : {};
 }
 

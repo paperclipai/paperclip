@@ -479,7 +479,7 @@ export function sanitizeRunFailureDiagnostics(raw: RunFailureDiagnostics): RunFa
       typeof value === "string" ? text(value, `${prefix}.${key}`, limits[key] ?? 200) : value,
     ]));
   return {
-    execution: context(raw.execution, "execution"),
+    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024 }),
     adapter: context(raw.adapter, "adapter", { causeMessage: 2048, stackPreview: 8192 }),
     provider: context(raw.provider, "provider", { title: 4096, details: 12288 }),
     exceptions: raw.exceptions.map((entry, i) => context(entry as Context, `exceptions.${i}`, { message: 2048, stack: 8192 })),

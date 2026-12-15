@@ -93,11 +93,15 @@ function preTurnEventIsSafe(event: Record<string, unknown>, allowedTypes: Readon
   return true;
 }
 
+const UNCONNECTED_AUTHORITY_CHECK_REFUSALS = [
+  "compacted", "schema", "connection_count_invalid", "warm_transition", "adopted", "journal_shape",
+  "turn_command", "acked_seq_invalid", "event_not_pre_turn",
+  "connected", "acked_events", "committed_events", "leases", "ticket_used",
+] as const;
+
 export type UnconnectedAuthorityRefusal =
-  | "compacted" | "schema" | "connection_count_invalid" | "warm_transition" | "adopted" | "journal_shape"
-  | "turn_command" | "acked_seq_invalid" | "event_not_pre_turn"
-  | `identity_mismatch:${typeof UNCONNECTED_AUTHORITY_IDENTITY_FIELDS[number]}`
-  | "connected" | "acked_events" | "committed_events" | "leases" | "ticket_used";
+  | typeof UNCONNECTED_AUTHORITY_CHECK_REFUSALS[number]
+  | `identity_mismatch:${typeof UNCONNECTED_AUTHORITY_IDENTITY_FIELDS[number]}`;
 
 function controlPlanePreTurnShapeRefusal(
   state: Record<string, unknown>,
@@ -233,6 +237,11 @@ const UNCONNECTED_AUTHORITY_IDENTITY_FIELDS = [
   "turnId",
   "itemId",
 ] as const;
+
+export const UNCONNECTED_AUTHORITY_REFUSALS: readonly UnconnectedAuthorityRefusal[] = [
+  ...UNCONNECTED_AUTHORITY_CHECK_REFUSALS,
+  ...UNCONNECTED_AUTHORITY_IDENTITY_FIELDS.map(field => `identity_mismatch:${field}` as const),
+];
 
 export type UnconnectedAuthorityIdentity = {
   runId: string;
