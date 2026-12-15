@@ -11736,14 +11736,22 @@ async function executePaperclipNativeSessionAttempt(
   };
   const createScopedControllerTiming = (parentName: string): typeof rawTimeController =>
     async (phase, work) => {
+      if (phase === "span_persistence") return rawTimeController(phase, work);
+      const spanName = `native.controller.${phase}`;
       const startedAtMs = Date.now();
+      const scope = activeControllerTrace?.start(spanName, { parentName, startedAtMs }) ?? null;
       let outcome: "ok" | "failed" = "failed";
       try {
         const result = await rawTimeController(phase, work);
         outcome = "ok";
         return result;
       } finally {
-        recordControllerSpan(phase, parentName, startedAtMs, Date.now(), outcome);
+        const endedAtMs = Date.now();
+        if (scope && activeControllerTrace) {
+          void activeControllerTrace.end(scope, { endedAtMs, outcome, deferRunLog: true }).catch(() => undefined);
+        } else {
+          recordControllerSpan(phase, parentName, startedAtMs, endedAtMs, outcome);
+        }
       }
     };
   const timeController = createScopedControllerTiming("task.prepare");
@@ -13340,8 +13348,10 @@ async function executePaperclipNativeSessionAttempt(
     if (!overlapGitHubPreparation) {
       const prepareEnv = () => executionContext ? executionContext.wait(prepareRunnerEnvironment) : prepareRunnerEnvironment();
       const resolveWakeGuarded = () => executionContext ? executionContext.wait(resolveWake) : resolveWake();
-      const [, wakeBinding] = await Promise.all([prepareEnv(), resolveWakeGuarded()]);
-      expectedCurrentWakeComments = wakeBinding;
+      const [envResult, wakeResult] = await Promise.allSettled([prepareEnv(), resolveWakeGuarded()]);
+      if (envResult.status === "rejected") throw envResult.reason;
+      if (wakeResult.status === "rejected") throw wakeResult.reason;
+      expectedCurrentWakeComments = wakeResult.value;
     } else {
       expectedCurrentWakeComments = await (executionContext ? executionContext.wait(resolveWake) : resolveWake());
     }
