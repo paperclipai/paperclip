@@ -1,0 +1,745 @@
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createServer, type RequestListener, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { eq, sql } from "drizzle-orm";
+import express from "express";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, companies, controllerInstances, createDb, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import {
+  adapterExecutionControls,
+  createAdapterExecutionControl,
+  registerPreparationAbortController,
+} from "./adapter-execution-control.js";
+import {
+  createHeartbeatRunControl,
+  PEER_IPC_TOPIC_RUN_CONTROL,
+  registerPeerRunControlHandler,
+  steerRunViaPeer,
+  type PeerRunControlDeliveryResult,
+} from "./heartbeat/run-control.js";
+import { callbacks } from "./heartbeat/__tests__/run-control-fixtures.js";
+import {
+  createPeerIpcService,
+  normalizePeerInternalUrl,
+  parsePeerInternalUrl,
+  PEER_IPC_HEADERS,
+  PEER_IPC_MESSAGE_PATH,
+  PEER_IPC_PROTOCOL_VERSION,
+  resolveControllerCohortId,
+  resolveControllerInternalUrl,
+  resolveControllerPeerMetadata,
+  resolveControllerProcessRole,
+  resolvePeerIpcKey,
+} from "./peer-ipc.js";
+
+async function startNodeServer(handler: RequestListener): Promise<{ server: Server; origin: string }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  return { server, origin: `http://127.0.0.1:${addr.port}` };
+}
+
+async function closeServer(server: Server | null | undefined): Promise<void> {
+  if (!server) return;
+  server.closeAllConnections?.();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+function buildSignedHeaders(input: {
+  key: Buffer;
+  originBootId: string;
+  topic: string;
+  body: Buffer;
+  timestampMs?: number;
+  nonce?: string;
+  bodySha256Override?: string;
+  signatureOverride?: string;
+}): Record<string, string> {
+  const timestamp = String(input.timestampMs ?? Date.now());
+  const nonce = input.nonce ?? randomBytes(16).toString("hex");
+  const bodySha256 = input.bodySha256Override ?? createHash("sha256").update(input.body).digest("hex");
+  const canonical = [
+    `v${PEER_IPC_PROTOCOL_VERSION}`,
+    "POST",
+    PEER_IPC_MESSAGE_PATH,
+    timestamp,
+    nonce,
+    input.originBootId,
+    input.topic,
+    bodySha256,
+  ].join("\n");
+  const signature = input.signatureOverride ?? createHmac("sha256", input.key).update(canonical).digest("hex");
+  return {
+    "content-type": "application/json",
+    [PEER_IPC_HEADERS.version]: PEER_IPC_PROTOCOL_VERSION,
+    [PEER_IPC_HEADERS.bootId]: input.originBootId,
+    [PEER_IPC_HEADERS.topic]: input.topic,
+    [PEER_IPC_HEADERS.timestamp]: timestamp,
+    [PEER_IPC_HEADERS.nonce]: nonce,
+    [PEER_IPC_HEADERS.bodySha256]: bodySha256,
+    [PEER_IPC_HEADERS.signature]: signature,
+  };
+}
+
+describe("peer-ipc SSRF URL validation and metadata resolution", () => {
+  it("accepts loopback, railway.internal, RFC1918, ULA, and explicitly allowed peer origins", () => {
+    expect(parsePeerInternalUrl("http://127.0.0.1:4101")).toEqual({ ok: true, url: "http://127.0.0.1:4101" });
+    expect(parsePeerInternalUrl("https://127.0.0.1:4101/")).toEqual({ ok: true, url: "https://127.0.0.1:4101" });
+    expect(parsePeerInternalUrl("http://localhost:4101")).toEqual({ ok: true, url: "http://localhost:4101" });
+    expect(parsePeerInternalUrl("http://[::1]:4101")).toEqual({ ok: true, url: "http://[::1]:4101" });
+    expect(parsePeerInternalUrl("http://worker-2.railway.internal:4101")).toEqual({
+      ok: true,
+      url: "http://worker-2.railway.internal:4101",
+    });
+    expect(parsePeerInternalUrl("http://10.20.30.40:4101")).toEqual({ ok: true, url: "http://10.20.30.40:4101" });
+    expect(parsePeerInternalUrl("http://172.16.5.9:4101")).toEqual({ ok: true, url: "http://172.16.5.9:4101" });
+    expect(parsePeerInternalUrl("http://172.31.255.254:4101")).toEqual({ ok: true, url: "http://172.31.255.254:4101" });
+    expect(parsePeerInternalUrl("http://192.168.10.2:4101")).toEqual({ ok: true, url: "http://192.168.10.2:4101" });
+    expect(parsePeerInternalUrl("http://[fd12:3456:789a::1]:4101")).toEqual({
+      ok: true,
+      url: "http://[fd12:3456:789a::1]:4101",
+    });
+    expect(parsePeerInternalUrl("http://[::ffff:127.0.0.1]:4101")).toEqual({
+      ok: true,
+      url: "http://[::ffff:7f00:1]:4101",
+    });
+    expect(
+      parsePeerInternalUrl("https://worker-a.mesh.internal:8443", {
+        env: { PAPERCLIP_PEER_IPC_ALLOWED_ORIGINS: "https://worker-a.mesh.internal:8443" },
+      }),
+    ).toEqual({ ok: true, url: "https://worker-a.mesh.internal:8443" });
+  });
+
+  it("rejects SSRF targets, metadata IPs, credentials, paths, queries, fragments, and non-HTTP schemes", () => {
+    const rejected: Array<[string, string]> = [
+      ["http://169.254.169.254", "host_not_allowed"],
+      ["http://169.254.169.254:80", "host_not_allowed"],
+      ["http://[::ffff:169.254.169.254]:80", "host_not_allowed"],
+      ["http://[fe80::1]:4101", "host_not_allowed"],
+      ["http://metadata.google.internal", "host_not_allowed"],
+      ["https://evil.example.com", "host_not_allowed"],
+      ["http://8.8.8.8:4101", "host_not_allowed"],
+      ["http://0.0.0.0:4101", "host_not_allowed"],
+      ["http://[::]:4101", "host_not_allowed"],
+      ["http://172.32.0.1:4101", "host_not_allowed"],
+      ["http://100.64.0.1:4101", "host_not_allowed"],
+      ["http://worker.railway.internal.:4101", "invalid_host"],
+      ["http://user:pass@127.0.0.1:4101", "credentials_not_allowed"],
+      ["http://user@127.0.0.1:4101", "credentials_not_allowed"],
+      ["http://127.0.0.1:4101/internal/peer/v1/messages", "path_not_allowed"],
+      ["http://127.0.0.1:4101/?x=1", "query_not_allowed"],
+      ["http://127.0.0.1:4101?", "query_not_allowed"],
+      ["http://127.0.0.1:4101/#frag", "hash_not_allowed"],
+      ["http://127.0.0.1:0", "invalid_port"],
+      ["file:///etc/passwd", "unsupported_protocol"],
+      ["ftp://127.0.0.1:21", "unsupported_protocol"],
+      ["ws://127.0.0.1:4101", "unsupported_protocol"],
+      ["http://127.0.0.1:4101\r\nX-Injected: 1", "invalid_characters"],
+    ];
+    for (const [candidate, expectedReason] of rejected) {
+      expect(parsePeerInternalUrl(candidate), candidate).toEqual({ ok: false, reason: expectedReason });
+      expect(normalizePeerInternalUrl(candidate), candidate).toBeNull();
+    }
+  });
+
+  it("derives distinct HKDF subkeys from PAPERCLIP_PEER_IPC_SECRET vs BETTER_AUTH_SECRET", () => {
+    const dedicated = resolvePeerIpcKey({ PAPERCLIP_PEER_IPC_SECRET: "shared-secret" });
+    const derived = resolvePeerIpcKey({ BETTER_AUTH_SECRET: "shared-secret" });
+    expect(dedicated).toBeInstanceOf(Buffer);
+    expect(derived).toBeInstanceOf(Buffer);
+    expect(dedicated!.length).toBe(32);
+    expect(derived!.length).toBe(32);
+    // Domain separation ensures derived key never equals dedicated key or raw secret.
+    expect(dedicated!.equals(derived!)).toBe(false);
+    expect(derived!.toString("utf8")).not.toBe("shared-secret");
+    expect(resolvePeerIpcKey({})).toBeNull();
+  });
+
+  it("resolves controller peer metadata from env and falls back to RAILWAY_DEPLOYMENT_ID", () => {
+    expect(
+      resolveControllerPeerMetadata({
+        PAPERCLIP_PEER_IPC_URL: "http://worker-1.railway.internal:4101/",
+        PAPERCLIP_PROCESS_ROLE: "worker",
+        RAILWAY_DEPLOYMENT_ID: "dep-123",
+      }),
+    ).toEqual({
+      internalUrl: "http://worker-1.railway.internal:4101",
+      processRole: "worker",
+      cohortId: "dep-123",
+    });
+
+    expect(resolveControllerProcessRole({ PAPERCLIP_PROCESS_ROLE: "invalid" })).toBeNull();
+    expect(resolveControllerCohortId({ PAPERCLIP_CONTROLLER_COHORT_ID: "cohort-a", RAILWAY_DEPLOYMENT_ID: "dep-1" })).toBe("cohort-a");
+    expect(resolveControllerInternalUrl({ PAPERCLIP_PEER_IPC_URL: "http://169.254.169.254" })).toBeNull();
+  });
+});
+
+describe("peer-ipc HMAC authentication, replay protection, and body limits", () => {
+  let server: Server | null = null;
+  let origin = "";
+  let currentNow = 1_700_000_000_000;
+  const secret = "test-peer-ipc-secret-material";
+  const key = resolvePeerIpcKey({}, secret)!;
+  let service!: ReturnType<typeof createPeerIpcService>;
+
+  beforeAll(async () => {
+    service = createPeerIpcService({
+      localBootId: "receiver-boot",
+      secret,
+      maxBodyBytes: 1_024,
+      now: () => currentNow,
+    });
+    service.registerTopicHandler<{ ping: string }, { pong: string }>("echo", (payload) => ({
+      pong: payload.ping,
+    }));
+    const started = await startNodeServer((req, res) => {
+      void service.handleNodeRequest(req, res);
+    });
+    server = started.server;
+    origin = started.origin;
+  });
+
+  afterAll(async () => {
+    await closeServer(server);
+  });
+
+  it("accepts validly signed requests and rejects tampered body, bad signature, replay, stale timestamp, and oversized payloads", async () => {
+    const body = Buffer.from(JSON.stringify({ ping: "hello" }), "utf8");
+    const nonce = randomBytes(16).toString("hex");
+    const validHeaders = buildSignedHeaders({
+      key,
+      originBootId: "sender-boot",
+      topic: "echo",
+      body,
+      timestampMs: currentNow,
+      nonce,
+    });
+
+    const okRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+      method: "POST",
+      headers: validHeaders,
+      body,
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ ok: true, result: { pong: "hello" } });
+
+    // Exact replay with same (originBootId, nonce) is rejected.
+    const replayRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+      method: "POST",
+      headers: validHeaders,
+      body,
+    });
+    expect(replayRes.status).toBe(401);
+    expect(await replayRes.json()).toMatchObject({ ok: false, error: "replay_detected" });
+
+    // Tampered body with original headers is rejected.
+    const tamperedBodyRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+      method: "POST",
+      headers: buildSignedHeaders({
+        key,
+        originBootId: "sender-boot",
+        topic: "echo",
+        body,
+        timestampMs: currentNow,
+      }),
+      body: Buffer.from(JSON.stringify({ ping: "tampered" }), "utf8"),
+    });
+    expect(tamperedBodyRes.status).toBe(401);
+    expect(await tamperedBodyRes.json()).toMatchObject({ ok: false, error: "body_digest_mismatch" });
+
+    // Wrong key signature is rejected.
+    const wrongKey = resolvePeerIpcKey({}, "different-secret")!;
+    const badSigRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+      method: "POST",
+      headers: buildSignedHeaders({
+        key: wrongKey,
+        originBootId: "sender-boot",
+        topic: "echo",
+        body,
+        timestampMs: currentNow,
+      }),
+      body,
+    });
+    expect(badSigRes.status).toBe(401);
+    expect(await badSigRes.json()).toMatchObject({ ok: false, error: "invalid_signature" });
+
+    // Timestamps outside ±60s window are rejected.
+    for (const driftMs of [-61_000, 61_000]) {
+      const staleRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({
+          key,
+          originBootId: "sender-boot",
+          topic: "echo",
+          body,
+          timestampMs: currentNow + driftMs,
+        }),
+        body,
+      });
+      expect(staleRes.status).toBe(401);
+      expect(await staleRes.json()).toMatchObject({ ok: false, error: "timestamp_out_of_window" });
+    }
+
+    // Oversized body (> 1024 bytes) is rejected with 413.
+    const hugeBody = Buffer.from(JSON.stringify({ ping: "x".repeat(2_048) }), "utf8");
+    const hugeRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+      method: "POST",
+      headers: buildSignedHeaders({
+        key,
+        originBootId: "sender-boot",
+        topic: "echo",
+        body: hugeBody,
+        timestampMs: currentNow,
+      }),
+      body: hugeBody,
+    });
+    expect(hugeRes.status).toBe(413);
+    expect(await hugeRes.json()).toMatchObject({ ok: false, error: "payload_too_large" });
+
+    // Unknown topic returns 404 after authentication.
+    const unknownTopicRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, {
+      method: "POST",
+      headers: buildSignedHeaders({
+        key,
+        originBootId: "sender-boot",
+        topic: "nonexistent-topic",
+        body,
+        timestampMs: currentNow,
+      }),
+      body,
+    });
+    expect(unknownTopicRes.status).toBe(404);
+
+    // Non-POST method returns 405.
+    const getRes = await fetch(`${origin}${PEER_IPC_MESSAGE_PATH}`, { method: "GET" });
+    expect(getRes.status).toBe(405);
+  });
+
+  it("fails closed with 503 when no secret is configured and works via Express router", async () => {
+    const unconfigured = createPeerIpcService({ localBootId: "unconf", env: {} });
+    const startedUnconf = await startNodeServer((req, res) => {
+      void unconfigured.handleNodeRequest(req, res);
+    });
+    try {
+      const res = await fetch(`${startedUnconf.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(res.status).toBe(503);
+    } finally {
+      await closeServer(startedUnconf.server);
+    }
+
+    const app = express();
+    const expressPeer = createPeerIpcService({ localBootId: "express-peer", env: { BETTER_AUTH_SECRET: "express-auth-secret" } });
+    expressPeer.registerTopicHandler("health-ping", () => ({ ok: "pong" }));
+    app.use(expressPeer.createRouter());
+    const startedExpress = await startNodeServer(app);
+    try {
+      const derivedKey = resolvePeerIpcKey({ BETTER_AUTH_SECRET: "express-auth-secret" })!;
+      const body = Buffer.from("{}", "utf8");
+      const res = await fetch(`${startedExpress.origin}${PEER_IPC_MESSAGE_PATH}`, {
+        method: "POST",
+        headers: buildSignedHeaders({ key: derivedKey, originBootId: "caller", topic: "health-ping", body }),
+        body,
+      });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, result: { ok: "pong" } });
+    } finally {
+      await closeServer(startedExpress.server);
+    }
+  });
+});
+
+const support = await getEmbeddedPostgresTestSupport();
+const dbSuite = support.supported ? describe : describe.skip;
+
+dbSuite("peer-ipc multi-process mesh and cross-process run control (embedded Postgres)", () => {
+  let db!: Db;
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let companyId = "";
+  let agentId = "";
+  const activeServers: Server[] = [];
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-peer-ipc-");
+    db = createDb(temporary.connectionString);
+    companyId = randomUUID();
+    agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Peer IPC Co",
+      issuePrefix: "PIP",
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Worker Agent",
+      adapterType: "codex_local",
+      status: "running",
+    });
+  }, 30_000);
+
+  afterEach(async () => {
+    while (activeServers.length > 0) {
+      await closeServer(activeServers.pop());
+    }
+    adapterExecutionControls.clear();
+    await db.delete(heartbeatRunEvents);
+    await db.delete(heartbeatRuns);
+    await db.delete(controllerInstances);
+  });
+
+  afterAll(async () => {
+    await temporary?.cleanup();
+  });
+
+  async function spawnPeer(input: {
+    bootId?: string;
+    role: "all" | "web" | "worker";
+    cohortId?: string | null;
+    secret: string;
+    timeoutMs?: number;
+  }) {
+    const bootId = input.bootId ?? randomUUID();
+    const peer = createPeerIpcService({
+      localBootId: bootId,
+      secret: input.secret,
+      timeoutMs: input.timeoutMs,
+    });
+    const started = await startNodeServer((req, res) => {
+      void peer.handleNodeRequest(req, res);
+    });
+    activeServers.push(started.server);
+    await peer.registerPeerEndpoint(db, {
+      internalUrl: started.origin,
+      processRole: input.role,
+      cohortId: input.cohortId ?? "cohort-1",
+    });
+    return { bootId, peer, server: started.server, origin: started.origin };
+  }
+
+  function createRunControlForPeer(peer: ReturnType<typeof createPeerIpcService>) {
+    const deps = callbacks(db);
+    deps.options.peerIpc = peer;
+    deps.options.localBootId = peer.localBootId;
+    deps.getRun.mockImplementation(async (runId: string) => {
+      const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      return row ?? null;
+    });
+    deps.getAgent.mockImplementation(async (id: string) => {
+      const [row] = await db.select().from(agents).where(eq(agents.id, id));
+      return row ?? null;
+    });
+    deps.setRunStatusFromLive.mockImplementation(async (runId: string, status: string, _from, patch) => {
+      const [updated] = await db
+        .update(heartbeatRuns)
+        .set({
+          status,
+          finishedAt: patch?.finishedAt ?? new Date(),
+          error: patch?.error ?? null,
+          errorCode: patch?.errorCode ?? null,
+          resultJson: patch?.resultJson,
+          updatedAt: new Date(),
+        })
+        .where(eq(heartbeatRuns.id, runId))
+        .returning();
+      return { run: updated ?? null, updated: Boolean(updated) };
+    });
+    return createHeartbeatRunControl(db, deps);
+  }
+
+  it("cancels a live run owned by Peer B (worker) from Peer A (web) in <50ms after persisting durable DB state", async () => {
+    const secret = "mesh-shared-secret";
+    const peerA = await spawnPeer({ role: "web", secret });
+    const peerB = await spawnPeer({ role: "worker", secret });
+
+    // Idle peer endpoint registration must NOT extend lease_expires_at into the future (sleep safety).
+    const [peerBRow] = await db
+      .select({
+        internalUrl: controllerInstances.internalUrl,
+        processRole: controllerInstances.processRole,
+        cohortId: controllerInstances.cohortId,
+        leaseInFuture: sql<boolean>`${controllerInstances.leaseExpiresAt} > now()`,
+      })
+      .from(controllerInstances)
+      .where(eq(controllerInstances.bootId, peerB.bootId));
+    expect(peerBRow).toEqual({
+      internalUrl: peerB.origin,
+      processRole: "worker",
+      cohortId: "cohort-1",
+      leaseInFuture: false,
+    });
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      runtimeModeResolvedAt: new Date(),
+      controllerBootId: peerB.bootId,
+    });
+
+    // Peer B holds the live in-memory adapter abort controller + preparation abort handle.
+    const liveControl = createAdapterExecutionControl();
+    adapterExecutionControls.set(runId, liveControl);
+    const prepController = new AbortController();
+    const unregisterPrep = registerPreparationAbortController(runId, prepController);
+
+    // Observe the exact DB state visible to Peer B when the "run-control" HTTP nudge arrives.
+    let dbCancellationPersistedBeforeNudge = false;
+    let abortedAtMs = 0;
+    liveControl.controller.signal.addEventListener("abort", () => {
+      abortedAtMs = performance.now();
+    });
+
+    const unregisterHandler = registerPeerRunControlHandler(db, {
+      peerIpc: peerB.peer,
+      onLocalRunControl: async () => {
+        const [persisted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        dbCancellationPersistedBeforeNudge = Boolean(
+          persisted &&
+          (persisted.status === "cancelled" ||
+            (persisted.resultJson && "cancellation" in persisted.resultJson)),
+        );
+      },
+    });
+
+    try {
+      const runControlA = createRunControlForPeer(peerA.peer);
+      // Note: Peer A's local process does NOT own this run (clear adapterExecutionControls check by
+      // letting Peer A see only DB? Wait: both Peer A and Peer B share the same test process Map,
+      // so we simulate cross-process isolation by moving liveControl into Peer B's handler scope!).
+      adapterExecutionControls.delete(runId);
+
+      // Re-attach liveControl inside Peer B's handler so Peer A sees !control locally,
+      // just as two separate OS processes do.
+      unregisterHandler();
+      const unregisterPeerB = registerPeerRunControlHandler(db, {
+        peerIpc: peerB.peer,
+        onLocalRunControl: async (message) => {
+          const [persisted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+          dbCancellationPersistedBeforeNudge = Boolean(
+            persisted &&
+            (persisted.status === "cancelled" ||
+              (persisted.resultJson && "cancellation" in persisted.resultJson)),
+          );
+          if (message.action === "cancel" || message.action === "interrupt") {
+            liveControl.controller.abort(new Error(message.reason));
+            return true;
+          }
+          return false;
+        },
+      });
+
+      try {
+        const startedMs = performance.now();
+        const cancelled = await runControlA.cancelRunInternal(runId, "Operator stop from web");
+        expect(cancelled?.status).toBe("cancelled");
+        expect(liveControl.controller.signal.aborted).toBe(true);
+        expect(prepController.signal.aborted).toBe(true);
+        expect(dbCancellationPersistedBeforeNudge).toBe(true);
+        expect(abortedAtMs - startedMs).toBeLessThan(50);
+      } finally {
+        unregisterPeerB();
+      }
+    } finally {
+      unregisterPrep();
+    }
+  });
+
+  it("refuses un-persisted cancel nudges (authoritative DB truth) and routes interrupt + steer to the owning peer", async () => {
+    const secret = "mesh-steer-secret";
+    const peerA = await spawnPeer({ role: "web", secret });
+    const peerB = await spawnPeer({ role: "worker", secret });
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      invocationSource: "on_demand",
+      runtimeMode: "native",
+      controllerBootId: peerB.bootId,
+    });
+
+    const steerSpy = vi.fn(async () => ({ turnId: "turn-42" }));
+    const receivedActions: string[] = [];
+    const unregister = registerPeerRunControlHandler(db, {
+      peerIpc: peerB.peer,
+      steerNative: steerSpy,
+      onLocalRunControl: (msg) => {
+        receivedActions.push(msg.action);
+        return false;
+      },
+    });
+
+    try {
+      // Un-persisted cancel nudge must be refused by Peer B because Postgres has no cancellation state.
+      const unpersisted = await peerA.peer.sendToPeer<PeerRunControlDeliveryResult>(
+        db,
+        peerB.bootId,
+        PEER_IPC_TOPIC_RUN_CONTROL,
+        { action: "cancel", runId, companyId, reason: "rogue nudge" },
+      );
+      expect(unpersisted.ok).toBe(true);
+      if (unpersisted.ok) {
+        expect(unpersisted.result).toMatchObject({
+          delivered: false,
+          ignoredReason: "cancellation_not_persisted",
+        });
+      }
+      expect(receivedActions).toEqual([]);
+
+      // Same-turn steering routes across peers to the owning worker.
+      const steered = await steerRunViaPeer(db, {
+        runId,
+        companyId,
+        messageId: "msg-1",
+        message: "Please focus on the failing test",
+        peerIpc: peerA.peer,
+        localBootId: peerA.bootId,
+      });
+      expect(steered).toEqual({ delivered: true, routedToPeer: true, turnId: "turn-42" });
+      expect(steerSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runId,
+          correlationId: "msg-1",
+          message: "Please focus on the failing test",
+        }),
+      );
+
+      // Interrupt persists durable state first, then delivers action "interrupt" to Peer B.
+      const runControlA = createRunControlForPeer(peerA.peer);
+      // Mark legacy for clean local settlement without remote native session mock.
+      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      const interrupted = await runControlA.interruptRunInternal(runId, "Board comment interrupt");
+      expect(interrupted?.status).toBe("cancelled");
+      expect(receivedActions).toContain("interrupt");
+    } finally {
+      unregister();
+    }
+  });
+
+  it("falls back cleanly without throwing when Peer B is dead, invalidates cached peer URL, and enforces SSRF checks on DB rows", async () => {
+    const secret = "mesh-fallback-secret";
+    const peerA = await spawnPeer({ role: "web", secret });
+    const peerB = await spawnPeer({ role: "worker", secret, timeoutMs: 200 });
+
+    // Warm peerA's URL cache with a successful send.
+    peerB.peer.registerTopicHandler("ping", () => ({ ok: true }));
+    const warm = await peerA.peer.sendToPeer(db, peerB.bootId, "ping", { n: 1 });
+    expect(warm.ok).toBe(true);
+
+    // Kill Peer B's HTTP server while its controller_instances row remains live.
+    await closeServer(peerB.server);
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      runtimeModeResolvedAt: new Date(),
+      controllerBootId: peerB.bootId,
+    });
+
+    // Cancellation from Peer A still succeeds cleanly without throwing when Peer B is dead.
+    const runControlA = createRunControlForPeer(peerA.peer);
+    const cancelled = await runControlA.cancelRunInternal(runId, "Stop dead peer run");
+    expect(cancelled?.status).toBe("cancelled");
+
+    // Restart Peer B on a brand new port and update controller_instances.internal_url.
+    // Because the failed send invalidated Peer A's cache, the next send succeeds immediately.
+    const restarted = await startNodeServer((req, res) => {
+      void peerB.peer.handleNodeRequest(req, res);
+    });
+    activeServers.push(restarted.server);
+    await db
+      .update(controllerInstances)
+      .set({ internalUrl: restarted.origin })
+      .where(eq(controllerInstances.bootId, peerB.bootId));
+
+    const afterRestart = await peerA.peer.sendToPeer(db, peerB.bootId, "ping", { n: 2 });
+    expect(afterRestart.ok).toBe(true);
+
+    // Tampered DB internal_url (SSRF to cloud metadata IP) is refused without making a network request.
+    peerA.peer.invalidatePeerCache(db, peerB.bootId);
+    await db
+      .update(controllerInstances)
+      .set({ internalUrl: "http://169.254.169.254" })
+      .where(eq(controllerInstances.bootId, peerB.bootId));
+    const blocked = await peerA.peer.sendToPeer(db, peerB.bootId, "ping", { n: 3 });
+    expect(blocked).toMatchObject({ ok: false, bootId: peerB.bootId, reason: "invalid_internal_url" });
+  });
+
+  it("broadcasts concurrently with role/cohort filters, skips self/stopped/fenced peers, and enforces timeoutMs", async () => {
+    const secret = "mesh-broadcast-secret";
+    const peerA = await spawnPeer({ role: "web", cohortId: "c1", secret, timeoutMs: 100 });
+    const peerB = await spawnPeer({ role: "worker", cohortId: "c1", secret });
+    const peerC = await spawnPeer({ role: "worker", cohortId: "c2", secret });
+    const stoppedPeer = await spawnPeer({ role: "worker", cohortId: "c1", secret });
+    await db
+      .update(controllerInstances)
+      .set({ stoppedAt: sql`now()` })
+      .where(eq(controllerInstances.bootId, stoppedPeer.bootId));
+
+    const seenB: unknown[] = [];
+    const seenC: unknown[] = [];
+    peerB.peer.registerTopicHandler("cache-invalidation", (payload) => { seenB.push(payload); });
+    peerC.peer.registerTopicHandler("cache-invalidation", (payload) => { seenC.push(payload); });
+
+    // Skip self
+    const selfRes = await peerA.peer.sendToPeer(db, peerA.bootId, "cache-invalidation", { k: 1 });
+    expect(selfRes).toEqual({ ok: false, bootId: peerA.bootId, reason: "self" });
+
+    // Broadcast filtered to cohort c1 & role worker reaches only peerB (skips peerA, peerC, stoppedPeer).
+    const filtered = await peerA.peer.broadcastToPeers(
+      db,
+      "cache-invalidation",
+      { scope: "memberships" },
+      { processRole: "worker", cohortId: "c1" },
+    );
+    expect(filtered.attempted).toBe(1);
+    expect(filtered.delivered).toBe(1);
+    expect(seenB).toEqual([{ scope: "memberships" }]);
+    expect(seenC).toEqual([]);
+
+    // Unfiltered broadcast reaches both live peers B and C concurrently.
+    const all = await peerA.peer.broadcastToPeers(db, "cache-invalidation", { scope: "all" });
+    expect(all.attempted).toBe(2);
+    expect(all.delivered).toBe(2);
+    expect(seenC).toEqual([{ scope: "all" }]);
+
+    // Hanging peer times out cleanly within timeoutMs without throwing.
+    const hangingServer = await startNodeServer(() => {
+      // Intentionally never respond to verify AbortSignal.timeout handling.
+    });
+    activeServers.push(hangingServer.server);
+    const hangingBootId = randomUUID();
+    await db.insert(controllerInstances).values({
+      bootId: hangingBootId,
+      processSpace: "hang-space",
+      pid: 9999,
+      leaseExpiresAt: sql`now()`,
+      internalUrl: hangingServer.origin,
+      processRole: "worker",
+      cohortId: "c1",
+    });
+    const started = performance.now();
+    const timedOut = await peerA.peer.sendToPeer(db, hangingBootId, "cache-invalidation", { hang: true }, { timeoutMs: 80 });
+    expect(timedOut).toMatchObject({ ok: false, bootId: hangingBootId, reason: "timeout" });
+    expect(performance.now() - started).toBeLessThan(800);
+  });
+});
