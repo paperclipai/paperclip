@@ -2481,6 +2481,16 @@ const ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS = new Set([
   "assertCanReuseIssue",
 ]);
 
+function assertReusedChildBelongsToParent(
+  existing: Pick<typeof issues.$inferSelect, "parentId" | "privacyParentIssueId">,
+  parentId: string,
+) {
+  // A placed child keeps the requester as its privacy parent.
+  if (existing.parentId !== parentId && existing.privacyParentIssueId !== parentId) {
+    throw conflict("Child creation idempotency key belongs to another parent issue");
+  }
+}
+
 function normalizeAcceptedPlanDecompositionFingerprintChild(
   child: IssueChildCreateInput,
 ) {
@@ -11652,12 +11662,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           .limit(1)
           .then((rows) => rows[0]?.issue ?? null);
         if (existingChild) {
-          // A placed child keeps the requester as its privacy parent.
-          if (existingChild.parentId !== parent.id && existingChild.privacyParentIssueId !== parent.id) {
-            throw conflict(
-              "Child creation idempotency key belongs to another parent issue",
-            );
-          }
+          assertReusedChildBelongsToParent(existingChild, parent.id);
           await data.assertCanReuseIssue?.(existingChild);
           assertQualityReviewPolicyReuse(data.executionPolicy, existingChild.executionPolicy);
           data.onDeduplicated?.("idempotency_key");
@@ -11799,6 +11804,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           : {}),
         createdByAgentId: issueData.createdByAgentId ?? actorAgentId,
         parentId: parent.id,
+        // A concurrent create can claim the key after the lookup above, so
+        // repeat the parent check on the reuse path that runs after the lock.
+        assertCanReuseIssue: async (existing) => {
+          assertReusedChildBelongsToParent(existing, parent.id);
+          await issueData.assertCanReuseIssue?.(existing);
+        },
         projectId: childProjectId,
         projectWorkspaceId:
           detachIncompatibleInheritedProjectWorkspace
@@ -12096,7 +12107,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 .from(issues)
                 .where(and(
                   inArray(issues.id, reusedIds),
-                  inArray(issues.status, ["todo", "in_progress", "in_review", "blocked"]),
+                  notInArray(issues.status, ["done", "cancelled"]),
                 ))).map((row) => row.id),
             );
             const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {

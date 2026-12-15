@@ -113,6 +113,19 @@ export function registerTimelineReceiptBoundaryCases(f: Fixture) {
     expect((await svc.getRelationSummaries(waitingId!)).blockedBy).toEqual([]);
   });
 
+  it("keeps a plan child blocked on a remapped blocker that is still in backlog", async () => {
+    const db = f.getDb(); const ctx = await acceptedPlanContext(); const svc = issueService(db);
+    const keyed = { id: randomUUID(), title: "Backlog keyed child", status: "backlog" as const, assigneeAgentId: ctx.agentBId, idempotencyKey: randomUUID() };
+    const existing = await svc.createChild(ctx.sourceId, { ...keyed, id: undefined, createdByUserId: ctx.userId });
+    expect(existing.issue.status).toBe("backlog");
+    const result = await svc.decomposeAcceptedPlan(ctx.sourceId, { acceptedPlanRevisionId: ctx.revisionId, actorUserId: ctx.userId, children: [keyed,
+      { id: randomUUID(), title: "Dependent child", status: "blocked", assigneeAgentId: ctx.agentBId, blockedByIssueIds: [keyed.id] }] });
+    const [reusedId, dependentId] = result.childIssueIds;
+    expect(reusedId).toBe(existing.issue.id);
+    expect((await svc.getById(dependentId!))!.status).toBe("blocked");
+    expect((await svc.getRelationSummaries(dependentId!)).blockedBy).toEqual([expect.objectContaining({ id: existing.issue.id })]);
+  });
+
   it("projects actual public child creation receipts once, excluding keyed replays", async () => {
     const db = f.getDb(); const { companyId, userId, agentAId, agentBId } = await f.seedBase();
     const parentId = randomUUID(), from = new Date(Date.now() - 1000);
