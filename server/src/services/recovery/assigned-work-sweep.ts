@@ -39,7 +39,8 @@ import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, oldestQueuedRunSql, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { QUEUED_RUN_AGING_MS } from "../heartbeat/queued-run-dispatch-order.js";
-import { authorizationService } from "../authorization.js";
+import { canReadQueuedRunNotice } from "../queued-run-notice-access.js";
+import { resolveCompanyDefaultResponsibleUserId } from "../run-identity.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { supportsUnscopedHeartbeat } from "../heartbeat-policy.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
@@ -723,29 +724,25 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     )).limit(2);
     if (targets.length !== 1) return false;
     const [manager] = targets;
-    const access = await authorizationService(db).decide({
-      actor: { type: "agent", companyId: issue.companyId, agentId: manager.id },
-      action: "issue:read",
-      resource: { type: "issue", companyId: issue.companyId, issueId: issue.id, projectId: issue.projectId,
-        assigneeAgentId: issue.assigneeAgentId, status: issue.status },
-    });
-    if (!access.allowed) return false;
-    let taskScope = {};
+    let conversation: { id: string; userId: string | null } | null = null;
     if (!supportsUnscopedHeartbeat(manager)) {
-      const conversations = await db.select({ id: issues.id }).from(issues).where(and(
+      const conversations = await db.select({ id: issues.id, userId: issues.conversationUserId }).from(issues).where(and(
         eq(issues.companyId, issue.companyId), eq(issues.conversationAgentId, manager.id),
         eq(issues.assigneeAgentId, manager.id), inArray(issues.status, ["todo", "in_progress"]), isNull(issues.hiddenAt),
       )).limit(2);
-      if (conversations.length !== 1) return false;
-      taskScope = { issueId: conversations[0].id };
+      if (conversations.length !== 1 || !conversations[0]!.userId) return false;
+      conversation = conversations[0]!;
     }
+    const responsibleUserId = conversation?.userId ?? await resolveCompanyDefaultResponsibleUserId(db, issue.companyId);
+    if (!responsibleUserId || !await canReadQueuedRunNotice(db, issue, manager.id, responsibleUserId)) return false;
+    const taskScope = conversation ? { issueId: conversation.id } : {};
     const queuedRunNotice = { issueId: issue.id, runId };
     try {
       const wake = await deps.enqueueWakeup(manager.id, {
         source: "automation", triggerDetail: "system", reason: QUEUED_RUN_NOTICE_REASON,
         idempotencyKey: key, allowRunCoalescing: false,
         payload: { ...taskScope, queuedRunNotice },
-        contextSnapshot: { ...taskScope, wakeReason: QUEUED_RUN_NOTICE_REASON, queuedRunNotice },
+        contextSnapshot: { ...taskScope, responsibleUserId, wakeReason: QUEUED_RUN_NOTICE_REASON, queuedRunNotice },
         requestedByActorType: "system", requestedByActorId: null,
       });
       return Boolean(wake);
