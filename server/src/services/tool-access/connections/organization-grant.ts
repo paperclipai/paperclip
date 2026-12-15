@@ -38,7 +38,6 @@ export function createOrganizationGrantStore(db: Db) {
             ...(current ?? {}),
             oauth: {
               ...(current?.oauth ?? {}),
-              signInServer: undefined,
               scopes: oauthProvenance.scopes,
               scopeSource: oauthProvenance.scopeSource,
               unrequestedScopes: oauthProvenance.unrequestedScopes,

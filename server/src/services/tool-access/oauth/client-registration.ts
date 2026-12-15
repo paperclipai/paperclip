@@ -142,7 +142,7 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
         ownership: "dcr",
         config: nextConfig,
         transportConfig: nextConfig,
-        credentialDestinations: destinationsAfterDiscovery(input.connection, nextConfig),
+        credentialDestinations: await destinationsAfterDiscovery(db, input.connection, nextConfig),
         credentialSecretRefs: nextCredentialSecretRefs,
         updatedAt: now(),
       })
@@ -213,7 +213,7 @@ async function adoptClientIdMetadataDocument(input: {
         authKind: "oauth",
         config: nextConfig,
         transportConfig: nextConfig,
-        credentialDestinations: destinationsAfterDiscovery(input.connection, nextConfig),
+        credentialDestinations: await destinationsAfterDiscovery(db, input.connection, nextConfig),
         credentialSecretRefs: nextCredentialSecretRefs,
         updatedAt: now(),
       })

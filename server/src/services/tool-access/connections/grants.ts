@@ -1,3 +1,4 @@
+import { assertSecretsIssuedForAddress } from "../../connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
@@ -453,6 +454,7 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         input.credentialSecretRefs ?? [],
       );
+      await assertSecretsIssuedForAddress(db, connection.companyId, { connectionId: connection.id, config: connection.config }, input.credentialSecretRefs ?? []);
       if (input.isDefault) {
         await db
           .update(connectionGrants)

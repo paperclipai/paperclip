@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { companySecrets, connectionGrants, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import {
   getConnectableAppDefinition,
@@ -28,6 +28,12 @@ type Settings = Pick<Connection, "config" | "transportConfig">;
 type DestinationDb = Pick<Db, "select" | "update">;
 
 export const CREDENTIAL_DESTINATION_CHANGED = "credential_destination_changed";
+
+/** Connection setup gives every credential it saves a key that starts with this. */
+export const CONNECTION_SECRET_KEY_PREFIX = "tool_app.";
+
+/** Where a person adds an app. */
+export const ADD_APP_URL = "/apps/connect";
 
 const OAUTH_ADDRESS_KEYS = ["tokenUrl", "authorizationUrl", "registrationUrl", "revocationUrl", "metadataUrl", "issuer", "resource"];
 
@@ -73,15 +79,20 @@ export function credentialDestinations(config: Record<string, unknown>): Connect
   };
 }
 
-/** Sign-in discovery may find a new token endpoint. It never moves the connection's own address. */
-export function destinationsAfterDiscovery(
-  connection: Pick<Connection, "credentialDestinations">,
+/**
+ * The record to store with the result of sign-in discovery. The first token
+ * endpoint found joins the record. A different one is refused while the
+ * connection holds a sign-in. It never moves the connection's own address.
+ */
+export async function destinationsAfterDiscovery(
+  db: DestinationDb,
+  connection: Connection,
   nextConfig: Record<string, unknown>,
-): ConnectionCredentialDestinations | null {
-  if (!connection.credentialDestinations) return null;
-  const { tokenEndpoint: _previous, ...recorded } = connection.credentialDestinations;
+): Promise<ConnectionCredentialDestinations | null> {
   const { tokenEndpoint } = credentialDestinations(nextConfig);
-  return { ...recorded, ...(tokenEndpoint ? { tokenEndpoint } : {}) };
+  if (tokenEndpoint) await assertSignInServer(db, connection, tokenEndpoint);
+  if (!connection.credentialDestinations) return null;
+  return { ...connection.credentialDestinations, ...(tokenEndpoint ? { tokenEndpoint } : {}) };
 }
 
 /** The catalog methods that may have issued this connection's credential. */
@@ -202,10 +213,14 @@ function sameDestinations(recorded: ConnectionCredentialDestinations, current: C
 }
 
 function destinationChanged(connection: Pick<Connection, "id">) {
-  return unprocessable("This connection's address is not the one its sign-in was saved for. Reconnect it to continue.", {
-    code: CREDENTIAL_DESTINATION_CHANGED,
-    connectionId: connection.id,
-    reconnectUrl: `/apps/${connection.id}/permissions`,
+  return unprocessable("This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.", {
+    code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id, setupUrl: ADD_APP_URL,
+  });
+}
+
+function addressInUse(connection: Pick<Connection, "id">, what = "address") {
+  return conflict(`You're already signed in to this app at its current ${what}. To use a different one, add the app again.`, {
+    code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id, setupUrl: ADD_APP_URL,
   });
 }
 
@@ -270,54 +285,10 @@ export async function assertCredentialDestination(db: DestinationDb, connection:
   }
 }
 
-async function forgetCredentials(db: DestinationDb, connection: Connection): Promise<Connection> {
-  await db.update(connectionGrants).set({
-    credentialSecretRefs: [], externalCredential: null, status: "needs_reauthorization", updatedAt: new Date(),
-  }).where(and(
-    eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id), eq(connectionGrants.status, "active"),
-  ));
-  const [cleared] = await db.update(toolConnections).set({
-    credentialRefs: [], credentialSecretRefs: [], credentialDestinations: credentialDestinations(connection.config), updatedAt: new Date(),
-  }).where(eq(toolConnections.id, connection.id)).returning();
-  return cleared!;
-}
-
 async function addressChanged(db: DestinationDb, connection: Connection): Promise<boolean> {
   return connection.credentialDestinations
     ? !sameDestinations(connection.credentialDestinations, credentialDestinations(connection.config))
     : !(await matchesCatalog(db, connection));
-}
-
-/**
- * Reconnecting a catalog connection whose address was changed puts it back on
- * the catalog address, so the new sign-in works. A custom connection keeps its
- * address and starts over without the credentials saved for the old one, which
- * were already refused. An unchanged connection is returned as it is.
- */
-export async function restoreCatalogAddress(db: Db, connection: Connection): Promise<Connection> {
-  if (!(await addressChanged(db, connection))) return connection;
-  return db.transaction(async (tx) => {
-    const [saved] = await tx.select().from(toolConnections)
-      .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId))).for("update");
-    if (!saved || !(await addressChanged(tx, saved))) return saved ?? connection;
-    const app = await catalogApp(tx, saved);
-    const values = asRecord(saved.config.methodConfig) as Record<string, string | boolean>;
-    const urls = app && catalogOrigins(app, saved)
-      ? new Set(catalogMethods(app, saved).flatMap((method) => resolveConnectionMethodServerUrl(method, values) ?? []))
-      : new Set<string>();
-    if (!app || !catalogOrigins(app, saved)) return forgetCredentials(tx, saved);
-    if (urls.size !== 1) return saved;
-    const restore = (settings: Record<string, unknown>) => {
-      const { endpoint: _endpoint, remoteUrl: _remoteUrl, ...rest } = settings;
-      const oauth = Object.fromEntries(Object.entries(asRecord(rest.oauth)).filter(([key]) => !OAUTH_ADDRESS_KEYS.includes(key)));
-      return { ...rest, url: [...urls][0], sourceTemplateKey: app.slug, ...(rest.oauth ? { oauth } : {}) };
-    };
-    const config = restore(saved.config);
-    const [restored] = await tx.update(toolConnections).set({
-      config, transportConfig: restore(saved.transportConfig ?? {}), credentialDestinations: credentialDestinations(config), updatedAt: new Date(),
-    }).where(eq(toolConnections.id, saved.id)).returning();
-    return restored!;
-  });
 }
 
 const CONNECTOR_KEYS = ["strategy", "connectorProfile"];
@@ -333,7 +304,6 @@ function addressSettings(config: Record<string, unknown>): Map<string, string> {
   const oauth = asRecord(config.oauth);
   for (const key of OAUTH_ADDRESS_KEYS) add(`oauth.${key}`, originOf(oauth[key]));
   for (const key of CONNECTOR_KEYS) add(`oauth.${key}`, oauth[key]);
-  if (oauth.signInServer) settings.set("oauth.signInServer", JSON.stringify(oauth.signInServer));
   for (const [key, value] of Object.entries(hostSettings(config))) settings.set(`setting.${key}`, value);
   for (const origin of credentialDestinations(config).broker ?? []) settings.set(`broker.${origin}`, origin);
   return settings;
@@ -350,15 +320,21 @@ function keepsAddress(existing: Settings, next: Settings): boolean {
     .every(([key, value]) => saved.get(key) === value || savedTransport.get(key) === value);
 }
 
-async function holdsCredential(db: DestinationDb, connection: Connection): Promise<boolean> {
-  const oauth = asRecord(connection.config.oauth);
-  if (connection.credentialRefs.length || connection.credentialSecretRefs.length || connection.externalCredential
-    || oauth.clientId || oauth.tokenUrl) return true;
+/** True when a token, key or external sign-in is saved on the connection or on anyone's grant. */
+async function holdsSecret(db: DestinationDb, connection: Connection): Promise<boolean> {
+  // A client that Paperclip registered itself is replaced along with its server.
+  const ownRefs = connection.credentialSecretRefs.filter((ref) => connection.ownership !== "dcr" || ref.configPath !== "oauth.client_secret");
+  if (connection.credentialRefs.length || ownRefs.length || connection.externalCredential) return true;
   const grants = await db.select({ refs: connectionGrants.credentialSecretRefs, external: connectionGrants.externalCredential })
     .from(connectionGrants).where(and(
       eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
     ));
   return grants.some((grant) => grant.refs.length > 0 || grant.external);
+}
+
+async function holdsCredential(db: DestinationDb, connection: Connection): Promise<boolean> {
+  const oauth = asRecord(connection.config.oauth);
+  return Boolean(oauth.clientId || oauth.tokenUrl) || holdsSecret(db, connection);
 }
 
 /**
@@ -381,141 +357,91 @@ export async function destinationsAfterSettingsChange(
     ? sameDestinations(recorded, credentialDestinations(next.config))
     : await matchesCatalog(db, { ...existing, ...next });
   if (damaged && repaired) return recorded;
-  throw conflict("This connection has a saved sign-in for its current address. To use another address, reconnect it or add a new connection.", {
-    code: CREDENTIAL_DESTINATION_CHANGED,
-    connectionId: existing.id,
-    reconnectUrl: `/apps/${existing.id}/permissions`,
-  });
+  throw addressInUse(existing);
+}
+
+/** The address a connection's credentials were saved for, or null when its address changed before that was recorded. */
+async function issuedFor(db: DestinationDb, connection: Connection): Promise<ConnectionCredentialDestinations | null> {
+  return connection.credentialDestinations
+    ?? (await matchesCatalog(db, connection) ? credentialDestinations(connection.config) : null);
 }
 
 /**
- * Setup may point an existing connection at a new address only when every saved
- * credential on it is being replaced. Another identity's sign-in belongs to the
- * old address, so it blocks the move.
+ * Setup may reuse a connection that holds a sign-in only at the address that
+ * sign-in was saved for. A different address needs a new connection.
  */
 export async function destinationsAfterReconnect(
   db: DestinationDb,
   existing: Connection,
-  next: { config: Record<string, unknown>; retainsCredential: boolean; replacesGrant: (grant: typeof connectionGrants.$inferSelect) => boolean },
-): Promise<{ destinations: ConnectionCredentialDestinations; replacedGrants: Array<typeof connectionGrants.$inferSelect> }> {
-  const destinations = credentialDestinations(next.config);
-  const recorded = existing.credentialDestinations
-    ?? (await matchesCatalog(db, existing) ? credentialDestinations(existing.config) : null);
+  config: Record<string, unknown>,
+): Promise<ConnectionCredentialDestinations> {
+  const destinations = credentialDestinations(config);
+  const recorded = await issuedFor(db, existing);
   // The catalog is the issuer's own address, so returning to it never moves a credential.
   const unmoved = recorded ? sameDestinations(recorded, destinations)
-    : await matchesCatalog(db, { ...existing, config: next.config, transportConfig: next.config });
-  if (unmoved) return { destinations, replacedGrants: [] };
-  const grants = (await db.select().from(connectionGrants).where(and(
-    eq(connectionGrants.companyId, existing.companyId), eq(connectionGrants.connectionId, existing.id),
-  ))).filter((grant) => grant.credentialSecretRefs.length > 0 || grant.externalCredential);
-  if (next.retainsCredential || grants.some((grant) => !next.replacesGrant(grant))) {
-    throw conflict("This connection has a saved sign-in for its current address. Add a new connection for the new address.", {
-      code: CREDENTIAL_DESTINATION_CHANGED, connectionId: existing.id,
-    });
-  }
-  return { destinations, replacedGrants: grants };
+    : await matchesCatalog(db, { ...existing, config, transportConfig: config });
+  if (!unmoved && await holdsSecret(db, existing)) throw addressInUse(existing);
+  // Setup that has not found the sign-in server yet must not drop the one on record.
+  return unmoved && recorded ? { ...recorded, ...destinations } : destinations;
 }
-
-/** Settings that name the sign-in server a token came from and the client it was issued to. */
-const SIGN_IN_SERVER_KEYS = [
-  "provider", "tokenUrl", "issuer", "resource", "clientId", "clientRegistrationSource", "clientTokenEndpointAuthMethod", "clientIssuer",
-];
-const CLIENT_SECRET_PATH = "oauth.client_secret";
-const REFRESH_TOKEN_PATH = "oauth.refresh_token";
 
 /**
- * The connection as a saved token must see it. A token issued before the
- * connection moved to another sign-in server keeps refreshing at its own.
- * `tokenOauth` is the token owner's OAuth record: a grant's, or the connection's.
+ * Call before a sign-in server that discovery found is used or saved. A
+ * connection with a sign-in stays at the server that issued it, so the saved
+ * tokens keep refreshing there and no other server receives them.
  */
-export function connectionForToken(connection: Connection, tokenOauth: Record<string, unknown>): Connection {
-  const { settings, clientSecretRef } = asRecord(tokenOauth.signInServer);
-  if (!settings) return connection;
-  const oauth = Object.fromEntries(Object.entries(asRecord(connection.config.oauth)).filter(([key]) => !SIGN_IN_SERVER_KEYS.includes(key)));
-  const config = { ...connection.config, oauth: { ...oauth, ...asRecord(settings) } };
-  return {
-    ...connection,
-    config,
-    credentialSecretRefs: [
-      ...connection.credentialSecretRefs.filter((ref) => ref.configPath !== CLIENT_SECRET_PATH),
-      ...(clientSecretRef ? [clientSecretRef as Connection["credentialSecretRefs"][number]] : []),
-    ],
-    credentialDestinations: destinationsAfterDiscovery(connection, config),
-  };
+export async function assertSignInServer(db: DestinationDb, connection: Connection, tokenUrl: string): Promise<void> {
+  const saved = connection.credentialDestinations?.tokenEndpoint ?? credentialDestinations(connection.config).tokenEndpoint;
+  const found = originOf(tokenUrl);
+  if (!saved || saved === found || !await holdsSecret(db, connection)) return;
+  // The app's own definition may name its provider's new sign-in server, as Asana's does.
+  const app = await catalogApp(db, connection);
+  if (app && declaredTokenEndpoints(app, connection).some((declared) => originOf(declared) === found)) return;
+  throw addressInUse(connection, "sign-in server");
 }
 
-type SignInServer = { tokenUrl: string; authorizationUrl: string; registrationUrl?: string | null; metadataUrl?: string | null; issuer?: string | null };
-
-/**
- * Call when sign-in discovery returns, before anything else is saved. If the
- * token endpoint has another origin than the saved one, each saved token keeps
- * the server and client it was issued by, in the same transaction that moves
- * the connection. An abandoned sign-in then leaves those tokens working, and no
- * saved token reaches the new server. A completed sign-in replaces its own token.
- */
-export async function moveSignInServer(db: Db, connection: Connection, server: SignInServer): Promise<Connection> {
-  const next = originOf(server.tokenUrl);
-  const previous = (row: Connection) => row.credentialDestinations?.tokenEndpoint ?? credentialDestinations(row.config).tokenEndpoint;
-  const moves = (row: Connection) => Boolean(previous(row)) && previous(row) !== next;
-  if (!moves(connection)) return connection;
-  return db.transaction(async (tx) => {
-    const grants = await tx.select().from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
-    )).orderBy(connectionGrants.id).for("update");
-    const [saved] = await tx.select().from(toolConnections)
-      .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId))).for("update");
-    if (!saved || !moves(saved)) return saved ?? connection;
-    const oauth = asRecord(saved.config.oauth);
-    const secretRef = saved.credentialSecretRefs.find((ref) => ref.configPath === CLIENT_SECRET_PATH);
-    const app = await catalogApp(tx, saved);
-    const sameIssuer = originOf(oauth.clientIssuer ?? oauth.issuer) !== undefined
-      && originOf(oauth.clientIssuer ?? oauth.issuer) === originOf(server.issuer);
-    // A client the customer registered, once used, belongs to the server it was used with.
-    if (oauth.clientRegistrationSource === "manual" && saved.ownership !== "dcr" && oauth.clientCompanyId
-      && !sameIssuer && !(app && providerTokenEndpoint(app, saved, next!))) {
-      throw unprocessable(
-        "This connection's sign-in details no longer match the server it points at. Re-enter the client ID and secret to continue.",
-        { code: "oauth_manual_client_rebinding_required" },
-      );
-    }
-    const settings = Object.fromEntries(SIGN_IN_SERVER_KEYS.filter((key) => oauth[key] != null).map((key) => [key, oauth[key]]));
-    // A token endpoint that was changed without a sign-in issued none of these tokens.
-    if (credentialDestinations(saved.config).tokenEndpoint !== previous(saved)) delete settings.tokenUrl;
-    const [secret] = secretRef ? await tx.select({ version: companySecrets.latestVersion }).from(companySecrets)
-      .where(and(eq(companySecrets.id, secretRef.secretId), eq(companySecrets.companyId, saved.companyId))) : [];
-    const signInServer = {
-      settings, ...(secretRef && secret ? { clientSecretRef: { ...secretRef, versionSelector: secret.version } } : {}),
-    };
-    for (const grant of grants) {
-      const grantOauth = asRecord(asRecord(grant.providerTenant).oauth);
-      if (grantOauth.signInServer || !grant.credentialSecretRefs.some((ref) => ref.configPath === REFRESH_TOKEN_PATH)) continue;
-      await tx.update(connectionGrants).set({
-        providerTenant: { ...grant.providerTenant, oauth: { ...grantOauth, signInServer } } as typeof grant.providerTenant,
-      }).where(eq(connectionGrants.id, grant.id));
-    }
-    const keepsToken = !oauth.signInServer && saved.credentialSecretRefs.some((ref) => ref.configPath === REFRESH_TOKEN_PATH);
-    const moved = (value: Record<string, unknown>) => ({
-      ...value,
-      oauth: {
-        ...asRecord(value.oauth),
-        ...(keepsToken ? { signInServer } : {}),
-        tokenUrl: server.tokenUrl, authorizationUrl: server.authorizationUrl,
-        registrationUrl: server.registrationUrl ?? null, metadataUrl: server.metadataUrl ?? null, issuer: server.issuer ?? null,
-      },
-    });
-    const config = moved(saved.config);
-    const [updated] = await tx.update(toolConnections).set({
-      config, transportConfig: moved(saved.transportConfig ?? {}), credentialDestinations: destinationsAfterDiscovery(saved, config), updatedAt: new Date(),
-    }).where(eq(toolConnections.id, saved.id)).returning();
-    return updated!;
-  });
-}
-
-/** A sign-in that started before the connection moved to another server must not store its token. */
+/** A sign-in that started before the sign-in server changed must not store its token. */
 export async function assertSignInServerUnchanged(db: DestinationDb, connection: Pick<Connection, "id">, tokenUrl: string): Promise<void> {
   const [saved] = await db.select({ config: toolConnections.config }).from(toolConnections).where(eq(toolConnections.id, connection.id));
   const { tokenEndpoint } = credentialDestinations(saved?.config ?? {});
   if (tokenEndpoint && tokenEndpoint !== originOf(tokenUrl)) {
-    throw conflict("This connection's sign-in server changed. Start the sign-in again.", { code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id });
+    throw conflict("This app's sign-in page changed while you were signing in. Start the sign-in again.", { code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id });
+  }
+}
+
+type SecretRef = { secretId: string };
+
+/**
+ * A saved credential keeps the address of the connection it was saved for, even
+ * when another connection refers to it. Check references a caller supplies before
+ * they are stored. References the connection already has are unchanged.
+ */
+export async function assertSecretsIssuedForAddress(
+  db: DestinationDb,
+  companyId: string,
+  target: { connectionId?: string | null; config: Record<string, unknown> },
+  refs: SecretRef[],
+): Promise<void> {
+  const destinations = credentialDestinations(target.config);
+  for (const secretId of new Set(refs.map((ref) => ref.secretId))) {
+    const uses = (column: typeof toolConnections.credentialRefs | typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs) =>
+      sql<boolean>`${column} @> ${JSON.stringify([{ secretId }])}::jsonb`;
+    const users = await db.select().from(toolConnections).where(and(
+      eq(toolConnections.companyId, companyId),
+      or(uses(toolConnections.credentialRefs), uses(toolConnections.credentialSecretRefs), inArray(toolConnections.id,
+        db.select({ id: connectionGrants.connectionId }).from(connectionGrants)
+          .where(and(eq(connectionGrants.companyId, companyId), uses(connectionGrants.credentialSecretRefs))))),
+    ));
+    if (users.some((user) => user.id === target.connectionId)) continue;
+    const [secret] = await db.select({ purpose: companySecrets.systemPurpose, key: companySecrets.key }).from(companySecrets)
+      .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId)));
+    // Once no connection uses a credential that setup saved, nothing says where it may go.
+    const orphaned = users.length === 0 && secret?.key.startsWith(CONNECTION_SECRET_KEY_PREFIX);
+    const addresses = await Promise.all(users.map((user) => issuedFor(db, user)));
+    if (secret?.purpose || orphaned || addresses.some((address) => !address || !sameDestinations(address, destinations))) {
+      throw conflict("This credential was saved for another app. Enter a credential for this app instead.", {
+        code: CREDENTIAL_DESTINATION_CHANGED, connectionId: target.connectionId ?? null,
+      });
+    }
   }
 }

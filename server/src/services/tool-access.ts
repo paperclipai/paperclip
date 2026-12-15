@@ -1,4 +1,4 @@
-import { credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange, restoreCatalogAddress } from "./connection-credential-destination.js";
+import { CONNECTION_SECRET_KEY_PREFIX, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
@@ -2570,7 +2570,6 @@ export function toolAccessService(
     let connectionRow: typeof toolConnections.$inferSelect | null = null;
     let revivedConnectionPrevious: typeof toolConnections.$inferSelect | null =
       retainedConnection ?? null;
-    let replacedGrants: Array<typeof connectionGrants.$inferSelect> = [];
     let revivedGrantMutation: {
       previous: typeof connectionGrants.$inferSelect | null;
       current: typeof connectionGrants.$inferSelect;
@@ -2675,7 +2674,7 @@ export function toolAccessService(
           companyId,
           {
             name: `${name} OAuth client secret ${randomUUID().slice(0, 8)}`,
-            key: `tool_app.${randomUUID()}.oauth_client_secret`,
+            key: `${CONNECTION_SECRET_KEY_PREFIX}${randomUUID()}.oauth_client_secret`,
             provider: "local_encrypted",
             value: input.oauthClient.clientSecret,
             description: `OAuth client secret for ${name}.`,
@@ -2789,26 +2788,11 @@ export function toolAccessService(
         const previous = revivedConnectionPrevious;
         [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
           const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
-          const move = await destinationsAfterReconnect(tx, locked ?? previous, {
-            config,
-            retainsCredential: credentialSecretRefs.some((ref) => retainedCredentialSecretRefs.some((kept) => kept.secretId === ref.secretId)),
-            replacesGrant: (grant) => grant.kind === "organization"
-              ? requestedGrantKind === "organization"
-              : grant.kind === "user"
-                ? requestedGrantKind === "user" && grant.subjectUserId === personalIdentityUserId
-                : requestedGrantKind === "agent" && grant.subjectAgentId === dedicatedAgentId,
-          });
-          // A sign-in finishes later, so the old credential must not wait on the new address.
-          replacedGrants = move.replacedGrants;
-          if (replacedGrants.length) {
-            await tx.update(connectionGrants).set({
-              credentialSecretRefs: [], externalCredential: null, status: "needs_reauthorization", updatedAt: new Date(),
-            }).where(inArray(connectionGrants.id, replacedGrants.map((grant) => grant.id)));
-          }
+          const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
           return tx
           .update(toolConnections)
           .set({
-            credentialDestinations: move.destinations,
+            credentialDestinations: destinations,
             name,
             authKind: genericAuthKind,
             transport,
@@ -3309,13 +3293,6 @@ export function toolAccessService(
                   updatedAt: new Date(),
                 })
                 .where(eq(toolConnections.id, revivedConnectionPrevious.id));
-              for (const grant of replacedGrants) {
-                if (grant.id === revivedGrantMutation?.current.id) continue;
-                await tx.update(connectionGrants).set({
-                  credentialSecretRefs: grant.credentialSecretRefs, externalCredential: grant.externalCredential,
-                  status: grant.status, updatedAt: new Date(),
-                }).where(eq(connectionGrants.id, grant.id));
-              }
             } else {
               preserveConcurrentRevival = true;
             }
@@ -3993,8 +3970,8 @@ export function toolAccessService(
     actor?: ActorInfo,
   ): Promise<ToolConnectionHealthCheckResult> {
     await actor?.managementContext?.reauthorize();
-    const saved = await getConnectionRow(connectionId, companyId);
-    const connection = await restoreCatalogAddress(db, saved);
+    const connection = await getConnectionRow(connectionId, companyId);
+    await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
@@ -4016,7 +3993,7 @@ export function toolAccessService(
     const galleryEntry = sourceTemplateKey
       ? getConnectableAppDefinition(sourceTemplateKey)
       : null;
-    const storedCredentialFields = saved.credentialRefs
+    const storedCredentialFields = connection.credentialRefs
       .filter((ref) => ref.placement === "header" || ref.placement === "url")
       .map((ref) => ({
         label: ref.placement === "url" ? "MCP server URL" : ref.prefix === "Bearer " ? "App key" : ref.key ?? ref.name,
@@ -5090,6 +5067,7 @@ export function toolAccessService(
         ...(input.credentialRefs ?? []),
         ...(input.credentialSecretRefs ?? []),
       ]);
+      await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
@@ -5230,6 +5208,8 @@ export function toolAccessService(
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
       ]);
+      await assertSecretsIssuedForAddress(db, existing.companyId, { connectionId: existing.id, config },
+        [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
       await managementContext?.reauthorize();
       const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
       const write = async (database: Db) => database

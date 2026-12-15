@@ -4,7 +4,7 @@ import { companySecrets, companySecretVersions, companySecretProposals, managedA
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
-import { assertCredentialDestination } from "./connection-credential-destination.js";
+import { assertCredentialDestination, CONNECTION_SECRET_KEY_PREFIX } from "./connection-credential-destination.js";
 import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
 function isConnectionOAuthTokenPath(configPath: string) {
@@ -87,7 +87,7 @@ export async function writeConnectionCredential(
   }
   const metadata = {
     name: `${input.connectionName} ${input.label} ${randomUUID().slice(0, 8)}`,
-    key: `tool_app.${randomUUID()}.${input.configPath.replace(/[^a-z0-9_:-]+/gi, "_")}`,
+    key: `${CONNECTION_SECRET_KEY_PREFIX}${randomUUID()}.${input.configPath.replace(/[^a-z0-9_:-]+/gi, "_")}`,
     provider: "local_encrypted" as const,
     description: `Credential for ${input.connectionName} (${input.configPath}).`,
   };

@@ -2,6 +2,7 @@ import { assertSupportedConnection } from "../connections/setup-policy.js";
 import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
+import { assertSignInServer } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthDiscovery } from "../oauth/discovery.js";
@@ -462,6 +463,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           authenticate,
         );
         if (endpoints) {
+          await assertSignInServer(db, connection, endpoints.tokenUrl);
           const nextConfig = {
             ...connection.config,
             oauth: {

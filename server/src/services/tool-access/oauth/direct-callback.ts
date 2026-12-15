@@ -308,8 +308,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           const existingRefreshRef = subjectCredentialSecretRefs.find(
             (ref) => ref.configPath === "oauth.refresh_token",
           );
-          // A refresh token from another sign-in server does not belong to the new sign-in.
-          if (existingRefreshRef && !asRecord(asRecord(existingUserGrant?.providerTenant).oauth).signInServer)
+          if (existingRefreshRef)
             nextCredentialSecretRefs.push(existingRefreshRef);
         }
 
@@ -322,7 +321,6 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             ...(existingUserGrant?.providerTenant ?? {}),
             oauth: {
               ...asRecord(asRecord(existingUserGrant?.providerTenant).oauth),
-              signInServer: undefined,
               strategy: "direct_oauth",
               accessTokenExpiresAt: expiresAt ?? undefined,
               scopes: grantedScopes.scopes,
@@ -404,7 +402,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             credentialPolicy: connection.credentialPolicy,
             config: nextConfig,
             transportConfig: nextConfig,
-            credentialDestinations: destinationsAfterDiscovery(connection, nextConfig),
+            credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
             // A personal-only connection keeps tokens exclusively on its user
             // grant. Adding a personal identity to an existing shared/fallback
             // connection must not erase that connection's organization token.
@@ -634,7 +632,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         const existingRefreshRef = subjectCredentialSecretRefs.find(
           (ref) => ref.configPath === "oauth.refresh_token",
         );
-        if (existingRefreshRef && !oauthConfig(connection).signInServer)
+        if (existingRefreshRef)
           nextCredentialSecretRefs.push(existingRefreshRef);
       }
       const organizationGrantedScopes = resolveGrantedOauthScopes({
@@ -645,7 +643,6 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
         ...connection.config,
         oauth: {
           ...withoutOAuthRefreshLease(oauthConfig(connection)),
-          signInServer: undefined,
           provider: endpoints.provider,
           authorizationUrl: endpoints.authorizationUrl,
           tokenUrl: endpoints.tokenUrl,
@@ -685,7 +682,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextConfig,
-          credentialDestinations: destinationsAfterDiscovery(connection, nextConfig),
+          credentialDestinations: await destinationsAfterDiscovery(tx, connection, nextConfig),
           credentialSecretRefs: nextCredentialSecretRefs,
           credentialRefs: [
             ...connection.credentialRefs.filter(

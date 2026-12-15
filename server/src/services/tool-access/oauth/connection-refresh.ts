@@ -1,4 +1,4 @@
-import { assertCredentialDestination, connectionForToken } from "../../connection-credential-destination.js";
+import { assertCredentialDestination } from "../../connection-credential-destination.js";
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol, storedOAuthTokenEndpointAuthMethod } from "./client.js";
@@ -160,14 +160,10 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
     // Machine sign-in uses only the connection's own vault credentials and its
     // pinned token endpoint, never a deployment-wide client.
     const machineSignIn = usesClientCredentials(connection);
-    // The saved token refreshes at the sign-in server that issued it.
-    const issued = connectionForToken(connection, oauth);
-    const signIn = oauthConfig(issued);
-    if (typeof signIn.tokenUrl !== "string" || typeof signIn.provider !== "string") return connection;
     const client = machineSignIn ? null : await oauthClientForConnection(
-      issued,
-      signIn.provider,
-      signIn.tokenUrl,
+      connection,
+      oauth.provider,
+      oauth.tokenUrl,
       actor,
     );
     if (client && !client.clientId)
@@ -188,7 +184,7 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
           .limit(1)
       : [undefined];
     const refreshTokenVersion = refreshSecret?.latestVersion ?? null;
-    if (refreshRef) await assertCredentialDestination(db, issued);
+    if (refreshRef) await assertCredentialDestination(db, connection);
     const refreshToken =
       refreshRef && refreshTokenVersion !== null
         ? await secrets.resolveSecretValue(
@@ -210,11 +206,11 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
     let token: Awaited<ReturnType<typeof exchangeOAuthToken>>;
     try {
       token = machineSignIn || !client ? await requireClientCredentials(requestClientCredentialsToken)(connection, actor) : await exchangeOAuthToken({
-        tokenUrl: signIn.tokenUrl,
+        tokenUrl: oauth.tokenUrl,
         clientId: client.clientId!,
         clientSecret: client.clientSecret,
         tokenEndpointAuthMethod: storedOAuthTokenEndpointAuthMethod(
-          signIn,
+          oauth,
           client.clientSecret,
         ),
         grantType,
@@ -226,8 +222,8 @@ const oauthRefreshFlights = new Map<string, Promise<unknown>>();
         // Refreshing must stay bound to the same MCP server the original grant
         // named, or the authorization server may widen the token's audience.
         resource:
-          typeof signIn.resource === "string" && signIn.resource
-            ? signIn.resource
+          typeof oauth.resource === "string" && oauth.resource
+            ? oauth.resource
             : null,
       });
     } catch (error) {

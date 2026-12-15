@@ -456,7 +456,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const revision = Number(oauthConfig(locked).credentialRevision ?? 0) + 1;
       const config = { ...baseConfig, oauth: { ...asRecord(asRecord(baseConfig).oauth), credentialRevision: revision } };
       const [row] = await tx.update(toolConnections)
-        .set({ ...resolved, config, transportConfig: config, credentialDestinations: destinationsAfterDiscovery(locked, config), updatedAt: now() })
+        .set({ ...resolved, config, transportConfig: config, credentialDestinations: await destinationsAfterDiscovery(tx, locked, config), updatedAt: now() })
         .where(eq(toolConnections.id, locked.id))
         .returning();
       return row!;

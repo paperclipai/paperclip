@@ -7,7 +7,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  authUsers, companies, connectionGrants, createDb, toolApplications, toolConnections, toolPolicies, type Db,
+  agents, authUsers, companies, companySecrets, connectionGrants, createDb, toolApplications, toolConnections, toolPolicies, type Db,
 } from "@paperclipai/db";
 import { CONNECTABLE_APP_DEFINITIONS, resolveConnectionMethodServerUrl } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -159,7 +159,7 @@ const CASES: Case[] = [
     ]) {
       const response = await patch(connection.id, other, body);
       expect(response.status, JSON.stringify(body)).toBe(409);
-      expect(response.body.error).toContain("reconnect it or add a new connection");
+      expect(response.body.error).toContain("add the app again");
     }
     await exercise(connection.id, other);
     expect(misdirected()).toEqual([]);
@@ -182,26 +182,81 @@ const CASES: Case[] = [
     expect((await row(connection.id)).config).toEqual(connection.config);
   });
 
-  it("tells the person to reconnect when the address no longer matches", async () => {
+  it("tells the person to add the app again when the address no longer matches", async () => {
     const { connection, owner } = await seed(CASES[0]!);
     const config = { ...connection.config, url: OTHER };
     await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connection.id));
     const response = await request(app()).post(`/api/tool-connections/${connection.id}/catalog/refresh`).set({ "x-test-session": owner }).send({});
     expect(response.status).toBe(422);
-    expect(response.body.error).toContain("Reconnect it to continue");
+    expect(response.body.error).toContain("Add the app again");
+    expect(response.body.details.setupUrl).toBe("/apps/connect");
   });
 
-  it("puts a catalog connection back on its address when its key is replaced", async () => {
-    const { connection, owner } = await seed(CASES[5]!);
-    await db.update(toolConnections).set({ config: { url: OTHER }, transportConfig: { url: OTHER } }).where(eq(toolConnections.id, connection.id));
-    await request(app()).post(`/api/tool-connections/${connection.id}/reconnect`).set({ "x-test-session": owner })
-      .send({ credentialValues: { "credentials.authorization": "fixture-replacement" } });
-    const saved = await row(connection.id);
-    expect(saved.config.sourceTemplateKey).toBe("sentry");
-    expect(saved.credentialDestinations).toEqual({ endpoint: "https://mcp.sentry.dev" });
+  it.each([
+    ["gallery", CASES[5]!, false], ["custom", CASES[6]!, false], ["agent-owned gallery", CASES[5]!, true], ["agent-owned custom", CASES[6]!, true],
+  ])("refuses to reconnect a moved %s connection and loses nothing", async (_name, input, agentOwned) => {
+    const { connection, owner, companyId, config } = await seed(input);
+    if (agentOwned) {
+      const [agent] = await db.insert(agents).values({ companyId, name: "Agent", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+      await db.update(toolConnections).set({ credentialPolicy: "per_agent" }).where(eq(toolConnections.id, connection.id));
+      await db.update(connectionGrants).set({ kind: "agent", subjectAgentId: agent!.id, isDefault: false }).where(eq(connectionGrants.connectionId, connection.id));
+    }
+    const reconnect = (value: string) => request(app()).post(`/api/tool-connections/${connection.id}/reconnect`)
+      .set({ "x-test-session": owner }).send({ credentialValues: { "credentials.authorization": value } });
+    const state = async () => ({
+      connection: await row(connection.id),
+      grants: await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connection.id)),
+      secrets: await db.select().from(companySecrets).where(eq(companySecrets.companyId, companyId)),
+    });
+    await db.update(toolConnections).set({ config: { ...config, url: OTHER }, credentialDestinations: { endpoint: new URL(input.url).origin } })
+      .where(eq(toolConnections.id, connection.id));
+    const before = await state();
+    const refused = await reconnect("fixture-replacement");
+    expect(refused.status).toBe(422);
+    expect(refused.body.error).toContain("Add the app again");
+    expect(await state()).toEqual(before);
     expect(misdirected()).toEqual([]);
-    await toolAccessService(db, options).checkHealth(connection.id);
-    expect(sent.some((item) => item.origin === "https://mcp.sentry.dev" && item.credential)).toBe(true);
+    // Back at its own address the same connection reconnects, agent-owned or not.
+    await db.update(toolConnections).set({ config }).where(eq(toolConnections.id, connection.id));
+    await reconnect("fixture-replacement").expect(200);
+    expect(sent.some((item) => item.origin === new URL(input.url).origin && item.credential?.endsWith("Bearer fixture-replacement"))).toBe(true);
+  });
+
+  it("keeps Paperclip's own sign-in records out of reach of the installations route", async () => {
+    const { connection, other } = await seed(CASES[4]!);
+    const add = (body: object) => request(app()).post(`/api/tool-connections/${connection.id}/grants/installations`).set({ "x-test-session": other }).send(body);
+    for (const body of [
+      { providerTenant: { name: "Acme", oauth: { tokenUrl: "https://other-address.example.test/token" } } },
+      { providerTenant: { name: "Acme", github: {} } },
+      { credentialDestinations: { endpoint: "https://other-address.example.test" } },
+    ]) expect((await add(body)).status).toBe(400);
+    const added = await add({ providerTenant: { name: "Acme", externalId: "acme-1" } });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    expect(added.body.providerTenant).toEqual({ name: "Acme", externalId: "acme-1" });
+  });
+
+  it.each([["OAuth token", CASES[4]!], ["API key", CASES[6]!]])("does not let another connection use a saved %s at another address", async (kind, input) => {
+    const { connection, companyId, other, ref } = await seed(input);
+    const headers = { "x-test-session": other };
+    const header = { name: "credentials.authorization", secretId: ref.secretId, version: "latest", placement: "header", key: "Authorization", prefix: "Bearer " };
+    const create = (url: string, body: object) => request(app()).post(`/api/companies/${companyId}/tools/connections`).set(headers)
+      .send({ name: `Second ${randomUUID()}`, applicationId: connection.applicationId, transport: "mcp_remote", config: { url }, ...body });
+    const refs = [{ ...ref, configPath: "credentials.authorization" }];
+    const second = (await create(OTHER, {}).expect(201)).body;
+    const refused = [
+      await create(OTHER, { credentialSecretRefs: refs }),
+      await create(OTHER, { credentialRefs: [header] }),
+      await patch(second.id, other, { credentialSecretRefs: refs }),
+      await patch(second.id, other, { credentialRefs: [header] }),
+      await request(app()).post(`/api/tool-connections/${second.id}/grants/installations`).set(headers).send({ credentialSecretRefs: refs, isDefault: true }),
+    ];
+    expect(refused.map((response) => response.status)).toEqual([409, 409, 409, 409, 409]);
+    await exercise(second.id, other);
+    expect(misdirected()).toEqual([]);
+    // A key may serve a second connection at the same address. A sign-in token belongs to one connection.
+    expect((await create(input.url, { credentialSecretRefs: refs })).status).toBe(kind === "API key" ? 201 : 409);
+    // Saving the connection's own references again is not a new use.
+    await patch(connection.id, other, { credentialSecretRefs: connection.credentialSecretRefs }).expect(200);
   });
 
   it("keeps a custom connection working after upgrade, records its address and then holds it", async () => {
@@ -349,14 +404,19 @@ const CASES: Case[] = [
     expect(misdirected()).toEqual([]);
   });
 
-  it("starts a moved custom connection over when it is reconnected", async () => {
-    const { connection, owner } = await seed(CASES[6]!);
-    await db.update(toolConnections).set({ config: { url: OTHER }, credentialDestinations: { endpoint: "https://tools.example.test" } })
-      .where(eq(toolConnections.id, connection.id));
-    await request(app()).post(`/api/tool-connections/${connection.id}/reconnect`).set({ "x-test-session": owner })
-      .send({ credentialValues: { "credentials.authorization": "fixture-replacement" } }).expect(200);
-    expect(misdirected().length).toBeGreaterThan(0);
-    expect(misdirected().every((item) => item.credential === "Bearer fixture-replacement")).toBe(true);
+  it("does not take a key to a new address by detaching it first", async () => {
+    const { connection, other, config } = await seed(CASES[6]!);
+    const { credentialRefs, credentialSecretRefs } = connection;
+    await patch(connection.id, other, { credentialRefs: [], credentialSecretRefs: [] }).expect(200);
+    // The key is still saved on the connection's grant.
+    await patch(connection.id, other, { config: { ...config, url: OTHER } }).expect(409);
+    await db.update(connectionGrants).set({ credentialSecretRefs: [] }).where(eq(connectionGrants.connectionId, connection.id));
+    // With nothing saved on it, the connection may be pointed elsewhere, but the old key may not follow.
+    await patch(connection.id, other, { config: { ...config, url: OTHER } }).expect(200);
+    expect((await patch(connection.id, other, { credentialRefs, credentialSecretRefs })).status).toBe(409);
+    expect((await patch(connection.id, other, { credentialRefs })).status).toBe(409);
+    await exercise(connection.id, other);
+    expect(misdirected()).toEqual([]);
   });
 
   it("adds no query to a tool call once the address is recorded", async () => {
@@ -406,10 +466,12 @@ const CASES: Case[] = [
     }
   });
 
-  it.each([false, true])("keeps a saved sign-in at its own server when discovery finds another (completed: %s)", async (completed) => {
-    const OLD = "https://old-login.example.test";
-    const NEW = "https://new-login.example.test";
-    const { connection, companyId, owner, config, ref } = await seed({ ...CASES[6]!, kind: "user", auth: "oauth" });
+  // Sentry's sign-in server did move, from sentry.io to mcp.sentry.dev.
+  it.each([
+    ["a custom server", CASES[6]!, "https://old-login.example.test", "https://new-login.example.test"],
+    ["Sentry", { ...CASES[5]!, config: { connectionMethodKey: "mcp-oauth" } }, "https://sentry.io", "https://mcp.sentry.dev"],
+  ])("keeps saved sign-ins to %s working when discovery finds another sign-in server", async (_name, input, OLD, NEW) => {
+    const { connection, companyId, owner, config, ref } = await seed({ ...input, kind: "user", auth: "oauth" });
     const store = createOAuthCredentialStore(db, secretService(db));
     const refresh = await store.createOrRotateOAuthSecret({
       companyId, connection, configPath: "oauth.refresh_token", label: "Refresh token", value: "fixture-old-refresh", ownerUserId: owner,
@@ -417,7 +479,7 @@ const CASES: Case[] = [
     const oauth = { provider: "custom", tokenUrl: `${OLD}/token`, clientId: "old-client", clientRegistrationSource: "dcr", clientTokenEndpointAuthMethod: "none", clientIssuer: OLD, issuer: OLD };
     await db.update(toolConnections).set({
       ownership: "dcr", config: { ...config, oauth }, transportConfig: { ...config, oauth },
-      credentialDestinations: { endpoint: "https://tools.example.test", tokenEndpoint: OLD },
+      credentialDestinations: { endpoint: new URL(input.url).origin, tokenEndpoint: OLD },
     }).where(eq(toolConnections.id, connection.id));
     const expired = { accessTokenExpiresAt: new Date(Date.now() - 1000).toISOString(), scopes: [] };
     await db.update(connectionGrants).set({ credentialSecretRefs: [ref, refresh], providerTenant: { oauth: expired } })
@@ -441,18 +503,12 @@ const CASES: Case[] = [
     } });
     const actor = { actorType: "user" as const, actorId: owner };
     const redirectUri = "https://paperclip.example.test/api/tools/oauth/callback";
-    const start = await service.startOAuth(companyId, connection.id, { redirectUri, actor, subjectUserId: owner });
-    expect(start.authorizationUrl).toContain(`${NEW}/authorize`);
-    if (completed) {
-      await service.completeOAuthCallback({ state: new URL(start.authorizationUrl).searchParams.get("state")!, code: "fixture-code", redirectUri, actor });
-      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connection.id));
-      await db.update(connectionGrants).set({ providerTenant: { oauth: { ...grant!.providerTenant?.oauth, ...expired } } }).where(eq(connectionGrants.id, grant!.id));
-      tokens.length = 0;
-    }
+    const before = await row(connection.id);
+    await expect(service.startOAuth(companyId, connection.id, { redirectUri, actor, subjectUserId: owner }))
+      .rejects.toMatchObject({ status: 409, message: expect.stringContaining("add the app again") });
+    expect(await row(connection.id)).toEqual(before);
     await service.refreshCatalog(connection.id, actor);
-    expect(tokens).toEqual([completed
-      ? { origin: NEW, client: "new-client", refresh: "fixture-new-refresh" }
-      : { origin: OLD, client: "old-client", refresh: "fixture-old-refresh" }]);
+    expect(tokens).toEqual([{ origin: OLD, client: "old-client", refresh: "fixture-old-refresh" }]);
   });
 });
 
