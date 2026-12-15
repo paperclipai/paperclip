@@ -1,6 +1,13 @@
-import { useCallback, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { AttentionCloseMode, AttentionItem, AttentionFeedView, AttentionReceipt } from "@paperclipai/shared";
+import { useCallback, useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type {
+  AttentionCloseMode,
+  AttentionFeed,
+  AttentionFeedView,
+  AttentionItem,
+  AttentionReceipt,
+  AttentionSummary,
+} from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { attentionApi } from "@/api/attention";
 import { inboxDismissalsApi } from "@/api/inboxDismissals";
@@ -9,12 +16,34 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { attentionAlreadyClosedText, attentionUserLabel, readAttentionAlreadyClosed } from "@/lib/attention-close";
 import { EMPTY_ATTENTION_VIEW_COUNTS, attentionEveryoneViewAllowed } from "@/lib/attention-views";
 import { invalidateAttentionRecordViews } from "@/lib/attention-record-views";
-import { coordinatorAttentionQueryKey } from "@/lib/coordinator-attention";
+import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
 
 interface AttentionViewFeedOptions {
   enabled?: boolean;
   refetchInterval?: number;
+}
+
+function seedSummaryCacheFromFeed(
+  queryClient: QueryClient,
+  companyId: string,
+  userId: string,
+  feed: AttentionFeed,
+  updatedAt?: number,
+) {
+  const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
+  const existing = queryClient.getQueryData<AttentionSummary>(summaryKey);
+  const incomingTime = Date.parse(feed.generatedAt ?? "") || 0;
+  const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
+  if (existing && (updatedAt !== undefined ? incomingTime <= existingTime : incomingTime < existingTime)) {
+    return;
+  }
+  const { items: _items, nextCursor: _nextCursor, receipts: _receipts, ...summary } = feed;
+  queryClient.setQueryData<AttentionSummary>(
+    summaryKey,
+    summary,
+    updatedAt !== undefined ? { updatedAt } : undefined,
+  );
 }
 
 /**
@@ -27,14 +56,27 @@ export function useAttentionViewFeed(
   view: AttentionFeedView,
   options: AttentionViewFeedOptions = {},
 ) {
+  const queryClient = useQueryClient();
   const { userId } = useCoordinatorWorkspaceEnabled();
-  return useQuery({
+  const query = useQuery({
     queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
-    queryFn: () => attentionApi.list(companyId!, { all: true, view }),
+    queryFn: async () => {
+      const feed = await attentionApi.list(companyId!, { all: true, view });
+      if (companyId && userId) {
+        seedSummaryCacheFromFeed(queryClient, companyId, userId, feed);
+      }
+      return feed;
+    },
     enabled: !!companyId && !!userId && (options.enabled ?? true),
     refetchOnWindowFocus: true,
     refetchInterval: options.refetchInterval,
   });
+  useEffect(() => {
+    if (companyId && userId && query.data) {
+      seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, query.dataUpdatedAt || Date.now());
+    }
+  }, [companyId, userId, query.data, query.dataUpdatedAt, queryClient]);
+  return query;
 }
 
 /**

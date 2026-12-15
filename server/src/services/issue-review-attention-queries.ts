@@ -507,7 +507,9 @@ export async function loadConsolidatedReviewAttentionFacts(
             ${heartbeatRuns.createdAt} as "createdAt"
           from ${heartbeatRuns}
           where ${heartbeatRuns.companyId} = ${companyId}
-            and ${heartbeatRuns.status} IN ('queued', 'running')
+            and ${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')
+            and ${heartbeatRuns.status} <> 'scheduled_retry'
+            and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = any(${sql.param(targetReviewIds)}::text[])
         )
       select
         ${reviewIssuesExpr} as "reviewIssues",
@@ -572,12 +574,16 @@ export async function loadConsolidatedReviewAttentionFacts(
               agent_wakeup_requests.id as "id",
               agent_wakeup_requests.run_id as "runId",
               agent_wakeup_requests.idempotency_key as "idempotencyKey"
-            from _active_runs
-            inner join agent_wakeup_requests
-              on agent_wakeup_requests.company_id = ${companyId}
-              and agent_wakeup_requests.run_id = _active_runs."id"
-            where agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+            from agent_wakeup_requests
+            inner join heartbeat_runs
+              on heartbeat_runs.id = agent_wakeup_requests.run_id
+              and heartbeat_runs.company_id = ${companyId}
+              and heartbeat_runs.status IN ('queued', 'running', 'scheduled_retry')
+              and heartbeat_runs.status <> 'scheduled_retry'
+            where agent_wakeup_requests.company_id = ${companyId}
+              and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
               and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+              and agent_wakeup_requests.run_id is not null
           ) t
         ) as "runLinkedToolWakes",
         ${agentsExpr} as "agents",

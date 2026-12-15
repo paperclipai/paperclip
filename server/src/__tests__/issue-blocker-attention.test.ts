@@ -1382,4 +1382,116 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     expect(byId.get(taskIdWakeReviewId)?.reviewAttention?.paths.some((p) => p.kind === "queued_wake")).toBe(true);
     expect(byId.get(unattendedReviewId)?.reviewAttention?.state).toBe("stalled");
   });
+
+  it("short-circuits Wave 2/3 when edgeCount === 0, skips workspace_operations when no done workspace blockers exist, and probes issues_active_liveness_recovery_incident_uq under force_generic_plan", async () => {
+    const { companyId, agentId } = await createCompany("BPF");
+    const standaloneBlockedId = await insertIssue({
+      companyId,
+      identifier: "BPF-1",
+      title: "Standalone blocked root",
+      status: "blocked",
+      assigneeAgentId: agentId,
+    });
+
+    const recordedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const batch = await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+      expect(batch.edgeCount).toBe(0);
+      expect(batch.attention.get(standaloneBlockedId)?.state).toBe("needs_attention");
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    // With 0 edges and no executionRunId: only explicit-blocker BFS + child BFS + activeWakeRows (3 queries, 0 workspace_operations!).
+    expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
+    expect(recordedQueries).toHaveLength(3);
+
+    // Now test with an open blocker and many historical closed liveness escalations:
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "BPF-2",
+      title: "Open blocker",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerId,
+      relatedIssueId: standaloneBlockedId,
+      type: "blocks",
+    });
+    await db.insert(issues).values(
+      Array.from({ length: 80 }, (_, idx) => ({
+        companyId,
+        identifier: `BPF-HIST-${idx}`,
+        title: `Closed escalation ${idx}`,
+        status: "done",
+        originKind: "harness_liveness_escalation",
+        originId: `closed-escalation-${idx}`,
+      })),
+    );
+    await db.$client.unsafe("VACUUM ANALYZE issues");
+
+    recordedQueries.length = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      recordedQueries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      await svc.listBlockerAttentionBatch(companyId, [
+        {
+          id: standaloneBlockedId,
+          companyId,
+          parentId: null,
+          identifier: "BPF-1",
+          title: "Standalone blocked root",
+          status: "blocked",
+          executionRunId: null,
+          assigneeAgentId: agentId,
+          assigneeUserId: null,
+        },
+      ]);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(recordedQueries.some((q) => q.sql.includes("workspace_operations"))).toBe(false);
+    const recoveryQuery = recordedQueries.find((q) => q.sql.includes("harness_liveness_escalation"));
+    expect(recoveryQuery).toBeDefined();
+    const literal = (value: unknown) => `'${String(value).replaceAll("'", "''")}'`;
+    const genericRecoveryPlan = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE blocker_recovery_plan AS ${recoveryQuery!.sql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE blocker_recovery_plan(${recoveryQuery!.params.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE blocker_recovery_plan");
+      return JSON.stringify(plan);
+    });
+    expect(genericRecoveryPlan).toContain("issues_active_liveness_recovery_incident_uq");
+  });
 });

@@ -80,7 +80,10 @@ import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
-import { createdFromIssueCondition } from "./issue-creation-origin.js";
+import {
+  assertValidCreatedFromIssueId,
+  createdFromIssueCondition,
+} from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
@@ -4857,64 +4860,41 @@ async function readIssueBlockerAttentionBatch(
         BLOCKER_ATTENTION_MAX_NODES * 2 - edgeCount);
       if (remaining <= 0) break;
       const rowLimit = remaining + 1;
-      const explicitBlocker = dbOrTx
-        .select({
-          id: issues.id,
-          companyId: issues.companyId,
-          parentId: issues.parentId,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          executionRunId: issues.executionRunId,
-          executionWorkspaceId: issues.executionWorkspaceId,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-        })
-        // Resolve the globally unique relation target first. The company guard
-        // below remains authoritative, without a repeated company-index scan.
-        .from(issues).where(eq(issues.id, issueRelations.issueId))
-        .limit(1).as("explicit_blocker");
-      const workspaceScope = sql`select distinct candidate.execution_workspace_id
-        from issue_relations workspace_relation
-        inner join lateral (
-          select company_id, status, execution_workspace_id from issues
-          where id = workspace_relation.issue_id limit 1
-        ) candidate on true
-        where workspace_relation.company_id = ${companyId}::uuid
-          and workspace_relation.type = 'blocks'
-          and workspace_relation.related_issue_id in (${sql.join(chunk.map(id => sql`${id}::uuid`), sql`, `)})
-          and candidate.company_id = ${companyId}::uuid
-          and candidate.status = 'done' and candidate.execution_workspace_id is not null`;
-      const explicitBlockerRowsPromise: Promise<
-        IssueBlockerAttentionQueryRow[]
-      > = dbOrTx
-        .select({
-          issueId: issueRelations.relatedIssueId,
-          blockerIssueId: explicitBlocker.id,
-          id: explicitBlocker.id,
-          companyId: explicitBlocker.companyId,
-          parentId: explicitBlocker.parentId,
-          identifier: explicitBlocker.identifier,
-          title: explicitBlocker.title,
-          status: explicitBlocker.status,
-          executionRunId: explicitBlocker.executionRunId,
-          executionWorkspaceId: explicitBlocker.executionWorkspaceId,
-          assigneeAgentId: explicitBlocker.assigneeAgentId,
-          assigneeUserId: explicitBlocker.assigneeUserId,
-        })
-        .from(issueRelations)
-        .innerJoinLateral(explicitBlocker, sql`true`)
-        .leftJoin(blockerWorkspaceFacts(companyId, workspaceScope),
-          sql`blocker_workspace_facts.workspace_id = ${explicitBlocker.executionWorkspaceId}`)
-        .where(
-          and(
-            eq(issueRelations.companyId, companyId),
-            eq(issueRelations.type, "blocks"),
-            inArray(issueRelations.relatedIssueId, chunk),
-            eq(explicitBlocker.companyId, companyId),
-            or(ne(explicitBlocker.status, "done"), pendingFinalizeBlockerCondition(companyId, sql`${explicitBlocker.id}`, sql`${explicitBlocker.executionWorkspaceId}`)),
-          ),
-        ).limit(rowLimit);
+      const explicitFetchLimit = Math.max(rowLimit, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE);
+      const selectExplicitBlockers = (onlyDoneWithWorkspace = false): Promise<IssueBlockerAttentionQueryRow[]> => {
+        const base = dbOrTx
+          .select({
+            issueId: issueRelations.relatedIssueId,
+            blockerIssueId: issues.id,
+            id: issues.id,
+            companyId: issues.companyId,
+            parentId: issues.parentId,
+            identifier: issues.identifier,
+            title: issues.title,
+            status: issues.status,
+            executionRunId: issues.executionRunId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+            assigneeAgentId: issues.assigneeAgentId,
+            assigneeUserId: issues.assigneeUserId,
+          })
+          .from(issueRelations)
+          .innerJoin(issues, eq(issues.id, issueRelations.issueId))
+          .where(
+            and(
+              eq(issueRelations.companyId, companyId),
+              sql`${issueRelations.type} = 'blocks'`,
+              inArray(issueRelations.relatedIssueId, chunk),
+              eq(issues.companyId, companyId),
+              onlyDoneWithWorkspace
+                ? sql`(${issues.status} = 'done' and ${issues.executionWorkspaceId} is not null)`
+                : sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`,
+            ),
+          );
+        return onlyDoneWithWorkspace
+          ? base
+          : base.orderBy(sql`case when ${issues.status} <> 'done' then 0 else 1 end`).limit(explicitFetchLimit);
+      };
+      const explicitBlockerRowsPromise = selectExplicitBlockers(false);
       const childRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
         .select({
           issueId: issues.parentId,
@@ -4934,10 +4914,7 @@ async function readIssueBlockerAttentionBatch(
           and(
             eq(issues.companyId, companyId),
             inArray(issues.parentId, chunk),
-            notInArray(
-              issues.status,
-              BLOCKER_ATTENTION_CHILD_TERMINAL_STATUSES,
-            ),
+            sql`${issues.status} not in ('done', 'cancelled')`,
           ),
         ).limit(rowLimit);
       const [explicitBlockerRows, childRows] = await Promise.all([
@@ -4946,17 +4923,43 @@ async function readIssueBlockerAttentionBatch(
       ]);
 
       for (const id of chunk) queried.add(id);
-      fetchedRows += explicitBlockerRows.length + childRows.length;
-      const pendingFinalize = await listPendingFinalizeBlockerIssueIds(dbOrTx, companyId,
-        explicitBlockerRows.flatMap(row => row.status === "done" && row.executionWorkspaceId
-          ? [{ blockerIssueId: row.blockerIssueId, executionWorkspaceId: row.executionWorkspaceId }] : []));
-      for (const id of pendingFinalize) pendingFinalizeBlockerIssueIds.add(id);
-      let complete = explicitBlockerRows.length < rowLimit && childRows.length < rowLimit;
-      const unresolvedExplicitBlockerRows = explicitBlockerRows.filter(
+      let candidateExplicitRows = explicitBlockerRows;
+      const nonDoneExplicitCount = candidateExplicitRows.reduce(
+        (acc, row) => acc + (row.status !== "done" ? 1 : 0),
+        0,
+      );
+      const hitExplicitFetchCap = candidateExplicitRows.length >= explicitFetchLimit;
+      if (hitExplicitFetchCap && nonDoneExplicitCount < rowLimit) {
+        const allDoneWorkspaceRows = await selectExplicitBlockers(true);
+        candidateExplicitRows = [
+          ...candidateExplicitRows.filter((row) => row.status !== "done"),
+          ...allDoneWorkspaceRows,
+        ];
+      }
+      const doneWorkspaceCandidates = candidateExplicitRows.flatMap((row) =>
+        row.status === "done" && row.executionWorkspaceId
+          ? [{ blockerIssueId: row.blockerIssueId, executionWorkspaceId: row.executionWorkspaceId }]
+          : [],
+      );
+      if (doneWorkspaceCandidates.length > 0) {
+        const pendingFinalize = await listPendingFinalizeBlockerIssueIds(
+          dbOrTx,
+          companyId,
+          doneWorkspaceCandidates,
+        );
+        for (const id of pendingFinalize) pendingFinalizeBlockerIssueIds.add(id);
+      }
+      const allUnresolvedExplicitRows = candidateExplicitRows.filter(
         (row) =>
           row.status !== "done" ||
           pendingFinalizeBlockerIssueIds.has(row.blockerIssueId),
       );
+      const explicitComplete =
+        allUnresolvedExplicitRows.length < rowLimit &&
+        !(hitExplicitFetchCap && nonDoneExplicitCount >= rowLimit);
+      const unresolvedExplicitBlockerRows = allUnresolvedExplicitRows.slice(0, rowLimit);
+      fetchedRows += unresolvedExplicitBlockerRows.length + childRows.length;
+      let complete = explicitComplete && childRows.length < rowLimit;
       for (const row of [...unresolvedExplicitBlockerRows, ...childRows]) {
         if (!row.issueId) continue;
         observedNodes.set(row.blockerIssueId, row);
@@ -5016,12 +5019,17 @@ async function readIssueBlockerAttentionBatch(
   const agentIds = new Set<string>();
   const issueIdByExecutionRunId = new Map<string, string>();
   for (const node of evidenceNodes.values()) {
-    if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
     if (node.executionRunId)
       issueIdByExecutionRunId.set(node.executionRunId, node.id);
   }
+  for (const node of observedNodes.values()) {
+    if (node.assigneeAgentId) agentIds.add(node.assigneeAgentId);
+  }
 
-  const explicitWaitCandidateIds = [...evidenceNodes.values()]
+  // `classifyPath` and `pathHasLiveWork` only inspect downstream blocker/child
+  // nodes (`observedNodes`). When `edgeCount === 0` (`observedNodes.size === 0`),
+  // roots only check `activeIssueIds`, so all wait/recovery/agent queries skip.
+  const explicitWaitCandidateIds = [...observedNodes.values()]
     .filter((node) => node.status !== "done")
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
@@ -5048,7 +5056,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(heartbeatRuns.companyId, companyId),
-                inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
+                sql`${heartbeatRuns.status} in ('queued', 'running')`,
                 inArray(heartbeatRuns.id, chunk),
               ),
             )),
@@ -5080,7 +5088,7 @@ async function readIssueBlockerAttentionBatch(
                 blockerAttentionActiveWakeStatusCondition(),
                 or(
                   sql`${agentWakeupRequests.runId} is null`,
-                  inArray(heartbeatRuns.status, BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES),
+                  sql`${heartbeatRuns.status} in ('queued', 'running')`,
                 ),
                 inArray(
                   sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`,
@@ -5108,10 +5116,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(issueThreadInteractions.companyId, companyId),
-                inArray(
-                  issueThreadInteractions.status,
-                  BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES,
-                ),
+                sql`${issueThreadInteractions.status} = 'pending'`,
                 inArray(issueThreadInteractions.issueId, chunk),
               ),
             )),
@@ -5133,10 +5138,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(issueApprovals.companyId, companyId),
-                inArray(
-                  approvals.status,
-                  BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES,
-                ),
+                sql`${approvals.status} in ('pending', 'revision_requested')`,
                 inArray(issueApprovals.issueId, chunk),
               ),
             )),
@@ -5146,9 +5148,9 @@ async function readIssueBlockerAttentionBatch(
     })(),
     // Recovery rows are intentionally company-wide: a liveness escalation for
     // the same leaf blocker represents an active waiting path even when that
-    // blocker is reached through another blocked graph. Requiring `originId IS NOT NULL`
-    // matches `issues_active_liveness_recovery_incident_uq` directly and avoids
-    // scanning historical completed/cancelled recovery rows.
+    // blocker is reached through another blocked graph. Keep all partial-index
+    // predicates as SQL literals so `force_generic_plan` uses
+    // `issues_active_liveness_recovery_incident_uq` instead of scanning closed rows.
     explicitWaitCandidateIds.length > 0
       ? (dbOrTx
           .select({ id: issues.id, originId: issues.originId })
@@ -5156,13 +5158,10 @@ async function readIssueBlockerAttentionBatch(
           .where(
             and(
               eq(issues.companyId, companyId),
-              eq(issues.originKind, BLOCKER_ATTENTION_OPEN_RECOVERY_ORIGIN_KIND),
+              sql`${issues.originKind} = 'harness_liveness_escalation'`,
               isNotNull(issues.originId),
               visibleIssueCondition(),
-              notInArray(
-                issues.status,
-                BLOCKER_ATTENTION_OPEN_RECOVERY_TERMINAL_STATUSES,
-              ),
+              sql`${issues.status} not in ('done', 'cancelled')`,
             ),
           ) as Promise<Array<{ id: string; originId: string | null }>>)
       : Promise.resolve([] as Array<{ id: string; originId: string | null }>),
@@ -5193,7 +5192,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(issueRecoveryActions.companyId, companyId),
-                inArray(issueRecoveryActions.status, ["active", "escalated"]),
+                sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
                 inArray(issueRecoveryActions.sourceIssueId, chunk),
               ),
             )),
@@ -5271,10 +5270,7 @@ async function readIssueBlockerAttentionBatch(
             .where(
               and(
                 eq(heartbeatRuns.companyId, companyId),
-                inArray(
-                  heartbeatRuns.status,
-                  BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES,
-                ),
+                sql`${heartbeatRuns.status} in ('queued', 'running')`,
                 inArray(
                   sql<string>`${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId'`,
                   chunk,
@@ -9509,8 +9505,15 @@ export function issueService(db: Db) {
       const agentParticipationCandidates = Boolean(filters?.participantAgentId)
         && !participationCandidates && !hasSearch && !filters?.oneChildPerParent
         && !filters?.issueIds && options?.rows !== "blocker_attention_roots";
+      const createdFromCandidates = Boolean(filters?.createdFromIssueId)
+        && !participationCandidates && !agentParticipationCandidates && !hasSearch
+        && !filters?.oneChildPerParent && options?.rows !== "blocker_attention_roots";
       if (filters?.createdFromIssueId) {
-        conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
+        if (createdFromCandidates) {
+          assertValidCreatedFromIssueId(filters.createdFromIssueId);
+        } else {
+          conditions.push(createdFromIssueCondition(companyId, filters.createdFromIssueId));
+        }
       }
       if (filters?.descendantOf) {
         conditions.push(sql<boolean>`
@@ -9688,7 +9691,9 @@ export function issueService(db: Db) {
         filters,
         participationCandidates,
         agentParticipationCandidates,
+        createdFromCandidates,
         participantAgentId: filters?.participantAgentId,
+        createdFromIssueId: filters?.createdFromIssueId,
         touchedByUserId: participationUserId,
         inboxArchivedByUserId,
         hasSearch,

@@ -32,7 +32,9 @@ export async function scheduledProviderWaits(db: Db, companyId: string) {
     retryStatus: retry.status, due: retry.scheduledRetryAt }).from(retry)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, retry.retryOfRunId), eq(heartbeatRuns.companyId, companyId)))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
-    .where(and(eq(retry.companyId, companyId), inArray(retry.status, ["scheduled_retry", "queued"]), usageLimitFailure,
+    .where(and(eq(retry.companyId, companyId),
+      sql`${retry.status} in ('scheduled_retry', 'queued') and ${retry.retryOfRunId} is not null`,
+      usageLimitFailure,
       sql`coalesce(${retry.issueId}::text, ${retry.nativeIssueId}::text, ${retry.contextSnapshot}->>'issueId',
         ${retry.contextSnapshot}->>'taskId', ${taskId}) = ${taskId}`,
       sql`not ${providerWorkResumed}`));

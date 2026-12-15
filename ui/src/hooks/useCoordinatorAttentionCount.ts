@@ -15,7 +15,7 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
   const { userId } = useCoordinatorWorkspaceEnabled();
   const location = useLocation();
   const canRead = enabled && !!companyId && !!userId;
-  const feedPage = isAttentionFeedLocation(location.pathname);
+  const feedPage = isAttentionFeedLocation(location.pathname, location.search ?? "");
   const taskPage = isAttentionTasksLocation(location.pathname, location.search ?? "");
   const attention = useQuery({ queryKey: coordinatorAttentionQueryKey(companyId!, userId, "mine"),
     queryFn: () => attentionApi.list(companyId!, { all: true, view: "mine" }), enabled: false });

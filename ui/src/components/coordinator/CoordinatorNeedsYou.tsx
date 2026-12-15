@@ -17,6 +17,7 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useAttentionCloseActions, useAttentionEveryoneAccess, useAttentionViewFeed, useClaimAttentionItem, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
 import { useNavigate, useSearchParams } from "@/lib/router";
+import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAttentionSummaryQueryKey, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
 import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
@@ -172,6 +173,7 @@ export function CoordinatorNeedsYou() {
     queryKey: coordinatorAttentionSummaryQueryKey(selectedCompanyId ?? "", userId),
     queryFn: () => attentionApi.summary(selectedCompanyId!),
     enabled: Boolean(selectedCompanyId && userId && historyOpen && typeof attentionApi.summary === "function"),
+    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
   });
   useEffect(() => {
     setSavedIds(current => {
