@@ -194,31 +194,49 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     options?.signal.throwIfAborted();
   }
 
+  async #waitWhilePending(
+    hasPending: () => boolean,
+    nextBatch: () => Promise<unknown>,
+    abortMessage: string,
+    options?: { signal?: AbortSignal; onStep?: () => void },
+  ): Promise<void> {
+    options?.onStep?.();
+    if (!hasPending()) return;
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    let removeAbort = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      if (!signal) return;
+      const abort = () => reject(signal.reason ?? new Error(abortMessage));
+      signal.addEventListener("abort", abort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", abort);
+      if (signal.aborted) abort();
+    });
+    void aborted.catch(() => {});
+    try {
+      while (hasPending()) {
+        await Promise.race([nextBatch(), aborted]);
+        options?.onStep?.();
+      }
+    } finally {
+      removeAbort();
+    }
+    options?.onStep?.();
+  }
+
   async #settleDeferredObservers(options?: { signal: AbortSignal }): Promise<void> {
     const assertActive = () => {
       this.#assertActive(options);
       if (this.#deferredObserverFailure) throw this.#deferredObserverFailure.error;
     };
-    assertActive();
-    if (this.#deferredEventObservers.size === 0) return;
-    const signal = options?.signal;
-    let removeAbort = () => {};
-    const aborted = new Promise<never>((_resolve, reject) => {
-      if (!signal) return;
-      const abort = () => reject(signal.reason ?? new Error("native event observation aborted"));
-      signal.addEventListener("abort", abort, { once: true });
-      removeAbort = () => signal.removeEventListener("abort", abort);
-      if (signal.aborted) abort();
-    });
-    try {
-      // Aborting a checkpoint revokes its writes, not already-owned accounting
-      // or output observation. Each retained promise remains observed below.
-      while (this.#deferredEventObservers.size > 0) {
-        await Promise.race([Promise.all([...this.#deferredEventObservers.values()]), aborted]);
-        assertActive();
-      }
-    } finally { removeAbort(); }
-    assertActive();
+    // Aborting a checkpoint revokes its writes, not already-owned accounting
+    // or output observation. Each retained promise remains observed below.
+    await this.#waitWhilePending(
+      () => this.#deferredEventObservers.size > 0,
+      () => Promise.all([...this.#deferredEventObservers.values()]),
+      "native event observation aborted",
+      { signal: options?.signal, onStep: assertActive },
+    );
   }
 
   #matchesPersistedBinding(run: Pick<typeof heartbeatRuns.$inferSelect,
@@ -538,25 +556,12 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   }
 
   async flushEventPersistenceObservers(options?: { signal?: AbortSignal }): Promise<void> {
-    if (this.#pendingEventPersistenceCount === 0) return;
-    const signal = options?.signal;
-    signal?.throwIfAborted();
-    let removeAbort = () => {};
-    const aborted = new Promise<never>((_resolve, reject) => {
-      if (!signal) return;
-      const abort = () => reject(signal.reason ?? new Error("native event persistence observation aborted"));
-      signal.addEventListener("abort", abort, { once: true });
-      removeAbort = () => signal.removeEventListener("abort", abort);
-      if (signal.aborted) abort();
-    });
-    void aborted.catch(() => {});
-    try {
-      while (this.#pendingEventPersistenceCount > 0) {
-        await Promise.race([this.#eventPersistenceTail, aborted]);
-      }
-    } finally {
-      removeAbort();
-    }
+    await this.#waitWhilePending(
+      () => this.#pendingEventPersistenceCount > 0,
+      () => this.#eventPersistenceTail,
+      "native event persistence observation aborted",
+      { signal: options?.signal, onStep: () => options?.signal?.throwIfAborted() },
+    );
   }
 
   async #observePersistedEvent(
