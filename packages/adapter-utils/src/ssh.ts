@@ -1515,7 +1515,7 @@ export function buildSshProcessGroupLauncher(pidFile: string, command: string): 
   return `{ ${[
     `paperclip_pgid_file=${pidFile}`,
     "if command -v setsid >/dev/null 2>&1; then paperclip_setsid=setsid; else paperclip_setsid=; fi",
-    `$paperclip_setsid sh -c ${shellQuote('echo "$$" > "$1"; shift; exec "$@"')} paperclip-run "$paperclip_pgid_file" ${command}`,
+    `$paperclip_setsid sh -c ${shellQuote('(set -C; echo "$$" > "$1") 2>/dev/null || { [ "$(cat "$1" 2>/dev/null)" = stopped ] && exit 143; }; shift; exec "$@"')} paperclip-run "$paperclip_pgid_file" ${command}`,
     "paperclip_status=$?",
     'paperclip_pgid=$(cat "$paperclip_pgid_file" 2>/dev/null)',
     'case "$paperclip_pgid" in ""|*[!0-9]*) rm -f "$paperclip_pgid_file";; *) kill -0 -"$paperclip_pgid" 2>/dev/null || rm -f "$paperclip_pgid_file";; esac',
@@ -1529,9 +1529,9 @@ export function buildSshRemoteStopScript(pidFile: string, signal: NodeJS.Signals
   const graceSec = sig === "KILL" ? 0 : Math.max(1, Math.ceil(graceMs / 1000));
   return [
     `f=${pidFile}`,
-    '[ -f "$f" ] || exit 0',
-    'p=$(cat "$f" 2>/dev/null)',
-    'case "$p" in ""|*[!0-9]*) rm -f "$f"; exit 0;; esac',
+    '(set -C; echo stopped > "$f") 2>/dev/null && exit 0',
+    'p=$(cat "$f" 2>/dev/null); [ -n "$p" ] || { sleep 1; p=$(cat "$f" 2>/dev/null); }',
+    'case "$p" in ""|*[!0-9]*) exit 0;; esac',
     'alive() { kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; }',
     `kill -${sig} -"$p" 2>/dev/null || kill -${sig} "$p" 2>/dev/null || true`,
     `i=0; while [ "$i" -lt ${graceSec} ] && alive; do sleep 1; i=$((i+1)); done`,
