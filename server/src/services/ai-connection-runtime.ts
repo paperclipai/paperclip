@@ -9,7 +9,7 @@ import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promi
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { type Db, companySecrets, connectionGrants } from "@paperclipai/db";
+import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema, aiRoutingHarness,
@@ -309,17 +309,19 @@ export async function prepareManagedAiRuntime(
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
     const noAuth = routing?.auth === "none";
     if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
       // The share lock waits behind a rotating writer, so the read after
       // resolution sees a concurrent rotation instead of the pre-rotation
       // version. A lock takes no new row version and aborts no admission.
-      const [row] = await db
+      const baseQuery = db
         .select({
           refs: connectionGrants.credentialSecretRefs,
           status: connectionGrants.status,
           epoch: companySecrets.aiSessionEpoch,
           version: companySecrets.latestVersion,
+          ...(checkResponsibleDefault ? { defaultGrantId: aiProviderDefaults.grantId } : {}),
         })
         .from(connectionGrants)
         .innerJoin(
@@ -328,7 +330,18 @@ export async function prepareManagedAiRuntime(
             eq(companySecrets.companyId, connectionGrants.companyId),
             eq(companySecrets.id, credentialRef.secretId),
           ),
-        )
+        );
+      const queryWithDefault = checkResponsibleDefault
+        ? baseQuery.leftJoin(
+            aiProviderDefaults,
+            and(
+              eq(aiProviderDefaults.companyId, connectionGrants.companyId),
+              eq(aiProviderDefaults.userId, input.responsibleUserId!),
+              eq(aiProviderDefaults.provider, input.binding.provider),
+            ),
+          )
+        : baseQuery;
+      const [row] = await queryWithDefault
         .where(
           and(
             eq(connectionGrants.companyId, input.companyId),
@@ -336,6 +349,9 @@ export async function prepareManagedAiRuntime(
           ),
         )
         .for("share", { of: companySecrets });
+      if (checkResponsibleDefault && row && row.defaultGrantId !== selection.grant.id) {
+        throw unprocessable("The selected default changed. Retry this execution.");
+      }
       if (!row || row.status !== "active") return undefined;
       const currentRef = row.refs.find((ref) => ref.configPath === "ai.credential");
       if (currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
@@ -344,7 +360,25 @@ export async function prepareManagedAiRuntime(
       return { epoch: row.epoch, version: row.version };
     };
     const { value, freshness } = await (async () => {
-      if (noAuth) return { value: "", freshness: undefined };
+      if (noAuth) {
+        if (checkResponsibleDefault) {
+          const [currentDefault] = await db
+            .select({ grantId: aiProviderDefaults.grantId })
+            .from(aiProviderDefaults)
+            .where(
+              and(
+                eq(aiProviderDefaults.companyId, input.companyId),
+                eq(aiProviderDefaults.userId, input.responsibleUserId!),
+                eq(aiProviderDefaults.provider, input.binding.provider),
+              ),
+            )
+            .limit(1);
+          if (currentDefault?.grantId !== selection.grant.id) {
+            throw unprocessable("The selected default changed. Retry this execution.");
+          }
+        }
+        return { value: "", freshness: undefined };
+      }
       // Recovering a rotated quota token can advance the secret version during
       // the first read. Re-read the saved credential, retaining the epoch guard
       // against a concurrent reconnect or explicit rotation.

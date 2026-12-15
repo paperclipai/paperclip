@@ -168,11 +168,76 @@ describe("prepareManagedAiRuntime query efficiency and safety", () => {
           .where(eq(companySecrets.id, secretId));
       });
       await lockAcquired;
-      setTimeout(() => releaseWriter(), 25);
       return credential;
     });
     const factorySpy = vi.spyOn(aiConnectionsModule, "aiConnectionService").mockReturnValue(realService);
     const cwd = path.join(home, "rotation-project");
+    await mkdir(cwd, { recursive: true });
+
+    let prepareSettled = false;
+    const db3 = createDb(database.connectionString);
+    try {
+      const preparePromise = prepareManagedAiRuntime(db, {
+        companyId,
+        agentId,
+        responsibleUserId: userId,
+        adapterType: "codex_local",
+        binding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+        config: { cwd, model: "gpt-5.4" },
+      });
+      preparePromise.then(
+        () => { prepareSettled = true; },
+        () => { prepareSettled = true; },
+      );
+
+      await lockAcquired;
+      await vi.waitFor(async () => {
+        const blocked = await db3.execute(sql`
+          select pid from pg_stat_activity
+          where wait_event_type = 'Lock'
+            and query ilike '%for share of "company_secrets"%'
+        `);
+        expect(blocked.length).toBeGreaterThan(0);
+      }, { timeout: 5_000, interval: 10 });
+      expect(prepareSettled).toBe(false);
+
+      releaseWriter();
+      await expect(preparePromise).rejects.toMatchObject({
+        status: 422,
+        message: "The AI credential changed during preparation; retry this execution",
+      });
+      await writerDone;
+    } finally {
+      releaseWriter();
+      factorySpy.mockRestore();
+      await (db3 as unknown as { $client?: { end?: () => Promise<void> } }).$client?.end?.();
+    }
+  });
+
+  it("rejects with 422 when the responsible user switches their default account during preparation", async () => {
+    const realService = aiConnectionService(db);
+    const second = await realService.save(
+      companyId,
+      userId,
+      {
+        provider: "openai",
+        method: "api_key",
+        ownership: "personal",
+        name: "Second OpenAI Key",
+        apiKey: "sk-second-fixture-value",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-second-fixture-value",
+    );
+    const originalSelect = realService.select.bind(realService);
+    vi.spyOn(realService, "select").mockImplementation(async (selectInput) => {
+      const selected = await originalSelect(selectInput);
+      await realService.setDefault(companyId, userId, second.grantId);
+      return selected;
+    });
+    const factorySpy = vi.spyOn(aiConnectionsModule, "aiConnectionService").mockReturnValue(realService);
+    const cwd = path.join(home, "default-switch-project");
     await mkdir(cwd, { recursive: true });
 
     try {
@@ -187,11 +252,11 @@ describe("prepareManagedAiRuntime query efficiency and safety", () => {
         }),
       ).rejects.toMatchObject({
         status: 422,
-        message: "The AI credential changed during preparation; retry this execution",
+        message: "The selected default changed. Retry this execution.",
       });
-      await writerDone;
     } finally {
       factorySpy.mockRestore();
+      await realService.setDefault(companyId, userId, accountGrantId);
     }
   });
 
