@@ -2686,7 +2686,7 @@ function StandardConnectionSetupFlow({
       && nextMethod?.grantKinds
       && !nextMethod.grantKinds.includes(grantKind)
     ) {
-      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId), entry.slug));
+      setGrantKind(defaultGrantKindFor(nextMethod, Boolean(requestedAgentId), entry?.slug));
     }
     setCredentials({});
     setCuratedOAuthClientId("");
