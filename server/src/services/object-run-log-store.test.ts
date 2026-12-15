@@ -682,4 +682,56 @@ describe("S3 run log store", () => {
     expect(shrankWhileBusy).toBe(true);
     expect(objectJournalUploadActivity()).toEqual({ active: 0, waiting: 0 });
   });
+  it("skips initial head read and duplicate authority check for qualified newRun claims", async () => {
+    const m = memory();
+    const getObjectSpy = vi.spyOn(m.provider, "getObject");
+    const putConditionalSpy = vi.spyOn(m.provider, "putObjectConditional");
+    const assertWriterAuthority = vi.fn(async () => undefined);
+    const store = createObjectRunLogStore({
+      provider: m.provider,
+      keyPrefix: "logs",
+      assertWriterAuthority,
+    });
+
+    const warmup = await store.begin({ ...input, runId: "warmup-run", newRun: true });
+    await store.finalize(warmup, { computeDigest: false });
+
+    getObjectSpy.mockClear();
+    putConditionalSpy.mockClear();
+    assertWriterAuthority.mockClear();
+
+    const fresh = await store.begin({ ...input, runId: "fresh-run", newRun: true });
+    expect(fresh).toMatchObject({
+      store: "s3_segments",
+      initialBytes: 0,
+      initialSequence: 0,
+      initialSourceCursor: 0,
+      initialSourcePrefixVerified: false,
+    });
+    expect(getObjectSpy).toHaveBeenCalledTimes(0);
+    expect(assertWriterAuthority).toHaveBeenCalledTimes(1);
+    expect(putConditionalSpy).toHaveBeenCalledTimes(1);
+    expect(putConditionalSpy.mock.calls[0]?.[0]).toMatchObject({ ifNoneMatch: "*" });
+    await store.finalize(fresh, { computeDigest: false });
+  });
+  it("recovers existing head atomically if newRun is passed for an already-started log", async () => {
+    const m = memory();
+    const assertWriterAuthority = vi.fn(async () => undefined);
+    const store = createObjectRunLogStore({
+      provider: m.provider,
+      keyPrefix: "logs",
+      assertWriterAuthority,
+    });
+
+    const first = await store.begin({ ...input, runId: "raced-run", newRun: true });
+    const appendedBytes = await store.append(first, event(1));
+    expect(appendedBytes).toBeGreaterThan(0);
+
+    const recovered = await store.begin({ ...input, runId: "raced-run", newRun: true });
+    expect(recovered.initialBytes).toBe(appendedBytes);
+    expect(recovered.initialSequence).toBe(1);
+    const content = (await store.read(recovered)).content;
+    expect(content).toContain("再開");
+    await store.finalize(recovered, { computeDigest: false });
+  });
 });
