@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
+import { connectionGrants, toolConnections, toolMcpGatewayTokens, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import {
   CACHE_INVALIDATION_PEER_TOPIC,
@@ -813,6 +813,84 @@ describe("cross-peer assigned MCP tool cache invalidation", () => {
     });
     expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
     expect(broadcasted).toHaveLength(3);
+  });
+
+  it("ignores lastUsedAt timestamp-only updates during discovery while still invalidating on token revocation", async () => {
+    const company = `co-last-used-${randomUUID()}`;
+    const broadcasted: PeerCacheInvalidationEnvelope[] = [];
+    attachCacheInvalidationPeerTransport({
+      localBootId: "boot-web-discovery",
+      broadcast: (envelope) => {
+        broadcasted.push(envelope);
+      },
+    });
+
+    const mockDb = {
+      insert: (_table: unknown) => ({
+        values: (_row: unknown) => ({
+          then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+            Promise.resolve().then(onFulfilled, onRejected),
+        }),
+      }),
+      update: (_table: unknown) => ({
+        set: (_values: unknown) => ({
+          then: (onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) =>
+            Promise.resolve().then(onFulfilled, onRejected),
+        }),
+      }),
+      transaction: (callback: (tx: unknown) => Promise<unknown>) => {
+        const tx = {
+          update: (_table: unknown) => ({
+            set: (_values: unknown) => Promise.resolve(),
+          }),
+          rollback: () => {},
+        };
+        return callback(tx);
+      },
+    };
+
+    // Simulate real listToolsForNamedGateway updating toolMcpGatewayTokens.lastUsedAt during discovery.
+    const gateway = {
+      listToolsForNamedGateway: async () => {
+        await mockDb.update(toolMcpGatewayTokens).set({ lastUsedAt: new Date(), updatedAt: new Date() });
+        return makeDescriptors("discovery", 2);
+      },
+    } as unknown as ToolGatewayService;
+    registerAssignedMcpGateway(mockDb as unknown as Db, gateway);
+
+    // Ephemeral token mint insert must not broadcast or invalidate.
+    await mockDb.insert(toolMcpGatewayTokens).values({ companyId: company });
+    expect(broadcasted).toHaveLength(0);
+
+    // Discovery's lastUsedAt write must NOT fence its own catalog out of shared/retained caches
+    // and must NOT broadcast an invalidation to peers!
+    const first = await createAssignedMcpTools({ gateway, gatewayPublicId: "gw-disc", bearerToken: "t", companyId: company, agentId: "agent-1" });
+    expect(assignedCatalogCacheStats().entries).toBe(1);
+    expect(broadcasted).toHaveLength(0);
+    first.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+
+    // Sequential run reuses the warm retained catalog even while updating lastUsedAt again.
+    const second = await createAssignedMcpTools({ gateway, gatewayPublicId: "gw-disc", bearerToken: "t", companyId: company, agentId: "agent-1" });
+    expect(second.definitions()[0]!.inputSchema).toBe(first.definitions()[0]!.inputSchema);
+    expect(broadcasted).toHaveLength(0);
+    second.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+
+    // Transactional lastUsedAt update on connectionGrants must also be ignored.
+    await mockDb.transaction(async (tx) => {
+      await (tx as { update: (t: unknown) => { set: (v: unknown) => Promise<void> } })
+        .update(connectionGrants)
+        .set({ lastUsedAt: new Date(), updatedAt: new Date() });
+    });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+    expect(broadcasted).toHaveLength(0);
+
+    // Actual token revocation (revokedAt) MUST still invalidate and broadcast!
+    await mockDb.update(toolMcpGatewayTokens).set({ revokedAt: new Date(), updatedAt: new Date() });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
+    expect(broadcasted).toHaveLength(1);
+    expect(broadcasted[0]).toMatchObject({ scope: "assigned_mcp_tools" });
   });
 
   it("caps agentIds and gatewayPublicIds metadata at ASSIGNED_CATALOG_MAX_SCOPE_IDS and falls back fail-closed", async () => {

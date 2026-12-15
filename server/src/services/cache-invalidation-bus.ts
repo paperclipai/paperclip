@@ -538,6 +538,11 @@ export function installDrizzleTableSettlementHooks(
   options: {
     watchedTables: ReadonlySet<unknown>;
     hookedDbs: WeakSet<object>;
+    shouldIgnoreMutation?: (input: {
+      method: "insert" | "update" | "delete";
+      table: unknown;
+      payload?: unknown;
+    }) => boolean;
     onSettled: (hint: { companyId?: string }) => void;
   },
 ): void {
@@ -547,7 +552,7 @@ export function installDrizzleTableSettlementHooks(
   options.hookedDbs.add(db);
 
   const target = db as DrizzleMutationHooksTarget;
-  const { watchedTables, onSettled } = options;
+  const { watchedTables, shouldIgnoreMutation, onSettled } = options;
 
   for (const method of ["insert", "update", "delete"] as const) {
     const orig = target[method];
@@ -563,6 +568,7 @@ export function installDrizzleTableSettlementHooks(
             return builder;
           }
           if (method === "delete") {
+            if (shouldIgnoreMutation?.({ method, table })) return builder;
             hookDrizzleThenableOnce(builder, () => onSettled({}));
             return builder;
           }
@@ -577,16 +583,20 @@ export function installDrizzleTableSettlementHooks(
               configurable: true,
               writable: true,
               value(this: unknown, ...args: unknown[]) {
-                const companyId =
-                  method === "insert" ? extractUniformCompanyId(args[0]) : undefined;
+                const payload = args[0];
                 const next = origChain.apply(this, args);
+                if (shouldIgnoreMutation?.({ method, table, payload })) {
+                  return next;
+                }
+                const companyId =
+                  method === "insert" ? extractUniformCompanyId(payload) : undefined;
                 hookDrizzleThenableOnce(next, () =>
                   onSettled(companyId ? { companyId } : {}),
                 );
                 return next;
               },
             });
-          } else {
+          } else if (!shouldIgnoreMutation?.({ method, table })) {
             hookDrizzleThenableOnce(builder, () => onSettled({}));
           }
           return builder;
@@ -618,8 +628,35 @@ export function installDrizzleTableSettlementHooks(
                   configurable: true,
                   writable: true,
                   value(table: unknown, ...args: unknown[]) {
-                    if (watchedTables.has(table)) touched = true;
-                    return boundTxMethod(table, ...args);
+                    const builder = boundTxMethod(table, ...args);
+                    if (!watchedTables.has(table)) return builder;
+                    if (!shouldIgnoreMutation || method === "delete") {
+                      if (!shouldIgnoreMutation?.({ method, table })) touched = true;
+                      return builder;
+                    }
+                    const chainMethod = method === "insert" ? "values" : "set";
+                    if (builder && typeof builder === "object") {
+                      const builderTarget = builder as Record<
+                        string,
+                        ((...chainArgs: unknown[]) => unknown) | undefined
+                      >;
+                      const origChain = builderTarget[chainMethod];
+                      if (typeof origChain === "function") {
+                        Object.defineProperty(builderTarget, chainMethod, {
+                          configurable: true,
+                          writable: true,
+                          value(this: unknown, ...chainArgs: unknown[]) {
+                            if (!shouldIgnoreMutation({ method, table, payload: chainArgs[0] })) {
+                              touched = true;
+                            }
+                            return origChain.apply(this, chainArgs);
+                          },
+                        });
+                        return builder;
+                      }
+                    }
+                    if (!shouldIgnoreMutation({ method, table })) touched = true;
+                    return builder;
                   },
                 });
               } catch {

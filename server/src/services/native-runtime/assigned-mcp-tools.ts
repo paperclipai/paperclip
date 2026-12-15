@@ -63,12 +63,21 @@ const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
   toolConnectionInstalls, toolCatalogEntries, toolProfiles, toolProfileEntries, toolProfileBindings,
   toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
 ]);
+const TIMESTAMP_ONLY_UPDATE_COLUMNS = new Set(["lastUsedAt", "updatedAt"]);
+
+function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
+  if (input.method === "insert" && input.table === toolMcpGatewayTokens) return true;
+  if (input.method !== "update" || !input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
+  const keys = Object.keys(input.payload as Record<string, unknown>);
+  return keys.length > 0 && keys.every((key) => TIMESTAMP_ONLY_UPDATE_COLUMNS.has(key));
+}
 
 export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService): void {
   assignedMcpGateways.set(db, gateway);
   installDrizzleTableSettlementHooks(db, {
     watchedTables: ASSIGNED_MCP_TOOL_MUTATION_TABLES,
     hookedDbs: hookedAssignedMcpDbs,
+    shouldIgnoreMutation: shouldIgnoreAssignedMcpMutation,
     onSettled: (hint) => invalidateAssignedMcpToolsCache(hint.companyId ? { companyId: hint.companyId } : undefined),
   });
 }
