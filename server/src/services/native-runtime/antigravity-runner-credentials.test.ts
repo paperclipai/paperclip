@@ -567,4 +567,49 @@ describe("Antigravity managed Runner credentials", () => {
     await expect(reconcileRetainedGoogleCleanup(scope)).resolves.toBeUndefined();
     expect(runtimeStore.remove).toHaveBeenCalledOnce();
   });
+  it("keeps one close owner across warm follow-up re-binds so turn 2 saves the final rotation without turn 1 deleting it", async () => {
+    const managedHome1 = await home(), managedHome2 = await home(), runtimeHome = await home();
+    const order: string[] = [];
+    const close = vi.fn(async () => { order.push("close"); });
+    const remove1 = vi.fn(async () => { order.push("remove1"); });
+    const remove2 = vi.fn(async () => { order.push("remove2"); });
+    const saveTurn1 = vi.fn(async () => { order.push("saveTurn1"); });
+    const saveTurn2 = vi.fn(async () => { order.push("saveTurn2"); });
+    const scope = { companyId: "company-warm-rebind", accountKey: "grant-warm-rebind" };
+
+    // Turn 1 binds the warm session.
+    const session = bindAntigravityCredentialTurn({ close } as unknown as NativeSession, {
+      managedHome: managedHome1,
+      runtimeHome,
+      credential: credential("fixture-gen-1"),
+      runtimeStore: { read: vi.fn(async () => credential("fixture-gen-1")), remove: remove1 },
+      saveRotation: saveTurn1,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+    await completeManagedNativeCredentialTurn(session);
+    expect(order).toEqual([]);
+
+    // Turn 2 re-binds the same warm session after advancing the saved hash through liveWriteback.
+    bindAntigravityCredentialTurn(session, {
+      managedHome: managedHome2,
+      runtimeHome,
+      credential: credential("fixture-gen-2"),
+      runtimeStore: { read: vi.fn(async () => credential("fixture-gen-3")), remove: remove2 },
+      saveRotation: saveTurn2,
+      cleanupScope: scope,
+      deferHandoffToClose: true,
+    });
+    await completeManagedNativeCredentialTurn(session);
+    expect(order).toEqual([]);
+
+    // Closing the warm session runs ONLY turn 2's saveRotation and remove, never turn 1's stale wrapper.
+    await session.close({ reason: "warm idle expiry" });
+    expect(order).toEqual(["close", "saveTurn2", "remove2"]);
+    expect(close).toHaveBeenCalledOnce();
+    expect(saveTurn1).not.toHaveBeenCalled();
+    expect(remove1).not.toHaveBeenCalled();
+    expect(saveTurn2).toHaveBeenCalledOnce();
+    expect(remove2).toHaveBeenCalledOnce();
+  });
 });
