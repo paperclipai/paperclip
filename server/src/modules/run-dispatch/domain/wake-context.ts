@@ -1,4 +1,4 @@
-import { canJoin, originOf } from "@paperclipai/db/work-origin";
+import { canJoin, originOf } from "@paperclipai/shared/work-origin";
 // Shared wake-reason and retry-reason constants, and the pure classifiers
 // that read them off a run's context snapshot. `heartbeat.ts` and this
 // module's own Postgres adapter both decide on the same context snapshot
