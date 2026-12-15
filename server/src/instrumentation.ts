@@ -503,6 +503,7 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
     const exporter = withUrlScrubbingExporter((protocol === "grpc"
       ? new OTLPTraceExporter({ url: endpoint })
       : new OTLPTraceExporter()) as Parameters<typeof withUrlScrubbingExporter>[0]) as never;
+    const instanceHost = tracingInstanceHost(process.env);
     const sdk = new NodeSDK({
       // This integration exports traces only. NodeSDK otherwise creates
       // default OTLP metric/log exporters even when none were configured.
@@ -516,8 +517,7 @@ async function bootstrapOtel(endpoint: string): Promise<void> {
         spanProcessors: [
           {
             onStart(span: { setAttribute(name: string, value: string): unknown }) {
-              const host = tracingInstanceHost(process.env);
-              if (host) span.setAttribute("paperclip.instance.host", host);
+              if (instanceHost) span.setAttribute("paperclip.instance.host", instanceHost);
             },
             onEnd() {},
             async forceFlush() {},
