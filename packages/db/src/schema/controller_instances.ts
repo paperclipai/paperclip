@@ -27,7 +27,7 @@ export const controllerInstances = pgTable(
     dispatchingAt: timestamp("dispatching_at", { withTimezone: true }),
     /** While in the future, an older boot that is still serving leaves new run starts to this boot. */
     dispatchLeaseExpiresAt: timestamp("dispatch_lease_expires_at", { withTimezone: true }),
-    /** Validated internal peer IPC origin (e.g. http://127.0.0.1:4101 or http://worker-2.railway.internal:4101). */
+    /** Validated internal peer IPC origin (e.g. http://127.0.0.1:4101 or a configured internal origin). */
     internalUrl: text("internal_url"),
     /** Runtime process role for multi-process topologies ('all' | 'web' | 'worker'). */
     processRole: text("process_role").$type<"all" | "web" | "worker">(),

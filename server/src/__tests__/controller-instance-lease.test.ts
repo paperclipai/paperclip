@@ -548,7 +548,7 @@ suite("controller instance lease: a replaced container's records are provable", 
   it("persists validated peer metadata (internal_url, process_role, cohort_id) on insert and conflict update, rejecting SSRF URLs", async () => {
     vi.stubEnv("PAPERCLIP_PEER_IPC_URL", "http://127.0.0.1:4101/");
     vi.stubEnv("PAPERCLIP_PROCESS_ROLE", "worker");
-    vi.stubEnv("RAILWAY_DEPLOYMENT_ID", "dep-cohort-42");
+    vi.stubEnv("PAPERCLIP_CONTROLLER_COHORT_ID", "cohort-42");
 
     await startHere();
     const [inserted] = await db
@@ -562,11 +562,12 @@ suite("controller instance lease: a replaced container's records are provable", 
     expect(inserted).toEqual({
       internalUrl: "http://127.0.0.1:4101",
       processRole: "worker",
-      cohortId: "dep-cohort-42",
+      cohortId: "cohort-42",
     });
 
     // Updating metadata on a subsequent renewal updates the row via ON CONFLICT DO UPDATE.
-    vi.stubEnv("PAPERCLIP_PEER_IPC_URL", "http://worker-2.railway.internal:4102");
+    vi.stubEnv("PAPERCLIP_PEER_IPC_ALLOWED_HOST_SUFFIXES", ".mesh.internal");
+    vi.stubEnv("PAPERCLIP_PEER_IPC_URL", "http://worker-2.mesh.internal:4102");
     vi.stubEnv("PAPERCLIP_CONTROLLER_COHORT_ID", "cohort-override");
     currentControllerProcessStamp();
     await tickControllerInstanceLease();
@@ -579,7 +580,7 @@ suite("controller instance lease: a replaced container's records are provable", 
       .from(controllerInstances)
       .where(eq(controllerInstances.bootId, currentControllerBootId()));
     expect(updated).toEqual({
-      internalUrl: "http://worker-2.railway.internal:4102",
+      internalUrl: "http://worker-2.mesh.internal:4102",
       processRole: "worker",
       cohortId: "cohort-override",
     });

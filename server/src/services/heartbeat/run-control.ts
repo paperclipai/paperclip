@@ -636,6 +636,7 @@ export async function steerRunViaPeer(
     peerIpc?: PeerIpcService;
     localBootId?: string;
     steerNative?: typeof steerNativeSession;
+    remoteOnly?: boolean;
   },
 ): Promise<{ delivered: boolean; routedToPeer: boolean; turnId?: string; reason?: string }> {
   const [run] = await db
@@ -680,6 +681,10 @@ export async function steerRunViaPeer(
       ...(sent.result?.steeredTurnId ? { turnId: sent.result.steeredTurnId } : {}),
       ...(sent.result?.ignoredReason ? { reason: sent.result.ignoredReason } : {}),
     };
+  }
+
+  if (input.remoteOnly) {
+    return { delivered: false, routedToPeer: false, reason: "local_owner" };
   }
 
   const steerNative = input.steerNative ?? steerNativeSession;
@@ -1923,9 +1928,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
     // Established legacy processes must still be stopped if the database is
-    // unavailable. Only native, remote-peer-owned, or not-yet-dispatched
-    // preparation needs this additional durable fence before its cancellation path.
-    if (!committedBudgetCancellation && (options.expectedStatus || options.budgetEnforcement || (!options.cancellationRequestId && (run.runtimeMode === "native" || Boolean(remoteOwnerBootId) || (!run.runtimeModeResolvedAt && !running && !control))))) {
+    // unavailable. Only native, remote-peer-owned (when cancellation state is
+    // not yet persisted), or not-yet-dispatched preparation needs this
+    // additional durable fence before its cancellation path.
+    const needsRemoteCancellationFence = Boolean(remoteOwnerBootId) && !hasPersistedCancellationState(run);
+    if (!committedBudgetCancellation && (options.expectedStatus || options.budgetEnforcement || needsRemoteCancellationFence || (!options.cancellationRequestId && (run.runtimeMode === "native" || (!run.runtimeModeResolvedAt && !running && !control))))) {
       const fence = async (tx: Db) => {
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
         const [fenced] = await tx.update(heartbeatRuns).set({
@@ -1952,6 +1959,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         return options.expectedStatus ? null : getRun(runId);
       }
       run = fenced;
+      if (!remoteOwnerBootId && run.status === "running" && !running && !control && peerIpcEnabled) {
+        try {
+          const ownerBootId = await resolveRunControllerBootId(db, run);
+          if (ownerBootId && ownerBootId !== localBootId) {
+            remoteOwnerBootId = ownerBootId;
+          }
+        } catch (err) {
+          logger.warn({ err, runId: run.id }, "failed to resolve remote controller boot id after cancellation fence");
+        }
+      }
       if (options.nativeStopRecovery) {
         cancellation = readRunCancellation(run.resultJson) ?? cancellation;
         reason = cancellation.reason;

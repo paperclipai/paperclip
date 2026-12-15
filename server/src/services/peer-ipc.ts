@@ -13,6 +13,7 @@ export const PEER_IPC_REPLAY_WINDOW_MS = 60_000;
 export const PEER_IPC_DEFAULT_TIMEOUT_MS = 1_500;
 export const PEER_IPC_DEFAULT_MAX_BODY_BYTES = 512 * 1024;
 export const PEER_IPC_PEER_CACHE_TTL_MS = 5_000;
+export const PEER_IPC_PEER_CACHE_MAX = 1_024;
 export const PEER_IPC_NONCE_CACHE_MAX = 10_000;
 
 export const PEER_IPC_HEADERS = {
@@ -98,6 +99,7 @@ export type PeerIpcServiceOptions = {
   maxBodyBytes?: number;
   replayWindowMs?: number;
   peerCacheTtlMs?: number;
+  maxCachedPeers?: number;
   maxNonces?: number;
   now?: () => number;
   fetchImpl?: typeof fetch;
@@ -109,8 +111,8 @@ const TOPIC_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/;
 const NONCE_RE = /^[A-Za-z0-9._-]{16,128}$/;
 const TIMESTAMP_RE = /^\d{10,16}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const RAILWAY_INTERNAL_HOST_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.railway\.internal$/;
+const DNS_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 const HKDF_SALT = "paperclip.peer-ipc.v1";
@@ -221,15 +223,41 @@ function parseExplicitAllowedOrigins(
   return origins;
 }
 
+function parseAllowedHostSuffixes(
+  explicit?: Iterable<string>,
+  env?: NodeJS.ProcessEnv,
+): string[] {
+  const suffixes: string[] = [];
+  const rawList: string[] = [];
+  if (explicit) {
+    for (const entry of explicit) rawList.push(entry);
+  }
+  const fromEnv = env?.PAPERCLIP_PEER_IPC_ALLOWED_HOST_SUFFIXES?.trim();
+  if (fromEnv) {
+    for (const part of fromEnv.split(",")) rawList.push(part);
+  }
+  for (const entry of rawList) {
+    const normalized = entry.trim().toLowerCase();
+    if (!normalized || CONTROL_CHAR_RE.test(normalized) || normalized.endsWith(".")) continue;
+    const suffix = normalized.startsWith(".") ? normalized : `.${normalized}`;
+    const body = suffix.slice(1);
+    if (!body || !DNS_HOST_RE.test(body)) continue;
+    suffixes.push(suffix);
+  }
+  return suffixes;
+}
+
 /**
  * Strictly validates and normalizes a peer IPC internal URL to its origin
  * (`scheme://host[:port]`). Prevents SSRF by rejecting non-http(s) protocols,
  * embedded credentials, paths, query strings, fragments, cloud metadata IPs
- * (e.g. 169.254.169.254), and arbitrary public hosts.
+ * (e.g. 169.254.169.254), and arbitrary public hosts. Deployment-specific
+ * internal DNS suffixes or origins are supplied via `PAPERCLIP_PEER_IPC_ALLOWED_ORIGINS`
+ * or `PAPERCLIP_PEER_IPC_ALLOWED_HOST_SUFFIXES`.
  */
 export function parsePeerInternalUrl(
   raw: string | null | undefined,
-  options: { allowedOrigins?: Iterable<string>; env?: NodeJS.ProcessEnv } = {},
+  options: { allowedOrigins?: Iterable<string>; allowedHostSuffixes?: Iterable<string>; env?: NodeJS.ProcessEnv } = {},
 ): PeerInternalUrlValidationResult {
   if (typeof raw !== "string") return { ok: false, reason: "empty" };
   const trimmed = raw.trim();
@@ -266,7 +294,8 @@ export function parsePeerInternalUrl(
     return { ok: false, reason: "invalid_port" };
   }
 
-  const allowedOrigins = parseExplicitAllowedOrigins(options.allowedOrigins, options.env ?? process.env);
+  const effectiveEnv = options.env ?? process.env;
+  const allowedOrigins = parseExplicitAllowedOrigins(options.allowedOrigins, effectiveEnv);
   if (allowedOrigins.has(parsed.origin)) {
     return { ok: true, url: parsed.origin };
   }
@@ -283,7 +312,13 @@ export function parsePeerInternalUrl(
   if (unbracketed === "localhost") {
     return { ok: true, url: parsed.origin };
   }
-  if (RAILWAY_INTERNAL_HOST_RE.test(unbracketed)) {
+
+  const allowedSuffixes = parseAllowedHostSuffixes(options.allowedHostSuffixes, effectiveEnv);
+  if (
+    allowedSuffixes.length > 0 &&
+    DNS_HOST_RE.test(unbracketed) &&
+    allowedSuffixes.some((suffix) => unbracketed.length > suffix.length && unbracketed.endsWith(suffix))
+  ) {
     return { ok: true, url: parsed.origin };
   }
 
@@ -304,7 +339,7 @@ export function parsePeerInternalUrl(
 
 export function normalizePeerInternalUrl(
   raw: string | null | undefined,
-  options: { allowedOrigins?: Iterable<string>; env?: NodeJS.ProcessEnv } = {},
+  options: { allowedOrigins?: Iterable<string>; allowedHostSuffixes?: Iterable<string>; env?: NodeJS.ProcessEnv } = {},
 ): string | null {
   const result = parsePeerInternalUrl(raw, options);
   return result.ok ? result.url : null;
@@ -325,7 +360,7 @@ export function resolveControllerProcessRole(
 export function resolveControllerCohortId(
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const raw = env.PAPERCLIP_CONTROLLER_COHORT_ID?.trim() || env.RAILWAY_DEPLOYMENT_ID?.trim() || "";
+  const raw = env.PAPERCLIP_CONTROLLER_COHORT_ID?.trim() || "";
   if (!raw || raw.length > 256 || CONTROL_CHAR_RE.test(raw)) return null;
   return raw;
 }
@@ -428,6 +463,13 @@ class BodyTooLargeError extends Error {
 }
 
 async function readBoundedRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<Buffer> {
+  const preCaptured = (req as IncomingMessage & { rawBody?: unknown }).rawBody;
+  if (Buffer.isBuffer(preCaptured)) {
+    if (preCaptured.length > maxBodyBytes) {
+      throw new BodyTooLargeError(maxBodyBytes);
+    }
+    return preCaptured;
+  }
   if (req.readableEnded) {
     throw new Error("body_already_consumed");
   }
@@ -506,6 +548,7 @@ type CachedPeerEntry = {
 };
 
 type CachedPeerList = {
+  localBootId: string;
   peers: PeerInstanceRecord[];
   expiresAt: number;
 };
@@ -568,6 +611,7 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
   const maxBodyBytes = options.maxBodyBytes ?? PEER_IPC_DEFAULT_MAX_BODY_BYTES;
   const replayWindowMs = options.replayWindowMs ?? PEER_IPC_REPLAY_WINDOW_MS;
   const peerCacheTtlMs = options.peerCacheTtlMs ?? PEER_IPC_PEER_CACHE_TTL_MS;
+  const maxCachedPeers = Math.max(1, options.maxCachedPeers ?? PEER_IPC_PEER_CACHE_MAX);
   const maxNonces = options.maxNonces ?? PEER_IPC_NONCE_CACHE_MAX;
   const fetchImpl = options.fetchImpl ?? fetch;
 
@@ -581,7 +625,12 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
     return resolvePeerIpcKey(resolveEnv(), options.secret);
   }
 
-  function recordNonceIfFresh(key: string, currentMs: number): boolean {
+  function isNonceSeen(key: string, currentMs: number): boolean {
+    const existingExpiry = seenNonces.get(key);
+    return existingExpiry !== undefined && existingExpiry > currentMs;
+  }
+
+  function recordNonceIfFresh(key: string, currentMs: number): "accepted" | "replay" | "capacity_exceeded" {
     // Lazily prune expired entries from the head of the insertion-ordered Map.
     for (const [entryKey, expiresAt] of seenNonces) {
       if (expiresAt > currentMs) break;
@@ -589,15 +638,40 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
     }
     const existingExpiry = seenNonces.get(key);
     if (existingExpiry !== undefined && existingExpiry > currentMs) {
-      return false;
+      return "replay";
     }
-    while (seenNonces.size >= maxNonces) {
-      const oldestKey = seenNonces.keys().next().value;
-      if (oldestKey === undefined) break;
-      seenNonces.delete(oldestKey);
+    // Never evict unexpired nonces: fail closed when at capacity so an attacker
+    // or traffic spike cannot force replay protection to forget recent nonces.
+    if (seenNonces.size >= maxNonces) {
+      return "capacity_exceeded";
     }
     seenNonces.set(key, currentMs + replayWindowMs * 2);
-    return true;
+    return "accepted";
+  }
+
+  function setPeerByBootCacheEntry(
+    db: Db,
+    peer: PeerInstanceRecord,
+    currentMs: number,
+    expiresAt: number,
+  ): void {
+    let map = peerByBootCache.get(db);
+    if (!map) {
+      map = new Map();
+      peerByBootCache.set(db, map);
+    }
+    // Lazily prune expired entries from the head of the insertion-ordered Map (0 timers).
+    for (const [entryBootId, entry] of map) {
+      if (entry.expiresAt > currentMs) break;
+      map.delete(entryBootId);
+    }
+    map.delete(peer.bootId);
+    while (map.size >= maxCachedPeers) {
+      const oldestBootId = map.keys().next().value;
+      if (oldestBootId === undefined) break;
+      map.delete(oldestBootId);
+    }
+    map.set(peer.bootId, { peer, expiresAt });
   }
 
   function invalidatePeerCache(db?: Db, bootId?: string): void {
@@ -649,19 +723,14 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       cohortId: row.cohortId ?? null,
     };
 
-    let map = peerByBootCache.get(db);
-    if (!map) {
-      map = new Map();
-      peerByBootCache.set(db, map);
-    }
-    map.set(targetBootId, { peer, expiresAt: currentMs + peerCacheTtlMs });
+    setPeerByBootCacheEntry(db, peer, currentMs, currentMs + peerCacheTtlMs);
     return peer;
   }
 
   async function listLivePeers(db: Db, localBootId: string): Promise<PeerInstanceRecord[]> {
     const currentMs = now();
     const cached = peerListCache.get(db);
-    if (cached && cached.expiresAt > currentMs) {
+    if (cached && cached.localBootId === localBootId && cached.expiresAt > currentMs) {
       return cached.peers;
     }
 
@@ -691,15 +760,10 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
         cohortId: row.cohortId ?? null,
       }));
 
-    peerListCache.set(db, { peers, expiresAt: currentMs + peerCacheTtlMs });
-    let byBoot = peerByBootCache.get(db);
-    if (!byBoot) {
-      byBoot = new Map();
-      peerByBootCache.set(db, byBoot);
-    }
     const expiresAt = currentMs + peerCacheTtlMs;
+    peerListCache.set(db, { localBootId, peers, expiresAt });
     for (const peer of peers) {
-      byBoot.set(peer.bootId, { peer, expiresAt });
+      setPeerByBootCacheEntry(db, peer, currentMs, expiresAt);
     }
     return peers;
   }
@@ -944,6 +1008,27 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       return;
     }
 
+    // Verify header signature BEFORE reading up to maxBodyBytes of request body
+    // so unauthenticated callers cannot force body buffering or SHA-256 work.
+    const canonical = buildCanonicalSigningInput({
+      timestamp,
+      nonce,
+      originBootId,
+      topic,
+      bodySha256: bodySha256Header,
+    });
+    const expectedSignature = computeSignature(key, canonical);
+    if (!timingSafeHexEqual(expectedSignature, signatureHeader)) {
+      sendJsonResponse(res, 401, { ok: false, error: "invalid_signature" });
+      return;
+    }
+
+    const nonceKey = `${originBootId}:${nonce}`;
+    if (isNonceSeen(nonceKey, currentMs)) {
+      sendJsonResponse(res, 401, { ok: false, error: "replay_detected" });
+      return;
+    }
+
     let rawBody: Buffer;
     try {
       rawBody = await readBoundedRawBody(req, maxBodyBytes);
@@ -962,24 +1047,16 @@ export function createPeerIpcService(options: PeerIpcServiceOptions = {}): PeerI
       return;
     }
 
-    const canonical = buildCanonicalSigningInput({
-      timestamp,
-      nonce,
-      originBootId,
-      topic,
-      bodySha256: actualBodySha256,
-    });
-    const expectedSignature = computeSignature(key, canonical);
-    if (!timingSafeHexEqual(expectedSignature, signatureHeader)) {
-      sendJsonResponse(res, 401, { ok: false, error: "invalid_signature" });
+    // Record nonce ONLY after both signature and body digest verification succeed
+    // so unauthenticated or tampered requests cannot pollute the nonce table.
+    // Fail closed with 429 if the nonce cache is full of unexpired entries.
+    const nonceResult = recordNonceIfFresh(nonceKey, currentMs);
+    if (nonceResult === "replay") {
+      sendJsonResponse(res, 401, { ok: false, error: "replay_detected" });
       return;
     }
-
-    // Record nonce ONLY after signature verification succeeds so unauthenticated
-    // callers cannot pollute or evict the bounded nonce table.
-    const nonceKey = `${originBootId}:${nonce}`;
-    if (!recordNonceIfFresh(nonceKey, currentMs)) {
-      sendJsonResponse(res, 401, { ok: false, error: "replay_detected" });
+    if (nonceResult === "capacity_exceeded") {
+      sendJsonResponse(res, 429, { ok: false, error: "nonce_cache_full" });
       return;
     }
 

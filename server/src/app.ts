@@ -111,6 +111,7 @@ import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "./services/cloud-trial-inference.js";
+import { createPeerIpcRouter } from "./services/peer-ipc.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
@@ -585,6 +586,10 @@ export async function createApp(
   // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
   const posthogProxy = resolvePostHogProxyMount(process.env);
   if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
+  // Authenticated internal peer-to-peer mesh endpoint. Mounted before
+  // express.json() so HMAC signatures are verified before reading raw bytes,
+  // and fails closed (503) whenever peer IPC signing is unconfigured.
+  app.use(createPeerIpcRouter());
 
   app.use(
     COMPANY_IMPORT_API_PATH,
