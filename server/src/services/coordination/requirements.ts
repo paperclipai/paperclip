@@ -47,13 +47,13 @@ import {
   validateCelPropertyKeysForDatabaseInTx,
   validateRequirementPropertyKeysInTx,
 } from "./canonical-record.js";
-import { flushCoordinationUnblocksAfterRecordTx } from "./index.js";
 import {
   assertResponsibilityCoordinationAccessInTx,
   filterReadableDatabaseIdsInTx,
   filterReadableResponsibilityIdsInTx,
 } from "./responsibility-access.js";
 import {
+  flushCoordinationUnblocksAfterRecordTx,
   reconcileDependentsForEntityInTx,
   refreshActiveAttachedRecordRequirementsInTx,
   refreshRecordRequirementCacheInTx,

@@ -429,6 +429,24 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }
     const scope = await readScope(req, row.companyId);
     const actsFor = req.actor.type === "agent" ? await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId) : null;
+    if (
+      req.actor.type === "agent" &&
+      !actsFor &&
+      !(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")
+    ) {
+      const ownsProposal =
+        row.status === "proposed" &&
+        Boolean(
+          req.actor.agentId &&
+            (row.proposedByAgentId === req.actor.agentId || row.runByAgentId === req.actor.agentId),
+        ) &&
+        agentMayReportFor(req, row.ownerUserId);
+      if (!ownsProposal) {
+        throw forbidden(
+          `Only the person who owns this responsibility can change it, and this agent's run does not act for such a person. ${AGENT_PERSON_RULE}.`,
+        );
+      }
+    }
     const { areaTitle, ...patch } = req.body as typeof req.body & { areaTitle?: string };
     if (areaTitle && patch.areaId !== undefined) throw unprocessable("Send areaId or areaTitle, not both");
     const { responsibility: updated, activatedArea, newArea } = await inChange(req, res, {
@@ -530,8 +548,8 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     await assertResponsibilitiesEnabled();
     const row = await loadForWrite(req, res);
     if (!row) return;
-    await assertAgentMayFileUnder(req, row);
-    const actsFor = req.actor.type === "agent" ? await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId) : null;
+    await assertWriter(req, row);
+    const actsFor = req.actor.type === "agent" ? row.ownerUserId : null;
     const removed = await inChange(req, res, { companyId: row.companyId, ownerUserIds: actsFor ? [row.ownerUserId] : [] },
       ({ svc: scoped }) => scoped.unlink(row, req.params.linkId as string));
     if (!removed) {
@@ -655,7 +673,9 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     if (dbItems.length > 0) {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
       for (const dbItem of dbItems) {
-        const detached = await detachDatabaseFromResponsibility(db, row.id, dbItem.id, coordActor);
+        const detached = await detachDatabaseFromResponsibility(db, row.id, dbItem.id, coordActor, {
+          directedByUserId: row.ownerUserId,
+        });
         if (detached) {
           await logMutation(req, row.companyId, "responsibility.database_unlinked", row.id, {
             databaseId: dbItem.id,

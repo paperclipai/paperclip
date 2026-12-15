@@ -37,7 +37,7 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
-import { assertBatchKeysAcyclic, assertResolvedIssueGraphAcyclicInTx } from "./index.js";
+import { assertBatchKeysAcyclic, assertResolvedIssueGraphAcyclicInTx } from "./canonical-record.js";
 import {
   assertCoordinatedTaskItemAuthorizedInTx,
   assertResponsibilityCoordinationAccessInTx,

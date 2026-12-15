@@ -258,14 +258,17 @@ export async function putResponsibilityStandards(
 }> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const { responsibility } = await assertResponsibilityCoordinationAccessInTx({
-      tx,
-      responsibilityId,
-      actor,
-      action: "edit",
-    });
+    let responsibility: typeof responsibilities.$inferSelect;
 
     if (actor?.actorType === "agent") {
+      const [respRow] = await tx
+        .select()
+        .from(responsibilities)
+        .where(eq(responsibilities.id, responsibilityId))
+        .limit(1);
+      if (!respRow) throw notFound("Responsibility not found");
+      responsibility = respRow;
+
       const directedUserId = options?.directedByUserId ?? null;
       if (directedUserId) {
         const personActor = await resolveBoardUserRecordActor(tx, responsibility.companyId, directedUserId);
@@ -306,6 +309,14 @@ export async function putResponsibilityStandards(
           );
         }
       }
+    } else {
+      const checked = await assertResponsibilityCoordinationAccessInTx({
+        tx,
+        responsibilityId,
+        actor,
+        action: "edit",
+      });
+      responsibility = checked.responsibility;
     }
 
     const now = new Date();
@@ -435,10 +446,7 @@ export async function putResponsibilityPermissions(
     }>;
   },
   actor?: RecordServiceActor,
-): Promise<{
-  accessMode: ResponsibilityAccessMode;
-  permissions: ResponsibilityPermissionDto[];
-}> {
+): Promise<{ accessMode: ResponsibilityAccessMode; permissions: ResponsibilityPermissionDto[] }> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const { responsibility, permRows } = await assertResponsibilityCoordinationAccessInTx({
@@ -447,14 +455,10 @@ export async function putResponsibilityPermissions(
       actor,
       action: "manage",
     });
-
     const now = new Date();
     await tx
       .update(responsibilities)
-      .set({
-        accessMode: input.accessMode,
-        updatedAt: now,
-      })
+      .set({ accessMode: input.accessMode, updatedAt: now })
       .where(eq(responsibilities.id, responsibility.id));
 
     let effectiveRows: ResponsibilityPermissionRow[] = permRows;
@@ -467,26 +471,25 @@ export async function putResponsibilityPermissions(
             eq(responsibilityPermissions.responsibilityId, responsibility.id),
           ),
         );
-
-      effectiveRows = [];
-      if (input.permissions.length > 0) {
-        effectiveRows = await tx
-          .insert(responsibilityPermissions)
-          .values(
-            input.permissions.map((p) => ({
-              companyId: responsibility.companyId,
-              responsibilityId: responsibility.id,
-              principalType: p.principalType,
-              principalId: p.principalId,
-              canRead: p.canRead,
-              canEdit: p.canEdit,
-              canManage: p.canManage,
-              createdAt: now,
-              updatedAt: now,
-            })),
-          )
-          .returning();
-      }
+      effectiveRows =
+        input.permissions.length > 0
+          ? await tx
+              .insert(responsibilityPermissions)
+              .values(
+                input.permissions.map((p) => ({
+                  companyId: responsibility.companyId,
+                  responsibilityId: responsibility.id,
+                  principalType: p.principalType,
+                  principalId: p.principalId,
+                  canRead: p.canRead,
+                  canEdit: p.canEdit,
+                  canManage: p.canManage,
+                  createdAt: now,
+                  updatedAt: now,
+                })),
+              )
+              .returning()
+          : [];
     }
 
     return {
@@ -523,14 +526,10 @@ export async function attachDatabaseToResponsibility(
     });
     const database = await resolveDatabaseOrThrow(tx, responsibility.companyId, dbRef);
     await assertDatabasePermission(tx, database, actor, "read");
-
     const [maxPos] = await tx
-      .select({
-        max: sql<number>`coalesce(max(${responsibilityDatabaseLinks.position}), -1)::int`,
-      })
+      .select({ max: sql<number>`coalesce(max(${responsibilityDatabaseLinks.position}), -1)::int` })
       .from(responsibilityDatabaseLinks)
       .where(eq(responsibilityDatabaseLinks.responsibilityId, responsibility.id));
-
     const [inserted] = await tx
       .insert(responsibilityDatabaseLinks)
       .values({
@@ -542,10 +541,7 @@ export async function attachDatabaseToResponsibility(
         createdByAgentId: actor?.agentId ?? null,
       })
       .onConflictDoNothing({
-        target: [
-          responsibilityDatabaseLinks.responsibilityId,
-          responsibilityDatabaseLinks.databaseId,
-        ],
+        target: [responsibilityDatabaseLinks.responsibilityId, responsibilityDatabaseLinks.databaseId],
       })
       .returning();
 
@@ -562,19 +558,49 @@ export async function detachDatabaseFromResponsibility(
   responsibilityId: string,
   dbRef: string,
   actor?: RecordServiceActor,
+  options?: { directedByUserId?: string | null },
 ): Promise<boolean> {
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
-    const { responsibility } = await assertResponsibilityCoordinationAccessInTx({
-      tx,
-      responsibilityId,
-      actor,
-      action: "edit",
-    });
+    let responsibility: typeof responsibilities.$inferSelect;
+    if (actor?.actorType === "agent") {
+      const [respRow] = await tx
+        .select()
+        .from(responsibilities)
+        .where(eq(responsibilities.id, responsibilityId))
+        .limit(1);
+      if (!respRow) throw notFound("Responsibility not found");
+      if (!options?.directedByUserId) {
+        throw forbidden("Undirected agent runs cannot unlink databases from a responsibility");
+      }
+      const personActor = await resolveBoardUserRecordActor(
+        tx,
+        respRow.companyId,
+        options.directedByUserId,
+      );
+      await assertResponsibilityCoordinationAccessInTx({
+        tx,
+        responsibilityId,
+        companyId: respRow.companyId,
+        actor: personActor,
+        action: "edit",
+      });
+      responsibility = respRow;
+    } else {
+      const checked = await assertResponsibilityCoordinationAccessInTx({
+        tx,
+        responsibilityId,
+        actor,
+        action: "edit",
+      });
+      responsibility = checked.responsibility;
+    }
     const database = await resolveDatabaseOrThrow(tx, responsibility.companyId, dbRef, {
       includeArchived: true,
     });
-    await assertDatabasePermission(tx, database, actor, "read");
+    if (actor?.actorType !== "agent") {
+      await assertDatabasePermission(tx, database, actor, "read");
+    }
 
     const removed = await tx
       .delete(responsibilityDatabaseLinks)

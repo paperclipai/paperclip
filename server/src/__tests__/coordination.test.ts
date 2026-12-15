@@ -28,6 +28,7 @@ import { approvalService } from "../services/approvals.js";
 import {
   coordinationDeadlinesService,
   loadResponsibilityStandardsForIssueInTx,
+  putResponsibilityStandards,
   readIdleCoordinationSchedule,
   reconcileDependentsForEntityInTx,
   RoutineBatchRunFailedError,
@@ -2703,16 +2704,17 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       dispatchRoutineBatch: async ({ idempotencyKey, payload }) => {
         seenIdempotencyKeys.push(idempotencyKey);
         attemptNum += 1;
-        if (attemptNum === 1) {
-          // Transient error without a confirmed failed routine_runs row -> must preserve idempotencyKey!
+        if (attemptNum <= 2) {
+          // Repeated transient errors without a confirmed failed routine_runs row -> must preserve idempotencyKey AND escalate backoff!
           throw new Error("Transient database blip before run confirmation");
         }
-        if (attemptNum === 2) {
+        if (attemptNum === 3) {
           // Confirmed failed routine run -> must rotate idempotencyKey on next retry!
           throw new RoutineBatchRunFailedError("Routine event-trigger batch run failed");
         }
         const ev0 = (payload.events as Array<Record<string, unknown>>)[0];
         expect(ev0?._retry).toBeUndefined();
+        expect(ev0?._attempt).toBeUndefined();
         expect(ev0?._seq).toBeUndefined();
       },
     });
@@ -2721,36 +2723,43 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       coordinationDependencyEdges: edgesTable,
       recordRequirements: rrTable,
       records: recordsTable,
+      responsibilities: responsibilitiesTable,
       responsibilityLinks: respLinksTable,
       routineEventTriggers: triggersTable,
       routineTriggerEventBuffer: bufferTable,
     } = await import("@paperclipai/db");
 
-    const firstTick = await retryDeadlines.tickDeadlines(new Date(Date.now() + 1_000));
+    const t0 = new Date(Date.now() + 1_000);
+    const firstTick = await retryDeadlines.tickDeadlines(t0);
     expect(firstTick.flushedTriggers).toBe(0);
-    const [afterTransientTrigger] = await db
-      .select()
-      .from(triggersTable)
-      .where(eq(triggersTable.id, validTriggerId));
-    expect(afterTransientTrigger?.nextFlushAt).not.toBeNull();
+    const [afterTransient1] = await db.select().from(triggersTable).where(eq(triggersTable.id, validTriggerId));
+    const backoff1Ms = (afterTransient1!.nextFlushAt?.getTime() ?? 0) - t0.getTime();
+    expect(backoff1Ms).toBe(5_000);
 
-    const secondTick = await retryDeadlines.tickDeadlines(
-      new Date((afterTransientTrigger!.nextFlushAt?.getTime() ?? Date.now()) + 1_000),
-    );
+    const t1 = new Date((afterTransient1!.nextFlushAt?.getTime() ?? Date.now()) + 100);
+    const secondTick = await retryDeadlines.tickDeadlines(t1);
     expect(secondTick.flushedTriggers).toBe(0);
-    // Transient failure kept the exact same idempotencyKey!
+    // Transient failure kept the exact same idempotencyKey AND doubled backoff to 10s!
     expect(seenIdempotencyKeys[1]).toBe(seenIdempotencyKeys[0]);
+    const [afterTransient2] = await db.select().from(triggersTable).where(eq(triggersTable.id, validTriggerId));
+    const backoff2Ms = (afterTransient2!.nextFlushAt?.getTime() ?? 0) - t1.getTime();
+    expect(backoff2Ms).toBe(10_000);
+
+    const t2 = new Date((afterTransient2!.nextFlushAt?.getTime() ?? Date.now()) + 100);
+    const thirdTick = await retryDeadlines.tickDeadlines(t2);
+    expect(thirdTick.flushedTriggers).toBe(0);
+    expect(seenIdempotencyKeys[2]).toBe(seenIdempotencyKeys[0]);
 
     const [afterConfirmedFailTrigger] = await db
       .select()
       .from(triggersTable)
       .where(eq(triggersTable.id, validTriggerId));
-    const thirdTick = await retryDeadlines.tickDeadlines(
+    const fourthTick = await retryDeadlines.tickDeadlines(
       new Date((afterConfirmedFailTrigger!.nextFlushAt?.getTime() ?? Date.now()) + 1_000),
     );
-    expect(thirdTick.flushedTriggers).toBe(1);
+    expect(fourthTick.flushedTriggers).toBe(1);
     // Confirmed failed run rotated to a fresh idempotencyKey!
-    expect(seenIdempotencyKeys[2]).not.toBe(seenIdempotencyKeys[1]);
+    expect(seenIdempotencyKeys[3]).not.toBe(seenIdempotencyKeys[2]);
     const [afterRetryTrigger] = await db
       .select()
       .from(triggersTable)
@@ -2951,5 +2960,54 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(
       memberOverview.body.requirements.find((r: { id: string }) => r.id === secretReqId),
     ).toBeUndefined();
+
+    // 8. Owner-directed agent can update Standards on a restricted responsibility without explicit agent grant,
+    // while undirected agents cannot edit/dismiss another owner's proposed responsibility or delete links/databases
+    const directedRestrictedRes = await putResponsibilityStandards(
+      db,
+      restrictedRespId,
+      "# Owner-Directed Executive Standards v2",
+      {
+        actorType: "agent",
+        actorId: writerAgentId,
+        userId: null,
+        agentId: writerAgentId,
+        isInstanceAdmin: false,
+        isLocalImplicit: false,
+      },
+      { directedByUserId: ownerUserId },
+    );
+    expect(directedRestrictedRes.revisionNumber).toBe(2);
+
+    const [ownerProposed] = await db
+      .insert(responsibilitiesTable)
+      .values({
+        companyId,
+        ownerUserId,
+        title: "Owner Proposed Responsibility",
+        status: "proposed",
+        source: "onboarding",
+        proposedByAgentId: reviewerAgentId,
+      })
+      .returning();
+    await request(app)
+      .patch(`/api/responsibilities/${ownerProposed!.id}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ status: "dismissed" })
+      .expect(403);
+
+    const openTaskLink = await request(app)
+      .post(`/api/responsibilities/${openRespId}/links`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: fanoutTask.id })
+      .expect(201);
+    await request(app)
+      .delete(`/api/responsibilities/${openRespId}/links/${openTaskLink.body.link.id}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .expect(403);
+    await request(app)
+      .delete(`/api/responsibilities/${openRespId}/databases/${openDbId}`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .expect(403);
   });
 });

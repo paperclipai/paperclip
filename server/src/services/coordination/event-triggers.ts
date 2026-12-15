@@ -279,13 +279,7 @@ export async function deleteRoutineEventTrigger(
 ): Promise<boolean> {
   const deleted = await db
     .delete(routineEventTriggers)
-    .where(
-      and(
-        eq(routineEventTriggers.companyId, companyId),
-        eq(routineEventTriggers.routineId, routineId),
-        eq(routineEventTriggers.id, triggerId),
-      ),
-    )
+    .where(and(eq(routineEventTriggers.companyId, companyId), eq(routineEventTriggers.routineId, routineId), eq(routineEventTriggers.id, triggerId)))
     .returning({ id: routineEventTriggers.id });
   return deleted.length > 0;
 }
@@ -300,14 +294,8 @@ async function enqueueTriggerBufferEventInTx(params: {
   now: Date;
 }): Promise<void> {
   const { tx, companyId, trigger, recordId, eventType, payload, now } = params;
-
-  // Serialize enqueue with flush ticks on the trigger row so a concurrent flush cannot clear nextFlushAt over new rows
   const [lockedTrigger] = await tx
-    .select({
-      id: routineEventTriggers.id,
-      nextFlushAt: routineEventTriggers.nextFlushAt,
-      batchWindowSeconds: routineEventTriggers.batchWindowSeconds,
-    })
+    .select({ id: routineEventTriggers.id, nextFlushAt: routineEventTriggers.nextFlushAt, batchWindowSeconds: routineEventTriggers.batchWindowSeconds })
     .from(routineEventTriggers)
     .where(eq(routineEventTriggers.id, trigger.id))
     .for("update")
@@ -822,8 +810,12 @@ export function coordinationDeadlinesService(
           const raw = p?._retry;
           return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
         };
+        const readBufferAttempt = (p: Record<string, unknown> | null | undefined): number => {
+          const raw = p?._attempt;
+          return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+        };
 
-        // Deterministic idempotency key derived from every claimed row ID, _seq version, and _retry attempt
+        // Deterministic idempotency key derived from every claimed row ID, _seq version, and confirmed failed-run _retry count
         const batchVersionDigest = createHash("sha256")
           .update(
             claimed
@@ -833,6 +825,47 @@ export function coordinationDeadlinesService(
           .digest("hex")
           .slice(0, 32);
         const stableIdempotencyKey = `coord-trigger:${trigger.id}:${batchVersionDigest}`;
+
+        const recordFailedAttemptWithBackoff = async (rotateIdempotencyKey: boolean) => {
+          await db.transaction(async (rawTx) => {
+            const tx = rawTx as unknown as DbOrTx;
+            await tx
+              .select({ id: routineEventTriggers.id })
+              .from(routineEventTriggers)
+              .where(eq(routineEventTriggers.id, trigger.id))
+              .for("update")
+              .limit(1);
+
+            let maxAttempt = 1;
+            for (const row of claimed) {
+              const seq = readBufferSeq(row.payload);
+              const nextAttempt = readBufferAttempt(row.payload) + 1;
+              if (nextAttempt > maxAttempt) maxAttempt = nextAttempt;
+              const nextRetry = rotateIdempotencyKey
+                ? readBufferRetry(row.payload) + 1
+                : readBufferRetry(row.payload);
+              await tx
+                .update(routineTriggerEventBuffer)
+                .set({
+                  payload: sql`${routineTriggerEventBuffer.payload} || jsonb_build_object('_attempt', ${nextAttempt}::int, '_retry', ${nextRetry}::int)`,
+                })
+                .where(
+                  and(
+                    eq(routineTriggerEventBuffer.id, row.id),
+                    sql`COALESCE((${routineTriggerEventBuffer.payload}->>'_seq')::int, 1) = ${seq}`,
+                  ),
+                );
+            }
+
+            const retryBackoffMs = Math.min(300_000, 5_000 * 2 ** Math.min(maxAttempt - 1, 6));
+            const retryFlushAt = new Date(now.getTime() + retryBackoffMs);
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, trigger.companyId);
+            await tx
+              .update(routineEventTriggers)
+              .set({ nextFlushAt: retryFlushAt, updatedAt: now })
+              .where(eq(routineEventTriggers.id, trigger.id));
+          });
+        };
 
         let dispatchSucceeded = false;
         try {
@@ -849,7 +882,12 @@ export function coordinationDeadlinesService(
               databasePath: dbPath,
               eventCount: claimed.length,
               events: claimed.map((e) => {
-                const { _seq: _ignoredSeq, _retry: _ignoredRetry, ...cleanPayload } = e.payload;
+                const {
+                  _seq: _ignoredSeq,
+                  _retry: _ignoredRetry,
+                  _attempt: _ignoredAttempt,
+                  ...cleanPayload
+                } = e.payload;
                 return {
                   recordId: e.recordId,
                   eventType: e.eventType,
@@ -881,44 +919,7 @@ export function coordinationDeadlinesService(
               .limit(1);
             confirmedFailedRun = savedRun?.status === "failed";
           }
-          await db.transaction(async (rawTx) => {
-            const tx = rawTx as unknown as DbOrTx;
-            await tx
-              .select({ id: routineEventTriggers.id })
-              .from(routineEventTriggers)
-              .where(eq(routineEventTriggers.id, trigger.id))
-              .for("update")
-              .limit(1);
-
-            let maxRetryCount = 1;
-            for (const row of claimed) {
-              const curRetry = readBufferRetry(row.payload);
-              const nextRetry = confirmedFailedRun ? curRetry + 1 : Math.max(1, curRetry);
-              if (nextRetry > maxRetryCount) maxRetryCount = nextRetry;
-              if (confirmedFailedRun) {
-                const seq = readBufferSeq(row.payload);
-                await tx
-                  .update(routineTriggerEventBuffer)
-                  .set({
-                    payload: sql`jsonb_set(${routineTriggerEventBuffer.payload}, '{_retry}', to_jsonb(${nextRetry}::int), true)`,
-                  })
-                  .where(
-                    and(
-                      eq(routineTriggerEventBuffer.id, row.id),
-                      sql`COALESCE((${routineTriggerEventBuffer.payload}->>'_seq')::int, 1) = ${seq}`,
-                    ),
-                  );
-              }
-            }
-
-            const retryBackoffMs = Math.min(300_000, 5_000 * 2 ** Math.min(maxRetryCount - 1, 6));
-            const retryFlushAt = new Date(now.getTime() + retryBackoffMs);
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, trigger.companyId);
-            await tx
-              .update(routineEventTriggers)
-              .set({ nextFlushAt: retryFlushAt, updatedAt: now })
-              .where(eq(routineEventTriggers.id, trigger.id));
-          });
+          await recordFailedAttemptWithBackoff(confirmedFailedRun);
         }
 
         if (!dispatchSucceeded) continue;
@@ -983,6 +984,7 @@ export function coordinationDeadlinesService(
             { err: ackErr, routineId: trigger.routineId, triggerId: trigger.id },
             "failed to acknowledge dispatched routine event trigger batch; keeping idempotency key unchanged for retry",
           );
+          await recordFailedAttemptWithBackoff(false).catch(() => undefined);
         }
       }
 

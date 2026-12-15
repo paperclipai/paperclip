@@ -521,11 +521,21 @@ export function coordinationRoutes(
     const companyId = await resolveResponsibilityCompanyId(id);
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
+    const directedPerson =
+      req.actor.type === "agent" ? await agentPersonInCompany(db, req, companyId) : null;
+    const authorizingUserId =
+      req.actor.type === "agent" ? (req.actor.authorizingUserId ?? null) : null;
     const removed = await detachDatabaseFromResponsibility(
       db,
       id,
       req.params.databaseId as string,
       actor,
+      {
+        directedByUserId:
+          directedPerson && (!authorizingUserId || authorizingUserId === directedPerson.userId)
+            ? directedPerson.userId
+            : null,
+      },
     );
     if (removed) {
       await logCoordActivity(

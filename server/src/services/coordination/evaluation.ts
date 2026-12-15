@@ -41,6 +41,7 @@ import {
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 import {
   CollectionLimitExceededError,
+  computeTopologicalSccs,
   createSubjectDatabaseScopeGuard,
   isApprovedSnapshotStale,
   loadCanonicalRecordViewInTx,
@@ -48,10 +49,7 @@ import {
   loadOneHopRelationsInTx,
 } from "./canonical-record.js";
 import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
-import { computeTopologicalSccs, wakeTasksUnblockedByRequirements } from "./index.js";
 import { assertResponsibilityCoordinationAccessInTx } from "./responsibility-access.js";
-
-export { wakeTasksUnblockedByRequirements };
 
 export interface RecordRequirementBlockerSummary {
   recordRequirementId: string;
@@ -452,20 +450,14 @@ export async function refreshRecordRequirementCacheInTx(params: {
     subjectView: params.subjectView,
     now,
   });
-
   if (evaluated.nextEvalAt !== null) {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
   }
 
-  const isResolved =
-    evaluated.outcome === "met" ||
-    evaluated.outcome === "waived" ||
-    evaluated.outcome === "not_applicable";
+  const isResolved = ["met", "waived", "not_applicable"].includes(evaluated.outcome);
   const nextResolvedAt = isResolved
     ? (recordRequirement.resolvedAt ?? now)
-    : recordRequirement.overrideOutcome
-      ? recordRequirement.resolvedAt
-      : null;
+    : recordRequirement.overrideOutcome ? recordRequirement.resolvedAt : null;
 
   const [updatedRow] = await tx
     .update(recordRequirements)
@@ -479,27 +471,20 @@ export async function refreshRecordRequirementCacheInTx(params: {
       resolvedAt: nextResolvedAt,
       updatedAt: now,
     })
-    .where(
-      and(
-        eq(recordRequirements.companyId, companyId),
-        eq(recordRequirements.id, recordRequirement.id),
-      ),
-    )
+    .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, recordRequirement.id)))
     .returning();
 
-  // Rising-edge stale review event: fire review_event 'stale' triggers when an approved review becomes stale
   if (!wasStale && evaluated.isStaleReview) {
-    const loaded =
-      params.subjectView
-        ? await tx
-            .select({ databaseId: records.databaseId })
-            .from(records)
-            .where(and(eq(records.companyId, companyId), eq(records.id, recordRequirement.recordId)))
-            .limit(1)
-            .then((rows) => (rows[0] ? { databaseId: rows[0].databaseId, view: params.subjectView! } : null))
-        : await loadCanonicalRecordViewInTx(tx, companyId, recordRequirement.recordId).then((res) =>
-            res ? { databaseId: res.row.databaseId, view: res.view } : null,
-          );
+    const loaded = params.subjectView
+      ? await tx
+          .select({ databaseId: records.databaseId })
+          .from(records)
+          .where(and(eq(records.companyId, companyId), eq(records.id, recordRequirement.recordId)))
+          .limit(1)
+          .then((rows) => (rows[0] ? { databaseId: rows[0].databaseId, view: params.subjectView! } : null))
+      : await loadCanonicalRecordViewInTx(tx, companyId, recordRequirement.recordId).then((res) =>
+          res ? { databaseId: res.row.databaseId, view: res.view } : null,
+        );
     if (loaded) {
       await bufferMatchingReviewEventTriggersInTx({
         tx,
@@ -516,11 +501,7 @@ export async function refreshRecordRequirementCacheInTx(params: {
     }
   }
 
-  return {
-    previousOutcome,
-    evaluated,
-    updatedRow: updatedRow ?? recordRequirement,
-  };
+  return { previousOutcome, evaluated, updatedRow: updatedRow ?? recordRequirement };
 }
 
 export async function assertRecordMutationAllowedByRequirementsInTx(params: {
@@ -533,23 +514,14 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   afterView: CanonicalRecordView;
   activeColumns: Parameters<typeof loadOneHopRelationsInTx>[3];
   now?: Date;
-}): Promise<{
-  newlySatisfiedRecordRequirementIds: string[];
-  changedRecordRequirementIds: string[];
-}> {
+}): Promise<{ newlySatisfiedRecordRequirementIds: string[]; changedRecordRequirementIds: string[] }> {
   const { tx, companyId, recordId, beforeView, afterView, activeColumns } = params;
   const now = params.now ?? new Date();
-
   const attached = await tx
-    .select({
-      rr: recordRequirements,
-      req: requirements,
-    })
+    .select({ rr: recordRequirements, req: requirements })
     .from(recordRequirements)
     .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
-    .where(
-      and(
-        eq(recordRequirements.companyId, companyId),
+    .where(and(eq(recordRequirements.companyId, companyId),
         eq(recordRequirements.recordId, recordId),
       ),
     );
@@ -888,6 +860,72 @@ export async function reconcileDependentsForEntityInTx(params: {
   }
 
   return { newlySatisfiedRecordRequirementIds: newlySatisfied };
+}
+
+export async function wakeTasksUnblockedByRequirements(params: {
+  db: Db;
+  companyId: string;
+  satisfiedRecordRequirementIds: readonly string[];
+  heartbeat?: IssueAssignmentWakeupDeps;
+  checkIssueReady: (issueId: string) => Promise<boolean>;
+}): Promise<string[]> {
+  const { db, companyId, satisfiedRecordRequirementIds, heartbeat, checkIssueReady } = params;
+  if (satisfiedRecordRequirementIds.length === 0) return [];
+  const linkedRows = await db
+    .select({ issueId: issues.id, assigneeAgentId: issues.assigneeAgentId, status: issues.status })
+    .from(issueRequirementLinks)
+    .innerJoin(issues, eq(issues.id, issueRequirementLinks.issueId))
+    .where(
+      and(
+        eq(issueRequirementLinks.companyId, companyId),
+        eq(issueRequirementLinks.role, "blocked_by"),
+        inArray(issueRequirementLinks.recordRequirementId, [...satisfiedRecordRequirementIds]),
+      ),
+    );
+  const uniqueCandidates = new Map<string, { id: string; assigneeAgentId: string | null; status: string }>();
+  for (const row of linkedRows) {
+    if (!["done", "cancelled", "backlog"].includes(row.status)) {
+      uniqueCandidates.set(row.issueId, { id: row.issueId, assigneeAgentId: row.assigneeAgentId, status: row.status });
+    }
+  }
+  const wokenIds: string[] = [];
+  for (const candidate of uniqueCandidates.values()) {
+    if (!(await checkIssueReady(candidate.id))) continue;
+    wokenIds.push(candidate.id);
+    if (heartbeat && candidate.assigneeAgentId) {
+      await queueIssueAssignmentWakeup({
+        heartbeat,
+        issue: candidate,
+        reason: "issue_dependency_resolved",
+        mutation: "coordination.requirement_satisfied",
+        contextSource: "coordination.requirement_unblock",
+        requestedByActorType: "system",
+      });
+    }
+  }
+  return wokenIds;
+}
+
+export async function flushCoordinationUnblocksAfterRecordTx(params: {
+  db: Db;
+  companyId: string;
+  newlySatisfiedRecordRequirementIds: readonly string[];
+  heartbeat?: IssueAssignmentWakeupDeps;
+  checkIssueReady?: (issueId: string) => Promise<boolean>;
+}): Promise<void> {
+  if (params.newlySatisfiedRecordRequirementIds.length === 0) return;
+  const heartbeat = params.heartbeat ?? (await import("../heartbeat.js")).heartbeatService(params.db);
+  const issuesSvc = params.checkIssueReady ? null : (await import("../issues.js")).issueService(params.db);
+  const checkIssueReady =
+    params.checkIssueReady ??
+    (async (issueId: string) => (await issuesSvc!.getDependencyReadiness(issueId)).isDependencyReady);
+  await wakeTasksUnblockedByRequirements({
+    db: params.db,
+    companyId: params.companyId,
+    satisfiedRecordRequirementIds: params.newlySatisfiedRecordRequirementIds,
+    heartbeat,
+    checkIssueReady,
+  });
 }
 
 export async function refreshActiveAttachedRecordRequirementsInTx(

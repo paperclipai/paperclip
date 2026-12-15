@@ -5,6 +5,7 @@ import {
   companyMemberships,
   documents,
   instanceUserRoles,
+  issueRelations,
   issues,
   recordColumns,
   recordDatabasePermissions,
@@ -25,6 +26,7 @@ import {
   type CanonicalRecordView,
   type CoordinationCollectionSource,
   type CoordinationPredicate,
+  type CreateCoordinatedTasksInput,
   type RecordFilterClause,
   type RequirementReviewConfig,
 } from "@paperclipai/shared";
@@ -95,31 +97,20 @@ export function normalizeValuesToCanonicalProps(
 export function buildCanonicalRecordViewFromParts(params: {
   recordRow: Pick<
     CompanyRecordRow,
-    | "id"
-    | "databaseId"
-    | "recordKey"
-    | "title"
-    | "values"
-    | "generation"
-    | "createdAt"
-    | "updatedAt"
+    "id" | "databaseId" | "recordKey" | "title" | "values" | "generation" | "createdAt" | "updatedAt"
   >;
   databasePath: string;
   activeColumns: readonly RecordColumnRow[];
-  documentMeta?: {
-    latestBody: string;
-    latestRevisionNumber: number;
-  } | null;
+  documentMeta?: { latestBody: string; latestRevisionNumber: number } | null;
 }): CanonicalRecordView {
   const body = params.documentMeta?.latestBody ?? "";
-  const trimmedLen = body.trim().length;
   return {
     id: params.recordRow.id,
     databaseId: params.recordRow.databaseId,
     databasePath: params.databasePath,
     recordKey: params.recordRow.recordKey ?? null,
     title: params.recordRow.title,
-    hasBody: trimmedLen > 0,
+    hasBody: body.trim().length > 0,
     bodyRevision: params.documentMeta?.latestRevisionNumber ?? 0,
     bodyLength: body.length,
     generation: params.recordRow.generation,
@@ -136,10 +127,7 @@ export async function loadCanonicalRecordViewsBatchInTx(
   options: { includeArchived?: boolean } = {},
 ): Promise<Map<string, { view: CanonicalRecordView; row: CompanyRecordRow; activeColumns: RecordColumnRow[] }>> {
   const uniqueIds = [...new Set(recordIds.filter(Boolean))];
-  const out = new Map<
-    string,
-    { view: CanonicalRecordView; row: CompanyRecordRow; activeColumns: RecordColumnRow[] }
-  >();
+  const out = new Map<string, { view: CanonicalRecordView; row: CompanyRecordRow; activeColumns: RecordColumnRow[] }>();
   if (uniqueIds.length === 0) return out;
 
   const whereClauses = [
@@ -147,11 +135,7 @@ export async function loadCanonicalRecordViewsBatchInTx(
     inArray(records.id, uniqueIds),
     ...(options.includeArchived ? [] : [isNull(records.archivedAt)]),
   ];
-
-  const rows = await tx
-    .select()
-    .from(records)
-    .where(and(...whereClauses));
+  const rows = await tx.select().from(records).where(and(...whereClauses));
   if (rows.length === 0) return out;
 
   const dbIds = [...new Set(rows.map((r) => r.databaseId))];
@@ -165,13 +149,7 @@ export async function loadCanonicalRecordViewsBatchInTx(
     tx
       .select()
       .from(recordColumns)
-      .where(
-        and(
-          eq(recordColumns.companyId, companyId),
-          inArray(recordColumns.databaseId, dbIds),
-          isNull(recordColumns.archivedAt),
-        ),
-      )
+      .where(and(eq(recordColumns.companyId, companyId), inArray(recordColumns.databaseId, dbIds), isNull(recordColumns.archivedAt)))
       .orderBy(asc(recordColumns.position)),
     docIds.length > 0
       ? tx
@@ -249,25 +227,13 @@ export async function loadOneHopRelationsInTx(
           .select({ targetId: recordRelations.toRecordId })
           .from(recordRelations)
           .innerJoin(records, and(eq(records.id, recordRelations.toRecordId), isNull(records.archivedAt)))
-          .where(
-            and(
-              eq(recordRelations.companyId, companyId),
-              eq(recordRelations.canonicalColumnId, canonicalColumnId),
-              eq(recordRelations.fromRecordId, sourceRecordId),
-            ),
-          )
+          .where(and(eq(recordRelations.companyId, companyId), eq(recordRelations.canonicalColumnId, canonicalColumnId), eq(recordRelations.fromRecordId, sourceRecordId)))
           .orderBy(asc(recordRelations.fromPosition), asc(recordRelations.createdAt))
       : await tx
           .select({ targetId: recordRelations.fromRecordId })
           .from(recordRelations)
           .innerJoin(records, and(eq(records.id, recordRelations.fromRecordId), isNull(records.archivedAt)))
-          .where(
-            and(
-              eq(recordRelations.companyId, companyId),
-              eq(recordRelations.canonicalColumnId, canonicalColumnId),
-              eq(recordRelations.toRecordId, sourceRecordId),
-            ),
-          )
+          .where(and(eq(recordRelations.companyId, companyId), eq(recordRelations.canonicalColumnId, canonicalColumnId), eq(recordRelations.toRecordId, sourceRecordId)))
           .orderBy(asc(recordRelations.toPosition), asc(recordRelations.createdAt));
 
     const ids = linkedRows.map((r) => r.targetId);
@@ -276,19 +242,11 @@ export async function loadOneHopRelationsInTx(
   }
 
   const targetViews = await loadCanonicalRecordViewsBatchInTx(tx, companyId, [...allTargetIds]);
-
   for (const col of relationCols) {
     const ids = targetIdsByColKey.get(col.key) ?? [];
-    const views = ids
-      .map((id) => targetViews.get(id)?.view)
-      .filter((v): v is CanonicalRecordView => Boolean(v));
-    if ((col.config?.cardinality ?? "many") === "one") {
-      result[col.key] = views[0] ?? null;
-    } else {
-      result[col.key] = views;
-    }
+    const views = ids.map((id) => targetViews.get(id)?.view).filter((v): v is CanonicalRecordView => Boolean(v));
+    result[col.key] = (col.config?.cardinality ?? "many") === "one" ? (views[0] ?? null) : views;
   }
-
   return result;
 }
 
@@ -296,65 +254,31 @@ function matchesFilterClause(view: CanonicalRecordView, clause: RecordFilterClau
   const fieldKey = clause.field;
   if (!fieldKey) return true;
   const actual =
-    fieldKey === "title"
-      ? view.title
-      : fieldKey === "recordKey"
-        ? view.recordKey
-        : fieldKey === "createdAt"
-          ? view.createdAt
-          : fieldKey === "updatedAt"
-            ? view.updatedAt
-            : view.props[fieldKey];
+    fieldKey === "title" ? view.title
+      : fieldKey === "recordKey" ? view.recordKey
+      : fieldKey === "createdAt" ? view.createdAt
+      : fieldKey === "updatedAt" ? view.updatedAt
+      : view.props[fieldKey];
+  const isEmpty = actual === null || actual === undefined || actual === "" || (Array.isArray(actual) && actual.length === 0);
 
   switch (clause.operator) {
-    case "eq":
-      return actual === clause.value;
-    case "neq":
-      return actual !== clause.value;
-    case "in":
-      return Array.isArray(clause.value) && clause.value.includes(actual);
-    case "not_in":
-      return Array.isArray(clause.value) && !clause.value.includes(actual);
-    case "is_empty":
-      return (
-        actual === null ||
-        actual === undefined ||
-        actual === "" ||
-        (Array.isArray(actual) && actual.length === 0)
-      );
-    case "is_not_empty":
-      return !(
-        actual === null ||
-        actual === undefined ||
-        actual === "" ||
-        (Array.isArray(actual) && actual.length === 0)
-      );
+    case "eq": return actual === clause.value;
+    case "neq": return actual !== clause.value;
+    case "in": return Array.isArray(clause.value) && clause.value.includes(actual);
+    case "not_in": return Array.isArray(clause.value) && !clause.value.includes(actual);
+    case "is_empty": return isEmpty;
+    case "is_not_empty": return !isEmpty;
     case "contains":
-      if (typeof actual === "string" && typeof clause.value === "string") {
-        return actual.toLowerCase().includes(clause.value.toLowerCase());
-      }
-      if (Array.isArray(actual)) {
-        return actual.includes(clause.value);
-      }
-      return false;
+      if (typeof actual === "string" && typeof clause.value === "string") return actual.toLowerCase().includes(clause.value.toLowerCase());
+      return Array.isArray(actual) ? actual.includes(clause.value) : false;
     case "not_contains":
-      if (typeof actual === "string" && typeof clause.value === "string") {
-        return !actual.toLowerCase().includes(clause.value.toLowerCase());
-      }
-      if (Array.isArray(actual)) {
-        return !actual.includes(clause.value);
-      }
-      return true;
-    case "gt":
-      return typeof actual === "number" && typeof clause.value === "number" && actual > clause.value;
-    case "gte":
-      return typeof actual === "number" && typeof clause.value === "number" && actual >= clause.value;
-    case "lt":
-      return typeof actual === "number" && typeof clause.value === "number" && actual < clause.value;
-    case "lte":
-      return typeof actual === "number" && typeof clause.value === "number" && actual <= clause.value;
-    default:
-      return true;
+      if (typeof actual === "string" && typeof clause.value === "string") return !actual.toLowerCase().includes(clause.value.toLowerCase());
+      return Array.isArray(actual) ? !actual.includes(clause.value) : true;
+    case "gt": return typeof actual === "number" && typeof clause.value === "number" && actual > clause.value;
+    case "gte": return typeof actual === "number" && typeof clause.value === "number" && actual >= clause.value;
+    case "lt": return typeof actual === "number" && typeof clause.value === "number" && actual < clause.value;
+    case "lte": return typeof actual === "number" && typeof clause.value === "number" && actual <= clause.value;
+    default: return true;
   }
 }
 
@@ -930,4 +854,126 @@ export function createSubjectDatabaseScopeGuard(params: {
   };
 
   return { canReadDatabase, assertIssueReadableFromSubjectScope };
+}
+
+export function computeTopologicalSccs(
+  activeNodeIds: ReadonlySet<string>,
+  downstreamById: ReadonlyMap<string, ReadonlySet<string>>,
+): string[][] {
+  const indexById = new Map<string, number>();
+  const lowlinkById = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const sccsReverseTopo: string[][] = [];
+  let nextIndex = 0;
+  const strongConnect = (v: string) => {
+    indexById.set(v, nextIndex);
+    lowlinkById.set(v, nextIndex);
+    nextIndex += 1;
+    stack.push(v);
+    onStack.add(v);
+    for (const w of downstreamById.get(v) ?? []) {
+      if (!activeNodeIds.has(w)) continue;
+      if (!indexById.has(w)) {
+        strongConnect(w);
+        lowlinkById.set(v, Math.min(lowlinkById.get(v)!, lowlinkById.get(w)!));
+      } else if (onStack.has(w)) {
+        lowlinkById.set(v, Math.min(lowlinkById.get(v)!, indexById.get(w)!));
+      }
+    }
+    if (lowlinkById.get(v) === indexById.get(v)) {
+      const comp: string[] = [];
+      while (stack.length > 0) {
+        const w = stack.pop()!;
+        onStack.delete(w);
+        comp.push(w);
+        if (w === v) break;
+      }
+      sccsReverseTopo.push(comp);
+    }
+  };
+  for (const id of activeNodeIds) {
+    if (!indexById.has(id)) strongConnect(id);
+  }
+  return sccsReverseTopo.reverse();
+}
+
+export function assertBatchKeysAcyclic(items: CreateCoordinatedTasksInput["tasks"]): void {
+  const keyToDeps = new Map<string, string[]>();
+  for (const item of items) {
+    if (!item.key) continue;
+    if (keyToDeps.has(item.key)) {
+      throw badRequest(`Duplicate task key '${item.key}' in batch`, { code: "duplicate_task_key" });
+    }
+    keyToDeps.set(item.key, item.blockedByKeys ?? []);
+  }
+  for (const item of items) {
+    for (const depKey of item.blockedByKeys ?? []) {
+      if (!keyToDeps.has(depKey)) {
+        throw badRequest(`Unknown blockedByKeys reference '${depKey}'`, { code: "unknown_blocked_by_key" });
+      }
+    }
+  }
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (key: string) => {
+    const cur = state.get(key);
+    if (cur === "done") return;
+    if (cur === "visiting") {
+      throw badRequest(`Dependency cycle detected in batch task keys involving '${key}'`, {
+        code: "dependency_cycle_detected",
+      });
+    }
+    state.set(key, "visiting");
+    for (const dep of keyToDeps.get(key) ?? []) visit(dep);
+    state.set(key, "done");
+  };
+  for (const key of keyToDeps.keys()) visit(key);
+}
+
+export async function assertResolvedIssueGraphAcyclicInTx(
+  tx: DbOrTx,
+  companyId: string,
+  proposedEdges: ReadonlyArray<{ blockerId: string; blockedId: string }>,
+): Promise<void> {
+  if (proposedEdges.length === 0) return;
+  for (const edge of proposedEdges) {
+    if (edge.blockerId === edge.blockedId) {
+      throw badRequest(
+        "Dependency cycle detected across resolved tasks (self-dependency after deduplication)",
+        { code: "dependency_cycle_detected" },
+      );
+    }
+  }
+  const existingEdges = await tx
+    .select({ blockerId: issueRelations.issueId, blockedId: issueRelations.relatedIssueId })
+    .from(issueRelations)
+    .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks")));
+  const blockersByBlocked = new Map<string, Set<string>>();
+  const addEdge = (blockerId: string, blockedId: string) => {
+    let set = blockersByBlocked.get(blockedId);
+    if (!set) {
+      set = new Set<string>();
+      blockersByBlocked.set(blockedId, set);
+    }
+    set.add(blockerId);
+  };
+  for (const e of existingEdges) addEdge(e.blockerId, e.blockedId);
+  for (const e of proposedEdges) addEdge(e.blockerId, e.blockedId);
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (issueId: string) => {
+    const cur = state.get(issueId);
+    if (cur === "done") return;
+    if (cur === "visiting") {
+      throw badRequest("Dependency cycle detected across resolved tasks", { code: "dependency_cycle_detected" });
+    }
+    state.set(issueId, "visiting");
+    for (const blockerId of blockersByBlocked.get(issueId) ?? []) visit(blockerId);
+    state.set(issueId, "done");
+  };
+  const candidateRoots = new Set<string>();
+  for (const e of proposedEdges) {
+    candidateRoots.add(e.blockedId);
+    candidateRoots.add(e.blockerId);
+  }
+  for (const issueId of candidateRoots) visit(issueId);
 }
