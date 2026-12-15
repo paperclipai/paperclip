@@ -155,4 +155,33 @@ describe("restoreWarmRunnerdController fast path", () => {
       "session-1",
     );
   });
+
+  it("re-checks warm owner after restoreDurableHarness when the owner is evicted mid-restore", async () => {
+    let ownerRunId: string | undefined = "run-1";
+    const restoreDurableHarness = vi.fn(async () => {
+      // Simulate the idle warm session owner being evicted while durable harness restore is awaiting I/O.
+      ownerRunId = undefined;
+    });
+    const restoreControllerProjections = vi.fn(async () => true);
+    const restoreRemoteSuspendedCheckpoint = vi.fn(async () => undefined);
+
+    await restoreWarmRunnerdController(
+      {
+        db: fakeDb,
+        execution: makeExecution({ runId: "run-2" }),
+        runnerExecutionTarget: makeSandboxTarget("resumed"),
+      },
+      {
+        restoreDurableHarness,
+        idleWarmOwnerRunId: () => ownerRunId,
+        readDurableIdentity: () => null,
+        restoreControllerProjections,
+        restoreRemoteSuspendedCheckpoint,
+      },
+    );
+
+    expect(restoreDurableHarness).toHaveBeenCalledTimes(1);
+    expect(restoreControllerProjections).toHaveBeenCalledTimes(1);
+    expect(restoreRemoteSuspendedCheckpoint).toHaveBeenCalledTimes(1);
+  });
 });

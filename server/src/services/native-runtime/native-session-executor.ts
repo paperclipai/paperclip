@@ -8462,17 +8462,17 @@ export async function restoreWarmRunnerdController(input: {
   const resolveIdleOwner = deps?.idleWarmOwnerRunId ?? idleWarmNativeSessionOwnerRunId;
   const restoreDurableHarness = deps?.restoreDurableHarness ?? restoreDurableHarnessForExecution;
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
-  const retainedRunId = resolveIdleOwner(input);
+  const preRestoreRetainedRunId = resolveIdleOwner(input);
   const acquisitionOutcome = input.runnerExecutionTarget.transport === "sandbox"
     ? input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome ?? null
     : null;
   // Fast-path an active in-memory warm owner reusing its live sandbox when the
   // durable runnerd identity on disk already matches that owner: failover
   // backups are only consumed for created/replacement sandboxes, and the
-  // checkpoint restore steps below are no-ops once identity.runId === retainedRunId.
-  if (!retiredContinuityBreak && retainedRunId && acquisitionOutcome !== "created" && acquisitionOutcome !== "replacement") {
+  // checkpoint restore steps below are no-ops once identity.runId === preRestoreRetainedRunId.
+  if (!retiredContinuityBreak && preRestoreRetainedRunId && acquisitionOutcome !== "created" && acquisitionOutcome !== "replacement") {
     const existingIdentity = readIdentity(root);
-    if (durableIdentityMatchesSession(existingIdentity, input.execution) && existingIdentity.runId === retainedRunId) {
+    if (durableIdentityMatchesSession(existingIdentity, input.execution) && existingIdentity.runId === preRestoreRetainedRunId) {
       return;
     }
   }
@@ -8481,7 +8481,7 @@ export async function restoreWarmRunnerdController(input: {
   }
   const identity = readIdentity(root);
   const reference = identity ?? readIdentity(root, true);
-  if (!retainedRunId && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
+  if (!resolveIdleOwner(input) && (!reference || !existsSync(nativeSessionCheckpointPath(input.execution)))) {
     if (await (deps?.restoreControllerProjections ?? restoreNativeControllerProjections)(input.db, input.execution, root, {
       allowLocalUnsupportedFallback: reference !== null || retiredContinuityBreak,
     })) {
@@ -8493,6 +8493,7 @@ export async function restoreWarmRunnerdController(input: {
     }
   }
   if (!durableIdentityMatchesSession(reference, input.execution)) return;
+  const retainedRunId = resolveIdleOwner(input);
   let runId = retainedRunId ?? reference.runId;
   let issueId = retainedRunId
     ? warmNativeSessions.get(nativeSessionScopeKey(input.execution))?.issueId ?? input.execution.binding.issueId
