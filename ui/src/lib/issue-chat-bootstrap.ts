@@ -306,9 +306,6 @@ function filterWantedTargets(
   });
 }
 
-const CHAT_BOOTSTRAP_BACKGROUND_FIRST_CHUNK = 3;
-const CHAT_BOOTSTRAP_BACKGROUND_NEXT_CHUNK = 4;
-
 async function executeWantedChunks(
   queryClient: QueryClient,
   companyId: string,
@@ -329,10 +326,7 @@ async function executeWantedChunks(
       });
       if (remaining.length === 0) return;
     }
-    const chunkSize = options.background
-      ? (chunkIndex === 0 ? CHAT_BOOTSTRAP_BACKGROUND_FIRST_CHUNK : CHAT_BOOTSTRAP_BACKGROUND_NEXT_CHUNK)
-      : ISSUE_CHAT_BOOTSTRAP_MAX_IDS;
-    const chunk = remaining.slice(0, chunkSize);
+    const chunk = remaining.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS);
     remaining = remaining.slice(chunk.length);
     chunkIndex += 1;
     if (options.background) rememberBackgroundPreload(queryClient, chunk.flatMap((target) => target.refs), Date.now());

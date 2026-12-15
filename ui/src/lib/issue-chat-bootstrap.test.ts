@@ -466,13 +466,6 @@ describe("safeguards", () => {
     expect(requestedRefs()).toEqual(["ABC-4"]);
   });
 
-  it("chunks background preloads progressively so top visible tasks warm first", async () => {
-    const refs = Array.from({ length: 10 }, (_, index) => `ABC-${index + 1}`);
-    await loadIssueChatBootstraps(client, "company-1", refs, { background: true });
-    expect(chatBootstrap.mock.calls.map((call) => (call[1] as string[]).length)).toEqual([3, 4, 3]);
-    expect(chatBootstrap.mock.calls[0]![1]).toEqual(["ABC-1", "ABC-2", "ABC-3"]);
-  });
-
   it("drops expired answers so they do not stay in memory", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     await loadIssueChatBootstraps(client, "company-1", ["ABC-1"]);
