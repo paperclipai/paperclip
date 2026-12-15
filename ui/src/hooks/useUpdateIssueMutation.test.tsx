@@ -11,9 +11,9 @@ import { createAppQueryClient } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { TaskCancellationProvider } from "@/context/TaskCancellationContext";
 import {
-  cacheConfirmedIssueText,
   isReplayableIssueUpdate,
   mapIssuesInQueryData,
+  startConfirmedIssueTextRead,
   useUpdateIssueMutation,
   type UpdateIssueMutation,
 } from "./useUpdateIssueMutation";
@@ -61,28 +61,62 @@ describe("isReplayableIssueUpdate", () => {
   });
 });
 
-describe("cacheConfirmedIssueText", () => {
+describe("startConfirmedIssueTextRead", () => {
+  const header = [...queryKeys.issues.detail("PAP-1"), "core"];
+  const list = queryKeys.issues.list("company-1");
+  let store: ConnectivityStore;
+  let client: QueryClient;
+
+  beforeEach(() => {
+    store = createConnectivityStore({ probe: async () => ({ reachable: true }), browserOnline: true });
+    client = createAppQueryClient({ connectivity: store });
+    client.setQueryData(header, issue({ title: "Old" }), { updatedAt: 1_000 });
+    client.setQueryData(list, [issue({ title: "Old" })], { updatedAt: 2_000 });
+  });
+
+  afterEach(() => {
+    client.clear();
+    store.dispose();
+  });
+
   it("updates the title in the header, lists and pages without making them look newer", () => {
-    const store = createConnectivityStore({ probe: async () => ({ reachable: true }), browserOnline: true });
-    const client = createAppQueryClient({ connectivity: store });
-    const header = [...queryKeys.issues.detail("PAP-1"), "core"];
-    const list = queryKeys.issues.list("company-1");
     const otherCompanyList = queryKeys.issues.list("company-2");
     const other = issue({ id: "other", identifier: "PAP-2", title: "Other" });
-    client.setQueryData(header, issue({ title: "Old" }), { updatedAt: 1_000 });
     client.setQueryData(list, [issue({ title: "Old" }), other], { updatedAt: 2_000 });
     client.setQueryData(otherCompanyList, [issue({ title: "Old" })]);
     void client.invalidateQueries({ queryKey: list, refetchType: "none" });
 
-    cacheConfirmedIssueText(client, "company-1", issue(), { title: "Confirmed" });
+    startConfirmedIssueTextRead(client, issue(), "title")("Confirmed");
 
     expect(client.getQueryData(header)).toEqual(issue({ title: "Confirmed" }));
     expect(client.getQueryData(list)).toEqual([issue({ title: "Confirmed" }), other]);
     expect(client.getQueryData(otherCompanyList)).toEqual([issue({ title: "Old" })]);
     expect(client.getQueryState(header)).toMatchObject({ dataUpdatedAt: 1_000, isInvalidated: false });
     expect(client.getQueryState(list)).toMatchObject({ dataUpdatedAt: 2_000, isInvalidated: true });
-    client.clear();
-    store.dispose();
+  });
+
+  it("keeps the person's own newer edit made while the read was running", () => {
+    const cacheConfirmedText = startConfirmedIssueTextRead(client, issue(), "title");
+    client.setQueryData(header, issue({ title: "My newer title" }));
+    client.setQueryData(list, [issue({ title: "My newer title" })]);
+
+    cacheConfirmedText("Confirmed");
+
+    expect(client.getQueryData(header)).toMatchObject({ title: "My newer title" });
+    expect(client.getQueryData(list)).toMatchObject([{ title: "My newer title" }]);
+  });
+
+  it("keeps another person's newer title that arrived in one copy and updates the rest", () => {
+    const detail = queryKeys.issues.detail("PAP-1");
+    const cacheConfirmedText = startConfirmedIssueTextRead(client, issue(), "title");
+    client.setQueryData(header, issue({ title: "Their newer title" }));
+    client.setQueryData(detail, issue({ title: "Their newer title" }));
+
+    cacheConfirmedText("Confirmed");
+
+    expect(client.getQueryData(header)).toMatchObject({ title: "Their newer title" });
+    expect(client.getQueryData(detail)).toMatchObject({ title: "Their newer title" });
+    expect(client.getQueryData(list)).toMatchObject([{ title: "Confirmed" }]);
   });
 });
 

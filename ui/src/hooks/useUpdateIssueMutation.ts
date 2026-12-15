@@ -108,21 +108,34 @@ export function applyOptimisticIssueUpdate(
   return rollback;
 }
 
-export function cacheConfirmedIssueText(
+export function startConfirmedIssueTextRead(
   queryClient: QueryClient,
-  companyId: string | null | undefined,
-  confirmed: Pick<Issue, "id" | "identifier">,
-  text: Partial<Pick<Issue, "title" | "description">>,
+  issue: Pick<Issue, "id" | "identifier" | "companyId">,
+  field: "title" | "description",
 ) {
-  const refs = new Set([confirmed.id, confirmed.identifier].filter((ref): ref is string => Boolean(ref)));
-  const prefixes: QueryKey[] = [["issues", "detail"], ...(companyId ? [["issues", companyId]] : [])];
-  for (const query of prefixes.flatMap((queryKey) => queryClient.getQueryCache().findAll({ queryKey }))) {
-    const { data, dataUpdatedAt, isInvalidated } = query.state;
-    const next = mapIssuesInQueryData(data, refs, (issue) => ({ ...issue, ...text }));
-    if (next === data) continue;
-    query.setData(next, { updatedAt: dataUpdatedAt, manual: true });
-    if (isInvalidated) query.invalidate();
-  }
+  const refs = new Set([issue.id, issue.identifier].filter((ref): ref is string => Boolean(ref)));
+  const cachedCopies = () => [["issues", "detail"], ["issues", issue.companyId]]
+    .flatMap((queryKey) => queryClient.getQueryCache().findAll({ queryKey }));
+  const textIn = (data: unknown) => {
+    let text: string | null | undefined;
+    mapIssuesInQueryData(data, refs, (cached) => {
+      text = cached[field];
+      return cached;
+    });
+    return text;
+  };
+  const textAtStart = new Map(cachedCopies().map((query) => [query, textIn(query.state.data)]));
+
+  return (confirmedText: string | null) => {
+    for (const query of cachedCopies()) {
+      const { data, dataUpdatedAt, isInvalidated } = query.state;
+      if (!textAtStart.has(query) || textIn(data) !== textAtStart.get(query)) continue;
+      const next = mapIssuesInQueryData(data, refs, (cached) => ({ ...cached, [field]: confirmedText }));
+      if (next === data) continue;
+      query.setData(next, { updatedAt: dataUpdatedAt, manual: true });
+      if (isInvalidated) query.invalidate();
+    }
+  };
 }
 
 /**

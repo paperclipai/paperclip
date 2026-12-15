@@ -91,7 +91,7 @@ import {
 import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
-import { cacheConfirmedIssueText, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
+import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
 import { describeInteractionResolutionFailure, interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
 import { approvalsApi } from "../api/approvals";
@@ -4710,12 +4710,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const readCurrentIssueText = useCallback(
-    async (id: string, field: "title" | "description") => {
+    async (target: Issue, field: "title" | "description") => {
       const account = bindAccount(queryClient);
-      const current = await issuesApi.getCore(id, { cache: "no-store", fresh: true });
-      if (account.isCurrentAccount()) {
-        cacheConfirmedIssueText(queryClient, current.companyId, current, { [field]: current[field] });
-      }
+      const cacheConfirmedText = startConfirmedIssueTextRead(queryClient, target, field);
+      const current = await issuesApi.getCore(target.id, { cache: "no-store", fresh: true });
+      if (account.isCurrentAccount()) cacheConfirmedText(current[field]);
       return current[field] ?? "";
     },
     [queryClient],
@@ -7826,7 +7825,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             onSave={(title) => updateIssue.mutateAsync({ title })}
             onEditingChange={handleLoadingTitleEditingChange}
             draftKey={`issue:${issue.id}:title`}
-            readCurrentValue={() => readCurrentIssueText(issue.id, "title")}
+            readCurrentValue={() => readCurrentIssueText(issue, "title")}
             as="h2"
             className="text-xl font-semibold leading-normal"
           />
@@ -8043,7 +8042,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               value={issue.title}
               onSave={(title) => updateIssue.mutateAsync({ title })}
               draftKey={`issue:${issue.id}:title`}
-              readCurrentValue={() => readCurrentIssueText(issue.id, "title")}
+              readCurrentValue={() => readCurrentIssueText(issue, "title")}
               as="h2"
               className={cn(
                 "min-w-0 text-balance",
@@ -8486,7 +8485,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           value={issue.title}
           onSave={(title) => updateIssue.mutateAsync({ title })}
           draftKey={`issue:${issue.id}:title`}
-          readCurrentValue={() => readCurrentIssueText(issue.id, "title")}
+          readCurrentValue={() => readCurrentIssueText(issue, "title")}
           as="h2"
           className={
             taskChatShellEnabled
@@ -8517,7 +8516,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             value={issue.description ?? ""}
             onSave={(description) => updateIssue.mutateAsync({ description })}
             draftKey={`issue:${issue.id}:description`}
-            readCurrentValue={() => readCurrentIssueText(issue.id, "description")}
+            readCurrentValue={() => readCurrentIssueText(issue, "description")}
             as="p"
             className="text-sm leading-7 text-foreground"
             placeholder="Add a description..."
