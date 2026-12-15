@@ -16,8 +16,6 @@ export async function inboxStep<T>(code: string, operation: () => Promise<T>): P
 
 export async function openPersonalInbox(context: Pick<JourneyContext, "page" | "api" | "company">, view: "mine" | "unread") {
   const { page, api, company } = context;
-  // Playwright's default five-second assertion timeout is separate from the
-  // campaign's browser action timeout. Allow the same time for readiness.
   const readiness = { timeout: 30_000 };
   await inboxStep(`inbox_${view}_view_unavailable`, async () => {
     await page.goto(`${api.origin}/${company.issuePrefix}/inbox/${view}`, { waitUntil: "domcontentloaded" });

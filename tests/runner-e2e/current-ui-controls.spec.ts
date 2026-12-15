@@ -9,6 +9,7 @@ import type { JourneyContext, JourneyEvidence, TargetSession } from "./product-j
 const id = "11111111-2222-4333-8444-555555555555";
 
 test("Mine waits for tasks when the inbox loads after the default assertion timeout", async ({ page }) => {
+  test.setTimeout(20_000);
   const origin = "https://inbox-controls.test";
   await page.route(`${origin}/QA/inbox/mine`, route => route.fulfill({
     contentType: "text/html; charset=utf-8",
