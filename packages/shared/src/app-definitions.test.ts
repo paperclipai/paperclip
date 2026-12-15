@@ -970,7 +970,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(249);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(282);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -5132,4 +5132,454 @@ it("exposes Short.io in the app store with Allowed read/write defaults and stand
   expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
   expect(app!.agentInstructions?.id).toBe("short-io-default-v1");
   expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Typefully in the app store with Allowed defaults, reviewed MCP tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "typefully");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/typefully.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(13);
+  expect(app!.reviewedTools?.write).toHaveLength(13);
+  expect(app!.reviewedTools?.destructive).toHaveLength(3);
+  expect(app!.agentInstructions?.id).toBe("typefully-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Survicate in the app store with reviewed read-only REST defaults, dark branding, quarantine, and Track D instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "survicate");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/survicate.png");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/survicate-dark.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("survicate-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Vimeo in the app store with Allowed defaults, reviewed MCP tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "vimeo");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/vimeo.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["mcp-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(1);
+  expect(app!.reviewedTools?.destructive).toHaveLength(1);
+  expect(app!.agentInstructions?.id).toBe("vimeo-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Jina AI hosted MCP in the app store with reviewed read tools and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "jina");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/jina.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-api-key",
+    transport: "mcp_remote",
+    auth: "api_key",
+    defaults: { serverUrl: "https://mcp.jina.ai/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(12);
+  expect(app!.agentInstructions?.id).toBe("jina-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Serper in the app store with Allowed defaults, reviewed REST tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "serper");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/serper.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("serper-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes People Data Labs in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "peopledatalabs");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/peopledatalabs.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.peopledatalabs.com/v5" },
+    keyPlacement: { location: "header", name: "X-Api-Key" },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("peopledatalabs-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Prospeo in the app store with Allowed defaults, reviewed REST tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "prospeo");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/prospeo.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("prospeo-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes RocketReach REST API v2 in the app store with reviewed read tools and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "rocket-reach");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/rocket-reach.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.rocketreach.co/api/v2" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.agentInstructions?.id).toBe("rocket-reach-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes TinyURL in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "tinyurl");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/tinyurl.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.tinyurl.com" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(4);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("tinyurl-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Rebrandly in the app store with Allowed defaults, reviewed REST tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "rebrandly");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/rebrandly.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("rebrandly-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Unsplash REST API in the app store with light/dark branding and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "unsplash");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/unsplash.png");
+  expect(app!.branding?.darkLogoUrl).toBe("/brands/apps/unsplash-dark.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.unsplash.com" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.agentInstructions?.id).toBe("unsplash-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes GIPHY in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "giphy");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/giphy.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.giphy.com/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("giphy-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes ScrapingBee in the app store with Allowed defaults, reviewed REST tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "scrapingbee");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/scrapingbee.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("scrapingbee-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Polygon.io in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "polygon-io");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/polygon-io.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://api.polygon.io" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.destructive).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("polygon-io-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Healthchecks.io REST API v3 in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "healthchecks");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/healthchecks.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    defaults: { serverUrl: "https://healthchecks.io/api/v3" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(6);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.agentInstructions?.id).toBe("healthchecks-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes TMDB in the app store with Allowed defaults, reviewed REST tools, and standing instructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "tmdb");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/tmdb.svg");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.agentInstructions?.id).toBe("tmdb-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Abstract API in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "abstractapi");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/abstractapi.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.agentInstructions?.id).toBe("abstractapi-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Microlink in the app store with public & Pro REST methods, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "microlink");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/microlink.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-public", "rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.agentInstructions?.id).toBe("microlink-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Open Library public REST in the app store with Allowed read defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "open-library");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/open-library.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "public-rest",
+    transport: "rest_api",
+    auth: "none",
+    defaults: { serverUrl: "https://openlibrary.org" },
+  });
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.unlisted).toBe("write");
+  expect(app!.reviewedTools?.read).toHaveLength(7);
+  expect(app!.agentInstructions?.id).toBe("open-library-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Activepieces in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "activepieces");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/activepieces.svg");
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]?.transport).toBe("mcp_remote");
+  expect(app!.methods[0]?.auth).toBe("oauth");
+  expect(app!.methods[0]?.oauthClientRegistration).toBe("dcr");
+  expect(app!.agentInstructions?.id).toBe("activepieces-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Baserow in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "baserow");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/baserow.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://api.baserow.io");
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("baserow-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes NocoDB in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "nocodb");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/nocodb.png");
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.reviewedTools?.read).toHaveLength(5);
+  expect(app!.reviewedTools?.write).toHaveLength(3);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("nocodb-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes Brandfetch in the app store with Allowed read defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "brandfetch");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/brandfetch.png");
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toEqual([]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("brandfetch-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes NewsData.io in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "newsdata-io");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/newsdata-io.png");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://newsdata.io");
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("newsdata-io-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes GNews in the app store with reviewed REST API key auth, reviewedTools, and Allowed defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "gnews");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/gnews.png");
+  expect(app!.methods.map((m) => m.key)).toEqual(["rest-api-key"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.reviewedTools?.read).toHaveLength(2);
+  expect(app!.agentInstructions?.id).toBe("gnews-default-v1");
+  expect(app!.agentInstructions?.version).toBe(1);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes IPGeolocation in the app store with Allowed read defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "ipgeolocation");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/ipgeolocation.png");
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toEqual([]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("ipgeolocation-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes ExchangeRate-API in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "exchangerate-api");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/exchangerate-api.svg");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.defaults?.serverUrl).toBe("https://v6.exchangerate-api.com");
+  expect(app!.reviewedTools?.read).toHaveLength(4);
+  expect(app!.reviewedTools?.write).toHaveLength(0);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("exchangerate-api-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes AfterShip in the app store with Allowed read/write defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "aftership");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/aftership.png");
+  expect(app!.methods.length).toBe(1);
+  expect(app!.methods[0]?.transport).toBe("rest_api");
+  expect(app!.methods[0]?.auth).toBe("api_key");
+  expect(app!.reviewedTools?.read).toHaveLength(3);
+  expect(app!.reviewedTools?.write).toHaveLength(2);
+  expect(app!.reviewedTools?.destructive).toEqual(["aftership_delete_tracking"]);
+  expect(app!.reviewedTools?.quarantineNewEntries).toBe(true);
+  expect(app!.agentInstructions?.id).toBe("aftership-default-v1");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+});
+
+it("exposes ScreenshotOne in the app store with Allowed read defaults, reviewedTools, and agentInstructions", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "screenshotone");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/screenshotone.png");
+  expect(app!.methods.map((method) => method.key)).toEqual(["api-key"]);
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
+  expect(app!.reviewedTools).toMatchObject({
+    read: ["screenshotone_get_usage", "screenshotone_take", "screenshotone_extract_md"],
+    write: [],
+    destructive: [],
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.agentInstructions?.id).toBe("screenshotone-default-v1");
 });
