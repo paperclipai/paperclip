@@ -1360,9 +1360,12 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
-    const company = await svc.update(companyId, body, actor, {
-      refuseStatusChangeIfArchived: !needsArchiveRole,
-    });
+    const company = await svc.update(
+      companyId,
+      body,
+      actor,
+      ...(body.status !== undefined && !needsArchiveRole ? [{ refuseStatusChangeIfArchived: true }] : []),
+    );
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;

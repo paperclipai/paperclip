@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
-import { companyLifecycleAccess } from "@/hooks/useCompanyLifecycleAccess";
+import { companyLifecycleAccess, useCompanyLifecycleAccess } from "@/hooks/useCompanyLifecycleAccess";
 import { Companies } from "./Companies";
 
 const getCurrentBoardAccess = vi.hoisted(() => vi.fn());
@@ -89,5 +89,35 @@ describe("Companies lifecycle actions", () => {
     expect(companyLifecycleAccess(access(null, { source: "local_implicit", memberships: [] }))("company-1")).toEqual(all);
     expect(companyLifecycleAccess(access("member", { isInstanceAdmin: true }))("company-1")).toEqual(all);
     expect(companyLifecycleAccess(undefined)("company-1")).toEqual({ canArchive: false, canDelete: false });
+  });
+
+  it("indexes hundreds of memberships once, across every lookup and unchanged rerender", async () => {
+    const size = 500;
+    let reads = 0;
+    // One index build reads each membership's company once. A scan per lookup would read far more.
+    const memberships = Array.from({ length: size }, (_, index) => ({
+      get companyId() {
+        if (++reads > size) throw new Error("The membership index was rebuilt or scanned per company");
+        return `company-${index}`;
+      },
+      membershipRole: index % 2 ? "owner" : "member", status: "active",
+    }));
+    const data = access(null, { memberships });
+    getCurrentBoardAccess.mockResolvedValue(data);
+    // Structural sharing copies query data, which would read the counter outside the hook.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, structuralSharing: false } } });
+    let deletable = 0;
+    function Probe() {
+      const { accessFor } = useCompanyLifecycleAccess();
+      deletable = Array.from({ length: size }, (_, index) => accessFor(`company-${index}`)).filter((item) => item.canDelete).length;
+      return null;
+    }
+    const draw = () => act(() => root.render(<QueryClientProvider client={client}><Probe /></QueryClientProvider>));
+    draw();
+    await settle();
+    draw();
+    draw();
+    expect(deletable).toBe(size / 2);
+    expect(reads).toBe(size);
   });
 });
