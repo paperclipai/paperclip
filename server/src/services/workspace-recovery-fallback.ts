@@ -66,9 +66,6 @@ export function isUnverifiableSourceFailure(failure: SystemRecoveryState["failur
     && (PERMANENT_SOURCE_RETRY_CLASSES as readonly string[]).includes(failure.retryClass));
 }
 
-// A source run that failed this way fails again on the same setup. The retry
-// scheduler already refuses to repeat these failures, so recovery must not
-// restart the task either; the hold waits for an operator fix and Retry.
 const TERMINAL_SOURCE_RUN_FAILURE_CODES = [
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   NATIVE_SANDBOX_DISK_FULL,

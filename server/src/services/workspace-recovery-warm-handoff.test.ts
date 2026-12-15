@@ -338,9 +338,6 @@ describe("automatic retained workspace recovery", () => {
     async errorCode => {
       const f = await seed();
       await db.update(heartbeatRuns).set({ errorCode }).where(eq(heartbeatRuns.id, f.runId));
-      // An exhausted retained-file hold whose source is refused permanently:
-      // without the terminal-failure guard the fallback would settle it and
-      // continue the task from the last save.
       const exhausted = failSystemRecovery(reserveSystemRecoveryAttempt(createSystemRecovery(f.runId))!,
         new SystemRecoveryFailure("source_binding_invalid", "service_required"));
       const evidence = { ...(await action(f.actionId)).evidence, runId: f.runId,
