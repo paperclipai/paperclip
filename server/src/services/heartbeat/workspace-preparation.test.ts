@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, executionWorkspaceRepositoryAccess, heartbeatRuns, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, executionWorkspaceRepositoryAccess, executionWorkspaceRepositories, heartbeatRuns, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -31,6 +31,7 @@ import { RetryWorkspaceRefused, prepareHeartbeatWorkspace, type HeartbeatWorkspa
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import * as managedRepositoryCheckout from "../managed-repository-checkout.js";
+import { taskRepositoryRelativePath } from "../execution-workspace-repositories.js";
 import * as freshWorkspaceSeed from "../fresh-workspace-seed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { readFreshWorkspaceReadiness } from "../fresh-workspace-continuation.js";
@@ -137,6 +138,53 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     };
     return { input, source, issue, run, envOrchestrator };
   }
+  it("aborts real repository cloning when preparation loses its controller lease", async () => {
+    const { input } = await fixture();
+    const controller = new AbortController();
+    const reason = new Error("controller lease lost during repository preparation");
+    input.signal = controller.signal;
+    const bin = join(home, "cancel-git"), started = join(home, "cancel-clone-started"), stopped = join(home, "cancel-clone-stopped");
+    await mkdir(bin);
+    const realGit = (await execFile("which", ["git"])).stdout.trim();
+    await writeFile(join(bin, "git"), `#!${process.execPath}\n`
+      + `const fs = require('node:fs'); const { spawnSync } = require('node:child_process'); const args = process.argv.slice(2);\n`
+      + `if (args.includes('clone')) { fs.writeFileSync(${JSON.stringify(started)}, JSON.stringify({ pid: process.pid, cwd: args.at(-1) }));\n`
+      + `process.on('SIGTERM', () => { fs.writeFileSync(${JSON.stringify(stopped)}, 'SIGTERM'); process.exit(143); });\n`
+      + `setTimeout(() => process.exit(96), 5000); } else { const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' }); process.exit(result.status ?? 99); }\n`, { mode: 0o755 });
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}:${previousPath ?? ""}`;
+    const service = input.services.executionWorkspacesSvc;
+    const prepare = service.prepareTaskRepositoriesForAdmission.bind(service);
+    let repositoryId: string | undefined, checkout: string | undefined;
+    vi.spyOn(service, "prepareTaskRepositoriesForAdmission").mockImplementation(async admission => {
+      const relativePath = taskRepositoryRelativePath("https://github.com/team/cancel-source");
+      const [receipt] = await db.insert(executionWorkspaceRepositories).values({ companyId: admission.companyId,
+        executionWorkspaceId: admission.workspaceId, requestedByIssueId: admission.issueId,
+        repoUrl: "https://github.com/team/cancel-source", repositoryIdentity: "https://github.com/team/cancel-source",
+        relativePath, requestedRef: "HEAD", state: "pending", requestKey: "lease-loss", requestKeys: ["lease-loss"] }).returning();
+      repositoryId = receipt.id;
+      checkout = join(admission.cwd, relativePath);
+      return prepare(admission);
+    });
+    const pending = prepareHeartbeatWorkspace(db, input).then(() => null, (error: unknown) => error);
+    let clone: { pid: number; cwd: string } | undefined;
+    try {
+      await vi.waitFor(async () => { clone = JSON.parse(await readFile(started, "utf8")); }, { timeout: 5000 });
+      controller.abort(reason);
+      await expect(pending).resolves.toBe(reason);
+      expect(await readFile(stopped, "utf8")).toBe("SIGTERM");
+      const [receipt] = await db.select().from(executionWorkspaceRepositories).where(eq(executionWorkspaceRepositories.id, repositoryId!));
+      expect(receipt.state).toBe("needs_repair");
+      expect(receipt.pinnedCommit).toBeNull();
+      expect(await stat(checkout!).catch(() => null)).toBeNull();
+      expect(await stat(clone!.cwd).catch(() => null)).toBeNull();
+    } finally {
+      if (clone) { try { process.kill(clone.pid, "SIGKILL"); } catch {} }
+      if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+      controller.abort(reason);
+      await pending;
+    }
+  });
   it("waits for the actual managed project source fence before admitting a new issue", async () => {
     const f = await fixture();
     const companyId = f.input.agent.companyId, projectId = f.issue.projectId!;
