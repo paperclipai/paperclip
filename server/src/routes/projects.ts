@@ -38,6 +38,7 @@ import { accessService, projectService, logActivity, workspaceOperationService }
 import { conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { assertManagedSandboxAllowsHostWorkspaceCommand } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
@@ -825,6 +826,12 @@ export function projectRoutes(db: Db) {
       return;
     }
     if (!(await assertRuntimeManageAllowed(req, res, project.companyId))) return;
+
+    // Managed-sandbox floor: a project workspace runs its commands on Core's own
+    // host. When this instance keeps all execution inside the platform sandbox,
+    // refuse the host-command actions, the same shared point the execution-
+    // workspace runtime route calls.
+    await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const isSharedWorkspace = Boolean(workspace.sharedWorkspaceKey);
     if (

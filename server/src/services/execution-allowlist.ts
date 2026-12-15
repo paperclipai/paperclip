@@ -132,3 +132,28 @@ export function evaluateExecutionAllowlist(
 
   return { allowed: true };
 }
+
+/**
+ * Managed-sandbox backstop at the resolved execution target.
+ *
+ * `evaluateExecutionAllowlist` denies the `local` environment *driver*, but an
+ * adapter that cannot enter the selected managed environment (for example a
+ * `process` adapter placed on a `sandbox` environment) resolves to a host
+ * execution target — `resolveEnvironmentExecutionTarget` returns `null`, i.e.
+ * not a `remote` target — and would otherwise run the agent on Core's own host.
+ * When local execution is denied, that host fallback is refused too, so no
+ * adapter choice reopens local execution on a managed-sandbox instance.
+ *
+ * Controller-only runs (Dot / provider-API placements) legitimately run a
+ * host-side controller that drives remote work and carry no user command on the
+ * host, so they are exempt. A remote target (sandbox or ssh) is always allowed.
+ */
+export function isHostExecutionTargetDeniedByPolicy(input: {
+  policy: ExecutionPolicy | null | undefined;
+  controllerOnly: boolean;
+  executionTargetKind: string | null | undefined;
+}): boolean {
+  if (input.controllerOnly) return false;
+  if (!isLocalExecutionDenied(input.policy)) return false;
+  return input.executionTargetKind !== "remote";
+}
