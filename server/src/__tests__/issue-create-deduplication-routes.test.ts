@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -442,6 +442,64 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
 
       expect(conflict.body.error).toContain("belongs to another parent issue");
       expect(await db.select().from(issues).where(eq(issues.parentId, otherParent.id))).toHaveLength(0);
+    });
+
+    it("rejects the same idempotency key under a different parent when both creates race past the early lookup", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const otherParent = await seedParent(companyId);
+      const app = createApp();
+      const idempotencyKey = "comment-3:slice-c";
+      const guardKey = `issue-create:idempotency:${companyId}:${idempotencyKey}`;
+
+      // Hold the key lock so both requests pass the early key lookup and
+      // queue before either one can claim the key.
+      let releaseLock!: () => void;
+      const lockReleased = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let lockHeld!: () => void;
+      const lockAcquired = new Promise<void>((resolve) => {
+        lockHeld = resolve;
+      });
+      const holder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${guardKey}, 0))`);
+        lockHeld();
+        await lockReleased;
+      });
+      await lockAcquired;
+
+      const responses = Promise.all([
+        request(app)
+          .post(`/api/issues/${parent.id}/children`)
+          .send({ title: "Raced slice", idempotencyKey }),
+        request(app)
+          .post(`/api/issues/${otherParent.id}/children`)
+          .send({ title: "Raced slice", idempotencyKey }),
+      ]);
+      try {
+        // One request waits on the key lock, the other on a lock that the
+        // first one holds; both are already past the early key lookup.
+        await vi.waitFor(async () => {
+          const [{ waiting }] = await db.execute<{ waiting: number }>(sql`
+            select count(*)::int as waiting from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+          `);
+          expect(waiting).toBe(2);
+        }, { timeout: 10_000, interval: 25 });
+      } finally {
+        releaseLock();
+        await holder;
+      }
+      const results = await responses;
+
+      expect(results.map((response) => response.status).sort()).toEqual([201, 409]);
+      const created = results.find((response) => response.status === 201)!;
+      const rejected = results.find((response) => response.status === 409)!;
+      expect(rejected.body.error).toContain("belongs to another parent issue");
+      expect(await db.select().from(issues).where(eq(issues.title, "Raced slice"))).toEqual([
+        expect.objectContaining({ id: created.body.id }),
+      ]);
     });
   });
 });
