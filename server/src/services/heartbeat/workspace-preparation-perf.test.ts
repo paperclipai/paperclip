@@ -277,4 +277,91 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("workspace-preparati
     const [runRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
     expect((runRow?.contextSnapshot as Record<string, unknown> | null)?.executionWorkspaceId).toBeUndefined();
   });
+
+  it("holds prepareHeartbeatWorkspace open until deferred activityLogPromise resolves after realizeForRun", async () => {
+    const f = await createFixture(false);
+    let releaseActivity!: () => void;
+    const activityLogPromise = new Promise<void>((resolve) => {
+      releaseActivity = resolve;
+    });
+    let realizeFinished = false;
+    const origAcquire = f.input.services.envOrchestrator.acquireForRun;
+    const origRealize = f.input.services.envOrchestrator.realizeForRun;
+    const acquireSpy = vi.fn(async (acquireInput: Parameters<typeof origAcquire>[0]) => {
+      const result = await origAcquire(acquireInput);
+      return { ...result, activityLogPromise };
+    });
+    const realizeSpy = vi.fn(async (realizeInput: Parameters<typeof origRealize>[0]) => {
+      const result = await origRealize(realizeInput);
+      realizeFinished = true;
+      return result;
+    });
+    f.input.services.envOrchestrator = {
+      ...f.input.services.envOrchestrator,
+      acquireForRun: acquireSpy,
+      realizeForRun: realizeSpy,
+    };
+
+    let prepSettled = false;
+    const prepPromise = prepareHeartbeatWorkspace(db, f.input).finally(() => {
+      prepSettled = true;
+    });
+
+    await vi.waitFor(() => expect(realizeFinished).toBe(true));
+    expect(acquireSpy).toHaveBeenCalledWith(expect.objectContaining({ deferActivityLog: true }));
+    // Flush microtasks/timers: prepareHeartbeatWorkspace must not return while activityLogPromise is open.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(prepSettled).toBe(false);
+
+    releaseActivity();
+    const prepared = await prepPromise;
+    expect(prepSettled).toBe(true);
+    expect(prepared.persistedExecutionWorkspace).not.toBeNull();
+  });
+
+  it("waits for deferred activityLogPromise to settle before rethrowing a realizeForRun failure", async () => {
+    const f = await createFixture(false);
+    let releaseActivity!: () => void;
+    let activitySettled = false;
+    const activityLogPromise = new Promise<void>((resolve) => {
+      releaseActivity = () => {
+        activitySettled = true;
+        resolve();
+      };
+    });
+    let realizeRejected = false;
+    const origAcquire = f.input.services.envOrchestrator.acquireForRun;
+    f.input.services.envOrchestrator = {
+      ...f.input.services.envOrchestrator,
+      acquireForRun: vi.fn(async (acquireInput: Parameters<typeof origAcquire>[0]) => {
+        const result = await origAcquire(acquireInput);
+        return { ...result, activityLogPromise };
+      }),
+      realizeForRun: vi.fn(async () => {
+        realizeRejected = true;
+        throw new Error("realize_boom");
+      }),
+    };
+
+    let prepSettled = false;
+    const prepPromise = prepareHeartbeatWorkspace(db, f.input)
+      .then(
+        () => ({ ok: true as const, error: null }),
+        (error: unknown) => ({ ok: false as const, error }),
+      )
+      .finally(() => {
+        prepSettled = true;
+      });
+
+    await vi.waitFor(() => expect(realizeRejected).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(prepSettled).toBe(false);
+    expect(activitySettled).toBe(false);
+
+    releaseActivity();
+    const outcome = await prepPromise;
+    expect(activitySettled).toBe(true);
+    expect(outcome.ok).toBe(false);
+    expect((outcome.error as Error).message).toContain("realize_boom");
+  });
 });
