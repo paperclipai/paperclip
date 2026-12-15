@@ -25,6 +25,24 @@ test("captures the authenticated task after its layout takes more than two secon
   expect(screenshot.readUInt32BE(16)).toBe(500);
 });
 
+test("captures the pending answer after the first capture window expires", async ({ page }, testInfo) => {
+  const origin = "https://fixture.invalid";
+  await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: `
+    <main id="main-content"><textarea aria-label="Write an answer"></textarea></main>
+    <style>
+      main { animation: expand 6s linear both; }
+      @keyframes expand { from { width: 100px; } to { width: 500px; } }
+    </style>
+  ` }));
+  await page.goto(`${origin}/RUN/issues/RUN-1`, { waitUntil: "domcontentloaded" });
+  const screenshotPath = testInfo.outputPath("pending-answer.png");
+  await captureProductScreenshot(page, origin, screenshotPath);
+  const screenshot = await readFile(screenshotPath);
+  expect(screenshot.readUInt32BE(16)).toBe(500);
+  await page.getByRole("textbox", { name: "Write an answer" }).fill("A saved reference");
+  await expect(page.getByRole("textbox")).toHaveValue("A saved reference");
+});
+
 test("capture waits through app loading and conversation loading", async ({ page }) => {
   await page.setContent(`<p>App loading</p><script>
     setTimeout(() => document.body.innerHTML = ${JSON.stringify(shell(true))}, 150);
