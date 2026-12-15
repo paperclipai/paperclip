@@ -1,8 +1,6 @@
-import { finished } from "node:stream/promises";
 import { Router } from "express";
 import { z } from "zod";
 import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
-import { pipelineToResponse } from "../http/response-pipeline.js";
 import { AvatarAdmissionError, createAgentAvatarService } from "../services/agent-avatars.js";
 import { createStorageProviderFromConfig } from "../storage/provider-registry.js";
 import { loadConfig } from "../config.js";
@@ -39,21 +37,20 @@ export function agentAvatarRoutes(injected?: ReturnType<typeof createAgentAvatar
     const { palette, pose, size, scale, background, view } = parsed.data;
     try {
       service ??= createAgentAvatarService(createStorageProviderFromConfig(loadConfig()));
-      const { stream, byteSize, etag } = await service.get({ appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette), muted: palette === "muted-dream", pose, size: size as AgentAvatarSize, scale: Number(scale) as 1 | 2, background, view }, req.ip || req.socket.remoteAddress || "unknown");
+      const { bytes, byteSize, etag } = await service.get({ appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette), muted: palette === "muted-dream", pose, size: size as AgentAvatarSize, scale: Number(scale) as 1 | 2, background, view }, req.ip || req.socket.remoteAddress || "unknown");
       res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       res.setHeader("ETag", etag);
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.type("png");
       const validators = req.get("if-none-match")?.split(",").map(value => value.trim().replace(/^W\//, ""));
       if (validators?.some(value => value === "*" || value === etag)) {
-        // ReadStream opens asynchronously. Await disposal so a concurrent cache
-        // deletion cannot emit an unhandled open error after the 304 is sent.
-        stream.destroy();
-        await finished(stream, { cleanup: true }).catch(() => {});
         res.status(304).end(); return;
       }
       res.setHeader("Content-Length", byteSize);
-      await pipelineToResponse(stream, res);
+      if (req.method === "HEAD") {
+        res.status(200).end(); return;
+      }
+      res.status(200).end(bytes);
     } catch (error) {
       if (!(error instanceof AvatarAdmissionError)) logger.warn({ err: error }, "Could not render agent avatar");
       if (res.headersSent || res.destroyed) { res.destroy(); return; }
