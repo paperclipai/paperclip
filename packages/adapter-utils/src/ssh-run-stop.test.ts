@@ -40,29 +40,63 @@ describe("SSH run stop script", () => {
     },
   );
 
-  it.skipIf(process.platform !== "linux" || spawnSync("python3", ["-c", "pass"]).status !== 0)(
-    "does not confirm a stop while a process started during the run hides its environment",
-    async () => {
-      const hidden = spawn("python3", ["-c",
-        "import ctypes,sys,time; ctypes.CDLL(None).prctl(4,0,0,0,0); print('ready', flush=True); time.sleep(300)"],
-      { stdio: ["ignore", "pipe", "inherit"] });
-      try {
-        let out = "";
-        hidden.stdout.on("data", (chunk) => { out += String(chunk); });
-        await vi.waitFor(() => expect(out).toContain("ready"), { timeout: 5_000 });
-        const blocked = spawnSync("sh", ["-c", buildSshRunStopScript(randomUUID(), 60)], { encoding: "utf8" });
-        expect(blocked.status).toBe(5);
-        expect(blocked.stdout).toBe("");
-        await new Promise((resolve) => setTimeout(resolve, 2_100));
-        const older = spawnSync("sh", ["-c", buildSshRunStopScript(randomUUID(), 0)], { encoding: "utf8" });
-        expect(older.status).toBe(0);
-        expect(older.stdout).toBe(`${SSH_RUN_STOPPED_MARKER}\n`);
-      } finally {
-        hidden.kill("SIGKILL");
-      }
-    },
-    20_000,
-  );
+  const hiddenPython = "import ctypes,time; ctypes.CDLL(None).prctl(4,0,0,0,0); print('ready', flush=True); time.sleep(300)";
+  const withPython = process.platform === "linux" && spawnSync("python3", ["-c", "pass"]).status === 0;
+
+  async function startHidden(script: string, env: NodeJS.ProcessEnv) {
+    const child = spawn("sh", ["-c", script], { env, stdio: ["ignore", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += String(chunk); });
+    await vi.waitFor(() => expect(out).toMatch(/py:\d+[\s\S]*ready/), { timeout: 10_000 });
+    return { child, pid: Number(out.match(/py:(\d+)/)![1]) };
+  }
+
+  it.skipIf(!withPython)("does not confirm a stop while a hidden orphan started during the run is alive", async () => {
+    const { PAPERCLIP_RUN_ID: _ignored, ...baseEnv } = process.env;
+    const hidden = await startHidden(`python3 -c "${hiddenPython}" & echo "py:$!"`, baseEnv);
+    try {
+      await vi.waitFor(() => expect(spawnSync("sh", ["-c", `grep -q '^PPid:[[:space:]]*1$' /proc/${hidden.pid}/status`]).status).toBe(0),
+        { timeout: 5_000 });
+      const blocked = spawnSync("sh", ["-c", buildSshRunStopScript(randomUUID(), 60)], { encoding: "utf8" });
+      expect(blocked.status).toBe(5);
+      expect(blocked.stdout).toBe("");
+      await new Promise((resolve) => setTimeout(resolve, 2_100));
+      const older = spawnSync("sh", ["-c", buildSshRunStopScript(randomUUID(), 0)], { encoding: "utf8" });
+      expect(older.status).toBe(0);
+      expect(older.stdout).toBe(`${SSH_RUN_STOPPED_MARKER}\n`);
+    } finally {
+      try { process.kill(hidden.pid, "SIGKILL"); } catch { void 0; }
+    }
+  }, 20_000);
+
+  it.skipIf(!withPython)("kills a hidden child of a tagged process and confirms the stop", async () => {
+    const runId = randomUUID();
+    const { PAPERCLIP_RUN_ID: _ignored, ...baseEnv } = process.env;
+    const hidden = await startHidden(`python3 -c "${hiddenPython}" & echo "py:$!"; wait`, { ...baseEnv, PAPERCLIP_RUN_ID: runId });
+    try {
+      const stopped = spawnSync("sh", ["-c", buildSshRunStopScript(runId, 60)], { encoding: "utf8" });
+      expect(stopped.status).toBe(0);
+      expect(stopped.stdout).toBe(`${SSH_RUN_STOPPED_MARKER}\n`);
+      await vi.waitFor(() => expect(isAlive(hidden.pid)).toBe(false), { timeout: 5_000 });
+    } finally {
+      hidden.child.kill("SIGKILL");
+      try { process.kill(hidden.pid, "SIGKILL"); } catch { void 0; }
+    }
+  }, 20_000);
+
+  it.skipIf(!withPython)("ignores a hidden process whose parent is readable and not from the run", async () => {
+    const { PAPERCLIP_RUN_ID: _ignored, ...baseEnv } = process.env;
+    const hidden = await startHidden(`python3 -c "${hiddenPython}" & echo "py:$!"; wait`, baseEnv);
+    try {
+      const stopped = spawnSync("sh", ["-c", buildSshRunStopScript(randomUUID(), 60)], { encoding: "utf8" });
+      expect(stopped.status).toBe(0);
+      expect(stopped.stdout).toBe(`${SSH_RUN_STOPPED_MARKER}\n`);
+      expect(isAlive(hidden.pid)).toBe(true);
+    } finally {
+      hidden.child.kill("SIGKILL");
+      try { process.kill(hidden.pid, "SIGKILL"); } catch { void 0; }
+    }
+  }, 20_000);
 
   it("does not confirm a stop when it cannot read process environments", () => {
     const script = buildSshRunStopScript(randomUUID(), 60).replaceAll("/proc", "/nonexistent-proc");
