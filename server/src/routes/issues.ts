@@ -21050,8 +21050,10 @@ export function issueRoutes(
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
-        await issueReferencesSvc.syncComment(comment.id);
-        await deliverConversationComments(db, issue, heartbeat.wakeup);
+        await Promise.all([
+          issueReferencesSvc.syncComment(comment.id),
+          deliverConversationComments(db, issue, heartbeat.wakeup),
+        ]);
         res.status(201).json(comment);
         return;
       }

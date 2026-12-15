@@ -167,4 +167,24 @@ describe("tool input schema admission", () => {
     expect(stats.entries).toBeLessThanOrEqual(TOOL_INPUT_SCHEMA_CACHE_MAX_ENTRIES);
     expect(stats.bytes).toBeLessThanOrEqual(TOOL_INPUT_SCHEMA_CACHE_MAX_BYTES);
   });
+
+  it("supports omitSchema mode with full validation, caching, and rejection semantics", () => {
+    const schema = {
+      type: "object",
+      title: "omit-schema-cached-validator",
+      properties: { id: { type: "string" } },
+      required: ["id"],
+    };
+    const first = admitToolInputSchema(schema, { omitSchema: true });
+    const second = admitToolInputSchema(schema, { omitSchema: true });
+    if (!first.ok || !second.ok) throw new Error("expected omitSchema admission to succeed");
+    expect(first.validate({ id: "ok" })).toBe(true);
+    expect(first.validate({})).toBe(false);
+    expect(second.validate({ id: "ok" })).toBe(true);
+    expect(second.validate.errors).toBeNull();
+    expect(admitToolInputSchema({ type: "object", properties: { bad: { type: "text" } } }, { omitSchema: true }))
+      .toEqual({ ok: false, reason: "uncompilable" });
+    expect(admitToolInputSchema({ $schema: "https://example.com/unknown", type: "object" }, { omitSchema: true }))
+      .toEqual({ ok: false, reason: "unsupported_dialect" });
+  });
 });

@@ -2337,8 +2337,23 @@ function truncateInlineSummary(
 }
 
 function truncateByCodePoint(value: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
   if (value.length <= maxChars) return value;
-  return Array.from(value).slice(0, maxChars).join("");
+  let codePoints = 0;
+  let index = 0;
+  const len = value.length;
+  while (index < len && codePoints < maxChars) {
+    const code = value.charCodeAt(index);
+    index +=
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      index + 1 < len &&
+      (value.charCodeAt(index + 1) & 0xfc00) === 0xdc00
+        ? 2
+        : 1;
+    codePoints += 1;
+  }
+  return index >= len ? value : value.slice(0, index);
 }
 
 function decodeDatabaseTextPreview(

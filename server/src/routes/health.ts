@@ -374,7 +374,7 @@ export function healthRoutes(
       exposeDevServerDetails && persistedDevServerStatus && hasSelect
         ? (async () => {
             const instanceSettings = instanceSettingsService(db);
-            const [experimentalSettings, activeRunCount] = await Promise.all([
+            const [settledExperimental, settledActiveRuns] = await Promise.allSettled([
               measureCloudBootstrapPhase("health.details", () => instanceSettings.getExperimental()),
               db
                 .select({ count: count() })
@@ -382,9 +382,11 @@ export function healthRoutes(
                 .where(inArray(heartbeatRuns.status, ["queued", "running"]))
                 .then((rows) => Number(rows[0]?.count ?? 0)),
             ]);
+            if (settledExperimental.status === "rejected") throw settledExperimental.reason;
+            if (settledActiveRuns.status === "rejected") throw settledActiveRuns.reason;
             return toDevServerHealthStatus(persistedDevServerStatus, {
-              autoRestartEnabled: experimentalSettings.autoRestartDevServerWhenIdle ?? false,
-              activeRunCount,
+              autoRestartEnabled: settledExperimental.value.autoRestartDevServerWhenIdle ?? false,
+              activeRunCount: settledActiveRuns.value,
             });
           })()
         : Promise.resolve(undefined);

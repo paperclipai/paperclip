@@ -109,8 +109,11 @@ export async function materializeAsset(files: AssetFile[]): Promise<NativeRuntim
     const assetsRoot = path.join(resolvePaperclipInstanceRoot(), "runtime-context-assets");
     const rootPath = path.join(assetsRoot, "bundles", assetDigest);
     const manifestPath = path.join(assetsRoot, "manifests", `${assetDigest}.json`);
-    const existing = await measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8").catch(() => null));
-    const rootExists = (await fs.stat(rootPath).catch(() => null))?.isDirectory();
+    const [existing, rootStat] = await Promise.all([
+      measureRunPhase("runtime_context.asset_cache", () => fs.readFile(manifestPath, "utf8").catch(() => null)),
+      fs.stat(rootPath).catch(() => null),
+    ]);
+    const rootExists = rootStat?.isDirectory();
     if (existing !== null && rootExists && sha256(existing) === manifestDigest
       && await verifyFileManifest(rootPath, manifestFiles.map(file => ({ ...file, executable: Boolean(file.mode & 0o111) })))) {
       return { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest: assetDigest, manifestDigest, rootPath, fileCount: manifestFiles.length, totalBytes };
@@ -335,7 +338,12 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
 }
 
 export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
-  const effective = await toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id);
+  const [effective, githubBotConnectionIds] = await Promise.all([
+    toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
+    // App access is optional runtime context. Keep usable assignments pinned, but
+    // do not stop unrelated work because an assigned app needs attention.
+    githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId),
+  ]);
   const permitted = new Set([...effective.entries.filter((entry) => entry.effect === "include" && entry.connectionId).map((entry) => entry.connectionId!), ...effective.allowedTools.map((tool) => tool.connectionId)]);
   const hasGitHubConnection = effective.installedConnections.some((connection) => {
     const config = connection.config && typeof connection.config === "object"
@@ -359,18 +367,21 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
     : [];
   // Broker runs pin the permitted tool catalog, not one person’s credential.
   // Selection happens at each operation and can change through steering.
-  const resolvedInstalledConnections = runIdentity?.activeIdentityContextId
-    ? effective.installedConnections : await filterResolvedGitHubConnectionsForRun({
-    db: input.db,
-    companyId: input.agent.companyId,
-    agentId: input.agent.id,
-    responsibleUserId: runIdentity?.responsibleUserId ?? null,
-    connections: effective.installedConnections,
-  });
-  // App access is optional runtime context. Keep usable assignments pinned, but
-  // do not stop unrelated work because an assigned app needs attention.
-  const githubBotConnectionIds = await githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId);
-  const spekoConnectionIds = hasVoiceConnection ? new Set((await spekoToolsForSession(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId, issueId: runIdentity?.issueId ?? null, identityContextId: runIdentity?.activeIdentityContextId })).map(tool => tool.connectionId)) : new Set<string>();
+  const [resolvedInstalledConnections, spekoTools] = await Promise.all([
+    runIdentity?.activeIdentityContextId
+      ? Promise.resolve(effective.installedConnections)
+      : filterResolvedGitHubConnectionsForRun({
+          db: input.db,
+          companyId: input.agent.companyId,
+          agentId: input.agent.id,
+          responsibleUserId: runIdentity?.responsibleUserId ?? null,
+          connections: effective.installedConnections,
+        }),
+    hasVoiceConnection
+      ? spekoToolsForSession(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId, issueId: runIdentity?.issueId ?? null, identityContextId: runIdentity?.activeIdentityContextId })
+      : Promise.resolve([]),
+  ]);
+  const spekoConnectionIds = new Set(spekoTools.map(tool => tool.connectionId));
   const availableConnectionIds = new Set(resolvedInstalledConnections.filter((connection) =>
     permitted.has(connection.id)
     && connection.status === "active"
