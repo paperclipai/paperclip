@@ -1152,14 +1152,14 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: true, portable: false },
     { fromDefault: true, mode: "isolated_workspace" as const, fresh: false, portable: false },
     { fromDefault: true, mode: "operator_branch" as const, fresh: false, portable: false },
-    { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true },
+    { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true, cold: true },
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true, replace: true },
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true, replaceAfterPrepare: true },
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true, verify: true },
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true, verify: true, refuse: true },
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: true, verify: true, restart: true },
     { fromDefault: false, mode: "isolated_workspace" as const, fresh: false, portable: false, environmentDrift: true },
-  ])("prepares managed storage with the selected Launcher (fromDefault: $fromDefault, mode: $mode, fresh: $fresh, portable: $portable, replace: $replace, replaceAfterPrepare: $replaceAfterPrepare, verify: $verify, refuse: $refuse, restart: $restart, environmentDrift: $environmentDrift)", async ({ fromDefault, mode: defaultMode, fresh, portable, replace, replaceAfterPrepare, verify, refuse, restart, environmentDrift }) => {
+  ])("prepares managed storage with the selected Launcher (fromDefault: $fromDefault, mode: $mode, fresh: $fresh, portable: $portable, replace: $replace, replaceAfterPrepare: $replaceAfterPrepare, verify: $verify, refuse: $refuse, restart: $restart, environmentDrift: $environmentDrift, cold: $cold)", async ({ cold, fromDefault, mode: defaultMode, fresh, portable, replace, replaceAfterPrepare, verify, refuse, restart, environmentDrift }) => {
     const { input, source, issue } = await fixture(true);
     if (portable) input.agent.adapterType = "paperclip_runner";
     const pluginKey = `test.managed-storage-${fromDefault}-${defaultMode}-${fresh}-${portable}${replace ? "-replacement" : replaceAfterPrepare ? "-late-replacement" : refuse ? "-refuse" : restart ? "-restart" : verify ? "-verify" : environmentDrift ? "-environment-drift" : ""}`;
@@ -1188,6 +1188,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await rm(source, { recursive: true });
     if (fresh) input.task.freshWorkspace = { mode: "fresh_isolated_workspace", retryIntentId: input.run.id, sourceRunId: input.run.id, retainedSourceIds: [] };
     const sequence: string[] = [];
+    let pollOwnership: { locks: number; backends: number; competitorAcquired: boolean } | undefined;
     const providerLeaseId = randomUUID();
     const readyTaskId = replace ? randomUUID() : providerLeaseId;
     const replacementTaskId = randomUUID();
@@ -1237,7 +1238,17 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
         }
       } else if (portable && (!verify || executionWorkspaceId)) {
         expect(method).toBe("workspacePrepare");
-        expect(params.phase).toBe("submit");
+        if (cold && params.phase === "submit" && !pollOwnership) {
+          return { kind: "pending", deadline: new Date(Date.now() + 30_000).toISOString() };
+        }
+        if (cold && params.phase === "poll") {
+          const keys = [`isolated_repository_source:${issue.companyId}:${issue.id}`, `execution_workspace_lifecycle:${params.executionWorkspaceId}`];
+          const locks = await db.execute(sql`select pid from pg_locks where locktype = 'advisory' and granted
+            and database = (select oid from pg_database where datname = current_database())
+            and (classid::bigint << 32 | objid::bigint) in (hashtextextended(${keys[0]}, 0), hashtextextended(${keys[1]}, 0))`);
+          const [competing] = await db.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${keys[1]}, 0)) as acquired`);
+          pollOwnership = { locks: locks.length, backends: new Set(locks.map(lock => lock.pid)).size, competitorAcquired: competing.acquired === true };
+        } else expect(params.phase).toBe("submit");
         expect(params.executionWorkspaceId).toBe(executionWorkspaceId);
         prepareRequests.push(params);
       }
@@ -1285,6 +1296,11 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
         leaseContext: buildEnvironmentLeaseContext(args), executionTransport: null };
     });
     vi.spyOn(input.services.envOrchestrator, "realizeForRun").mockImplementation(async args => {
+      if (cold) {
+        const [afterPrepare] = await db.execute(sql`select pg_try_advisory_xact_lock(
+          hashtextextended(${`execution_workspace_lifecycle:${executionWorkspaceId}`}, 0)) as acquired`);
+        expect(afterPrepare.acquired).toBe(true);
+      }
       expect(args.executionWorkspace.providerBinding?.workspaceRef).toBe("provider:checkout");
       if (portable) expect(args.lease.providerLeaseId).toBe(readyTaskId);
       if (replaceAfterPrepare) {
@@ -1380,6 +1396,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       return;
     }
     await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("reached execution handoff");
+    if (cold) expect(pollOwnership).toEqual({ locks: 2, backends: 1, competitorAcquired: false });
     expect(sequence).toEqual(portable ? portableSequence : ["workspace prepare", "acquire"]);
     await expect(access(source)).rejects.toThrow();
     const [task] = await db.select().from(issues).where(eq(issues.id, issue.id));

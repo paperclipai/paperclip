@@ -64,6 +64,7 @@ import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd } fro
 import { parseObject } from "../../adapters/utils.js";
 import { materializeNativeChatTaskRoot } from "../native-runtime/native-chat-workspace.js";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
+import type { WorkspaceLockTransaction } from "../execution-workspace-lifecycle-lock.js";
 import { withIndependentWorkspaceSourceLocks } from "../workspace-source-lock.js";
 import {
   cleanupExecutionWorkspaceArtifacts,
@@ -203,9 +204,9 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
   // A run can be dispatched from inside another operation's source scope, for
   // example by a recovery timer. Its preparation owns its own locks.
   if (!sourceIssueId) return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId },
-    () => prepareHeartbeatWorkspaceLocked(db, input));
+    tx => prepareHeartbeatWorkspaceLocked(db, input, tx));
   return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
-    issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async () => {
+    issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async tx => {
     const reuse = { ...input.reuse };
     for (const key of ["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const) {
       const selected = reuse[key];
@@ -216,11 +217,11 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
       const current = await input.services.executionWorkspacesSvc.getStoredById(input.agent.companyId, selected.id);
       if (current && readRemoteWorkspaceAuthority(current.metadata)) reuse[key] = current;
     }
-    return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse });
+    return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse }, tx);
   });
 }
 
-async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspacePreparationInput) {
+async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspacePreparationInput, sourceTransaction?: WorkspaceLockTransaction) {
   input.signal?.throwIfAborted();
   const { run, agent, controllerLease, nativeRunnerPreparationSpans } = input;
   const providerApiPlacement = resolveProviderApiPlacement(input);
@@ -843,7 +844,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     selectedProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
     environment: selectedEnvironmentForConfig,
     bindIssueWorkspace: !preserveIssueWorkspaceBinding,
-    acquireTaskLease,
+    acquireTaskLease, sourceTransaction,
     onTaskPrepared: ensure => { ensureTaskWorkspace = ensure; },
     mode: requestedExecutionWorkspaceMode,
     strategy: useIsolatedTaskDirectory && !remoteAuthority

@@ -352,6 +352,13 @@ and rejects offers beyond the previous synchronous RPC budget before polling.
 It honors accepted deadlines as supplied. Replayed submission must not duplicate
 an active prepare.
 
+During heartbeat startup the issue-source transaction also owns the workspace
+lifecycle lock through submit, poll, and result publication. A short, separate
+transaction commits the binding so it survives a later startup failure. The
+lifecycle lock ends after preparation. The issue-source lock remains through
+source admission. Preparation outside that startup scope, including a later
+task placement replacement, uses its own lifecycle transaction.
+
 Core sends `phase: "poll"` with the same operation identity and the deadline
 from the receipt. The provider returns the same receipt while work is pending
 and the usual scoped `prepared` result after success. Core rejects late results

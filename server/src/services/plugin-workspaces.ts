@@ -33,7 +33,7 @@ import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
-import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
+import { withExecutionWorkspaceLifecycleLock, type WorkspaceLockTransaction } from "./execution-workspace-lifecycle-lock.js";
 import {
   assertTaskWorkspaceExecutionAccess,
   assertTaskWorkspaceSourceProjectAccess,
@@ -99,6 +99,7 @@ export async function preparePluginWorkspace(
     verifyExisting?: true;
     assertOwned?: () => void;
     acquireTaskLease?: (workspace: Pick<ExecutionWorkspace, "id" | "mode">) => Promise<{ leaseId: string; taskLease: TaskPlacement }>;
+    sourceTransaction?: WorkspaceLockTransaction;
     onTaskPrepared?: (ensure: EnsureTaskWorkspace) => void;
   },
 ) {
@@ -488,45 +489,51 @@ export async function preparePluginWorkspace(
       .where(eq(issues.id, input.issueId!));
     if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
-    if (replacementScope) {
-      const [currentLease] = await tx.update(environmentLeases).set({
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ workspaceProvider: result.binding })}::jsonb`,
-      }).where(replacementScope).returning({ id: environmentLeases.id });
-      if (!currentLease) throw conflict("Workspace Launcher placement changed during preparation");
-    }
-    await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
-    const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
-    const [updated] = await tx
-      .update(executionWorkspaces)
-      .set({
-        providerRef: result.binding.workspaceRef,
-        branchName: result.branchName,
-        status: "active",
-        lastUsedAt: new Date(),
-        updatedAt: new Date(),
-        metadata: {
-          ...metadata,
-          workspaceProvider: result.binding,
-          workspaceProviderBaseSha: result.baseSha,
-          ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
-          workspaceProviderSource: sourceInput,
-          workspaceProviderRemoved: false,
-          createdByRuntime: result.branchCreatedByRuntime,
-        },
-      })
-      .where(
-        and(
-          eq(executionWorkspaces.id, workspace.id),
-          eq(executionWorkspaces.companyId, input.companyId),
-          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
-          sql`${executionWorkspaces.providerRef} IS NOT DISTINCT FROM ${workspace.providerRef}`,
-        ),
-      )
-      .returning();
-    if (!updated)
-      throw conflict("Workspace changed before preparation could be recorded");
-    return updated!;
-  });
+    const publish = async (writer: WorkspaceLockTransaction) => {
+      if (replacementScope) {
+        const [currentLease] = await writer.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ workspaceProvider: result.binding })}::jsonb`,
+        }).where(replacementScope).returning({ id: environmentLeases.id });
+        if (!currentLease) throw conflict("Workspace Launcher placement changed during preparation");
+      }
+      await notifyTerminalWorkspaceWork(writer, `workspace:${workspace.id}`);
+      const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
+      const [updated] = await writer
+        .update(executionWorkspaces)
+        .set({
+          providerRef: result.binding.workspaceRef,
+          branchName: result.branchName,
+          status: "active",
+          lastUsedAt: new Date(),
+          updatedAt: new Date(),
+          metadata: {
+            ...metadata,
+            workspaceProvider: result.binding,
+            workspaceProviderBaseSha: result.baseSha,
+            ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+            workspaceProviderSource: sourceInput,
+            workspaceProviderRemoved: false,
+            createdByRuntime: result.branchCreatedByRuntime,
+          },
+        })
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, input.companyId),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
+            sql`${executionWorkspaces.providerRef} IS NOT DISTINCT FROM ${workspace.providerRef}`,
+          ),
+        )
+        .returning();
+      if (!updated)
+        throw conflict("Workspace changed before preparation could be recorded");
+      // A borrowed owner could disconnect during these writes. Check it while the publication
+      // transaction holds the updated rows, so losing the fence rolls the publication back.
+      if (writer !== tx) await tx.execute(sql`select 1`);
+      return updated!;
+    };
+    return !replacement && input.sourceTransaction ? db.transaction(publish) : publish(tx);
+  }, replacement ? undefined : input.sourceTransaction);
   const prepared = await prepare(workspace, placement?.taskLease);
   if (prepared && placement && input.onTaskPrepared) {
     let preparedTaskId = placement.taskLease.providerLeaseId;
