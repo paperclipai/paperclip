@@ -2441,7 +2441,18 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           AND live_run.id IN (linked.checkout_run_id, linked.execution_run_id)
           AND live_run.status IN ('queued', 'running')
         WHERE linked.company_id = workspace."companyId"
-          AND (linked.execution_workspace_id = workspace.id OR linked.id = workspace."sourceIssueId")
+          AND linked.execution_workspace_id = workspace.id
+          AND (linked.checkout_run_id IS NOT NULL OR linked.execution_run_id IS NOT NULL)
+      ) OR (
+        workspace."sourceIssueId" IS NOT NULL AND EXISTS (
+          SELECT 1 FROM ${issues} linked
+          JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id
+            AND live_run.id IN (linked.checkout_run_id, linked.execution_run_id)
+            AND live_run.status IN ('queued', 'running')
+          WHERE linked.company_id = workspace."companyId"
+            AND linked.id = workspace."sourceIssueId"
+            AND (linked.checkout_run_id IS NOT NULL OR linked.execution_run_id IS NOT NULL)
+        )
       )`);
     return new Set(rows.map(row => row.id));
   }

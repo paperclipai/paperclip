@@ -367,5 +367,22 @@ export const heartbeatRuns = pgTable(
       .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
       .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
+    companyCtxRecoveryActionCreatedIdx: index("heartbeat_runs_company_ctx_recovery_action_created_idx")
+      .on(
+        table.companyId,
+        sql`(${table.contextSnapshot} ->> 'recoveryActionId')`,
+        table.createdAt.desc(),
+        table.id.desc(),
+      )
+      .where(sql`(${table.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL`)
+      .concurrently(),
+    companyCtxIssueUpdatedIdx: index("heartbeat_runs_company_ctx_issue_updated_idx")
+      .on(
+        table.companyId,
+        sql`(${table.contextSnapshot} ->> 'issueId')`,
+        table.updatedAt.desc(),
+      )
+      .where(sql`(${table.contextSnapshot} ->> 'issueId') IS NOT NULL`)
+      .concurrently(),
   }),
 );
