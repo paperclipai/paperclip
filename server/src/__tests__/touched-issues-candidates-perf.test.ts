@@ -368,63 +368,84 @@ describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", 
       );
       expect(priorityQuery).toBeDefined();
 
-      const analyzed = await planDb.transaction(async (tx) => {
-        await tx.execute(sql`SET LOCAL plan_cache_mode = 'force_generic_plan'`);
-        const rawClient = (tx as unknown as {
-          session?: {
-            client?: { unsafe: (q: string, p: unknown[]) => Promise<Array<Record<string, unknown>>> };
-          };
-        }).session?.client;
-        const rows = await rawClient!.unsafe(
-          `EXPLAIN (ANALYZE, FORMAT JSON) ${priorityQuery!.query}`,
-          priorityQuery!.params,
-        );
-        return (rows[0]?.["QUERY PLAN"] as Array<Record<string, unknown>>)[0]!["Plan"] as Record<
-          string,
-          unknown
-        >;
-      });
-
-      const allNodes: Array<Record<string, unknown>> = [];
-      const walk = (node: Record<string, unknown>) => {
-        allNodes.push(node);
-        if (Array.isArray(node["Plans"])) {
-          for (const child of node["Plans"]) walk(child as Record<string, unknown>);
+      for (const refresh of ["ANALYZE", "VACUUM ANALYZE"]) {
+        for (const table of ["issues", "issue_comments", "activity_log"]) {
+          await ctx.db.execute(sql.raw(`${refresh} ${table}`));
         }
-      };
-      walk(analyzed);
+        const analyzed = await planDb.transaction(async (tx) => {
+          await tx.execute(sql`SET LOCAL plan_cache_mode = 'force_generic_plan'`);
+          const rawClient = (tx as unknown as {
+            session?: {
+              client?: { unsafe: (q: string, p: unknown[]) => Promise<Array<Record<string, unknown>>> };
+            };
+          }).session?.client;
+          const rows = await rawClient!.unsafe(
+            `EXPLAIN (ANALYZE, FORMAT JSON) ${priorityQuery!.query}`,
+            priorityQuery!.params,
+          );
+          return (rows[0]?.["QUERY PLAN"] as Array<Record<string, unknown>>)[0]!["Plan"] as Record<
+            string,
+            unknown
+          >;
+        });
 
-      const recentCommentsAgg = allNodes.find(
-        (n) => n["Subplan Name"] === "CTE recent_comments_agg",
-      );
-      const recentLogsAgg = allNodes.find(
-        (n) => n["Subplan Name"] === "CTE recent_logs_agg",
-      );
-      expect(recentCommentsAgg).toBeDefined();
-      expect(recentLogsAgg).toBeDefined();
-      expect(Number(recentCommentsAgg!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
-      expect(Number(recentLogsAgg!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+        const allNodes: Array<Record<string, unknown>> = [];
+        const walk = (node: Record<string, unknown>) => {
+          allNodes.push(node);
+          if (Array.isArray(node["Plans"])) {
+            for (const child of node["Plans"]) walk(child as Record<string, unknown>);
+          }
+        };
+        walk(analyzed);
 
-      const remainingCommentLateralProbes = allNodes.filter(
-        (n) =>
-          n["Index Name"] === "issue_comments_company_issue_created_at_idx" &&
-          typeof n["Index Cond"] === "string" &&
-          n["Index Cond"].includes("created_at >="),
-      );
-      const remainingLogLateralProbes = allNodes.filter(
-        (n) =>
-          n["Index Name"] === "activity_log_company_entity_created_idx" &&
-          typeof n["Index Cond"] === "string" &&
-          n["Index Cond"].includes("created_at >="),
-      );
-      expect(remainingCommentLateralProbes.length).toBeGreaterThan(0);
-      expect(remainingLogLateralProbes.length).toBeGreaterThan(0);
-      expect(
-        remainingCommentLateralProbes.every((n) => Number(n["Actual Loops"] ?? 0) === 0),
-      ).toBe(true);
-      expect(
-        remainingLogLateralProbes.every((n) => Number(n["Actual Loops"] ?? 0) === 0),
-      ).toBe(true);
+        const recentCommentsAgg = allNodes.find(
+          (n) => n["Subplan Name"] === "CTE recent_comments_agg",
+        );
+        const recentLogsAgg = allNodes.find(
+          (n) => n["Subplan Name"] === "CTE recent_logs_agg",
+        );
+        expect(recentCommentsAgg).toBeDefined();
+        expect(recentLogsAgg).toBeDefined();
+        expect(Number(recentCommentsAgg!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+        expect(Number(recentLogsAgg!["Actual Rows"] ?? 0)).toBeGreaterThan(0);
+
+        const remainingCommentLateralProbes = allNodes.filter(
+          (n) =>
+            n["Index Name"] === "issue_comments_company_issue_created_at_idx" &&
+            typeof n["Index Cond"] === "string" &&
+            n["Index Cond"].includes("issue_id =") &&
+            n["Index Cond"].includes("created_at >="),
+        );
+        const remainingLogLateralProbes = allNodes.filter(
+          (n) =>
+            n["Index Name"] === "activity_log_company_entity_created_idx" &&
+            typeof n["Index Cond"] === "string" &&
+            n["Index Cond"].includes("entity_id =") &&
+            n["Index Cond"].includes("created_at >="),
+        );
+        expect(remainingCommentLateralProbes.length).toBeGreaterThan(0);
+        expect(remainingLogLateralProbes.length).toBeGreaterThan(0);
+        expect(
+          remainingCommentLateralProbes.every((n) => Number(n["Actual Loops"] ?? 0) === 0),
+        ).toBe(true);
+        expect(
+          remainingLogLateralProbes.every((n) => Number(n["Actual Loops"] ?? 0) === 0),
+        ).toBe(true);
+
+        for (const relation of ["issue_comments", "activity_log"]) {
+          const scans = allNodes.filter((n) => n["Relation Name"] === relation);
+          expect(scans.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
+          const rowsRead = scans.reduce(
+            (total, n) =>
+              total +
+              (Number(n["Actual Rows"] ?? 0) + Number(n["Rows Removed by Filter"] ?? 0)) *
+                Number(n["Actual Loops"] ?? 0),
+            0,
+          );
+          expect(rowsRead).toBeGreaterThan(0);
+          expect(rowsRead).toBeLessThan(1_000);
+        }
+      }
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
