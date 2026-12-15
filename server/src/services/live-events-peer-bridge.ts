@@ -341,33 +341,23 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
   }
 
   async function drainOutboundLoop(): Promise<void> {
-    try {
-      while (!disposed && transport) {
-        if (readyBatches.length === 0) {
-          sealPendingBatch();
-        }
-        const envelope = readyBatches.shift();
-        if (!envelope) break;
-
-        inFlightBroadcasts += 1;
-        try {
-          await Promise.resolve(transport.broadcast(envelope));
-        } catch (error) {
-          transport.onError?.(error, envelope);
-        } finally {
-          inFlightBroadcasts -= 1;
-        }
+    while (!disposed && transport) {
+      if (readyBatches.length === 0) {
+        sealPendingBatch();
       }
-    } finally {
-      drainingOutbound = null;
-      if (
-        !disposed &&
-        transport &&
-        (readyBatches.length > 0 || pendingFrames.length > 0) &&
-        !microtaskScheduled
-      ) {
-        microtaskScheduled = true;
-        queueMicrotask(kickOutboundDrain);
+      const envelope = readyBatches.shift();
+      if (!envelope) break;
+
+      inFlightBroadcasts += 1;
+      try {
+        // Yield through a resolved microtask before invoking broadcast() so a
+        // synchronous throw cannot finish drainOutboundLoop() before
+        // `drainingOutbound` is stored by kickOutboundDrain().
+        await Promise.resolve().then(() => transport.broadcast(envelope));
+      } catch (error) {
+        transport.onError?.(error, envelope);
+      } finally {
+        inFlightBroadcasts -= 1;
       }
     }
   }
@@ -389,7 +379,22 @@ export function createLiveEventPeerBridge(options: CreateLiveEventPeerBridgeOpti
     sealPendingBatch();
     if (readyBatches.length === 0) return;
 
-    drainingOutbound = drainOutboundLoop();
+    let drainPromise!: Promise<void>;
+    drainPromise = drainOutboundLoop().finally(() => {
+      if (drainingOutbound === drainPromise) {
+        drainingOutbound = null;
+      }
+      if (
+        !disposed &&
+        transport &&
+        (readyBatches.length > 0 || pendingFrames.length > 0) &&
+        !microtaskScheduled
+      ) {
+        microtaskScheduled = true;
+        queueMicrotask(kickOutboundDrain);
+      }
+    });
+    drainingOutbound = drainPromise;
   }
 
   function enqueueOutbound(event: LiveEvent) {

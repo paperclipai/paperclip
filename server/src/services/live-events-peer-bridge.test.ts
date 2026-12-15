@@ -1012,4 +1012,42 @@ describe("live-events-peer-bridge", () => {
       bridge.dispose();
     }
   });
+
+  it("recovers cleanly when transport.broadcast throws synchronously without stalling flush or future sends", async () => {
+    const onError = vi.fn();
+    const sent: PeerLiveEventBatchEnvelope[] = [];
+    let attempt = 0;
+
+    const bridge = createLiveEventPeerBridge({
+      localBootId: "worker-sync-throw",
+      transport: {
+        localBootId: "worker-sync-throw",
+        broadcast: (envelope) => {
+          attempt += 1;
+          if (attempt === 1) {
+            throw new Error("synchronous transport failure");
+          }
+          sent.push(envelope);
+        },
+        onError,
+      },
+    });
+
+    try {
+      bridge.enqueueOutbound(makeEvent(1, "company-sync-throw", "first"));
+      await bridge.flush();
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(sent).toHaveLength(0);
+      expect(bridge.metrics().inFlightBroadcasts).toBe(0);
+
+      // Subsequent batch must still dispatch and flush normally.
+      bridge.enqueueOutbound(makeEvent(2, "company-sync-throw", "second"));
+      await bridge.flush();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.frames.map((f) => f.originSeq)).toEqual([2]);
+      expect(bridge.metrics().inFlightBroadcasts).toBe(0);
+    } finally {
+      bridge.dispose();
+    }
+  });
 });
