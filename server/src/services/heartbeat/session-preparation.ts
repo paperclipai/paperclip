@@ -96,7 +96,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     !earlyResetTaskSession && taskSession?.lastRunId
       ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
       : Promise.resolve(false);
-  // Prevent unhandledRejection if an earlier read throws or sessionConfigFreshness.reset short-circuits.
   runContentDeletedPromise.catch(() => {});
 
   const [latestAgentConfigRevision, managedInstructions] = await Promise.all([

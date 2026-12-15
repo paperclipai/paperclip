@@ -158,7 +158,6 @@ describe("prepareHeartbeatSession", () => {
       createInput({ storedFingerprint: "fp-match", getLatestAgentConfigRevision }),
     );
 
-    // All three independent I/O reads must be in flight simultaneously before any resolves.
     await vi.waitFor(() => {
       expect(maxInFlight).toBe(3);
     });
