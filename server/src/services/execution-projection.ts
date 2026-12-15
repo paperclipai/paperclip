@@ -21,6 +21,7 @@ import { workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
 import { readTaskDrain } from "./task-admission.js";
 import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../startup-recovery-state.js";
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
+import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
@@ -364,6 +365,13 @@ export async function executionProjectionsForRuns(
   const settlingPredecessorKeys = new Set<string>();
   for (const [runId, candidates] of candidatesByRun) {
     if (candidates.some((id) => pendingPredecessorIds.has(id))) settlingPredecessorKeys.add(runId);
+  }
+  for (const run of queuedRuns) {
+    if (settlingPredecessorKeys.has(run.id)) continue;
+    const issueId = issueIdOf(run);
+    if (issueId && nativeSessionCleanupBlock({ companyId, issueId }) !== null) {
+      settlingPredecessorKeys.add(run.id);
+    }
   }
 
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
