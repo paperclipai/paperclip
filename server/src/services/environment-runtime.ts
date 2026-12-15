@@ -1752,8 +1752,8 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
-      const [parsedResult, preResolvedPluginResult] = await measureRunPhase("environment.acquire.config", () =>
-        Promise.allSettled([
+      const { parsed, preResolvedPlugin } = await measureRunPhase("environment.acquire.config", async () => {
+        const [parsedResult, preResolvedPluginResult] = await Promise.allSettled([
           resolveEnvironmentDriverConfigForRuntime(db, input.companyId, configuredEnvironment, {
             issueId: input.issueId,
             heartbeatRunId: input.heartbeatRunId,
@@ -1763,10 +1763,22 @@ function createSandboxEnvironmentDriver(
           preResolvedProviderName
             ? resolveSandboxProviderPlugin({ provider: preResolvedProviderName })
             : Promise.resolve(null),
-        ]),
-      );
-      if (parsedResult.status === "rejected") throw parsedResult.reason;
-      const parsed = parsedResult.value;
+        ]);
+        if (parsedResult.status === "rejected") throw parsedResult.reason;
+        const resolvedParsed = parsedResult.value;
+        if (
+          resolvedParsed.driver === "sandbox" &&
+          storedParsed.driver === "sandbox" &&
+          preResolvedProviderName === resolvedParsed.config.provider &&
+          preResolvedPluginResult.status === "rejected"
+        ) {
+          throw preResolvedPluginResult.reason;
+        }
+        return {
+          parsed: resolvedParsed,
+          preResolvedPlugin: preResolvedPluginResult.status === "fulfilled" ? preResolvedPluginResult.value : null,
+        };
+      });
       if (parsed.driver !== "sandbox" || storedParsed.driver !== "sandbox") {
         throw new Error(`Expected sandbox environment config for driver "${input.environment.driver}".`);
       }
@@ -1796,15 +1808,12 @@ function createSandboxEnvironmentDriver(
 
       // Check if this provider should be handled by a plugin.
       if (!isBuiltinSandboxProvider(parsed.config.provider)) {
-        let pluginProvider: Awaited<ReturnType<typeof resolveSandboxProviderPlugin>>;
-        if (preResolvedProviderName === parsed.config.provider) {
-          if (preResolvedPluginResult.status === "rejected") throw preResolvedPluginResult.reason;
-          pluginProvider = preResolvedPluginResult.value!;
-        } else {
-          pluginProvider = await measureRunPhase("environment.acquire.config", () =>
-            resolveSandboxProviderPlugin({ provider: parsed.config.provider }),
-          );
-        }
+        const pluginProvider =
+          preResolvedProviderName === parsed.config.provider && preResolvedPlugin !== null
+            ? preResolvedPlugin
+            : await measureRunPhase("environment.acquire.config", () =>
+                resolveSandboxProviderPlugin({ provider: parsed.config.provider }),
+              );
         if (pluginProvider.state === "missing") {
           throw new Error(
             `Sandbox provider "${parsed.config.provider}" is not registered as a built-in provider and no matching plugin is available.`,
@@ -2115,7 +2124,7 @@ function createSandboxEnvironmentDriver(
             });
           }
         }
-        const acquiredLease = providerLease ?? await measureRunPhase("environment.acquire.create_rpc", () => createOwnedSandbox(db, {
+        const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
           companyId: input.companyId, environmentId: input.environment.id,
           heartbeatRunId: input.heartbeatRunId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
           provider: parsed.config.provider, pluginId: pluginProvider.resolved.plugin.id, driverKey: parsed.config.provider,
@@ -2127,37 +2136,39 @@ function createSandboxEnvironmentDriver(
           timeoutMs: resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs),
         }, async identity => {
           try {
-            return await pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentAcquireLease",
-              {
-                driverKey: parsed.config.provider,
-                companyId: input.companyId,
-                environmentId: input.environment.id,
-                issueId: input.issueId,
-                config: workerConfig,
-                // Plugin SDK requires a string; ad-hoc test leases use a fresh
-                // UUID so providers that validate or persist the runId still see
-                // a well-formed identifier.
-                runId: identity.runId,
-                creationOperationId: identity.id,
-                workspaceMode: input.executionWorkspaceMode ?? undefined,
-                agentId: input.agentId ?? undefined,
-                executionWorkspaceId: input.executionWorkspaceId ?? undefined,
-                // The agent's harness for THIS run, so the plugin picks the matching
-                // runtime image (per-run adapter, mixed-harness environments).
-                // NOTE: environment-runtime.ts has TWO drivers calling
-                // environmentAcquireLease; this plugin-sandbox one is the HEARTBEAT
-                // path. Omitting adapterType here silently falls back to the
-                // environment's default adapter image (a pi agent then runs in the
-                // opencode image and the harness binary is missing at exec time).
-                adapterType: input.adapterType ?? undefined,
-                ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
-                // Forward a caller deadline so the provider configures a provider-side
-                // expiry at or before it and returns the real provider expiry.
-                ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
-                  ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
-                  : {}),
-              },
-          resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs));
+            return await measureRunPhase("environment.acquire.create_rpc", () =>
+              pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentAcquireLease",
+                {
+                  driverKey: parsed.config.provider,
+                  companyId: input.companyId,
+                  environmentId: input.environment.id,
+                  issueId: input.issueId,
+                  config: workerConfig,
+                  // Plugin SDK requires a string; ad-hoc test leases use a fresh
+                  // UUID so providers that validate or persist the runId still see
+                  // a well-formed identifier.
+                  runId: identity.runId,
+                  creationOperationId: identity.id,
+                  workspaceMode: input.executionWorkspaceMode ?? undefined,
+                  agentId: input.agentId ?? undefined,
+                  executionWorkspaceId: input.executionWorkspaceId ?? undefined,
+                  // The agent's harness for THIS run, so the plugin picks the matching
+                  // runtime image (per-run adapter, mixed-harness environments).
+                  // NOTE: environment-runtime.ts has TWO drivers calling
+                  // environmentAcquireLease; this plugin-sandbox one is the HEARTBEAT
+                  // path. Omitting adapterType here silently falls back to the
+                  // environment's default adapter image (a pi agent then runs in the
+                  // opencode image and the harness binary is missing at exec time).
+                  adapterType: input.adapterType ?? undefined,
+                  ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
+                  // Forward a caller deadline so the provider configures a provider-side
+                  // expiry at or before it and returns the real provider expiry.
+                  ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
+                    ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
+                    : {}),
+                },
+                resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs)),
+            );
           } catch (error) {
             const cleanup = readEnvironmentCreationCleanupError(error);
             const ownsReceipt = cleanup === null || (cleanup.companyId === input.companyId &&
@@ -2169,7 +2180,7 @@ function createSandboxEnvironmentDriver(
             }, diagnostic);
             throw error;
           }
-        }));
+        });
 
         // Ad-hoc test leases are never publishable for reuse: storing them
         // as `reuse_by_environment` would let a concurrent heartbeat resume
@@ -3750,7 +3761,7 @@ function createPluginEnvironmentDriver(
           resumed = undefined;
         }
       }
-      const providerLease = resumed ?? await measureRunPhase("environment.acquire.create_rpc", () => createOwnedSandbox(db, {
+      const providerLease = resumed ?? await createOwnedSandbox(db, {
         companyId: input.companyId, environmentId: input.environment.id, heartbeatRunId: input.heartbeatRunId,
         issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
         provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`, pluginId: plugin.id, driverKey: parsed.config.driverKey,
@@ -3759,7 +3770,7 @@ function createPluginEnvironmentDriver(
           ? `${fingerprint}:${input.executionWorkspaceId}` : fingerprint,
         metadata: { driver: "plugin", pluginId: plugin.id, pluginKey: parsed.config.pluginKey, driverKey: parsed.config.driverKey,
           ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}) },
-      }, identity => workerManager.call(plugin.id, "environmentAcquireLease", {
+      }, identity => measureRunPhase("environment.acquire.create_rpc", () => workerManager.call(plugin.id, "environmentAcquireLease", {
         driverKey: parsed.config.driverKey,
         companyId: input.companyId,
         environmentId: input.environment.id,

@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/db";
 import type { Environment } from "@paperclipai/shared";
 import * as executionTimingModule from "../services/execution-preparation-timing.js";
+import * as environmentConfigModule from "../services/environment-config.js";
 const { createRunPreparationTiming, withRunExecutionTiming } = executionTimingModule;
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
@@ -362,6 +363,64 @@ describePostgres("environment-runtime acquireRunLease overlap and sub-spans", ()
       } finally {
         exportSpy.mockRestore();
         shutdownSpy.mockRestore();
+      }
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "marks environment.acquire.config as failed when runtime config resolution rejects",
+    async () => {
+      const f = await seedPluginSandboxFixture();
+      const workerManager = {
+        isRunning: () => true,
+        call: vi.fn(),
+        getWorker: () => ({ supportedMethods: [] }),
+      } as unknown as PluginWorkerManager;
+
+      const phaseOutcomes: Array<{ phase: string; outcome: "ok" | "failed" }> = [];
+      const realMeasureRunPhase = executionTimingModule.measureRunPhase;
+      const measureSpy = vi
+        .spyOn(executionTimingModule, "measureRunPhase")
+        .mockImplementation(async (phase, work, counts) => {
+          try {
+            const value = await realMeasureRunPhase(phase, work, counts);
+            phaseOutcomes.push({ phase, outcome: "ok" });
+            return value;
+          } catch (error) {
+            phaseOutcomes.push({ phase, outcome: "failed" });
+            throw error;
+          }
+        });
+
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+      const configSpy = vi
+        .spyOn(environmentConfigModule, "resolveEnvironmentDriverConfigForRuntime")
+        .mockRejectedValueOnce(new Error("simulated config resolution failure"));
+
+      try {
+        await expect(
+          runtime.acquireRunLease({
+            companyId: f.companyId,
+            environment: f.environment,
+            issueId: null,
+            agentId: f.agentId,
+            heartbeatRunId: f.run1Id,
+            adapterType: "paperclip_runner",
+            persistedExecutionWorkspace: {
+              id: f.executionWorkspaceId,
+              mode: "shared_workspace" as const,
+            },
+          }),
+        ).rejects.toThrow("simulated config resolution failure");
+
+        expect(phaseOutcomes).toContainEqual({
+          phase: "environment.acquire.config",
+          outcome: "failed",
+        });
+      } finally {
+        configSpy.mockRestore();
+        measureSpy.mockRestore();
       }
     },
     EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
