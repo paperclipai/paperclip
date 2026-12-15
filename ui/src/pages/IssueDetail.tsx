@@ -3825,9 +3825,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ? queryKeys.issues.listByParent(resolvedCompanyId, issue.parentId)
         : ["issues", "siblings", "pending"],
     queryFn: () =>
-      issuesApi.list(resolvedCompanyId!, {
+      issuesApi.listAll(resolvedCompanyId!, {
         parentId: issue!.parentId!,
         includeBlockedBy: true,
+        includeReadState: true,
+        inboxArchive: "include",
       }),
     enabled: !!resolvedCompanyId && !!issue?.parentId,
   });
