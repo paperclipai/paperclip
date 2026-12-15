@@ -1,13 +1,15 @@
+import { unprocessable } from "../errors.js";
+import { noteSkillVersionCacheChange } from "./skill-version-retention-notifications.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
 import { skillPackageStore, type StoredSkillVersion } from "./skill-package-store.js";
-import { assertSkillPackageFileSize, packageSha256, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
+import { assertSkillPackageFileSize, packageSha256, skillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, type SkillPackageFile, type SkillPackageManifest } from "./skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillProjection } from "./skill-repository-package.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
-import { ensureSkillCacheDirectory } from "./skill-version-cache.js";
+import { ensureSkillCacheDirectory, withSkillVersionCacheLock } from "./skill-version-cache.js";
 
 type ProjectedFile = SkillPackageFile & { sourcePath?: string; generated?: Buffer };
 // Only the wrapper/policy bytes and file metadata are retained, never a decoded repository.
@@ -56,7 +58,11 @@ export function skillPackageRuntime(db: Db) {
   }
   async function projection(version: StoredSkillVersion, maxBytes?: number): Promise<ProjectedFile[]> {
     const id = version.repositorySnapshotId ?? version.packageSnapshotId;
-    if (!id) throw new Error("Skill version has no package");
+    if (!id) {
+      const inventory = await store.versionFiles(version);
+      if (!inventory.some(file => file.path === "SKILL.md")) throw unprocessable("Skill version has no SKILL.md snapshot.");
+      return skillPackageManifest(inventory).files.map((file, index) => ({ ...file, generated: skillFileBytes(inventory[index]!) }));
+    }
     const manifest = await store.manifest(version.companyId, id);
     const key = `${version.companyId}:${version.id}:${manifest.contentHash}`;
     const files = originalFiles(version, manifest);
@@ -82,6 +88,8 @@ export function skillPackageRuntime(db: Db) {
     }
     // Retain only tiny generated wrappers/policies per version. Shared package
     // file metadata follows the bounded manifest cache through the WeakMap.
+    // Another reader can populate this key while we await the original files.
+    if (projections.has(key)) return [...files, ...generatedFiles];
     const bytes = generatedFiles.reduce((sum, file) => sum + (file.generated?.length ?? 0) + 512, 0);
     while (projections.size && (projections.size >= MAX_PROJECTIONS || projectionBytes + bytes > MAX_PROJECTION_BYTES)) {
       const first = projections.keys().next().value!;
@@ -96,23 +104,40 @@ export function skillPackageRuntime(db: Db) {
     const parent = path.dirname(directory);
     await ensureSkillCacheDirectory(parent, true);
     if (await measureRunPhase("skills.version.verify", () => verifySkillPackageDirectory(directory, files), { fileCount: files.length })) return directory;
-    return store.withPackage(version.companyId, (version.repositorySnapshotId ?? version.packageSnapshotId)!, async root => {
+    return withSkillVersionCacheLock(db, version.companyId, async () => {
+      // Another writer may have completed our miss while we waited.
+      if (await verifySkillPackageDirectory(directory, files)) return directory;
+      const id = version.repositorySnapshotId ?? version.packageSnapshotId;
+      return id ? store.withPackage(version.companyId, id, stage) : stage();
+    });
+
+    async function stage(root?: string) {
+      const startedAt = Date.now();
       const staging = await fs.mkdtemp(path.join(parent, `.${version.id}-`));
       try {
-        for (const file of files) {
-          const target = path.join(staging, file.path);
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          if (file.generated) await fs.writeFile(target, file.generated);
-          else await fs.copyFile(path.join(root, file.sourcePath!), target);
-          await fs.chmod(target, file.executable ? 0o555 : 0o444);
+        const parents = new Set(files.map(file => path.dirname(file.path)));
+        for (const folder of parents) await fs.mkdir(path.join(staging, folder), { recursive: true });
+        // Drain each batch before cleanup, even when a copy fails.
+        for (let start = 0; start < files.length; start += 24) {
+          const results = await Promise.allSettled(files.slice(start, start + 24).map(async file => {
+            const target = path.join(staging, file.path);
+            const mode = file.executable ? 0o555 : 0o444;
+            if (file.generated) return fs.writeFile(target, file.generated, { mode });
+            await fs.copyFile(path.join(root!, file.sourcePath!), target);
+            await fs.chmod(target, mode);
+          }));
+          for (const result of results) if (result.status === "rejected") throw result.reason;
         }
         if (!await verifySkillPackageDirectory(staging, files)) throw new Error("Prepared skill version failed integrity verification");
         await fs.rm(directory, { recursive: true, force: true });
         await fs.rename(staging, directory);
         relocateSkillPackageVerification(staging, directory, files);
         return directory;
-      } finally { await fs.rm(staging, { recursive: true, force: true }); }
-    });
+      } finally {
+        noteSkillVersionCacheChange(directory, { occurredAt: startedAt });
+        await fs.rm(staging, { recursive: true, force: true });
+      }
+    }
   }
   async function readFile(version: StoredSkillVersion, relative: string, maxBytes?: number) {
     const id = (version.repositorySnapshotId ?? version.packageSnapshotId)!;

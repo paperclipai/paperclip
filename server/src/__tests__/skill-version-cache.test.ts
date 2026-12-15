@@ -10,7 +10,7 @@ import { agents, heartbeatRuns, heartbeatRunEvents, issues, issueRecoveryActions
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.js";
 import { skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "../services/skill-version-cache.js";
-
+import { onSkillVersionCacheChange } from "../services/skill-version-retention-notifications.js";
 import { skillVersionRetentionService } from "../services/skill-version-retention.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { canonicalNativeRuntimeContextDigest, parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -76,6 +76,105 @@ describePostgres("immutable skill version cache", () => {
     }
     return { companyId, skillId, key, versions, resolve };
   }
+
+  it("reports publication only when a version is built or repaired", async () => {
+    const f = await fixture();
+    const changes: string[] = [];
+    const unsubscribe = onSkillVersionCacheChange(change => {
+      if (change.companyId === f.companyId) changes.push(change.source);
+    });
+    try {
+      const version = f.versions[0]!.id;
+      const first = await f.resolve(version);
+      await f.resolve(version);
+      await fs.unlink(path.join(first.source, "SKILL.md"));
+      await f.resolve(version);
+      expect(changes).toEqual(["publication", "access", "access", "publication", "access"]);
+    } finally { unsubscribe(); }
+  });
+
+  it("lets a warm reader finish while a different version is being published", async () => {
+    const f = await fixture();
+    const [cold, warm] = f.versions;
+    await f.resolve(warm!.id);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const rename = fs.rename.bind(fs);
+    const target = skillVersionCachePaths(f.companyId, f.skillId, cold!.id).directory;
+    vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (to === target) {
+        entered.resolve();
+        await release.promise;
+      }
+      return rename(from, to);
+    });
+    const publishing = f.resolve(cold!.id);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([entered.promise, publishing.then(() => { throw new Error("Publication barrier missed"); })]);
+      expect(await Promise.race([f.resolve(warm!.id), new Promise(resolve => {
+        timer = setTimeout(() => resolve("blocked"), 2000);
+      })])).toMatchObject({ versionId: warm!.id });
+    } finally {
+      clearTimeout(timer);
+      release.resolve();
+      await publishing;
+    }
+  });
+
+  it("publishes one cold version across clients and retries an interrupted write", async () => {
+    const f = await fixture();
+    const id = f.versions[0]!.id;
+    const target = skillVersionCachePaths(f.companyId, f.skillId, id).directory;
+    const changes: string[] = [];
+    const unsubscribe = onSkillVersionCacheChange(change => {
+      if (change.directory === target) changes.push(change.source);
+    });
+    const other = createDb(external ?? database!.connectionString);
+    try {
+      vi.spyOn(fs, "copyFile").mockRejectedValueOnce(new Error("copy interrupted"));
+      const options = { onlyKeys: new Set([f.key]), versionSelections: new Map([[f.key, id]]) };
+      const service = companySkillService(other);
+      expect(await service.listRuntimeSkillEntries(f.companyId, options)).toMatchObject([
+        { sourceStatus: "missing", missingDetail: expect.stringContaining("copy interrupted") },
+      ]);
+      expect(changes).toEqual(["publication"]);
+      expect(await fs.readdir(path.dirname(target))).toEqual([]);
+      changes.length = 0;
+      const [first, second] = await Promise.all([f.resolve(id), service.listRuntimeSkillEntries(f.companyId, options)]);
+      expect(second).toEqual([first]);
+      expect(changes.sort()).toEqual(["access", "access", "publication"]);
+    } finally {
+      unsubscribe();
+      await other.$client.end({ timeout: 0 });
+    }
+  });
+
+  it("resolves pinned owners in one batch and keeps saved aliases scoped to the company", async () => {
+    const f = await fixture();
+    const foreign = await fixture();
+    const keys = Array.from({ length: 12 }, (_, index) => `saved/alias-${index}`);
+    const pins = new Map(keys.map(key => [key, f.versions[0]!.id]));
+    pins.set("foreign", foreign.versions[0]!.id);
+    pins.set(f.key, randomUUID());
+    const statements: string[] = [];
+    const debug = db.$client.options.debug;
+    db.$client.options.debug = (_connection, query) => { statements.push(query); };
+    try {
+      const entries = await companySkillService(db).listRuntimeSkillEntries(f.companyId, {
+        onlyKeys: new Set(pins.keys()), versionSelections: pins, admittedVersionsOnly: true,
+      });
+      expect(entries.map(entry => entry.key).sort()).toEqual(keys.sort());
+      expect(entries.every(entry => entry.versionId === f.versions[0]!.id)).toBe(true);
+      expect(statements.filter(query => query.includes('from "company_skill_versions" inner join "company_skills"'))).toHaveLength(1);
+      // Selected rows, pin owners, version metadata and package descriptors.
+      expect(statements).toHaveLength(4);
+    } finally { db.$client.options.debug = debug; }
+    const denied = companySkillService(db, { actor: { type: "none" } });
+    expect(await denied.listRuntimeSkillEntries(f.companyId, {
+      onlyKeys: new Set(pins.keys()), versionSelections: pins, admittedVersionsOnly: true,
+    })).toEqual([]);
+  });
 
   it("rebuilds an old repository-backed version from database bytes with upstream unavailable", async () => {
     const upstream = vi.fn(() => Promise.reject(new Error("Upstream is unavailable")));

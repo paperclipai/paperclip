@@ -49,7 +49,7 @@ recovery of that scheduling state.
 
 | State change | Owning boundary to use |
 | --- | --- |
-| Materialization success or interrupted staging | `runVersionSnapshotFlight` completion, including failure |
+| Materialization success or interrupted staging | Version staging completes or fails. Verified hits only report access. |
 | Reuse of a materialized version | `touchSkillVersionCache` atomic marker replacement |
 | New version/current/newest selection | `companySkillService.createVersion` inside its caller-owned or local transaction |
 | Failed fork cleanup and skill deletion | Existing company-skill deletion transactions |

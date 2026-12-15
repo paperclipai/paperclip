@@ -17,22 +17,40 @@ import { noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
 export const SKILL_VERSION_CACHE_IDLE_MS = 60 * 60 * 1000;
-const locks = new AsyncLocalStorage<Array<{ db: Db; companyId: string }>>();
+const locks = new AsyncLocalStorage<Array<{ db: Db; companyId: string; publish: (tryOnly: boolean) => Promise<void> }>>();
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export class SkillCacheBusy extends Error {}
-/** Hold through publication AND durable run pinning, not just file creation. */
-export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, action: () => Promise<T>, tryOnly = false): Promise<T> {
+/** Hold through durable pinning. Preparation shares the cache until a nested
+ * write. Outermost maintenance takes exclusive ownership (true means try only). */
+export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, action: () => Promise<T>, mode: boolean | "prepare" = false): Promise<T> {
   const held = locks.getStore() ?? [];
-  if (held.some(lock => lock.db === db && lock.companyId === companyId)) return action();
+  const scope = held.find(lock => lock.db === db && lock.companyId === companyId);
+  if (scope) {
+    if (mode !== "prepare") await scope.publish(mode);
+    return action();
+  }
   // Preparation uses the ordinary pool for version/pin writes. Borrowing a pool
   // connection for this lock would deadlock installations with a one-slot pool.
   const acquired = beginRunPhase("skills.cache.acquire");
   return withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
     const key = `skill_version_cache:${companyId}`;
-    if (tryOnly) {
-      const rows = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`);
-      if (!rows[0]?.acquired) throw new SkillCacheBusy();
-    } else await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+    async function exclusive(name: string, tryOnly: boolean) {
+      if (tryOnly) {
+        const rows = await tx.execute<{ acquired: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${name}, 0)) as acquired`);
+        if (!rows[0]?.acquired) throw new SkillCacheBusy();
+      } else await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${name}, 0))`);
+    }
+    // Maintenance and older servers take the original key exclusively. Readers
+    // keep it shared through pinning. Never upgrade it: two misses could deadlock.
+    // Nested writes take one additional key, always second, on the same transaction.
+    if (mode === "prepare") await tx.execute(sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`);
+    else await exclusive(key, mode);
+    let writing = mode !== "prepare";
+    async function publish(tryOnly: boolean) {
+      if (writing) return;
+      await exclusive(`skill_version_publish:${companyId}`, tryOnly);
+      writing = true;
+    }
     acquired();
     // Preparation can outlast idle_in_transaction_session_timeout while this
     // lock-only transaction waits; losing the session would release the lock.
@@ -40,7 +58,7 @@ export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, ac
       sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`,
     );
     return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms),
-      () => locks.run([...held, { db, companyId }], action));
+      () => locks.run([...held, { db, companyId, publish }], action));
   })).catch(error => {
     acquired(true);
     throw error;

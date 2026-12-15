@@ -7,7 +7,7 @@ import { verifyFileManifest } from "./file-manifest-cache.js";
 import { skillPackageStorageEnabled, skillPackageStore, skillVersionFileMap, skillVersionUsesWholePackage, skillVersionMetadataColumns, withSkillPackageReadScope, type StoredSkillVersion } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
 import type { SkillPackageFileMapping } from "@paperclipai/db";
-import { ensureSkillCacheDirectory, protectedVersions, withSkillVersionCacheLock } from "./skill-version-cache.js";
+import { ensureSkillCacheDirectory, protectedVersions, skillVersionCachePaths, withSkillVersionCacheLock } from "./skill-version-cache.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
 import { retainProjectSkillAccess, skillAccessService } from "./skill-access.js";
@@ -3989,10 +3989,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const companyId = skill.companyId;
     if (skill.currentVersionId && (skill.sourceType !== "local_path" || skill.metadata?.skillSourceId || skill.metadata?.sourceKind === "paperclip_bundled")) {
       const versionId = skill.currentVersionId;
-      return withSkillVersionCacheLock(db, companyId, async () => {
+      return withSkillVersionCacheLock(packageDb, companyId, async () => {
         const version = await readVersionMetadata(companyId, skill.id, versionId);
         if (!version) throw unprocessable("Installed skill version is unavailable.");
-        const sourceLocator = await materializeVersionSnapshot(companyId, skill, version);
+        const sourceLocator = await executionContent.materialize(version);
         return auditInstalledSkillBytes({
           ...skill,
           sourceType: "local_path",
@@ -6391,10 +6391,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return repositorySkillProjection(await packageReader.files(companyId, version.repositorySnapshotId, true), version.repositorySkillPath);
   }
 
-  async function materializeVersionSnapshot(companyId: string, skill: CompanySkill, version: StoredSkillVersion): Promise<string> {
-    return executionContent.withReadableVersion({ companyId, skillId: skill.id, versionId: version.id }, async directory => directory);
-  }
-
   function resolveRuntimeSkillMaterializedPath(companyId: string, skill: Pick<CompanySkill, "key" | "slug">) {
     const runtimeRoot = path.resolve(resolveManagedSkillsRoot(companyId), "__runtime__");
     return path.resolve(runtimeRoot, buildSkillRuntimeName(skill.key, skill.slug));
@@ -6411,7 +6407,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const selectedVersionId = options.versionSelections?.get(skill.key)
       ?? (options.snapshotLatest || skill.sourceType !== "local_path" || skill.metadata?.sourceKind === "paperclip_bundled" || (skill.metadata?.skillSourceId && skill.metadata?.snapshotHash) || skill.accessSourceId ? skill.currentVersionId : null);
     if (selectedVersionId) {
-      const versionPath = path.resolve(resolveManagedSkillsRoot(companyId), "__versions__", skill.id, selectedVersionId);
+      const { directory: versionPath } = skillVersionCachePaths(companyId, skill.id, selectedVersionId);
       const version = await measureRunPhase("skills.version.read", () => readVersionMetadata(companyId, skill.id, selectedVersionId));
       if (!version) {
         return {
@@ -6439,9 +6435,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
               detail: "The selected skill version will be materialized on the next run." };
           }
         }
-        const versionSource = await measureRunPhase("skills.version.materialize", () => materializeVersionSnapshot(companyId, skill, version));
-        if (versionSource) return { status: "available", source: versionSource };
-        return { status: "missing", source: versionPath, detail: "The selected skill version produced no files." };
+        const versionSource = await measureRunPhase("skills.version.materialize", () => executionContent.materialize(version));
+        return { status: "available", source: versionSource };
       } catch (error) {
         return {
           status: "missing",
@@ -6528,15 +6523,17 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     // unrelated source permissions; restricted selections still authorize now.
     const requested = options.onlyKeys ?? (options.selectionConfig && !options.includeLegacy
       ? new Set(readPaperclipSkillSyncPreference(options.selectionConfig).desiredSkills) : null);
-    const columns = { key: companySkills.key, slug: companySkills.slug, sourceLocator: companySkills.sourceLocator,
-      sourceKind: sql<string>`${companySkills.metadata}->>'sourceKind'`, accessSourceId: companySkills.accessSourceId };
-    let installed = requested?.size && visibility().canReadCompany(companyId) ? await db.select(columns)
-      .from(companySkills).where(and(eq(companySkills.companyId, companyId), inArray(companySkills.key, [...requested]))) : [];
-    if (requested && installed.some(skill => skill.accessSourceId !== null)) {
+    // Inventory can only supply unpinned keys. Saved aliases may no longer
+    // exist in the inventory; authorize their actual owners in the batch below.
+    const unpinned = requested && [...requested].filter(key => !options.versionSelections?.get(key));
+    const columns = { accessSourceId: companySkills.accessSourceId };
+    let installed = unpinned?.length && visibility().canReadCompany(companyId) ? await db.select(columns)
+      .from(companySkills).where(and(eq(companySkills.companyId, companyId), inArray(companySkills.key, unpinned))) : [];
+    if (unpinned && installed.some(skill => skill.accessSourceId !== null)) {
       installed = await db.select(columns).from(companySkills).where(and(eq(companySkills.companyId, companyId),
-        inArray(companySkills.key, [...requested]), await visibility().condition(companyId)));
+        inArray(companySkills.key, unpinned), await visibility().condition(companyId)));
     }
-    const preparedSelection = requested && installed.length === requested.size;
+    const preparedSelection = requested && installed.length === unpinned?.length;
     if (!preparedSelection) {
       await measureRunPhase("skills.inventory", () => ensureSkillInventoryCurrent(companyId));
     }
@@ -6545,7 +6542,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       // the probe and consumption must fail closed.
       const runtimeOptions = preparedSelection ? { ...selected, onlyKeys: requested } : selected;
       const entries = await listRuntimeSkillEntriesLocked(companyId, runtimeOptions,
-        Boolean(preparedSelection && installed.every(skill => skill.accessSourceId === null)));
+        Boolean(preparedSelection && installed.length === requested.size && installed.every(skill => skill.accessSourceId === null)));
       return measureRunPhase("skills.consume", () => consume(entries));
     };
     // Saved versions only: nothing is published to or pinned in the cache, so
@@ -6553,7 +6550,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (options.admittedVersionsOnly) {
       return withSkillPackageReadScope(db, () => resolve({ ...options, snapshotLatest: false }));
     }
-    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(db, companyId, () => resolve(options)));
+    return withSkillPackageReadScope(db, () => withSkillVersionCacheLock(packageDb, companyId, () => resolve(options), "prepare"));
   }
 
   async function listRuntimeSkillEntriesLocked(
@@ -6566,19 +6563,32 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       (options.includeLegacy ? resolveLegacyPaperclipDesiredSkillNames : resolvePaperclipDesiredSkillNames)(
         options.selectionConfig, references.map(skill => ({ key: skill.key, runtimeName: buildSkillRuntimeName(skill.key, skill.slug) }))),
     ) : undefined);
-    let skills = await measureRunPhase("skills.rows", () => readFullSkillRows(companyId, selectedKeys, unrestrictedOnly));
-    for (const [key, versionId] of options.versionSelections ?? []) {
-      if (!versionId || (selectedKeys && !selectedKeys.has(key))) continue;
-      const [version] = await db.select({ skillId: companySkillVersions.companySkillId }).from(companySkillVersions)
-        .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.id, versionId)));
-      // A saved JSONB selection map has a different key order from the fresh
-      // name/key query. Replace existing rows in place so pinning versions does
-      // not reorder the server-produced preference (and its session fingerprint).
-      const index = skills.findIndex(skill => skill.key === key);
-      if (index !== -1) skills.splice(index, 1);
-      const owner = version ? await getById(companyId, version.skillId) : null;
-      if (owner) skills.splice(index === -1 ? skills.length : index, 0,
-        { ...owner, key, slug: owner.key === key ? owner.slug : key.split("/").at(-1)! });
+    const readRows = () => measureRunPhase("skills.rows", () => readFullSkillRows(companyId, selectedKeys, unrestrictedOnly));
+    let skills = await readRows();
+    // Unpinned local directories can create a new version. Re-read their current
+    // version after joining the writers, before any selection or pin callback.
+    if (!options.admittedVersionsOnly && skills.some(skill => skill.sourceType === "local_path"
+      && skill.metadata?.sourceKind !== "paperclip_bundled" && !options.versionSelections?.get(skill.key))) {
+      skills = await withSkillVersionCacheLock(packageDb, companyId, readRows);
+    }
+    const pins = [...(options.versionSelections ?? [])].filter(
+      (pin): pin is [string, string] => !!pin[1] && (!selectedKeys || selectedKeys.has(pin[0])),
+    );
+    if (pins.length) {
+      const owners = await db.select({ versionId: companySkillVersions.id, skill: selectCompanySkillColumns() })
+        .from(companySkillVersions)
+        .innerJoin(companySkills, eq(companySkills.id, companySkillVersions.companySkillId))
+        .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkills.companyId, companyId),
+          inArray(companySkillVersions.id, pins.map(([, id]) => id)), await visibility().condition(companyId)));
+      const byVersion = new Map(owners.map(row => [row.versionId, toCompanySkill(row.skill)]));
+      // Replacing a key preserves its original position in the session fingerprint.
+      const byKey = new Map(skills.map(skill => [skill.key, skill]));
+      for (const [key, versionId] of pins) {
+        const owner = byVersion.get(versionId);
+        if (owner) byKey.set(key, { ...owner, key, slug: owner.key === key ? owner.slug : key.split("/").at(-1)! });
+        else byKey.delete(key);
+      }
+      skills = [...byKey.values()];
     }
     await packages.prefetch(companyId, skills.flatMap(skill => {
       const id = options.versionSelections?.get(skill.key) ?? skill.currentVersionId;

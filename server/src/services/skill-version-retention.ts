@@ -6,7 +6,6 @@ import { and, asc, eq, gt, gte, inArray, lte, sql } from "drizzle-orm";
 import { agents, companies, companySkills, companySkillVersions, type Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { noteSkillVersionCacheChange } from "./skill-version-retention-notifications.js";
 import { logger } from "../middleware/logger.js";
 import { allocatedBytes, ensureSkillCacheDirectory, hasRestorableSnapshot, lastUsedAt,
   protectedVersions, SkillCacheBusy, skillVersionCachePaths, touchSkillVersionCache,
@@ -15,7 +14,7 @@ import { allocatedBytes, ensureSkillCacheDirectory, hasRestorableSnapshot, lastU
 /**
  * Retention for materialized skill version directories.
  *
- * `materializeVersionSnapshot` writes each selected skill version to
+ * `skillExecutionContent.materialize` writes each selected skill version to
  * `<instance>/skills/<companyId>/__versions__/<skillId>/<versionId>/` from the
  * version row's stored file inventory. A directory is a cache: when it is
  * removed while its row survives, the next resolve writes it again. Nothing
@@ -38,42 +37,11 @@ const TRASH_PREFIX = ".trash-";
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const QUERY_BATCH = 500;
 
-// In-process coordination between materialization and pruning, keyed by the
-// absolute version directory. A materialization waits for a pending removal of
-// its directory; a prune skips a directory that a materialization is writing.
-const versionSnapshotFlights = new Map<string, Promise<string>>();
-const versionSnapshotRemovals = new Map<string, Promise<unknown>>();
 // Trash directories this process is deleting right now; a concurrent prune skips them.
 const activeTrash = new Set<string>();
 
 export function resolveCompanySkillVersionsRoot(companyId: string) {
   return path.resolve(resolvePaperclipInstanceRoot(), "skills", companyId, VERSIONS_DIR);
-}
-
-export function resolveSkillVersionSnapshotDir(companyId: string, skillId: string, versionId: string) {
-  return path.join(resolveCompanySkillVersionsRoot(companyId), skillId, versionId);
-}
-
-/**
- * Runs one materialization per version directory at a time. Concurrent callers
- * share the in-flight promise. A pending prune of the same directory finishes
- * first, so a caller never receives a path that a prune is about to remove.
- */
-export async function runVersionSnapshotFlight(skillDir: string, work: () => Promise<string>): Promise<string> {
-  for (;;) {
-    const removal = versionSnapshotRemovals.get(skillDir);
-    if (!removal) break;
-    await removal.catch(() => undefined);
-  }
-  const existing = versionSnapshotFlights.get(skillDir);
-  if (existing) return existing;
-  const startedAt = Date.now();
-  const flight = work();
-  versionSnapshotFlights.set(skillDir, flight);
-  try { return await flight; } finally {
-    if (versionSnapshotFlights.get(skillDir) === flight) versionSnapshotFlights.delete(skillDir);
-    noteSkillVersionCacheChange(skillDir, { occurredAt: startedAt });
-  }
 }
 
 function errorCode(error: unknown) {
@@ -114,22 +82,17 @@ async function removeSnapshotTree(target: string) {
 
 /**
  * Moves a directory out of its readable name in one atomic rename under the
- * shared cache lock. Its unique trash name can be deleted after releasing it.
+ * exclusive cache lock. Its unique trash name can be deleted after releasing it.
  */
 async function removeVersionDirectory(parent: string, name: string): Promise<string | null> {
   const target = path.join(parent, name);
   if (path.dirname(target) !== parent) return null;
-  if (versionSnapshotFlights.has(target) || versionSnapshotRemovals.has(target)) return null;
   const trash = path.join(parent, `${TRASH_PREFIX}${randomUUID()}`);
-  const rename = fs.rename(target, trash);
-  versionSnapshotRemovals.set(target, rename);
   try {
-    await rename;
+    await fs.rename(target, trash);
   } catch (error) {
     if (errorCode(error) === "ENOENT") return null;
     throw error;
-  } finally {
-    versionSnapshotRemovals.delete(target);
   }
   return trash;
 }
@@ -330,12 +293,11 @@ export function skillVersionRetentionService(db: Db, defaults: SkillVersionPrune
         && /^-[a-zA-Z0-9]{6}$/.test(entry.name.slice(37));
       if (!isTrash && !isVersion && !isStaging) { skip("unknown_directory"); continue; }
       if (isTrash) { if (!dryRun) trash.push(target); continue; }
-      // Called under the shared lock both before inspection and immediately
+      // Called under the exclusive lock both before inspection and immediately
       // before rename. A preparation between these calls changes the pins/use.
       const eligible = async (keep: Awaited<ReturnType<typeof protectedVersionIds>>) => {
         if (!shouldContinue()) return null;
         await ensureSkillCacheDirectory(target);
-        if (versionSnapshotFlights.has(target) || versionSnapshotRemovals.has(target)) { skip("cache_busy"); return null; }
         if (!keep.versions) { skip("unknown_run_pins"); return null; }
         if (isVersion && keep.versions.has(entry.name)) {
           const leaseDeadline = keep.leaseDeadlines.get(entry.name);

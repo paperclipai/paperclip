@@ -1,55 +1,33 @@
-import { promises as fs } from "node:fs";
-import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
-import { notFound, unprocessable } from "../errors.js";
+import { notFound } from "../errors.js";
 import { skillAccessService } from "./skill-access.js";
-import { skillPackageStore } from "./skill-package-store.js";
+import { skillPackageStore, type StoredSkillVersion } from "./skill-package-store.js";
 import { skillPackageRuntime } from "./skill-package-runtime.js";
-import { skillPackageManifest, verifySkillPackageDirectory } from "./skill-package-files.js";
-import { skillFileBytes } from "./skill-snapshot.js";
-import { ensureSkillCacheDirectory, skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "./skill-version-cache.js";
-import { runVersionSnapshotFlight } from "./skill-version-retention.js";
+import { skillVersionCachePaths, touchSkillVersionCache, withSkillVersionCacheLock } from "./skill-version-cache.js";
 
 export type SkillContentReference = { companyId: string; skillId: string; versionId: string };
 
 export function skillExecutionContent(db: Db, options: { actor?: AuthorizationActor; packageDb?: Db } = {}) {
-  const packages = skillPackageStore(options.packageDb ?? db);
-  const runtime = skillPackageRuntime(options.packageDb ?? db);
+  const packageDb = options.packageDb ?? db;
+  const packages = skillPackageStore(packageDb);
+  const runtime = skillPackageRuntime(packageDb);
   async function withVersion<T>(reference: SkillContentReference, consume: (directory: string) => Promise<T>): Promise<T> {
     await skillAccessService(db, options.actor).assertSkill(reference.companyId, reference.skillId);
-    return withReadableVersion(reference, consume);
-  }
-  async function withReadableVersion<T>(reference: SkillContentReference, consume: (directory: string) => Promise<T>): Promise<T> {
     const { companyId, skillId, versionId } = reference;
-    return withSkillVersionCacheLock(db, companyId, async () => {
+    return withSkillVersionCacheLock(packageDb, companyId, async () => {
       const version = await packages.version(companyId, skillId, versionId);
       if (!version) throw notFound("Skill version not found");
-      const { directory } = skillVersionCachePaths(companyId, skillId, versionId);
-      await runVersionSnapshotFlight(directory, async () => {
-        if (version.repositorySnapshotId || version.packageSnapshotId) return runtime.materialize(version, directory);
-        const files = await packages.versionFiles(version);
-        if (!files.some(file => file.path === "SKILL.md")) throw unprocessable("Skill version has no SKILL.md snapshot.");
-        const manifest = skillPackageManifest(files);
-        const parent = path.dirname(directory);
-        await ensureSkillCacheDirectory(parent, true);
-        if (await verifySkillPackageDirectory(directory, manifest.files)) return directory;
-        const staging = await fs.mkdtemp(path.join(parent, `.${versionId}-`));
-        try {
-          for (const file of files) {
-            const target = path.join(staging, file.path);
-            await fs.mkdir(path.dirname(target), { recursive: true });
-            await fs.writeFile(target, skillFileBytes(file), { mode: file.executable ? 0o555 : 0o444 });
-          }
-          if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Skill delivery verification failed");
-          await fs.rm(directory, { recursive: true, force: true });
-          await fs.rename(staging, directory);
-          return directory;
-        } finally { await fs.rm(staging, { recursive: true, force: true }); }
-      });
-      await touchSkillVersionCache(companyId, skillId, versionId);
-      return consume(directory);
+      return consume(await materialize(version));
     });
   }
-  return { withVersion, withReadableVersion };
+  /** Caller holds the company cache lock through selection and consumption. */
+  async function materialize(version: StoredSkillVersion) {
+    const { companyId, companySkillId: skillId, id: versionId } = version;
+    const { directory } = skillVersionCachePaths(companyId, skillId, versionId);
+    await runtime.materialize(version, directory);
+    await touchSkillVersionCache(companyId, skillId, versionId);
+    return directory;
+  }
+  return { withVersion, materialize };
 }
