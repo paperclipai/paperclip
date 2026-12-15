@@ -1200,6 +1200,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,

@@ -35,9 +35,6 @@ import {
   describeClaudeCodeVersionFailure,
   isClaudeCodeVersionFailure,
 } from "../claude-code-version-failure.js";
-import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "../workspace-source-restriction.js";
-import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
-import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { hasCommittedNativePlanWait } from "../native-runtime/native-plan-wait.js";
 import { ensureNativePlanReviewCard } from "../native-runtime/native-plan-review-card.js";
 import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -200,11 +197,6 @@ import {
   type SuccessfulRunHandoffNotice,
 } from "./successful-run-handoff.js";
 import {
-  DOT_CONFIGURATION_INCOMPLETE_REASONS,
-  SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON,
-  PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION,
-  REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
-  sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
@@ -220,7 +212,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
@@ -686,6 +678,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
@@ -2955,33 +2948,9 @@ export function recoveryService(
                       ? "Paperclip could not copy the project's repository into the task's workspace. Restore access to the repository in the project settings, then press Retry."
                       : "The task's workspace could not be used, so the agent did not start. Press Retry to start it again."
                   : recoveryCause === "configuration_incomplete"
-                    ? readConfigurationIncompletePayload(input.latestRun)?.reason === "workspace_base_ref_unresolved"
-                      ? "The starting branch for this task's workspace was not found in the repository. Set a starting branch that exists, then press Retry."
-                      : readConfigurationIncompletePayload(input.latestRun)?.reason === "ai_connection_unavailable"
-                      ? "Reconnect the selected AI account or choose an available connection, then continue the task."
-                      : readConfigurationIncompletePayload(input.latestRun)?.reason === RESTRICTED_WORKSPACE_SOURCE_REASON
-                      ? "Retry the task."
-                      : readConfigurationIncompletePayload(input.latestRun)?.reason === PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE
-                      ? PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION
-                      : readConfigurationIncompletePayload(input.latestRun)?.reason === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE
-                      ? REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION
-                      : readConfigurationIncompletePayload(input.latestRun)
-                        ?.reason === SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON
-                      ? `The plugin that starts this agent's sandbox is not running. To fix it, ${sandboxProviderPluginRemedy(
-                          readNonEmptyString(
-                            readConfigurationIncompletePayload(input.latestRun)
-                              ?.pluginStatus,
-                          ) ?? "error",
-                        )}, then press Retry.`
-                      : DOT_CONFIGURATION_INCOMPLETE_REASONS.has(
-                          readNonEmptyString(
-                            readConfigurationIncompletePayload(input.latestRun)?.reason,
-                          ) ?? "",
-                        )
-                      ? buildConfigurationIncompleteRecoveryNoticeSeed(
-                          readConfigurationIncompletePayload(input.latestRun),
-                        ).nextAction!
-                      : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry."
+                    ? buildConfigurationIncompleteRecoveryNoticeSeed(
+                        readConfigurationIncompletePayload(input.latestRun),
+                      ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
@@ -4576,7 +4545,9 @@ export function recoveryService(
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
-        : input.notice,
+        : input.notice ?? (recoveryCause === "configuration_incomplete"
+          ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
+          : undefined),
       fallbackBody: input.comment,
       recoveryCause,
       recoveryActionId: recoveryAction.id,
@@ -4605,9 +4576,7 @@ export function recoveryService(
             agentId: input.latestRun.agentId,
             status: input.latestRun.status,
             errorCode: input.latestRun.errorCode,
-            errorSummary: input.latestRun.error
-              ? redactSensitiveText(input.latestRun.error)
-              : null,
+            errorSummary: summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
           }
         : null,
     });
@@ -4643,7 +4612,7 @@ export function recoveryService(
               ) || (row.body ?? "").includes(escalationCommentMarker))
               // Task threads attach notices to runs. A reused incident needs
               // one notice for each failed run so its latest repair stays visible.
-              && (readConfigurationIncompletePayload(input.latestRun)?.reason !== "workspace_base_ref_unresolved"
+              && (recoveryCause !== "configuration_incomplete" || !input.latestRun
                 || row.metadata?.sourceRunId === input.latestRun?.id),
           ),
         );

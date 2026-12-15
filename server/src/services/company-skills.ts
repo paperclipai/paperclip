@@ -15,6 +15,7 @@ import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-
 import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { logger } from "../middleware/logger.js";
+import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
 import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec } from "./runtime-skill-cache.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -6444,6 +6445,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         if (versionSource) return { status: "available", source: versionSource };
         return { status: "missing", source: versionPath, detail: "The selected skill version produced no files." };
       } catch (error) {
+        if (isStorageUnavailableError(error)) throw error;
         return {
           status: "missing",
           source: versionPath,
@@ -6471,6 +6473,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           : { status: "missing", source: path.join(cache.entry, "files"), detail: buildMissingRuntimeSourceDetail(skill) };
       }
     } catch (error) {
+      if (isStorageUnavailableError(error)) throw error;
       return {
         status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
         detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}`,

@@ -7031,6 +7031,48 @@ mod tests {
             CodexCommandExecutor::stable_launch_args(&current)
         );
     }
+
+    #[test]
+    fn external_sandbox_omitting_unused_workspace_only_profile_carries_saved_launches_forward() {
+        let saved = vec![
+            "-c".to_owned(),
+            "default_permissions=\"paperclip-runner-external-sandbox\"".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-only.filesystem={\":root\"=\"none\",\"/context/skills/0\"=\"read\"}".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-only.network.enabled=true".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.filesystem={\":root\"=\"write\"}".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.network.enabled=true".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.filesystem={\":root\"=\"read\"}".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.network.enabled=true".to_owned(),
+            "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+            "app-server".to_owned(),
+        ];
+        let current = vec![
+            "-c".to_owned(),
+            "default_permissions=\"paperclip-runner-external-sandbox\"".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.filesystem={\":root\"=\"write\"}"
+                .to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-external-sandbox.network.enabled=true".to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.filesystem={\":root\"=\"read\"}"
+                .to_owned(),
+            "-c".to_owned(),
+            "permissions.paperclip-runner-workspace-read-only.network.enabled=true".to_owned(),
+            "--dangerously-bypass-approvals-and-sandbox".to_owned(),
+            "app-server".to_owned(),
+        ];
+        assert_eq!(
+            CodexCommandExecutor::stable_launch_args(&saved),
+            CodexCommandExecutor::stable_launch_args(&current)
+        );
+    }
     use super::*;
 
     fn schema_rejection(operation_id: &str, input: Value) -> ToolResult {
