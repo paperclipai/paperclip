@@ -8,6 +8,7 @@ import {
 import { readRemoteWorkspaceAuthority, readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { cleanupRemoteWorkspaceAllocation, inspectRemoteWorkspacePersistence, type DestroyRemoteWorkspaceLease } from "./remote-workspace-lifecycle.js";
 import { inspectPluginWorkspace, removePluginWorkspace, restorePluginWorkspace, pluginWorkspaceSupportsMergeAncestry, type WorkspaceWorkers } from "./plugin-workspaces.js";
+import { pluginWorkspaceReservationHasUsers } from "./plugin-workspace-reservations.js";
 import { acquireExecutionWorkspaceLifecycleLock, withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -45,7 +46,7 @@ import { authorizationService, executionWorkspaceReadSqlCondition, projectReadSq
 import type { SQL } from "drizzle-orm";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
+import { notifyTerminalWorkspaceWork, TERMINAL_WORKSPACE_PLUGIN_HINT, TERMINAL_WORKSPACE_RETRY_MS, type TerminalWorkspaceTargets } from "./terminal-workspace-work.js";
 import {
   clearTerminalWorkspaceRetry, readTerminalWorkspaceRetry, recordTerminalWorkspaceFailure, terminalWorkspaceFailure,
   TERMINAL_WORKSPACE_RETRY_KEY, type TerminalWorkspaceFailure,
@@ -2817,6 +2818,28 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return "compacted";
   }
 
+  async function cleanupPendingPluginWorkspaceReservation(workspace: ExecutionWorkspaceRow): Promise<boolean> {
+    return fenceLifecycleGenerationWrite({
+      workspaceId: workspace.id,
+      expectedGeneration: readExecutionWorkspaceLifecycleGeneration(workspace.metadata),
+      sweepOwned: true,
+      isWriteTarget: fresh => isClosedExecutionWorkspaceStatus(fresh.status)
+        && !metadataHasReopenPendingConsumption(fresh.metadata)
+        && isDeepStrictEqual(fresh.metadata?.workspaceProviderRemoval, workspace.metadata?.workspaceProviderRemoval),
+      onSkip: () => false,
+      write: async ({ tx }) => {
+        const [current] = await tx.select().from(executionWorkspaces).where(and(
+          eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.id, workspace.id),
+        ));
+        if (!current || current.providerType !== "plugin" || current.providerRef !== null
+          || readWorkspaceProviderBinding(current.metadata) || !current.metadata?.workspaceProviderRemoval
+          || await pluginWorkspaceReservationHasUsers(tx as unknown as Db, current)) return false;
+        await removePluginWorkspace(tx as unknown as Db, opts.pluginWorkerManager, current, null);
+        return true;
+      },
+    });
+  }
+
   async function cleanupTerminalWorkspace(
     workspace: ExecutionWorkspaceRow,
     expectedHeadSha: string | null,
@@ -3949,6 +3972,30 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // also leaves leftover trash for a later sweep.
         if (options.compact !== false) await purgeCompactionTrashIfDue(workspace);
         else deferCompactionTrashPurge(workspace);
+        if (workspace.providerType === "plugin" && workspace.providerRef === null
+          && isClosedExecutionWorkspaceStatus(workspace.status) && workspace.metadata?.workspaceProviderRemoval) {
+          const retry = readTerminalWorkspaceRetry(workspace.metadata, readExecutionWorkspaceLifecycleGeneration(workspace.metadata));
+          if (retry && Date.parse(retry.retryAt) > now().getTime()) {
+            terminalWorkspaceDeadlines.set(workspace.id, Date.parse(retry.retryAt));
+            result.skippedBackoff += 1;
+            continue;
+          }
+          try {
+            if (await cleanupPendingPluginWorkspaceReservation(workspace)) {
+              result.eligible += 1;
+              result.archived += 1;
+              terminalWorkspaceDeadlines.delete(workspace.id);
+              await settleTerminalWorkspaceRetry(workspace);
+            } else {
+              result.skippedActiveRun += 1;
+              terminalWorkspaceDeadlines.set(workspace.id, now().getTime() + TERMINAL_WORKSPACE_RETRY_MS);
+            }
+          } catch (error) {
+            result.cleanupFailed += 1;
+            await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
+          }
+          continue;
+        }
         if (opts.gitCacheExpirationEnabled && opts.isolatedSourceRehomeEnabled
           && (isIsolatedRepositoryRehomeCandidate(workspace) || hasPendingIsolatedRepositoryRehomeCleanup(workspace))) {
           const dueAt = isolatedRehomeNotBefore.get(workspace.id) ?? 0;
