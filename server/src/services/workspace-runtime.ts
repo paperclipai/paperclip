@@ -4443,6 +4443,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   if (input.workspace.providerType === "plugin") throw new Error("Managed workspace cleanup requires its storage plugin");
   if (readRemoteWorkspaceAuthority(input.workspace.metadata)) throw new Error("Remote workspace cleanup requires its sandbox lifecycle");
   const warnings: string[] = [];
+  let teardownSkippedByFloor = false;
   const workspacePath = input.workspace.providerRef ?? input.workspace.cwd;
   const isolatedSource = await verifiedRecordedIsolatedRemoteSource(input.workspace);
   const repoRoot = input.workspace.providerType === "git_worktree" && workspacePath
@@ -4538,6 +4539,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   if (input.workspace.providerType === "git_worktree"
     && workspacePath
     && await permittedHostFolder(workspacePath, { companyId: input.workspace.companyId }) === null) {
+    teardownSkippedByFloor = true;
     warnings.push(`Skipped git worktree cleanup for "${workspacePath}" because Paperclip does not manage it.`);
     if (input.recorder) {
       await input.recorder.recordOperation({
@@ -4656,6 +4658,7 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
   const cleaned =
     !workspacePath ||
     retainedByDesign ||
+    teardownSkippedByFloor ||
     !(await directoryExists(workspacePath));
   if (cleaned) warnings.push(...await releaseNestedRepositoryWorktrees(nestedWorktrees));
 

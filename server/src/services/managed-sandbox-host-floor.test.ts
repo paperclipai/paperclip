@@ -13,7 +13,6 @@ import {
   permittedHostFolder,
   setManagedSandboxFloorSettings,
 } from "./managed-sandbox-host-floor.js";
-/** Cloud managed instances run workspace commands in the managed sandbox. */
 const mockIsCloudManagedInstance = vi.hoisted(() => vi.fn());
 vi.mock("./cloud-instance.js", () => ({ isCloudManagedInstance: mockIsCloudManagedInstance }));
 
