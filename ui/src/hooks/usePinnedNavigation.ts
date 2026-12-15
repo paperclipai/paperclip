@@ -1,8 +1,5 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
-
-export function projectPinKey(project: { companyId: string; id: string }) {
-  return `project:${project.companyId}:${project.id}`;
-}
+export { projectPinKey } from "@/lib/navigation-pin-keys";
 
 const UPDATED = "paperclip:pinned-navigation-updated";
 const EMPTY = "[]";
