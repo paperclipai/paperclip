@@ -87,7 +87,7 @@ rl.on('line', line => {
       result: {
         sessionId: 'sess-ordinary-1',
         models: {
-          currentModelId: 'gemini-4-argon-medium',
+          currentModelId: scenario === 'disagreeing-reported-model' ? 'gemini-4-argon-low' : 'gemini-4-argon-medium',
           availableModels: [{ modelId: 'gemini-4-argon-medium' }, { modelId: 'gemini-4-argon-low' }, { modelId: 'gemini-3.8-flash-high' }],
         },
         configOptions: configOptions(),
@@ -109,7 +109,7 @@ rl.on('line', line => {
       result: {
         sessionId: params.sessionId,
         models: {
-          currentModelId: 'gemini-4-argon-medium',
+          currentModelId: scenario === 'disagreeing-reported-model' ? 'gemini-4-argon-low' : 'gemini-4-argon-medium',
           availableModels: [{ modelId: 'gemini-4-argon-medium' }, { modelId: 'gemini-4-argon-low' }, { modelId: 'gemini-3.8-flash-high' }],
         },
         configOptions: configOptions(),
@@ -170,7 +170,7 @@ rl.on('line', line => {
     if (scenario === 'crash') {
       process.exit(9);
     }
-    if (scenario === 'plan-drift') {
+    if (scenario === 'plan-drift' || scenario === 'resume-already-plan') {
       write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' } } });
       return;
     }
@@ -767,18 +767,20 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     ).rejects.toThrow(/provider mode|ordinary/i);
   });
 
-  it("still sends session/set_model when configOptions disagrees with models.currentModelId", async () => {
-    const { logFile, openOptions } = await makeFixture("disagreeing-config");
-    const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
-    try {
-      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-      expect(rpc.map(m => m.method)).toEqual(["initialize", "session/new", "session/set_model"]);
-    } finally {
-      await runtime.close({ reason: "test" });
+  it("still sends session/set_model when configOptions or models.currentModelId disagrees", async () => {
+    for (const scenario of ["disagreeing-config", "disagreeing-reported-model"] as const) {
+      const { logFile, openOptions } = await makeFixture(scenario);
+      const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+      try {
+        const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+        expect(rpc.map(m => m.method)).toEqual(["initialize", "session/new", "session/set_model"]);
+      } finally {
+        await runtime.close({ reason: "test" });
+      }
     }
   });
 
-  it("skips session/set_mode when resumed readOnly session already confirms plan mode", async () => {
+  it("skips session/set_mode when resumed readOnly session already confirms plan mode and still enforces drift", async () => {
     const { cwd, logFile, stateDirectory, openOptions } = await makeFixture("resume-already-plan");
     await writeFile(
       join(stateDirectory, "antigravity-session.json"),
@@ -799,6 +801,8 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     try {
       const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
       expect(rpc.map(m => m.method)).toEqual(["initialize", "session/resume"]);
+      const turn = runtime.startTurn({ requestId: "req-drift-resumed", text: "inspect" });
+      expect(await turn.result).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_MODE_DRIFT", retryable: false } });
     } finally {
       await runtime.close({ reason: "test" });
     }

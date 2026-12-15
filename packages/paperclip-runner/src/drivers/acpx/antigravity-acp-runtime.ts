@@ -107,8 +107,11 @@ function replyConfirmsModel(reply: Json | undefined, requested: string): boolean
 }
 
 function initialModelConfirmed(selections: Map<string, string>, opened: Json, requested: string): boolean {
+  const reportedModelId = jsonRecord(jsonRecord(opened).models).currentModelId;
+  const hasReportedModel = typeof reportedModelId === "string" && reportedModelId.length > 0;
+  if (hasReportedModel && reportedModelId !== requested) return false;
   if (selections.has("model")) return confirmedModelMatches(selections, requested);
-  return replyConfirmsModel(opened, requested);
+  return hasReportedModel;
 }
 
 interface SavedAntigravitySession {
