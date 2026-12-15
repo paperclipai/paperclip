@@ -61,6 +61,8 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
   expect(installs).toHaveLength(1);
   const flags = installs[0].slice(installs[0].indexOf("pnpm install")).split(/\s+/);
   expect(flags).toEqual(expect.arrayContaining(["--prod", "--frozen-lockfile", "--offline"]));
+  const ui = JSON.parse(readFileSync(path.join(repoRoot, "ui/package.json"), "utf8"));
+  expect(flags[flags.indexOf("--filter") + 1]).toBe(`'!${ui.name}'`);
   // pnpm does not prune a workspace install in place, so the stage must start
   // from no node_modules at all.
   expect(installs[0].indexOf("rm -rf")).toBeGreaterThanOrEqual(0);
