@@ -865,6 +865,13 @@
       "provider": "Apollo",
       "catalogVisible": true,
       "localAsset": "/brands/apps/apollo.svg"
+    },
+    {
+      "slug": "qwencloud",
+      "provider": "QwenCloud",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/qwencloud.svg",
+      "darkAsset": "/brands/apps/qwencloud-dark.svg"
     }
   ]
 }

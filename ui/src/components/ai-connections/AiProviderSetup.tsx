@@ -78,6 +78,7 @@ export function AiProviderSetup({
   environmentId,
   initialProvider,
   initialProtocol,
+  initialBaseUrl,
   providerLabel,
   advancedOnly = false,
   providerGrid = false,
@@ -93,6 +94,7 @@ export function AiProviderSetup({
   environmentId?: string;
   initialProvider?: ProviderChoice;
   initialProtocol?: AiProviderRouting["protocol"];
+  initialBaseUrl?: string;
   providerLabel?: string;
   advancedOnly?: boolean;
   providerGrid?: boolean;
@@ -126,7 +128,7 @@ export function AiProviderSetup({
   const [auth, setAuth] = useState<AiProviderRouting["auth"]>(
     reconnect?.routing?.auth ?? "bearer",
   );
-  const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? "");
+  const [baseUrl, setBaseUrl] = useState(reconnect?.routing?.baseUrl ?? initialBaseUrl ?? "");
   const [region, setRegion] = useState(
     reconnect?.routing?.region ?? "us-east-1",
   );
