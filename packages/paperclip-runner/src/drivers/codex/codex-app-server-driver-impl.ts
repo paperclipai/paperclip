@@ -74,6 +74,18 @@ import {
 const DRIVER_KIND = "codex_app_server";
 const DRIVER_VERSION = "codex-v2";
 
+function parallelWave<const T extends readonly Promise<unknown>[]>(
+  operations: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  // Suppress secondary rejections if one sibling fails and cleanup closes the transport.
+  for (const operation of operations) {
+    void operation.catch(() => {});
+  }
+  return Promise.all(operations) as Promise<{
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  }>;
+}
+
 interface BootstrapCancellation {
   /** `keepRunner` detaches this controller from a durable Runner exactly as a
    * server restart does: no turn stop, no suspend, no signal. The Runner and
@@ -366,27 +378,20 @@ export class CodexAppServerDriver implements HarnessDriver {
       } catch (error) {
         openedError = error;
       }
-      const [ownershipResult, collaborationModeResult, goalResult] =
-        await cancellation.wait(
-          Promise.allSettled([
-            this.#persistProcessOwnership(transport),
-            this.#negotiateCollaborationMode(transport, response, requestedMode),
-            preOpened !== null
-              ? this.#discoverGoal(transport, preOpened.threadId)
-              : Promise.resolve(undefined),
-          ]),
-        );
-      if (ownershipResult.status === "rejected") throw ownershipResult.reason;
-      if (collaborationModeResult.status === "rejected")
-        throw collaborationModeResult.reason;
+      const [, collaborationMode, goal] = await cancellation.wait(
+        parallelWave([
+          this.#persistProcessOwnership(transport),
+          this.#negotiateCollaborationMode(transport, response, requestedMode),
+          preOpened !== null
+            ? this.#discoverGoal(transport, preOpened.threadId)
+            : Promise.resolve(undefined),
+        ]),
+      );
       if (preOpened === null) throw openedError;
-      const collaborationMode = collaborationModeResult.value;
       preOpened.collaborationMode = collaborationMode;
       preOpened.context.collaborationMode =
         collaborationMode === null ? "default" : "plan";
-      if (goalResult.status === "rejected") throw goalResult.reason;
       const opened = preOpened;
-      const goal = goalResult.value;
       if (opened.context.liveConsole)
         opened.context.liveConsole.goals = this.#caps.goals;
       return this.#session({
@@ -511,16 +516,13 @@ export class CodexAppServerDriver implements HarnessDriver {
         readCodexThreadState(transport, snapshot.driverSessionId),
       );
       const existingThread = record(existing.thread);
-      const [readOwnershipResult, turnsResult] = await cancellation.wait(
-        Promise.allSettled([
+      const [, turns] = await cancellation.wait(
+        parallelWave([
           this.#persistProcessOwnership(transport),
           readCodexTurnMetadata(transport, snapshot.driverSessionId),
         ]),
       );
-      if (readOwnershipResult.status === "rejected")
-        throw readOwnershipResult.reason;
-      if (turnsResult.status === "rejected") throw turnsResult.reason;
-      existingThread.turns = turnsResult.value;
+      existingThread.turns = turns;
       if (text(existingThread.id) !== snapshot.driverSessionId) {
         await cancellation.wait(cancellation.close());
         return {
@@ -569,26 +571,20 @@ export class CodexAppServerDriver implements HarnessDriver {
             canonicalJson(snapshot.providerIdentity))
           ? preOpened.threadId
           : null;
-      const [resumeOwnershipResult, collaborationModeResult, goalResult] =
-        await cancellation.wait(
-          Promise.allSettled([
-            this.#persistProcessOwnership(transport),
-            this.#negotiateCollaborationMode(
-              transport,
-              response,
-              this.#options.requestedCollaborationMode ?? "default",
-            ),
-            goalThreadId !== null
-              ? this.#discoverGoal(transport, goalThreadId)
-              : Promise.resolve(undefined),
-          ]),
-        );
-      if (resumeOwnershipResult.status === "rejected")
-        throw resumeOwnershipResult.reason;
-      if (collaborationModeResult.status === "rejected")
-        throw collaborationModeResult.reason;
+      const [, collaborationMode, goal] = await cancellation.wait(
+        parallelWave([
+          this.#persistProcessOwnership(transport),
+          this.#negotiateCollaborationMode(
+            transport,
+            response,
+            this.#options.requestedCollaborationMode ?? "default",
+          ),
+          goalThreadId !== null
+            ? this.#discoverGoal(transport, goalThreadId)
+            : Promise.resolve(undefined),
+        ]),
+      );
       if (preOpened === null) throw openedError;
-      const collaborationMode = collaborationModeResult.value;
       preOpened.collaborationMode = collaborationMode;
       preOpened.context.collaborationMode =
         collaborationMode === null ? "default" : "plan";
@@ -639,8 +635,6 @@ export class CodexAppServerDriver implements HarnessDriver {
         snapshot.dispositionOnlyRecoveryTurnId ?? null;
       let reconcileUncheckpointedDispositionTurn = false;
       let providerTurnIds: Set<string> | null = null;
-      if (goalResult.status === "rejected") throw goalResult.reason;
-      const goal = goalResult.value;
       const recoveringAutonomousGoal = snapshot.goal?.status === "active"
         && goal != null
         && goal.createdAt === snapshot.goal.createdAt;
