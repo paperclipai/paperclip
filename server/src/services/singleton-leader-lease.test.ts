@@ -561,72 +561,67 @@ dbSuite("singleton-leader-lease with embedded Postgres", () => {
     });
     expect(await workerWithExclude.isLeader(SINGLETON_LEADER_SCOPES.routinesAndSweeps)).toBe(true);
 
-    // 2. When controller_instances.process_role exists, SQL filters process_role='web'
-    // automatically in both resolveSingletonLeaderBootId and evaluateLeadership / withSingletonLeadership.
-    await db.execute(sql`alter table controller_instances add column if not exists process_role text`);
-    try {
-      await db.execute(sql`
-        update controller_instances set process_role = 'web' where boot_id = ${webBoot}
-      `);
-      await db.execute(sql`
-        update controller_instances set process_role = 'worker' where boot_id = ${workerBoot}
-      `);
+    // 2. SQL filters process_role='web' automatically in both
+    // resolveSingletonLeaderBootId and evaluateLeadership / withSingletonLeadership.
+    await db.execute(sql`
+      update controller_instances set process_role = 'web' where boot_id = ${webBoot}
+    `);
+    await db.execute(sql`
+      update controller_instances set process_role = 'worker' where boot_id = ${workerBoot}
+    `);
 
-      // Even though webBoot has the lower epoch (1 < 2), it MUST NOT win lowest_epoch or rendezvous.
-      expect(
-        await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
-          strategy: "lowest_epoch",
-        }),
-      ).toBe(workerBoot);
-      expect(
-        await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.inboundChatGateways, {
-          strategy: "rendezvous",
-        }),
-      ).toBe(workerBoot);
-
-      const workerElector = createSingletonLeaderElector(workerDbB, {
-        bootId: workerBoot,
+    // Even though webBoot has the lower epoch (1 < 2), it MUST NOT win lowest_epoch or rendezvous.
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.routinesAndSweeps, {
         strategy: "lowest_epoch",
-      });
-      expect(
-        await workerElector.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
-      ).toMatchObject({
-        isLeader: true,
-        leaderBootId: workerBoot,
-        reason: "elected_live_leader",
-        liveCandidateCount: 1,
-      });
+      }),
+    ).toBe(workerBoot);
+    expect(
+      await resolveSingletonLeaderBootId(db, SINGLETON_LEADER_SCOPES.inboundChatGateways, {
+        strategy: "rendezvous",
+      }),
+    ).toBe(workerBoot);
 
-      const workerRun = await workerElector.withSingletonLeadership(
+    const workerElector = createSingletonLeaderElector(workerDbB, {
+      bootId: workerBoot,
+      strategy: "lowest_epoch",
+    });
+    expect(
+      await workerElector.evaluateLeadership(SINGLETON_LEADER_SCOPES.routinesAndSweeps),
+    ).toMatchObject({
+      isLeader: true,
+      leaderBootId: workerBoot,
+      reason: "elected_live_leader",
+      liveCandidateCount: 1,
+    });
+
+    const workerRun = await workerElector.withSingletonLeadership(
+      SINGLETON_LEADER_SCOPES.routinesAndSweeps,
+      async () => "worker-ran",
+      { requireElectedLeader: true },
+    );
+    expect(workerRun).toEqual({
+      acquired: true,
+      reason: "acquired",
+      value: "worker-ran",
+      leaderBootId: workerBoot,
+    });
+
+    // Even if a web boot forgets to pass processRole:"web", its DB row process_role='web' still fences it out.
+    const misconfiguredWebElector = createSingletonLeaderElector(workerDbA, {
+      bootId: webBoot,
+      strategy: "lowest_epoch",
+    });
+    expect(
+      await misconfiguredWebElector.withSingletonLeadership(
         SINGLETON_LEADER_SCOPES.routinesAndSweeps,
-        async () => "worker-ran",
-        { requireElectedLeader: true },
-      );
-      expect(workerRun).toEqual({
-        acquired: true,
-        reason: "acquired",
-        value: "worker-ran",
-        leaderBootId: workerBoot,
-      });
-
-      // Even if a web boot forgets to pass processRole:"web", its DB row process_role='web' still fences it out.
-      const misconfiguredWebElector = createSingletonLeaderElector(workerDbA, {
-        bootId: webBoot,
-        strategy: "lowest_epoch",
-      });
-      expect(
-        await misconfiguredWebElector.withSingletonLeadership(
-          SINGLETON_LEADER_SCOPES.routinesAndSweeps,
-          async () => "web-must-not-run",
-        ),
-      ).toEqual({
-        acquired: false,
-        reason: "role_ineligible",
-        leaderBootId: null,
-      });
-    } finally {
-      await db.execute(sql`alter table controller_instances drop column if exists process_role`);
-    }
+        async () => "web-must-not-run",
+      ),
+    ).toEqual({
+      acquired: false,
+      reason: "role_ineligible",
+      leaderBootId: null,
+    });
   });
 
   it("elects strictly one executor when two concurrent workers race on the same scope, while allowing independent scopes concurrently", async () => {
