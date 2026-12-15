@@ -11,6 +11,7 @@ import { createAppQueryClient } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { TaskCancellationProvider } from "@/context/TaskCancellationContext";
 import {
+  cacheConfirmedIssueText,
   isReplayableIssueUpdate,
   mapIssuesInQueryData,
   useUpdateIssueMutation,
@@ -57,6 +58,31 @@ describe("isReplayableIssueUpdate", () => {
     expect(isReplayableIssueUpdate({ interrupt: true })).toBe(false);
     expect(isReplayableIssueUpdate({ status: "done", expectedExecutionStageId: "11111111-1111-4111-8111-111111111111" })).toBe(false);
     expect(isReplayableIssueUpdate({ status: "done", expectedExecutionStageAttemptId: "22222222-2222-4222-8222-222222222222" })).toBe(false);
+  });
+});
+
+describe("cacheConfirmedIssueText", () => {
+  it("updates the title in the header, lists and pages without making them look newer", () => {
+    const store = createConnectivityStore({ probe: async () => ({ reachable: true }), browserOnline: true });
+    const client = createAppQueryClient({ connectivity: store });
+    const header = [...queryKeys.issues.detail("PAP-1"), "core"];
+    const list = queryKeys.issues.list("company-1");
+    const otherCompanyList = queryKeys.issues.list("company-2");
+    const other = issue({ id: "other", identifier: "PAP-2", title: "Other" });
+    client.setQueryData(header, issue({ title: "Old" }), { updatedAt: 1_000 });
+    client.setQueryData(list, [issue({ title: "Old" }), other], { updatedAt: 2_000 });
+    client.setQueryData(otherCompanyList, [issue({ title: "Old" })]);
+    void client.invalidateQueries({ queryKey: list, refetchType: "none" });
+
+    cacheConfirmedIssueText(client, "company-1", issue(), { title: "Confirmed" });
+
+    expect(client.getQueryData(header)).toEqual(issue({ title: "Confirmed" }));
+    expect(client.getQueryData(list)).toEqual([issue({ title: "Confirmed" }), other]);
+    expect(client.getQueryData(otherCompanyList)).toEqual([issue({ title: "Old" })]);
+    expect(client.getQueryState(header)).toMatchObject({ dataUpdatedAt: 1_000, isInvalidated: false });
+    expect(client.getQueryState(list)).toMatchObject({ dataUpdatedAt: 2_000, isInvalidated: true });
+    client.clear();
+    store.dispose();
   });
 });
 

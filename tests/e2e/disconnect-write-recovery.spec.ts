@@ -259,7 +259,6 @@ test("a reload right after a title is saved does not save it again or reopen it"
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     const header = page.getByTestId("issue-detail-header");
 
-    // The server saves the title, but the page reloads before it hears back.
     let saves = 0;
     await page.route("**/api/issues/*", async (route) => {
       if (route.request().method() !== "PATCH") return route.fallback();
@@ -272,12 +271,23 @@ test("a reload right after a title is saved does not save it again or reopen it"
     await header.locator("textarea").fill("Title after the edit");
     await header.locator("textarea").press("Enter");
     await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}`))).title).toBe("Title after the edit");
+    await page.addInitScript(() => {
+      const shown: string[] = [];
+      (window as unknown as { titlesShown: string[] }).titlesShown = shown;
+      let editorSeen = false;
+      new MutationObserver(() => {
+        const header = document.querySelector('[data-testid="issue-detail-header"]');
+        if (header?.querySelector("textarea")) editorSeen = true;
+        else if (editorSeen) shown.push(header?.querySelector("h2")?.textContent ?? "");
+      }).observe(document, { childList: true, subtree: true, characterData: true });
+    });
     await page.reload();
 
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expect(header.getByRole("heading", { name: "Title after the edit", exact: true })).toBeVisible();
     await expect(header.locator("textarea")).toHaveCount(0);
     expect(saves).toBe(1);
+    expect(await page.evaluate(() => (window as unknown as { titlesShown: string[] }).titlesShown)).not.toContain("Title before the edit");
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });

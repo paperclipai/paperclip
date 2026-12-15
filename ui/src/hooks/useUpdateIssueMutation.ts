@@ -108,6 +108,23 @@ export function applyOptimisticIssueUpdate(
   return rollback;
 }
 
+export function cacheConfirmedIssueText(
+  queryClient: QueryClient,
+  companyId: string | null | undefined,
+  confirmed: Pick<Issue, "id" | "identifier">,
+  text: Partial<Pick<Issue, "title" | "description">>,
+) {
+  const refs = new Set([confirmed.id, confirmed.identifier].filter((ref): ref is string => Boolean(ref)));
+  const prefixes: QueryKey[] = [["issues", "detail"], ...(companyId ? [["issues", companyId]] : [])];
+  for (const query of prefixes.flatMap((queryKey) => queryClient.getQueryCache().findAll({ queryKey }))) {
+    const { data, dataUpdatedAt, isInvalidated } = query.state;
+    const next = mapIssuesInQueryData(data, refs, (issue) => ({ ...issue, ...text }));
+    if (next === data) continue;
+    query.setData(next, { updatedAt: dataUpdatedAt, manual: true });
+    if (isInvalidated) query.invalidate();
+  }
+}
+
 /**
  * Undo one failed update: only the fields it changed, only on this issue, and
  * only where its value still shows. Other tasks' rows and newer edits to the

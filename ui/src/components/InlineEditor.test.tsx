@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
@@ -15,8 +15,7 @@ describe("InlineEditor restoring a draft after a reload", () => {
   let container: HTMLDivElement;
   let root: Root;
   let store: ConnectivityStore;
-  /** The title the server holds. */
-  let server: string;
+  let serverTitle: string;
   let onSave: ReturnType<typeof vi.fn<(value: string) => Promise<void>>>;
 
   beforeEach(() => {
@@ -26,7 +25,7 @@ describe("InlineEditor restoring a draft after a reload", () => {
     document.body.appendChild(container);
     root = createRoot(container);
     store = createConnectivityStore({ probe: async () => ({ reachable: true, retryAfterMs: null }), browserOnline: true });
-    onSave = vi.fn(async (value: string) => { server = value; });
+    onSave = vi.fn(async (value: string) => { serverTitle = value; });
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, draft: "My title", base: "Old title" }));
   });
 
@@ -37,10 +36,20 @@ describe("InlineEditor restoring a draft after a reload", () => {
     vi.useRealTimers();
   });
 
-  const render = (value: string, readCurrentValue = async () => server) => act(async () => {
+  function PageWithCachedTitle({ cachedTitle, readServerTitle }: { cachedTitle: string; readServerTitle: () => Promise<string> }) {
+    const [title, setTitle] = useState(cachedTitle);
+    const readAndCacheTitle = async () => {
+      const current = await readServerTitle();
+      setTitle(current);
+      return current;
+    };
+    return <InlineEditor value={title} onSave={onSave} draftKey="title" readCurrentValue={readAndCacheTitle} />;
+  }
+
+  const render = (cachedTitle: string, readServerTitle = async () => serverTitle) => act(async () => {
     root.render(
       <ConnectivityProvider store={store}>
-        <InlineEditor value={value} onSave={onSave} draftKey="title" readCurrentValue={readCurrentValue} />
+        <PageWithCachedTitle cachedTitle={cachedTitle} readServerTitle={readServerTitle} />
       </ConnectivityProvider>,
     );
   });
@@ -53,57 +62,60 @@ describe("InlineEditor restoring a draft after a reload", () => {
   });
 
   it("does not save again when the server already accepted the draft", async () => {
-    server = "My title";
+    serverTitle = "My title";
     await render("Old title");
     await settle();
     expect(onSave).not.toHaveBeenCalled();
     expect(textarea()).toBeNull();
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
-    await render("My title");
     expect(container.textContent).toBe("My title");
   });
 
   it("saves a draft the server never received, then closes", async () => {
-    server = "Old title";
+    serverTitle = "Old title";
     await render("Old title");
     await settle();
     expect(onSave.mock.calls).toEqual([["My title"]]);
-    expect(server).toBe("My title");
+    expect(serverTitle).toBe("My title");
     expect(textarea()).toBeNull();
   });
 
   it("keeps the draft and does not overwrite a title someone else changed", async () => {
-    server = "Their title";
+    serverTitle = "Their title";
     await render("Old title");
     await settle();
     expect(onSave).not.toHaveBeenCalled();
-    expect(server).toBe("Their title");
+    expect(serverTitle).toBe("Their title");
     expect(textarea()?.value).toBe("My title");
     expect(localStorage.getItem(STORAGE_KEY)).not.toBeNull();
+    await act(async () => {
+      textarea()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(container.textContent).toBe("Their title");
   });
 
   it("keeps an offline draft open until it can be saved", async () => {
-    server = "Old title";
+    serverTitle = "Old title";
     let offline = true;
     await render("Old title", async () => {
       if (offline) throw new TypeError("Failed to fetch");
-      return server;
+      return serverTitle;
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(textarea()?.value).toBe("My title");
     expect(onSave).not.toHaveBeenCalled();
     offline = false;
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(server).toBe("My title");
+    expect(serverTitle).toBe("My title");
     expect(textarea()).toBeNull();
   });
 
   it("stays open when the person types before the check finishes", async () => {
-    server = "My title";
+    serverTitle = "My title";
     let answer!: (value: string) => void;
     await render("Old title", () => new Promise((resolve) => { answer = resolve; }));
     await type("My title, longer");
-    await act(async () => { answer(server); });
+    await act(async () => { answer(serverTitle); });
     await settle();
     expect(onSave).not.toHaveBeenCalled();
     expect(textarea()?.value).toBe("My title, longer");
