@@ -1405,7 +1405,7 @@ export function TaskChatComposer({
           </div>
           <div id={takeoverBodyId} className={cn(
             !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
-            mobile && "min-h-0 overflow-y-auto overscroll-y-contain",
+            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
             takeoverCollapsed && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">

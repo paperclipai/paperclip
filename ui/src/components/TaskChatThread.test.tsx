@@ -6002,6 +6002,22 @@ describe("TaskChatThread Paperclip Runner queue", () => {
 });
 
 describe("TaskChatThread mobile composer dock", () => {
+  it.each(["interaction", "document"])("keeps the linked mobile request in the message scroller (%s)", kind => {
+    sidebarState.isMobile = true;
+    const review = genericPendingRequestConfirmationInteraction;
+    const anchor = `interaction-${review.id}`;
+    const hash = kind === "interaction" ? `#${anchor}` : `#document-plan&interaction=${review.id}`;
+    render(
+      <TaskChatScrollNavigation.Provider value={{ key: "review", hash, restore: false }}>
+        <TaskChatThread issueId={review.issueId} comments={[]} interactions={[review]} onAdd={vi.fn()} />
+      </TaskChatScrollNavigation.Provider>,
+    );
+
+    const targets = container.querySelectorAll(`[id="${anchor}"]`);
+    expect(targets).toHaveLength(1);
+    expect(container.querySelector('[data-testid="task-chat-scroller"]')?.contains(targets[0])).toBe(true);
+  });
+
   it("opens the reviewed revision on its owning task from the mobile composer", () => {
     sidebarState.isMobile = true;
     const review = genericPendingRequestConfirmationInteraction;

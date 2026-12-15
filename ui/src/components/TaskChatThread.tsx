@@ -3118,9 +3118,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [pendingComposerInputs]);
 
   const { isMobile } = useSidebar();
-  // The mobile composer already presents this request in both disclosure states.
+  const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
+  // Keep a linked row inside the transcript so its scroller can reveal it,
+  // including when a document link also targets the review conversation.
   const mobileComposerInteractionId = isMobile && showComposer && !composerPause
     && takeoverMode === "open" && selectedPendingInput?.kind === "durable"
+    && scrollTarget !== `interaction-${selectedPendingInput.interaction.id}`
     ? selectedPendingInput.interaction.id
     : null;
   const renderInteraction = useCallback(
@@ -3414,7 +3417,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const historyShellRef = useRef<HTMLDivElement>(null);
   const [expiredHistoryWait, setExpiredHistoryWait] = useState<{ historyKey: typeof historyKey } | null>(null);
   const historyWaitExpired = expiredHistoryWait !== null && expiredHistoryWait.historyKey === historyKey;
-  const scrollTarget = taskChatHashAnchor(scrollNavigation.hash ?? "");
   const scrollCommentId = scrollTarget?.startsWith("comment-") ? scrollTarget.slice("comment-".length) : null;
   const scrollWaitKey = scrollCommentId ? JSON.stringify([issueId, scrollNavigation.key, scrollNavigation.hash]) : "";
   const [expiredScrollWaitKey, setExpiredScrollWaitKey] = useState<string | null>(null);
