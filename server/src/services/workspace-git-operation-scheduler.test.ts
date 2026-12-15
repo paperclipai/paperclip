@@ -102,6 +102,7 @@ describe("WorkspaceGitOperationScheduler", () => {
       queueCapacity: 32,
       timeoutMs: 8_000,
       defaultCacheTtlMs: 10_000,
+      maxCacheBytes: 8 * 1024 * 1024,
     });
     expect(workspaceGitSchedulerOptionsFromEnv({
       PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY: "4",
@@ -113,6 +114,176 @@ describe("WorkspaceGitOperationScheduler", () => {
       queueCapacity: 12,
       timeoutMs: 5_000,
       defaultCacheTtlMs: 7_000,
+      maxCacheBytes: 8 * 1024 * 1024,
+    });
+  });
+
+  it("divides container git concurrency and cache byte budgets across web and worker roles", () => {
+    // 1 web + 1 worker with default container budget
+    const web1x1 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "web",
+      PAPERCLIP_WORKER_COUNT: "1",
+    });
+    const worker1x1 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "1",
+    });
+    expect(web1x1.concurrency).toBe(1);
+    expect(worker1x1.concurrency).toBe(1);
+    expect(web1x1.concurrency + worker1x1.concurrency).toBeLessThanOrEqual(2);
+    expect(web1x1.maxCacheBytes + worker1x1.maxCacheBytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(web1x1.maxCacheBytes).toBeLessThan(worker1x1.maxCacheBytes);
+
+    // 1 web + 6 workers with explicit container concurrency & cache caps
+    const containerConc = 8;
+    const containerCache = 16 * 1024 * 1024;
+    const web1x6 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "web",
+      PAPERCLIP_WEB_COUNT: "1",
+      PAPERCLIP_WORKER_COUNT: "6",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: String(containerConc),
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: String(containerCache),
+    });
+    const worker1x6 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WEB_COUNT: "1",
+      PAPERCLIP_WORKER_COUNT: "6",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: String(containerConc),
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: String(containerCache),
+    });
+    expect(web1x6.concurrency).toBeGreaterThanOrEqual(1);
+    expect(web1x6.concurrency).toBeLessThanOrEqual(2);
+    expect(worker1x6.concurrency).toBe(1);
+    expect(web1x6.concurrency + 6 * worker1x6.concurrency).toBeLessThanOrEqual(containerConc);
+    expect(web1x6.maxCacheBytes + 6 * worker1x6.maxCacheBytes).toBeLessThanOrEqual(containerCache);
+
+    // 2 web + 8 workers with larger container cap
+    const web2x8 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "web",
+      PAPERCLIP_WEB_COUNT: "2",
+      PAPERCLIP_WORKER_COUNT: "8",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "20",
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: String(20 * 1024 * 1024),
+    });
+    const worker2x8 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WEB_COUNT: "2",
+      PAPERCLIP_WORKER_COUNT: "8",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "20",
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: String(20 * 1024 * 1024),
+    });
+    expect(web2x8.concurrency).toBe(2);
+    expect(worker2x8.concurrency).toBe(2);
+    expect(2 * web2x8.concurrency + 8 * worker2x8.concurrency).toBeLessThanOrEqual(20);
+    expect(2 * web2x8.maxCacheBytes + 8 * worker2x8.maxCacheBytes).toBeLessThanOrEqual(20 * 1024 * 1024);
+
+    // role=all with workerCount > 1 divides evenly
+    const all4 = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "all",
+      PAPERCLIP_WORKER_COUNT: "4",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "12",
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: String(8 * 1024 * 1024),
+    });
+    expect(all4.concurrency).toBe(3);
+    expect(all4.maxCacheBytes).toBe(2 * 1024 * 1024);
+  });
+
+  it("handles tiny container caps, explicit per-process concurrency override, and invalid env values safely", () => {
+    // Tiny cap below process count keeps floor=1 for concurrency and never goes negative for cache
+    const tinyWorker = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "6",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "2",
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: "0",
+    });
+    expect(tinyWorker.concurrency).toBe(1);
+    expect(tinyWorker.maxCacheBytes).toBe(0);
+
+    // Explicit per-process PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY wins over container split
+    const overridden = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "6",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "8",
+      PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY: "5",
+    });
+    expect(overridden.concurrency).toBe(5);
+
+    // Invalid env values do not throw (safe at module import) and fall back cleanly
+    const invalid = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "bogus",
+      PAPERCLIP_WORKER_COUNT: "-3",
+      PAPERCLIP_WEB_COUNT: "abc",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "0",
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: "-100",
+    });
+    expect(invalid).toEqual({
+      concurrency: 2,
+      queueCapacity: 32,
+      timeoutMs: 8_000,
+      defaultCacheTtlMs: 10_000,
+      maxCacheBytes: 8 * 1024 * 1024,
+    });
+  });
+
+  it("exposes effective limits in snapshot() and enforces saturation and cache eviction under divided worker budgets", async () => {
+    const workspace = await makeWorkspace();
+    const envOptions = workspaceGitSchedulerOptionsFromEnv({
+      PAPERCLIP_PROCESS_ROLE: "worker",
+      PAPERCLIP_WORKER_COUNT: "6",
+      PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT: "8",
+      PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES: "600",
+      PAPERCLIP_WORKSPACE_GIT_SCAN_QUEUE_CAPACITY: "1",
+    });
+    expect(envOptions.concurrency).toBe(1);
+    expect(envOptions.maxCacheBytes).toBe(80);
+
+    const releases: Array<() => void> = [];
+    let peakActive = 0;
+    let active = 0;
+    const scheduler = createWorkspaceGitOperationScheduler({
+      ...envOptions,
+      runner: ({ args }) => new Promise((resolve) => {
+        active += 1;
+        peakActive = Math.max(peakActive, active);
+        const label = args.at(-1) ?? "";
+        releases.push(() => {
+          active -= 1;
+          resolve({ stdout: label.repeat(20), stderr: "" });
+        });
+      }),
+    });
+
+    expect(scheduler.snapshot().limits).toEqual({
+      concurrency: 1,
+      queueCapacity: 1,
+      maxCacheEntries: 64,
+      maxCacheBytes: 80,
+    });
+
+    // Concurrency=1 + queueCapacity=1 => 1 running, 1 queued, 3rd saturates immediately
+    const first = scheduler.run({ ...scanInput(workspace, "aaaa"), cacheTtlMs: 5_000 });
+    await vi.waitFor(() => expect(scheduler.snapshot().activeCount).toBe(1));
+    const second = scheduler.run({ ...scanInput(workspace, "bbbb"), cacheTtlMs: 5_000 });
+    await vi.waitFor(() => expect(scheduler.snapshot().queuedCount).toBe(1));
+
+    await expect(scheduler.run(scanInput(workspace, "cccc"))).rejects.toMatchObject({
+      status: 503,
+      code: WORKSPACE_GIT_SCAN_ERROR_CODES.saturated,
+    });
+
+    releases.shift()?.();
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    releases.shift()?.();
+    await Promise.all([first, second]);
+
+    expect(peakActive).toBe(1);
+    // Each stdout is 80 bytes and maxCacheBytes is 80, so writing the second evicts the first
+    expect(scheduler.snapshot()).toMatchObject({
+      activeCount: 0,
+      queuedCount: 0,
+      cacheEntryCount: 1,
+      cacheBytes: 80,
+      totals: { started: 2, succeeded: 2, saturated: 1 },
     });
   });
 

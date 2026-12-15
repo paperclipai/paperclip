@@ -80,6 +80,12 @@ export interface WorkspaceGitSchedulerSnapshot {
   inFlightCount: number;
   cacheEntryCount: number;
   cacheBytes: number;
+  limits: {
+    concurrency: number;
+    queueCapacity: number;
+    maxCacheEntries: number;
+    maxCacheBytes: number;
+  };
   totals: {
     started: number;
     succeeded: number;
@@ -175,6 +181,8 @@ interface WarningBucket {
   suppressed: number;
 }
 
+type WorkspaceGitProcessRole = "all" | "web" | "worker";
+
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_QUEUE_CAPACITY = 32;
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -184,6 +192,12 @@ const DEFAULT_CACHE_ENTRIES = 64;
 const DEFAULT_CACHE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_WARNING_INTERVAL_MS = 10_000;
+const MAX_PROCESS_CONCURRENCY = 16;
+const MAX_CONTAINER_CONCURRENCY = 128;
+const MAX_CACHE_BYTES = 1024 * 1024 * 1024;
+const MAX_WEB_GIT_CONCURRENCY = 2;
+const WEB_GIT_CONCURRENCY_SHARE = 0.25;
+const WEB_GIT_CACHE_SHARE = 0.2;
 
 function clampInteger(value: number | undefined, fallback: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -203,17 +217,118 @@ function envInteger(
   return clampInteger(parsed, fallback, min, max);
 }
 
+function parseProcessRole(env: NodeJS.ProcessEnv): WorkspaceGitProcessRole {
+  const raw = env.PAPERCLIP_PROCESS_ROLE?.trim().toLowerCase();
+  if (raw === "web" || raw === "worker" || raw === "all") return raw;
+  return "all";
+}
+
+function envOptionalPositiveInteger(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  max: number,
+): number | undefined {
+  const raw = env[key]?.trim();
+  if (!raw || !/^[1-9]\d*$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed)) return undefined;
+  return Math.min(max, parsed);
+}
+
+function envOptionalNonNegativeInteger(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  max: number,
+): number | undefined {
+  const raw = env[key]?.trim();
+  if (!raw || !/^(?:0|[1-9]\d*)$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed)) return undefined;
+  return Math.min(max, parsed);
+}
+
+function resolveContainerGitConcurrency(
+  role: WorkspaceGitProcessRole,
+  webCount: number,
+  workerCount: number,
+  containerMaxConcurrent: number,
+): number {
+  if (role === "all") {
+    return clampInteger(Math.floor(containerMaxConcurrent / workerCount), 1, 1, MAX_PROCESS_CONCURRENCY);
+  }
+  const totalProcesses = webCount + workerCount;
+  if (containerMaxConcurrent < totalProcesses) return 1;
+  const maxWebTotal = containerMaxConcurrent - workerCount;
+  const targetWebTotal = Math.min(
+    webCount * MAX_WEB_GIT_CONCURRENCY,
+    Math.max(webCount, Math.floor(containerMaxConcurrent * WEB_GIT_CONCURRENCY_SHARE)),
+  );
+  const boundedWebTotal = Math.min(targetWebTotal, maxWebTotal);
+  const webPerProcess = clampInteger(Math.floor(boundedWebTotal / webCount), 1, 1, MAX_WEB_GIT_CONCURRENCY);
+  if (role === "web") return webPerProcess;
+  const remainingForWorkers = containerMaxConcurrent - webPerProcess * webCount;
+  return clampInteger(Math.floor(remainingForWorkers / workerCount), 1, 1, MAX_PROCESS_CONCURRENCY);
+}
+
+function resolveContainerGitCacheMaxBytes(
+  role: WorkspaceGitProcessRole,
+  webCount: number,
+  workerCount: number,
+  containerCacheMaxBytes: number,
+): number {
+  if (containerCacheMaxBytes <= 0) return 0;
+  if (role === "all") {
+    return Math.floor(containerCacheMaxBytes / workerCount);
+  }
+  const webTotalBytes = Math.floor(containerCacheMaxBytes * WEB_GIT_CACHE_SHARE);
+  const webPerProcessBytes = Math.floor(webTotalBytes / webCount);
+  if (role === "web") return webPerProcessBytes;
+  const remainingForWorkers = containerCacheMaxBytes - webPerProcessBytes * webCount;
+  return Math.floor(remainingForWorkers / workerCount);
+}
+
 export function workspaceGitSchedulerOptionsFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): Required<Pick<
   WorkspaceGitOperationSchedulerOptions,
-  "concurrency" | "queueCapacity" | "timeoutMs" | "defaultCacheTtlMs"
+  "concurrency" | "queueCapacity" | "timeoutMs" | "defaultCacheTtlMs" | "maxCacheBytes"
 >> {
+  const role = parseProcessRole(env);
+  const workerCount = envOptionalPositiveInteger(env, "PAPERCLIP_WORKER_COUNT", 1_024) ?? 1;
+  const webCount = envOptionalPositiveInteger(env, "PAPERCLIP_WEB_COUNT", 1_024) ?? 1;
+  const isSplit = role !== "all" || workerCount > 1;
+  const containerMaxConcurrent = envOptionalPositiveInteger(
+    env,
+    "PAPERCLIP_CONTAINER_GIT_MAX_CONCURRENT",
+    MAX_CONTAINER_CONCURRENCY,
+  );
+  const containerCacheMaxBytes = envOptionalNonNegativeInteger(
+    env,
+    "PAPERCLIP_CONTAINER_GIT_CACHE_MAX_BYTES",
+    MAX_CACHE_BYTES,
+  );
+  const explicitProcessConcurrency = envOptionalPositiveInteger(
+    env,
+    "PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY",
+    MAX_PROCESS_CONCURRENCY,
+  );
+
+  const concurrency = explicitProcessConcurrency !== undefined
+    ? explicitProcessConcurrency
+    : isSplit
+      ? resolveContainerGitConcurrency(role, webCount, workerCount, containerMaxConcurrent ?? DEFAULT_CONCURRENCY)
+      : clampInteger(containerMaxConcurrent, DEFAULT_CONCURRENCY, 1, MAX_PROCESS_CONCURRENCY);
+
+  const maxCacheBytes = isSplit
+    ? resolveContainerGitCacheMaxBytes(role, webCount, workerCount, containerCacheMaxBytes ?? DEFAULT_CACHE_BYTES)
+    : clampInteger(containerCacheMaxBytes, DEFAULT_CACHE_BYTES, 0, MAX_CACHE_BYTES);
+
   return {
-    concurrency: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_CONCURRENCY", DEFAULT_CONCURRENCY, 1, 16),
+    concurrency,
     queueCapacity: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_QUEUE_CAPACITY", DEFAULT_QUEUE_CAPACITY, 0, 1_024),
     timeoutMs: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, 100, 120_000),
     defaultCacheTtlMs: envInteger(env, "PAPERCLIP_WORKSPACE_GIT_SCAN_CACHE_TTL_MS", DEFAULT_CACHE_TTL_MS, 0, 60_000),
+    maxCacheBytes,
   };
 }
 
@@ -334,6 +449,12 @@ export class WorkspaceGitOperationScheduler {
       inFlightCount: this.inFlight.size,
       cacheEntryCount: this.cache.size,
       cacheBytes: this.cacheBytes,
+      limits: {
+        concurrency: this.concurrency,
+        queueCapacity: this.queueCapacity,
+        maxCacheEntries: this.maxCacheEntries,
+        maxCacheBytes: this.maxCacheBytes,
+      },
       totals: { ...this.totals },
     };
   }
