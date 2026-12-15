@@ -594,8 +594,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
-    // All internal callers immediately project fresh objects via toGeneralView,
-    // toExperimentalView, or toInstanceSettings and never mutate or expose `row`.
     return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
   }
 

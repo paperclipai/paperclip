@@ -174,12 +174,17 @@ async function waitUntil(check: () => Promise<boolean>, timeoutMs: number) {
       const general = await settings.getGeneral();
       const experimental = await settings.getExperimental();
       const full = await settings.get();
+      const originalCreatedAt = full.createdAt.getTime();
+      const originalUpdatedAt = full.updatedAt.getTime();
+      full.createdAt.setTime(0);
+      full.updatedAt.setTime(0);
+      const secondFull = await settings.get();
       expect(typeof general.censorUsernameInLogs).toBe("boolean");
       expect(typeof experimental.enableIsolatedWorkspaces).toBe("boolean");
-      expect(full.createdAt).toBeInstanceOf(Date);
+      expect(secondFull.createdAt.getTime()).toBe(originalCreatedAt);
+      expect(secondFull.updatedAt.getTime()).toBe(originalUpdatedAt);
       expect(cloneSpy).not.toHaveBeenCalled();
 
-      // Default readThroughInstanceSettings still clones for external callers.
       const owner = {};
       const first = await readThroughInstanceSettings(owner, async () => ({ nested: { a: 1 } }));
       first.nested.a = 99;

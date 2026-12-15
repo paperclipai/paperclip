@@ -309,6 +309,15 @@ const MAX_CACHED_PROVIDER_SCHEMA_BYTES = 64 * 1024;
 export const PROVIDER_SCHEMA_REUSE_MS = 5_000;
 let providerSchemaLookups = 0;
 
+function deepFreezeJson<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    deepFreezeJson(child);
+  }
+  return value;
+}
+
 export async function resolvePluginSandboxProviderConfigSchema(input: {
   db: Db; driverKey: string; clone?: boolean;
 }): Promise<Record<string, unknown> | null> {
@@ -367,7 +376,12 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
     if (!cache) { cache = new Map(); providerSchemas.set(db, cache); }
     if (cache.size >= MAX_CACHED_PROVIDER_SCHEMAS) cache.delete(cache.keys().next().value!);
     cache.set(driverKey, {
-      pluginId: row.pluginId, revision: row.revision, schema: shouldClone ? structuredClone(schema) : schema, checkedAt: startedAt, manifestRevision, lookup,
+      pluginId: row.pluginId,
+      revision: row.revision,
+      schema: deepFreezeJson(structuredClone(schema)),
+      checkedAt: startedAt,
+      manifestRevision,
+      lookup,
     });
   }
   return schema;
