@@ -19,6 +19,19 @@ import {
 } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { connectionEventLeaseBackoffMs, githubConnectionEventService } from "../services/github-connection-events.js";
+import { reconcilePendingSlackCloudEnrollments } from "../services/chat-channels/slack/cloud-enrollment.js";
+import { reconcileRegisteredSlackFormWork } from "../services/chat-channels/slack/form-owner.js";
+
+// Pass-through spies: the real reconcilers run, and the backoff test can see
+// that Slack work still runs while a failed lease is held.
+vi.mock("../services/chat-channels/slack/cloud-enrollment.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/chat-channels/slack/cloud-enrollment.js")>();
+  return { ...actual, reconcilePendingSlackCloudEnrollments: vi.fn(actual.reconcilePendingSlackCloudEnrollments) };
+});
+vi.mock("../services/chat-channels/slack/form-owner.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/chat-channels/slack/form-owner.js")>();
+  return { ...actual, reconcileRegisteredSlackFormWork: vi.fn(actual.reconcileRegisteredSlackFormWork) };
+});
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
 import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
@@ -493,7 +506,12 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
       expect(connector.leaseEvents).toHaveBeenCalledTimes(++calls);
       expect(service.nextPollAt()).toBe(currentTime.getTime() + backoff);
       advance(backoff - 1);
+      vi.mocked(reconcilePendingSlackCloudEnrollments).mockClear();
+      vi.mocked(reconcileRegisteredSlackFormWork).mockClear();
       await expect(service.pollOnce({ forDelivery: true })).resolves.toMatchObject({ leased: 0 });
+      // The hold covers only the broker lease: Slack enrollment and form work still run.
+      expect(reconcilePendingSlackCloudEnrollments).toHaveBeenCalledTimes(1);
+      expect(reconcileRegisteredSlackFormWork).toHaveBeenCalledTimes(1);
       await expect(service.pollOnce()).resolves.toMatchObject({ leased: 0 });
       expect(connector.leaseEvents).toHaveBeenCalledTimes(calls);
       advance(1);

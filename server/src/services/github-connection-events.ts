@@ -596,6 +596,10 @@ export function githubConnectionEventService(
       return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
     }
     try {
+      // A failed lease holds the broker call, for wakes and delivery retries
+      // too, until its backoff ends. Slack enrollment and form work below
+      // keep their own deadlines. Pending wake negotiations still lease at once.
+      if (now().getTime() < leaseBackoffUntil && !negotiations.size) return { leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 };
       return await drainConnectorEvents(connector, pass);
     } catch (error) {
       if (!pass.negotiated) settleNegotiation(pass, connector, error);
@@ -784,9 +788,7 @@ export function githubConnectionEventService(
       // bounded readiness probe, not an additional background polling loop.
       if (inFlight) return inFlight;
       const time = now().getTime();
-      // A failed lease holds every caller, wakes and delivery retries included,
-      // until its backoff ends. Pending wake negotiations still poll at once.
-      if ((time < leaseBackoffUntil && !negotiations.size) || (!input.forDelivery && time < (input.forSetup ? nextSetupPollAt : Math.min(nextPollAt, nextEnrollmentAt ?? Number.POSITIVE_INFINITY)))) {
+      if (!input.forDelivery && time < (input.forSetup ? nextSetupPollAt : Math.min(nextPollAt, nextEnrollmentAt ?? Number.POSITIVE_INFINITY))) {
         return Promise.resolve({ leased: 0, processed: 0, duplicate: 0, ignored: 0, failed: 0 });
       }
       nextSetupPollAt = time + 5_000;
