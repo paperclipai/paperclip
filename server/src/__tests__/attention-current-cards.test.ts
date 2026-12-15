@@ -19,12 +19,14 @@ import {
   decisionRetention,
   decisionTrainingExamples,
   documents,
+  executionWorkspaces,
   issueApprovals,
   issueComments,
   issueDocuments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import type { AttentionAudience, AttentionFeedView, AttentionItem, RequestConfirmationToolActionPayload } from "@paperclipai/shared";
 import {
@@ -205,6 +207,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     createdByUserId?: string | null;
     createdByAgentId?: string | null;
     assigneeAgentId?: string | null;
+    executionWorkspaceId?: string | null;
   }) {
     const id = randomUUID();
     issueSeq += 1;
@@ -216,6 +219,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       status: input.status ?? "in_progress",
       priority: "medium",
       assigneeAgentId: input.assigneeAgentId ?? null,
+      executionWorkspaceId: input.executionWorkspaceId ?? null,
       createdByUserId: input.createdByUserId ?? null,
       createdByAgentId: input.createdByAgentId ?? null,
       originKind: input.createdByAgentId ? "task_watchdog" : "manual",
@@ -230,6 +234,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     workerId: string;
     kind?: string;
     addresseeUserId?: string | null;
+    sourceRunId?: string | null;
     payload?: typeof issueThreadInteractions.$inferInsert.payload;
     ageDays?: number;
     dismissedAt?: Date | null;
@@ -245,6 +250,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       title: "Approve the plan",
       createdByAgentId: input.workerId,
       addresseeUserId: input.addresseeUserId ?? null,
+      sourceRunId: input.sourceRunId ?? null,
       payload: input.payload ?? { version: 1, prompt: "Approve this plan?" },
       dismissedAt: input.dismissedAt ?? null,
       createdAt: at,
@@ -791,20 +797,61 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       },
     });
 
-    const extraIds: string[] = [];
+    const finalizedConfirmationIds: string[] = [];
+    let pendingSyncConfirmationId = "";
     for (let index = 0; index < 8; index++) {
-      const extraIssueId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
-      extraIds.push(await insertInteraction({
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: `ws-${index}`,
+      }).returning();
+      const extraIssueId = await insertIssue({
+        companyId,
+        createdByUserId: SCOTT,
+        assigneeAgentId: workerId,
+        executionWorkspaceId: workspace!.id,
+      });
+      const [sourceRun] = await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: workerId,
+        issueId: extraIssueId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: index === 0 ? "running" : "succeeded",
+      }).returning();
+      await db.insert(workspaceOperations).values({
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: sourceRun!.id,
+        issueId: extraIssueId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+      });
+      if (index > 0) {
+        await db.insert(workspaceOperations).values({
+          companyId,
+          executionWorkspaceId: workspace!.id,
+          heartbeatRunId: sourceRun!.id,
+          issueId: extraIssueId,
+          phase: "workspace_finalize",
+          status: "succeeded",
+        });
+      }
+      const confirmationId = await insertInteraction({
         companyId,
         issueId: extraIssueId,
         workerId,
         addresseeUserId: SCOTT,
-        kind: "ask_user_questions",
+        sourceRunId: sourceRun!.id,
+        kind: "request_confirmation",
         payload: {
           version: 1,
-          questions: [{ id: "q1", prompt: `Question ${index}`, selectionMode: "single", options: [{ id: "a", label: "A" }] }],
+          prompt: `Confirm workspace changes ${index}?`,
         },
-      }));
+      });
+      if (index === 0) pendingSyncConfirmationId = confirmationId;
+      else finalizedConfirmationIds.push(confirmationId);
     }
 
     googleReviewIds.add(googleId);
@@ -813,7 +860,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
       const svc = attentionService(observedDb);
 
-      // Normal owner session: all 10 interactions across 10 issues hydrate in one batched listByIds query.
+      // Normal owner session: all 10 interactions across 10 issues hydrate in one batched listByIds + readiness pass.
       queries.length = 0;
       const ownerFeed = await svc.list(companyId, {
         userId: SCOTT,
@@ -827,12 +874,20 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       const ownerGoogle = ownerFeed.items.find((item) => item.subject.id === googleId);
       expect(ownerOrdinary?.interaction).toMatchObject({ id: ordinaryId, kind: "ask_user_questions" });
       expect(ownerGoogle?.interaction).toMatchObject({ id: googleId, kind: "request_confirmation" });
-      for (const extraId of extraIds) {
-        expect(ownerFeed.items.find((item) => item.subject.id === extraId)?.interaction).toMatchObject({ id: extraId });
+      expect(ownerFeed.items.find((item) => item.subject.id === pendingSyncConfirmationId)?.interaction).toMatchObject({
+        id: pendingSyncConfirmationId,
+        acceptanceBlocker: "workspace_sync_pending",
+      });
+      for (const readyId of finalizedConfirmationIds) {
+        const readyInteraction = ownerFeed.items.find((item) => item.subject.id === readyId)?.interaction;
+        expect(readyInteraction).toMatchObject({ id: readyId, kind: "request_confirmation" });
+        expect(readyInteraction?.acceptanceBlocker).toBeUndefined();
       }
-      // Constant query count (lane select + settled-confirmation cutoff + 1 batched listByIds) across 10 issues, never N+1.
+      // Constant query count across 10 workspace-backed issues, never N+1 on interactions or workspace_operations.
       const interactionSelects = queries.filter((q) => q.includes('"issue_thread_interactions"') && q.trimStart().toLowerCase().startsWith("select"));
       expect(interactionSelects.length).toBeLessThanOrEqual(3);
+      const workspaceOpSelects = queries.filter((q) => q.includes('"workspace_operations"') && q.trimStart().toLowerCase().startsWith("select"));
+      expect(workspaceOpSelects).toHaveLength(1);
 
       // Cloud support session: ordinary interaction stays hydrated, Google Workspace review interaction is withheld.
       const supportFeed = await svc.list(companyId, {
@@ -906,7 +961,25 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(selectPlan).toContain("source_kind");
     expect(selectPlan).not.toContain("Seq Scan on decision_retention");
 
-    // Mutated activity timestamps across all 12 items: 1 bulk UPDATE instead of 12 serial UPDATEs.
+    // Mutated activity timestamps across all 12 items: 1 bulk UPDATE instead of 12 serial UPDATEs,
+    // returning all current retention flags (keep + archive metadata) alongside the bumped version.
+    const archivedAt = new Date(baseTime + 30_000);
+    await db
+      .update(decisionRetention)
+      .set({
+        keep: true,
+        archivedAt,
+        archivedReason: "resolved_elsewhere",
+        archivedByType: "user",
+        archivedByUserId: SCOTT,
+        archiveVersion: 3,
+      })
+      .where(and(
+        eq(decisionRetention.companyId, companyId),
+        eq(decisionRetention.sourceKind, targets[0]!.sourceKind),
+        eq(decisionRetention.sourceId, targets[0]!.subject.id),
+      ));
+
     logged.length = 0;
     const bumpedAt = new Date(baseTime + 60_000).toISOString();
     const updated = await retention.syncItems(
@@ -919,6 +992,16 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       expect(row?.version).toBe(2);
       expect(row?.sourceActivityAt.toISOString()).toBe(bumpedAt);
     }
+    const flaggedRow = updated.get(`${targets[0]!.sourceKind}:${targets[0]!.subject.id}`);
+    expect(flaggedRow).toMatchObject({
+      keep: true,
+      archivedReason: "resolved_elsewhere",
+      archivedByType: "user",
+      archivedByUserId: SCOTT,
+      archiveVersion: 3,
+      version: 2,
+    });
+    expect(flaggedRow?.archivedAt?.toISOString()).toBe(archivedAt.toISOString());
     const updateStatements = logged.filter((entry) => entry.query.trimStart().toLowerCase().startsWith("update"));
     expect(updateStatements).toHaveLength(1);
   });

@@ -217,13 +217,24 @@ export function decisionRetentionService(
         changed.sort((a, b) => a.row.id.localeCompare(b.row.id));
         await notifyRetentionBatch(tx, companyId, changed);
         const now = new Date();
-        const rowById = new Map(changed.map(entry => [entry.row.id, entry.row]));
         const changedIds = changed.map(entry => entry.row.id);
         const changedTimestamps = changed.map(entry => entry.activityAt.toISOString());
         const updatedRows = await tx.execute<{
           id: string;
+          company_id: string;
+          source_kind: string;
+          source_id: string;
           source_activity_at: Date | string;
+          keep: boolean;
+          archived_at: Date | string | null;
+          archived_reason: string | null;
+          archived_by_type: string | null;
+          archived_by_agent_id: string | null;
+          archived_by_user_id: string | null;
+          archived_by_run_id: string | null;
           version: number;
+          archive_version: number;
+          created_at: Date | string;
           updated_at: Date | string;
         }>(sql`
           UPDATE ${decisionRetention} AS dr
@@ -237,18 +248,43 @@ export function decisionRetentionService(
           ) AS v(id, activity_at_text)
           WHERE dr.id = v.id
             AND dr.source_activity_at <> v.activity_at_text::timestamptz
-          RETURNING dr.id, dr.source_activity_at, dr.version, dr.updated_at
+          RETURNING
+            dr.id,
+            dr.company_id,
+            dr.source_kind,
+            dr.source_id,
+            dr.source_activity_at,
+            dr.keep,
+            dr.archived_at,
+            dr.archived_reason,
+            dr.archived_by_type,
+            dr.archived_by_agent_id,
+            dr.archived_by_user_id,
+            dr.archived_by_run_id,
+            dr.version,
+            dr.archive_version,
+            dr.created_at,
+            dr.updated_at
         `);
         for (const updated of updatedRows) {
-          const prev = rowById.get(updated.id);
-          if (prev) {
-            byKey.set(sourceKey(prev.sourceKind, prev.sourceId), {
-              ...prev,
-              sourceActivityAt: new Date(updated.source_activity_at),
-              version: Number(updated.version),
-              updatedAt: new Date(updated.updated_at),
-            });
-          }
+          byKey.set(sourceKey(updated.source_kind, updated.source_id), {
+            id: updated.id,
+            companyId: updated.company_id,
+            sourceKind: updated.source_kind,
+            sourceId: updated.source_id,
+            sourceActivityAt: new Date(updated.source_activity_at),
+            keep: Boolean(updated.keep),
+            archivedAt: updated.archived_at ? new Date(updated.archived_at) : null,
+            archivedReason: updated.archived_reason,
+            archivedByType: updated.archived_by_type,
+            archivedByAgentId: updated.archived_by_agent_id,
+            archivedByUserId: updated.archived_by_user_id,
+            archivedByRunId: updated.archived_by_run_id,
+            version: Number(updated.version),
+            archiveVersion: Number(updated.archive_version),
+            createdAt: new Date(updated.created_at),
+            updatedAt: new Date(updated.updated_at),
+          });
         }
       }
       return byKey;

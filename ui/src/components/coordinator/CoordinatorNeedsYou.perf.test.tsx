@@ -425,6 +425,13 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     const { recorder, ended, flushFrames } = startRecorder(() => now);
     recorder.begin({ routeTemplate: "/:companyPrefix/decisions", loadType: "hard", startTime: 0 });
 
+    // Pre-seed a completed history query for a DIFFERENT scope/filter to prove
+    // readiness waits on DecisionHistoryPanel's active query, not an arbitrary cached entry.
+    client.setQueryData(
+      ["attention", "company-1", "history", { search: "older", outcome: "", agentId: "", projectId: "", sort: "newest", scope: "all" }],
+      { pages: [{ items: [], nextCursor: null }], pageParams: [undefined] },
+    );
+
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -441,6 +448,11 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     expect(mocks.attentionHistory).toHaveBeenCalledTimes(1);
     expect(mocks.attentionHistory.mock.calls[0]?.[1]).toMatchObject({ limit: 40 });
     expect(mocks.attentionSummary).toHaveBeenCalledTimes(1);
+    while (rafQueue.length > 0) {
+      const next = rafQueue.splice(0);
+      for (const cb of next) cb(now);
+    }
+    flushFrames(3);
     expect(ended).toHaveLength(0);
 
     await act(async () => {

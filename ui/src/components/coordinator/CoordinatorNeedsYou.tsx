@@ -1,8 +1,8 @@
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView, type AttentionSummary } from "@paperclipai/shared";
@@ -153,7 +153,18 @@ export function CoordinatorNeedsYou() {
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
   const [renderLimit, setRenderLimit] = useState(40);
-  const queryClient = useQueryClient();
+  const [readyHistoryCompanyId, setReadyHistoryCompanyId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!historyOpen) setReadyHistoryCompanyId(null);
+  }, [historyOpen]);
+  const handleHistoryReadyChange = useCallback(
+    (ready: boolean) => {
+      setReadyHistoryCompanyId((current) =>
+        ready ? (selectedCompanyId ?? null) : current === selectedCompanyId ? null : current,
+      );
+    },
+    [selectedCompanyId],
+  );
   // Keyed by person and view; the For you key is the one the badge reads.
   const feed = useAttentionViewFeed(selectedCompanyId, waitingOpen ? "waiting" : view, { enabled: !historyOpen && (waitingOpen || !awaitingEveryone) });
   const mineFeedCache = useAttentionViewFeed(selectedCompanyId, "mine", { enabled: false });
@@ -179,20 +190,8 @@ export function CoordinatorNeedsYou() {
   }, [feed.data, feed.dataUpdatedAt, mineFeedCache.data, mineFeedCache.dataUpdatedAt, summary.data, summary.dataUpdatedAt]);
   const viewCounts = feed.data?.viewCounts ?? latestCounts?.viewCounts ?? EMPTY_ATTENTION_VIEW_COUNTS;
   const waitingCount = feed.data?.waitingCount ?? latestCounts?.waitingCount;
-  const subscribeHistoryCache = useCallback(
-    (onStoreChange: () => void) => (historyOpen ? queryClient.getQueryCache().subscribe(onStoreChange) : () => {}),
-    [historyOpen, queryClient],
-  );
-  const historySettled = useSyncExternalStore(subscribeHistoryCache, () => {
-    if (!historyOpen || !selectedCompanyId) return true;
-    const prefix = [...queryKeys.attention(selectedCompanyId), "history"];
-    const panelQueries = queryClient
-      .getQueryCache()
-      .findAll({ queryKey: prefix })
-      .filter((entry) => entry.queryKey[3] !== "recent");
-    return panelQueries.length > 0 && panelQueries.some((entry) => entry.state.status === "success" || entry.state.status === "error");
-  });
-  usePageContentReady(!selectedCompanyId || (historyOpen ? historySettled : !feedWaiting));
+  const historyReady = readyHistoryCompanyId === selectedCompanyId;
+  usePageContentReady(!selectedCompanyId || (historyOpen ? historyReady : !feedWaiting));
   const claim = useClaimAttentionItem(selectedCompanyId);
   const receiptActions = useDismissAttentionReceipt(selectedCompanyId);
   const directory = useQuery({ queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!), queryFn: () => accessApi.listUserDirectory(selectedCompanyId!), enabled: !!selectedCompanyId });
@@ -474,7 +473,7 @@ export function CoordinatorNeedsYou() {
   </div>;
   const receipts = feed.data?.receipts ?? mineFeedCache.data?.receipts ?? [];
   if (historyOpen) return <section className="coordinator-needs-you w-full space-y-6" aria-label="Decision history" data-coordinator-decision-history>
-    <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} afterControls={<>
+    <DecisionHistoryPanel companyId={selectedCompanyId} agents={agentQuery.data ?? []} userLabelMap={userLabelMap} onReadyChange={handleHistoryReadyChange} afterControls={<>
       {folders}
       {receipts.length > 0 && <section className="space-y-3"><h2>Updates</h2>{receipts.map(entry => <NeedsYouReceiptCard key={entry.id} receipt={entry} userLabelMap={userLabelMap} onOpen={navigate}
           onDismiss={receiptActions.dismiss} dismissing={receiptActions.dismissingId === entry.id} />)}</section>}
