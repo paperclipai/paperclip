@@ -8642,15 +8642,36 @@ export function resolveNativeHarnessPersistenceProfile(
 }
 
 function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) out += ",";
+      if (index in value) out += canonicalJson(value[index]);
+    }
+    return `${out}]`;
+  }
   if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(
-      ([left], [right]) => left.localeCompare(right),
-    );
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    for (let index = 1; index < keys.length; index += 1) {
+      if (keys[index - 1]!.localeCompare(keys[index]!) > 0) {
+        keys.sort((left, right) => left.localeCompare(right));
+        break;
+      }
+    }
+    let out = "{";
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index]!;
+      if (index > 0) out += ",";
+      out += `${JSON.stringify(key)}:${canonicalJson(record[key])}`;
+    }
+    return `${out}}`;
   }
   return JSON.stringify(value) ?? "null";
 }
+
+export const nativeSessionCanonicalJson = canonicalJson;
 
 function runnerProviderStateFilename(execution: NativeExecutionInput): string {
   switch (execution.provider.kind) {

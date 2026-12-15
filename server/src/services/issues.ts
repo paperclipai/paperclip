@@ -3777,6 +3777,24 @@ function cloneRowWithoutClaimTokenHash<T extends Record<string, unknown>>(
   return safeRow;
 }
 
+function copyIssueListRow(row: Record<string, unknown>): Record<string, unknown> {
+  const prototype = Object.getPrototypeOf(row);
+  if (
+    (prototype !== Object.prototype && prototype !== null) ||
+    Object.prototype.hasOwnProperty.call(row, "__proto__") ||
+    Object.getOwnPropertySymbols(row).length > 0
+  ) {
+    return "claimTokenHash" in row ? cloneRowWithoutClaimTokenHash(row) : { ...row };
+  }
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(row);
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    if (key !== "claimTokenHash") out[key] = row[key];
+  }
+  return out;
+}
+
 export function attachIssueLabels(
   rows: IssueListInputRow[],
   labelsByIssueId: Map<string, IssueLabelRow[]>,
@@ -3790,16 +3808,12 @@ export function attachIssueLabels(
       labelsByIssueId,
       catalogTagIndexByCompany,
     );
-    const safeRow = "claimTokenHash" in row
-      ? cloneRowWithoutClaimTokenHash(row)
-      : row;
-    return {
-      ...safeRow,
-      kvLabels,
-      labels,
-      labelIds,
-      watchdog: watchdogByIssueId?.get(row.id) ?? null,
-    } as unknown as IssueWithLabels;
+    const out = copyIssueListRow(row);
+    out.kvLabels = kvLabels;
+    out.labels = labels;
+    out.labelIds = labelIds;
+    out.watchdog = watchdogByIssueId?.get(row.id) ?? null;
+    return out as unknown as IssueWithLabels;
   });
 }
 
@@ -3920,9 +3934,6 @@ export function assembleIssueListRows(
 
   for (let i = 0; i < pageRows.length; i++) {
     const row = pageRows[i]!;
-    const safeRow = "claimTokenHash" in row
-      ? cloneRowWithoutClaimTokenHash(row)
-      : row;
     const description = descriptionsDecoded
       ? (row.description ?? null)
       : decodeDatabaseTextPreview(
@@ -3958,20 +3969,18 @@ export function assembleIssueListRows(
         myLastReadAt: userStats?.myLastReadAt ?? null,
         lastExternalCommentAt: userStats?.lastExternalCommentAt ?? null,
       });
-      out = {
-        ...safeRow,
-        description,
-        kvLabels,
-        labels,
-        labelIds,
-        watchdog,
-        activeRun,
-        lastActivityAt,
-        reviewAttention,
-        myLastTouchAt: userContext.myLastTouchAt,
-        lastExternalCommentAt: userContext.lastExternalCommentAt,
-        isUnreadForMe: userContext.isUnreadForMe,
-      };
+      out = copyIssueListRow(row);
+      out.description = description;
+      out.kvLabels = kvLabels;
+      out.labels = labels;
+      out.labelIds = labelIds;
+      out.watchdog = watchdog;
+      out.activeRun = activeRun;
+      out.lastActivityAt = lastActivityAt;
+      out.reviewAttention = reviewAttention;
+      out.myLastTouchAt = userContext.myLastTouchAt;
+      out.lastExternalCommentAt = userContext.lastExternalCommentAt;
+      out.isUnreadForMe = userContext.isUnreadForMe;
       const archive = archiveByIssueId.get(row.id);
       if (archive && archive.archivedAt.getTime() >= lastActivityAt.getTime()) {
         out.archivedAt = archive.archivedAt;
@@ -3980,17 +3989,15 @@ export function assembleIssueListRows(
         out.archivedByRunId = archive.archivedByRunId;
       }
     } else {
-      out = {
-        ...safeRow,
-        description,
-        kvLabels,
-        labels,
-        labelIds,
-        watchdog,
-        activeRun,
-        lastActivityAt,
-        reviewAttention,
-      };
+      out = copyIssueListRow(row);
+      out.description = description;
+      out.kvLabels = kvLabels;
+      out.labels = labels;
+      out.labelIds = labelIds;
+      out.watchdog = watchdog;
+      out.activeRun = activeRun;
+      out.lastActivityAt = lastActivityAt;
+      out.reviewAttention = reviewAttention;
     }
 
     if (inboxArchive) {
