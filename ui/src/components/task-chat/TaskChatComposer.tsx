@@ -100,6 +100,8 @@ export interface CommentReassignment {
 }
 
 export interface TaskChatComposerTakeover {
+  /** The composer owns the deep link while the mobile timeline omits its duplicate. */
+  anchoredInteractionId?: string;
   id: string;
   label: string;
   pendingCount: number;
@@ -401,6 +403,7 @@ export function TaskChatComposer({
   const [takeoverBusy, setTakeoverBusy] = useState(false);
   const [takeoverError, setTakeoverError] = useState<string | null>(null);
   const [takeoverHeaderClaimed, setTakeoverHeaderClaimed] = useState(false);
+  const takeoverBodyId = useId();
   const [takeoverCollapsed, setTakeoverCollapsed] = useState(false);
   const [takeoverHeaderSlot, setTakeoverHeaderSlot] =
     useState<HTMLElement | null>(null);
@@ -498,7 +501,7 @@ export function TaskChatComposer({
   const queuedEditBackupRef = useRef<QueuedEditBackup | null>(null);
   const previousQueuedEditIdRef = useRef<string | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setTakeoverBusy(false);
     setTakeoverError(null);
     setTakeoverCollapsed(false);
@@ -1307,6 +1310,8 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
+  const mobileSummary = mobile && takeoverCollapsed;
+
   if (pause && (!conversationMode || queuedEdit)) {
     return <TaskChatPausedTakeover {...pause} hasDraft={Boolean(body.trim() || attachments.length)} />;
   }
@@ -1323,11 +1328,14 @@ export function TaskChatComposer({
       />
       {takeoverVisible && takeover ? (
         <section
+          id={takeover.anchoredInteractionId ? `interaction-${takeover.anchoredInteractionId}` : undefined}
+          data-interaction-id={takeover.anchoredInteractionId}
           data-testid="task-chat-composer-takeover"
           className={cn(
-            "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
+            "relative rounded-xl border border-border bg-card shadow-sm",
+            mobileSummary ? "px-3 py-2" : "p-(--sz-18px)",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
-            "overflow-y-auto scrollbar-auto-hide",
+            mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
           )}
           ref={takeoverElement}
@@ -1338,54 +1346,72 @@ export function TaskChatComposer({
               onWelcomeChoicesRevealed?.();
             }
           }}
-          aria-label={takeover.label}
+          aria-label={mobileSummary ? "Pending decision" : takeover.label}
         >
           <div
             className={cn(
-              "flex min-w-0 items-center gap-2",
+              "flex min-w-0 shrink-0 items-center gap-2",
               takeoverCollapsed
                 ? null
-                : takeover.hideLabel && takeover.pendingCount === 1
+                : !mobile && takeover.hideLabel && takeover.pendingCount === 1
                   ? "absolute right-0 top-0 z-10"
                   : "mb-3",
             )}
             data-testid="task-chat-composer-takeover-header"
           >
+            {mobileSummary && <CircleHelp aria-hidden className="size-5 shrink-0 text-muted-foreground" />}
             <div className="min-w-0 flex-1">
-              {!takeoverHeaderClaimed && (takeoverCollapsed || !takeover.hideLabel) ? (
+              {mobileSummary && <div className="text-xs text-muted-foreground">Pending decision</div>}
+              {mobileSummary ? (
+                <div className="truncate text-sm font-medium">{takeover.label}</div>
+              ) : !takeoverHeaderClaimed && (takeoverCollapsed || !takeover.hideLabel) ? (
                 <strong className="block truncate text-sm font-medium text-foreground">
                   {takeover.label}
                 </strong>
               ) : null}
               <div
                 ref={setTakeoverHeaderSlot}
-                className="flex min-w-0 items-center"
+                className={cn("flex min-w-0 items-center", mobileSummary && "hidden")}
                 data-testid="task-chat-composer-takeover-title-slot"
               />
             </div>
             <div className="ml-auto flex shrink-0 items-center gap-1">
-              {takeover.pendingCount > 1 ? (
+              {takeover.pendingCount > 1 && !mobileSummary ? (
                 <Button type="button" size="sm" variant="ghost" className="h-7 px-2" onClick={takeover.onShowNext}>
                   {takeover.pendingCount} pending
                 </Button>
               ) : null}
               <div ref={setTakeoverControlsSlot} className={cn("flex shrink-0 items-center", takeoverCollapsed && "hidden")} data-testid="task-chat-composer-takeover-controls-slot" />
+              {mobile ? (
+                <Button type="button" size="sm" variant="outline" className="h-11 w-fit"
+                  aria-controls={takeoverBodyId}
+                  aria-expanded={!takeoverCollapsed}
+                  onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
+                  {takeoverCollapsed ? "See more" : "See less"}
+                </Button>
+              ) : (
+                <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
+                  aria-label={takeoverCollapsed ? `Expand ${takeover.label}` : `Collapse ${takeover.label}`}
+                  aria-expanded={!takeoverCollapsed}
+                  onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
+                  {takeoverCollapsed ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
+                </Button>
+              )}
               <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
-                aria-label={takeoverCollapsed ? `Expand ${takeover.label}` : `Collapse ${takeover.label}`}
-                aria-expanded={!takeoverCollapsed}
-                onClick={() => setTakeoverCollapsed(collapsed => !collapsed)}>
-                {takeoverCollapsed ? <ChevronUp aria-hidden /> : <ChevronDown aria-hidden />}
-              </Button>
-              <Button type="button" size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-foreground"
-                aria-label={`Dismiss ${takeover.label}`} disabled={takeoverBusy} onClick={takeover.onDismiss}>
+                hidden={mobileSummary} aria-label={`Dismiss ${takeover.label}`} disabled={takeoverBusy} onClick={takeover.onDismiss}>
                 <X aria-hidden />
               </Button>
             </div>
           </div>
-          <div className={cn(takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1", takeoverCollapsed && "hidden")}
+          <div id={takeoverBodyId} className={cn(
+            !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
+            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
+            takeoverCollapsed && "hidden",
+          )}
             data-testid="task-chat-composer-takeover-body">
             <TaskChatComposerTakeoverActionsContext.Provider
               value={{
+                mobile,
                 skipButton: takeover.inlineSkip && !takeover.hideSkip && takeoverSkipButton ? takeoverSkipButton : null,
                 dismiss: takeover.onDismiss,
                 headerSlot: takeoverHeaderSlot,

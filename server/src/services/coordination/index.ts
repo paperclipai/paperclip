@@ -61,11 +61,17 @@ export async function onRecordCreatedInTx(params: {
     canonicalView: afterView,
   });
 
+  const hasRelationCols = activeColumns.some((c) => c.kind === "relation");
+  const afterRelations = hasRelationCols
+    ? await loadOneHopRelationsInTx(tx, companyId, recordRow.id, activeColumns)
+    : {};
+
   const selfChanges = await assertRecordMutationAllowedByRequirementsInTx({
     tx,
     companyId,
     recordId: recordRow.id,
     beforeView: null,
+    afterRelations,
     afterView,
     activeColumns,
   });
@@ -85,6 +91,7 @@ export async function onRecordCreatedInTx(params: {
     recordId: recordRow.id,
     eventType: "created",
     beforeView: null,
+    afterRelations,
     afterView,
   });
 
@@ -155,6 +162,11 @@ export async function onRecordPatchedInTx(params: {
       activeColumns,
     });
 
+  const hasRelationCols = activeColumns.some((c) => c.kind === "relation");
+  const afterRelations = hasRelationCols
+    ? await loadOneHopRelationsInTx(tx, companyId, afterRow.id, activeColumns)
+    : {};
+
   let selfSatisfied: string[] = [];
   let selfChanged: string[] = [];
   if (afterRow.archivedAt === null) {
@@ -172,6 +184,7 @@ export async function onRecordPatchedInTx(params: {
       recordId: afterRow.id,
       beforeView,
       beforeRelations,
+      afterRelations,
       afterView,
       activeColumns,
     });
@@ -190,7 +203,6 @@ export async function onRecordPatchedInTx(params: {
   const eventType =
     beforeRow.archivedAt === null && afterRow.archivedAt !== null ? "archived" : "updated";
 
-  const afterRelations = await loadOneHopRelationsInTx(tx, companyId, afterRow.id, activeColumns);
   await bufferMatchingRecordEventTriggersInTx({
     tx,
     companyId,

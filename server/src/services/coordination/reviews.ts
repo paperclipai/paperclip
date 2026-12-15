@@ -34,7 +34,10 @@ import {
   computeWatchedColumnHashes,
   loadCanonicalRecordViewInTx,
 } from "./canonical-record.js";
-import { resolveBoardUserRecordActor } from "./responsibility-access.js";
+import {
+  assertResponsibilityCoordinationAccessInTx,
+  resolveBoardUserRecordActor,
+} from "./responsibility-access.js";
 import {
   reconcileDependentsForEntityInTx,
   refreshRecordRequirementCacheInTx,
@@ -198,7 +201,7 @@ export async function requestRecordReview(
       ) {
         const reviewerAgentId = req.reviewConfig.reviewerAgentId;
         const [reviewerAgent] = await tx
-          .select({ id: agents.id, status: agents.status })
+          .select({ id: agents.id, status: agents.status, role: agents.role })
           .from(agents)
           .where(and(eq(agents.companyId, companyId), eq(agents.id, reviewerAgentId)))
           .limit(1);
@@ -207,6 +210,31 @@ export async function requestRecordReview(
           reviewerAgent.status !== "terminated" &&
           reviewerAgent.status !== "archived"
         ) {
+          const reviewerActor: RecordServiceActor = {
+            actorType: "agent",
+            actorId: reviewerAgent.id,
+            userId: null,
+            agentId: reviewerAgent.id,
+            agentRole: reviewerAgent.role,
+            isInstanceAdmin: false,
+            isLocalImplicit: false,
+          };
+          await assertDatabasePermission(tx, database, reviewerActor, "read");
+          let ownerRespRestricted = false;
+          if (req.ownerResponsibilityId) {
+            const { responsibility: ownerResp } =
+              await assertResponsibilityCoordinationAccessInTx({
+                tx,
+                responsibilityId: req.ownerResponsibilityId,
+                companyId,
+                actor: reviewerActor,
+                action: "read",
+              });
+            ownerRespRestricted = ownerResp.accessMode === "restricted";
+          }
+          const isRestrictedScope =
+            database.accessMode === "restricted" || ownerRespRestricted;
+
           const [existingOpenReviewIssue] = await tx
             .select({
               id: issues.id,
@@ -240,11 +268,21 @@ export async function requestRecordReview(
           } else {
             const noteLine = input.note ? `\n\nRequest note: ${input.note}` : "";
             const descLine = req.description ? `\n\nGuidance:\n${req.description}` : "";
+            const taskTitle = isRestrictedScope
+              ? `Peer review requested (${rr.id.slice(0, 8)})`
+              : `Review: ${req.title} — ${loadedRecord.view.title}`;
+            const taskDescription = isRestrictedScope
+              ? `Peer review requested for restricted record \`${recordId}\` (recordRequirementId: \`${rr.id}\`). Read the record and requirement details via the authenticated record endpoints before submitting your decision.`
+              : `Peer review requested for requirement **${req.title}** (\`${req.key}\`) on record **${loadedRecord.view.title}** (\`${database.path}\`, recordId: \`${recordId}\`, recordRequirementId: \`${rr.id}\`).${descLine}${noteLine}`;
             const createdReviewIssue = await issueService(tx as unknown as Db).create(
               companyId,
               {
-                title: `Review: ${req.title} — ${loadedRecord.view.title}`,
-                description: `Peer review requested for requirement **${req.title}** (\`${req.key}\`) on record **${loadedRecord.view.title}** (\`${database.path}\`, recordId: \`${recordId}\`, recordRequirementId: \`${rr.id}\`).${descLine}${noteLine}`,
+                title: taskTitle,
+                description: taskDescription,
+                visibility: isRestrictedScope ? "private" : "open",
+                responsibleUserId: isRestrictedScope
+                  ? (database.createdByUserId ?? actor?.userId ?? null)
+                  : undefined,
                 status: "todo",
                 priority: "medium",
                 assigneeAgentId: reviewerAgentId,

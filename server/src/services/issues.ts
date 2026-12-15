@@ -2894,26 +2894,150 @@ export async function listIssueDependencyReadinessMap(
   }
   if (uniqueIssueIds.length === 0) return readinessMap;
 
-  const blockerQuery = dbOrTx
-    .select({
-      issueId: issueRelations.relatedIssueId,
-      blockerIssueId: issueRelations.issueId,
-      blockerStatus: issues.status,
-      blockerExecutionWorkspaceId: issues.executionWorkspaceId,
-    })
-    .from(issueRelations)
-    .innerJoin(issues, eq(issueRelations.issueId, issues.id))
-    .where(
-      and(
-        eq(issueRelations.companyId, companyId),
-        eq(issueRelations.type, "blocks"),
-        inArray(issueRelations.relatedIssueId, uniqueIssueIds),
-      ),
-    );
+  type CombinedBlockerRow = {
+    kind: string;
+    issueId: string;
+    blockerIssueId: string | null;
+    blockerStatus: string | null;
+    blockerExecutionWorkspaceId: string | null;
+  };
 
+  let combinedRows: CombinedBlockerRow[];
+  if (!lockSources) {
+    const issueBranch = dbOrTx
+      .select({
+        kind: sql<string>`'issue'`.as("kind"),
+        issueId: issueRelations.relatedIssueId,
+        blockerIssueId: sql<string | null>`${issueRelations.issueId}::text`.as("blocker_issue_id"),
+        blockerStatus: sql<string | null>`${issues.status}`.as("blocker_status"),
+        blockerExecutionWorkspaceId: sql<string | null>`${issues.executionWorkspaceId}::text`.as(
+          "blocker_execution_workspace_id",
+        ),
+      })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.type, "blocks"),
+          inArray(issueRelations.relatedIssueId, uniqueIssueIds),
+        ),
+      );
+    const reqBranch = dbOrTx
+      .select({
+        kind: sql<string>`'requirement'`.as("kind"),
+        issueId: issueRequirementLinks.issueId,
+        blockerIssueId: sql<string | null>`null::text`.as("blocker_issue_id"),
+        blockerStatus: sql<string | null>`null::text`.as("blocker_status"),
+        blockerExecutionWorkspaceId: sql<string | null>`null::text`.as(
+          "blocker_execution_workspace_id",
+        ),
+      })
+      .from(issueRequirementLinks)
+      .innerJoin(
+        recordRequirements,
+        and(
+          eq(recordRequirements.id, issueRequirementLinks.recordRequirementId),
+          eq(recordRequirements.cachedOutcome, "unmet"),
+        ),
+      )
+      .innerJoin(
+        coordinationRequirements,
+        and(
+          eq(coordinationRequirements.id, recordRequirements.requirementId),
+          isNull(coordinationRequirements.archivedAt),
+        ),
+      )
+      .innerJoin(
+        companyRecords,
+        and(
+          eq(companyRecords.id, recordRequirements.recordId),
+          isNull(companyRecords.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(issueRequirementLinks.companyId, companyId),
+          eq(issueRequirementLinks.role, "blocked_by"),
+          inArray(issueRequirementLinks.issueId, uniqueIssueIds),
+        ),
+      );
+    combinedRows = await issueBranch.unionAll(reqBranch);
+  } else {
+    const lockedIssueRows = await dbOrTx
+      .select({
+        issueId: issueRelations.relatedIssueId,
+        blockerIssueId: issueRelations.issueId,
+        blockerStatus: issues.status,
+        blockerExecutionWorkspaceId: issues.executionWorkspaceId,
+      })
+      .from(issueRelations)
+      .innerJoin(issues, eq(issueRelations.issueId, issues.id))
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.type, "blocks"),
+          inArray(issueRelations.relatedIssueId, uniqueIssueIds),
+        ),
+      )
+      .for("update", { noWait: true });
+    const lockedReqRows = await dbOrTx
+      .select({
+        issueId: issueRequirementLinks.issueId,
+        outcome: recordRequirements.cachedOutcome,
+      })
+      .from(issueRequirementLinks)
+      .innerJoin(
+        recordRequirements,
+        eq(recordRequirements.id, issueRequirementLinks.recordRequirementId),
+      )
+      .innerJoin(
+        coordinationRequirements,
+        and(
+          eq(coordinationRequirements.id, recordRequirements.requirementId),
+          isNull(coordinationRequirements.archivedAt),
+        ),
+      )
+      .innerJoin(
+        companyRecords,
+        and(
+          eq(companyRecords.id, recordRequirements.recordId),
+          isNull(companyRecords.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(issueRequirementLinks.companyId, companyId),
+          eq(issueRequirementLinks.role, "blocked_by"),
+          inArray(issueRequirementLinks.issueId, uniqueIssueIds),
+        ),
+      )
+      .for("update", { noWait: true });
+    combinedRows = [
+      ...lockedIssueRows.map((r) => ({
+        kind: "issue",
+        issueId: r.issueId,
+        blockerIssueId: r.blockerIssueId,
+        blockerStatus: r.blockerStatus,
+        blockerExecutionWorkspaceId: r.blockerExecutionWorkspaceId,
+      })),
+      ...lockedReqRows
+        .filter((r) => r.outcome === "unmet")
+        .map((r) => ({
+          kind: "requirement",
+          issueId: r.issueId,
+          blockerIssueId: null,
+          blockerStatus: null,
+          blockerExecutionWorkspaceId: null,
+        })),
+    ];
+  }
 
-
-  const blockerRows = await (lockSources ? blockerQuery.for("update", { noWait: true }) : blockerQuery);
+  const blockerRows = combinedRows.filter(
+    (r): r is CombinedBlockerRow & { blockerIssueId: string; blockerStatus: string } =>
+      r.kind === "issue" && r.blockerIssueId !== null && r.blockerStatus !== null,
+  );
+  const unmetReqRows = combinedRows.filter((r) => r.kind === "requirement");
 
   // Collect issue/workspace pairs of "done" blockers — these are the only ones
   // subject to the workspace-finalize barrier. Blockers that aren't done already
@@ -2943,8 +3067,6 @@ export async function listIssueDependencyReadinessMap(
       readinessMap.get(row.issueId) ??
       createIssueDependencyReadiness(row.issueId);
     current.blockerIssueIds.push(row.blockerIssueId);
-    // Only done blockers resolve dependents; cancelled blockers stay unresolved
-    // until an operator removes or replaces the blocker relationship explicitly.
     if (row.blockerStatus !== "done") {
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
       current.unresolvedBlockerCount += 1;
@@ -2954,12 +3076,6 @@ export async function listIssueDependencyReadinessMap(
       row.blockerExecutionWorkspaceId &&
       pendingFinalizeBlockerIssueIds.has(row.blockerIssueId)
     ) {
-      // Workspace-finalize barrier: the blocker's most recent run on its
-      // execution workspace hasn't recorded a successful workspace_finalize.
-      // Treat the dependent as not-ready until sync-back lands (or the run
-      // finalizes); a subsequent finalize wake will re-evaluate readiness.
-      // `allBlockersDone` is cleared too so that callers using it as a
-      // proxy for "this dependent can proceed" still see the gate.
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
       current.unresolvedBlockerCount += 1;
       current.pendingFinalizeBlockerIssueIds.push(row.blockerIssueId);
@@ -2969,43 +3085,7 @@ export async function listIssueDependencyReadinessMap(
     readinessMap.set(row.issueId, current);
   }
 
-  const reqBlockerQuery = dbOrTx
-    .select({
-      issueId: issueRequirementLinks.issueId,
-      recordRequirementId: issueRequirementLinks.recordRequirementId,
-      outcome: recordRequirements.cachedOutcome,
-    })
-    .from(issueRequirementLinks)
-    .innerJoin(
-      recordRequirements,
-      eq(recordRequirements.id, issueRequirementLinks.recordRequirementId),
-    )
-    .innerJoin(
-      coordinationRequirements,
-      and(
-        eq(coordinationRequirements.id, recordRequirements.requirementId),
-        isNull(coordinationRequirements.archivedAt),
-      ),
-    )
-    .innerJoin(
-      companyRecords,
-      and(
-        eq(companyRecords.id, recordRequirements.recordId),
-        isNull(companyRecords.archivedAt),
-      ),
-    )
-    .where(
-      and(
-        eq(issueRequirementLinks.companyId, companyId),
-        eq(issueRequirementLinks.role, "blocked_by"),
-        inArray(issueRequirementLinks.issueId, uniqueIssueIds),
-      ),
-    );
-  const reqBlockerRows = await (lockSources
-    ? reqBlockerQuery.for("update", { noWait: true })
-    : reqBlockerQuery);
-  for (const row of reqBlockerRows) {
-    if (row.outcome !== "unmet") continue;
+  for (const row of unmetReqRows) {
     const current =
       readinessMap.get(row.issueId) ?? createIssueDependencyReadiness(row.issueId);
     current.unresolvedBlockerCount += 1;
@@ -14259,8 +14339,9 @@ export function issueService(db: Db) {
       id: string,
       actorAgentId?: string,
       actorRunId?: string | null,
-    ) =>
-      db.transaction(async (tx) => {
+    ) => {
+      const releasePostCommitActions: IssuePostCommitAction[] = [];
+      const released = await db.transaction(async (tx) => {
         await tx.execute(
           sql`select ${issues.id} from ${issues} where ${issues.id} = ${id} for update`,
         );
@@ -14329,21 +14410,36 @@ export function issueService(db: Db) {
           .then((rows) => rows[0] ?? null);
         if (!updated) return null;
         const [enriched] = await withIssueLabels(tx, [updated]);
-        if (!updated.conversationAgentId && existing.status !== updated.status) {
-          await reconcileDependentsForEntityInTx({
+        if (
+          !updated.conversationAgentId &&
+          (existing.status !== updated.status ||
+            existing.assigneeAgentId !== updated.assigneeAgentId)
+        ) {
+          const coordRes = await reconcileDependentsForEntityInTx({
             tx: tx as unknown as Db,
             companyId: updated.companyId,
             issueId: updated.id,
           });
+          if (coordRes.newlySatisfiedRecordRequirementIds.length > 0) {
+            releasePostCommitActions.push({
+              type: "wake_coordination_dependents",
+              companyId: updated.companyId,
+              satisfiedRecordRequirementIds: coordRes.newlySatisfiedRecordRequirementIds,
+            });
+          }
         }
         return enriched;
-      }),
+      });
+      await executeIssuePostCommitActions(db, releasePostCommitActions);
+      return released;
+    },
 
     adminForceRelease: async (
       id: string,
       options: { clearAssignee?: boolean } = {},
-    ) =>
-      db.transaction(async (tx) => {
+    ) => {
+      const forceReleasePostCommitActions: IssuePostCommitAction[] = [];
+      const forceReleased = await db.transaction(async (tx) => {
         await tx.execute(
           sql`select ${issues.id} from ${issues} where ${issues.id} = ${id} for update`,
         );
@@ -14394,12 +14490,19 @@ export function issueService(db: Db) {
         if (!updated) return null;
 
         const [enriched] = await withIssueLabels(tx, [updated]);
-        if (options.clearAssignee) {
-          await reconcileDependentsForEntityInTx({
+        if (options.clearAssignee && !updated.conversationAgentId) {
+          const coordRes = await reconcileDependentsForEntityInTx({
             tx: tx as unknown as Db,
             companyId: updated.companyId,
             issueId: updated.id,
           });
+          if (coordRes.newlySatisfiedRecordRequirementIds.length > 0) {
+            forceReleasePostCommitActions.push({
+              type: "wake_coordination_dependents",
+              companyId: updated.companyId,
+              satisfiedRecordRequirementIds: coordRes.newlySatisfiedRecordRequirementIds,
+            });
+          }
         }
         return {
           issue: enriched,
@@ -14408,7 +14511,10 @@ export function issueService(db: Db) {
             executionRunId: existing.executionRunId,
           },
         };
-      }),
+      });
+      await executeIssuePostCommitActions(db, forceReleasePostCommitActions);
+      return forceReleased;
+    },
 
     listLabels: (companyId: string) =>
       db

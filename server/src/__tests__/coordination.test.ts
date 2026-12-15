@@ -1513,5 +1513,82 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       (r) => r.requirement.key === "depends_on_window",
     )!;
     expect(depAfterClose.outcome).toBe("unmet");
+
+    // 15. Peer review on a restricted database checks reviewerAgentId access and creates a private opaque task
+    const restrictedPeerDb = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        path: "hr/confidential-comp",
+        name: "Confidential Comp",
+        accessMode: "restricted",
+        columns: [],
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        key: "comp_peer_audit",
+        title: "Confidential Comp Audit",
+        description: "Secret comp band rubric",
+        kind: "quality",
+        strength: "required",
+        ownerDatabaseId: restrictedPeerDb.body.id,
+        reviewConfig: {
+          reviewerKind: "agent",
+          reviewerAgentId,
+          disallowSelfReview: true,
+          invalidateOnChange: { body: true },
+        },
+        autoAttach: { databaseId: restrictedPeerDb.body.id },
+      })
+      .expect(201);
+    const secretCompRec = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${restrictedPeerDb.body.id}/records/upsert`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ recordKey: "comp-vp", title: "VP Engineering Offer Package" })
+      .expect(201);
+    // Reviewer agent does NOT have read permission on restrictedPeerDb yet -> 403!
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${secretCompRec.body.record.id}/reviews/request`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ requirementKeys: ["comp_peer_audit"], note: "Sensitive salary figures" })
+      .expect(403);
+    // Grant reviewerAgentId read access on restrictedPeerDb -> peer review succeeds with private opaque task!
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${restrictedPeerDb.body.id}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: reviewerAgentId,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      })
+      .expect(200);
+    const secretPeerRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${secretCompRec.body.record.id}/reviews/request`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ requirementKeys: ["comp_peer_audit"], note: "Sensitive salary figures" })
+      .expect(200);
+    const secretPeerRrId = secretPeerRes.body.requirements[0].id as string;
+    const [secretPeerTask] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.originId, secretPeerRrId));
+    expect(secretPeerTask?.visibility).toBe("private");
+    expect(secretPeerTask?.title).not.toContain("VP Engineering Offer Package");
+    expect(secretPeerTask?.description).not.toContain("VP Engineering Offer Package");
+    expect(secretPeerTask?.description).not.toContain("hr/confidential-comp");
+    expect(secretPeerTask?.description).not.toContain("Sensitive salary figures");
+    expect(secretPeerTask?.description).not.toContain("Secret comp band rubric");
   });
 });

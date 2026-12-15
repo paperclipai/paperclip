@@ -410,6 +410,7 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
   recordId: string;
   beforeView: CanonicalRecordView | null;
   beforeRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
+  afterRelations?: Record<string, CanonicalRecordView | CanonicalRecordView[] | null>;
   afterView: CanonicalRecordView;
   activeColumns: Parameters<typeof loadOneHopRelationsInTx>[3];
   now?: Date;
@@ -438,7 +439,9 @@ export async function assertRecordMutationAllowedByRequirementsInTx(params: {
     return { newlySatisfiedRecordRequirementIds: [], changedRecordRequirementIds: [] };
   }
 
-  const afterRelations = await loadOneHopRelationsInTx(tx, companyId, recordId, activeColumns);
+  const afterRelations =
+    params.afterRelations ??
+    (await loadOneHopRelationsInTx(tx, companyId, recordId, activeColumns));
   const nowIso = now.toISOString();
   const blockers: RecordRequirementBlockerSummary[] = [];
   const newlySatisfiedRecordRequirementIds: string[] = [];
