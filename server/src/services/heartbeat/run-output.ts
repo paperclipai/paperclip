@@ -179,29 +179,41 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (run.logStore != null && !isRunLogStoreType(run.logStore))
       throw new Error("Run log backend is not supported");
     const previousStore = run.logStore ?? undefined;
-    handle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
-      companyId: run.companyId,
-      agentId: run.agentId,
-      runId,
-      newRun: isNewRunLog(run),
-      assertWriterAuthority: input.assertWriterAuthority,
-      previousStore,
-      signal: input.signal,
-    }), input.signal));
-
-    outputSeq = handle.initialSequence ?? outputSeq;
-    persistedLogBytes = handle.initialBytes ?? persistedLogBytes;
-    await db
-      .update(heartbeatRuns)
-      .set({
-        logStore: handle.store,
-        logRef: handle.logRef,
-        ...(handle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, runId));
-
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
+    // Overlap current-user redaction lookup with log-store begin and run-row persistence,
+    // settling both before propagating any error so cleanup never races an in-flight write.
+    const [logInitResult, redactionResult] = await Promise.allSettled([
+      (async () => {
+        const startedHandle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
+          companyId: run.companyId,
+          agentId: run.agentId,
+          runId,
+          newRun: isNewRunLog(run),
+          assertWriterAuthority: input.assertWriterAuthority,
+          previousStore,
+          signal: input.signal,
+        }), input.signal));
+        // Record handle immediately so failRun() can finalize/close the writer even if
+        // the subsequent heartbeat_runs update fails.
+        handle = startedHandle;
+        outputSeq = startedHandle.initialSequence ?? outputSeq;
+        persistedLogBytes = startedHandle.initialBytes ?? persistedLogBytes;
+        await db
+          .update(heartbeatRuns)
+          .set({
+            logStore: startedHandle.store,
+            logRef: startedHandle.logRef,
+            ...(startedHandle.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, runId));
+        return startedHandle;
+      })(),
+      getCurrentUserRedactionOptions(),
+    ]);
+    if (logInitResult.status === "rejected") throw logInitResult.reason;
+    handle = logInitResult.value;
+    if (redactionResult.status === "rejected") throw redactionResult.reason;
+    const currentUserRedactionOptions = redactionResult.value;
     const reportRecordingFailure = async () => {
       if (recordingFailureReported) return;
       recordingFailureReported = true;

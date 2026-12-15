@@ -3562,34 +3562,41 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
-        const runningWithSession = await timePreparation("execution_start", () => db
-          .update(heartbeatRuns)
-          .set({
-            startedAt,
-            sessionIdBefore:
-              runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-            contextSnapshot: context,
-            updatedAt: new Date(),
-          })
-          .where(eq(heartbeatRuns.id, run.id))
-          .returning()
-          .then((rows) => rows[0] ?? null));
-        if (runningWithSession) run = runningWithSession;
-
-        // Pause Durability: flip to "running" ONLY if the agent is still invokable.
-        // Atomic conditional UPDATE is the sole gate (no read-then-write); 0 rows => abort.
-        const runningAgent = await timePreparation("execution_start", () => db
-          .update(agents)
-          .set({ status: "running", updatedAt: new Date() })
-          .where(
-            and(
-              eq(agents.id, agent.id),
-              notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
-              eq(agents.lifecycleState, "ready"),
-            ),
-          )
-          .returning()
-          .then((rows) => rows[0] ?? null));
+        // Overlap run-row start persistence with the Pause Durability conditional agent gate
+        // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
+        // so cleanup never races an in-flight write.
+        const [runStartResult, agentStartResult] = await timePreparation("execution_start", () =>
+          Promise.allSettled([
+            db
+              .update(heartbeatRuns)
+              .set({
+                startedAt,
+                sessionIdBefore:
+                  runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
+                contextSnapshot: context,
+                updatedAt: new Date(),
+              })
+              .where(eq(heartbeatRuns.id, run.id))
+              .returning()
+              .then((rows) => rows[0] ?? null),
+            db
+              .update(agents)
+              .set({ status: "running", updatedAt: new Date() })
+              .where(
+                and(
+                  eq(agents.id, agent.id),
+                  notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
+                  eq(agents.lifecycleState, "ready"),
+                ),
+              )
+              .returning()
+              .then((rows) => rows[0] ?? null),
+          ]),
+        );
+        if (runStartResult.status === "rejected") throw runStartResult.reason;
+        if (agentStartResult.status === "rejected") throw agentStartResult.reason;
+        if (runStartResult.value) run = runStartResult.value;
+        const runningAgent = agentStartResult.value;
 
         if (!runningAgent) {
           logger.warn(
@@ -3631,15 +3638,19 @@ export function heartbeatService(
         });
 
         const currentRun = run;
-        await timePreparation("execution_start", () => appendRunEvent(currentRun, {
-          eventType: "lifecycle",
-          stream: "system",
-          level: "info",
-          message: "run started",
-        }));
-
+        const [runStartedEventResult, runOutputBeginResult] = await Promise.allSettled([
+          timePreparation("execution_start", () => appendRunEvent(currentRun, {
+            eventType: "lifecycle",
+            stream: "system",
+            level: "info",
+            message: "run started",
+          })),
+          timePreparation("run_output", () => runOutput.begin(currentRun)),
+        ]);
+        if (runStartedEventResult.status === "rejected") throw runStartedEventResult.reason;
+        if (runOutputBeginResult.status === "rejected") throw runOutputBeginResult.reason;
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent, onAdapterEventBatch } =
-          await timePreparation("run_output", () => runOutput.begin(currentRun));
+          runOutputBeginResult.value;
         if (runScopedMentionedSkillKeys.length > 0) {
           await onLog(
             "stdout",
