@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { and, count as countFn, eq } from "drizzle-orm";
@@ -544,7 +545,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       from: parseDateQuery(req.query.from, "from"),
       to: parseDateQuery(req.query.to, "to"),
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
-      includePayload: parseBooleanQuery(req.query.includePayload),
+      // The payload packages the transcript of a run.
+      includePayload: parseBooleanQuery(req.query.includePayload) && !isCloudSupportSession(req.actor),
     });
     res.json(traces);
   });
