@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { appearanceForPalette } from "@paperclipai/shared";
+import { appearanceForPalette, type Agent } from "@paperclipai/shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { queryKeys } from "../lib/queryKeys";
 import { AgentAvatarField } from "./AgentAvatarField";
@@ -31,12 +31,13 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render(customAvatarAssetId?: string, id = "agent-1") {
+async function render(customAvatarAssetId?: string, id = "agent-1", { status = "idle", blockedReason }: { status?: Agent["status"]; blockedReason?: string } = {}) {
   const onError = vi.fn();
   const appearance = { ...appearanceForPalette("deep-tide"), ...(customAvatarAssetId ? { customAvatarAssetId } : {}) };
   await act(async () => root.render(
     <QueryClientProvider client={client}>
-      <AgentAvatarField agent={{ id, companyId: "company-1", name: "Codex Coder", urlKey: `${id}-key`, appearance }} onError={onError}>
+      <AgentAvatarField agent={{ id, companyId: "company-1", name: "Codex Coder", urlKey: `${id}-key`, appearance, status }}
+        blockedReason={blockedReason} onError={onError}>
         <span>avatar</span>
       </AgentAvatarField>
     </QueryClientProvider>,
@@ -51,6 +52,7 @@ async function selectFile(file: File) {
 }
 
 const sentBody = () => JSON.parse(String(fetchMock.mock.calls[0]![1]!.body));
+const uploadButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="Upload Codex Coder avatar image"]');
 const removeButton = () => [...container.querySelectorAll("button")].find(button => button.textContent === "Remove image");
 
 it("uploads the selected file as base64 through the avatar endpoint and refreshes the agent", async () => {
@@ -95,7 +97,7 @@ it("reports a failed upload and leaves the control usable", async () => {
   const onError = await render();
   await selectFile(new File(["gif"], "face.gif", { type: "image/gif" }));
   await vi.waitFor(() => expect(onError).toHaveBeenLastCalledWith("Use a PNG, JPEG, or WebP image"));
-  expect(container.querySelector<HTMLButtonElement>('button[aria-label="Upload Codex Coder avatar image"]')!.disabled).toBe(false);
+  expect(uploadButton()!.disabled).toBe(false);
 });
 
 it("rejects an oversized file without uploading it", async () => {
@@ -103,4 +105,48 @@ it("rejects an oversized file without uploading it", async () => {
   await selectFile(new File([new Uint8Array(512 * 1024 + 1)], "big.png", { type: "image/png" }));
   await vi.waitFor(() => expect(onError).toHaveBeenLastCalledWith("Use an image of at most 512 KiB."));
   expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("refuses to change the avatar while configuration edits are unsaved, and says why", async () => {
+  const blockedReason = "Save or discard your unsaved changes before you change the avatar.";
+  const onError = await render(assetId, "agent-1", { blockedReason });
+  const openPicker = vi.spyOn(container.querySelector<HTMLInputElement>('input[type="file"]')!, "click");
+  await act(async () => uploadButton()!.click());
+  await act(async () => removeButton()!.click());
+  expect(openPicker).not.toHaveBeenCalled();
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(onError).toHaveBeenCalledTimes(2);
+  expect(onError).toHaveBeenLastCalledWith(blockedReason);
+  expect(uploadButton()!.title).toBe(blockedReason);
+});
+
+it("makes other surfaces that show the agent refetch the new avatar", async () => {
+  const timeline = vi.fn(async () => ({ actors: [] }));
+  const loadTimeline = () => client.prefetchQuery({ queryKey: queryKeys.workTimeline("company-1"), queryFn: timeline, staleTime: 30_000 });
+  await loadTimeline();
+  await render();
+  await selectFile(new File([new Uint8Array([137, 80, 78, 71])], "face.png", { type: "image/png" }));
+  await vi.waitFor(() => expect(client.getMutationCache().getAll()[0]!.state.status).toBe("success"));
+  await loadTimeline();
+  expect(timeline).toHaveBeenCalledTimes(2);
+});
+
+it.each(["terminated", "pending_approval"] as const)("keeps the avatar read-only for %s agents", async (status) => {
+  await render(assetId, "agent-1", { status });
+  expect(container.textContent).toContain("avatar");
+  expect(uploadButton()).toBeNull();
+  expect(removeButton()).toBeUndefined();
+  expect(container.querySelector('input[type="file"]')).toBeNull();
+});
+
+it("does not show a failed upload on another agent's page", async () => {
+  let respond!: (response: Response) => void;
+  fetchMock.mockReturnValue(new Promise<Response>(resolve => { respond = resolve; }));
+  await render();
+  await selectFile(new File([new Uint8Array([137, 80, 78, 71])], "face.png", { type: "image/png" }));
+  await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  const otherPageError = await render(undefined, "agent-2");
+  await act(async () => respond(Response.json({ error: "Use a PNG, JPEG, or WebP image" }, { status: 422 })));
+  await vi.waitFor(() => expect(client.getMutationCache().getAll()[0]!.state.status).toBe("error"));
+  expect(otherPageError).not.toHaveBeenCalled();
 });

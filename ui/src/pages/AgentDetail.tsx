@@ -918,7 +918,8 @@ export function AgentDetail() {
       ) : null}
       {/* Header */}
       <header className="agent-character-header flex items-center gap-2">
-        <AgentAvatarField agent={agent} onError={setActionError}>
+        <AgentAvatarField agent={currentAgent} onError={setActionError}
+          blockedReason={configDirty || configSaving ? "Save or discard your unsaved changes before you change the avatar." : null}>
           <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor label={`${agent.name} avatar`} />
           {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
         </AgentAvatarField>
