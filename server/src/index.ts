@@ -72,7 +72,10 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
-import { coordinationDeadlinesService } from "./services/coordination/event-triggers.js";
+import {
+  coordinationDeadlinesService,
+  RoutineBatchRunFailedError,
+} from "./services/coordination/event-triggers.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
@@ -2114,7 +2117,9 @@ async function startServerWithDatabaseTeardown(
             idempotencyKey,
           });
           if (run.status === "failed") {
-            throw new Error(run.failureReason ?? "Routine event-trigger batch run failed");
+            throw new RoutineBatchRunFailedError(
+              run.failureReason ?? "Routine event-trigger batch run failed",
+            );
           }
         },
       });

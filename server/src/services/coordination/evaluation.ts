@@ -48,7 +48,10 @@ import {
   loadOneHopRelationsInTx,
 } from "./canonical-record.js";
 import { bufferMatchingReviewEventTriggersInTx } from "./event-triggers.js";
+import { computeTopologicalSccs, wakeTasksUnblockedByRequirements } from "./index.js";
 import { assertResponsibilityCoordinationAccessInTx } from "./responsibility-access.js";
+
+export { wakeTasksUnblockedByRequirements };
 
 export interface RecordRequirementBlockerSummary {
   recordRequirementId: string;
@@ -134,6 +137,17 @@ export async function evaluateRecordRequirementLiveInTx(params: {
 }): Promise<LiveEvaluatedRequirementState> {
   const { tx, companyId, recordRequirement, requirement } = params;
   const now = params.now ?? new Date();
+
+  if (requirement.archivedAt !== null) {
+    return {
+      outcome: "not_applicable",
+      effectiveReviewPhase: recordRequirement.reviewPhase ?? null,
+      isStaleReview: false,
+      reason: "Requirement archived.",
+      progressLabel: null,
+      nextEvalAt: null,
+    };
+  }
 
   if (recordRequirement.overrideOutcome === "waived") {
     return {
@@ -719,94 +733,151 @@ export async function reconcileDependentsForEntityInTx(params: {
     );
   }
 
-  const pending = new Set<string>(params.directDependentIds ?? []);
+  const seedSet = new Set<string>(params.directDependentIds ?? []);
   if (seedClauses.length > 0) {
     const frontierEdges = await tx
-      .select({
-        dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
-      })
+      .select({ dependentId: coordinationDependencyEdges.dependentRecordRequirementId })
       .from(coordinationDependencyEdges)
       .where(and(eq(coordinationDependencyEdges.companyId, companyId), or(...seedClauses)));
-    for (const edge of frontierEdges) pending.add(edge.dependentId);
+    for (const edge of frontierEdges) seedSet.add(edge.dependentId);
   }
-
-  if (pending.size === 0) {
+  if (seedSet.size === 0) {
     return { newlySatisfiedRecordRequirementIds: [] };
   }
 
-  const initialOutcomeById = new Map<string, RequirementOutcome>();
-  const finalOutcomeById = new Map<string, RequirementOutcome>();
-  const evalCountById = new Map<string, number>();
-  let totalEvals = 0;
-  const MAX_EVALS_PER_NODE = 16;
-  const MAX_TOTAL_EVALS = 512;
-
-  while (pending.size > 0) {
-    const candidateIds = [...pending];
-    pending.clear();
-
-    for (const id of candidateIds) {
-      const nextCount = (evalCountById.get(id) ?? 0) + 1;
-      evalCountById.set(id, nextCount);
-      totalEvals += 1;
-      if (nextCount > MAX_EVALS_PER_NODE || totalEvals > MAX_TOTAL_EVALS) {
-        throw new HttpError(
-          409,
-          "Requirement dependency cycle or evaluation bound exceeded during reconciliation",
-          { code: "requirement_reconciliation_cycle" },
+  // Discover the full reachable record_requirement dependency subgraph once (O(V + E))
+  const reachableSet = new Set<string>(seedSet);
+  const downstreamById = new Map<string, Set<string>>();
+  const upstreamById = new Map<string, Set<string>>();
+  let bfsFrontier = [...seedSet];
+  while (bfsFrontier.length > 0) {
+    const nextFrontier: string[] = [];
+    for (let i = 0; i < bfsFrontier.length; i += 500) {
+      const chunk = bfsFrontier.slice(i, i + 500);
+      const edges = await tx
+        .select({
+          upstreamId: coordinationDependencyEdges.watchRecordRequirementId,
+          dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
+        })
+        .from(coordinationDependencyEdges)
+        .where(
+          and(
+            eq(coordinationDependencyEdges.companyId, companyId),
+            inArray(coordinationDependencyEdges.watchRecordRequirementId, chunk),
+          ),
         );
+      for (const e of edges) {
+        if (!e.upstreamId) continue;
+        let downs = downstreamById.get(e.upstreamId);
+        if (!downs) {
+          downs = new Set<string>();
+          downstreamById.set(e.upstreamId, downs);
+        }
+        downs.add(e.dependentId);
+        let ups = upstreamById.get(e.dependentId);
+        if (!ups) {
+          ups = new Set<string>();
+          upstreamById.set(e.dependentId, ups);
+        }
+        ups.add(e.upstreamId);
+        if (!reachableSet.has(e.dependentId)) {
+          reachableSet.add(e.dependentId);
+          nextFrontier.push(e.dependentId);
+        }
       }
     }
+    bfsFrontier = nextFrontier;
+  }
 
+  // Load all active (non-archived) reachable record_requirements
+  const reachableList = [...reachableSet];
+  const pairById = new Map<string, { rr: RecordRequirementRow; req: RequirementRow }>();
+  for (let i = 0; i < reachableList.length; i += 500) {
+    const chunk = reachableList.slice(i, i + 500);
     const rows = await tx
-      .select({
-        rr: recordRequirements,
-        req: requirements,
-      })
+      .select({ rr: recordRequirements, req: requirements })
       .from(recordRequirements)
       .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
       .where(
         and(
           eq(recordRequirements.companyId, companyId),
-          inArray(recordRequirements.id, candidateIds),
+          inArray(recordRequirements.id, chunk),
+          isNull(requirements.archivedAt),
         ),
       );
+    for (const row of rows) pairById.set(row.rr.id, row);
+  }
+  if (pairById.size === 0) {
+    return { newlySatisfiedRecordRequirementIds: [] };
+  }
 
-    const changedIds: string[] = [];
-    for (const { rr, req } of rows) {
-      if (!initialOutcomeById.has(rr.id)) {
-        initialOutcomeById.set(rr.id, rr.cachedOutcome);
-      }
+  const sccsTopo = computeTopologicalSccs(new Set(pairById.keys()), downstreamById);
+  const initialOutcomeById = new Map<string, RequirementOutcome>();
+  const finalOutcomeById = new Map<string, RequirementOutcome>();
+  const changedSet = new Set<string>();
+
+  for (const scc of sccsTopo) {
+    const needsEval = scc.some(
+      (id) =>
+        seedSet.has(id) ||
+        [...(upstreamById.get(id) ?? [])].some((upId) => changedSet.has(upId)),
+    );
+    if (!needsEval) continue;
+
+    const isCyclicScc =
+      scc.length > 1 || Boolean(scc[0] && downstreamById.get(scc[0])?.has(scc[0]));
+
+    if (!isCyclicScc) {
+      const id = scc[0]!;
+      const pair = pairById.get(id)!;
+      initialOutcomeById.set(id, pair.rr.cachedOutcome);
       const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
         tx,
         companyId,
-        recordRequirement: rr,
-        requirement: req,
+        recordRequirement: pair.rr,
+        requirement: pair.req,
         now,
       });
-      finalOutcomeById.set(rr.id, evaluated.outcome);
-      const prevResolvedMs = (rr.resolvedAt ?? rr.lastReviewedAt)?.getTime() ?? null;
-      const nextResolvedMs =
-        (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
-      if (previousOutcome !== evaluated.outcome || prevResolvedMs !== nextResolvedMs) {
-        changedIds.push(rr.id);
-      }
+      pairById.set(id, { rr: updatedRow, req: pair.req });
+      finalOutcomeById.set(id, evaluated.outcome);
+      const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
+      const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
+      if (previousOutcome !== evaluated.outcome || prevMs !== nextMs) changedSet.add(id);
+      continue;
     }
 
-    if (changedIds.length === 0) continue;
-
-    const downstreamEdges = await tx
-      .select({
-        dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
-      })
-      .from(coordinationDependencyEdges)
-      .where(
-        and(
-          eq(coordinationDependencyEdges.companyId, companyId),
-          inArray(coordinationDependencyEdges.watchRecordRequirementId, changedIds),
-        ),
-      );
-    for (const edge of downstreamEdges) pending.add(edge.dependentId);
+    let settled = false;
+    for (let pass = 0; pass < 8; pass += 1) {
+      let anyPassChange = false;
+      for (const id of [...scc].reverse()) {
+        const pair = pairById.get(id)!;
+        if (!initialOutcomeById.has(id)) initialOutcomeById.set(id, pair.rr.cachedOutcome);
+        const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
+          tx,
+          companyId,
+          recordRequirement: pair.rr,
+          requirement: pair.req,
+          now,
+        });
+        pairById.set(id, { rr: updatedRow, req: pair.req });
+        finalOutcomeById.set(id, evaluated.outcome);
+        const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
+        const nextMs = (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
+        if (previousOutcome !== evaluated.outcome || prevMs !== nextMs) {
+          anyPassChange = true;
+          changedSet.add(id);
+        }
+      }
+      if (!anyPassChange) {
+        settled = true;
+        break;
+      }
+    }
+    if (!settled) {
+      throw new HttpError(409, "Requirement dependency cycle failed to converge during reconciliation", {
+        code: "requirement_reconciliation_cycle",
+      });
+    }
   }
 
   const newlySatisfied: string[] = [];
@@ -819,71 +890,12 @@ export async function reconcileDependentsForEntityInTx(params: {
   return { newlySatisfiedRecordRequirementIds: newlySatisfied };
 }
 
-export async function wakeTasksUnblockedByRequirements(params: {
-  db: Db;
-  companyId: string;
-  satisfiedRecordRequirementIds: readonly string[];
-  heartbeat?: IssueAssignmentWakeupDeps;
-  checkIssueReady: (issueId: string) => Promise<boolean>;
-}): Promise<string[]> {
-  const { db, companyId, satisfiedRecordRequirementIds, heartbeat, checkIssueReady } = params;
-  if (satisfiedRecordRequirementIds.length === 0) return [];
-
-  const linkedRows = await db
-    .select({
-      issueId: issues.id,
-      assigneeAgentId: issues.assigneeAgentId,
-      status: issues.status,
-    })
-    .from(issueRequirementLinks)
-    .innerJoin(issues, eq(issues.id, issueRequirementLinks.issueId))
-    .where(
-      and(
-        eq(issueRequirementLinks.companyId, companyId),
-        eq(issueRequirementLinks.role, "blocked_by"),
-        inArray(issueRequirementLinks.recordRequirementId, [...satisfiedRecordRequirementIds]),
-      ),
-    );
-
-  const uniqueCandidates = new Map<
-    string,
-    { id: string; assigneeAgentId: string | null; status: string }
-  >();
-  for (const row of linkedRows) {
-    if (!["done", "cancelled", "backlog"].includes(row.status)) {
-      uniqueCandidates.set(row.issueId, {
-        id: row.issueId,
-        assigneeAgentId: row.assigneeAgentId,
-        status: row.status,
-      });
-    }
-  }
-
-  const wokenIds: string[] = [];
-  for (const candidate of uniqueCandidates.values()) {
-    const ready = await checkIssueReady(candidate.id);
-    if (!ready) continue;
-    wokenIds.push(candidate.id);
-    if (heartbeat && candidate.assigneeAgentId) {
-      await queueIssueAssignmentWakeup({
-        heartbeat,
-        issue: candidate,
-        reason: "issue_dependency_resolved",
-        mutation: "coordination.requirement_satisfied",
-        contextSource: "coordination.requirement_unblock",
-        requestedByActorType: "system",
-      });
-    }
-  }
-
-  return wokenIds;
-}
-
 export async function refreshActiveAttachedRecordRequirementsInTx(
   tx: DbOrTx,
   companyId: string,
   requirement: RequirementRow,
   now: Date,
+  options: { forceReconcileDependents?: boolean } = {},
 ): Promise<string[]> {
   const newlySatisfied = new Set<string>();
   const changedIds: string[] = [];
@@ -914,7 +926,11 @@ export async function refreshActiveAttachedRecordRequirementsInTx(
     const prevResolvedMs = (rr.resolvedAt ?? rr.lastReviewedAt)?.getTime() ?? null;
     const nextResolvedMs =
       (refreshed.updatedRow.resolvedAt ?? refreshed.updatedRow.lastReviewedAt)?.getTime() ?? null;
-    if (refreshed.previousOutcome !== refreshed.evaluated.outcome || prevResolvedMs !== nextResolvedMs) {
+    if (
+      options.forceReconcileDependents ||
+      refreshed.previousOutcome !== refreshed.evaluated.outcome ||
+      prevResolvedMs !== nextResolvedMs
+    ) {
       changedIds.push(rr.id);
     }
     if (refreshed.previousOutcome === "unmet" && refreshed.evaluated.outcome !== "unmet") {

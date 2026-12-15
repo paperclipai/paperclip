@@ -66,6 +66,7 @@ import {
   evaluateResponsibilityEffectivePermissions,
   extractReferencedSkillSlugs,
   filterReadableDatabaseIdsInTx,
+  filterReadableResponsibilityIdsInTx,
   loadResponsibilityStandardsForIssueInTx,
   putResponsibilityPermissions,
   putResponsibilityStandards,
@@ -666,20 +667,44 @@ export async function getResponsibilityCoordinationOverview(
     .where(and(...reqWhereClauses))
     .orderBy(asc(requirements.createdAt));
 
-  const reqOwnerDbIds = rawReqRows
-    .map((r) => r.ownerDatabaseId)
-    .filter((id): id is string => Boolean(id));
-  const readableReqDbIds = await filterReadableDatabaseIdsInTx(
-    db,
-    companyId,
-    reqOwnerDbIds,
-    actor,
-  );
-  const reqRows = rawReqRows.filter(
-    (r) => !r.ownerDatabaseId || readableReqDbIds.has(r.ownerDatabaseId),
-  );
+  const localRecIds = [
+    ...new Set(rawReqRows.map((r) => r.localRecordId).filter((id): id is string => Boolean(id))),
+  ];
+  const localRecRows =
+    localRecIds.length > 0
+      ? await db
+          .select({ id: records.id, databaseId: records.databaseId })
+          .from(records)
+          .where(and(eq(records.companyId, companyId), inArray(records.id, localRecIds)))
+      : [];
+  const localRecDbById = new Map(localRecRows.map((r) => [r.id, r.databaseId]));
 
-  const hydratedReqs = await hydrateRequirementDtosInTx(db, companyId, reqRows);
+  const reqOwnerDbIds = [
+    ...new Set([
+      ...rawReqRows.map((r) => r.ownerDatabaseId).filter((id): id is string => Boolean(id)),
+      ...localRecRows.map((r) => r.databaseId),
+    ]),
+  ];
+  const reqOwnerRespIds = [
+    ...new Set(
+      rawReqRows.map((r) => r.ownerResponsibilityId).filter((id): id is string => Boolean(id)),
+    ),
+  ];
+  const [readableReqDbIds, readableReqRespIds] = await Promise.all([
+    filterReadableDatabaseIdsInTx(db, companyId, reqOwnerDbIds, actor),
+    filterReadableResponsibilityIdsInTx(db, companyId, reqOwnerRespIds, actor),
+  ]);
+  const reqRows = rawReqRows.filter((r) => {
+    if (r.ownerDatabaseId && !readableReqDbIds.has(r.ownerDatabaseId)) return false;
+    if (r.ownerResponsibilityId && !readableReqRespIds.has(r.ownerResponsibilityId)) return false;
+    if (r.localRecordId) {
+      const recDbId = localRecDbById.get(r.localRecordId);
+      if (!recDbId || !readableReqDbIds.has(recDbId)) return false;
+    }
+    return true;
+  });
+
+  const hydratedReqs = await hydrateRequirementDtosInTx(db, companyId, reqRows, actor);
   const requirementDtos = reqRows.map((r) => hydratedReqs.get(r.id)!);
 
   // Aggregate skills across routines, standards markdown, and explicit skill links

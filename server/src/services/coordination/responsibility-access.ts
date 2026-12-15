@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
+  agents,
   companyMemberships,
   documentRevisions,
   documents,
@@ -248,6 +249,7 @@ export async function putResponsibilityStandards(
   responsibilityId: string,
   markdown: string,
   actor?: RecordServiceActor,
+  options?: { directedByUserId?: string | null },
 ): Promise<{
   responsibilityId: string;
   standardsDocumentId: string;
@@ -262,6 +264,49 @@ export async function putResponsibilityStandards(
       actor,
       action: "edit",
     });
+
+    if (actor?.actorType === "agent") {
+      const directedUserId = options?.directedByUserId ?? null;
+      if (directedUserId) {
+        const personActor = await resolveBoardUserRecordActor(tx, responsibility.companyId, directedUserId);
+        const { effective: personEffective } = await assertResponsibilityCoordinationAccessInTx({
+          tx,
+          responsibilityId,
+          companyId: responsibility.companyId,
+          actor: personActor,
+          action: "edit",
+        });
+        if (responsibility.status === "active" && !personEffective.manage) {
+          throw forbidden(
+            "Only the responsibility owner or a company admin can direct an agent to update Standards on an active responsibility",
+            { code: "responsibility_standards_agent_denied" },
+          );
+        }
+      } else {
+        if (responsibility.status === "active") {
+          throw forbidden(
+            "On an active responsibility an undirected agent run cannot modify Standards; a board user or a run directed by the responsibility owner must update Standards",
+            { code: "responsibility_standards_agent_denied" },
+          );
+        }
+        if (responsibility.status !== "proposed") {
+          throw forbidden("Agents can only draft Standards on proposed responsibilities", {
+            code: "responsibility_standards_agent_denied",
+          });
+        }
+        const ownsProposal = Boolean(
+          actor.agentId &&
+            (responsibility.proposedByAgentId === actor.agentId ||
+              responsibility.runByAgentId === actor.agentId),
+        );
+        if (!ownsProposal) {
+          throw forbidden(
+            "Only the agent that proposed or runs this responsibility can update its Standards",
+            { code: "responsibility_standards_agent_denied" },
+          );
+        }
+      }
+    }
 
     const now = new Date();
     const docTitle = `${responsibility.title} — Standards`;
@@ -550,6 +595,7 @@ export async function loadResponsibilityStandardsForIssueInTx(
   tx: DbOrTx,
   companyId: string,
   issueId: string,
+  actor?: RecordServiceActor,
 ): Promise<Array<{ responsibilityId: string; title: string; standardsMarkdown: string }>> {
   const directLinks = await tx
     .select({ responsibilityId: responsibilityLinks.responsibilityId })
@@ -575,9 +621,24 @@ export async function loadResponsibilityStandardsForIssueInTx(
       and(eq(routineRuns.companyId, companyId), eq(routineRuns.linkedIssueId, issueId)),
     );
 
-  const respIds = [
+  const candidateRespIds = [
     ...new Set([...directLinks, ...routineLinks].map((r) => r.responsibilityId)),
   ];
+  if (candidateRespIds.length === 0) return [];
+
+  let resolvedActor = actor;
+  if (actor?.actorType === "agent" && actor.agentId && actor.agentRole === undefined) {
+    const [agentRow] = await tx
+      .select({ role: agents.role })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)))
+      .limit(1);
+    resolvedActor = { ...actor, agentRole: agentRow?.role ?? null };
+  }
+
+  const respIds = resolvedActor
+    ? [...(await filterReadableResponsibilityIdsInTx(tx, companyId, candidateRespIds, resolvedActor))]
+    : candidateRespIds;
   if (respIds.length === 0) return [];
 
   const rows = await tx
@@ -593,6 +654,7 @@ export async function loadResponsibilityStandardsForIssueInTx(
         eq(responsibilities.companyId, companyId),
         inArray(responsibilities.id, respIds),
         eq(responsibilities.status, "active"),
+        ...(actor ? [] : [eq(responsibilities.accessMode, "company_open")]),
       ),
     );
 
@@ -905,68 +967,4 @@ export async function lockRecordRequirementsForDedupInTx(
     )
     .orderBy(asc(recordRequirements.id))
     .for("update");
-}
-
-export async function assertResolvedIssueGraphAcyclicInTx(
-  tx: DbOrTx,
-  companyId: string,
-  proposedEdges: ReadonlyArray<{ blockerId: string; blockedId: string }>,
-): Promise<void> {
-  if (proposedEdges.length === 0) return;
-  for (const edge of proposedEdges) {
-    if (edge.blockerId === edge.blockedId) {
-      throw badRequest(
-        "Dependency cycle detected across resolved tasks (self-dependency after deduplication)",
-        { code: "dependency_cycle_detected" },
-      );
-    }
-  }
-
-  const existingEdges = await tx
-    .select({
-      blockerId: issueRelations.issueId,
-      blockedId: issueRelations.relatedIssueId,
-    })
-    .from(issueRelations)
-    .where(
-      and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks")),
-    );
-
-  const blockersByBlocked = new Map<string, Set<string>>();
-  const addEdge = (blockerId: string, blockedId: string) => {
-    let set = blockersByBlocked.get(blockedId);
-    if (!set) {
-      set = new Set<string>();
-      blockersByBlocked.set(blockedId, set);
-    }
-    set.add(blockerId);
-  };
-
-  for (const e of existingEdges) addEdge(e.blockerId, e.blockedId);
-  for (const e of proposedEdges) addEdge(e.blockerId, e.blockedId);
-
-  const state = new Map<string, "visiting" | "done">();
-  const visit = (issueId: string) => {
-    const cur = state.get(issueId);
-    if (cur === "done") return;
-    if (cur === "visiting") {
-      throw badRequest("Dependency cycle detected across resolved tasks", {
-        code: "dependency_cycle_detected",
-      });
-    }
-    state.set(issueId, "visiting");
-    for (const blockerId of blockersByBlocked.get(issueId) ?? []) {
-      visit(blockerId);
-    }
-    state.set(issueId, "done");
-  };
-
-  const candidateRoots = new Set<string>();
-  for (const e of proposedEdges) {
-    candidateRoots.add(e.blockedId);
-    candidateRoots.add(e.blockerId);
-  }
-  for (const issueId of candidateRoots) {
-    visit(issueId);
-  }
 }

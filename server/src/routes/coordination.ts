@@ -441,7 +441,16 @@ export function coordinationRoutes(
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     const body = putResponsibilityStandardsSchema.parse(req.body);
-    const result = await putResponsibilityStandards(db, id, body.markdown, actor);
+    const directedPerson =
+      req.actor.type === "agent" ? await agentPersonInCompany(db, req, companyId) : null;
+    const authorizingUserId =
+      req.actor.type === "agent" ? (req.actor.authorizingUserId ?? null) : null;
+    const result = await putResponsibilityStandards(db, id, body.markdown, actor, {
+      directedByUserId:
+        directedPerson && (!authorizingUserId || authorizingUserId === directedPerson.userId)
+          ? directedPerson.userId
+          : null,
+    });
     await logCoordActivity(
       req,
       companyId,

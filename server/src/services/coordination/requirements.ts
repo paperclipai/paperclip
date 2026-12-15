@@ -824,9 +824,7 @@ export async function updateRequirement(
     if (!existing) throw notFound("Requirement not found");
 
     if (existing.ownerDatabaseId) {
-      const ownerDb = await resolveDatabaseOrThrow(tx, companyId, existing.ownerDatabaseId, {
-        includeArchived: true,
-      });
+      const ownerDb = await resolveDatabaseOrThrow(tx, companyId, existing.ownerDatabaseId, { includeArchived: true });
       await assertDatabasePermission(tx, ownerDb, actor, "manage_schema");
     }
     if (existing.ownerResponsibilityId) {
@@ -842,12 +840,7 @@ export async function updateRequirement(
       const [revAgent] = await tx
         .select({ id: agents.id })
         .from(agents)
-        .where(
-          and(
-            eq(agents.companyId, companyId),
-            eq(agents.id, input.reviewConfig.reviewerAgentId),
-          ),
-        )
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, input.reviewConfig.reviewerAgentId)))
         .limit(1);
       if (!revAgent) throw notFound("Reviewer agent not found in this company");
     }
@@ -859,9 +852,7 @@ export async function updateRequirement(
         .where(and(eq(records.companyId, companyId), eq(records.id, existing.localRecordId)))
         .limit(1);
       if (localRec) {
-        const recDb = await resolveDatabaseOrThrow(tx, companyId, localRec.databaseId, {
-          includeArchived: true,
-        });
+        const recDb = await resolveDatabaseOrThrow(tx, companyId, localRec.databaseId, { includeArchived: true });
         await assertDatabasePermission(tx, recDb, actor, "update");
         localRecDbId = recDb.id;
       }
@@ -877,9 +868,7 @@ export async function updateRequirement(
       );
     for (const r of ruleDbs) {
       if (r.databaseId === existing.ownerDatabaseId) continue;
-      const ruleDb = await resolveDatabaseOrThrow(tx, companyId, r.databaseId, {
-        includeArchived: true,
-      });
+      const ruleDb = await resolveDatabaseOrThrow(tx, companyId, r.databaseId, { includeArchived: true });
       await assertDatabasePermission(tx, ruleDb, actor, "manage_schema");
     }
 
@@ -887,17 +876,9 @@ export async function updateRequirement(
     if (input.archived !== true) {
       const unarchiving = existing.archivedAt !== null && input.archived === false;
       const blocksToCheck =
-        input.blocksWhenCel !== undefined
-          ? input.blocksWhenCel
-          : unarchiving
-            ? existing.blocksWhenCel
-            : null;
+        input.blocksWhenCel !== undefined ? input.blocksWhenCel : unarchiving ? existing.blocksWhenCel : null;
       const predicateToCheck =
-        input.predicate !== undefined
-          ? input.predicate
-          : unarchiving
-            ? existing.predicate
-            : null;
+        input.predicate !== undefined ? input.predicate : unarchiving ? existing.predicate : null;
       if (blocksToCheck !== null || predicateToCheck !== null) {
         const subjectDatabaseIds = localRecDbId
           ? [localRecDbId]
@@ -923,12 +904,9 @@ export async function updateRequirement(
 
     const now = new Date();
     const nextArchivedAt =
-      input.archived === true
-        ? (existing.archivedAt ?? now)
-        : input.archived === false
-          ? null
-          : existing.archivedAt;
+      input.archived === true ? (existing.archivedAt ?? now) : input.archived === false ? null : existing.archivedAt;
     const newlyArchived = existing.archivedAt === null && nextArchivedAt !== null;
+    const newlyUnarchived = existing.archivedAt !== null && nextArchivedAt === null;
 
     const [updated] = await tx
       .update(requirements)
@@ -952,9 +930,15 @@ export async function updateRequirement(
         .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.requirementId, updated!.id)));
       for (const rr of attachedRows) {
         if (rr.cachedOutcome === "unmet") unblockedByArchive.push(rr.id);
-        if (rr.nextEvalAt !== null) {
-          await tx.update(recordRequirements).set({ nextEvalAt: null, updatedAt: now }).where(eq(recordRequirements.id, rr.id));
-        }
+        await tx
+          .update(recordRequirements)
+          .set({
+            cachedOutcome: "not_applicable",
+            cachedReason: "Requirement archived.",
+            nextEvalAt: null,
+            updatedAt: now,
+          })
+          .where(eq(recordRequirements.id, rr.id));
       }
       if (attachedRows.length > 0) {
         const depRes = await reconcileDependentsForEntityInTx({
@@ -967,7 +951,9 @@ export async function updateRequirement(
       }
     } else if (nextArchivedAt === null) {
       unblockedByArchive.push(
-        ...(await refreshActiveAttachedRecordRequirementsInTx(tx, companyId, updated!, now)),
+        ...(await refreshActiveAttachedRecordRequirementsInTx(tx, companyId, updated!, now, {
+          forceReconcileDependents: newlyUnarchived,
+        })),
       );
     }
 

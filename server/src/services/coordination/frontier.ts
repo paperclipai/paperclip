@@ -37,11 +37,10 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
-import { assertBatchKeysAcyclic } from "./index.js";
+import { assertBatchKeysAcyclic, assertResolvedIssueGraphAcyclicInTx } from "./index.js";
 import {
   assertCoordinatedTaskItemAuthorizedInTx,
   assertResponsibilityCoordinationAccessInTx,
-  assertResolvedIssueGraphAcyclicInTx,
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";

@@ -361,7 +361,14 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       issueRef &&
       issueContext &&
       !isConversation(issueContext)
-        ? await loadResponsibilityStandardsForIssueInTx(db, agent.companyId, issueRef.id).then(
+        ? await loadResponsibilityStandardsForIssueInTx(db, agent.companyId, issueRef.id, {
+            actorType: "agent",
+            actorId: agent.id,
+            userId: null,
+            agentId: agent.id,
+            isInstanceAdmin: false,
+            isLocalImplicit: false,
+          }).then(
             (items) =>
               items.length > 0
                 ? items

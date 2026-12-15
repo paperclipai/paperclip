@@ -27,8 +27,10 @@ import { responsibilityRoutes } from "../routes/responsibilities.js";
 import { approvalService } from "../services/approvals.js";
 import {
   coordinationDeadlinesService,
+  loadResponsibilityStandardsForIssueInTx,
   readIdleCoordinationSchedule,
   reconcileDependentsForEntityInTx,
+  RoutineBatchRunFailedError,
 } from "../services/coordination/index.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
@@ -2695,14 +2697,19 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .expect(200);
 
     const seenIdempotencyKeys: string[] = [];
-    let shouldFailFirstDispatch = true;
+    let attemptNum = 0;
     const retryDeadlines = coordinationDeadlinesService(db, {
       checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
       dispatchRoutineBatch: async ({ idempotencyKey, payload }) => {
         seenIdempotencyKeys.push(idempotencyKey);
-        if (shouldFailFirstDispatch) {
-          shouldFailFirstDispatch = false;
-          throw new Error("Routine event-trigger batch run failed");
+        attemptNum += 1;
+        if (attemptNum === 1) {
+          // Transient error without a confirmed failed routine_runs row -> must preserve idempotencyKey!
+          throw new Error("Transient database blip before run confirmation");
+        }
+        if (attemptNum === 2) {
+          // Confirmed failed routine run -> must rotate idempotencyKey on next retry!
+          throw new RoutineBatchRunFailedError("Routine event-trigger batch run failed");
         }
         const ev0 = (payload.events as Array<Record<string, unknown>>)[0];
         expect(ev0?._retry).toBeUndefined();
@@ -2710,24 +2717,40 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       },
     });
 
+    const {
+      coordinationDependencyEdges: edgesTable,
+      recordRequirements: rrTable,
+      records: recordsTable,
+      responsibilityLinks: respLinksTable,
+      routineEventTriggers: triggersTable,
+      routineTriggerEventBuffer: bufferTable,
+    } = await import("@paperclipai/db");
+
     const firstTick = await retryDeadlines.tickDeadlines(new Date(Date.now() + 1_000));
     expect(firstTick.flushedTriggers).toBe(0);
-    expect(seenIdempotencyKeys).toHaveLength(1);
-    // Buffer retained with future retry backoff deadline on validTriggerId
-    const { routineEventTriggers: triggersTable, routineTriggerEventBuffer: bufferTable } =
-      await import("@paperclipai/db");
-    const [afterFailTrigger] = await db
+    const [afterTransientTrigger] = await db
       .select()
       .from(triggersTable)
       .where(eq(triggersTable.id, validTriggerId));
-    expect(afterFailTrigger?.nextFlushAt).not.toBeNull();
+    expect(afterTransientTrigger?.nextFlushAt).not.toBeNull();
 
     const secondTick = await retryDeadlines.tickDeadlines(
-      new Date((afterFailTrigger!.nextFlushAt?.getTime() ?? Date.now()) + 1_000),
+      new Date((afterTransientTrigger!.nextFlushAt?.getTime() ?? Date.now()) + 1_000),
     );
-    expect(secondTick.flushedTriggers).toBe(1);
-    expect(seenIdempotencyKeys).toHaveLength(2);
-    expect(seenIdempotencyKeys[1]).not.toBe(seenIdempotencyKeys[0]);
+    expect(secondTick.flushedTriggers).toBe(0);
+    // Transient failure kept the exact same idempotencyKey!
+    expect(seenIdempotencyKeys[1]).toBe(seenIdempotencyKeys[0]);
+
+    const [afterConfirmedFailTrigger] = await db
+      .select()
+      .from(triggersTable)
+      .where(eq(triggersTable.id, validTriggerId));
+    const thirdTick = await retryDeadlines.tickDeadlines(
+      new Date((afterConfirmedFailTrigger!.nextFlushAt?.getTime() ?? Date.now()) + 1_000),
+    );
+    expect(thirdTick.flushedTriggers).toBe(1);
+    // Confirmed failed run rotated to a fresh idempotencyKey!
+    expect(seenIdempotencyKeys[2]).not.toBe(seenIdempotencyKeys[1]);
     const [afterRetryTrigger] = await db
       .select()
       .from(triggersTable)
@@ -2738,5 +2761,195 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .from(bufferTable)
       .where(eq(bufferTable.triggerId, validTriggerId));
     expect(remainingBuffered).toHaveLength(0);
+
+    // 5. Archive/unarchive transitive propagation + archived future time requirement keeps nextEvalAt null
+    const futureTimeReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerDatabaseId: openDbId,
+        key: "embargo_until_2099",
+        title: "Embargo until 2099",
+        kind: "temporal",
+        strength: "required",
+        predicate: { kind: "time", notBefore: "2099-01-01T00:00:00.000Z" },
+      })
+      .expect(201);
+    const futureAttach = await request(app)
+      .put(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ items: [{ requirementId: futureTimeReq.body.requirement.id }] })
+      .expect(200);
+    const rrFutureId = futureAttach.body.requirements.find(
+      (r: { requirementId: string }) => r.requirementId === futureTimeReq.body.requirement.id,
+    ).id as string;
+
+    const downstreamOfFuture = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerDatabaseId: openDbId,
+        key: "after_embargo_r16",
+        title: "After embargo",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "requirement", recordRequirementId: rrFutureId },
+      })
+      .expect(201);
+    const downAttach = await request(app)
+      .put(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ items: [{ requirementId: downstreamOfFuture.body.requirement.id }] })
+      .expect(200);
+    const rrDownId = downAttach.body.requirements.find(
+      (r: { requirementId: string }) => r.requirementId === downstreamOfFuture.body.requirement.id,
+    ).id as string;
+    expect(
+      downAttach.body.requirements.find((r: { id: string }) => r.id === rrDownId)?.outcome,
+    ).toBe("unmet");
+
+    // Archive futureTimeReq -> clears nextEvalAt to null AND reconciles downstreamOfFuture -> met
+    await request(app)
+      .patch(`/api/companies/${companyId}/requirements/${futureTimeReq.body.requirement.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: true })
+      .expect(200);
+    const [archivedRrRow] = await db.select().from(rrTable).where(eq(rrTable.id, rrFutureId));
+    expect(archivedRrRow?.nextEvalAt).toBeNull();
+    const [downAfterArchive] = await db.select().from(rrTable).where(eq(rrTable.id, rrDownId));
+    expect(downAfterArchive?.cachedOutcome).toBe("met");
+
+    // Unarchive futureTimeReq -> restores nextEvalAt AND reconciles downstreamOfFuture back to unmet!
+    await request(app)
+      .patch(`/api/companies/${companyId}/requirements/${futureTimeReq.body.requirement.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: false })
+      .expect(200);
+    const [unarchivedRrRow] = await db.select().from(rrTable).where(eq(rrTable.id, rrFutureId));
+    expect(unarchivedRrRow?.nextEvalAt).not.toBeNull();
+    const [downAfterUnarchive] = await db.select().from(rrTable).where(eq(rrTable.id, rrDownId));
+    expect(downAfterUnarchive?.cachedOutcome).toBe("unmet");
+
+    // 6. Wide acyclic fan-out (> 512 dependent attachments) settles cleanly without false cycle error
+    const fanoutTask = await issueService(db).create(companyId, {
+      title: "Wide fan-out task",
+      status: "todo",
+      priority: "medium",
+      createdByUserId: ownerUserId,
+    });
+    const fanoutReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerDatabaseId: openDbId,
+        key: "wide_fanout_r16",
+        title: "Wide fan-out check",
+        kind: "state",
+        strength: "expected",
+        predicate: { kind: "task", issueId: fanoutTask.id },
+      })
+      .expect(201);
+    const bulkRecords = await db
+      .insert(recordsTable)
+      .values(
+        Array.from({ length: 525 }, (_, i) => ({
+          companyId,
+          databaseId: openDbId,
+          title: `Bulk Item ${i}`,
+          values: {},
+          position: i + 10,
+        })),
+      )
+      .returning({ id: recordsTable.id });
+    const bulkRrs = await db
+      .insert(rrTable)
+      .values(
+        bulkRecords.map((r) => ({
+          companyId,
+          recordId: r.id,
+          requirementId: fanoutReq.body.requirement.id as string,
+          cachedOutcome: "unmet" as const,
+        })),
+      )
+      .returning({ id: rrTable.id });
+    await db.insert(edgesTable).values(
+      bulkRrs.map((rr) => ({
+        companyId,
+        dependentRecordRequirementId: rr.id,
+        watchKind: "issue" as const,
+        watchIssueId: fanoutTask.id,
+      })),
+    );
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, fanoutTask.id));
+    const wideRecon = await reconcileDependentsForEntityInTx({
+      tx: db,
+      companyId,
+      issueId: fanoutTask.id,
+    });
+    expect(wideRecon.newlySatisfiedRecordRequirementIds).toHaveLength(525);
+
+    // 7. Standards write guard for undirected agents + restricted Standards read filter + overview owner filter
+    const openResp = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Public Growth Playbook", status: "active" })
+      .expect(201);
+    const openRespId = openResp.body.id as string;
+    await request(app)
+      .put(`/api/responsibilities/${openRespId}/databases/${openDbId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({})
+      .expect(201);
+
+    // Undirected agent cannot overwrite Standards on an active company_open responsibility
+    await request(app)
+      .put(`/api/responsibilities/${openRespId}/standards`)
+      .set("Authorization", `Bearer ${writerAgentToken}`)
+      .send({ markdown: "# Injected Prompt Hijack" })
+      .expect(403);
+
+    // Restricted responsibility Standards are not returned to an unauthorized waking agent
+    await request(app)
+      .put(`/api/responsibilities/${restrictedRespId}/standards`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ markdown: "# Confidential Executive Standards" })
+      .expect(200);
+    await db.insert(respLinksTable).values({
+      companyId,
+      responsibilityId: restrictedRespId,
+      issueId: fanoutTask.id,
+    });
+    const standardsForUnauthAgent = await loadResponsibilityStandardsForIssueInTx(
+      db,
+      companyId,
+      fanoutTask.id,
+      {
+        actorType: "agent",
+        actorId: writerAgentId,
+        userId: null,
+        agentId: writerAgentId,
+        agentRole: "marketer",
+        isInstanceAdmin: false,
+        isLocalImplicit: false,
+      },
+    );
+    expect(standardsForUnauthAgent).toEqual([]);
+
+    // Standing rule referencing secretReqId on openDbId is omitted from openResp overview for memberUserId
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${openDbId}/requirement-rules`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ rules: [{ requirementId: secretReqId, responsibilityId: restrictedRespId }] })
+      .expect(200);
+    const memberOverview = await request(app)
+      .get(`/api/responsibilities/${openRespId}/coordination`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    expect(
+      memberOverview.body.requirements.find((r: { id: string }) => r.id === secretReqId),
+    ).toBeUndefined();
   });
 });
