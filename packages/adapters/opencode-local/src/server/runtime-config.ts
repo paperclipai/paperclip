@@ -11,6 +11,37 @@ type PreparedOpenCodeRuntimeConfig = {
   cleanup: () => Promise<void>;
 };
 
+export const OPENCODE_BLANK_STRIP_ENV_KEYS = [
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_BASE_URL",
+  "XAI_BASE_URL",
+  "GOOGLE_GEMINI_BASE_URL",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "PAPERCLIP_AI_PROVIDER_URL",
+  "PAPERCLIP_OPENROUTER_PROXY_URL",
+  "OPENCODE_CONFIG",
+  "OPENCODE_CONFIG_DIR",
+  "OPENCODE_CONFIG_CONTENT",
+  "PAPERCLIP_OPENCODE_PROVIDERS",
+] as const;
+
+/**
+ * Strip empty/whitespace-only provider base URL and config path keys AFTER
+ * merging over process.env so blank managed-connection isolation markers still
+ * shadow inherited host overrides without passing `""` to OpenCode's fetch().
+ */
+export function stripBlankOpenCodeProviderEnvKeys(
+  env: Record<string, string>,
+): Record<string, string> {
+  const out = { ...env };
+  for (const key of OPENCODE_BLANK_STRIP_ENV_KEYS) {
+    if (key in out && out[key].trim() === "") {
+      delete out[key];
+    }
+  }
+  return out;
+}
+
 function resolveXdgConfigHome(env: Record<string, string>): string {
   return (
     (typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim()) ||

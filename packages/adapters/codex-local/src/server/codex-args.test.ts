@@ -293,4 +293,26 @@ describe("buildCodexExecArgs", () => {
     expect(args).toEqual(["exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "-"]);
   });
 
+  it("enables legacy landlock sandbox without bypassing approvals when PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND=landlock", () => {
+    const prev = process.env.PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND;
+    process.env.PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND = "landlock";
+    try {
+      const config = { dangerouslyBypassApprovalsAndSandbox: false };
+      expect(resolveCodexLocalCliPolicy(config).bypass).toBe(false);
+      const { args } = buildCodexExecArgs(config);
+      expect(args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+      expect(args).toContain('sandbox_mode="workspace-write"');
+      expect(args).toContain("features.use_legacy_landlock=true");
+
+      const deduped = buildCodexExecArgs({
+        dangerouslyBypassApprovalsAndSandbox: false,
+        extraArgs: ["-c", "features.use_legacy_landlock=true"],
+      });
+      expect(deduped.args.filter((arg) => arg === "features.use_legacy_landlock=true")).toHaveLength(1);
+    } finally {
+      if (prev === undefined) delete process.env.PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND;
+      else process.env.PAPERCLIP_CODEX_LINUX_SANDBOX_BACKEND = prev;
+    }
+  });
+
 });

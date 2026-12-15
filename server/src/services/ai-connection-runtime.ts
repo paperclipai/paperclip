@@ -227,6 +227,55 @@ done`,
   }
 }
 
+const CANONICAL_MANAGED_PROVIDER_BASE_URLS: Partial<
+  Record<AiConnectionBinding["provider"], { envKey: string; baseUrl: string }>
+> = {
+  openai: { envKey: "OPENAI_BASE_URL", baseUrl: "https://api.openai.com/v1" },
+  anthropic: { envKey: "ANTHROPIC_BASE_URL", baseUrl: "https://api.anthropic.com/v1" },
+  openrouter: { envKey: "OPENAI_BASE_URL", baseUrl: "https://openrouter.ai/api/v1" },
+  xai: { envKey: "XAI_BASE_URL", baseUrl: "https://api.x.ai/v1" },
+  google: { envKey: "GOOGLE_GEMINI_BASE_URL", baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+};
+
+function extractConfiguredProviderEnvValue(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    if (rec.type === "plain" && typeof rec.value === "string") {
+      const trimmed = rec.value.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    return "[non-plain-env-binding]";
+  }
+  return String(raw).trim() || null;
+}
+
+function isCanonicalManagedProviderBaseUrl(
+  provider: AiConnectionBinding["provider"],
+  envKey: string,
+  value: string,
+): boolean {
+  const spec = CANONICAL_MANAGED_PROVIDER_BASE_URLS[provider];
+  if (!spec || spec.envKey !== envKey) return false;
+  try {
+    const parsed = new URL(value);
+    const canonical = new URL(spec.baseUrl);
+    return (
+      parsed.protocol === canonical.protocol &&
+      parsed.host.toLowerCase() === canonical.host.toLowerCase() &&
+      parsed.pathname.replace(/\/+$/, "") === canonical.pathname.replace(/\/+$/, "") &&
+      !parsed.search &&
+      !parsed.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function prepareManagedAiRuntime(
   db: Db,
   input: {
@@ -255,9 +304,10 @@ export async function prepareManagedAiRuntime(
     "PAPERCLIP_OPENCODE_PROVIDERS",
     "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS", "PAPERCLIP_PI_PROVIDERS", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "GOOGLE_GEMINI_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL",
   ]) {
-    if (configuredEnv[key])
+    const configuredValue = extractConfiguredProviderEnvValue(configuredEnv[key]);
+    if (configuredValue && !isCanonicalManagedProviderBaseUrl(input.binding.provider, key, configuredValue))
       throw unprocessable(
-        "The configured provider routing is incompatible with this AI connection",
+        `The configured provider routing is incompatible with this AI connection (${key})`,
         { code: "ai_connection_incompatible" },
       );
   }

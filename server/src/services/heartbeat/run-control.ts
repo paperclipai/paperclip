@@ -13,6 +13,7 @@ import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime
 import { readTaskRetryIntent, reconcileTaskChatRetryReceipts } from "../task-retry.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, readNativeLocalProcessStop, recordedLocalExecutionStopped } from "../native-local-process-stop.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { resolveGlobalMaxConcurrentRuns } from "./run-slot-admission.js";
 import { pendingCaseHandoffForRun, cancelCaseHandoffsForIssue, isCaseHandoffSourceReleased } from "./case-handoff-lifecycle.js";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
@@ -207,6 +208,7 @@ export interface HeartbeatRunControlDependencies extends Pick<ReturnType<typeof 
   envOrchestrator: Pick<ReturnType<typeof environmentRunOrchestrator>, "releaseForRun">;
   enqueueWakeup: ReturnType<typeof createHeartbeatQueue>["enqueueWakeup"];
   startNextQueuedRunForAgent: ReturnType<typeof createHeartbeatQueue>["startNextQueuedRunForAgent"];
+  resumeQueuedRunsAfterDrain?: ReturnType<typeof createHeartbeatQueue>["resumeQueuedRunsAfterDrain"];
   sweepPendingCleanupLeases: ReturnType<typeof createHeartbeatRecovery>["sweepPendingCleanupLeases"];
   timerClaimWasFirstHeartbeat: ReturnType<typeof createHeartbeatRetries>["timerClaimWasFirstHeartbeat"];
   scheduleBoundedRetry: ReturnType<typeof createHeartbeatRetries>["scheduleBoundedRetry"];
@@ -382,6 +384,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     finalizeAgentStatus,
     timerClaimWasFirstHeartbeat,
     startNextQueuedRunForAgent,
+    resumeQueuedRunsAfterDrain,
     setRunStatus,
   } = dependencies;
 
@@ -1330,6 +1333,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     await releaseIssueExecutionAndPromote(run);
     await finalizeAgentStatus(run.agentId, "cancelled", undefined, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
     await startNextQueuedRunForAgent(run.agentId);
+    if (resolveGlobalMaxConcurrentRuns() !== null) {
+      await resumeQueuedRunsAfterDrain?.({ companyId: run.companyId });
+    }
   }
 
   async function cancelRun(
@@ -1822,6 +1828,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         });
         await startNextQueuedRunForAgent(run.agentId);
+        if (resolveGlobalMaxConcurrentRuns() !== null) {
+          await resumeQueuedRunsAfterDrain?.({ companyId: run.companyId });
+        }
       }
       return cancelled;
     } finally {

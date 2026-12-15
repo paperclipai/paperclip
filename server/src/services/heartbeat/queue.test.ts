@@ -134,9 +134,9 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     db = createDb(external ?? database!.connectionString, { maxConnections: 4 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => {
-    await db?.$client.end();
+    await db?.$client.end({ timeout: 5 });
     await database?.cleanup();
-  });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   beforeEach(async () => {
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
@@ -1633,6 +1633,59 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  describe("global PAPERCLIP_MAX_CONCURRENT_RUNS cap", () => {
+    it("serializes cross-agent claims so at most 1 run is admitted concurrently and promotes waiting agent on drain", async () => {
+      const prevLimit = process.env.PAPERCLIP_MAX_CONCURRENT_RUNS;
+      process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = "1";
+      try {
+        const [company] = await db.insert(companies).values({ name: "Global Cap Co", issuePrefix: "GCC" }).returning();
+        const [agentA, agentB] = await db.insert(agents).values([
+          { companyId: company.id, name: "Agent A", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } },
+          { companyId: company.id, name: "Agent B", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } },
+        ]).returning();
+        const [issueA, issueB] = await db.insert(issues).values([
+          { companyId: company.id, title: "Task A", status: "todo", assigneeAgentId: agentA.id },
+          { companyId: company.id, title: "Task B", status: "todo", assigneeAgentId: agentB.id },
+        ]).returning();
+        const [wakeA, wakeB] = await db.insert(agentWakeupRequests).values([
+          { companyId: company.id, agentId: agentA.id, source: "assignment", status: "claimed", claimedAt: new Date() },
+          { companyId: company.id, agentId: agentB.id, source: "assignment", status: "claimed", claimedAt: new Date() },
+        ]).returning();
+        const [runA, runB] = await db.insert(heartbeatRuns).values([
+          { companyId: company.id, agentId: agentA.id, status: "queued", invocationSource: "assignment", wakeupRequestId: wakeA.id, responsibleUserId: "queue-test-user", contextSnapshot: { issueId: issueA.id }, createdAt: new Date(Date.now() - 2_000) },
+          { companyId: company.id, agentId: agentB.id, status: "queued", invocationSource: "assignment", wakeupRequestId: wakeB.id, responsibleUserId: "queue-test-user", contextSnapshot: { issueId: issueB.id }, createdAt: new Date(Date.now() - 1_000) },
+        ]).returning();
+
+        const deps = callbacks(db);
+        deps.getAgent.mockImplementation(async (id: string) => (id === agentA.id ? agentA : agentB));
+        const queue = createHeartbeatQueue(db, deps);
+
+        const [claimedA, claimedB] = await Promise.all([
+          queue.claimQueuedRun(runA),
+          queue.claimQueuedRun(runB),
+        ]);
+        const admitted = [claimedA, claimedB].filter((row): row is NonNullable<typeof row> => row !== null);
+        expect(admitted).toHaveLength(1);
+
+        const runningNow = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, company.id));
+        expect(runningNow.filter((r) => r.status === "running")).toHaveLength(1);
+        expect(runningNow.filter((r) => r.status === "queued")).toHaveLength(1);
+
+        const activeRun = admitted[0]!;
+        const waitingRunId = activeRun.id === runA.id ? runB.id : runA.id;
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, activeRun.id));
+
+        await queue.resumeQueuedRunsAfterDrain({ companyId: company.id });
+
+        const afterDrain = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waitingRunId));
+        expect(afterDrain[0]?.status).toBe("running");
+      } finally {
+        if (prevLimit === undefined) delete process.env.PAPERCLIP_MAX_CONCURRENT_RUNS;
+        else process.env.PAPERCLIP_MAX_CONCURRENT_RUNS = prevLimit;
+      }
+    });
   });
 });
 
