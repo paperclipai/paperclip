@@ -8,6 +8,7 @@ import { DurablePrpControlPlane } from "@paperclipai/paperclip-runner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  liveRunnerPrpRunId,
   queueLiveRunnerPrpCommand,
   queueRunnerPrpRuntimeRequestResolution,
   registerRunnerPrpAuthority,
@@ -158,6 +159,12 @@ describe("runner PRP websocket route", () => {
       }),
     ).toMatchObject({ runId: newRunId, commandId: "new-command" });
     expect(newQueueCommand).toHaveBeenCalledTimes(2);
+    // A command for the run that was replaced reaches nobody.
+    const binding = { companyId: "company-1", issueId: "issue-1", agentId: "agent-1" };
+    expect(liveRunnerPrpRunId(binding)).toBe(newRunId);
+    expect(queueLiveRunnerPrpCommand({ ...binding, runId: oldRunId, type: "turn.steer" })).toBeNull();
+    expect(newQueueCommand).toHaveBeenCalledTimes(2);
+    expect(queueLiveRunnerPrpCommand({ ...binding, runId: newRunId, type: "turn.steer" })).toMatchObject({ runId: newRunId });
 
     await newRegistration.release();
     expect(

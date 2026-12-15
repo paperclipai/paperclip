@@ -1,5 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
-import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, isCloudSupportSession, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, withoutGoogleOperationsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, isCloudSupportSession, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, withoutGoogleOperationsForSupportSession, withoutGoogleAgentErrorsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -4218,6 +4218,7 @@ export function agentRoutes(
       canReadConfigs = actorCanReadConfigs;
       result = await filterAgentsForActor(req, listedAgents);
     }
+    result = await withoutGoogleAgentErrorsForSupportSession(db, req.actor, companyId, result);
     if (canReadConfigs) {
       res.json(result.map((agent) => redactAgentRowForResponse(agent)));
       return;
@@ -4452,8 +4453,9 @@ export function agentRoutes(
 
   router.get("/agents/:id", async (req, res) => {
     const id = req.params.id as string;
-    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
-    if (!agent) return;
+    const stored = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!stored) return;
+    const agent = (await withoutGoogleAgentErrorsForSupportSession(db, req.actor, stored.companyId, [stored]))[0]!;
     if (!(await assertAgentReadAllowed(req, res, agent))) return;
     const isSelf = req.actor.type === "agent" && req.actor.agentId === id;
     if (isSelf) {
@@ -4619,7 +4621,7 @@ export function agentRoutes(
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const state = await heartbeat.getRuntimeState(id);
-    res.json(state);
+    res.json(state && (await withoutGoogleRunContentForSupportSession(db, req.actor, agent.companyId, [state], row => row.lastRunId))[0]);
   });
 
   router.get("/agents/:id/task-sessions", async (req, res) => {
@@ -4629,7 +4631,8 @@ export function agentRoutes(
     if (!agent) return;
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
-    const sessions = await heartbeat.listTaskSessions(id);
+    const sessions = await withoutGoogleRunContentForSupportSession(db, req.actor, agent.companyId,
+      await heartbeat.listTaskSessions(id), row => row.lastRunId);
     res.json(
       sessions.map((session) => ({
         ...session,

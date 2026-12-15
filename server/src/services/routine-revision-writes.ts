@@ -7,25 +7,44 @@ type RoutineRow = typeof routines.$inferSelect;
 type RevisionWriter = Pick<Db, "insert" | "update" | "select">;
 type RevisionParts = Pick<typeof routineRevisions.$inferSelect, "snapshot" | "supportSessionParts">;
 
-/** The parts of a routine that tell its runs what to do or make them start. */
+const part = (value: unknown) => JSON.stringify(value ?? null);
+const NOTHING = part(null);
+
+/**
+ * Every field of a routine that tells its runs what to do, or that makes them
+ * start. Labels and other display text are not here, so editing one changes
+ * nothing. A webhook secret has no value in a snapshot: `persistRoutineRevision`
+ * says when it is replaced.
+ */
 function directingParts(snapshot: RoutineRevisionSnapshotV1 | undefined): Map<string, string> {
   if (!snapshot) return new Map();
-  const { title, description, assigneeAgentId, projectId, variables, env, status } = snapshot.routine;
-  return new Map<string, unknown>([
-    ...Object.entries({ title, description, assigneeAgentId, projectId, variables, env }),
+  const { title, description, assigneeAgentId, projectId, goalId, parentIssueId, variables, env, status } = snapshot.routine;
+  const fields = (prefix: string, values: Record<string, unknown>) =>
+    Object.entries(values).map(([field, value]) => [`${prefix}${field}`, part(value)] as const);
+  return new Map([
+    ...fields("", { title, description, assigneeAgentId, projectId, goalId, parentIssueId }),
     // A paused routine or a trigger that is off starts nothing.
-    ...(status === "active" ? [["status", status] as const] : []),
-    ...snapshot.triggers.filter((trigger) => trigger.enabled).map((trigger) => [`trigger:${trigger.id}`, trigger] as const),
-  ].map(([part, value]) => [part, JSON.stringify(value ?? null)])) as Map<string, string>;
+    ...(status === "active" ? fields("", { status }) : []),
+    ...fields("env:", env ?? {}),
+    ...variables.flatMap(({ name, type, defaultValue, required, options }) =>
+      fields(`variable:${name}:`, { type, defaultValue, required, options })),
+    ...snapshot.triggers.flatMap(({ id, kind, enabled, cronExpression, timezone, publicId, signingMode, replayWindowSec }) =>
+      fields(`trigger:${id}:`, {
+        cronExpression, timezone, signingMode, replayWindowSec,
+        ...(enabled ? { enabled } : {}),
+        ...(kind === "webhook" ? { secret: "set" } : {}),
+        // Without a signature, the address alone starts the routine.
+        ...(signingMode === "none" ? { publicId } : {}),
+      })),
+  ]);
 }
 
 /**
- * The parts that a support session wrote and that still stand. Its save adds
- * what it changed. A person who rewrites the instructions takes the whole
- * routine back. Any other save by a person removes only what that person
- * changed, so a new schedule never releases instructions that support wrote. A
- * restored part keeps the origin it had in the restored version. Agents and
- * the system change nothing.
+ * The fields that a support session wrote and that still stand. Its save adds
+ * each field that it changed. A person's save removes only the fields that the
+ * person replaced, so the routine is ordinary again when nothing that support
+ * wrote is left. A restored field keeps the origin it had in the restored
+ * version. Agents and the system change nothing.
  */
 export function supportWrittenParts(input: {
   previous?: RevisionParts;
@@ -33,23 +52,18 @@ export function supportWrittenParts(input: {
   next: RoutineRevisionSnapshotV1;
   support: boolean;
   byPerson: boolean;
+  /** Parts this save replaced whose value a snapshot does not hold. */
+  replaced?: string[];
 }): string[] {
   const before = directingParts(input.previous?.snapshot);
   const after = directingParts(input.next);
   const written = new Set(input.previous?.supportSessionParts ?? []);
-  for (const [part, value] of after) {
-    if (before.get(part) === value) continue;
-    if (input.support) written.add(part);
-    else if (input.restored?.supportSessionParts.includes(part)) written.add(part);
-    else if (input.byPerson) written.delete(part);
+  for (const [key, value] of after) {
+    if ((before.get(key) ?? NOTHING) === value && !input.replaced?.includes(key)) continue;
+    if (input.support || input.restored?.supportSessionParts.includes(key)) written.add(key);
+    else if (input.byPerson) written.delete(key);
   }
-  // Without a description, the title is the instruction.
-  const instruction = input.next.routine.description?.trim() ? "description" : "title";
-  if (!input.support && input.byPerson && before.get(instruction) !== after.get(instruction)
-    && !input.restored?.supportSessionParts.includes(instruction)) {
-    for (const part of written) if (!input.restored?.supportSessionParts.includes(part)) written.delete(part);
-  }
-  return [...written].filter((part) => after.has(part)).sort();
+  return [...written].filter((key) => after.has(key)).sort();
 }
 
 export async function persistRoutineRevision(
@@ -59,7 +73,11 @@ export async function persistRoutineRevision(
   metadata: Partial<Pick<typeof routineRevisions.$inferInsert,
     "changeSummary" | "restoredFromRevisionId" | "createdByAgentId" | "createdByUserId" | "createdByRunId"
   >>,
-  byPerson = Boolean(metadata.createdByUserId) && !metadata.createdByAgentId,
+  { byPerson = Boolean(metadata.createdByUserId) && !metadata.createdByAgentId, rotatedTriggerId }: {
+    byPerson?: boolean;
+    /** The webhook trigger whose secret this save replaced. */
+    rotatedTriggerId?: string;
+  } = {},
 ) {
   const nextRevisionNumber = routine.latestRevisionId ? routine.latestRevisionNumber + 1 : 1;
   const now = new Date();
@@ -73,6 +91,7 @@ export async function persistRoutineRevision(
     next: snapshot,
     support: inSupportSessionScope(),
     byPerson,
+    replaced: rotatedTriggerId ? [`trigger:${rotatedTriggerId}:secret`] : [],
   });
   const [revision] = await db.insert(routineRevisions).values({
     ...metadata,
@@ -119,5 +138,5 @@ export async function reviseRoutineAfterSecretRemoval(db: RevisionWriter, routin
     createdByAgentId: previous.createdByAgentId,
     createdByUserId: previous.createdByUserId,
     createdByRunId: previous.createdByRunId,
-  }, false);
+  }, { byPerson: false });
 }

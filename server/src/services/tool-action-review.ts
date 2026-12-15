@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -195,6 +196,7 @@ export async function commitToolActionReview(
         .update(issueThreadInteractions)
         .set({
           status: input.decision === "approved" ? "accepted" : "rejected",
+          supportSession: inSupportSessionScope(),
           resolvedByUserId: userId,
           resolvedAt: now,
           updatedAt: now,

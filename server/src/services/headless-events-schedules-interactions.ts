@@ -1,4 +1,4 @@
-import { originOf, runInOriginScope, savedInstructionOrigin } from "@paperclipai/db/work-origin";
+import { inSupportSessionScope, originOf, runInOriginScope, savedInstructionOrigin } from "@paperclipai/db/work-origin";
 import { randomUUID } from "node:crypto";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
@@ -895,6 +895,7 @@ async function resolveInteractionOnIssue(
         status: nextStatus,
         result: resultWithComment,
         resolvedByAgentId: actor.agentId ?? null,
+        supportSession: inSupportSessionScope(),
         resolvedByUserId: actor.agentId ? null : (actor.userId ?? null),
         resolvedAt: now,
         updatedAt: now,

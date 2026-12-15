@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -227,6 +228,7 @@ export async function prepareConversationTurn(
       // composer or wake the old topic, even if they survive normal comments.
       const expiredQuestions = await tx.update(issueThreadInteractions).set({
         status: "expired", resolvedAt: new Date(), updatedAt: new Date(),
+        supportSession: inSupportSessionScope(),
         resolvedByUserId: comment.authorUserId,
         result: { version: 1, outcome: "withdrawn", reason: "New conversation session", answers: [], summaryMarkdown: null },
       }).where(and(eq(issueThreadInteractions.companyId, issue.companyId),

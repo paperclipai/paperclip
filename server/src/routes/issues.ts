@@ -309,7 +309,7 @@ import {
 } from "../services/runner-goals.js";
 import { ContextCompactionError, contextCompactionService } from "../services/context-compaction.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
-import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
+import { liveRunnerPrpRunId, queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-task-run-telemetry.js";
 import {
@@ -4003,8 +4003,8 @@ export function issueRoutes(
   const steerAutomaticGoalComment = createAutomaticGoalCommentSteering({
     readGoal: runnerGoals.projection,
     queueCommand: queueLiveRunnerPrpCommand,
-    sharesOrigin: async (companyId, runId) =>
-      canJoin(runId === null ? "ordinary" : await runOrigin(db, { companyId, runId }), currentOrigin()),
+    liveRunId: liveRunnerPrpRunId,
+    sharesOrigin: async (companyId, runId) => canJoin(await runOrigin(db, { companyId, runId }), currentOrigin()),
     reportCommandFailure: (details) => logger.warn(
       details,
       "failed to steer an active session goal; falling back to a boundary wake",

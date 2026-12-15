@@ -75,6 +75,12 @@ const mockQueueLiveRunnerPrpCommand = vi.hoisted(() => vi.fn<
 vi.mock("../realtime/runner-prp-ws.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../realtime/runner-prp-ws.js")>(),
   queueLiveRunnerPrpCommand: mockQueueLiveRunnerPrpCommand,
+  liveRunnerPrpRunId: () => SOURCE_RUN_ID,
+}));
+
+vi.mock("../services/run-identity.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/run-identity.js")>(),
+  runOrigin: async () => "ordinary",
 }));
 
 vi.mock("../services/native-runtime/native-question-bridge.js", () => ({
@@ -878,7 +884,7 @@ describe("issue update comment wakeups", () => {
     expect(mockIssueService.addComment).toHaveBeenCalledOnce();
     expect(mockRunnerGoalService.projection).toHaveBeenCalledExactlyOnceWith(existing.companyId, existing.id, ASSIGNEE_AGENT_ID);
     expect(mockQueueLiveRunnerPrpCommand).toHaveBeenCalledExactlyOnceWith({
-      companyId: existing.companyId, issueId: existing.id, agentId: ASSIGNEE_AGENT_ID,
+      companyId: existing.companyId, issueId: existing.id, agentId: ASSIGNEE_AGENT_ID, runId: SOURCE_RUN_ID,
       type: "turn.steer", payload: { text: body }, commandId,
     });
     await new Promise<void>((resolve) => setImmediate(resolve));

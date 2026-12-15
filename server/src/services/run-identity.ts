@@ -408,6 +408,9 @@ export async function initializeRunIdentity(
   });
 }
 
+const steeringOriginMismatch = () =>
+  conflict("This message starts its own turn after the current one finishes.", { code: "steering_origin_mismatch" });
+
 /** Caller holds the task and run row locks, in that order. Reserve before delivery so acquisitions cannot guess. */
 export async function prepareSteeredIdentity(
   executor: Executor,
@@ -458,7 +461,7 @@ export async function prepareSteeredIdentity(
   // A person's live work never takes a support session's message, and support
   // work never takes a person's. The message stays queued and gets its own run.
   if (comment && !canJoin(originOf(active), originOf(comment))) {
-    throw conflict("This message starts its own turn after the current one finishes.", { code: "steering_origin_mismatch" });
+    throw steeringOriginMismatch();
   }
   return append(executor, {
     companyId: input.companyId,
@@ -474,22 +477,24 @@ export async function prepareSteeredIdentity(
 }
 
 /**
- * A support session directed a person's live run: it answered the question the
- * run waits for, or changed its goal. The run takes it, and everything after it
- * is support work.
+ * A support session answered the question that a run waits for. Everything the
+ * run does after that is support work. False when the run cannot carry that: it
+ * has ended, or it has no identity yet. Then the answer must not reach it.
  */
 export async function recordSupportSessionInput(
   db: Db,
   input: { companyId: string; runId: string; inputId: string },
-) {
-  await db.transaction(async (tx) => {
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
     await lockIdentityTask(tx, input.companyId, input.runId);
     const [run] = await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, activeIdentityContextId: heartbeatRuns.activeIdentityContextId })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
       .for("no key update");
-    if (run?.status !== "running" || !run.activeIdentityContextId) return;
+    // A run that waits for a restart takes the answer when it is back.
+    if (!run?.activeIdentityContextId || !["queued", "scheduled_retry", "running"].includes(run.status)) return false;
     const [active] = await tx.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, run.activeIdentityContextId));
-    if (!active || active.supportSession) return;
+    if (!active) return false;
+    if (active.supportSession) return true;
     await append(tx, {
       companyId: input.companyId,
       runId: run.id,
@@ -499,6 +504,7 @@ export async function recordSupportSessionInput(
       supportSession: true,
       correlationId: `support-input:${input.inputId}`,
     });
+    return true;
   });
 }
 
@@ -519,7 +525,12 @@ export async function reserveSteeredIdentity(
       )
       .for("no key update");
     // Processes started before the broker rollout keep their original environment.
-    if (!run?.activeIdentityContextId) return null;
+    if (!run?.activeIdentityContextId) {
+      const [comment] = input.source === "interaction" ? [] : await tx.select({ supportSession: issueComments.supportSession })
+        .from(issueComments).where(and(eq(issueComments.id, input.messageId), eq(issueComments.companyId, input.companyId)));
+      if (originOf(comment) === "support_session") throw steeringOriginMismatch();
+      return null;
+    }
     const [pending] = await tx
       .select()
       .from(runIdentityContexts)

@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { createGitHubGrantContinuity } from "../github-grant-continuity.js";
 import { randomUUID } from "node:crypto";
@@ -442,6 +443,7 @@ export function createCloudOAuthCallback(db: Db, dependencies: Dependencies) {
           .set({
             status: "accepted",
             result: { version: 1, outcome: "accepted" },
+            supportSession: inSupportSessionScope(),
             resolvedByUserId: authorizingUserId,
             resolvedAt: now(),
             updatedAt: now(),

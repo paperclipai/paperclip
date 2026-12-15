@@ -1,9 +1,9 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, runIdentityContexts, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { agentRuntimeState, heartbeatRuns, runIdentityContexts, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { googleConnectionIdsSql } from "./tool-access/connections/google-technical-information.js";
-import { runsThatUsedGoogleWorkspace, sessionRunsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
+import { runsSharingGoogleSession, runsThatUsedGoogleWorkspace, sessionRunsThatUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 
 /**
  * A Paperclip staff member can enter a Cloud workspace as its owner through
@@ -179,36 +179,44 @@ export async function runsHoldingGoogleData(
   companyId: string,
   runIds: readonly (string | null | undefined)[],
 ): Promise<Set<string>> {
-  return withoutSupportOnlyRuns(db, companyId,
-    await runsThatUsedGoogleWorkspace(db, companyId, [...new Set(runIds.filter((id): id is string => Boolean(id)))]));
+  const used = [...await runsThatUsedGoogleWorkspace(db, companyId, [...new Set(runIds.filter((id): id is string => Boolean(id)))])];
+  const refused = await refusedRuns(db, companyId, used);
+  const held = new Set(used.filter((id) => !refused.has(id)));
+  // A run that was refused Google itself can still continue a provider session in which another run read it.
+  for (const id of await runsSharingGoogleSession(db, companyId, [...refused], (run) => sql`not ${wasRefusedGoogle(run)}`)) held.add(id);
+  return held;
 }
 
 /** Whether a provider session can remember Google data. */
 export async function sessionHoldsGoogleData(...args: Parameters<typeof sessionRunsThatUsedGoogleWorkspace>): Promise<boolean> {
   const [db, input] = args;
-  return (await withoutSupportOnlyRuns(db, input.companyId, await sessionRunsThatUsedGoogleWorkspace(db, input))).size > 0;
+  const used = [...await sessionRunsThatUsedGoogleWorkspace(db, input)];
+  return (await refusedRuns(db, input.companyId, used)).size < used.length;
 }
 
 /**
- * Support work is refused Google from its first turn, but its refused calls are
- * recorded too. Only a run that was support work for its whole life is free of
- * Google data: an owner's run that support later answered is not, and neither
- * is one that was handed the result of a reviewed call.
+ * A run that asked for Google data and never got any. Refused calls are
+ * recorded too, so a call alone does not mean that the run holds data. All of
+ * these must be true: the run was support work for its whole life, it was not
+ * handed the result of a reviewed call, and each of its calls was refused.
  */
-async function withoutSupportOnlyRuns(db: Pick<Db, "select">, companyId: string, used: Set<string>): Promise<Set<string>> {
-  if (used.size === 0) return used;
-  const refused = await db.select({ runId: runIdentityContexts.runId }).from(runIdentityContexts)
-    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, runIdentityContexts.runId))
-    .where(and(eq(runIdentityContexts.companyId, companyId), inArray(runIdentityContexts.runId, [...used]),
-      sql`${heartbeatRuns.contextSnapshot} -> 'toolActionRequestIds' is null`))
-    .groupBy(runIdentityContexts.runId).having(sql`bool_and(${runIdentityContexts.supportSession})`);
-  for (const { runId } of refused) used.delete(runId);
-  return used;
+const wasRefusedGoogle = (run: SQL) => sql`(${run}.context_snapshot -> 'toolActionRequestIds' is null
+  and exists (select 1 from run_identity_contexts c where c.run_id = ${run}.id)
+  and not exists (select 1 from run_identity_contexts c where c.run_id = ${run}.id and not c.support_session)
+  and not exists (select 1 from tool_invocations i where i.company_id = ${run}.company_id and i.run_id = ${run}.id
+    and i.connection_id in ${googleConnectionIdsSql()} and i.status <> 'denied'
+    and i.error_code is distinct from ${SUPPORT_SESSION_GOOGLE_DATA_CODE}))`;
+
+async function refusedRuns(db: Pick<Db, "select">, companyId: string, runIds: string[]): Promise<Set<string>> {
+  if (runIds.length === 0) return new Set();
+  const rows = await db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds), wasRefusedGoogle(sql.raw("heartbeat_runs"))));
+  return new Set(rows.map((row) => row.runId));
 }
 
 /** Run fields that quote what the run did. Status, timing and usage stay, so support can still diagnose. */
 const RUN_CONTENT_FIELDS = ["workPreview", "resultJson", "error", "failureCause", "livenessReason", "nextAction",
-  "currentStatusMessage", "lastAssistantSnippet", "retryExhaustedReason", "contextSnapshot", "stdoutExcerpt", "stderrExcerpt"] as const;
+  "currentStatusMessage", "lastAssistantSnippet", "retryExhaustedReason", "lastError", "contextSnapshot", "stdoutExcerpt", "stderrExcerpt"] as const;
 
 function withoutRunContent<T extends object>(row: T): T {
   const hidden = { ...row } as Record<string, unknown>;
@@ -229,6 +237,22 @@ export async function withoutGoogleRunContentForSupportSession<T extends object>
   const hidden = await runsHiddenFromSupportSession(db, actor, companyId, rows.map(runIdOf));
   if (hidden.size === 0) return rows;
   return rows.map(row => hidden.has(runIdOf(row) ?? "") ? withoutRunContent(row) : row);
+}
+
+/** Clears an agent's error text when it quotes a run that a support session may not read. */
+export async function withoutGoogleAgentErrorsForSupportSession<T extends { id: string; errorReason?: string | null }>(
+  db: Pick<Db, "select">,
+  actor: ActorLike,
+  companyId: string,
+  rows: T[],
+): Promise<T[]> {
+  const failed = isCloudSupportSession(actor) ? rows.filter((row) => row.errorReason) : [];
+  if (failed.length === 0) return rows;
+  const states = await db.select({ agentId: agentRuntimeState.agentId, runId: agentRuntimeState.lastRunId }).from(agentRuntimeState)
+    .where(and(eq(agentRuntimeState.companyId, companyId), inArray(agentRuntimeState.agentId, failed.map((row) => row.id))));
+  const hidden = await runsHiddenFromSupportSession(db, actor, companyId, states.map((state) => state.runId));
+  const quoting = new Set(states.flatMap((state) => state.runId && hidden.has(state.runId) ? [state.agentId] : []));
+  return rows.map((row) => quoting.has(row.id) ? { ...row, errorReason: null } : row);
 }
 
 /** Drops workspace operations that belong to a run that used Google Workspace. */

@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentRuntimeState,
+  agentTaskSessions,
   activityLog,
   authUsers,
   companies,
@@ -48,6 +49,8 @@ vi.mock("../services/tool-access/connections/google-content-retention.js", async
 });
 import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
+import { userProfileRoutes } from "../routes/user-profiles.js";
+import { attentionService } from "../services/attention.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { authorizationService } from "../services/authorization.js";
 import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
@@ -78,6 +81,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.delete(heartbeatRunEvents);
     await db.delete(issueAccessGrants);
     await db.delete(agentRuntimeState);
+    await db.delete(agentTaskSessions);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
@@ -283,6 +287,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     app.use("/api", agentRoutes(db));
     app.use("/api", activityRoutes(db));
     app.use("/api", executionWorkspaceRoutes(db));
+    app.use("/api", userProfileRoutes(db));
     app.use(errorHandler);
     return app;
   }
@@ -461,7 +466,22 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project!.id, name: "Inbox",
       mode: "isolated_workspace", strategyType: "git_worktree" }).returning();
     await db.update(workspaceOperations).set({ executionWorkspaceId: workspace!.id }).where(eq(workspaceOperations.id, f.operationId));
+    await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local", taskKey: f.issueId,
+      lastRunId: f.privateRunId, lastError: "Reply to the bank" });
+    await db.insert(agentRuntimeState).values({ companyId: f.companyId, agentId: f.ownerAgentId, adapterType: "codex_local",
+      lastRunId: f.privateRunId, lastError: "Reply to the bank" })
+      .onConflictDoUpdate({ target: agentRuntimeState.agentId, set: { lastRunId: f.privateRunId, lastError: "Reply to the bank" } });
+    await db.update(agents).set({ status: "error", errorReason: "Reply to the bank" }).where(eq(agents.id, f.ownerAgentId));
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: f.ownerUserId, runId: f.privateRunId,
+      action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId,
+      details: { tool: "gmail", argumentsSummary: { summary: "Reply to the bank" } } });
+    const withoutRunIds = new Set(["agents", "agent", "profile"]);
     const paths = {
+      agents: `/api/companies/${f.companyId}/agents`,
+      agent: `/api/agents/${f.ownerAgentId}`,
+      agentRuntimeState: `/api/agents/${f.ownerAgentId}/runtime-state`,
+      agentTaskSessions: `/api/agents/${f.ownerAgentId}/task-sessions`,
+      profile: `/api/companies/${f.companyId}/users/${f.ownerUserId}/profile`,
       workspaceOperations: `/api/execution-workspaces/${workspace!.id}/workspace-operations`,
       runs: `/api/issues/${f.issueId}/runs`,
       recentRuns: `/api/issues/${f.issueId}/runs?view=recent`,
@@ -487,7 +507,28 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         expect(text(shown.body), name).toEqual([]);
         expect(text(full.body), name).not.toEqual([]);
         // The run itself stays visible, so support can see that it happened.
-        if (!name.toLowerCase().includes("operations")) expect(JSON.stringify(shown.body), name).toContain(f.privateRunId);
+        if (!name.toLowerCase().includes("operations") && !withoutRunIds.has(name)) expect(JSON.stringify(shown.body), name).toContain(f.privateRunId);
+      }
+      // The audit download has no details column, so both sessions get the same rows without any content.
+      const csv = `/api/companies/${f.companyId}/audit/agent-actions.csv?actorScope=all`;
+      for (const app of [support, owner]) {
+        const download = await request(app).get(csv);
+        expect(download.status).toBe(200);
+        expect(download.text).toContain("tool_gateway.call_allowed");
+        expect(quotes.filter((quote) => download.text.includes(quote))).toEqual([]);
+      }
+      await db.update(heartbeatRuns).set({ status: "failed", error: "Reply to the bank" }).where(eq(heartbeatRuns.id, f.privateRunId));
+      await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.ownerAgentId, runId: f.privateRunId, seq: 900,
+        eventType: "lifecycle", message: "Bounded retry exhausted: Reply to the bank" });
+      const failureCards = async (supportSession: boolean) => {
+        const feed = await attentionService(db).list(f.companyId, { userId: f.ownerUserId, all: true, allowUnscopedAll: true, includeDismissed: true,
+          actor: { type: "board", userId: f.ownerUserId, companyIds: [f.companyId], ...admin, supportSession } });
+        return (["agent_error_alert", "failed_run"] as const).map((kind) => JSON.stringify(feed.items.find((item) => item.sourceKind === kind)));
+      };
+      for (const card of await failureCards(false)) expect(card).toContain("Reply to the bank");
+      for (const card of await failureCards(true)) {
+        expect(card).toBeTruthy();
+        expect(card).not.toContain("Reply to the bank");
       }
       const log = await request(support).get(`/api/workspace-operations/${f.operationId}/log`);
       expect(log.status).toBe(403);

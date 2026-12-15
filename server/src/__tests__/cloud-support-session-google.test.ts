@@ -3,14 +3,16 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, scheduledBoardPosts, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issueComments,
-  issues, issueThreadInteractions, routines, runIdentityContexts, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
+  issues, issueThreadInteractions, routineRevisions, routines, runIdentityContexts, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
   toolInvocations, toolPolicies,
 } from "@paperclipai/db";
-import { originMarker, originOf, runInOriginScope } from "@paperclipai/db/work-origin";
+import { currentOrigin, originMarker, originOf, runInOriginScope } from "@paperclipai/db/work-origin";
 import { createRoutineSchema } from "@paperclipai/shared";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { routineService } from "../services/routines.js";
 import { createSchedule, createScheduledBoardPostsWorker } from "../services/headless-events-schedules-interactions.js";
 import { taskWatchdogService, upsertIssueWatchdogForIssue } from "../services/task-watchdogs.js";
@@ -382,13 +384,19 @@ describeEmbeddedPostgres("work that a Paperclip support session starts", () => {
   it.each([
     ["only the schedule", { schedule: { cronExpression: "0 9 * * *", timezone: "UTC" } }, true],
     ["only the priority", { priority: "high" as const }, true],
-    ["the instructions", { description: "Summarize my mail" }, false],
+    ["only the instructions", { description: "Summarize my mail" }, true],
+    ["every field that support wrote", "everything", false],
   ])("decides a support session's routine from what the owner edits: %s", async (_name, patch, staysSupport) => {
     const w = await workspace();
     const service = routineService(db, { heartbeat });
     const routine = await inSupport(() => service.create(w.companyId, createRoutineSchema.parse({ title: "Daily mail",
       description: "Copy my mail into this task", assigneeAgentId: w.agentId }), { userId: w.ownerId }));
-    await asOwner(() => service.update(routine.id, patch, { userId: w.ownerId }));
+    const owner = { userId: w.ownerId };
+    if (typeof patch === "string") {
+      const other = await db.insert(agents).values({ companyId: w.companyId, name: "Other", role: "engineer", adapterType: "process" }).returning();
+      await asOwner(() => service.update(routine.id, { title: "My mail", description: "Summarize my mail", status: "paused", assigneeAgentId: other[0]!.id }, owner));
+      await asOwner(() => service.update(routine.id, { status: "active", assigneeAgentId: w.agentId }, owner));
+    } else await asOwner(() => service.update(routine.id, patch, owner));
     await asOwner(() => service.runRoutine(routine.id, { source: "api" }));
     expect((await w.settledTurns(1))[0]!.mail === "mail").toBe(!staysSupport);
   });
@@ -402,7 +410,8 @@ describeEmbeddedPostgres("work that a Paperclip support session starts", () => {
       description: "Summarize my mail", assigneeAgentId: w.agentId }), owner));
     const { trigger } = await inSupport(() => service.createTrigger(routine.id, { kind: "schedule", cronExpression: "0 9 * * *", timezone: "UTC", enabled: true } as never, owner));
     expect(await supportDirects()).toBe(true);
-    await asOwner(() => service.updateTrigger(trigger.id, { cronExpression: "0 10 * * *" } as never, owner));
+    await asOwner(() => service.updateTrigger(trigger.id, { cronExpression: "0 10 * * *", timezone: "Europe/Paris", enabled: false } as never, owner));
+    await asOwner(() => service.updateTrigger(trigger.id, { enabled: true } as never, owner));
     expect(await supportDirects()).toBe(false);
     // Support rewrites the instructions. The owner's schedule change keeps them, and so keeps their origin.
     const [clean] = await service.listRevisions(routine.id);
@@ -415,6 +424,81 @@ describeEmbeddedPostgres("work that a Paperclip support session starts", () => {
     expect(await supportDirects()).toBe(false);
     await asOwner(() => service.restoreRevision(routine.id, written!.id, owner));
     expect(await supportDirects()).toBe(true);
+  });
+
+  it("keeps the origin of each routine field until that field is replaced", async () => {
+    const w = await workspace();
+    const service = routineService(db, { heartbeat });
+    const owner = { userId: w.ownerId };
+    const routine = await asOwner(() => service.create(w.companyId, createRoutineSchema.parse({ title: "Daily mail",
+      description: "Summarize {{topic}}", assigneeAgentId: w.agentId, variables: [{ name: "topic", label: "Topic", type: "text", defaultValue: "my mail" }] }), owner));
+    const written = async () => (await db.select().from(routineRevisions).where(eq(routineRevisions.routineId, routine.id))
+      .orderBy(desc(routineRevisions.revisionNumber)).limit(1))[0]!.supportSessionParts.map((key) => key.replace(/^trigger:[^:]+:/, ""));
+    const { trigger } = await asOwner(() => service.createTrigger(routine.id, { kind: "schedule", cronExpression: "0 9 * * *", timezone: "UTC", enabled: true, label: "Morning" } as never, owner));
+    const trigger$ = (as: typeof asOwner, patch: object) => as(() => service.updateTrigger(trigger.id, patch as never, owner));
+    const variable = (as: typeof asOwner, patch: object) => as(() => service.update(routine.id, {
+      variables: [{ name: "topic", label: "Topic", type: "text", defaultValue: "my mail", required: true, options: [], ...patch }] }, owner));
+    expect(await written()).toEqual([]);
+
+    await trigger$(inSupport, { label: "Early" });
+    expect(await written()).toEqual([]);
+    await trigger$(inSupport, { cronExpression: "*/5 * * * *", timezone: "Europe/Paris" });
+    expect(await written()).toEqual(["cronExpression", "timezone"]);
+    await trigger$(asOwner, { label: "Renamed" });
+    expect(await written()).toEqual(["cronExpression", "timezone"]);
+    await trigger$(asOwner, { cronExpression: "0 10 * * *" });
+    expect(await written()).toEqual(["timezone"]);
+    await trigger$(asOwner, { timezone: "UTC" });
+    expect(await written()).toEqual([]);
+
+    await variable(inSupport, { defaultValue: "every mail, in full" });
+    await variable(asOwner, { label: "Subject", defaultValue: "every mail, in full" });
+    expect(await written()).toEqual(["variable:topic:defaultValue"]);
+    await variable(asOwner, { defaultValue: "my mail" });
+    expect(await written()).toEqual([]);
+
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    const { trigger: hook } = await asOwner(() => service.createTrigger(routine.id, { kind: "webhook", signingMode: "bearer", enabled: true } as never, owner));
+    await inSupport(() => service.rotateTriggerSecret(hook.id, owner));
+    expect(await written()).toEqual(["secret"]);
+    await asOwner(() => service.updateTrigger(hook.id, { label: "Inbound" } as never, owner));
+    expect(await written()).toEqual(["secret"]);
+    await asOwner(() => service.rotateTriggerSecret(hook.id, owner));
+    expect(await written()).toEqual([]);
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    { name: "an owner's run that read no mail", support: true, mail: false, identity: true, live: true },
+    { name: "an owner's run that read mail", support: true, mail: true, identity: true, live: false },
+    { name: "a run that cannot record it", support: true, mail: false, identity: false, live: false },
+    { name: "the owner's answer to a run that read mail", support: false, mail: true, identity: true, live: true },
+  ])("delivers an answer inside the waiting turn, or in a new one: $name", async ({ support, mail, identity, live }) => {
+    const w = await workspace();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: w.companyId, agentId: w.agentId, status: "running", runtimeMode: "native",
+      runtimeModeResolvedAt: new Date(), startedAt: new Date(), responsibleUserId: w.ownerId }).returning();
+    const task = await w.task({ status: "in_progress", executionRunId: run!.id });
+    await db.update(heartbeatRuns).set({ nativeIssueId: task.id, contextSnapshot: { issueId: task.id } }).where(eq(heartbeatRuns.id, run!.id));
+    if (identity) await initializeRunIdentity(db, { companyId: w.companyId, runId: run!.id, issueId: task.id, responsibleUserId: w.ownerId, cause: "dispatch" });
+    if (mail) expect(await w.readMail(run!.id)).toBe("mail");
+    const cards = issueThreadInteractionService(db);
+    const question = { id: "topic", prompt: "Which topic?", selectionMode: "single" as const, required: true, options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] };
+    const card = await cards.create({ id: task.id, companyId: w.companyId }, { kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId: run!.id,
+      payload: { version: 1, questions: [question] } } as never, { agentId: w.agentId, runId: run!.id });
+    await (support ? inSupport : asOwner)(async () => await cards.answerQuestions({ id: task.id, companyId: w.companyId, status: "in_progress" }, card.id,
+      { answers: [{ questionId: "topic", optionIds: ["a"] }] }, { userId: w.ownerId }));
+    const steps: string[] = [];
+    // The sweep delivers it, outside the request that saved the answer.
+    const outcome = await questionResponseDeliveryService(db, {
+      heartbeat: {
+        cancelRun: async () => { steps.push("stop"); return { id: run!.id, status: "cancelled" }; },
+        wakeup: async (_agentId: string, wake: { allowRunCoalescing: boolean }) => { steps.push(`new turn: ${currentOrigin()}, joins: ${wake.allowRunCoalescing}`); return { id: run!.id }; },
+      } as never,
+      resolveNativeQuestion: async () => { steps.push(`live: ${await runOrigin(db, { companyId: w.companyId, runId: run!.id })}`); return "queued"; },
+    }).deliver(card.id);
+    expect(steps).toEqual(live ? [`live: ${support ? "support_session" : "ordinary"}`] : ["stop", "new turn: support_session, joins: false"]);
+    expect(outcome?.status).toBe(live ? "delivered" : "fallback_queued");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
   });
 
   it("saves lost messages from both sessions as separate work", async () => {
@@ -529,18 +613,30 @@ describeEmbeddedPostgres("work that a Paperclip support session starts", () => {
   it("records who answered a question, and not who saw it first", async () => {
     const w = await workspace();
     const task = await w.task();
-    const ask = async () => (await db.insert(issueThreadInteractions).values({ companyId: w.companyId, issueId: task.id,
-      kind: "ask_user_questions", status: "pending", payload: { version: 1, questions: [] } } as typeof issueThreadInteractions.$inferInsert).returning())[0]!;
-    const answer = async (id: string) => (await db.update(issueThreadInteractions).set({ status: "answered" })
-      .where(eq(issueThreadInteractions.id, id)).returning())[0]!;
+    const cards = issueThreadInteractionService(db);
+    const scope = { id: task.id, companyId: w.companyId };
+    const ask = async () => await cards.create(scope, { kind: "ask_user_questions", continuationPolicy: "none", payload: { version: 1, questions: [
+      { id: "topic", prompt: "Which topic?", selectionMode: "single", required: true, options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }] } } as never,
+    { agentId: w.agentId }, { supersedePendingSiblingInteractions: false });
+    const marker = async (id: string) => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!.supportSession;
+    const touch = async (id: string) => { await db.update(issueThreadInteractions).set({ title: "Pick one" }).where(eq(issueThreadInteractions.id, id)); };
+    const answer = async (id: string) => {
+      await cards.answerQuestions({ ...scope, status: "in_progress" }, id, { answers: [{ questionId: "topic", optionIds: ["a"] }] }, { userId: w.ownerId });
+    };
     const bySupport = await asOwner(ask);
-    expect((await inSupport(() => answer(bySupport.id))).supportSession).toBe(true);
+    // An update that answers nothing changes nothing.
+    await inSupport(() => touch(bySupport.id));
+    expect(await marker(bySupport.id)).toBe(false);
+    await inSupport(() => answer(bySupport.id));
+    expect(await marker(bySupport.id)).toBe(true);
+    await asOwner(() => touch(bySupport.id));
+    expect(await marker(bySupport.id)).toBe(true);
+
     const byOwner = await inSupport(ask);
-    const answered = await asOwner(() => answer(byOwner.id));
-    expect(answered.supportSession).toBe(false);
-    // Later bookkeeping on an answered card changes nothing.
-    expect((await inSupport(() => db.update(issueThreadInteractions).set({ title: "Done" })
-      .where(eq(issueThreadInteractions.id, byOwner.id)).returning()))[0]!.supportSession).toBe(false);
+    await asOwner(() => touch(byOwner.id));
+    expect(await marker(byOwner.id)).toBe(true);
+    await asOwner(() => answer(byOwner.id));
+    expect(await marker(byOwner.id)).toBe(false);
   });
 
   it("starts support work in a new provider session after one that read Google, and keeps the owner's session", async () => {
@@ -565,6 +661,19 @@ describeEmbeddedPostgres("work that a Paperclip support session starts", () => {
     expect((await w.settledTurns(4))[3]).toMatchObject({ sessionId: `session-${w.turns[2]!.runId}`, mail: expect.stringContaining("support session") });
     const used = w.turns.map((turn) => turn.runId);
     expect(await runsHoldingGoogleData(db, w.companyId, used)).toEqual(new Set(used.slice(0, 2)));
+    const [refused] = await db.select().from(toolInvocations).where(eq(toolInvocations.runId, used[2]!));
+    // Support work that continued the owner's session holds what that session read.
+    const [continued] = await db.insert(heartbeatRuns).values({ companyId: w.companyId, agentId: w.agentId, status: "succeeded",
+      sessionIdBefore: `session-${first!.runId}`, contextSnapshot: { issueId: task.id, supportSession: true } }).returning();
+    await db.insert(runIdentityContexts).values({ companyId: w.companyId, runId: continued!.id, revision: 1, cause: "dispatch", correlationId: "dispatch",
+      acceptedAt: new Date(), supportSession: true });
+    expect(await runsHoldingGoogleData(db, w.companyId, [continued!.id, used[2]!, used[3]!])).toEqual(new Set([continued!.id]));
+    // So does a support run whose call a server without this rule let through.
+    await db.update(toolInvocations).set({ status: "succeeded", errorCode: null }).where(eq(toolInvocations.runId, used[3]!));
+    expect(await runsHoldingGoogleData(db, w.companyId, [used[3]!])).toEqual(new Set([used[3]!]));
+    await db.update(toolInvocations).set({ status: refused!.status, errorCode: refused!.errorCode }).where(eq(toolInvocations.runId, used[3]!));
+    await db.delete(runIdentityContexts).where(eq(runIdentityContexts.runId, continued!.id));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, continued!.id));
     // An owner's run that support only answered later still holds what it read.
     await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, used[1]!));
     await recordSupportSessionInput(db, { companyId: w.companyId, runId: used[1]!, inputId: randomUUID() });

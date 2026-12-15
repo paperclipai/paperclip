@@ -714,6 +714,12 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
+    // Advertised schemas are plain objects so every model host shows their
+    // arguments; their cross-field variants are checked here with named errors.
+    if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
+      const variantError = toolInputVariantError(call.tool, call.arguments);
+      if (variantError) throw unprocessable(variantError);
+    }
     // The connection that delivers a call can outlive or predate its run, so
     // each call takes its origin from the run it is bound to.
     return runInOriginScope(await runOrigin(this.db, this.binding), () => this.#execute(call));
@@ -729,12 +735,6 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
-    // Advertised schemas are plain objects so every model host shows their
-    // arguments; their cross-field variants are checked here with named errors.
-    if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
-      const variantError = toolInputVariantError(call.tool, call.arguments);
-      if (variantError) throw unprocessable(variantError);
-    }
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {

@@ -159,6 +159,11 @@ export async function registerRunnerPrpAuthority(input: {
   };
 }
 
+/** The run that a live command for this task reaches now. */
+export function liveRunnerPrpRunId(input: { companyId: string; issueId: string; agentId: string }): string | null {
+  return currentLiveAuthorities.get(liveAuthorityKey(input))?.runId ?? null;
+}
+
 export function queueLiveRunnerPrpCommand(input: {
   companyId: string;
   issueId: string;
@@ -166,6 +171,8 @@ export function queueLiveRunnerPrpCommand(input: {
   type: string;
   payload?: Record<string, unknown>;
   commandId?: string;
+  /** Deliver only to this run. A caller that checked a run names it here, because another run can take over at any await. */
+  runId?: string;
 }): {
   runId: string;
   commandId: string;
@@ -173,7 +180,7 @@ export function queueLiveRunnerPrpCommand(input: {
   completion: Promise<Record<string, unknown> | null>;
 } | null {
   const current = currentLiveAuthorities.get(liveAuthorityKey(input));
-  if (!current) return null;
+  if (!current || (input.runId !== undefined && current.runId !== input.runId)) return null;
   const binding = registrations.get(current.runId);
   if (!binding || binding.generation !== current.generation) return null;
   const runId = current.runId;

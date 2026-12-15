@@ -4979,7 +4979,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"),
                 eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativeIssueId, issue.id),
               )).for("update");
-              if (currentRun) followUp = await withExternalAdmissionGuard(tx, agent.companyId, agentId,
+              if (currentRun && !wakeOriginsConflict(currentRun.contextSnapshot, enrichedContextSnapshot)) followUp = await withExternalAdmissionGuard(tx, agent.companyId, agentId,
                 () => (museFollowUp ? publishActiveMuseComment : publishActiveDotComment)(tx as unknown as Db, {
                   companyId: agent.companyId, agentId, bindingId, runId: currentRun.id,
                   issueId: issue.id, commentId: wakeCommentId,

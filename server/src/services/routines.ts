@@ -986,6 +986,7 @@ export function routineService(
     options: {
       changeSummary?: string | null;
       restoredFromRevisionId?: string | null;
+      rotatedTriggerId?: string;
     } = {},
   ) {
     const pluginOrigin = currentPluginInteractionOrigin();
@@ -999,7 +1000,7 @@ export function routineService(
       createdByAgentId: actor.agentId ?? null,
       createdByUserId: actor.userId ?? null,
       createdByRunId: actor.runId ?? null,
-    });
+    }, { rotatedTriggerId: options.rotatedTriggerId });
     await upsertRoutineDescriptionDocument(executor, routineForDocument, actor, {
       changeSummary: options.changeSummary ?? null,
     });
@@ -3229,6 +3230,7 @@ export function routineService(
         if (!routine) throw notFound("Routine not found");
         const appended = await appendRoutineRevision(txDb, routine, actor, {
           changeSummary: "Rotated webhook trigger secret",
+          rotatedTriggerId: id,
         });
         return { trigger: updated, revision: appended.revision };
       });

@@ -5,7 +5,7 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
   IssueThreadInteractionResult,
 } from "@paperclipai/shared";
-import { sql, type SQL } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { boolean, pgTable, uuid, text, timestamp, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
@@ -54,12 +54,11 @@ export const issueThreadInteractions = pgTable(
     resolvedByRunId: uuid("resolved_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     resolvedByUserId: text("resolved_by_user_id"),
     /**
-     * Answered from a Paperclip support session. Every answer path updates a
-     * pending row, so the flag follows the update that answers it and stays
-     * fixed afterwards, whoever delivers the answer.
+     * Saved by a Paperclip support session: the author at first, then whoever
+     * resolved the card. Each write that records a resolver sets it. Every other
+     * update leaves it alone.
      */
-    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope)
-      .$onUpdateFn((): SQL => sql`case when ${issueThreadInteractions.status} = 'pending' then ${inSupportSessionScope()}::boolean else ${issueThreadInteractions.supportSession} end`),
+    supportSession: boolean("support_session").notNull().default(false).$defaultFn(inSupportSessionScope),
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),
     result: jsonb("result").$type<IssueThreadInteractionResult>(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),

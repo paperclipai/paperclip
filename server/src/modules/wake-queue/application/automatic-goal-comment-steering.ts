@@ -5,10 +5,14 @@ type AutomaticGoalCommentSteeringPorts = {
     companyId: string,
     issueId: string,
     assigneeAgentId: string,
-  ): Promise<{ goal: Pick<NonNullable<RunnerGoalProjection["goal"]>, "status"> | null; workingNow: boolean; activeRunId?: string | null } | null>;
+  ): Promise<{ goal: Pick<NonNullable<RunnerGoalProjection["goal"]>, "status"> | null; workingNow: boolean } | null>;
+  /** The run that a live command for this task reaches now. */
+  liveRunId(input: { companyId: string; issueId: string; agentId: string }): string | null;
   /** Whether the live run and this comment come from the same side: a support session, or everyone else. */
-  sharesOrigin(companyId: string, runId: string | null): Promise<boolean>;
+  sharesOrigin(companyId: string, runId: string): Promise<boolean>;
+  /** Null when the live run is not `runId` any more. */
   queueCommand(input: {
+    runId: string;
     companyId: string;
     issueId: string;
     agentId: string;
@@ -35,12 +39,14 @@ export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSt
     const goal = await ports.readGoal(issue.companyId, issue.id, agentId);
     if (goal?.goal?.status !== "active" || !goal.workingNow) return false;
     // The boundary wake gives a comment from the other side its own run.
-    if (!await ports.sharesOrigin(issue.companyId, goal.activeRunId ?? null)) return false;
+    const target = { companyId: issue.companyId, issueId: issue.id, agentId };
+    const runId = ports.liveRunId(target);
+    if (runId === null || !await ports.sharesOrigin(issue.companyId, runId)) return false;
 
     const command = ports.queueCommand({
-      companyId: issue.companyId,
-      issueId: issue.id,
-      agentId,
+      ...target,
+      // Another run can take over during the check. The boundary wake then delivers the comment.
+      runId,
       type: "turn.steer",
       payload: { text: comment.body },
       commandId: `goal_comment_${comment.id}`,

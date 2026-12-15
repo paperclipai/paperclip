@@ -1,3 +1,4 @@
+import { inSupportSessionScope } from "@paperclipai/db/work-origin";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
 import { retryTransientLockContention } from "../../transient-lock-contention.js";
@@ -448,6 +449,7 @@ export function createDirectOAuthCallback(db: Db, dependencies: Dependencies) {
             .set({
               status: "accepted",
               result: { version: 1, outcome: "accepted" },
+              supportSession: inSupportSessionScope(),
               resolvedByUserId: stateRow.subjectUserId!,
               resolvedAt: new Date(),
               updatedAt: new Date(),
