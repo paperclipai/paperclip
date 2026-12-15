@@ -359,14 +359,7 @@ dbSuite("agent dispatch affinity against controller_instances", () => {
       preferredLeaseActive: false,
     });
 
-    // Single or burst misses inside the coalescing window must NOT demote a healthy idle peer.
-    affinity.reportPeerUnresponsive("remote-crashed-idle");
-    nowMs += 500;
-    affinity.reportPeerUnresponsive("remote-crashed-idle");
-    expect((await affinity.resolve(agentForDeadPeer)).preferredBootId).toBe("remote-crashed-idle");
-
-    // Repeated misses spanning past the 2 s coalescing window confirm unresponsiveness and fail over immediately.
-    nowMs += 2_000;
+    // After confirmed unresponsiveness (e.g. failed liveness probe or peer IPC error), failover is immediate (0 SQL).
     affinity.reportPeerUnresponsive("remote-crashed-idle");
     const afterDemote = await affinity.resolve(agentForDeadPeer);
     expect(afterDemote).toMatchObject({

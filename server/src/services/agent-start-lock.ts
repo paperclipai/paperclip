@@ -15,7 +15,14 @@ export type AgentDispatchAffinityResolver = {
     preferredBootId?: string;
     preferredLeaseActive?: boolean;
   }>;
-  /** Optional hook to lazily demote an unleased remote peer that missed claiming its preferred agent. */
+  /**
+   * Optional liveness probe for an unleased remote peer (e.g. peer-IPC ping).
+   * Winning a local lock after `softAffinityDeferMs` alone never demotes a healthy
+   * idle peer that may be behind notification coalescing; `reportPeerUnresponsive`
+   * is only invoked when this probe explicitly returns `false`.
+   */
+  verifyPeerAlive?(bootId: string): Promise<boolean>;
+  /** Optional hook to lazily demote a remote peer after confirmed unresponsiveness. */
   reportPeerUnresponsive?(bootId: string): void;
 };
 
@@ -288,10 +295,18 @@ function startPass<R, T>(agentId: string, spec: AgentDispatchPass<R, T>, request
         db!,
         agentId,
         () => {
-          if (staggeredRemotePeer) {
-            // The unleased remote preferred peer failed to claim its own agent during the stagger window:
-            // lazily demote it so surviving workers become preferred without repeating the delay.
-            affinity?.reportPeerUnresponsive?.(staggeredRemotePeer);
+          if (staggeredRemotePeer && affinity?.verifyPeerAlive && affinity.reportPeerUnresponsive) {
+            const peerToVerify = staggeredRemotePeer;
+            const verify = affinity.verifyPeerAlive;
+            const report = affinity.reportPeerUnresponsive;
+            // Verify asynchronously before demoting: winning the lock after 25 ms does not prove
+            // a remote peer failed (it may be behind notification coalescing).
+            void Promise.resolve()
+              .then(() => verify(peerToVerify))
+              .then((alive) => {
+                if (!alive) report(peerToVerify);
+              })
+              .catch(() => undefined);
           }
           activeRun.promise = dispatchingAgent.run(agentId, () => spec.run(request, controller.signal));
           return activeRun.promise;

@@ -11,11 +11,6 @@ import {
 
 export const AGENT_DISPATCH_AFFINITY_CACHE_TTL_MS = 2_000;
 export const AGENT_DISPATCH_UNRESPONSIVE_COOLDOWN_MS = 60_000;
-/** Minimum consecutive misses required before lazily demoting an unleased remote cohort peer. */
-export const AGENT_DISPATCH_UNRESPONSIVE_MISS_THRESHOLD = 3;
-/** Minimum elapsed span (exceeding the 1 s notification coalescing window) before demoting a peer. */
-export const AGENT_DISPATCH_UNRESPONSIVE_MISS_WINDOW_MS = 2_000;
-const UNRESPONSIVE_MISS_STALE_MS = 15_000;
 const MAX_UNRESPONSIVE_PEERS = 256;
 const AFFINITY_HASH_DOMAIN = "paperclip:agent-dispatch-affinity:v1\0";
 const COHORT_PROCESS_SPACE_DELIMITER = "|cohort:";
@@ -56,12 +51,10 @@ export type AgentDispatchAffinityOptions = {
   localProcessSpace?: string;
   isProcessAlive?: (pid: number) => boolean;
   cacheTtlMs?: number;
-  /** Lazy cooldown for remote idle peers confirmed unresponsive across multiple dispatches (default 60 s). */
+  /** Optional liveness probe for unleased remote cohort peers (e.g. peer-IPC health check). */
+  verifyPeerAlive?: (bootId: string) => Promise<boolean>;
+  /** Lazy cooldown for remote idle peers confirmed unresponsive by a probe or transport error (default 60 s). */
   unresponsiveCooldownMs?: number;
-  /** Minimum misses required before demoting an unleased remote peer (default 3). */
-  unresponsiveMissThreshold?: number;
-  /** Minimum time span across misses before demoting (default 2000 ms, > 1 s coalescing window). */
-  unresponsiveMissWindowMs?: number;
   now?: () => number;
 };
 
@@ -318,14 +311,7 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
     0,
     options.unresponsiveCooldownMs ?? AGENT_DISPATCH_UNRESPONSIVE_COOLDOWN_MS,
   );
-  const unresponsiveMissThreshold = Math.max(
-    1,
-    options.unresponsiveMissThreshold ?? AGENT_DISPATCH_UNRESPONSIVE_MISS_THRESHOLD,
-  );
-  const unresponsiveMissWindowMs = Math.max(
-    0,
-    options.unresponsiveMissWindowMs ?? AGENT_DISPATCH_UNRESPONSIVE_MISS_WINDOW_MS,
-  );
+  const verifyPeerAlive = options.verifyPeerAlive;
   const now = options.now ?? (() => Date.now());
 
   let cachedCandidates: LiveDispatchCandidate[] | null = null;
@@ -333,22 +319,11 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
   let cacheGeneration = 0;
   let inFlight: { generation: number; promise: Promise<LiveDispatchCandidate[]> } | null = null;
   const unresponsiveUntil = new Map<string, number>();
-  const unresponsiveMisses = new Map<string, { count: number; firstAt: number; lastAt: number }>();
 
   function pruneUnresponsive(currentMs: number): void {
     for (const [bootId, expiresAt] of unresponsiveUntil) {
       if (expiresAt <= currentMs) unresponsiveUntil.delete(bootId);
     }
-    for (const [bootId, state] of unresponsiveMisses) {
-      if (currentMs - state.lastAt > UNRESPONSIVE_MISS_STALE_MS) {
-        unresponsiveMisses.delete(bootId);
-      }
-    }
-  }
-
-  function clearPeerFailureState(bootId: string): void {
-    unresponsiveUntil.delete(bootId);
-    unresponsiveMisses.delete(bootId);
   }
 
   function filterResponsiveCandidates(candidates: readonly LiveDispatchCandidate[]): LiveDispatchCandidate[] {
@@ -359,7 +334,7 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
     return candidates.filter((candidate) => {
       if (candidate.bootId === localBootId) return true;
       if (candidate.provenLive) {
-        clearPeerFailureState(candidate.bootId);
+        unresponsiveUntil.delete(candidate.bootId);
         return true;
       }
       const expiresAt = unresponsiveUntil.get(candidate.bootId);
@@ -384,7 +359,7 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
     }).then(
       (candidates) => {
         for (const candidate of candidates) {
-          if (candidate.provenLive) clearPeerFailureState(candidate.bootId);
+          if (candidate.provenLive) unresponsiveUntil.delete(candidate.bootId);
         }
         if (generation === cacheGeneration) {
           cachedCandidates = candidates;
@@ -410,26 +385,12 @@ export function createAgentDispatchAffinity(options: AgentDispatchAffinityOption
   return {
     localBootId,
     listLiveBootIds,
+    ...(verifyPeerAlive ? { verifyPeerAlive } : {}),
     reportPeerUnresponsive(peerBootId: string): void {
       const normalized = peerBootId.trim();
       if (!normalized || normalized === localBootId || unresponsiveCooldownMs <= 0) return;
       const currentMs = now();
       pruneUnresponsive(currentMs);
-
-      const prev = unresponsiveMisses.get(normalized);
-      const next = prev && currentMs - prev.lastAt <= UNRESPONSIVE_MISS_STALE_MS
-        ? { count: prev.count + 1, firstAt: prev.firstAt, lastAt: currentMs }
-        : { count: 1, firstAt: currentMs, lastAt: currentMs };
-      if (unresponsiveMisses.size >= MAX_UNRESPONSIVE_PEERS && !unresponsiveMisses.has(normalized)) {
-        const oldest = unresponsiveMisses.keys().next().value;
-        if (oldest !== undefined) unresponsiveMisses.delete(oldest);
-      }
-      unresponsiveMisses.set(normalized, next);
-
-      if (next.count < unresponsiveMissThreshold || currentMs - next.firstAt < unresponsiveMissWindowMs) {
-        return;
-      }
-      unresponsiveMisses.delete(normalized);
       if (unresponsiveUntil.size >= MAX_UNRESPONSIVE_PEERS && !unresponsiveUntil.has(normalized)) {
         const oldest = unresponsiveUntil.keys().next().value;
         if (oldest !== undefined) unresponsiveUntil.delete(oldest);

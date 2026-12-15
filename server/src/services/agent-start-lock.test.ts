@@ -493,8 +493,8 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
     preferredRelease.open();
     expect(await preferredLock).toEqual({ acquired: true, value: "preferred-won" });
 
-    // If preferred unleased peer does NOT claim the lock, non-preferred worker takes over after deferMs
-    // and reports the unresponsive remote peer so subsequent dispatches do not keep waiting.
+    // Without a liveness probe, winning the lock after deferMs alone MUST NOT falsely demote
+    // a healthy idle peer that may simply be behind notification coalescing.
     const fallbackResult = await dispatchForAgent(agentId, {
       request: "fallback",
       idle: "skipped",
@@ -504,7 +504,31 @@ dbSuite("cross-process DB per-agent dispatch lock", () => {
       },
     });
     expect(fallbackResult).toBe("fallback-ran");
-    expect(reportPeerUnresponsive).toHaveBeenCalledTimes(1);
-    expect(reportPeerUnresponsive).toHaveBeenCalledWith("remote-idle-peer");
+    expect(reportPeerUnresponsive).not.toHaveBeenCalled();
+
+    // When a liveness probe IS configured and explicitly confirms the peer is unreachable,
+    // dispatchForAgent reports the peer unresponsive without blocking dispatch.
+    const probeChecked = gate();
+    registerAgentDispatchAffinity(
+      {
+        ...nonPreferredAffinity,
+        verifyPeerAlive: vi.fn(async () => {
+          probeChecked.open();
+          return false;
+        }),
+      },
+      { deferMs: 20 },
+    );
+    const verifiedFallback = await dispatchForAgent(agentId, {
+      request: "verified-fallback",
+      idle: "skipped",
+      merge: (_c, n) => n,
+      async run() {
+        return { value: "verified-ran" };
+      },
+    });
+    expect(verifiedFallback).toBe("verified-ran");
+    await probeChecked.opened;
+    await vi.waitFor(() => expect(reportPeerUnresponsive).toHaveBeenCalledWith("remote-idle-peer"));
   });
 });
