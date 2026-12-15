@@ -1376,6 +1376,12 @@ function buildRunStatusToast(
 
   const error = readString(payload.error);
   const errorCode = readString(payload.errorCode);
+  if (
+    payload.autoRetryScheduled === true &&
+    (status === "failed" || status === "timed_out")
+  ) {
+    return null;
+  }
   // Interrupt is an intentional conversation control. Its caller gives
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
