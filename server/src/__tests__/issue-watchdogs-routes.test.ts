@@ -425,6 +425,37 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
     expect(taskWatchdogActivity).toHaveLength(0);
   });
 
+  it.each([
+    { name: "an orphan snapshot", recorded: false, commentStatus: 201, patchStatus: 200 },
+    { name: "a recorded disposition", recorded: true, commentStatus: 409, patchStatus: 409 },
+  ])("revalidates source writes with $name", async ({ recorded, commentStatus, patchStatus }) => {
+    const companyId = await seedCompany();
+    const watchdogAgentId = await seedAgent(companyId, { name: "Disposition Watchdog" });
+    const sourceAgentId = await seedAgent(companyId, { name: "Watched Assignee" });
+    const watchedIssueId = await seedIssue(companyId, { status: "blocked", assigneeAgentId: sourceAgentId });
+    const watchdogIssueId = await seedIssue(companyId, {
+      parentId: watchedIssueId,
+      assigneeAgentId: watchdogAgentId,
+      originKind: "task_watchdog",
+      originId: watchedIssueId,
+    });
+    const runId = await seedWatchdogRun({ companyId, watchdogAgentId, watchedIssueId, watchdogIssueId });
+    const predicate = and(eq(issueWatchdogs.companyId, companyId), eq(issueWatchdogs.issueId, watchedIssueId));
+    const [watchdog] = await db.select().from(issueWatchdogs).where(predicate);
+    expect(watchdog?.lastObservedFingerprint).toEqual(expect.any(String));
+    expect(watchdog?.lastObservedStopSnapshot).toMatchObject({ fingerprint: watchdog.lastObservedFingerprint });
+    await db.update(issueWatchdogs).set({
+      lastReviewedFingerprint: recorded ? watchdog.lastObservedFingerprint : null,
+      lastReviewedStopSnapshot: watchdog.lastObservedStopSnapshot,
+    }).where(predicate);
+
+    const app = createApp(companyId, { type: "agent", agentId: watchdogAgentId, companyId, runId, source: "agent_jwt" });
+    const comment = await request(app).post(`/api/issues/${watchedIssueId}/comments`).send({ body: "Review note" });
+    expect(comment.status, JSON.stringify(comment.body)).toBe(commentStatus);
+    const patch = await request(app).patch(`/api/issues/${watchedIssueId}`).send({ status: "todo" });
+    expect(patch.status, JSON.stringify(patch.body)).toBe(patchStatus);
+  });
+
   it("enforces persisted watchdog scope for issue mutations and child creation", async () => {
     const companyId = await seedCompany();
     const watchdogAgentId = await seedAgent(companyId, { name: "Scoped Watchdog" });
