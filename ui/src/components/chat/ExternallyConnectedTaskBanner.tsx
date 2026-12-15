@@ -122,16 +122,30 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string) {
+export function useIssueChatBinding(
+  companyId: string,
+  issueId: string,
+  options?: {
+    externalChannelBinding?: ExternalChannelBindingSummary | null;
+    waitForDetailBinding?: boolean;
+  },
+) {
   const { enabled } = useChatConnectorsEnabled();
-  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
+  const hasKnownBinding = options?.externalChannelBinding !== undefined;
+  const queryEnabled =
+    Boolean(companyId && issueId) &&
+    !issueId.startsWith("chat:") &&
+    !hasKnownBinding &&
+    !options?.waitForDetailBinding;
   const query = useQuery({
     queryKey: ["issue-chat-binding", companyId, issueId],
     queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
     enabled: queryEnabled,
   });
+  const candidate = hasKnownBinding ? options.externalChannelBinding : query.data;
+  const active = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   return {
-    binding: queryEnabled && chatProviderVisible(query.data?.provider, enabled) ? (query.data ?? null) : null,
+    binding: active && chatProviderVisible(candidate?.provider, enabled) ? (candidate ?? null) : null,
     isLoading: queryEnabled && query.isLoading,
   };
 }
@@ -151,10 +165,15 @@ type ConnectedTaskProps = {
   issueCacheRefs?: string[];
   assigneeAgentId?: string | null;
   composerDraftRef?: { current: ExternalComposerDraft | null };
+  externalChannelBinding?: ExternalChannelBindingSummary | null;
+  waitForDetailBinding?: boolean;
 };
 
 export function ExternallyConnectedTaskBanner(props: ConnectedTaskProps) {
-  const { binding } = useIssueChatBinding(props.companyId, props.issueId);
+  const { binding } = useIssueChatBinding(props.companyId, props.issueId, {
+    externalChannelBinding: props.externalChannelBinding,
+    waitForDetailBinding: props.waitForDetailBinding,
+  });
   const draftOwner = useDraftOwner();
   return <>
     {draftOwner !== undefined && binding && binding.provider !== "speko" && binding.provider !== "agentmail" && <ConnectedTaskComposer

@@ -235,7 +235,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(client.getQueryData(taskBrowsersQueryKey("task-1"))).toEqual(started);
   });
 
-  it("reads an idle task browser list once when the connection opens", async () => {
+  it("skips duplicate refetch for a freshly fetched idle task browser list on immediate open, and reconciles once when open is delayed", async () => {
     vi.stubGlobal("WebSocket", Socket);
     const browsersRead = vi.fn<() => Promise<unknown>>().mockResolvedValue([]);
     function Browsers() {
@@ -251,9 +251,10 @@ describe("LiveUpdatesProvider connection recovery", () => {
     ));
     await act(async () => vi.advanceTimersByTimeAsync(1));
     browsersRead.mockClear();
+    // Stale (>10s) boot read reconciles once on initial healthy open and stops polling.
+    client.setQueryData(taskBrowsersQueryKey("task-1"), [], { updatedAt: Date.now() - 12_000 });
     await act(async () => Socket.instances[0].onopen?.());
     await act(async () => vi.advanceTimersByTimeAsync(10_000));
-    // The open reconcile reads it once; it is not followed up as an older read.
     expect(browsersRead).toHaveBeenCalledTimes(1);
   });
 
@@ -644,8 +645,9 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(container.textContent).toBe("current task data");
     expect(Socket.instances).toHaveLength(1);
 
-    // The server saves a reply after the page read but before it subscribes.
+    // The server saves a reply after an older page read before a delayed initial subscription opens.
     // There is no event replay and this is not a reconnect.
+    await act(async () => vi.advanceTimersByTimeAsync(10_000));
     read.mockResolvedValue("reply saved during connection setup");
     await act(async () => Socket.instances[0].onopen?.());
     await act(async () => vi.advanceTimersByTimeAsync(1));
@@ -816,8 +818,8 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(companiesRead).toHaveBeenCalledTimes(1);
     expect(primaryAgentRead).toHaveBeenCalledTimes(1);
     expect(cloudInferenceRead).toHaveBeenCalledTimes(1);
-    // Per-entity detail query still reconciles on initial healthy open.
-    expect(detailRead).toHaveBeenCalledTimes(2);
+    // Freshly fetched per-entity detail query also skips redundant Wave-2 refetch on initial healthy open.
+    expect(detailRead).toHaveBeenCalledTimes(1);
 
     // 30s of unrelated comment/update chatter does not fire 10s inbox/mine refetches or burst attention/summary.
     for (let i = 0; i < 6; i += 1) {

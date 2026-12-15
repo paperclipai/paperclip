@@ -125,12 +125,18 @@ export function AgentTasksPanel({
 
   const tasksQuery = useQuery({
     queryKey: queryKeys.issues.listParticipatedByAgent(companyId, agentId),
-    queryFn: () => issuesApi.list(companyId, {
-      participantAgentId: agentId,
-      sortField: "updated",
-      sortDir: "desc",
-      limit: AGENT_TASK_LIMIT,
-    }),
+    queryFn: async ({ signal }) =>
+      (await issuesApi.listCompact(
+        companyId,
+        {
+          participantAgentId: agentId,
+          projection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: AGENT_TASK_LIMIT,
+        },
+        { signal },
+      )) as unknown as Issue[],
   });
   const tasksView = useQueryView(tasksQuery);
   const projectsQuery = useQuery({

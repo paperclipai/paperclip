@@ -78,11 +78,13 @@ describe("LiveUpdatesProvider @task mention pool", () => {
     ["a renamed task", { entityId: "t1", action: "issue.updated", details: { title: "Renamed" } }],
     ["a hidden task", { entityId: "t1", action: "issue.updated", details: { hiddenAt: "2026-11-07T00:00:00.000Z" } }],
     ["an unhidden task", { entityId: "t1", action: "issue.updated", details: { hiddenAt: null } }],
-  ])("refetches immediately for %s", async (_label, payload) => {
+  ])("throttles refresh through MENTION_POOL_REFRESH_WINDOW_MS for %s", async (_label, payload) => {
     const pool = mountQuery(client, POOL_KEY, POOL);
     await settle();
     emit(client, payload);
     await settle();
+    expect(pool.queryFn).toHaveBeenCalledTimes(1);
+    await settle(WINDOW_MS);
     expect(pool.queryFn).toHaveBeenCalledTimes(2);
     pool.unsubscribe();
   });

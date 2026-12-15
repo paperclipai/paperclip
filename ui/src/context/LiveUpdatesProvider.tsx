@@ -207,16 +207,27 @@ export function useTaskRunLiveUpdates(scope: {
     const transitionedToConnected = !wasConnectedRef.current && connected;
     wasConnectedRef.current = connected;
     if (connected && scope.issueId && scope.assigneeAgentId) {
+      const hasFreshRunData = (queryKey: readonly unknown[]) => {
+        const state = queryClient.getQueryState(queryKey);
+        if (!state || state.data === undefined || state.isInvalidated) return false;
+        if (isRestoredSavedRead(queryClient, queryKey)) return false;
+        return Date.now() - state.dataUpdatedAt < 5_000;
+      };
       if (transitionedToConnected) {
-        refreshRuns();
+        for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
+          const query = queryClient.getQueryCache().find({ queryKey });
+          if (query?.state.fetchStatus !== "fetching" && hasFreshRunData(queryKey)) continue;
+          refreshRuns();
+          break;
+        }
       } else {
         // When navigating within an already-connected SPA session, live events
         // are already streaming. Avoid queuing a redundant second HTTP refetch
-        // while a read is already in flight, while still catching up idle caches
-        // in case a run started while this task was not visible.
+        // while a read is already in flight or freshly bootstrapped, while still
+        // catching up older caches in case a run started while this task was not visible.
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
           const query = queryClient.getQueryCache().find({ queryKey });
-          if (query?.state.fetchStatus === "fetching") continue;
+          if (query?.state.fetchStatus === "fetching" || hasFreshRunData(queryKey)) continue;
           void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
         }
       }
@@ -1057,9 +1068,11 @@ const ISSUE_TOAST_ACTIONS = new Set([
  * and again. The pool is kept fresh this way instead:
  *
  * - A created, deleted, hidden, unhidden or renamed task changes what the
- *   picker can offer, so the pool refetches at once. Authenticated sockets
- *   send no `details`; the server sends the closed `taskIdentityChanged`
- *   boolean instead, and full-detail events are classified the same way.
+ *   picker can offer, so the pool schedules a throttled refresh within
+ *   `MENTION_POOL_REFRESH_WINDOW_MS` instead of refetching per event.
+ *   Authenticated sockets send no `details`; the server sends the closed
+ *   `taskIdentityChanged` boolean instead, and full-detail events are
+ *   classified the same way.
  * - Any other event on a task already in the pool moves it to the front in
  *   place. No request is needed: its title and identifier have not changed.
  * - Any other event on a task outside the pool may lift it into the top 100.
@@ -1090,10 +1103,6 @@ function refreshMentionPoolForActivity(
   identityChanged: boolean,
 ) {
   const queryKey = queryKeys.issues.mentionPool(companyId);
-  if (identityChanged) {
-    queryClient.invalidateQueries({ queryKey });
-    return;
-  }
   const pool = queryClient.getQueryData<Issue[]>(queryKey);
   if (!pool) return;
   const cache = queryClient.getQueryCache();
@@ -1102,13 +1111,13 @@ function refreshMentionPoolForActivity(
   // A pending invalidation (for example a rename while the picker was closed)
   // must survive: writing data would clear it and make the old list look fresh.
   if (query.state.isInvalidated) return;
-  const index = entityId
+  const index = !identityChanged && entityId
     ? pool.findIndex((issue) => issue.id === entityId || issue.identifier === entityId)
     : -1;
   if (query.getObserversCount() === 0) {
-    // Nobody shows the picker. A task outside the pool may now belong in it, so
-    // refetch on the next mount; a reorder alone can wait for that mount too.
-    if (index < 0) queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+    // Nobody shows the picker. A task outside the pool or with an identity change
+    // refetches on the next mount; a reorder alone can wait for that mount too.
+    if (identityChanged || index < 0) queryClient.invalidateQueries({ queryKey, refetchType: "none" });
     return;
   }
   if (index >= 0) {
@@ -1740,13 +1749,44 @@ function invalidateActivityQueries(
   }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
+    const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
+    const chatListKey = queryKeys.agentChats.list(companyId, readerId);
+    const knownChat = Boolean(
+      entityId &&
+        readerId &&
+        readerId === currentActor.userId &&
+        (queryClient.getQueryData<Issue[]>(chatListKey)?.some((chat) => chat.id === entityId) ||
+          queryClient
+            .getQueriesData<Issue | null>({ queryKey: ["agent-chat", companyId, readerId] })
+            .some(([, chat]) => chat?.id === entityId)),
+    );
+    if (action === "issue.read_marked" && knownChat && readerId) {
+      queryClient.setQueryData<Issue[]>(chatListKey, (previous) =>
+        previous?.map((chat) =>
+          chat.id === entityId ? { ...chat, isUnreadForMe: false, unreadMessageCount: 0 } : chat,
+        ),
+      );
+      queryClient.setQueriesData<Issue | null>(
+        { queryKey: ["agent-chat", companyId, readerId] },
+        (previous) =>
+          previous && previous.id === entityId
+            ? { ...previous, isUnreadForMe: false, unreadMessageCount: 0 }
+            : previous,
+      );
+      for (const queryKey of [
+        queryKeys.issues.listMineByMe(companyId),
+        queryKeys.issues.listTouchedByMe(companyId),
+        queryKeys.issues.listUnreadTouchedByMe(companyId),
+        queryKeys.sidebarBadges(companyId),
+      ]) queryClient.invalidateQueries({ queryKey });
+      return;
+    }
     // Audit views show read receipts, while unread state belongs to one person.
     if (entityId) {
       for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, entityId, details, options)) {
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
       }
     }
-    const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
     if (readerId && readerId === currentActor.userId) {
       refreshRecentTaskSummaries(queryClient, companyId, entityId, subtaskParents);
       for (const queryKey of [
@@ -1800,7 +1840,7 @@ function invalidateActivityQueries(
         cancelAttention: !options?.calmAttention,
       });
     }
-    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
     const chatTaskPanelsUnchanged = payload.chatTaskPanelsUnchanged === true && entityType === "issue" &&
@@ -1955,6 +1995,9 @@ function invalidateActivityQueries(
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
+        }
+        if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
@@ -2352,7 +2395,13 @@ function handleLiveEvent(
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
       if (!unchangedActiveStatus && ["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(expectedCompanyId) }, { cancelRefetch: false });
+        void queryClient.invalidateQueries(
+          {
+            queryKey: queryKeys.attention(expectedCompanyId),
+            predicate: (query) => query.queryKey[2] !== "history",
+          },
+          { cancelRefetch: false },
+        );
       }
       if (TERMINAL_OR_RETRY_RUN_STATUSES.has(runStatus)) {
         const issueId = readString(payload.issueId);
@@ -2526,6 +2575,7 @@ export const __liveUpdatesTestUtils = {
   closeSocketQuietly,
   dispatchLiveEventToSubscribers,
   handleLiveEvent,
+  CompanyLiveConnectionContext,
   LiveEventSubscriptionContext,
   applyRunLiveStatusPatchToCaches,
   hydrateVisibleIssueComment,

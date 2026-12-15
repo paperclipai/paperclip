@@ -2,8 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Flag, Loader2, Pause, Play, Pencil, Trash2 } from "lucide-react";
 import type {
+  Agent,
   RunnerGoalAction,
   RunnerGoalActionRequest,
+  RunnerGoalCapability,
   RunnerGoalProjection,
 } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -43,7 +45,123 @@ function formatTokens(tokens: number) {
   return tokens >= 1_000 ? `${(tokens / 1_000).toFixed(tokens >= 10_000 ? 0 : 1)}k` : String(tokens);
 }
 
-export function useRunnerGoalControl(issueId: string | null, agentId: string | null) {
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function unsupportedGoalProjection(
+  issueId: string,
+  agentId: string | null,
+  adapterType: string | null,
+  capability: RunnerGoalCapability,
+): RunnerGoalProjection {
+  return {
+    issueId,
+    agentId,
+    adapterType,
+    sessionId: null,
+    capability,
+    goal: null,
+    workingNow: false,
+    activeRunId: null,
+    pendingAction: null,
+    revision: 0,
+    observedAt: null,
+  };
+}
+
+function staticUnsupportedGoalCapability(agent: Pick<Agent, "adapterType" | "adapterConfig"> | null | undefined, agentId: string | null): RunnerGoalCapability | null {
+  if (!agentId) {
+    return {
+      availability: "unsupported",
+      verified: true,
+      actions: [],
+      autonomousUpdates: false,
+      persistentAcrossResume: false,
+      maxObjectiveChars: 4_000,
+      tokenBudgetControl: false,
+      usageReporting: false,
+      reasonCode: "no_agent_selected",
+      reason: "Select an agent to use session goals.",
+    };
+  }
+  if (!agent) return null;
+  const config = asRecord(agent.adapterConfig) ?? {};
+  const engine = typeof config.engine === "string" ? config.engine : null;
+  const sessionMode = typeof config.mode === "string" ? config.mode : "persistent";
+  if (agent.adapterType === "paperclip_runner") {
+    const provider = typeof config.provider === "string" ? config.provider : "codex";
+    const acpxAgent = typeof config.acpxAgent === "string" ? config.acpxAgent : "pi";
+    if (
+      provider === "codex" ||
+      (provider === "acpx" && (acpxAgent === "codex" || acpxAgent === "claude"))
+    ) {
+      return null;
+    }
+    const reason =
+      provider === "opencode"
+        ? "Unsupported by OpenCode."
+        : provider === "acpx"
+          ? "This ACP agent does not advertise a structured session goal extension."
+          : "This Paperclip runner provider does not expose a durable session goal lifecycle.";
+    return {
+      availability: "unsupported",
+      verified: true,
+      actions: [],
+      autonomousUpdates: false,
+      persistentAcrossResume: false,
+      maxObjectiveChars: 4_000,
+      tokenBudgetControl: false,
+      usageReporting: false,
+      reasonCode:
+        provider === "opencode"
+          ? "opencode_structured_goals_unavailable"
+          : "persistent_session_goal_extension_required",
+      reason,
+    };
+  }
+  const directAcp =
+    (agent.adapterType === "codex_local" || agent.adapterType === "claude_local") &&
+    engine !== "cli" &&
+    sessionMode !== "oneshot";
+  const reason =
+    agent.adapterType === "opencode_local"
+      ? "Unsupported by OpenCode."
+      : directAcp
+        ? "This direct ACP adapter has no live session goal controller. Use Paperclip Runner with a supported provider."
+        : (agent.adapterType === "claude_local" || agent.adapterType === "codex_local") && sessionMode === "oneshot"
+          ? "Session goals require a persistent ACP session."
+          : agent.adapterType === "claude_local"
+            ? "Requires persistent Claude ACP."
+            : agent.adapterType === "codex_local"
+              ? "Requires persistent Codex ACP."
+              : "This runner does not expose a durable session goal lifecycle.";
+  return {
+    availability: "unsupported",
+    verified: true,
+    actions: [],
+    autonomousUpdates: false,
+    persistentAcrossResume: false,
+    maxObjectiveChars: 4_000,
+    tokenBudgetControl: false,
+    usageReporting: false,
+    reasonCode:
+      agent.adapterType === "opencode_local"
+        ? "opencode_structured_goals_unavailable"
+        : directAcp
+          ? "direct_adapter_goal_controller_unavailable"
+          : "persistent_session_goal_extension_required",
+    reason,
+  };
+}
+
+export function useRunnerGoalControl(
+  issueId: string | null,
+  agentId: string | null,
+  agent?: Pick<Agent, "adapterType" | "adapterConfig"> | null,
+) {
   const queryClient = useQueryClient();
   const [expanded, setExpanded] = useState(false);
   const [dialog, setDialog] = useState<{
@@ -57,15 +175,22 @@ export function useRunnerGoalControl(issueId: string | null, agentId: string | n
     setDialog(null);
     setActionError(null);
   }, [issueId, agentId]);
+  const unsupportedCapability = staticUnsupportedGoalCapability(agent, agentId);
+  const savedIssue = Boolean(issueId) && !issueId?.startsWith("chat:");
   const key = queryKeys.issues.runnerGoal(issueId ?? "__none__", agentId);
   const query = useQuery({
     queryKey: key,
     queryFn: () => issuesApi.getRunnerGoal(issueId!, agentId),
-    enabled: Boolean(issueId),
+    enabled: savedIssue && Boolean(agentId) && unsupportedCapability === null,
+    staleTime: 30_000,
     refetchOnReconnect: true,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: (state) => state.state.data?.goal != null,
     refetchInterval: (state) => state.state.data?.goal?.status === "active" ? 30_000 : false,
   });
+  const fallbackProjection =
+    savedIssue && unsupportedCapability
+      ? unsupportedGoalProjection(issueId!, agentId, agent?.adapterType ?? null, unsupportedCapability)
+      : undefined;
   const mutation = useMutation({
     mutationFn: (request: RunnerGoalActionRequest) => issuesApi.actOnRunnerGoal(issueId!, request),
     onSuccess: (accepted) => {
@@ -165,6 +290,7 @@ export function useRunnerGoalControl(issueId: string | null, agentId: string | n
 
   return {
     ...query,
+    data: query.data ?? fallbackProjection,
     expanded,
     setExpanded,
     dialog,

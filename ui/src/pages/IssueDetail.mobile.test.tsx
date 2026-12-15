@@ -261,7 +261,8 @@ function installMockFetch() {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const pathname = new URL(rawUrl, "http://localhost").pathname;
+    const parsedUrl = new URL(rawUrl, "http://localhost");
+    const pathname = parsedUrl.pathname;
     const method = (init?.method ?? "GET").toUpperCase();
     const json = (data: unknown) =>
       new Response(JSON.stringify(data), {
@@ -316,7 +317,12 @@ function installMockFetch() {
     }
     if (/^\/api\/issues\/[^/]+$/.test(pathname)) {
       const ref = decodeURIComponent(pathname.slice("/api/issues/".length));
-      return json(testState.issuesByRef[ref] ?? testState.issue ?? BASE_ISSUE);
+      const base = testState.issuesByRef[ref] ?? testState.issue ?? BASE_ISSUE;
+      return json(
+        parsedUrl.searchParams.get("view") === "core"
+          ? base
+          : { ...base, externalChannelBinding: base.externalChannelBinding ?? testState.chatBinding },
+      );
     }
     if (pathname === `/api/issues/${BASE_ISSUE.id}/inbox-archive`) {
       return json({ id: BASE_ISSUE.id, archivedAt: "2026-08-01T11:00:00Z" });

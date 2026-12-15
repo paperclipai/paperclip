@@ -23,6 +23,7 @@ import {
   isArtifactReviewDocumentKey,
   type Issue,
   type IssueDocument,
+  type IssueDocumentSummary,
 } from "@paperclipai/shared";
 import {
   Globe,
@@ -331,8 +332,6 @@ function TaskSidePanelForScope({
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
-  const { data: documentsData } = useIssueDocuments(issue.id);
-  const documents = documentsData ?? EMPTY_ISSUE_DOCUMENTS;
   const { data: planDocument } = useIssuePlanDocument(issue.id);
   const restoredRef = useRef(
     readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled),
@@ -398,6 +397,22 @@ function TaskSidePanelForScope({
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  const needsFullDocumentsFallback =
+    issue.documentSummaries === undefined &&
+    (visible || inline) &&
+    Boolean(
+      launcherOpen ||
+        !controller.activeTabId ||
+        documentDeepLink ||
+        controller.tabs.some((tab) => tab.payload.kind === "issue-document" || tab.payload.kind === "artifacts"),
+    );
+  const { data: documentsData } = useIssueDocuments(issue.id, { enabled: needsFullDocumentsFallback });
+  const documents: readonly IssueDocumentSummary[] =
+    documentsData ?? issue.documentSummaries ?? EMPTY_ISSUE_DOCUMENTS;
+  const fullDocumentByKey = useMemo(
+    () => new Map((documentsData ?? []).map((document) => [document.key, document])),
+    [documentsData],
+  );
   const localOpenedPluginPanels = useRef(new Set<string>());
   const openedPluginPanels = openedPluginPanelKeys ?? localOpenedPluginPanels.current;
   const localDismissedPluginPanels = useRef(new Set<string>());
@@ -942,7 +957,7 @@ function TaskSidePanelForScope({
         revisionId={revisionId}
         documentIssueId={documentIssueId}
         currentIssueId={issue.id}
-        initialDocument={!documentIssueId || documentIssueId === issue.id ? documentByKey.get(documentKey) : undefined}
+        initialDocument={!documentIssueId || documentIssueId === issue.id ? fullDocumentByKey.get(documentKey) : undefined}
       />
     );
     content = showDocumentSourceTask ? (
