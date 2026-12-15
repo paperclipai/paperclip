@@ -76,6 +76,7 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
+import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
@@ -4452,6 +4453,68 @@ export async function ensureAssignmentIssueAccessGrant(
       issueId: grantIssueId,
       ...subject,
       source: "assignment",
+      grantedByUserId: actor.userId ?? null,
+      grantedByAgentId: actor.agentId ?? null,
+    })
+    .returning()
+    .then((rows: Array<typeof issueAccessGrants.$inferSelect>) => rows[0]!);
+  await logActivity(dbOrTx as Db, {
+    companyId: issue.companyId,
+    actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
+    actorId: actor.agentId ?? actor.userId ?? "issue_service",
+    agentId: actor.agentId ?? null,
+    action: "issue_access_grant.created",
+    entityType: "issue_access_grant",
+    entityId: grant.id,
+    details: {
+      issueId: grant.issueId,
+      subjectType: grant.subjectType,
+      subjectId: grant.subjectId,
+      source: grant.source,
+    },
+  });
+  return grant;
+}
+
+async function ensurePreviousResponsibleUserAccessGrant(
+  dbOrTx: any,
+  issue: typeof issues.$inferSelect,
+  previous: Pick<typeof issues.$inferSelect, "responsibleUserId" | "createdByUserId"> | null,
+  actor: { agentId?: string | null; userId?: string | null },
+) {
+  if (
+    issue.visibility !== "private" ||
+    !previous?.responsibleUserId ||
+    previous.responsibleUserId === issue.responsibleUserId ||
+    issue.createdByUserId === previous.responsibleUserId
+  ) {
+    return null;
+  }
+
+  const grantIssueId = issue.id;
+  const subjectId = previous.responsibleUserId;
+  const lockKey = `issue-access-grant:${grantIssueId}:user:${subjectId}`;
+  await dbOrTx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+  const active = await dbOrTx
+    .select({ id: issueAccessGrants.id })
+    .from(issueAccessGrants)
+    .where(and(
+      eq(issueAccessGrants.issueId, grantIssueId),
+      eq(issueAccessGrants.subjectType, "user"),
+      eq(issueAccessGrants.subjectId, subjectId),
+      isNull(issueAccessGrants.revokedAt),
+    ))
+    .limit(1)
+    .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+  if (active) return null;
+
+  const grant = await dbOrTx
+    .insert(issueAccessGrants)
+    .values({
+      issueId: grantIssueId,
+      subjectType: "user",
+      subjectId,
+      source: "explicit",
       grantedByUserId: actor.userId ?? null,
       grantedByAgentId: actor.agentId ?? null,
     })
@@ -12522,6 +12585,8 @@ export function issueService(db: Db) {
         actorRunId?: string | null;
         actorRunStopId?: string | null;
         actorUserId?: string | null;
+        workflowControlledAssignment?: boolean;
+        expectedPersonalProjectResponsibleUserId?: string;
         companyGuard?: string;
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;
@@ -12629,6 +12694,8 @@ export function issueService(db: Db) {
         actorRunId,
         actorRunStopId,
         actorUserId,
+        workflowControlledAssignment,
+        expectedPersonalProjectResponsibleUserId,
         companyGuard,
         workspaceSelectionActor,
         expectedExecutionPolicy,
@@ -13171,6 +13238,49 @@ export function issueService(db: Db) {
           projectGoalId: nextProjectGoalId,
           defaultGoalId: defaultCompanyGoal?.id ?? null,
         });
+        const lockedNextAssigneeAgentId =
+          patch.assigneeAgentId !== undefined
+            ? patch.assigneeAgentId
+            : receiptExisting.assigneeAgentId;
+        const lockedNextAssigneeUserId =
+          patch.assigneeUserId !== undefined
+            ? patch.assigneeUserId
+            : receiptExisting.assigneeUserId;
+        const lockedNextStatus = patch.status ?? receiptExisting.status;
+        const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
+          previousAssigneeAgentId: receiptExisting.assigneeAgentId,
+          previousAssigneeUserId: receiptExisting.assigneeUserId,
+          nextAssigneeAgentId: lockedNextAssigneeAgentId ?? null,
+          nextAssigneeUserId: lockedNextAssigneeUserId ?? null,
+          nextStatus: lockedNextStatus,
+          previousResponsibleUserId: receiptExisting.responsibleUserId,
+          explicitResponsibleUserId: issueData.responsibleUserId,
+          actorUserId,
+          actorAgentId,
+          conversationAgentId: receiptExisting.conversationAgentId,
+          originKind: receiptExisting.originKind,
+          workflowControlledAssignment,
+        });
+        if (claimedResponsibleUserId !== undefined) {
+          patch.responsibleUserId = claimedResponsibleUserId;
+        }
+        if (expectedPersonalProjectResponsibleUserId !== undefined) {
+          const lockedResponsibleUserId =
+            claimedResponsibleUserId !== undefined
+              ? claimedResponsibleUserId
+              : (issueData.responsibleUserId !== undefined
+                  ? issueData.responsibleUserId
+                  : receiptExisting.responsibleUserId);
+          if (
+            receiptExisting.projectId !== null ||
+            (lockedResponsibleUserId !== null &&
+              lockedResponsibleUserId !== expectedPersonalProjectResponsibleUserId)
+          ) {
+            throw conflict(
+              "Task assignment or project changed while resolving personal private project",
+            );
+          }
+        }
         if ((issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId)) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
@@ -13317,6 +13427,10 @@ export function issueService(db: Db) {
           }
         }
         await ensureAssignmentIssueAccessGrant(tx, updated, receiptExisting, {
+          agentId: actorAgentId ?? null,
+          userId: actorUserId ?? null,
+        });
+        await ensurePreviousResponsibleUserAccessGrant(tx, updated, receiptExisting, {
           agentId: actorAgentId ?? null,
           userId: actorUserId ?? null,
         });
@@ -13808,8 +13922,17 @@ export function issueService(db: Db) {
       agentId: string,
       expectedStatuses: string[],
       checkoutRunId: string | null,
-      options: { blockedState?: { lastStatusDecisionId: string; statusVersion: number } } = {},
-    ) => {
+      options: {
+        blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        actorUserId?: string | null;
+      } = {},
+    ): Promise<
+      Awaited<ReturnType<typeof withIssueLabels>>[number] & {
+        checkoutChanges?: {
+          responsibleUserId: { from: string | null; to: string | null };
+        };
+      }
+    > => {
       const issueCompany = await db
         .select({ companyId: issues.companyId })
         .from(issues)
@@ -13888,11 +14011,39 @@ export function issueService(db: Db) {
             eq(issues.executionRunId, checkoutRunId),
           )
         : isNull(issues.executionRunId);
-      const updated = await db.transaction(async tx => {
+      const checkoutResult = await db.transaction(async tx => {
         await assertAgentInteraction(tx as unknown as Db, {
           companyId: issueCompany.companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        const checkoutPrevious = options.actorUserId
+          ? await tx
+              .select({
+                assigneeAgentId: issues.assigneeAgentId,
+                assigneeUserId: issues.assigneeUserId,
+                responsibleUserId: issues.responsibleUserId,
+                createdByUserId: issues.createdByUserId,
+                conversationAgentId: issues.conversationAgentId,
+                originKind: issues.originKind,
+              })
+              .from(issues)
+              .where(eq(issues.id, id))
+              .for("update")
+              .then((rows) => rows[0] ?? null)
+          : null;
+        const claimedResponsibleUserId = checkoutPrevious
+          ? resolveResponsibleUserIdForAssignmentUpdate({
+              previousAssigneeAgentId: checkoutPrevious.assigneeAgentId,
+              previousAssigneeUserId: checkoutPrevious.assigneeUserId,
+              nextAssigneeAgentId: agentId,
+              nextAssigneeUserId: null,
+              nextStatus: "in_progress",
+              previousResponsibleUserId: checkoutPrevious.responsibleUserId,
+              actorUserId: options.actorUserId,
+              conversationAgentId: checkoutPrevious.conversationAgentId,
+              originKind: checkoutPrevious.originKind,
+            })
+          : undefined;
         await notifyStatusCardIssueChange(tx, issueCompany.companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -13900,7 +14051,7 @@ export function issueService(db: Db) {
         await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         await notifyRoutineExecutionStatus(tx, id);
-        return tx
+        const row = await tx
           .update(issues)
           .set({
             assigneeAgentId: agentId,
@@ -13910,6 +14061,7 @@ export function issueService(db: Db) {
             status: "in_progress",
             startedAt: now,
             updatedAt: now,
+            ...(claimedResponsibleUserId !== undefined ? { responsibleUserId: claimedResponsibleUserId } : {}),
             ...(expectedStatuses.includes("blocked") ? {
               unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
               blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
@@ -13931,10 +14083,34 @@ export function issueService(db: Db) {
           )
           .returning()
           .then((rows) => rows[0] ?? null);
+        if (row && claimedResponsibleUserId !== undefined) {
+          await ensurePreviousResponsibleUserAccessGrant(tx, row, checkoutPrevious, {
+            userId: options.actorUserId ?? null,
+          });
+        }
+        const responsibleUserChange =
+          row &&
+          claimedResponsibleUserId !== undefined &&
+          checkoutPrevious != null &&
+          row.responsibleUserId !== checkoutPrevious.responsibleUserId
+            ? {
+                from: checkoutPrevious.responsibleUserId,
+                to: row.responsibleUserId,
+              }
+            : null;
+        return { row, responsibleUserChange };
       });
 
-      if (updated) {
-        const [enriched] = await withIssueLabels(db, [updated]);
+      if (checkoutResult.row) {
+        const [enriched] = await withIssueLabels(db, [checkoutResult.row]);
+        if (checkoutResult.responsibleUserChange) {
+          return {
+            ...enriched,
+            checkoutChanges: {
+              responsibleUserId: checkoutResult.responsibleUserChange,
+            },
+          };
+        }
         return enriched;
       }
 

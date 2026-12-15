@@ -178,6 +178,8 @@ Structured coordination update rules:
 
 For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUID or the agent shortname/urlKey within the same company.
 
+**Responsible user transfer on assignment:** When a human board user assigns an unassigned non-closed task (`assigneeAgentId: null` and `assigneeUserId: null`, status other than `done` or `cancelled`) to an agent, `responsibleUserId` transfers to that acting user so agent runs execute under their credentials and approval authority. `createdByUserId` is unchanged, `changes.responsibleUserId` records the transfer, and on agent-created private tasks the previous responsible user keeps an explicit read grant. Existing `responsibleUserId` is preserved when reassigning an already-assigned task, assigning to a human, updating a closed task without reopening, running agent/system/workflow-controlled assignments, or updating direct agent chats and personal dashboard conversations.
+
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
 
 When submitting a review or approval stage decision (`status: "done"` to approve or `status: "in_progress"` to request changes, with the required `comment`), send `expectedExecutionStageId` (the active `executionState.currentStageId` GUID) and `expectedExecutionStageAttemptId` (`executionState.currentStageAttemptId ?? null`, which rotates whenever a stage enters `pending` or changes active participant). The server verifies the stage fence before writing and re-verifies it under the task row lock inside the transactional update path so the issue update, decision record, and comment commit atomically:
@@ -255,6 +257,8 @@ Headers: X-Paperclip-Run-Id: {runId}
 ```
 
 Atomically claims the task and transitions to `in_progress`. Returns `409 Conflict` if another agent owns it. **Never retry a 409.**
+
+When a human board user checks out an unassigned task for an agent, `responsibleUserId` transfers to the acting user under the same rules as `PATCH /api/issues/{issueId}` (preserving `createdByUserId`, recording the old and new `responsibleUserId` in `issue.checked_out` activity details, and keeping explicit read access for the previous responsible user on agent-created private tasks). Agent checkouts and checkouts of already-assigned tasks keep the existing `responsibleUserId`.
 
 Idempotent if you already own the task.
 

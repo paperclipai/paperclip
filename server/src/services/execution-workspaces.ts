@@ -5808,6 +5808,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               ...transition.patch,
               actorAgentId: input.actor.agentId ?? null,
               actorUserId: input.actor.actorType === "user" ? input.actor.actorId : null,
+              ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
             },
             tx,
           );
