@@ -23362,6 +23362,7 @@ describe("runnerd provider runtime wiring", () => {
             "pending-command": "plugin_checkpoint_recovery_unproven: journal_not_settled",
             "missing-terminal": "plugin_checkpoint_recovery_unproven: journal_not_settled",
             "ambiguous": "plugin_checkpoint_recovery_unproven: quarantine_ambiguous",
+            "wrong-identity": "Plugin Runner checkpoint identity mismatch",
             "not-suspended": "plugin_checkpoint_recovery_unproven: checkpoint_not_settled",
             "pending-outbox": "plugin_checkpoint_recovery_unproven: checkpoint_not_settled",
           }[mode as string] ?? "");

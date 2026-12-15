@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+import { inspectPluginRunnerCheckpointSettlement, isPluginRunnerCheckpointSettled, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 
 const identity = { runId: "previous-run", normalizedSessionId: "session", runnerInstanceId: "runner",
   environmentLeaseId: "previous-lease", turnId: "previous-turn", itemId: "previous-item" };
@@ -41,6 +41,7 @@ describe("plugin Runner suspension checkpoint recovery", () => {
   it.each(Object.keys(identity))("refuses another %s in the retained Runner", field => {
     const { control, runnerState } = fixture();
     runnerState[field] = "different";
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("identity_mismatch");
     expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
   });
 
@@ -55,6 +56,7 @@ describe("plugin Runner suspension checkpoint recovery", () => {
   ] as const)("refuses %s", (_label, patch) => {
     const { control, runnerState } = fixture();
     Object.assign(runnerState, patch);
+    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("not_settled");
     expect(isPluginRunnerCheckpointSettled(control, identity, runnerState)).toBe(false);
   });
 
