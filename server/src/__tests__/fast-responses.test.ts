@@ -183,6 +183,28 @@ async function fixture() {
   };
 }
 describe("fast response accepted turns", () => {
+  it("keeps the provider charge but creates no chat comment when an acknowledgment is unnecessary", async () => {
+    const f = await fixture();
+    const request = await f.enqueue();
+    f.provider.mockResolvedValueOnce({
+      receipt: outcome.receipt,
+      suppressed: true,
+      errorCode: "ack_not_needed",
+    });
+    expect(await f.service.process(request)).toMatchObject({
+      status: "unavailable", reason: "ack_not_needed",
+    });
+    const [stored] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id));
+    expect(stored).toMatchObject({
+      status: "skipped", publicationStatus: "suppressed", commentId: null, errorCode: "ack_not_needed",
+    });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+    expect(comments.map(comment => comment.id)).toEqual([f.comment.id]);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.companyId, f.companyId));
+    expect(event.id).toBe(stored.costEventId);
+    const [reservation] = await db.select().from(budgetReservations).where(eq(budgetReservations.fastResponseRequestId, request.id));
+    expect(reservation.state).toBe("settled");
+  });
   it("returns acknowledgement text and a committed charge before slow budget stop delivery", async () => {
     const f = await fixture();
     await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "company", scopeId: f.companyId,

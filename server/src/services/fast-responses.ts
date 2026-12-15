@@ -926,7 +926,7 @@ export function fastResponseService(
         await tx
           .update(fastResponseRequests)
           .set({
-            status: outcome.text ? "succeeded" : "failed",
+            status: outcome.text ? "succeeded" : outcome.suppressed ? "skipped" : "failed",
             errorCode: outcome.errorCode ?? null,
             costEventId: null,
             providerRequestId:
@@ -1051,7 +1051,7 @@ export function fastResponseService(
               ? "succeeded"
               : receipt.costStatus === "unpriced"
                 ? "unknown"
-                : "failed",
+                : outcome.suppressed ? "skipped" : "failed",
             errorCode: outcome.errorCode ?? null,
             costEventId: event.id,
             providerRequestId: receipt.providerRequestId ?? current.providerRequestId,
@@ -1545,7 +1545,7 @@ export function fastResponseService(
           usage: outcome.receipt,
         }
       : {
-          status: "failed",
+          status: outcome.suppressed ? "unavailable" : "failed",
           reason: outcome.errorCode ?? "provider_failed",
           invocationId: request.id,
         };
