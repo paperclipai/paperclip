@@ -509,4 +509,56 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     expect(text).toContain("Tracker 19");
     expect(text).toContain("5 requirements");
   });
+
+  it("surfaces putResponsibilityPermissions errors inside the Access & permissions dialog", async () => {
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableRecords: true,
+      enableResponsibilities: true,
+    });
+    mockCoordinationApi.getResponsibilityOverview.mockResolvedValue(buildOverviewFixture());
+    mockCoordinationApi.putResponsibilityPermissions.mockRejectedValue(
+      new Error("Only the responsibility owner can change sharing mode"),
+    );
+
+    await renderResponsibilityPage();
+
+    const optionsBtn = container.querySelector(
+      'button[aria-label="Responsibility options"]',
+    ) as HTMLButtonElement | null;
+    expect(optionsBtn).not.toBeNull();
+    await act(async () => {
+      optionsBtn!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      optionsBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const accessMenuItem = Array.from(document.querySelectorAll('[role="menuitem"]')).find((el) =>
+      el.textContent?.includes("Access & permissions"),
+    ) as HTMLElement | undefined;
+    expect(accessMenuItem).toBeDefined();
+    await act(async () => {
+      accessMenuItem!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const restrictedBtn = Array.from(document.querySelectorAll("button")).find(
+      (btn) =>
+        btn.textContent?.includes("Restricted") &&
+        btn.textContent?.includes("Only the responsibility owner"),
+    );
+    expect(restrictedBtn).toBeDefined();
+    await act(async () => {
+      restrictedBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    const alertEl = document.querySelector('[role="alert"]');
+    expect(alertEl?.textContent).toContain("Only the responsibility owner can change sharing mode");
+  });
 });

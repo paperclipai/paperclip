@@ -26,11 +26,18 @@ import type {
   IssueStatus,
   WorkFrontierItem,
 } from "@paperclipai/shared";
-import { badRequest, notFound } from "../../errors.js";
+import { notFound } from "../../errors.js";
+import { issueReadSqlCondition } from "../authorization.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
-import { assertDatabasePermission, type DbOrTx, type RecordServiceActor } from "../records/common.js";
+import {
+  assertDatabasePermission,
+  toAuthorizationActorForRecords,
+  type DbOrTx,
+  type RecordServiceActor,
+} from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
+import { assertBatchKeysAcyclic } from "./index.js";
 import {
   assertCoordinatedTaskItemAuthorizedInTx,
   assertResponsibilityCoordinationAccessInTx,
@@ -238,6 +245,10 @@ export async function inspectWorkFrontier(
       downstreamByRrId.set(edge.upstreamId, downs);
     }
 
+    const issueReadCond = actor
+      ? await issueReadSqlCondition(tx as unknown as Db, toAuthorizationActorForRecords(actor, companyId))
+      : null;
+
     // Load issue_requirement_links
     const issueReqRows =
       rrIds.length > 0
@@ -250,26 +261,35 @@ export async function inspectWorkFrontier(
             })
             .from(issueRequirementLinks)
             .innerJoin(issues, eq(issues.id, issueRequirementLinks.issueId))
-            .where(
-              and(
-                eq(issueRequirementLinks.companyId, companyId),
-                inArray(issueRequirementLinks.recordRequirementId, rrIds),
-              ),
-            )
+            .where(and(eq(issueRequirementLinks.companyId, companyId), inArray(issueRequirementLinks.recordRequirementId, rrIds)))
         : [];
+    const readableLinkedIssueIds =
+      issueReadCond && issueReqRows.length > 0
+        ? new Set(
+            (
+              await tx
+                .select({ id: issues.id })
+                .from(issues)
+                .where(
+                  and(
+                    eq(issues.companyId, companyId),
+                    inArray(issues.id, [...new Set(issueReqRows.map((r) => r.issueId))]),
+                    issueReadCond,
+                  ),
+                )
+            ).map((r) => r.id),
+          )
+        : null;
 
     const openFulfillsByRrId = new Map<string, string[]>();
     const blockedTasksByRrId = new Map<string, string[]>();
     for (const row of issueReqRows) {
-      const isOpen = !TERMINAL_ISSUE_STATUSES.includes(
-        row.status as (typeof TERMINAL_ISSUE_STATUSES)[number],
-      );
-      if (!isOpen) continue;
+      if (TERMINAL_ISSUE_STATUSES.includes(row.status as (typeof TERMINAL_ISSUE_STATUSES)[number])) continue;
       if (row.role === "fulfills") {
         const list = openFulfillsByRrId.get(row.recordRequirementId) ?? [];
         list.push(row.issueId);
         openFulfillsByRrId.set(row.recordRequirementId, list);
-      } else if (row.role === "blocked_by") {
+      } else if (row.role === "blocked_by" && (!readableLinkedIssueIds || readableLinkedIssueIds.has(row.issueId))) {
         const list = blockedTasksByRrId.get(row.recordRequirementId) ?? [];
         list.push(row.issueId);
         blockedTasksByRrId.set(row.recordRequirementId, list);
@@ -457,6 +477,7 @@ export async function inspectWorkFrontier(
             inArray(issues.id, [...candidateIssueIds]),
             notInArray(issues.status, [...TERMINAL_ISSUE_STATUSES]),
             isNull(issues.conversationAgentId),
+            ...(issueReadCond ? [issueReadCond] : []),
           ),
         )
         .orderBy(desc(issues.updatedAt))
@@ -474,15 +495,11 @@ export async function inspectWorkFrontier(
             })
             .from(recordIssueLinks)
             .innerJoin(records, eq(records.id, recordIssueLinks.recordId))
-            .where(
-              and(
-                eq(recordIssueLinks.companyId, companyId),
-                inArray(recordIssueLinks.issueId, openIds),
-              ),
-            ),
+            .where(and(eq(recordIssueLinks.companyId, companyId), inArray(recordIssueLinks.issueId, openIds))),
           tx
             .select({
               issueId: issueRelations.relatedIssueId,
+              blockerId: issues.id,
               blockerIdentifier: issues.identifier,
               blockerTitle: issues.title,
               blockerStatus: issues.status,
@@ -505,10 +522,7 @@ export async function inspectWorkFrontier(
               outcome: recordRequirements.cachedOutcome,
             })
             .from(issueRequirementLinks)
-            .innerJoin(
-              recordRequirements,
-              eq(recordRequirements.id, issueRequirementLinks.recordRequirementId),
-            )
+            .innerJoin(recordRequirements, eq(recordRequirements.id, issueRequirementLinks.recordRequirementId))
             .innerJoin(requirements, eq(requirements.id, recordRequirements.requirementId))
             .innerJoin(records, eq(records.id, recordRequirements.recordId))
             .where(
@@ -520,15 +534,27 @@ export async function inspectWorkFrontier(
             ),
         ]);
 
-        const readableTaskDbIds = await filterReadableDatabaseIdsInTx(
-          tx,
-          companyId,
-          [
-            ...linkedRecRows.map((r) => r.databaseId),
-            ...reqBlockerRows.map((r) => r.databaseId),
-          ],
-          actor,
-        );
+        const [readableTaskDbIds, readableBlockerRows] = await Promise.all([
+          filterReadableDatabaseIdsInTx(
+            tx,
+            companyId,
+            [...linkedRecRows.map((r) => r.databaseId), ...reqBlockerRows.map((r) => r.databaseId)],
+            actor,
+          ),
+          issueReadCond && issueBlockerRows.length > 0
+            ? tx
+                .select({ id: issues.id })
+                .from(issues)
+                .where(
+                  and(
+                    eq(issues.companyId, companyId),
+                    inArray(issues.id, [...new Set(issueBlockerRows.map((b) => b.blockerId))]),
+                    issueReadCond,
+                  ),
+                )
+            : Promise.resolve(null),
+        ]);
+        const readableBlockerIds = readableBlockerRows ? new Set(readableBlockerRows.map((r) => r.id)) : null;
 
         const recsByIssue = new Map<string, Array<{ id: string; title: string }>>();
         for (const r of linkedRecRows) {
@@ -542,7 +568,11 @@ export async function inspectWorkFrontier(
         for (const b of issueBlockerRows) {
           if (b.blockerStatus !== "done") {
             const list = waitingByIssue.get(b.issueId) ?? [];
-            list.push(`Waiting on ${b.blockerIdentifier ?? b.blockerTitle}`);
+            const label =
+              !readableBlockerIds || readableBlockerIds.has(b.blockerId)
+                ? `Waiting on ${b.blockerIdentifier ?? b.blockerTitle}`
+                : "Waiting on prerequisite task";
+            list.push(label);
             waitingByIssue.set(b.issueId, list);
           }
         }
@@ -632,58 +662,12 @@ export async function inspectWorkFrontier(
   });
 }
 
-function assertBatchKeysAcyclic(items: CreateCoordinatedTasksInput["tasks"]): void {
-  const keyToDeps = new Map<string, string[]>();
-  for (const item of items) {
-    if (!item.key) continue;
-    if (keyToDeps.has(item.key)) {
-      throw badRequest(`Duplicate task key '${item.key}' in batch`, {
-        code: "duplicate_task_key",
-      });
-    }
-    keyToDeps.set(item.key, item.blockedByKeys ?? []);
-  }
-
-  for (const item of items) {
-    for (const depKey of item.blockedByKeys ?? []) {
-      if (!keyToDeps.has(depKey)) {
-        throw badRequest(`Unknown blockedByKeys reference '${depKey}'`, {
-          code: "unknown_blocked_by_key",
-        });
-      }
-    }
-  }
-
-  // DFS cycle check across batch keys
-  const state = new Map<string, "visiting" | "done">();
-  const visit = (key: string) => {
-    const cur = state.get(key);
-    if (cur === "done") return;
-    if (cur === "visiting") {
-      throw badRequest(`Dependency cycle detected in batch task keys involving '${key}'`, {
-        code: "dependency_cycle_detected",
-      });
-    }
-    state.set(key, "visiting");
-    for (const dep of keyToDeps.get(key) ?? []) {
-      visit(dep);
-    }
-    state.set(key, "done");
-  };
-
-  for (const key of keyToDeps.keys()) {
-    visit(key);
-  }
-}
-
 export async function createCoordinatedTasks(
   db: Db,
   companyId: string,
   input: CreateCoordinatedTasksInput,
   actor?: RecordServiceActor,
-  deps?: {
-    heartbeat?: IssueAssignmentWakeupDeps;
-  },
+  deps?: { heartbeat?: IssueAssignmentWakeupDeps },
 ): Promise<CreateCoordinatedTasksResponse> {
   assertBatchKeysAcyclic(input.tasks);
   const issuesSvc = issueService(db);
@@ -695,11 +679,7 @@ export async function createCoordinatedTasks(
         ? t.fulfillsRecordRequirementIds
         : [],
     );
-    await lockRecordRequirementsForDedupInTx(
-      tx as unknown as DbOrTx,
-      companyId,
-      allDedupRequirementIds,
-    );
+    await lockRecordRequirementsForDedupInTx(tx as unknown as DbOrTx, companyId, allDedupRequirementIds);
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
@@ -718,14 +698,7 @@ export async function createCoordinatedTasks(
         dbCache,
       });
 
-      // Lifecycle-aware open-fulfillment deduplication:
-      // Reuse an existing OPEN task fulfilling the same requirement(s),
-      // while allowing fresh tasks when prior fulfilling tasks are done/cancelled (rework loop!).
-      if (
-        item.dedupeOnOpenFulfillment !== false &&
-        item.fulfillsRecordRequirementIds &&
-        item.fulfillsRecordRequirementIds.length > 0
-      ) {
+      if (item.dedupeOnOpenFulfillment !== false && item.fulfillsRecordRequirementIds?.length) {
         const targetFulfills = [...new Set(item.fulfillsRecordRequirementIds)];
         const existingLinks = await tx
           .select({
@@ -779,18 +752,33 @@ export async function createCoordinatedTasks(
           targetFulfills.every((id) => entry.rrIds.has(id)),
         );
         if (matchedOpen) {
-          if (item.key) {
-            keyToIssueId.set(item.key, matchedOpen.issue.id);
-          }
+          if (item.key) keyToIssueId.set(item.key, matchedOpen.issue.id);
+          const canReadMatched = actor
+            ? Boolean(
+                (
+                  await tx
+                    .select({ id: issues.id })
+                    .from(issues)
+                    .where(
+                      and(
+                        eq(issues.companyId, companyId),
+                        eq(issues.id, matchedOpen.issue.id),
+                        await issueReadSqlCondition(tx, toAuthorizationActorForRecords(actor, companyId)),
+                      ),
+                    )
+                    .limit(1)
+                )[0],
+              )
+            : true;
           const readiness = await issuesSvc.getDependencyReadiness(matchedOpen.issue.id, tx);
           results.push({
             result: {
               key: item.key ?? null,
               issueId: matchedOpen.issue.id,
-              identifier: matchedOpen.issue.identifier,
-              title: matchedOpen.issue.title,
+              identifier: canReadMatched ? matchedOpen.issue.identifier : null,
+              title: canReadMatched ? matchedOpen.issue.title : "Existing task",
               status: matchedOpen.issue.status as IssueStatus,
-              assigneeAgentId: matchedOpen.issue.assigneeAgentId,
+              assigneeAgentId: canReadMatched ? matchedOpen.issue.assigneeAgentId : null,
               deduplicated: true,
               isWaitingOnPrerequisites: !readiness.isDependencyReady,
             },

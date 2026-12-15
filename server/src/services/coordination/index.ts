@@ -6,7 +6,8 @@ import {
   type RecordColumnRow,
   type RecordDatabaseRow,
 } from "@paperclipai/db";
-import type { CanonicalRecordView } from "@paperclipai/shared";
+import type { CanonicalRecordView, CreateCoordinatedTasksInput } from "@paperclipai/shared";
+import { badRequest } from "../../errors.js";
 import type { IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
 import type { DbOrTx } from "../records/common.js";
@@ -282,4 +283,38 @@ export async function runRecordWriteWithCoordinationFlush<T>(
     newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
   });
   return result;
+}
+
+export function assertBatchKeysAcyclic(items: CreateCoordinatedTasksInput["tasks"]): void {
+  const keyToDeps = new Map<string, string[]>();
+  for (const item of items) {
+    if (!item.key) continue;
+    if (keyToDeps.has(item.key)) {
+      throw badRequest(`Duplicate task key '${item.key}' in batch`, { code: "duplicate_task_key" });
+    }
+    keyToDeps.set(item.key, item.blockedByKeys ?? []);
+  }
+  for (const item of items) {
+    for (const depKey of item.blockedByKeys ?? []) {
+      if (!keyToDeps.has(depKey)) {
+        throw badRequest(`Unknown blockedByKeys reference '${depKey}'`, {
+          code: "unknown_blocked_by_key",
+        });
+      }
+    }
+  }
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (key: string) => {
+    const cur = state.get(key);
+    if (cur === "done") return;
+    if (cur === "visiting") {
+      throw badRequest(`Dependency cycle detected in batch task keys involving '${key}'`, {
+        code: "dependency_cycle_detected",
+      });
+    }
+    state.set(key, "visiting");
+    for (const dep of keyToDeps.get(key) ?? []) visit(dep);
+    state.set(key, "done");
+  };
+  for (const key of keyToDeps.keys()) visit(key);
 }

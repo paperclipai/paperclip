@@ -28,6 +28,7 @@ import { approvalService } from "../services/approvals.js";
 import {
   coordinationDeadlinesService,
   readIdleCoordinationSchedule,
+  reconcileDependentsForEntityInTx,
 } from "../services/coordination/index.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
@@ -2407,5 +2408,335 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       },
     );
     expect(sleepWithoutOwner.backgroundWork).toBe("present");
+  });
+
+  it("enforces private task filtering on frontier, requirement owner permissions, diamond fixed-point reconciliation, and review trigger retry resilience", async () => {
+    const app = createTestApp();
+    const memberUserId = `user-member-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: memberUserId,
+      name: "Team Member",
+      email: `${memberUserId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: memberUserId,
+      membershipRole: "member",
+      status: "active",
+    });
+
+    const openDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Deliverables",
+        singularName: "Deliverable",
+        path: "marketing/deliverables-r15",
+        accessMode: "company_open",
+        columns: [{ key: "stage", name: "Stage", kind: "text" }],
+      })
+      .expect(201);
+    const openDbId = openDbRes.body.id as string;
+
+    const recRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${openDbId}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Launch Asset", properties: { stage: "draft" } })
+      .expect(201);
+    const recId = recRes.body.id as string;
+
+    // 1. Shared-watcher diamond A -> B where B is inserted before A, plus PATCH /requirements/:id transitive refresh
+    const watchedTask = await issueService(db).create(companyId, {
+      title: "Shared upstream task",
+      status: "todo",
+      priority: "medium",
+      createdByUserId: ownerUserId,
+    });
+    const reqB = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerDatabaseId: openDbId,
+        key: "diamond_b",
+        title: "Diamond B",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "task", issueId: watchedTask.id },
+      })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ items: [{ requirementId: reqB.body.requirement.id, position: 0 }] })
+      .expect(200);
+
+    const reqA = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerDatabaseId: openDbId,
+        key: "diamond_a",
+        title: "Diamond A",
+        kind: "state",
+        strength: "required",
+        predicate: { kind: "task", issueId: watchedTask.id },
+      })
+      .expect(201);
+    const attachBoth = await request(app)
+      .put(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        items: [
+          { requirementId: reqB.body.requirement.id, position: 0 },
+          { requirementId: reqA.body.requirement.id, position: 1 },
+        ],
+      })
+      .expect(200);
+    const rrBId = attachBoth.body.requirements.find(
+      (r: { requirementId: string }) => r.requirementId === reqB.body.requirement.id,
+    ).id as string;
+    const rrAId = attachBoth.body.requirements.find(
+      (r: { requirementId: string }) => r.requirementId === reqA.body.requirement.id,
+    ).id as string;
+
+    // Make B watch BOTH watchedTask AND rrA
+    await request(app)
+      .patch(`/api/companies/${companyId}/requirements/${reqB.body.requirement.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        predicate: {
+          kind: "all",
+          predicates: [
+            { kind: "task", issueId: watchedTask.id },
+            { kind: "requirement", recordRequirementId: rrAId },
+          ],
+        },
+      })
+      .expect(200);
+
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, watchedTask.id));
+    const diamondRecon = await reconcileDependentsForEntityInTx({
+      tx: db,
+      companyId,
+      issueId: watchedTask.id,
+    });
+    expect(diamondRecon.newlySatisfiedRecordRequirementIds).toEqual(
+      expect.arrayContaining([rrAId, rrBId]),
+    );
+
+    // Editing reqA via PATCH /requirements/:id flips rrA -> unmet and transitively flips rrB -> unmet!
+    await request(app)
+      .patch(`/api/companies/${companyId}/requirements/${reqA.body.requirement.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        predicate: { kind: "record", recordId: "self", cel: "r.props.stage == 'published'" },
+      })
+      .expect(200);
+    const afterPatchUnmet = await request(app)
+      .get(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(
+      afterPatchUnmet.body.requirements.find((r: { id: string }) => r.id === rrBId)?.outcome,
+    ).toBe("unmet");
+
+    // 2. Private task filtering on inspectWorkFrontier
+    const privateBlocker = await issueService(db).create(companyId, {
+      title: "Confidential Board Legal Check",
+      visibility: "private",
+      responsibleUserId: ownerUserId,
+      trustExplicitResponsibleUserId: true,
+      status: "todo",
+      priority: "high",
+      createdByUserId: ownerUserId,
+    });
+    await request(app)
+      .post(`/api/companies/${companyId}/coordination/tasks`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        tasks: [
+          {
+            title: "Public Launch Task",
+            blockedByIssueIds: [privateBlocker.id],
+            records: [{ recordId: recId, relationship: "work" }],
+          },
+        ],
+      })
+      .expect(201);
+    // Also link the private task directly to recId
+    const { recordIssueLinks: recIssueLinksTable } = await import("@paperclipai/db");
+    await db.insert(recIssueLinksTable).values({
+      companyId,
+      recordId: recId,
+      issueId: privateBlocker.id,
+      relationship: "work",
+      createdByUserId: ownerUserId,
+    });
+
+    const memberFrontier = await request(app)
+      .get(`/api/companies/${companyId}/coordination/frontier?recordId=${recId}`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    const visibleTitles = [
+      ...memberFrontier.body.activeWork.map((t: { title: string }) => t.title),
+      ...memberFrontier.body.blockedWork.map((t: { title: string }) => t.title),
+    ];
+    expect(visibleTitles).toContain("Public Launch Task");
+    expect(visibleTitles).not.toContain("Confidential Board Legal Check");
+    const publicTaskSummary = memberFrontier.body.blockedWork.find(
+      (t: { title: string }) => t.title === "Public Launch Task",
+    );
+    expect(publicTaskSummary?.waitingReasons).toEqual(["Waiting on prerequisite task"]);
+
+    // 3. Requirement owner permissions on attach & redaction on list
+    const restrictedResp = await request(app)
+      .post(`/api/companies/${companyId}/responsibilities`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Secret Executive Playbook", status: "active" })
+      .expect(201);
+    const restrictedRespId = restrictedResp.body.id as string;
+    await request(app)
+      .put(`/api/responsibilities/${restrictedRespId}/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ accessMode: "restricted", permissions: [] })
+      .expect(200);
+
+    const secretReq = await request(app)
+      .post(`/api/companies/${companyId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        scope: "reusable",
+        ownerResponsibilityId: restrictedRespId,
+        key: "exec_signoff_r15",
+        title: "Executive Sign-off",
+        description: "Confidential M&A guidance",
+        kind: "quality",
+        strength: "required",
+        reviewConfig: { reviewerKind: "human", invalidateOnChange: { body: true } },
+      })
+      .expect(201);
+    const secretReqId = secretReq.body.requirement.id as string;
+
+    // Member cannot attach hidden restricted requirement to open record
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .send({ items: [{ requirementId: secretReqId }] })
+      .expect(403);
+
+    // Owner attaches it; member listing record requirements gets redacted owner & description
+    await request(app)
+      .put(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ items: [{ requirementId: secretReqId }] })
+      .expect(200);
+    const memberListedReqs = await request(app)
+      .get(`/api/companies/${companyId}/records/${recId}/requirements`)
+      .set("x-test-user-id", memberUserId)
+      .expect(200);
+    const hydratedSecret = memberListedReqs.body.requirements.find(
+      (r: { requirementId: string }) => r.requirementId === secretReqId,
+    );
+    expect(hydratedSecret.requirement.ownerResponsibilityId).toBeNull();
+    expect(hydratedSecret.requirement.ownerResponsibilityTitle).toBeNull();
+    expect(hydratedSecret.requirement.description).toBeNull();
+    expect(hydratedSecret.requirement.humanRuleSummary).toBe("Restricted requirement");
+
+    // 4. Runtime-throwing review_event filterCel safety + failed batch retry with fresh idempotencyKey
+    const [reviewRoutine] = await db
+      .insert(routines)
+      .values({
+        companyId,
+        title: "Notify review queue",
+        description: "Handle review events",
+        assigneeAgentId: reviewerAgentId,
+        status: "active",
+        priority: "medium",
+        createdByUserId: ownerUserId,
+        responsibleUserId: ownerUserId,
+      })
+      .returning();
+
+    await request(app)
+      .post(`/api/routines/${reviewRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "review_event",
+        watchDatabaseId: openDbId,
+        eventTypes: ["pending_review"],
+        filterCel: "1 / 0 == 1",
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+    const validTriggerRes = await request(app)
+      .post(`/api/routines/${reviewRoutine!.id}/event-triggers`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        kind: "review_event",
+        label: "Valid review trigger",
+        watchDatabaseId: openDbId,
+        eventTypes: ["pending_review"],
+        filterCel: "r.props.stage == 'draft'",
+        batchWindowSeconds: 0,
+      })
+      .expect(201);
+    const validTriggerId = validTriggerRes.body.trigger.id as string;
+
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${recId}/reviews/request`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ requirementKeys: ["exec_signoff_r15"], note: "Ready for board sign-off" })
+      .expect(200);
+
+    const seenIdempotencyKeys: string[] = [];
+    let shouldFailFirstDispatch = true;
+    const retryDeadlines = coordinationDeadlinesService(db, {
+      checkIssueReady: async (id) => (await issueService(db).getDependencyReadiness(id)).isDependencyReady,
+      dispatchRoutineBatch: async ({ idempotencyKey, payload }) => {
+        seenIdempotencyKeys.push(idempotencyKey);
+        if (shouldFailFirstDispatch) {
+          shouldFailFirstDispatch = false;
+          throw new Error("Routine event-trigger batch run failed");
+        }
+        const ev0 = (payload.events as Array<Record<string, unknown>>)[0];
+        expect(ev0?._retry).toBeUndefined();
+        expect(ev0?._seq).toBeUndefined();
+      },
+    });
+
+    const firstTick = await retryDeadlines.tickDeadlines(new Date(Date.now() + 1_000));
+    expect(firstTick.flushedTriggers).toBe(0);
+    expect(seenIdempotencyKeys).toHaveLength(1);
+    // Buffer retained with future retry backoff deadline on validTriggerId
+    const { routineEventTriggers: triggersTable, routineTriggerEventBuffer: bufferTable } =
+      await import("@paperclipai/db");
+    const [afterFailTrigger] = await db
+      .select()
+      .from(triggersTable)
+      .where(eq(triggersTable.id, validTriggerId));
+    expect(afterFailTrigger?.nextFlushAt).not.toBeNull();
+
+    const secondTick = await retryDeadlines.tickDeadlines(
+      new Date((afterFailTrigger!.nextFlushAt?.getTime() ?? Date.now()) + 1_000),
+    );
+    expect(secondTick.flushedTriggers).toBe(1);
+    expect(seenIdempotencyKeys).toHaveLength(2);
+    expect(seenIdempotencyKeys[1]).not.toBe(seenIdempotencyKeys[0]);
+    const [afterRetryTrigger] = await db
+      .select()
+      .from(triggersTable)
+      .where(eq(triggersTable.id, validTriggerId));
+    expect(afterRetryTrigger?.nextFlushAt).toBeNull();
+    const remainingBuffered = await db
+      .select()
+      .from(bufferTable)
+      .where(eq(bufferTable.triggerId, validTriggerId));
+    expect(remainingBuffered).toHaveLength(0);
   });
 });

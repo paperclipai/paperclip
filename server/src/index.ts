@@ -2108,11 +2108,14 @@ async function startServerWithDatabaseTeardown(
         checkIssueReady: async (issueId) =>
           (await coordIssues.getDependencyReadiness(issueId)).isDependencyReady,
         dispatchRoutineBatch: async ({ routineId, payload, idempotencyKey }) => {
-          await routines.runRoutine(routineId, {
+          const run = await routines.runRoutine(routineId, {
             source: "api",
             payload,
             idempotencyKey,
           });
+          if (run.status === "failed") {
+            throw new Error(run.failureReason ?? "Routine event-trigger batch run failed");
+          }
         },
       });
       const scheduled = registerScheduledWork(deliveryWork, {

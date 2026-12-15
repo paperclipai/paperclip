@@ -369,6 +369,7 @@ export async function requestRecordReview(
       companyId,
       pairs: updatedPairs,
       liveRefresh: false,
+      actor,
     });
   });
 
@@ -495,6 +496,7 @@ export async function decideRecordReview(
         companyId,
         pairs: [{ rr, req }],
         liveRefresh: false,
+        actor,
       });
       return hydrated[0]!;
     }
@@ -619,6 +621,7 @@ export async function decideRecordReview(
       companyId,
       pairs: [{ rr: refreshed.updatedRow, req }],
       liveRefresh: false,
+      actor,
     });
     return hydrated[0]!;
   });

@@ -813,7 +813,13 @@ export function ResponsibilityCoordinationView({
             </ResizableSlideOverDrawer>
 
             {/* Access & permissions modal (from kebab menu) */}
-            <Dialog open={accessDialogOpen} onOpenChange={setAccessDialogOpen}>
+            <Dialog
+              open={accessDialogOpen}
+              onOpenChange={(open) => {
+                setAccessDialogOpen(open);
+                if (!open) updateAccessModeMutation.reset();
+              }}
+            >
               <DialogContent className="sm:max-w-md">
                 <DialogHeader>
                   <DialogTitle>Access &amp; permissions</DialogTitle>
@@ -823,6 +829,16 @@ export function ResponsibilityCoordinationView({
                     and agents.
                   </DialogDescription>
                 </DialogHeader>
+                {updateAccessModeMutation.error ? (
+                  <p
+                    role="alert"
+                    className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  >
+                    {updateAccessModeMutation.error instanceof Error
+                      ? updateAccessModeMutation.error.message
+                      : "Failed to update access settings. Please try again."}
+                  </p>
+                ) : null}
                 <div className="flex flex-col gap-2 py-2">
                   {(["company_open", "restricted"] as const).map((mode) => (
                     <button
@@ -866,7 +882,13 @@ export function ResponsibilityCoordinationView({
             </Dialog>
 
             {/* Delete confirmation dialog */}
-            <AlertDialog open={confirmDeleteOpen} onOpenChange={setConfirmDeleteOpen}>
+            <AlertDialog
+              open={confirmDeleteOpen}
+              onOpenChange={(open) => {
+                setConfirmDeleteOpen(open);
+                if (!open) deleteResponsibilityMutation.reset();
+              }}
+            >
               <AlertDialogContent>
                 <AlertDialogHeader>
                   <AlertDialogTitle>Delete {responsibility.title}?</AlertDialogTitle>
@@ -875,6 +897,16 @@ export function ResponsibilityCoordinationView({
                     your company.
                   </AlertDialogDescription>
                 </AlertDialogHeader>
+                {deleteResponsibilityMutation.error ? (
+                  <p
+                    role="alert"
+                    className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                  >
+                    {deleteResponsibilityMutation.error instanceof Error
+                      ? deleteResponsibilityMutation.error.message
+                      : "Failed to delete responsibility. Please try again."}
+                  </p>
+                ) : null}
                 <AlertDialogFooter className="items-center sm:justify-between">
                   <AlertDialogCancel>Keep it</AlertDialogCancel>
                   <Button

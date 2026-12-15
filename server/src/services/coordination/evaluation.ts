@@ -342,6 +342,7 @@ export async function evaluateRecordRequirementLiveInTx(params: {
           .select({
             rr: recordRequirements,
             reqTitle: requirements.title,
+            reqArchivedAt: requirements.archivedAt,
             recordDatabaseId: records.databaseId,
             ownerResponsibilityId: requirements.ownerResponsibilityId,
           })
@@ -376,6 +377,13 @@ export async function evaluateRecordRequirementLiveInTx(params: {
           if (respRow?.accessMode === "restricted") {
             throw new Error("Referenced requirement is outside this database's read scope.");
           }
+        }
+        if (found.reqArchivedAt !== null) {
+          return {
+            outcome: "not_applicable",
+            resolvedAt: found.reqArchivedAt,
+            title: found.reqTitle,
+          };
         }
         return {
           outcome: found.rr.cachedOutcome,
@@ -636,12 +644,11 @@ export async function reconcileDependentsForEntityInTx(params: {
   issueId?: string;
   recordRequirementId?: string;
   recordRequirementIds?: readonly string[];
+  directDependentIds?: readonly string[];
   now?: Date;
 }): Promise<{ newlySatisfiedRecordRequirementIds: string[] }> {
   const { tx, companyId } = params;
   const now = params.now ?? new Date();
-  const visited = new Set<string>();
-  const newlySatisfied = new Set<string>();
 
   const targetRecordIds = new Set<string>();
   if (params.recordId) targetRecordIds.add(params.recordId);
@@ -711,23 +718,45 @@ export async function reconcileDependentsForEntityInTx(params: {
       inArray(coordinationDependencyEdges.watchRecordRequirementId, [...targetRrIds]),
     );
   }
-  if (seedClauses.length === 0) {
+
+  const pending = new Set<string>(params.directDependentIds ?? []);
+  if (seedClauses.length > 0) {
+    const frontierEdges = await tx
+      .select({
+        dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
+      })
+      .from(coordinationDependencyEdges)
+      .where(and(eq(coordinationDependencyEdges.companyId, companyId), or(...seedClauses)));
+    for (const edge of frontierEdges) pending.add(edge.dependentId);
+  }
+
+  if (pending.size === 0) {
     return { newlySatisfiedRecordRequirementIds: [] };
   }
 
-  let frontierEdges = await tx
-    .select({
-      dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
-    })
-    .from(coordinationDependencyEdges)
-    .where(and(eq(coordinationDependencyEdges.companyId, companyId), or(...seedClauses)));
+  const initialOutcomeById = new Map<string, RequirementOutcome>();
+  const finalOutcomeById = new Map<string, RequirementOutcome>();
+  const evalCountById = new Map<string, number>();
+  let totalEvals = 0;
+  const MAX_EVALS_PER_NODE = 16;
+  const MAX_TOTAL_EVALS = 512;
 
-  for (let hop = 0; hop < 8 && frontierEdges.length > 0; hop += 1) {
-    const candidateIds = [
-      ...new Set(frontierEdges.map((e) => e.dependentId).filter((id) => !visited.has(id))),
-    ];
-    if (candidateIds.length === 0) break;
-    candidateIds.forEach((id) => visited.add(id));
+  while (pending.size > 0) {
+    const candidateIds = [...pending];
+    pending.clear();
+
+    for (const id of candidateIds) {
+      const nextCount = (evalCountById.get(id) ?? 0) + 1;
+      evalCountById.set(id, nextCount);
+      totalEvals += 1;
+      if (nextCount > MAX_EVALS_PER_NODE || totalEvals > MAX_TOTAL_EVALS) {
+        throw new HttpError(
+          409,
+          "Requirement dependency cycle or evaluation bound exceeded during reconciliation",
+          { code: "requirement_reconciliation_cycle" },
+        );
+      }
+    }
 
     const rows = await tx
       .select({
@@ -745,24 +774,28 @@ export async function reconcileDependentsForEntityInTx(params: {
 
     const changedIds: string[] = [];
     for (const { rr, req } of rows) {
-      const { previousOutcome, evaluated } = await refreshRecordRequirementCacheInTx({
+      if (!initialOutcomeById.has(rr.id)) {
+        initialOutcomeById.set(rr.id, rr.cachedOutcome);
+      }
+      const { previousOutcome, evaluated, updatedRow } = await refreshRecordRequirementCacheInTx({
         tx,
         companyId,
         recordRequirement: rr,
         requirement: req,
         now,
       });
-      if (previousOutcome !== evaluated.outcome) {
+      finalOutcomeById.set(rr.id, evaluated.outcome);
+      const prevResolvedMs = (rr.resolvedAt ?? rr.lastReviewedAt)?.getTime() ?? null;
+      const nextResolvedMs =
+        (updatedRow.resolvedAt ?? updatedRow.lastReviewedAt)?.getTime() ?? null;
+      if (previousOutcome !== evaluated.outcome || prevResolvedMs !== nextResolvedMs) {
         changedIds.push(rr.id);
-        if (previousOutcome === "unmet" && evaluated.outcome !== "unmet") {
-          newlySatisfied.add(rr.id);
-        }
       }
     }
 
-    if (changedIds.length === 0) break;
+    if (changedIds.length === 0) continue;
 
-    frontierEdges = await tx
+    const downstreamEdges = await tx
       .select({
         dependentId: coordinationDependencyEdges.dependentRecordRequirementId,
       })
@@ -773,9 +806,17 @@ export async function reconcileDependentsForEntityInTx(params: {
           inArray(coordinationDependencyEdges.watchRecordRequirementId, changedIds),
         ),
       );
+    for (const edge of downstreamEdges) pending.add(edge.dependentId);
   }
 
-  return { newlySatisfiedRecordRequirementIds: [...newlySatisfied] };
+  const newlySatisfied: string[] = [];
+  for (const [id, finalOutcome] of finalOutcomeById) {
+    if (initialOutcomeById.get(id) === "unmet" && finalOutcome !== "unmet") {
+      newlySatisfied.push(id);
+    }
+  }
+
+  return { newlySatisfiedRecordRequirementIds: newlySatisfied };
 }
 
 export async function wakeTasksUnblockedByRequirements(params: {
@@ -844,7 +885,8 @@ export async function refreshActiveAttachedRecordRequirementsInTx(
   requirement: RequirementRow,
   now: Date,
 ): Promise<string[]> {
-  const newlySatisfied: string[] = [];
+  const newlySatisfied = new Set<string>();
+  const changedIds: string[] = [];
   const attachedRows = await tx
     .select()
     .from(recordRequirements)
@@ -869,9 +911,26 @@ export async function refreshActiveAttachedRecordRequirementsInTx(
       requirement,
       now,
     });
+    const prevResolvedMs = (rr.resolvedAt ?? rr.lastReviewedAt)?.getTime() ?? null;
+    const nextResolvedMs =
+      (refreshed.updatedRow.resolvedAt ?? refreshed.updatedRow.lastReviewedAt)?.getTime() ?? null;
+    if (refreshed.previousOutcome !== refreshed.evaluated.outcome || prevResolvedMs !== nextResolvedMs) {
+      changedIds.push(rr.id);
+    }
     if (refreshed.previousOutcome === "unmet" && refreshed.evaluated.outcome !== "unmet") {
-      newlySatisfied.push(rr.id);
+      newlySatisfied.add(rr.id);
     }
   }
-  return newlySatisfied;
+  if (changedIds.length > 0) {
+    const depRes = await reconcileDependentsForEntityInTx({
+      tx,
+      companyId,
+      recordRequirementIds: changedIds,
+      now,
+    });
+    for (const id of depRes.newlySatisfiedRecordRequirementIds) {
+      newlySatisfied.add(id);
+    }
+  }
+  return [...newlySatisfied];
 }
