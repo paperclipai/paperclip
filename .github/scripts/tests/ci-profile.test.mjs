@@ -540,3 +540,37 @@ test("createEtagPaginatedClient reuses cached bodies on 304 and backs off on rat
   assert.equal(seen[2].ifNoneMatch, 'W/"etag-1"');
   assert.deepEqual(waits, [5000]);
 });
+
+test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and honors caller deadline", async () => {
+  const waits = [];
+  let clock = 1_000_000;
+  let calls = 0;
+  const fetchPages = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) return new Response("", { status: 429 });
+      return new Response(JSON.stringify({ check_runs: [{ id: 9 }] }), { status: 200 });
+    },
+    pause: async (ms) => { waits.push(ms); clock += ms; },
+    now: () => clock,
+    deadlineAt: () => 1_000_000 + 200_000,
+  });
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 9 }]);
+  assert.deepEqual(waits, [60_000]);
+
+  const boundedWaits = [];
+  let boundedClock = 1_000_000;
+  const bounded = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async () => new Response("", { status: 429 }),
+    pause: async (ms) => { boundedWaits.push(ms); boundedClock += ms; },
+    now: () => boundedClock,
+    deadlineAt: () => 1_000_000 + 30_000,
+  });
+  await assert.rejects(
+    bounded("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    /HTTP 429/,
+  );
+  assert.deepEqual(boundedWaits, []);
+});

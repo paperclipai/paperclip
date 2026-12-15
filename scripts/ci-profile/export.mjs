@@ -20,7 +20,7 @@ function nextLink(header) {
   return match?.[1];
 }
 
-function rateLimitDelayMs(response, now, attempt) {
+function rateLimitDelayMs(response, now, attempt, isRateLimited) {
   const rawRetryAfter = response.headers?.get?.("retry-after");
   const retryAfterTarget = rawRetryAfter == null || rawRetryAfter.trim() === ""
     ? NaN
@@ -31,7 +31,9 @@ function rateLimitDelayMs(response, now, attempt) {
   const resetWait = response.headers?.get?.("x-ratelimit-remaining") === "0" && resetSeconds !== undefined && resetSeconds * 1000 > now
     ? resetSeconds * 1000 - now + 1000
     : undefined;
-  return Math.max(retryAfter ?? 0, resetWait ?? 0) || Math.min(60_000, 1000 * 2 ** (attempt - 1));
+  const headerWait = Math.max(retryAfter ?? 0, resetWait ?? 0);
+  if (headerWait > 0) return headerWait;
+  return isRateLimited ? 60_000 * 2 ** (attempt - 1) : Math.min(60_000, 1000 * 2 ** (attempt - 1));
 }
 
 export function createEtagPaginatedClient({
@@ -41,11 +43,13 @@ export function createEtagPaginatedClient({
   now = Date.now,
   attempts = 4,
   maxWaitMs = 5 * 60_000,
+  deadlineAt = () => Infinity,
 } = {}) {
   const cached = new Map();
   const transient = new Set([408, 425, 500, 502, 503, 504]);
 
   async function fetchJson(url) {
+    const requestDeadline = Math.min(deadlineAt(), now() + maxWaitMs);
     for (let attempt = 1; ; attempt += 1) {
       const entry = cached.get(url);
       const response = await fetchImpl(url, {
@@ -75,8 +79,9 @@ export function createEtagPaginatedClient({
         response.headers?.get?.("x-ratelimit-remaining") === "0"
       ));
       if ((isRateLimited || transient.has(response.status)) && attempt < attempts) {
-        const waitMs = rateLimitDelayMs(response, now(), attempt);
-        if (waitMs <= maxWaitMs) {
+        const current = now();
+        const waitMs = rateLimitDelayMs(response, current, attempt, isRateLimited);
+        if (current + waitMs < Math.min(requestDeadline, deadlineAt())) {
           await pause(waitMs);
           continue;
         }
@@ -194,14 +199,18 @@ async function main() {
   const artifacts = mode === "sampled" ? [] : pages(`${repoPath}/actions/runs/${runId}/artifacts?per_page=100`, "artifacts")
     .filter((artifact) => artifact.name.startsWith(`ci-profile-${attempt}-`));
   if (!/^[a-f\d]{40}$/.test(run.head_sha)) throw new Error("Invalid head commit");
+  const settleWaitMs = args.includes("--dry-run") ? 0 : 15 * 60_000;
+  const settleDeadline = Date.now() + (settleWaitMs || 60_000);
   const pollToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-  const pollPages = pollToken ? createEtagPaginatedClient({ token: pollToken }) : (endpoint, field) => Promise.resolve(pages(endpoint, field));
+  const pollPages = pollToken
+    ? createEtagPaginatedClient({ token: pollToken, deadlineAt: () => settleDeadline })
+    : (endpoint, field) => Promise.resolve(pages(endpoint, field));
   const loadChecks = async () => normalizeChecks(run, {
     checkRuns: await pollPages(`${repoPath}/commits/${run.head_sha}/check-runs?per_page=100`, "check_runs"),
     statuses: await pollPages(`${repoPath}/commits/${run.head_sha}/statuses?per_page=100`),
     workflowRuns: await pollPages(`${repoPath}/actions/runs?head_sha=${run.head_sha}&per_page=100`, "workflow_runs"),
   });
-  const checks = await settledChecks(run, loadChecks, args.includes("--dry-run") ? { waitMs: 0 } : {});
+  const checks = await settledChecks(run, loadChecks, { waitMs: settleWaitMs });
   const directory = mkdtempSync(path.join(tmpdir(), "paperclip-ci-export-"));
   const records = [];
   let bytes = 0;
