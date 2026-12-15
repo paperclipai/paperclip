@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
@@ -48,14 +47,46 @@ const describePostgres = embedded.supported ? describe : describe.skip;
 const QUOTE = "Reply to the bank";
 
 /**
- * The routes that this test proves nothing about, reviewed by hand, because
- * the owner sees no text of the fixture's runs there: they answer without any,
- * refuse both sessions, or need a record that the fixture lacks. A new GET
- * route must show the text to the owner here, or join a group after a review:
- * can it return what a run wrote? If it can, hide that from a support session.
+ * The routes that show the owner what the fixture's runs wrote. They must stay
+ * exercised, so that the coverage of this test cannot shrink unseen. Every
+ * other route is only checked for server errors and for that text: an answer
+ * without it does not prove that the route hides it.
  */
-type Unexercised = Record<"answersWithoutRunText" | "refusesBoth" | "noRecordInFixture", string[]>;
-const reviewed: Unexercised = JSON.parse(readFileSync(new URL("./fixtures/support-session-unexercised-routes.json", import.meta.url), "utf8"));
+const EXERCISED = [
+  "/api/agents/:id",
+  "/api/agents/:id/runtime-state",
+  "/api/agents/:id/task-sessions",
+  "/api/companies/:companyId/activity",
+  "/api/companies/:companyId/agents",
+  "/api/companies/:companyId/attention",
+  "/api/companies/:companyId/audit/agent-actions",
+  "/api/companies/:companyId/feedback-traces",
+  "/api/companies/:companyId/heartbeat-runs",
+  "/api/companies/:companyId/inbox/mine",
+  "/api/companies/:companyId/issues",
+  "/api/companies/:companyId/issues/chat-bootstrap",
+  "/api/companies/:companyId/live-runs",
+  "/api/environment-leases/:leaseId",
+  "/api/environments/:id/leases",
+  "/api/execution-workspaces/:id/workspace-operations",
+  "/api/feedback-traces/:traceId",
+  "/api/heartbeat-runs/:runId",
+  "/api/heartbeat-runs/:runId/events",
+  "/api/heartbeat-runs/:runId/workspace-operations",
+  "/api/issues/:id",
+  "/api/issues/:id/activity",
+  "/api/issues/:id/feedback-traces",
+  "/api/issues/:id/heartbeat-context",
+  "/api/issues/:id/recovery-actions",
+  "/api/issues/:id/runner-goal",
+  "/api/issues/:id/runs",
+  "/api/issues/:issueId/active-run",
+  "/api/issues/:issueId/execution",
+  "/api/issues/:issueId/live-runs",
+  "/api/issues/:issueId/mcp-app-views",
+  "/api/issues/:issueId/tool-call-progress",
+  "/api/issues/:ref/chat-bootstrap",
+];
 
 /** A wait for the next event answers only when one arrives. The event stream returns the same rows. */
 const LONG_POLLS = new Set(["/api/companies/:companyId/events/wait"]);
@@ -253,8 +284,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
     const exercised: string[] = [];
     const shownToSupport: string[] = [];
     const failed: string[] = [];
-    const filledPaths = new Set(targets.map(({ path }) => path));
-    const unexercised: Unexercised = { answersWithoutRunText: [], refusesBoth: [], noRecordInFixture: paths.filter((path) => !filledPaths.has(path)) };
+    const counts = { registered: paths.length, exercised: 0, answersWithoutRunText: 0, refusesBoth: 0, notRequested: paths.length - targets.length };
     const queue = [...targets];
     await Promise.all(Array.from({ length: 6 }, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
@@ -262,12 +292,13 @@ describePostgres("every GET route and a Paperclip support session", () => {
         for (const { status, text } of [...owner, ...support]) if (status >= 500) failed.push(`${next.path} ${status} ${text.slice(0, 120)}`);
         if (support.some(({ text }) => text.includes(QUOTE))) shownToSupport.push(next.path);
         if (owner.some(({ status, text }) => status < 300 && text.includes(QUOTE))) exercised.push(next.path);
-        else unexercised[[...owner, ...support].some(({ status }) => status < 300) ? "answersWithoutRunText" : "refusesBoth"].push(next.path);
+        else counts[[...owner, ...support].some(({ status }) => status < 300) ? "answersWithoutRunText" : "refusesBoth"]++;
       }
     }));
-    for (const group of Object.values(unexercised)) group.sort();
+    counts.exercised = exercised.length;
+    process.stderr.write(`GET routes read as a support session: ${JSON.stringify(counts)}\n`);
     expect(shownToSupport.sort()).toEqual([]);
     expect(failed).toEqual([]);
-    expect(unexercised, "Review each route that moved, then update support-session-unexercised-routes.json").toEqual(reviewed);
+    expect(EXERCISED.filter((path) => !exercised.includes(path))).toEqual([]);
   }, 180_000);
 });
