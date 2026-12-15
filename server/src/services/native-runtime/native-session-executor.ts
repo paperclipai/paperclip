@@ -11675,6 +11675,11 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
+export function supportsWarmSandboxExecutionContext(provider: NativeExecutionInput["provider"]): boolean {
+  return provider.kind === "codex"
+    || (provider.kind === "acpx" && (provider.agent === "claude" || provider.agent === "antigravity"));
+}
+
 async function executePaperclipNativeSessionAttempt(
   input: Parameters<typeof executePaperclipNativeSession>[0],
   prepareAfterClaim?: () => Promise<Parameters<typeof executePaperclipNativeSession>[0]>,
@@ -12273,7 +12278,7 @@ async function executePaperclipNativeSessionAttempt(
           const retained = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
           if (canRecoverWarmOwner && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId &&
               ((retained?.pluginTaskId && idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) !== undefined) || remoteWarmRecovery?.releasedSource) &&
-              (input.execution.provider.kind === "codex" || (input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"))) {
+              supportsWarmSandboxExecutionContext(input.execution.provider)) {
             claimedStartupContext = new NativeExecutionContext(input.execution, Math.min(executionLeaseTtlMs,
               coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false)));
             nativeSessionStartups.get(input.execution.binding.runId)!.executionContext = claimedStartupContext;
@@ -13130,8 +13135,7 @@ async function executePaperclipNativeSessionAttempt(
     const entry = warmNativeSessions.get(warmSessionId);
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     if (entry || remoteWarmRecovery?.releasedSource) {
-      if (input.execution.provider.kind === "codex" ||
-          (input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude")) {
+      if (supportsWarmSandboxExecutionContext(input.execution.provider)) {
         executionContext = claimedStartupContext ?? new NativeExecutionContext(input.execution,
           Math.floor(Math.min(coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false),
             startupForAdmission!.executionLeaseRenewal!.remainingMs())));
