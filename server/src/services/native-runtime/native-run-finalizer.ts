@@ -1786,6 +1786,7 @@ export async function finalizeNativeRun(input: {
     if (!authoritativeIssue)
       throw new Error("native_finalization_issue_missing");
     const classifiedAssessment = unwrapSettled(classifiedAssessmentSettled);
+    if (attempt === 0) await dismissAutomaticCompletionReviews(input.db, coordinator.issueId);
     const assessment = {
       ...classifiedAssessment,
       ignoredAttentionRequests: [
@@ -1803,7 +1804,6 @@ export async function finalizeNativeRun(input: {
         ? record(run.contextSnapshot).nativeStatusWakeIntentId as string : null,
     };
     const [
-      dismissReviewsSettled,
       preservedResultSettled,
       externalChatAuthSettled,
       preservedMonitorWaitSettled,
@@ -1821,7 +1821,6 @@ export async function finalizeNativeRun(input: {
       executionStageApprovedSettled,
       hasQueuedChatRequestSettled,
     ] = await Promise.allSettled([
-      attempt === 0 ? dismissAutomaticCompletionReviews(input.db, coordinator.issueId) : Promise.resolve(),
       run.status !== "running"
         ? readPreservedNativeResultFinalization(input.db, {
             companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
@@ -1912,7 +1911,6 @@ export async function finalizeNativeRun(input: {
         ? hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId })
         : Promise.resolve(false),
     ]);
-    unwrapSettled(dismissReviewsSettled);
     const preservedResultFinalization = unwrapSettled(preservedResultSettled);
     const { publishedReviewContinuation, externalChatResponseWaitAuthorization } = unwrapSettled(externalChatAuthSettled);
     const preservedMonitorWait = unwrapSettled(preservedMonitorWaitSettled);
