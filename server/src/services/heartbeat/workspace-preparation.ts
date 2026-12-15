@@ -18,6 +18,7 @@ import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace, type ContinuationReadiness } from "../fresh-workspace-continuation.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
+import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
 import { resolveRemoteWorkspaceSource } from "./remote-workspace-source.js";
 import { reserveFreshPluginTaskWorkspace, stageProviderFreshWorkspace } from "../provider-fresh-workspace.js";
 import { freshWorkspaceSchema, type PluginFreshWorkspace } from "@paperclipai/plugin-sdk";
@@ -51,7 +52,7 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { type ExecutionWorkspace } from "@paperclipai/shared";
 import { environmentLeases, executionWorkspaces as executionWorkspacesTable, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
@@ -137,6 +138,8 @@ export interface HeartbeatWorkspacePreparationInput {
     freshWorkspace?: import("../fresh-workspace-continuation.js").ContinuationReadiness | null;
     retryWorkspaceCandidate?: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>;
     workspaceSelection?: import("@paperclipai/shared").TaskWorkspaceIntent | null;
+    /** Preserve the worker's issue workspace binding during review runs. */
+    preserveIssueWorkspaceBinding?: boolean;
   };
   policy: {
     trustPreset: TrustPresetResolution;
@@ -156,6 +159,8 @@ export interface HeartbeatWorkspacePreparationInput {
     selectedEnvironmentForConfig: Environment | null;
     environmentResolution: ExecutionWorkspaceEnvironmentResolution | { environmentId: null; source: "default" };
     resolvedInstanceSettings: Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["get"]>>;
+    /** Detach cross-storage native_completion_review into a review-only task directory. */
+    detachedCrossStorageReview?: boolean;
   };
   config: {
     mergedConfig: Record<string, unknown>;
@@ -202,27 +207,46 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
   return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
     issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async () => {
     const reuse = { ...input.reuse };
-    for (const key of ["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const) {
-      const selected = reuse[key];
-      if (!selected || readRemoteWorkspaceAuthority(selected.metadata)) continue;
-      const [fresh] = await db.select({ metadata: executionWorkspacesTable.metadata }).from(executionWorkspacesTable)
-        .where(and(eq(executionWorkspacesTable.companyId, input.agent.companyId), eq(executionWorkspacesTable.id, selected.id)));
-      if (!readRemoteWorkspaceAuthority(fresh?.metadata)) continue;
-      const current = await input.services.executionWorkspacesSvc.getStoredById(input.agent.companyId, selected.id);
-      if (current && readRemoteWorkspaceAuthority(current.metadata)) reuse[key] = current;
+    const lockedWorkspaceMetadata = new Map<string, Record<string, unknown> | null>();
+    const idsToCheck = [...new Set(
+      (["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const)
+        .map((key) => reuse[key])
+        .filter((selected): selected is ExecutionWorkspace => Boolean(selected && !readRemoteWorkspaceAuthority(selected.metadata)))
+        .map((selected) => selected.id),
+    )];
+    if (idsToCheck.length > 0) {
+      const freshRows = await db.select({ id: executionWorkspacesTable.id, metadata: executionWorkspacesTable.metadata })
+        .from(executionWorkspacesTable)
+        .where(and(eq(executionWorkspacesTable.companyId, input.agent.companyId), inArray(executionWorkspacesTable.id, idsToCheck)));
+      for (const row of freshRows) lockedWorkspaceMetadata.set(row.id, row.metadata ?? null);
+      for (const key of ["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const) {
+        const selected = reuse[key];
+        if (!selected || readRemoteWorkspaceAuthority(selected.metadata)) continue;
+        const freshMeta = lockedWorkspaceMetadata.get(selected.id);
+        if (!readRemoteWorkspaceAuthority(freshMeta)) continue;
+        const current = await input.services.executionWorkspacesSvc.getStoredById(input.agent.companyId, selected.id);
+        if (current && readRemoteWorkspaceAuthority(current.metadata)) {
+          reuse[key] = current;
+          lockedWorkspaceMetadata.set(current.id, current.metadata ?? null);
+        }
+      }
     }
-    return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse });
+    return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse }, lockedWorkspaceMetadata);
   });
 }
 
-async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspacePreparationInput) {
+async function prepareHeartbeatWorkspaceLocked(
+  db: Db,
+  input: HeartbeatWorkspacePreparationInput,
+  lockedWorkspaceMetadata?: ReadonlyMap<string, Record<string, unknown> | null>,
+) {
   input.signal?.throwIfAborted();
   const { run, agent, controllerLease, nativeRunnerPreparationSpans } = input;
   const providerApiPlacement = resolveProviderApiPlacement(input);
   const fresh = input.task.freshWorkspace?.mode === "fresh_isolated_workspace";
   const timeWorkspace = createHeartbeatPreparationTiming(run.id);
   const {
-    issueRef,
+    issueRef: rawIssueRef,
     issueId,
     context,
     responsibleUserId,
@@ -235,8 +259,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     requestedExecutionWorkspaceMode,
     useIsolatedTaskDirectory,
     nativeChatWorkspaceScope,
-    projectExecutionWorkspacePolicy,
-    issueExecutionWorkspaceSettings,
+    projectExecutionWorkspacePolicy: rawProjectExecutionWorkspacePolicy,
+    issueExecutionWorkspaceSettings: rawIssueExecutionWorkspaceSettings,
     environmentExecutionWorkspaceSettings,
     executionPolicy,
   } = input.policy;
@@ -246,7 +270,30 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     selectedEnvironmentForConfig,
     environmentResolution,
     resolvedInstanceSettings,
+    detachedCrossStorageReview: rawDetachedCrossStorageReview,
   } = input.environment;
+  const detachedCrossStorageReview = rawDetachedCrossStorageReview === true;
+  const preserveIssueWorkspaceBinding =
+    input.task.preserveIssueWorkspaceBinding === true ||
+    detachedCrossStorageReview ||
+    readNativeReviewAssignmentContext(context) !== null;
+  const issueRef =
+    rawIssueRef && detachedCrossStorageReview
+      ? {
+          ...rawIssueRef,
+          executionWorkspaceId: input.reuse.nativeRecoveryExecutionWorkspaceId ?? null,
+          projectWorkspaceId: null,
+        }
+      : rawIssueRef;
+  const projectExecutionWorkspacePolicy = detachedCrossStorageReview
+    ? null
+    : rawProjectExecutionWorkspacePolicy;
+  const issueExecutionWorkspaceSettings = detachedCrossStorageReview
+    ? null
+    : rawIssueExecutionWorkspaceSettings;
+  const effectiveWorkspaceSelection = detachedCrossStorageReview
+    ? null
+    : input.task.workspaceSelection;
   const { mergedConfig, configSnapshot, secretManifest } = input.config;
   let {
     requestedShouldReuseExisting,
@@ -295,12 +342,24 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   if (portablePreparationLeaseId && (!pluginTaskWorkspace || controllerOnly)) {
     throw remoteRecoveryLeaseMismatch("workspace_preparation", "environment_driver");
   }
-  for (const workspaceId of new Set([existingExecutionWorkspace?.id, reusableExistingExecutionWorkspace?.id].filter(Boolean))) {
-    const [workspace] = await db.select({ metadata: executionWorkspacesTable.metadata }).from(executionWorkspacesTable)
-      .where(and(eq(executionWorkspacesTable.companyId, agent.companyId), eq(executionWorkspacesTable.id, workspaceId!)));
-    if (parseObject(workspace?.metadata?.remoteWorkspaceMigration).state === "running") {
-      throw new WorkspaceValidationFailure("The workspace is being moved to remote storage. Try again after the move completes.",
-        { reason: "remote_workspace_migration_in_progress" });
+  const migrationCheckIds = [...new Set([existingExecutionWorkspace?.id, reusableExistingExecutionWorkspace?.id].filter((id): id is string => Boolean(id)))];
+  if (migrationCheckIds.length > 0) {
+    const uncachedIds = migrationCheckIds.filter((id) => !lockedWorkspaceMetadata?.has(id));
+    const fetchedMetadata = new Map<string, Record<string, unknown> | null>();
+    if (uncachedIds.length > 0) {
+      const rows = await db.select({ id: executionWorkspacesTable.id, metadata: executionWorkspacesTable.metadata })
+        .from(executionWorkspacesTable)
+        .where(and(eq(executionWorkspacesTable.companyId, agent.companyId), inArray(executionWorkspacesTable.id, uncachedIds)));
+      for (const row of rows) fetchedMetadata.set(row.id, row.metadata ?? null);
+    }
+    for (const workspaceId of migrationCheckIds) {
+      const metadata = lockedWorkspaceMetadata?.has(workspaceId)
+        ? lockedWorkspaceMetadata.get(workspaceId)
+        : fetchedMetadata.get(workspaceId);
+      if (parseObject(metadata?.remoteWorkspaceMigration).state === "running") {
+        throw new WorkspaceValidationFailure("The workspace is being moved to remote storage. Try again after the move completes.",
+          { reason: "remote_workspace_migration_in_progress" });
+      }
     }
   }
   const enrolledRemoteWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace ?? retiredRemoteWorkspace;
@@ -404,7 +463,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const taskWorkspaceOwner = pluginTaskWorkspace ? { agentId: agent.id, environmentId: selectedEnvironmentForConfig.id,
     pluginKey: pluginConfig.pluginKey ?? null, driverKey: pluginConfig.driverKey ?? null } : null;
   const canReplaceTaskDirectory = issueRef && input.task.wasIssueAssignee && !issueRef.projectId && !issueRef.projectWorkspaceId
-    && !input.task.workspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
+    && !effectiveWorkspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
     && !restartRecovery && !portablePreparationLeaseId && !remoteAuthority;
   let detachedWorkspaceId: string | null = null;
   for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
@@ -471,9 +530,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         const sourceState = await resolveRemoteWorkspaceSource(db, {
           companyId: agent.companyId, issueId: issueId!, agentId: agent.id, runId: run.id,
           responsibleUserId, projectId: issueRef!.projectId,
-          projectWorkspaceId: issueRef!.projectWorkspaceId, selection: input.task.workspaceSelection,
+          projectWorkspaceId: issueRef!.projectWorkspaceId, selection: effectiveWorkspaceSelection,
           existingWorkspace: fresh ? null : reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
           taskDirectory: useIsolatedTaskDirectory, automaticEnrollment: !enrolledRemoteAuthority,
+          ...(detachedCrossStorageReview ? { detachedTaskDirectory: true } : {}),
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
           ref: readNonEmptyString(strategy.baseRef),
           branchMode: readNonEmptyString(strategy.existingBranch) ? "existing" : "create",
@@ -537,7 +597,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
             ownFreshAttempt = fresh && Boolean(stored?.cwd) && path.basename(stored!.cwd!) === run.id &&
               path.basename(path.dirname(stored!.cwd!)) === issueRef.id &&
               path.basename(path.dirname(path.dirname(path.dirname(stored!.cwd!)))) === "isolated-workspace-attempts";
-            if ((fresh && !ownFreshAttempt) || currentIssue?.workspaceId !== reusableExistingExecutionWorkspace.id ||
+            if ((fresh && !ownFreshAttempt) ||
+                (!preserveIssueWorkspaceBinding && currentIssue?.workspaceId !== reusableExistingExecutionWorkspace.id) ||
+                (preserveIssueWorkspaceBinding && nativeRecoveryExecutionWorkspaceId !== reusableExistingExecutionWorkspace.id && currentIssue?.workspaceId !== reusableExistingExecutionWorkspace.id) ||
                 reusableExistingExecutionWorkspace.companyId !== agent.companyId ||
                 reusableExistingExecutionWorkspace.sourceIssueId !== issueRef.id ||
                 reusableExistingExecutionWorkspace.mode !== "isolated_workspace" ||
@@ -551,7 +613,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           cwd = await materializeIsolatedTaskDirectory({
             companyId: agent.companyId,
             issueId: issueRef.id,
-            ...(fresh && !reusableExistingExecutionWorkspace ? { attemptId: run.id } : {}),
+            ...((fresh || detachedCrossStorageReview) && !reusableExistingExecutionWorkspace ? { attemptId: run.id } : {}),
             ...(reusableExistingExecutionWorkspace ? { reuseCwd: reusableExistingExecutionWorkspace.cwd! } : {}),
           });
         } catch (error) {
@@ -562,10 +624,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }
         return resolveWorkspaceForRun(agent, context, previousSessionParams, {
           executionEnvironmentDriver: selectedEnvironmentForConfig?.driver ?? null,
+          skipAdditionalWorkspaces: detachedCrossStorageReview,
+          ignoreIssueWorkspaceSelection: detachedCrossStorageReview,
           anchorWorkspace: {
             cwd,
             source: "task_session",
-            projectId: reusableExistingExecutionWorkspace?.projectId ?? null,
+            projectId: detachedCrossStorageReview ? null : (reusableExistingExecutionWorkspace?.projectId ?? null),
             workspaceId: null,
             repoUrl: null,
             repoRef: null,
@@ -601,7 +665,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         previousSessionParams,
         {
           useProjectWorkspace:
-            requestedExecutionWorkspaceMode !== "agent_default",
+            !detachedCrossStorageReview && requestedExecutionWorkspaceMode !== "agent_default",
+          skipAdditionalWorkspaces: detachedCrossStorageReview,
+          ignoreIssueWorkspaceSelection: detachedCrossStorageReview,
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
           storageProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
           anchorWorkspace: !pluginTaskWorkspace && requestedShouldReuseExisting && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
@@ -807,6 +873,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
     selectedProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
     environment: selectedEnvironmentForConfig,
+    bindIssueWorkspace: !preserveIssueWorkspaceBinding,
     acquireTaskLease,
     onTaskPrepared: ensure => { ensureTaskWorkspace = ensure; },
     mode: requestedExecutionWorkspaceMode,
@@ -860,7 +927,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   }
   const pluginPrepared = controllerOnly || remoteAuthority ? null : await preparePluginWorkspace(db, input.services.workspaceWorkers, pluginPrepareInput);
 
-  if (pluginTaskWorkspace && !pluginPrepared && !controllerOnly && !remoteAuthority
+  if (pluginTaskWorkspace && !pluginPrepared && !controllerOnly && !remoteAuthority && !detachedCrossStorageReview
     && selectedEnvironmentForConfig && !projectExecutionWorkspacePolicy?.storageProviderPluginId
     && resolvedWorkspace.projectId && resolvedWorkspace.workspaceId) {
     const coreStorageCheck = evaluateProjectStorageEnvironment({
@@ -888,7 +955,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const freshTaskReservation = freshTaskReservationId ? await executionWorkspacesSvc.getStoredById(agent.companyId, freshTaskReservationId) : null;
   const copyOnlyProvisioning = pluginPrepared || remoteAuthority ? true : await timeWorkspace("workspace_provision_policy", () => workspaceRequiresCopyOnlyProvisioning(db, {
     companyId: agent.companyId,
-    task: issueRef ? { ...issueRef, workspaceSelection: input.task.workspaceSelection } : null,
+    task: issueRef ? { ...issueRef, workspaceSelection: effectiveWorkspaceSelection } : null,
     sourceProjectId: resolvedWorkspace.projectId,
     sourceWorkspaceId: resolvedWorkspace.workspaceId,
     boundWorkspace: reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
@@ -1235,6 +1302,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   ) => {
     if (
       controllerOnly || !issueId || !workspace || nativeRecoveryExecutionWorkspaceId ||
+      preserveIssueWorkspaceBinding ||
       (detachedWorkspaceId && !input.task.wasIssueAssignee)
     ) {
       return;
@@ -1377,6 +1445,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         projectId: remoteSourceState.value!.projectId, projectWorkspaceId: remoteSourceState.value!.projectWorkspaceId,
         existingWorkspaceId: reusableExistingExecutionWorkspace?.id ?? existingExecutionWorkspace?.id ?? null,
         source: remoteSourceState.value!.source,
+        bindIssueWorkspace: !preserveIssueWorkspaceBinding,
         ...(remoteFresh?.mode === "fresh_isolated_workspace" ? {
           fresh: { attemptId: remoteFresh.retryIntentId, previousWorkspaceId: remoteFreshBinding!.workspaceId,
             expectedBindingRevision: remoteFreshBinding!.revision },
@@ -1550,7 +1619,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const projectRepositoryPaths: string[] = [];
   if (remoteAuthority) projectRepositoryPaths.push(...(remoteSourceState.value?.source.repositories ?? [])
     .filter(repository => !repository.readOnly).map(repository => repository.relativePath));
-  if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+  if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && !detachedCrossStorageReview && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
     const taskRepositories = await timeWorkspace("workspace_repository_admission", () =>
       executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId,
         issueId, workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd,
@@ -1809,7 +1878,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       return runnerTask(operation, options);
     };
   }
-  if (remoteAuthority && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+  if (remoteAuthority && !detachedCrossStorageReview && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
     const repositories = await timeWorkspace("workspace_repository_admission", () =>
       executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId, issueId,
         workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd, agentId: agent.id, runId: run.id,

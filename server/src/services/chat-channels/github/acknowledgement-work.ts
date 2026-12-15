@@ -1,6 +1,6 @@
 import { readGitHubResponseRuns, type GitHubResponseRunRead } from "./response-run-state.js";
 import { githubRunReplyState } from "../../chat-run-publications.js";
-import { and, asc, eq, gt, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatConversations, chatEndpointLeases, chatEndpointResources,
   chatPublications, fastResponseRequests, chatEndpoints, chatMessageLinks, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -43,9 +43,9 @@ export function registerGitHubAcknowledgementWork(
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
       .leftJoin(chatConversations, and(eq(chatConversations.id, chatActions.conversationId), eq(chatConversations.companyId, chatActions.companyId)))
       .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId), eq(chatEndpointResources.companyId, chatActions.companyId)))
-      .where(and(eq(chatActions.kind, "github_response_comment"), isNotNull(chatActions.deliveryId),
+      .where(and(sql`${chatActions.kind} = 'github_response_comment'`, isNotNull(chatActions.deliveryId),
         sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
-        or(eq(chatActions.status, "received"), and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`)),
+        sql`(${chatActions.status} = 'received' or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`,
         scope ? eq(chatActions.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(chatConversations.issueId, scope.issueId) : undefined,
         scope?.conversationId ? eq(chatActions.conversationId, scope.conversationId) : undefined,

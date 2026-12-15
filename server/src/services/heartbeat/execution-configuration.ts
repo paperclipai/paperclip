@@ -31,6 +31,7 @@ import {
 } from "../plugin-runner-ai-connection.js";
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
+import { withSlackPreparationScope } from "../connectors/slack-authority.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
@@ -164,16 +165,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       : harness === "opencode_local" && agent.adapterType === "paperclip_runner" ? "opencode" as const : undefined;
   const unsupportedObservability = !observabilityKind(initialHarness)
     ? "unsupported_harness" as const : preconfiguredHome && initialHarness === "codex_local" ? "unsupported_home_mode" as const : undefined;
-  const observabilitySnapshot: ResolvedAgentObservability = await agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
-    .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"));
-  const identityRedactor = createAgentIdentityRedactor();
-  const earlyObservability = unsupportedObservability === undefined && observabilityKind(initialHarness)
-    ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(initialHarness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;
-  identityRedactor.values.push(...observabilitySecretValues(earlyObservability));
-  onIdentityRedactorPrepared(identityRedactor);
-  // The executor keeps these values in its failure redactor before any later
-  // preparation step can fail. Subsequent provider/identity values extend it.
-  onFailureSecretsResolved(() => []);
   const aiBinding = preconfiguredHome || useSshHostAuth ? undefined : input.config.aiBinding;
   if (selectedEnvironmentForConfig?.driver === "ssh" && selectedEnvironmentForConfig.config.useHostAuth === false && !aiBinding && !persistedNativeExecutionInput) {
     throw new ConfigurationIncompleteFailure("Select an AI account for this agent or enable authentication configured on the remote machine in the SSH environment's advanced settings.", {
@@ -188,7 +179,9 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     stripWorkspaceRuntimeFromExecutionRunConfig(mergedConfig);
   const skillActor: AuthorizationActor = { type: "agent", agentId: agent.id, companyId: agent.companyId,
     runId: run.id, source: "agent_jwt", onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
-  const [mentionedSkills, githubIdentity] = await Promise.allSettled([
+  const [observabilityResult, mentionedSkills, githubIdentity] = await Promise.allSettled([
+    agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
+      .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid")),
     preconfiguredHome || pinnedSkillTest ? Promise.resolve([]) : time("configuration_mentions", () => resolveRunScopedMentionedSkillKeys({
       db,
       companyId: agent.companyId,
@@ -200,6 +193,17 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
   ]);
+  const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"
+    ? observabilityResult.value
+    : unavailableAgentObservability(agent.companyId, "configuration_invalid");
+  const identityRedactor = createAgentIdentityRedactor();
+  const earlyObservability = unsupportedObservability === undefined && observabilityKind(initialHarness)
+    ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(initialHarness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;
+  identityRedactor.values.push(...observabilitySecretValues(earlyObservability));
+  onIdentityRedactorPrepared(identityRedactor);
+  // The executor keeps these values in its failure redactor before any later
+  // preparation step can fail. Subsequent provider/identity values extend it.
+  onFailureSecretsResolved(() => []);
   if (mentionedSkills.status === "rejected") throw mentionedSkills.reason;
   if (githubIdentity.status === "rejected") throw githubIdentity.reason;
   const runScopedMentionedSkillKeys = mentionedSkills.value;
@@ -250,6 +254,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }));
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
   identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
+  let aiConnectionPersist: Promise<unknown> = Promise.resolve();
   if (aiBinding) {
     try {
       managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, { companyId: agent.companyId, agentId: agent.id, responsibleUserId, adapterType: agent.adapterType, binding: aiBinding, config: resolvedConfig }));
@@ -293,7 +298,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     Object.assign(resolvedConfig, managedAiRuntime.config);
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
-    await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+    aiConnectionPersist = db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
   } else if (isAgentUsingCloudTrialInference(agent.runtimeConfig)) {
     const cloudTrialRuntime = await time("configuration_ai_runtime", () =>
       getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
@@ -325,6 +330,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   if (hasStoredVersions && (!run.contextSnapshot?.skillVersions || typeof run.contextSnapshot.skillVersions !== "object"
     || Array.isArray(run.contextSnapshot.skillVersions) || Object.values(storedVersions).some(value =>
       typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)))) {
+    await aiConnectionPersist.catch(() => undefined);
     throw new ConfigurationIncompleteFailure("The saved skill selection is incomplete. Recover its exact versions before retrying.", {
       configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
     });
@@ -338,9 +344,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const selectedConfig = pinnedSkillTest
     ? writePaperclipSkillSyncPreference(resolvedConfig, [pinnedSkillTest])
     : applyRunScopedMentionedSkillKeys(resolvedConfig, runScopedSkillKeys);
-  const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
-    ? { config: selectedConfig, skillKeys: [], shadowedSkills: savedShadowedSkills }
-    : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig);
+  const [, { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills }] = await Promise.all([
+    aiConnectionPersist,
+    hasStoredVersions
+      ? Promise.resolve({ config: selectedConfig, skillKeys: [] as string[], shadowedSkills: savedShadowedSkills })
+      : environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig),
+  ]);
   if (shadowedSkills?.length) {
     context.shadowedSkills = shadowedSkills;
     if (!hasStoredVersions) await appendRunEvent(run, { eventType: "skills.shadowed", stream: "system", level: "warn",
@@ -429,10 +438,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       throw error;
     }
   };
-  const skillsPreparation = (preconfiguredHome ? Promise.resolve([])
-    : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
-    .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
-  const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
   // Context that MCP Apps widgets on this task reported (`ui/update-model-context`).
   // One indexed read beside the other preparation; it never fails or delays the run on error.
   const mcpAppContextPreparation = typeof context.issueId === "string"
@@ -451,14 +456,29 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
         return null;
       });
-  const [preparedSkills, preparedAssignments, preparedInstructions] = await Promise.allSettled([
-    skillsPreparation,
-    assignmentsPreparation,
-    assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
-  ]);
+  const [preparedSkills, preparedAssignments, preparedInstructions, preparedAgentIdentity] = await withSlackPreparationScope(
+    db,
+    { companyId: agent.companyId, agentId: agent.id, runId: run.id },
+    () => {
+      const skillsPreparation = (preconfiguredHome ? Promise.resolve([])
+        : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
+        .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
+      const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
+      const agentIdentityPreparation = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
+        ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
+        : Promise.resolve(undefined);
+      return Promise.allSettled([
+        skillsPreparation,
+        assignmentsPreparation,
+        assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))),
+        agentIdentityPreparation,
+      ]);
+    },
+  );
   if (preparedSkills.status === "rejected") throw preparedSkills.reason;
   if (preparedAssignments.status === "rejected") throw preparedAssignments.reason;
   if (preparedInstructions.status === "rejected") throw preparedInstructions.reason;
+  if (preparedAgentIdentity.status === "rejected") throw preparedAgentIdentity.reason;
   const runtimeSkillEntries = preparedSkills.value;
   if (reuseAdmittedSkills) {
     await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
@@ -496,9 +516,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     resolve: async () => preparedInstructions.value,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
-  const agentIdentity = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
-    ? await time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
-    : undefined;
+  const agentIdentity = preparedAgentIdentity.value;
   identityRedactor.values.push(...createAgentIdentityRedactor(agentIdentity?.privateKeyPem).values);
   const harness = agentHarnessType(agent.adapterType, runtimeConfig);
   const observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)

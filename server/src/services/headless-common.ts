@@ -227,6 +227,95 @@ export function enforceHeadlessScopes(
   }
 }
 
+function assertBoardCompanyAccess(
+  req: Request,
+  companyId: string,
+  isReadAction: boolean,
+): boolean {
+  const isLocalImplicit = req.actor.source === "local_implicit";
+  if (
+    !isLocalImplicit &&
+    !req.actor.isInstanceAdmin &&
+    !(req.actor.companyIds ?? []).includes(companyId)
+  ) {
+    throw forbidden("User does not have access to this company");
+  }
+  if (!isLocalImplicit && !req.actor.isInstanceAdmin && Array.isArray(req.actor.memberships)) {
+    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
+    if (!membership || membership.status !== "active") {
+      throw forbidden("User does not have active company access");
+    }
+    if (!isReadAction && membership.membershipRole === "viewer") {
+      throw forbidden("Viewer access is read-only");
+    }
+  }
+  return isLocalImplicit;
+}
+
+export function tryResolveFastBoardReadActor(
+  req: Request,
+  companyId: string,
+  opts: {
+    deploymentMode?: DeploymentMode;
+    requiredAction?: string;
+  } = {},
+): HeadlessActorContext | null {
+  if (!req.actor || req.actor.type === "none") {
+    return null;
+  }
+  if (req.actor.type !== "board" || req.actor.source === "board_key") {
+    return null;
+  }
+  if (req.header("x-paperclip-actor-profile")?.trim()) {
+    return null;
+  }
+  if (req.actor.keyLockedProfile?.trim()) {
+    return null;
+  }
+  if (req.header("x-paperclip-actor-scopes")?.trim()) {
+    return null;
+  }
+
+  const requiredAction = opts.requiredAction ?? "read";
+  if (!isReadOnlyHeadlessAction(requiredAction)) {
+    return null;
+  }
+
+  let isLocalImplicit: boolean;
+  try {
+    isLocalImplicit = assertBoardCompanyAccess(req, companyId, true);
+  } catch {
+    return null;
+  }
+
+  const deploymentMode: DeploymentMode =
+    opts.deploymentMode ??
+    (isLocalImplicit ? "local_trusted" : "authenticated");
+  const ctx: HeadlessActorContext = {
+    companyId,
+    companyName: "",
+    companyPrefix: "",
+    agentIdentityPolicy: resolveCompanyAgentIdentityPolicy(null, deploymentMode),
+    principalType: isLocalImplicit ? "local_trusted" : "user",
+    userId: req.actor.userId ?? null,
+    agentId: null,
+    agentName: null,
+    agentRole: null,
+    actorProfile: null,
+    scopes: req.actor.keyScopes ?? null,
+    isInstanceAdmin: Boolean(req.actor.isInstanceAdmin),
+    responsibleUserId: req.actor.userId ?? null,
+  };
+
+  try {
+    enforceHeadlessScopes(ctx, { action: requiredAction });
+  } catch {
+    return null;
+  }
+
+  return ctx;
+}
+
 export async function resolveHeadlessActor(
   db: Db,
   req: Request,
@@ -362,24 +451,7 @@ export async function resolveHeadlessActor(
     return ctx;
   }
 
-  // Board actor (local_implicit, session, board_key, cloud_tenant, etc.)
-  const isLocalImplicit = req.actor.source === "local_implicit";
-  if (
-    !isLocalImplicit &&
-    !req.actor.isInstanceAdmin &&
-    !(req.actor.companyIds ?? []).includes(companyId)
-  ) {
-    throw forbidden("User does not have access to this company");
-  }
-  if (!isLocalImplicit && !req.actor.isInstanceAdmin && Array.isArray(req.actor.memberships)) {
-    const membership = req.actor.memberships.find((item) => item.companyId === companyId);
-    if (!membership || membership.status !== "active") {
-      throw forbidden("User does not have active company access");
-    }
-    if (!isReadAction && membership.membershipRole === "viewer") {
-      throw forbidden("Viewer access is read-only");
-    }
-  }
+  const isLocalImplicit = assertBoardCompanyAccess(req, companyId, isReadAction);
 
   let keyScopes: ClientScopes | null = req.actor.keyScopes ?? null;
   let lockedProfile: string | null = req.actor.keyLockedProfile?.trim() || null;

@@ -2252,22 +2252,33 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 `;
     }
 
-    async function runStdio(behavior: "modern" | "exit-on-probe" | "silent" | "upgrading" | "downgrading" | "broken" | "modern-failing", calls: number, beforeCall?: (index: number, logPath: string) => void) {
+    async function runStdio(
+      behavior: "modern" | "exit-on-probe" | "silent" | "upgrading" | "downgrading" | "broken" | "modern-failing",
+      calls: number,
+      beforeCall?: (index: number, logPath: string) => void,
+      options?: { riskLevel?: "read" | "write" | "destructive"; toolName?: string },
+    ) {
       const dir = mkdtempSync(join(tmpdir(), "paperclip-stdio-protocol-"));
       const logPath = join(dir, "messages.jsonl");
       try {
         const company = await createCompany(db);
         const agent = await createAgent(db, company.id);
         const { run } = await createIssueAndRun(db, company.id, agent.id);
-        const applicationKey = `stdio-${behavior}`;
-        const localTool = await createLocalStdioMcpTool(db, company.id, { applicationKey, toolName: "echo", stdioScript: stdioScript(logPath, behavior) });
+        const toolName = options?.toolName ?? "echo";
+        const applicationKey = options ? `stdio-${behavior}-${options.riskLevel ?? "read"}-${toolName}` : `stdio-${behavior}`;
+        const localTool = await createLocalStdioMcpTool(db, company.id, {
+          applicationKey,
+          toolName,
+          ...(options?.riskLevel ? { riskLevel: options.riskLevel } : {}),
+          stdioScript: stdioScript(logPath, behavior),
+        });
         const profile = await allowToolsForAgent(db, company.id, agent.id, []);
         await db.insert(toolProfileEntries).values({
           companyId: company.id, profileId: profile.id, selectorType: "catalog_entry", effect: "include", catalogEntryId: localTool.catalogEntry.id,
         });
         const gateway = createTestToolGatewayService(db, { runtimeSupervisor: { idleTtlMs: 10_000 } });
         const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
-        const tool = expectedConnectedToolName({ applicationKey, connectionId: localTool.connection.id, toolName: "echo" });
+        const tool = expectedConnectedToolName({ applicationKey, connectionId: localTool.connection.id, toolName });
         const results = [];
         for (let index = 0; index < calls; index += 1) {
           beforeCall?.(index, logPath);
@@ -2290,6 +2301,23 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(methods).toEqual(["server/discover", "tools/call", "tools/call"]);
       const call = messages.find((message) => message.method === "tools/call")!;
       expect(call.params!._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/ui"]).toBeTruthy();
+    });
+
+    it("omits MCP Apps capability on mutating stdio calls for both stateless and legacy servers", async () => {
+      const modernWrite = await runStdio("modern", 1, undefined, { riskLevel: "write", toolName: "create_pull_request" });
+      expect(modernWrite.results.map((result) => (result.result as { content?: unknown }).content)).toEqual(["modern:hello-0"]);
+      const modernCall = modernWrite.messages.find((message) => message.method === "tools/call")!;
+      expect(modernCall.params!._meta["io.modelcontextprotocol/clientCapabilities"].extensions["io.modelcontextprotocol/ui"]).toBeUndefined();
+
+      const legacyWrite = await runStdio("exit-on-probe", 1, undefined, { riskLevel: "write", toolName: "create_pull_request" });
+      expect(legacyWrite.results.map((result) => (result.result as { content?: unknown }).content)).toEqual(["exit-on-probe:hello-0"]);
+      const legacyWriteInit = legacyWrite.messages.find((message) => message.method === "initialize")!;
+      expect(legacyWriteInit.params!.capabilities?.extensions?.["io.modelcontextprotocol/ui"]).toBeUndefined();
+
+      const legacyRead = await runStdio("exit-on-probe", 1, undefined, { riskLevel: "read", toolName: "list_pull_requests" });
+      expect(legacyRead.results.map((result) => (result.result as { content?: unknown }).content)).toEqual(["exit-on-probe:hello-0"]);
+      const legacyReadInit = legacyRead.messages.find((message) => message.method === "initialize")!;
+      expect(legacyReadInit.params!.capabilities?.extensions?.["io.modelcontextprotocol/ui"]).toBeTruthy();
     });
 
     it("starts a legacy stdio server again for the handshake when it exits on the probe", async () => {

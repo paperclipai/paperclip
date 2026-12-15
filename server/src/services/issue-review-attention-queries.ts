@@ -1,0 +1,689 @@
+import { and, eq, sql, type SQL } from "drizzle-orm";
+import {
+  agentWakeupRequests,
+  agents,
+  authUsers,
+  chatConversations,
+  chatEndpoints,
+  heartbeatRuns,
+  issueRecoveryActions,
+  issueThreadInteractions,
+  issues,
+  toolActionDeliveries,
+  toolActionRequests,
+  type Db,
+} from "@paperclipai/db";
+import { visibleIssueCondition } from "./issue-visibility.js";
+import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
+import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
+
+export type ReviewAttentionDb = Pick<Db, "select" | "selectDistinct">;
+
+export type ReviewAttentionAgentRow = {
+  id: string;
+  companyId: string;
+  name: string;
+  role: string;
+  title?: string | null;
+  status: string;
+  reportsTo: string | null;
+};
+
+export type SelectedReviewIssue = {
+  id: string;
+  companyId: string;
+  identifier: string | null;
+  title: string;
+  status: string;
+  projectId?: string | null;
+  goalId?: string | null;
+  parentId?: string | null;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  createdByAgentId: string | null;
+  createdByUserId?: string | null;
+  conversationAgentId: string | null;
+  conversationUserId: string | null;
+  conversationState: "active" | "waiting" | null;
+  executionRunId?: string | null;
+  executionPolicy: Record<string, unknown> | null;
+  executionState: Record<string, unknown> | null;
+  monitorNextCheckAt: Date | null;
+  monitorAttemptCount: number | null;
+  lastStatusDecisionId: string | null;
+  updatedAt: Date;
+};
+
+export type ReviewAttentionFactRow = {
+  id: string;
+  companyId: string;
+  issueId: string;
+  status: string;
+  createdAt: Date;
+};
+
+export type ActiveRunFact = {
+  id: string;
+  companyId: string;
+  issueId: string | null;
+  agentId: string;
+  status: string;
+  createdAt: Date;
+};
+
+export type ActiveWakeFact = {
+  id: string;
+  companyId: string;
+  issueId: string | null;
+  agentId: string;
+  status: string;
+  reason: string | null;
+  idempotencyKey: string | null;
+  runId: string | null;
+  createdAt: Date;
+};
+
+export type ToolDeliveryCandidateFact = {
+  id: string;
+  companyId: string;
+  issueId: string;
+  agentId: string | null;
+  createdAt: Date;
+};
+
+export type RunLinkedToolWakeFact = {
+  id: string;
+  runId: string | null;
+  idempotencyKey: string | null;
+};
+
+export type InteractionFact = {
+  id: string;
+  companyId: string;
+  issueId: string;
+  status: string;
+  kind: string;
+  createdByAgentId: string | null;
+  sourceRunId: string | null;
+  addresseeAgentId: string | null;
+  effectiveResolverPolicy: string;
+  resolverPolicyProvenance: string;
+  createdAt: Date;
+};
+
+export type RecoveryIssueFact = {
+  id: string;
+  companyId: string;
+  originKind: string | null;
+  originId: string | null;
+  status: string;
+  createdAt: Date;
+};
+
+export type UserNameFact = {
+  id: string;
+  name: string | null;
+};
+
+type RawWithDate<T extends { createdAt: Date }> = Omit<T, "createdAt"> & {
+  createdAt: string | Date;
+};
+
+type RawSelectedReviewIssue = Omit<SelectedReviewIssue, "monitorNextCheckAt" | "updatedAt"> & {
+  monitorNextCheckAt: string | Date | null;
+  updatedAt: string | Date;
+};
+
+export const reviewAttentionIssueSelect = {
+  id: issues.id,
+  companyId: issues.companyId,
+  identifier: issues.identifier,
+  title: issues.title,
+  status: issues.status,
+  projectId: issues.projectId,
+  goalId: issues.goalId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  createdByAgentId: issues.createdByAgentId,
+  createdByUserId: issues.createdByUserId,
+  conversationAgentId: issues.conversationAgentId,
+  conversationUserId: issues.conversationUserId,
+  conversationState: issues.conversationState,
+  executionRunId: issues.executionRunId,
+  executionPolicy: issues.executionPolicy,
+  executionState: issues.executionState,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
+  monitorAttemptCount: issues.monitorAttemptCount,
+  lastStatusDecisionId: issues.lastStatusDecisionId,
+  updatedAt: issues.updatedAt,
+};
+
+export function parseObject(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return {};
+  }
+  return value as Record<string, unknown>;
+}
+
+function meetsSlackWaitingScalarPreconditions(issue: SelectedReviewIssue): boolean {
+  if (issue.status !== "in_review") return false;
+  if (!issue.assigneeAgentId) return false;
+  if (issue.executionRunId !== null && issue.executionRunId !== undefined) return false;
+  if (issue.monitorNextCheckAt !== null) return false;
+  const executionState = parseObject(issue.executionState);
+  const stateStatus = typeof executionState.status === "string" ? executionState.status : "";
+  if (stateStatus === "pending" || stateStatus === "changes_requested") return false;
+  const monitor = parseObject(executionState.monitor);
+  const monitorStatus = typeof monitor.status === "string" ? monitor.status : "";
+  if (monitorStatus === "scheduled" || monitorStatus === "triggered") return false;
+  return true;
+}
+
+export async function excludeIdleSlackReviewIssues(
+  dbOrTx: ReviewAttentionDb,
+  companyId: string,
+  unknownSlackRows: SelectedReviewIssue[],
+): Promise<Set<string>> {
+  const candidateIds = unknownSlackRows
+    .filter(meetsSlackWaitingScalarPreconditions)
+    .map((row) => row.id);
+  if (candidateIds.length === 0) return new Set();
+
+  const waitingChatRows = await dbOrTx
+    .selectDistinct({ issueId: chatConversations.issueId })
+    .from(chatConversations)
+    .innerJoin(
+      chatEndpoints,
+      and(
+        eq(chatEndpoints.id, chatConversations.endpointId),
+        eq(chatEndpoints.companyId, chatConversations.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(chatConversations.companyId, companyId),
+        sql`${chatConversations.issueId} = any(${sql.param(candidateIds)}::uuid[])`,
+        sql`${chatConversations.state} = 'waiting'`,
+        sql`${chatEndpoints.provider} IN ('slack', 'speko')`,
+        sql`${chatEndpoints.status} IN ('active', 'verifying')`,
+      ),
+    );
+  const waitingIssueIds = waitingChatRows
+    .map((row) => row.issueId)
+    .filter((id): id is string => Boolean(id));
+  if (waitingIssueIds.length === 0) return new Set();
+
+  const idleRows = await dbOrTx
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        sql`${issues.id} = any(${sql.param(waitingIssueIds)}::uuid[])`,
+        sql`not (${nonIdleSlackIssueCondition()})`,
+      ),
+    );
+  return new Set(idleRows.map((row) => row.id));
+}
+
+export function queryToolActionDeliveryCandidates(
+  dbOrTx: ReviewAttentionDb,
+  companyId: string,
+  extraWhere: SQL | undefined,
+) {
+  return dbOrTx
+    .select({
+      id: toolActionDeliveries.actionRequestId,
+      companyId: toolActionDeliveries.companyId,
+      issueId: toolActionDeliveries.issueId,
+      agentId: toolActionRequests.requestedByAgentId,
+      createdAt: toolActionDeliveries.createdAt,
+    })
+    .from(toolActionDeliveries)
+    .innerJoin(
+      toolActionRequests,
+      and(
+        eq(toolActionRequests.id, toolActionDeliveries.actionRequestId),
+        eq(toolActionRequests.companyId, companyId),
+      ),
+    )
+    .innerJoin(
+      issueThreadInteractions,
+      and(
+        eq(issueThreadInteractions.id, toolActionDeliveries.interactionId),
+        eq(issueThreadInteractions.companyId, companyId),
+      ),
+    )
+    .innerJoin(
+      issues,
+      and(
+        eq(issues.id, toolActionDeliveries.issueId),
+        eq(issues.companyId, companyId),
+        eq(issues.assigneeAgentId, toolActionRequests.requestedByAgentId),
+      ),
+    )
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, toolActionRequests.requestedByAgentId),
+        eq(agents.companyId, companyId),
+      ),
+    )
+    .where(and(eq(toolActionDeliveries.companyId, companyId), extraWhere));
+}
+
+export function parseJsonArray<T>(value: unknown): T[] {
+  if (Array.isArray(value)) return value as T[];
+  if (typeof value === "string") {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  }
+  return [];
+}
+
+export function parseJsonDate(value: string | Date): Date {
+  return value instanceof Date ? value : new Date(value);
+}
+
+export function parseNullableJsonDate(value: string | Date | null | undefined): Date | null {
+  if (value === null || value === undefined) return null;
+  return value instanceof Date ? value : new Date(value);
+}
+
+export async function loadCombinedRecoveryIssues(
+  dbOrTx: ReviewAttentionDb,
+  companyId: string,
+  activeReviewIds: string[],
+): Promise<RecoveryIssueFact[]> {
+  const [combined] = await dbOrTx
+    .select({
+      rows: sql<unknown>`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          (
+            select
+              ${issues.id} as "id",
+              ${issues.companyId} as "companyId",
+              ${issues.originKind} as "originKind",
+              ${issues.originId} as "originId",
+              ${issues.status} as "status",
+              ${issues.createdAt} as "createdAt"
+            from ${issues}
+            where ${issues.companyId} = ${companyId}
+              and ${issues.originKind} = 'stranded_issue_recovery'
+              and ${issues.originId} is not null
+              and ${issues.originId} = any(${sql.param(activeReviewIds)}::text[])
+              and ${visibleIssueCondition()}
+              and ${issues.status} NOT IN ('done', 'cancelled')
+          )
+          union all
+          (
+            select
+              ${issues.id} as "id",
+              ${issues.companyId} as "companyId",
+              ${issues.originKind} as "originKind",
+              ${issues.originId} as "originId",
+              ${issues.status} as "status",
+              ${issues.createdAt} as "createdAt"
+            from ${issues}
+            where ${issues.companyId} = ${companyId}
+              and ${issues.originKind} = 'harness_liveness_escalation'
+              and ${issues.originId} is not null
+              and ${visibleIssueCondition()}
+              and ${issues.status} NOT IN ('done', 'cancelled')
+          )
+        ) t
+      )`,
+    })
+    .from(sql`(select 1) as _review_attention_recovery`);
+
+  return parseJsonArray<RawWithDate<RecoveryIssueFact>>(combined?.rows).map((row) => ({
+    ...row,
+    createdAt: parseJsonDate(row.createdAt),
+  }));
+}
+
+export async function loadConsolidatedReviewAttentionFacts(
+  dbOrTx: ReviewAttentionDb,
+  companyId: string,
+  targetReviewIds: string[],
+  options: {
+    loadIssues: boolean;
+    loadAgents: boolean;
+    loadApprovals: boolean;
+    loadRecoveryActions: boolean;
+    knownUserIds?: string[];
+  },
+) {
+  const emptyJson = sql<unknown>`'[]'::json`;
+  const reviewIssuesCte = options.loadIssues
+    ? sql`
+        _review_issues as materialized (
+          select
+            ${issues.id} as "id",
+            ${issues.companyId} as "companyId",
+            ${issues.identifier} as "identifier",
+            ${issues.title} as "title",
+            ${issues.status} as "status",
+            ${issues.projectId} as "projectId",
+            ${issues.goalId} as "goalId",
+            ${issues.parentId} as "parentId",
+            ${issues.assigneeAgentId} as "assigneeAgentId",
+            ${issues.assigneeUserId} as "assigneeUserId",
+            ${issues.createdByAgentId} as "createdByAgentId",
+            ${issues.createdByUserId} as "createdByUserId",
+            ${issues.conversationAgentId} as "conversationAgentId",
+            ${issues.conversationUserId} as "conversationUserId",
+            ${issues.conversationState} as "conversationState",
+            ${issues.executionRunId} as "executionRunId",
+            ${issues.executionPolicy} as "executionPolicy",
+            ${issues.executionState} as "executionState",
+            ${issues.monitorNextCheckAt} as "monitorNextCheckAt",
+            ${issues.monitorAttemptCount} as "monitorAttemptCount",
+            ${issues.lastStatusDecisionId} as "lastStatusDecisionId",
+            ${issues.updatedAt} as "updatedAt"
+          from ${issues}
+          where ${issues.companyId} = ${companyId}
+            and ${issues.id} = any(${sql.param(targetReviewIds)}::uuid[])
+        ),
+      `
+    : sql``;
+
+  const reviewIssuesExpr = options.loadIssues
+    ? sql`(select coalesce(json_agg(t), '[]'::json) from _review_issues t)`
+    : emptyJson;
+
+  const agentsExpr = options.loadAgents
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select
+            ${agents.id} as "id",
+            ${agents.companyId} as "companyId",
+            ${agents.name} as "name",
+            ${agents.role} as "role",
+            ${agents.title} as "title",
+            ${agents.status} as "status",
+            ${agents.reportsTo} as "reportsTo"
+          from ${agents}
+          where ${agents.companyId} = ${companyId}
+        ) t
+      )`
+    : emptyJson;
+
+  const approvalsExpr = options.loadApprovals
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select
+            approvals.id as "id",
+            issue_approvals.company_id as "companyId",
+            issue_approvals.issue_id as "issueId",
+            approvals.status as "status",
+            approvals.created_at as "createdAt"
+          from issue_approvals
+          inner join approvals on issue_approvals.approval_id = approvals.id
+          where issue_approvals.company_id = ${companyId}
+            and approvals.company_id = ${companyId}
+            and approvals.status IN ('pending', 'revision_requested')
+            and issue_approvals.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+        ) t
+      )`
+    : emptyJson;
+
+  const recoveryActionsExpr = options.loadRecoveryActions
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select
+            ${issueRecoveryActions.id} as "id",
+            ${issueRecoveryActions.companyId} as "companyId",
+            ${issueRecoveryActions.sourceIssueId} as "issueId",
+            ${issueRecoveryActions.status} as "status",
+            ${issueRecoveryActions.createdAt} as "createdAt"
+          from ${issueRecoveryActions}
+          where ${issueRecoveryActions.companyId} = ${companyId}
+            and ${issueRecoveryActions.status} IN ('active', 'escalated')
+            and ${issueRecoveryActions.sourceIssueId} = any(${sql.param(targetReviewIds)}::uuid[])
+        ) t
+      )`
+    : emptyJson;
+
+  const usersExpr = options.loadIssues
+    ? sql`(
+        select coalesce(json_agg(t), '[]'::json)
+        from (
+          select ${authUsers.id} as "id", ${authUsers.name} as "name"
+          from ${authUsers}
+          where ${authUsers.id} in (
+            select "assigneeUserId"
+            from _review_issues
+            where "assigneeUserId" is not null
+            union
+            select "executionState" -> 'currentParticipant' ->> 'userId'
+            from _review_issues
+            where jsonb_typeof("executionState") = 'object'
+              and jsonb_typeof("executionState" -> 'currentParticipant') = 'object'
+              and jsonb_typeof("executionState" -> 'currentParticipant' -> 'userId') = 'string'
+          )
+        ) t
+      )`
+    : options.knownUserIds && options.knownUserIds.length > 0
+      ? sql`(
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select ${authUsers.id} as "id", ${authUsers.name} as "name"
+            from ${authUsers}
+            where ${authUsers.id} = any(${sql.param(options.knownUserIds)}::text[])
+          ) t
+        )`
+      : emptyJson;
+
+  const [bundle] = await dbOrTx
+    .select({
+      reviewIssues: sql<unknown>`_bundle."reviewIssues"`,
+      activeRuns: sql<unknown>`_bundle."activeRuns"`,
+      activeWakes: sql<unknown>`_bundle."activeWakes"`,
+      undeliveredToolDeliveries: sql<unknown>`_bundle."undeliveredToolDeliveries"`,
+      runLinkedToolWakes: sql<unknown>`_bundle."runLinkedToolWakes"`,
+      agents: sql<unknown>`_bundle."agents"`,
+      interactions: sql<unknown>`_bundle."interactions"`,
+      approvals: sql<unknown>`_bundle."approvals"`,
+      recoveryActions: sql<unknown>`_bundle."recoveryActions"`,
+      recoveryIssues: sql<unknown>`_bundle."recoveryIssues"`,
+      users: sql<unknown>`_bundle."users"`,
+    })
+    .from(sql`(
+      with
+        ${reviewIssuesCte}
+        _active_runs as materialized (
+          select
+            ${heartbeatRuns.id} as "id",
+            ${heartbeatRuns.companyId} as "companyId",
+            coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') as "issueId",
+            ${heartbeatRuns.agentId} as "agentId",
+            ${heartbeatRuns.status} as "status",
+            ${heartbeatRuns.createdAt} as "createdAt"
+          from ${heartbeatRuns}
+          where ${heartbeatRuns.companyId} = ${companyId}
+            and ${heartbeatRuns.status} IN ('queued', 'running')
+        )
+      select
+        ${reviewIssuesExpr} as "reviewIssues",
+        (select coalesce(json_agg(t), '[]'::json) from _active_runs t) as "activeRuns",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              ${agentWakeupRequests.id} as "id",
+              ${agentWakeupRequests.companyId} as "companyId",
+              coalesce(
+                ${agentWakeupRequests.payload} ->> 'issueId',
+                ${agentWakeupRequests.payload} ->> 'taskId',
+                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+              ) as "issueId",
+              ${agentWakeupRequests.agentId} as "agentId",
+              ${agentWakeupRequests.status} as "status",
+              ${agentWakeupRequests.reason} as "reason",
+              ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+              ${agentWakeupRequests.runId} as "runId",
+              ${agentWakeupRequests.requestedAt} as "createdAt"
+            from ${agentWakeupRequests}
+            where ${agentWakeupRequests.companyId} = ${companyId}
+              and ${activeWakeupRequestStatusCondition()}
+          ) t
+        ) as "activeWakes",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              tool_action_deliveries.action_request_id as "id",
+              tool_action_deliveries.company_id as "companyId",
+              tool_action_deliveries.issue_id as "issueId",
+              tool_action_requests.requested_by_agent_id as "agentId",
+              tool_action_deliveries.created_at as "createdAt"
+            from tool_action_deliveries
+            inner join tool_action_requests
+              on tool_action_requests.id = tool_action_deliveries.action_request_id
+              and tool_action_requests.company_id = ${companyId}
+            inner join issue_thread_interactions
+              on issue_thread_interactions.id = tool_action_deliveries.interaction_id
+              and issue_thread_interactions.company_id = ${companyId}
+            inner join issues
+              on issues.id = tool_action_deliveries.issue_id
+              and issues.company_id = ${companyId}
+              and issues.assignee_agent_id = tool_action_requests.requested_by_agent_id
+            inner join agents
+              on agents.id = tool_action_requests.requested_by_agent_id
+              and agents.company_id = ${companyId}
+            where tool_action_deliveries.company_id = ${companyId}
+              and tool_action_deliveries.delivered_at is null
+              and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+              and issue_thread_interactions.status <> 'pending'
+              and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
+          ) t
+        ) as "undeliveredToolDeliveries",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              agent_wakeup_requests.id as "id",
+              agent_wakeup_requests.run_id as "runId",
+              agent_wakeup_requests.idempotency_key as "idempotencyKey"
+            from _active_runs
+            inner join agent_wakeup_requests
+              on agent_wakeup_requests.company_id = ${companyId}
+              and agent_wakeup_requests.run_id = _active_runs."id"
+            where agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+              and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+          ) t
+        ) as "runLinkedToolWakes",
+        ${agentsExpr} as "agents",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              ${issueThreadInteractions.id} as "id",
+              ${issueThreadInteractions.companyId} as "companyId",
+              ${issueThreadInteractions.issueId} as "issueId",
+              ${issueThreadInteractions.status} as "status",
+              ${issueThreadInteractions.kind} as "kind",
+              ${issueThreadInteractions.createdByAgentId} as "createdByAgentId",
+              ${issueThreadInteractions.sourceRunId} as "sourceRunId",
+              ${issueThreadInteractions.addresseeAgentId} as "addresseeAgentId",
+              ${issueThreadInteractions.effectiveResolverPolicy} as "effectiveResolverPolicy",
+              ${issueThreadInteractions.resolverPolicyProvenance} as "resolverPolicyProvenance",
+              ${issueThreadInteractions.createdAt} as "createdAt"
+            from ${issueThreadInteractions}
+            where ${issueThreadInteractions.companyId} = ${companyId}
+              and ${issueThreadInteractions.status} = 'pending'
+              and ${issueThreadInteractions.issueId} = any(${sql.param(targetReviewIds)}::uuid[])
+          ) t
+        ) as "interactions",
+        ${approvalsExpr} as "approvals",
+        ${recoveryActionsExpr} as "recoveryActions",
+        (
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            (
+              select
+                ${issues.id} as "id",
+                ${issues.companyId} as "companyId",
+                ${issues.originKind} as "originKind",
+                ${issues.originId} as "originId",
+                ${issues.status} as "status",
+                ${issues.createdAt} as "createdAt"
+              from ${issues}
+              where ${issues.companyId} = ${companyId}
+                and ${issues.originKind} = 'stranded_issue_recovery'
+                and ${issues.originId} is not null
+                and ${issues.originId} = any(${sql.param(targetReviewIds)}::text[])
+                and ${visibleIssueCondition()}
+                and ${issues.status} NOT IN ('done', 'cancelled')
+            )
+            union all
+            (
+              select
+                ${issues.id} as "id",
+                ${issues.companyId} as "companyId",
+                ${issues.originKind} as "originKind",
+                ${issues.originId} as "originId",
+                ${issues.status} as "status",
+                ${issues.createdAt} as "createdAt"
+              from ${issues}
+              where ${issues.companyId} = ${companyId}
+                and ${issues.originKind} = 'harness_liveness_escalation'
+                and ${issues.originId} is not null
+                and ${visibleIssueCondition()}
+                and ${issues.status} NOT IN ('done', 'cancelled')
+            )
+          ) t
+        ) as "recoveryIssues",
+        ${usersExpr} as "users"
+    ) as _bundle`);
+
+  return {
+    reviewIssues: parseJsonArray<RawSelectedReviewIssue>(bundle?.reviewIssues).map((row) => ({
+      ...row,
+      monitorNextCheckAt: parseNullableJsonDate(row.monitorNextCheckAt),
+      updatedAt: parseJsonDate(row.updatedAt),
+    })),
+    activeRuns: parseJsonArray<RawWithDate<ActiveRunFact>>(bundle?.activeRuns).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    activeWakes: parseJsonArray<RawWithDate<ActiveWakeFact>>(bundle?.activeWakes).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    undeliveredToolDeliveries: parseJsonArray<RawWithDate<ToolDeliveryCandidateFact>>(
+      bundle?.undeliveredToolDeliveries,
+    ).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    runLinkedToolWakes: parseJsonArray<RunLinkedToolWakeFact>(bundle?.runLinkedToolWakes),
+    agents: parseJsonArray<ReviewAttentionAgentRow>(bundle?.agents),
+    interactions: parseJsonArray<RawWithDate<InteractionFact>>(bundle?.interactions).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    approvals: parseJsonArray<RawWithDate<ReviewAttentionFactRow>>(bundle?.approvals).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    recoveryActions: parseJsonArray<RawWithDate<ReviewAttentionFactRow>>(
+      bundle?.recoveryActions,
+    ).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    recoveryIssues: parseJsonArray<RawWithDate<RecoveryIssueFact>>(bundle?.recoveryIssues).map((row) => ({
+      ...row,
+      createdAt: parseJsonDate(row.createdAt),
+    })),
+    users: parseJsonArray<UserNameFact>(bundle?.users),
+  };
+}

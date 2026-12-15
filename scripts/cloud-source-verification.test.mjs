@@ -200,13 +200,19 @@ test("incomplete discovery and API failures cannot bless a release", async () =>
 test("a missing or pending source proof waits and has a bounded deadline", async () => {
   let time = 0;
   let polls = 0;
+  let workflowLookups = 0;
   const { api } = fixture({ runs: [] });
   await assert.rejects(waitForSourceVerification(sha, {
-    api: async (path) => { if (path.endsWith(".yml")) polls += 1; return api(path); },
+    api: async (path) => {
+      if (path.endsWith(".yml")) workflowLookups += 1;
+      if (path.includes("/runs?")) polls += 1;
+      return api(path);
+    },
     now: () => time, sleep: async (ms) => { time += ms; }, timeoutMs: 50, intervalMs: 30, log: () => {},
   }), /timed out/);
   assert.equal(time, 50);
   assert.equal(polls, 2);
+  assert.equal(workflowLookups, 1);
 });
 
 test("pending verification succeeds when its exact job completes", async () => {
@@ -406,14 +412,15 @@ describe("image build source monitor", () => {
     assert.equal(f.cancellations.length, 1);
   });
 
-  test("a rerun racing a failed job is retried rather than canceling the image", async () => {
+  test("a rerun racing a failed job is retried after the 10s default interval rather than canceling the image", async () => {
     const f = fixture({ jobs: [{ ...proof, name: "General tests", conclusion: "failure" }],
       current: { ...sourceRun, run_attempt: 2 } });
-    let time = 0;
+    let time = 0, waits = [];
     const api = f.api;
     f.api = async path => time > 0 ? fixture().api(path) : api(path);
-    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } });
+    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { waits.push(ms); time += ms; } });
     assert.equal(result.jobId, proof.id);
+    assert.deepEqual(waits, [10_000]);
     assert.deepEqual(f.cancellations, []);
   });
 
@@ -709,6 +716,118 @@ describe("release candidate admission", () => {
     await assert.rejects(readSourceVerification(sha, f.api), SourceVerificationDeferred);
     delete f.current[completed.id];
     assert.equal(await readSourceVerification(sha, f.api), undefined);
+  });
+
+  test("a deferred completion racing transitioning jobs re-reads jobs instead of becoming a source failure", async () => {
+    const f = fixture();
+    const completed = f.runs[f.file][0];
+    f.runs[f.file] = [{ ...completed, status: "in_progress", conclusion: null }];
+    f.current[completed.id] = completed;
+    const settledJobs = [
+      job(completed, sourceAdmissionJob, "success"),
+      job(completed, "Runner chaos evals (not a publication gate)", "skipped"),
+      job(completed, sourceVerificationJob, "skipped"),
+      job(completed, "verify", "skipped"),
+    ];
+    let jobCalls = 0;
+    const api = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        jobCalls += 1;
+        return {
+          jobs: jobCalls === 1
+            ? [
+                settledJobs[0],
+                settledJobs[1],
+                settledJobs[2],
+                { ...settledJobs[3], status: "queued", conclusion: null },
+              ]
+            : settledJobs,
+        };
+      }
+      return f.api(path);
+    };
+    await assert.rejects(readSourceVerification(sha, api, { failFast: true }), SourceVerificationDeferred);
+    assert.equal(jobCalls, 2);
+
+    // If GitHub's jobs endpoint is still transitioning even on the re-read,
+    // wait for the next poll rather than cancelling the image build.
+    const apiStillTransitioning = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        return {
+          jobs: [
+            settledJobs[0],
+            settledJobs[1],
+            settledJobs[2],
+            { ...settledJobs[3], status: "queued", conclusion: null },
+          ],
+        };
+      }
+      return f.api(path);
+    };
+    assert.equal(await readSourceVerification(sha, apiStillTransitioning, { failFast: true }), undefined);
+
+    // A genuinely skipped source proof after verify ran still fails closed.
+    const apiVerifyRanProofSkipped = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        return {
+          jobs: [
+            settledJobs[0],
+            settledJobs[1],
+            settledJobs[2],
+            { ...settledJobs[3], conclusion: "success" },
+          ],
+        };
+      }
+      return f.api(path);
+    };
+    await assert.rejects(
+      readSourceVerification(sha, apiVerifyRanProofSkipped, { failFast: true }),
+      /did not pass/,
+    );
+
+    // If the run is already completed/success while the first jobs snapshot
+    // lagged with an unsettled proof job, re-reading jobs accepts the proof
+    // only after re-confirming the run attempt has not changed.
+    for (const attemptBumped of [false, true]) {
+      f.runs[f.file] = [completed];
+      let refreshJobCalls = 0;
+      let runReads = 0;
+      const apiRefreshedProof = async path => {
+        if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+          refreshJobCalls += 1;
+          return {
+            jobs: refreshJobCalls === 1
+              ? [
+                  settledJobs[0],
+                  settledJobs[1],
+                  { ...settledJobs[2], status: "in_progress", conclusion: null },
+                  { ...settledJobs[3], conclusion: "success" },
+                ]
+              : [
+                  settledJobs[0],
+                  settledJobs[1],
+                  { ...settledJobs[2], status: "completed", conclusion: "success" },
+                  { ...settledJobs[3], conclusion: "success" },
+                ],
+          };
+        }
+        if (path.endsWith(`/runs/${completed.id}`)) {
+          runReads += 1;
+          return runReads >= 2 && attemptBumped
+            ? { ...completed, run_attempt: 2 }
+            : completed;
+        }
+        return f.api(path);
+      };
+      const result = await readSourceVerification(sha, apiRefreshedProof, { failFast: true });
+      if (attemptBumped) {
+        assert.equal(result, undefined);
+      } else {
+        assert.deepEqual(result, { sha, runId: completed.id, attempt: 1, jobId: settledJobs[2].id });
+      }
+      assert.equal(refreshJobCalls, 2);
+      assert.equal(runReads, 2);
+    }
   });
 
   test("a competing consumer's accepted retry does not fail the losing consumer", async () => {

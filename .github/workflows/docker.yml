@@ -84,12 +84,38 @@ jobs:
         timeout-minutes: 5
         run: node scripts/runner-image-resolve.mjs inputs --dir "$RUNNER_TEMP/runner-image-resolve"
 
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create read-only GitHub App token for Runner image wait
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
+
       - name: Find the published Runner image of these inputs
         id: resolve
         timeout-minutes: 55
         env:
           WAIT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '' }}
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || (github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '') }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: |
           set -euo pipefail
           if [ "$WAIT" = true ]; then
@@ -147,11 +173,35 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version-file: .nvmrc
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Stop images when source checks fail and report runner waits
         id: watch
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs
 
   reuse_canary_image:
@@ -635,10 +685,34 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version-file: .nvmrc
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Require source proof and migrator admission before publication
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs --require-proof
 
   # Names the per-architecture digests as one manifest list under the real
@@ -706,11 +780,33 @@ jobs:
 
       # Revalidate the latest attempt after runner assignment without waiting
       # here. A concurrent source retry must invalidate the earlier proof.
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
       - name: Revalidate exact-source proof before publication
         if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs --check-proof
 
       - name: Create manifest list and push

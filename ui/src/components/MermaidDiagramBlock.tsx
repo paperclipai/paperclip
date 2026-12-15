@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { Maximize2 } from "lucide-react";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "../lib/utils";
+import { withStyleNonce } from "../lib/content-security-policy";
 import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
 
 let mermaidLoaderPromise: Promise<typeof import("mermaid").default> | null = null;
@@ -45,7 +46,9 @@ export function MermaidDiagramBlock({
         });
         const rendered = await mermaid.render(`paperclip-mermaid-${renderId}`, source);
         if (!active) return;
-        setSvg(rendered.svg);
+        // The diagram styles itself with a <style> element; the page policy
+        // admits it only with the page nonce.
+        setSvg(withStyleNonce(rendered.svg));
       })
       .catch((err) => {
         if (!active) return;

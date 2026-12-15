@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 1,
+  "slug": "dub",
+  "name": "Dub",
+  "description": "Manage short links, custom domains, analytics, tags, folders, customers, and partner programs via Dub's official hosted MCP server.",
+  "categories": [
+    "analytics",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/dub.png"
+  },
+  "urlPatterns": [
+    "https://mcp.dub.co/*",
+    "https://app.dub.co/*",
+    "https://api.dub.co/*"
+  ],
+  "docsUrl": "https://dub.co/docs/api-reference/introduction",
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with Dub API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Dub workspace to Dub's official hosted MCP server using a Dub API key.",
+      "defaults": {
+        "serverUrl": "https://mcp.dub.co/mcp"
+      },
+      "guidanceMd": "Create a workspace API key in your Dub dashboard under Settings → Tokens (https://app.dub.co/settings/tokens) and paste it here. Paperclip stores the key in its encrypted vault and sends it as `Authorization: Bearer <token>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Dub API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "dub_...",
+          "secret": true,
+          "helperMd": "Dub API keys are scoped to the workspace and permissions selected when creating the token at https://app.dub.co/settings/tokens."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.dub.co/settings/tokens",
+        "docs": "https://dub.co/docs/api-reference/introduction"
+      }
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "check_domain_status",
+      "get_campaign",
+      "get_campaign_summary",
+      "get_customer",
+      "get_customers",
+      "get_link_info",
+      "get_links",
+      "get_links_count",
+      "get_network_partner",
+      "get_qr_code",
+      "get_tags",
+      "list_bounty_submissions",
+      "list_campaign_events",
+      "list_campaigns",
+      "list_commissions",
+      "list_discount_codes",
+      "list_domains",
+      "list_events",
+      "list_folders",
+      "list_messages",
+      "list_partners",
+      "list_payouts",
+      "list_program_applications",
+      "retrieve_analytics",
+      "retrieve_partner_analytics",
+      "retrieve_partner_links",
+      "search_network_partners"
+    ],
+    "write": [
+      "bulk_create_links",
+      "create_campaign",
+      "create_discount_code",
+      "create_domain",
+      "create_folder",
+      "create_link",
+      "create_message",
+      "create_partner",
+      "create_partner_link",
+      "create_referrals_embed_token",
+      "create_tag",
+      "register_domain",
+      "track_lead",
+      "track_sale"
+    ],
+    "destructive": [
+      "approve_bounty_submission",
+      "approve_program_application",
+      "attribute_referring_partner",
+      "ban_partner",
+      "bulk_delete_links",
+      "bulk_update_commissions",
+      "bulk_update_links",
+      "create_commission",
+      "deactivate_partner",
+      "delete_campaign",
+      "delete_customer",
+      "delete_discount_code",
+      "delete_domain",
+      "delete_folder",
+      "delete_link",
+      "delete_tag",
+      "reactivate_partner",
+      "reject_bounty_submission",
+      "reject_program_application",
+      "unban_partner",
+      "update_campaign",
+      "update_commission",
+      "update_customer",
+      "update_domain",
+      "update_folder",
+      "update_link",
+      "update_partner_tags",
+      "update_partners_group",
+      "update_tag",
+      "upsert_link",
+      "upsert_partner_link"
+    ]
+  },
+  "agentInstructions": {
+    "id": "dub-default-v1",
+    "version": 1,
+    "text": "Use Dub to manage short links, analytics, domains, tags, folders, customers, and partner programs:\n- Start with read-only tools (`get_links`, `get_links_count`, `list_domains`, `get_tags`, `list_folders`, `list_partners`, `retrieve_analytics`) to inspect existing workspace state before creating or modifying resources.\n- Before retrying a failed creation call, inspect the matching resource list so retries never create duplicates: check `get_links` / `get_link_info` (or prefer `upsert_link` with an `externalId`) for links, `get_tags` for tags, `list_folders` for folders, and `list_partners` for partners.\n- Double-check target IDs and filters before invoking destructive or bulk actions (`delete_link`, `bulk_delete_links`, `delete_domain`, `ban_partner`, `bulk_update_links`)."
+  }
+}

@@ -5,6 +5,7 @@ import { and, desc, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unprocessable } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -236,18 +237,20 @@ export function workProductService(
     },
 
     listForIssue: async (issueId: string, options: { refreshPullRequests?: boolean } = {}) => {
-      const rows = await db
+      // Both selects are read-only, so a dropped or timed-out pooled
+      // connection can replay them. The pull-request refresh is not replayed.
+      const rows = await retryIdempotentDatabaseOperation(() => db
         .select()
         .from(issueWorkProducts)
         .where(eq(issueWorkProducts.issueId, issueId))
-        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
+        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
       const products = rows.map(toIssueWorkProduct);
       const runtimeServiceIds = products
         .map((product) => (product.type === "runtime_service" ? product.runtimeServiceId : null))
         .filter((value): value is string => Boolean(value));
       const reconciled = runtimeServiceIds.length === 0
         ? products
-        : reconcileRuntimeServiceWorkProducts(products, await db
+        : reconcileRuntimeServiceWorkProducts(products, await retryIdempotentDatabaseOperation(() => db
             .select({
               id: workspaceRuntimeServices.id,
               url: workspaceRuntimeServices.url,
@@ -255,7 +258,7 @@ export function workProductService(
               healthStatus: workspaceRuntimeServices.healthStatus,
             })
             .from(workspaceRuntimeServices)
-            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)])));
+            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)]))));
       return options.refreshPullRequests
         ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
         : reconciled;

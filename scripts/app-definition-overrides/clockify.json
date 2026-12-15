@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "clockify",
+  "name": "Clockify",
+  "description": "Inspect Clockify workspaces, projects, tags, and time entries, and log time or create projects via the Clockify v1 REST API.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/clockify.svg"
+  },
+  "urlPatterns": [
+    "https://app.clockify.me/*",
+    "https://api.clockify.me/*"
+  ],
+  "docsUrl": "https://docs.clockify.me/",
+  "agentInstructions": {
+    "id": "clockify-default-v1",
+    "version": 1,
+    "summary": "Guide agents on discovering Clockify user/workspace/project/tag IDs, logging time entries, and handling retries safely.",
+    "text": "Use Clockify to inspect workspaces, projects, tags, and time entries, and to log time entries or create projects.\n\n- Start with `clockify_get_user` or `clockify_list_workspaces` to obtain exact 24-character hex `workspaceId` and `userId` values, then use `clockify_list_projects` and `clockify_list_tags` for project and tag IDs.\n- Always pass ISO-8601 UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) for `start` and `end`.\n- If `clockify_create_time_entry` or `clockify_create_project` fails or times out, call `clockify_list_time_entries` or `clockify_list_projects` before retrying to avoid duplicate records."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use an API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Clockify using a vaulted personal API key from your Clockify Preferences.",
+      "defaults": {
+        "serverUrl": "https://api.clockify.me/api/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Clockify API key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Clockify API key",
+          "helperMd": "Generate an API key in Clockify under Preferences -> Advanced -> API. Paperclip stores it in the vault and sends it in the X-Api-Key header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-Api-Key",
+        "prefix": ""
+      },
+      "guidanceMd": "In Clockify, open Preferences -> Advanced -> API, generate a key for Paperclip, and paste it below.",
+      "riskTier": "S3",
+      "consoleLinks": {
+        "keys": "https://app.clockify.me/user/preferences#advanced",
+        "docs": "https://docs.clockify.me/"
+      }
+    }
+  ]
+}

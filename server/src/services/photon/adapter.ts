@@ -34,6 +34,10 @@ import {
   type PhotonAttachmentLocator,
 } from "./attachments.js";
 import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import {
+  extractPhotonLinkPreviewUrls,
+  isStandalonePhotonRichLinkText,
+} from "./rich-links.js";
 
 export interface PhotonThread {
   lineId: string;
@@ -610,6 +614,7 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       replyTo?: string;
       replaceMessageId?: string;
       retryUnknown?: boolean;
+      resolvePreviewUrl?: (url: string) => Promise<string>;
       assertCurrent(): Promise<void>;
     },
   ): Promise<{ id: string; messageIds: string[] }> {
@@ -681,20 +686,109 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
     const parts = splitPhotonText(text);
     if (options.replaceMessageId && (parts.length !== 1 || files.length))
       throw new Error("Photon cannot edit a multipart publication");
+    const singleStandaloneLink =
+      !options.replaceMessageId &&
+      parts.length === 1 &&
+      isStandalonePhotonRichLinkText(parts[0]!);
+    const previewUrls = options.replaceMessageId
+      ? []
+      : extractPhotonLinkPreviewUrls(text);
+    const urlsToResolve = singleStandaloneLink
+      ? [parts[0]!]
+      : previewUrls;
+    let resolvedPreviewMap: Record<string, string> = {};
+    if (options.resolvePreviewUrl && urlsToResolve.length > 0) {
+      const previewSourceDigest = createHash("sha256")
+        .update(JSON.stringify(urlsToResolve))
+        .digest("hex");
+      const previewLinksKey = `rendered-preview-links:${publicationId}`;
+      const existingLinks = await this.state.read<{
+        schema: 1;
+        sourceDigest: string;
+        urls: Record<string, string>;
+      }>(previewLinksKey);
+      if (existingLinks) {
+        if (existingLinks.sourceDigest !== previewSourceDigest) {
+          throw new Error("Photon publication payload changed after preparation");
+        }
+        resolvedPreviewMap = existingLinks.urls;
+      } else {
+        const hasLegacySendRecord = Boolean(
+          await this.state.read<SendRecord>(
+            singleStandaloneLink
+              ? `send:${publicationId}:text-0`
+              : `send:${publicationId}:link-0`,
+          ),
+        );
+        const resolved: Record<string, string> = {};
+        if (!hasLegacySendRecord) {
+          for (const candidate of urlsToResolve) {
+            try {
+              const substituted = await options.resolvePreviewUrl(candidate);
+              if (substituted && substituted !== candidate) {
+                resolved[candidate] = substituted;
+              }
+            } catch {
+            }
+          }
+        }
+        const pinnedLinks = await this.state.update<{
+          schema: 1;
+          sourceDigest: string;
+          urls: Record<string, string>;
+        }>(previewLinksKey, (current) => {
+          if (current) {
+            if (current.sourceDigest !== previewSourceDigest) {
+              throw new Error(
+                "Photon publication payload changed after preparation",
+              );
+            }
+            return current;
+          }
+          return {
+            schema: 1,
+            sourceDigest: previewSourceDigest,
+            urls: resolved,
+          };
+        });
+        resolvedPreviewMap = pinnedLinks.urls;
+      }
+    }
     let lastId: string | undefined;
     const messageIds: string[] = [];
     for (let index = 0; index < parts.length; index++) {
+      const partText =
+        singleStandaloneLink && index === 0
+          ? (resolvedPreviewMap[parts[0]!] ?? parts[0]!)
+          : parts[index]!;
       lastId = await this.sendPart(
         publicationId,
         `text-${index}`,
         {
           chatGuid: chat.guid,
-          text: parts[index],
+          text: partText,
           replyTo: options.replyTo,
           replaceMessageId: options.replaceMessageId,
         },
         undefined,
-        options,
+        singleStandaloneLink
+          ? { ...options, enableLinkPreview: true }
+          : options,
+      );
+      messageIds.push(lastId);
+    }
+    for (let index = 0; index < previewUrls.length; index++) {
+      const previewUrl = resolvedPreviewMap[previewUrls[index]!] ?? previewUrls[index]!;
+      lastId = await this.sendPart(
+        publicationId,
+        `link-${index}`,
+        {
+          chatGuid: chat.guid,
+          text: previewUrl,
+          replyTo: options.replyTo,
+        },
+        undefined,
+        { ...options, enableLinkPreview: true },
       );
       messageIds.push(lastId);
     }
@@ -736,7 +830,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       replaceMessageId?: string;
     },
     file: FileUpload | undefined,
-    options: { retryUnknown?: boolean; assertCurrent(): Promise<void> },
+    options: {
+      retryUnknown?: boolean;
+      enableLinkPreview?: boolean;
+      assertCurrent(): Promise<void>;
+    },
   ): Promise<string> {
     const key = `send:${publicationId}:${part}`;
     const digest = createHash("sha256")
@@ -824,7 +922,11 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
           : await this.withClient(client => client.messages.sendText(
               payload.chatGuid,
               payload.text!,
-              { clientMessageId, replyTo: payload.replyTo },
+              {
+                clientMessageId,
+                replyTo: payload.replyTo,
+                ...(options.enableLinkPreview ? { enableLinkPreview: true } : {}),
+              },
             ));
       if (!result.guid || !result.chatGuids.includes(payload.chatGuid))
         throw new Error("Photon returned an invalid send receipt");

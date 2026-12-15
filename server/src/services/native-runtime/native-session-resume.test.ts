@@ -749,8 +749,8 @@ describe("a source stopped because a newer GitHub review replaced it", () => {
 });
 
 describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
-  // The previous release bundled Agent SDK 0.3.286 and Codex 0.160.0 behind the
-  // same bridge command digests. The saved provider records that runtime, so the
+  // Earlier releases bundled Agent SDK 0.3.286 and Codex 0.160.0 or 0.170.0 behind
+  // the same bridge command digests. The saved provider records that runtime, so the
   // next run after the upgrade starts a fresh provider session in the same
   // workspace instead of resuming a conversation the new runtime cannot restore.
   const acpxExecution = (runId: string, acpxAgent: "claude" | "codex", model: string) =>
@@ -777,6 +777,7 @@ describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
   it.each([
     ["claude", "claude-opus-5-5", "0.3.286"],
     ["codex", "gpt-6.1-sol", "0.160.0"],
+    ["codex", "gpt-6.3-astra", "0.170.0"],
   ] as const)("starts a fresh %s provider session in the same workspace", (acpxAgent, model, priorRuntime) => {
     const current = acpxExecution(currentRunId, acpxAgent, model);
     const sameRelease = sourceWith(acpxExecution(previousRunId, acpxAgent, model));
