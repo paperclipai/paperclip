@@ -3,8 +3,13 @@ import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+/** A card that relays a native runtime's or an app's question: its answer goes back in that runtime's own shape. */
+export function isRuntimeQuestionCard(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
+  return Boolean(payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:"));
+}
+
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
-  if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
+  if (isRuntimeQuestionCard(payload, idempotencyKey)) return payload;
   const canonical = new Map(payload.questionSet?.questions.map(question => [question.id, question]));
   return {
     ...payload,
@@ -28,11 +33,18 @@ export function presentReviewQuestion(interaction: IssueThreadInteraction): Issu
   return { ...interaction, payload: pendingReviewQuestionPayload(interaction.payload, interaction.idempotencyKey) };
 }
 
+export interface QuestionAnswerOptions {
+  /** Accept a note beside the one option of a single-select answer. Never for a runtime's own question. */
+  noteWithChoice?: boolean;
+}
+
 function prepareQuestionInteractionAnswers(
   questionSet: PaperclipQuestionSetPayload,
   answers: readonly AskUserQuestionsAnswer[],
   storageQuestions: AskUserQuestionsPayload["questions"],
+  options: QuestionAnswerOptions = {},
 ) {
+  const notes = new Map<string, string>();
   const answerByQuestionId = new Map(answers.map((answer) => [answer.questionId, answer]));
   const response: PaperclipQuestionResponse = {
     schema: "paperclip.question_response.v1",
@@ -50,8 +62,17 @@ function prepareQuestionInteractionAnswers(
     } else {
       const customOptionId = storageQuestions.find((entry) => entry.id === question.id)
         ?.options.find((option) => option.freeText)?.id ?? null;
+      const selectedOptionIds = answer.optionIds.filter((optionId) => optionId !== customOptionId);
+      const note = answer.otherText?.trim() ? answer.otherText : null;
+      // A Paperclip card may take a note with its one choice ("I'll send footage" + the link). The portable contract
+      // keeps single-select to one value, because native runtimes have one slot for it, so the note is checked here.
+      if (options.noteWithChoice && note && question.answerMode === "single_select" && selectedOptionIds.length === 1) {
+        notes.set(question.id, note);
+        response.answers[question.id] = { selectedOptionIds };
+        continue;
+      }
       response.answers[question.id] = {
-        selectedOptionIds: answer.optionIds.filter((optionId) => optionId !== customOptionId),
+        selectedOptionIds,
         ...(answer.otherText !== undefined && answer.otherText !== null
           ? { customText: answer.otherText }
           : {}),
@@ -82,6 +103,13 @@ function prepareQuestionInteractionAnswers(
     }),
   };
   const parsed = parsePaperclipQuestionResponse(withoutPatterns, response);
+  for (const [questionId, note] of notes) {
+    if (answerableQuestionSet.questions.find((question) => question.id === questionId)?.customAnswer?.enabled !== true) {
+      throw new Error(`/response/answers/${questionId}/customText: custom answers are not enabled for this question`);
+    }
+    if (note.length > 100_000) throw new Error(`/response/answers/${questionId}/customText: must be at most 100000 characters`);
+    parsed.answers[questionId] = { ...parsed.answers[questionId], customText: note };
+  }
   const checks = answerableQuestionSet.questions.flatMap((question) => {
     const pattern = question.textValidation?.pattern;
     const answer = parsed.answers[question.id];
@@ -96,8 +124,9 @@ export async function parseQuestionInteractionAnswers(
   questionSet: PaperclipQuestionSetPayload,
   answers: readonly AskUserQuestionsAnswer[],
   storageQuestions: AskUserQuestionsPayload["questions"],
+  options: QuestionAnswerOptions = {},
 ): Promise<PaperclipQuestionResponse> {
-  const { parsed, checks } = prepareQuestionInteractionAnswers(questionSet, answers, storageQuestions);
+  const { parsed, checks } = prepareQuestionInteractionAnswers(questionSet, answers, storageQuestions, options);
   await validateQuestionPatterns(checks);
   return parsed;
 }
