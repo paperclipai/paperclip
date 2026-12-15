@@ -31,10 +31,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: pnpm
+          package-manager-cache: false
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Restore dependencies and build shared workspace outputs
+        uses: ./.github/actions/setup-ci-dependencies
 
       - name: Run server & adapter Vitest suites
         run: >-
