@@ -1,8 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { logger } from "../../middleware/logger.js";
+import {
+  CACHE_INVALIDATION_PEER_TOPIC,
+  attachCacheInvalidationPeerTransport,
+  cacheInvalidationBus,
+  receivePeerCacheInvalidation,
+  type PeerCacheInvalidationEnvelope,
+} from "../cache-invalidation-bus.js";
 import type { ToolGatewayDescriptor, ToolGatewayService } from "../tool-gateway.js";
 import {
   ASSIGNED_CATALOG_CACHE_BYTES,
@@ -24,6 +33,7 @@ import {
   assignedToolName,
   assignedToolNameCacheSize,
   createAssignedMcpTools,
+  invalidateAssignedMcpToolsCache,
 } from "./assigned-mcp-tools.js";
 
 function sizedSchema(bytes: number): Record<string, unknown> {
@@ -474,4 +484,213 @@ describe("shared assigned tool catalogs", () => {
     expect(firstChunk.nextSchemaOffset).not.toBeNull();
     rebuiltRaw.close();
   }, 30_000);
+});
+
+describe("cross-peer assigned MCP tool cache invalidation", () => {
+  beforeEach(() => {
+    cacheInvalidationBus.resetForTests();
+    invalidateAssignedMcpToolsCache();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    cacheInvalidationBus.resetForTests();
+    invalidateAssignedMcpToolsCache();
+  });
+
+  function makeDescriptors(prefix: string, count: number): ToolGatewayDescriptor[] {
+    return Array.from({ length: count }, (_, index) => ({
+      ...descriptor(`${prefix}:tool_${index}`),
+      parametersSchema: {
+        type: "object",
+        properties: { [`arg_${index}`]: { type: "string" } },
+      },
+    }));
+  }
+
+  it("evicts retained and shared catalogs across peers scoped by companyId and agentId without disturbing unrelated entries", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const companyA = `co-peer-a-${randomUUID()}`;
+    const companyB = `co-peer-b-${randomUUID()}`;
+    const listingA1 = () => makeDescriptors("peer-a1", 2);
+    const listingA2 = () => makeDescriptors("peer-a2", 2);
+    const listingB = () => makeDescriptors("peer-b", 2);
+
+    const makeSession = (
+      listing: () => ToolGatewayDescriptor[],
+      companyId: string,
+      agentId: string,
+    ) => {
+      const gateway = {
+        listToolsForNamedGateway: async () => listing(),
+      } as unknown as ToolGatewayService;
+      return createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: `gw-${agentId}`,
+        bearerToken: "token",
+        companyId,
+        agentId,
+      });
+    };
+
+    const sA1 = await makeSession(listingA1, companyA, "agent-1");
+    const sA2 = await makeSession(listingA2, companyA, "agent-2");
+    const sB = await makeSession(listingB, companyB, "agent-1");
+    const schemaA1Before = sA1.definitions()[0]!.inputSchema;
+    const schemaA2Before = sA2.definitions()[0]!.inputSchema;
+    const schemaBBefore = sB.definitions()[0]!.inputSchema;
+    sA1.close();
+    sA2.close();
+    sB.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(3);
+    expect(vi.getTimerCount()).toBe(3);
+
+    // Receive remote peer invalidation scoped to (companyA, agent-1).
+    const recv = receivePeerCacheInvalidation({
+      version: 1,
+      originBootId: "boot-web-remote",
+      originSeq: 1,
+      emittedAtMs: Date.now(),
+      scope: "assigned_mcp_tools",
+      companyId: companyA,
+      agentId: "agent-1",
+    });
+    expect(recv.applied).toBe(true);
+    // Only agent-1 in companyA is evicted and its retention timer is cancelled.
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(2);
+    expect(vi.getTimerCount()).toBe(2);
+
+    const rebuiltA1 = await makeSession(listingA1, companyA, "agent-1");
+    const reusedA2 = await makeSession(listingA2, companyA, "agent-2");
+    const reusedB = await makeSession(listingB, companyB, "agent-1");
+    expect(rebuiltA1.definitions()[0]!.inputSchema).not.toBe(schemaA1Before);
+    expect(reusedA2.definitions()[0]!.inputSchema).toBe(schemaA2Before);
+    expect(reusedB.definitions()[0]!.inputSchema).toBe(schemaBBefore);
+
+    rebuiltA1.close();
+    reusedA2.close();
+    reusedB.close();
+
+    // Company-wide invalidation evicts both agents in companyA, leaving companyB untouched.
+    receivePeerCacheInvalidation({
+      version: 1,
+      originBootId: "boot-web-remote",
+      originSeq: 2,
+      emittedAtMs: Date.now(),
+      scope: "assigned_mcp_tools",
+      companyId: companyA,
+    });
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("broadcasts local invalidateAssignedMcpToolsCache over HTTP peer transport", async () => {
+    const received: PeerCacheInvalidationEnvelope[] = [];
+    let onReceived!: () => void;
+    const delivered = new Promise<void>((resolve) => {
+      onReceived = resolve;
+    });
+
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          topic: string;
+          payload: PeerCacheInvalidationEnvelope;
+        };
+        if (parsed.topic === CACHE_INVALIDATION_PEER_TOPIC) {
+          received.push(parsed.payload);
+          onReceived();
+        }
+        res.statusCode = 204;
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as AddressInfo;
+    try {
+      attachCacheInvalidationPeerTransport({
+        localBootId: "boot-web-mcp",
+        broadcast: async (envelope) => {
+          await fetch(`http://127.0.0.1:${addr.port}/internal/peer/v1/messages`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ topic: CACHE_INVALIDATION_PEER_TOPIC, payload: envelope }),
+          });
+        },
+      });
+
+      invalidateAssignedMcpToolsCache({ companyId: "co-http", agentId: "agent-http" });
+      await delivered;
+
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        version: 1,
+        originBootId: "boot-web-mcp",
+        originSeq: 1,
+        scope: "assigned_mcp_tools",
+        companyId: "co-http",
+        agentId: "agent-http",
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
+
+  it("fences slow pre-invalidation catalog builds so stale snapshots never populate shared or retained caches", async () => {
+    const company = `co-fence-${randomUUID()}`;
+    const staleTools = makeDescriptors("fence", 2);
+    let resolveSlowListing!: (tools: ToolGatewayDescriptor[]) => void;
+
+    const slowGateway = {
+      listToolsForNamedGateway: () =>
+        new Promise<ToolGatewayDescriptor[]>((resolve) => {
+          resolveSlowListing = resolve;
+        }),
+    } as unknown as ToolGatewayService;
+
+    const slowSessionPromise = createAssignedMcpTools({
+      gateway: slowGateway,
+      gatewayPublicId: "gw-fence",
+      bearerToken: "token",
+      companyId: company,
+      agentId: "agent-fence",
+    });
+
+    // Remote invalidation arrives while slowSessionPromise is waiting on listToolsForNamedGateway.
+    receivePeerCacheInvalidation({
+      version: 1,
+      originBootId: "boot-web-fence",
+      originSeq: 1,
+      emittedAtMs: Date.now(),
+      scope: "assigned_mcp_tools",
+      companyId: company,
+      agentId: "agent-fence",
+    });
+
+    // Slow pre-invalidation session finishes: must NOT populate shared or retained caches!
+    resolveSlowListing(staleTools);
+    const slowSession = await slowSessionPromise;
+    expect(assignedCatalogCacheStats().entries).toBe(0);
+    slowSession.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
+
+    // Subsequent session builds fresh catalog and does NOT reuse the fenced snapshot.
+    const freshGateway = {
+      listToolsForNamedGateway: async () => staleTools.map((tool) => structuredClone(tool)),
+    } as unknown as ToolGatewayService;
+    const freshSession = await createAssignedMcpTools({
+      gateway: freshGateway,
+      gatewayPublicId: "gw-fence",
+      bearerToken: "token",
+      companyId: company,
+      agentId: "agent-fence",
+    });
+    expect(freshSession.definitions()[0]!.inputSchema).not.toBe(slowSession.definitions()[0]!.inputSchema);
+    expect(assignedCatalogCacheStats().entries).toBe(1);
+    freshSession.close();
+    expect(assignedRetainedCatalogCacheStats().entries).toBe(1);
+  });
 });
