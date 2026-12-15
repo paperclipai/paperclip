@@ -1,7 +1,7 @@
 import { centsToUsd, usdToCents } from "@paperclipai/shared";
 import { useEffect, useId, useState } from "react";
-import type { BudgetPolicySummary } from "@paperclipai/shared";
-import { AlertTriangle, PauseCircle, ShieldAlert, Wallet } from "lucide-react";
+import type { BudgetPolicySummary, BudgetWindowKind } from "@paperclipai/shared";
+import { AlertTriangle, Clock, PauseCircle, ShieldAlert, Wallet } from "lucide-react";
 import { cn, formatCents } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -19,8 +19,45 @@ function parseDollarInput(value: string) {
   return Math.round(parsed * 100);
 }
 
-function windowLabel(windowKind: BudgetPolicySummary["windowKind"]) {
-  return windowKind === "lifetime" ? "Lifetime budget" : "Monthly UTC budget";
+function parseRunCapInput(value: string) {
+  const normalized = value.trim();
+  if (normalized.length === 0) return 0;
+  const parsed = Number(normalized);
+  if (!Number.isInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
+const WINDOW_LABELS: Record<BudgetWindowKind, string> = {
+  calendar_month_utc: "Monthly UTC",
+  lifetime: "Lifetime",
+  rolling_24h: "Rolling 24 hours",
+  rolling_72h: "Rolling 72 hours",
+  rolling_7d: "Rolling 7 days",
+};
+
+const WINDOW_SHORT_LABELS: Record<BudgetWindowKind, string> = {
+  rolling_24h: "24h",
+  rolling_72h: "72h",
+  rolling_7d: "7d",
+  calendar_month_utc: "Month",
+  lifetime: "Lifetime",
+};
+
+const RUN_CAP_WINDOW_OPTIONS: BudgetWindowKind[] = [
+  "rolling_24h",
+  "rolling_72h",
+  "rolling_7d",
+  "calendar_month_utc",
+  "lifetime",
+];
+
+function windowLabel(windowKind: BudgetPolicySummary["windowKind"], metric: BudgetPolicySummary["metric"]) {
+  const prefix = WINDOW_LABELS[windowKind] ?? "Monthly UTC";
+  return metric === "attempted_runs" ? `${prefix} attempted-run cap` : `${prefix} budget`;
+}
+
+function formatRunCount(value: number) {
+  return `${Math.round(value)} ${Math.round(value) === 1 ? "run" : "runs"}`;
 }
 
 function statusTone(status: BudgetPolicySummary["status"]) {
@@ -32,6 +69,7 @@ function statusTone(status: BudgetPolicySummary["status"]) {
 export function BudgetPolicyCard({
   summary,
   onSave,
+  onWindowKindChange,
   onUnpricedUsagePolicyChange,
   onReservationChange,
   isSaving,
@@ -39,18 +77,22 @@ export function BudgetPolicyCard({
   variant = "card",
 }: {
   summary: BudgetPolicySummary;
-  onSave?: (amountCents: number) => void;
+  onSave?: (amount: number) => void;
+  onWindowKindChange?: (windowKind: BudgetWindowKind) => void;
   onReservationChange?: (cents: string) => void;
   onUnpricedUsagePolicyChange?: (policy: "block" | "allow") => void;
   isSaving?: boolean;
   compact?: boolean;
   variant?: "card" | "plain";
 }) {
-  const [draftBudget, setDraftBudget] = useState(centsInputValue(summary.amount));
+  const isRunCap = summary.metric === "attempted_runs";
+  const [draftBudget, setDraftBudget] = useState(
+    isRunCap ? String(summary.amount) : centsInputValue(summary.amount),
+  );
 
   useEffect(() => {
-    setDraftBudget(centsInputValue(summary.amount));
-  }, [summary.amount]);
+    setDraftBudget(isRunCap ? String(summary.amount) : centsInputValue(summary.amount));
+  }, [summary.amount, isRunCap]);
 
   const [reservation, setReservation] = useState(centsToUsd(summary.reservationCents ?? 0));
   const reservationErrorId = useId();
@@ -68,7 +110,7 @@ export function BudgetPolicyCard({
       onClick={() => { if (reservationCents !== null) onReservationChange(reservationCents); }}>Update reservation</Button>
   </div> : null;
 
-  const advancedSettings = onReservationChange || onUnpricedUsagePolicyChange ? (
+  const advancedSettings = !isRunCap && (onReservationChange || onUnpricedUsagePolicyChange) ? (
     <details className="space-y-3">
       <summary className="cursor-pointer text-sm font-medium">Advanced settings</summary>
       <div className="space-y-4">
@@ -84,47 +126,56 @@ export function BudgetPolicyCard({
     </details>
   ) : null;
 
-  const parsedDraft = parseDollarInput(draftBudget);
+  const parsedDraft = isRunCap ? parseRunCapInput(draftBudget) : parseDollarInput(draftBudget);
   const canSave = typeof parsedDraft === "number" && parsedDraft !== summary.amount && Boolean(onSave);
   const progress = summary.amount > 0 ? Math.min(100, summary.utilizationPercent) : 0;
-  const StatusIcon = summary.status === "hard_stop" ? ShieldAlert : summary.status === "warning" ? AlertTriangle : Wallet;
+  const StatusIcon = summary.status === "hard_stop" ? ShieldAlert : summary.status === "warning" ? AlertTriangle : isRunCap ? Clock : Wallet;
   const isPlain = variant === "plain";
+  const formatAmount = (value: number) => (isRunCap ? formatRunCount(value) : formatCents(value));
 
   const observedBudgetGrid = isPlain ? (
     <div className="grid gap-6 sm:grid-cols-2">
       <div>
-        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">Observed</div>
-        <div className="mt-2 text-xl font-semibold tabular-nums">{formatCents(summary.observedAmount)}</div>
+        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+          {isRunCap ? `Attempted starts (${WINDOW_SHORT_LABELS[summary.windowKind]})` : "Observed"}
+        </div>
+        <div className="mt-2 text-xl font-semibold tabular-nums">{formatAmount(summary.observedAmount)}</div>
         <div className="mt-1 text-xs text-muted-foreground">
           {summary.amount > 0 ? `${summary.utilizationPercent}% of limit` : "No cap configured"}
         </div>
       </div>
       <div>
-        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">Budget</div>
+        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+          {isRunCap ? "Hard cap" : "Budget"}
+        </div>
         <div className="mt-2 text-xl font-semibold tabular-nums">
-          {summary.amount > 0 ? formatCents(summary.amount) : "Disabled"}
+          {summary.amount > 0 ? formatAmount(summary.amount) : "Disabled"}
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          Soft alert at {summary.warnPercent}%{summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}
+          Soft alert at {summary.warnPercent}%{isRunCap ? " · Pre-lease enforced" : ""}{summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}
         </div>
       </div>
     </div>
   ) : (
     <div className="grid gap-3 sm:grid-cols-2">
       <div className="rounded-xl border border-border/70 bg-black/[0.18] px-4 py-3">
-        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">Observed</div>
-        <div className="mt-2 text-xl font-semibold tabular-nums">{formatCents(summary.observedAmount)}</div>
+        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+          {isRunCap ? `Attempted starts (${WINDOW_SHORT_LABELS[summary.windowKind]})` : "Observed"}
+        </div>
+        <div className="mt-2 text-xl font-semibold tabular-nums">{formatAmount(summary.observedAmount)}</div>
         <div className="mt-1 text-xs text-muted-foreground">
           {summary.amount > 0 ? `${summary.utilizationPercent}% of limit` : "No cap configured"}
         </div>
       </div>
       <div className="rounded-xl border border-border/70 bg-black/[0.18] px-4 py-3">
-        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">Budget</div>
+        <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+          {isRunCap ? "Hard cap" : "Budget"}
+        </div>
         <div className="mt-2 text-xl font-semibold tabular-nums">
-          {summary.amount > 0 ? formatCents(summary.amount) : "Disabled"}
+          {summary.amount > 0 ? formatAmount(summary.amount) : "Disabled"}
         </div>
         <div className="mt-1 text-xs text-muted-foreground">
-          Soft alert at {summary.warnPercent}%{summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}
+          Soft alert at {summary.warnPercent}%{isRunCap ? " · Pre-lease enforced" : ""}{summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}
         </div>
       </div>
     </div>
@@ -132,13 +183,13 @@ export function BudgetPolicyCard({
 
   const progressSection = (
     <div className="space-y-2">
-      {summary.pendingRunCount > 0 && <p className="text-sm text-destructive">{summary.pendingRunCount} completed runs await accounting.</p>}
-      {summary.unpricedEventCount > 0 && (
+      {!isRunCap && summary.pendingRunCount > 0 && <p className="text-sm text-destructive">{summary.pendingRunCount} completed runs await accounting.</p>}
+      {!isRunCap && summary.unpricedEventCount > 0 && (
         <p className="text-sm text-destructive">{summary.unpricedEventCount} usage events are unpriced. Known spend excludes their unknown cost.</p>
       )}
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>Remaining</span>
-        <span>{summary.amount > 0 ? formatCents(summary.remainingAmount) : "Unlimited"}</span>
+        <span>{summary.amount > 0 ? formatAmount(summary.remainingAmount) : "Unlimited"}</span>
       </div>
       <div className={cn("h-2 overflow-hidden rounded-full", isPlain ? "bg-border/70" : "bg-muted/70")}>
         <div
@@ -158,6 +209,16 @@ export function BudgetPolicyCard({
           style={{ width: `${progress}%` }}
         />
       </div>
+      {isRunCap && summary.attemptBreakdown && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-xs text-muted-foreground tabular-nums">
+          <span>Manual: <strong className="text-foreground">{summary.attemptBreakdown.manual}</strong></span>
+          <span>Scheduled: <strong className="text-foreground">{summary.attemptBreakdown.scheduled}</strong></span>
+          <span>Delegated: <strong className="text-foreground">{summary.attemptBreakdown.delegated}</strong></span>
+          <span>Webhook: <strong className="text-foreground">{summary.attemptBreakdown.webhook}</strong></span>
+          <span>Retried: <strong className="text-foreground">{summary.attemptBreakdown.retried}</strong></span>
+          <span>Pre-lease failed: <strong className="text-foreground">{summary.attemptBreakdown.preLeaseFailed}</strong></span>
+        </div>
+      )}
     </div>
   );
 
@@ -173,27 +234,62 @@ export function BudgetPolicyCard({
   ) : null;
 
   const saveSection = onSave ? (
-    <div className={cn("flex flex-col gap-3 sm:flex-row sm:items-end", isPlain ? "" : "rounded-xl border border-border/70 bg-background/50 p-3")}>
-      <div className="min-w-0 flex-1">
-        <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
-          Budget (USD)
-        </label>
-        <Input
-          value={draftBudget}
-          onChange={(event) => setDraftBudget(event.target.value)}
-          className="mt-2"
-          inputMode="decimal"
-          placeholder="0.00"
-        />
+    <div className={cn("space-y-3", isPlain ? "" : "rounded-xl border border-border/70 bg-background/50 p-3")}>
+      {isRunCap && onWindowKindChange && (
+        <div className="space-y-1.5">
+          <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+            Rolling window
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {RUN_CAP_WINDOW_OPTIONS.map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                disabled={isSaving}
+                onClick={() => onWindowKindChange(kind)}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                  summary.windowKind === kind
+                    ? "border-foreground/30 bg-foreground text-background"
+                    : "border-border bg-background text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {WINDOW_SHORT_LABELS[kind]}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+        <div className="min-w-0 flex-1">
+          <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
+            {isRunCap ? "Max attempted runs" : "Budget (USD)"}
+          </label>
+          <Input
+            value={draftBudget}
+            onChange={(event) => setDraftBudget(event.target.value)}
+            className="mt-2"
+            inputMode={isRunCap ? "numeric" : "decimal"}
+            placeholder={isRunCap ? "0" : "0.00"}
+          />
+        </div>
+        <Button
+          onClick={() => {
+            if (typeof parsedDraft === "number" && onSave) onSave(parsedDraft);
+          }}
+          disabled={!canSave || isSaving || parsedDraft === null}
+        >
+          {isSaving
+            ? "Saving..."
+            : isRunCap
+              ? summary.amount > 0
+                ? "Update cap"
+                : "Set cap"
+              : summary.amount > 0
+                ? "Update budget"
+                : "Set budget"}
+        </Button>
       </div>
-      <Button
-        onClick={() => {
-          if (typeof parsedDraft === "number" && onSave) onSave(parsedDraft);
-        }}
-        disabled={!canSave || isSaving || parsedDraft === null}
-      >
-        {isSaving ? "Saving..." : summary.amount > 0 ? "Update budget" : "Set budget"}
-      </Button>
     </div>
   ) : null;
 
@@ -206,7 +302,7 @@ export function BudgetPolicyCard({
               {summary.scopeType}
             </div>
             <div className="mt-2 text-xl font-semibold">{summary.scopeName}</div>
-            <div className="mt-2 text-sm text-muted-foreground">{windowLabel(summary.windowKind)}</div>
+            <div className="mt-2 text-sm text-muted-foreground">{windowLabel(summary.windowKind, summary.metric)}</div>
           </div>
           <div
             className={cn(
@@ -229,7 +325,9 @@ export function BudgetPolicyCard({
         {saveSection}
         {advancedSettings}
         {parsedDraft === null ? (
-          <p className="text-xs text-destructive">Enter a valid non-negative dollar amount.</p>
+          <p className="text-xs text-destructive">
+            {isRunCap ? "Enter a valid non-negative integer run cap." : "Enter a valid non-negative dollar amount."}
+          </p>
         ) : null}
       </div>
     );
@@ -244,7 +342,7 @@ export function BudgetPolicyCard({
               {summary.scopeType}
             </div>
             <CardTitle className="mt-1 text-base">{summary.scopeName}</CardTitle>
-            <CardDescription className="mt-1">{windowLabel(summary.windowKind)}</CardDescription>
+            <CardDescription className="mt-1">{windowLabel(summary.windowKind, summary.metric)}</CardDescription>
           </div>
           <div className={cn("inline-flex items-center gap-2 rounded-full border px-3 py-1 text-(length:--text-micro) uppercase tracking-(--tracking-caps)", statusTone(summary.status))}>
             <StatusIcon className="h-3.5 w-3.5" />
@@ -259,7 +357,9 @@ export function BudgetPolicyCard({
         {saveSection}
         {advancedSettings}
         {parsedDraft === null ? (
-          <p className="text-xs text-destructive">Enter a valid non-negative dollar amount.</p>
+          <p className="text-xs text-destructive">
+            {isRunCap ? "Enter a valid non-negative integer run cap." : "Enter a valid non-negative dollar amount."}
+          </p>
         ) : null}
       </CardContent>
     </Card>

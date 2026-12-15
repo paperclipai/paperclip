@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CompanyProvider } from "./context/CompanyContext";
 import { DialogProvider, useDialog } from "./context/DialogContext";
 import { OnboardingWizard } from "./components/OnboardingWizard";
+import { onboardingDraftStorage } from "./lib/onboarding-state";
 import "./index.css";
 
 /**
@@ -26,8 +27,9 @@ import "./index.css";
 
 const COMPANY = { id: "company-preview", name: "Initech", issuePrefix: "INI" };
 const SESSION_ID = "preview-session";
-const AUTH_URL = "https://claude.ai/oauth/authorize?code=true&client=paperclip";
-const OPENAI_URL = "https://auth.openai.com/codex/device";
+const AUTH_URL = new URL("#preview-claude", window.location.href).href;
+const OPENAI_URL = new URL("#preview-openai", window.location.href).href;
+const DEVICE_APPROVAL_KEY = "paperclip-preview-device-approval";
 
 /** How long the fake server takes to produce a prompt. */
 const PROMPT_LATENCY_MS = 1200;
@@ -61,6 +63,11 @@ function respond(pathname: string, method: string): Response {
   if (has("/instance/settings")) return json({ defaultEnvironmentId: "env-sandbox" });
 
   // No credential anywhere, which is what makes the step offer a sign-in.
+  if (pathname.endsWith("/ai-connections")) return json({ currentUserId: "preview-user", canManageConnections: true, connections: [] });
+  if (pathname.endsWith("/agents")) return json(method === "POST" ? { id: "agent-preview", pauseReason: "setup" } : []);
+  if (pathname.endsWith("/secrets") || pathname.endsWith("/me/user-secrets")) return json([]);
+  if (has("/ai-connections/login/")) return json({ connectionId: "preview-connection", grantId: "preview-grant" });
+  if (has("/agents/agent-preview")) return json({ id: "agent-preview", name: "CEO", runtimeConfig: {}, adapterConfig: {} });
   if (has("/auth-signal")) return json({ status: "absent" });
   if (has("/claude-oauth-token-status")) return json({}, 404);
   if (pathname.endsWith("/models")) return json([]);
@@ -108,6 +115,7 @@ function respond(pathname: string, method: string): Response {
       ].map(([type, label, panelMode, timeoutPolicy]) => ({
         type,
         label,
+        defaultRunner: "legacy",
         source: "builtin",
         modelsCount: 0,
         loaded: true,
@@ -124,10 +132,11 @@ function respond(pathname: string, method: string): Response {
     );
 
   // The browser-code login: a session, then a prompt once the latency passes.
+  if (pathname.endsWith("login-sessions/active")) return json({}, 404);
   if (has("/setup-token-login-sessions")) {
     if (has("/prompt")) {
       const ready = Date.now() - sessionStartedAt > PROMPT_LATENCY_MS;
-      return ready ? json({ authorizationUrl: AUTH_URL, transportAdvisory: null }) : json({}, 404);
+      return json({ authorizationUrl: ready ? AUTH_URL : null, transportAdvisory: null });
     }
     if (has("/completion")) return json({ storedSessionId: "stored-preview" });
     if (has("/code")) {
@@ -162,7 +171,7 @@ function respond(pathname: string, method: string): Response {
     const ready = Date.now() - sessionStartedAt > PROMPT_LATENCY_MS;
     return json({
       sessionId: SESSION_ID,
-      status: "pending",
+      status: Number(localStorage.getItem(DEVICE_APPROVAL_KEY)) >= sessionStartedAt ? "authenticated" : "pending",
       prompt: ready ? { url: OPENAI_URL, code: "Q2RJ-E1YIF" } : null,
     });
   }
@@ -206,7 +215,21 @@ function OpenOnConnectStep() {
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
-createRoot(document.getElementById("root")!).render(
+// The preview starts after the naming step and keeps its draft off the app's storage.
+let previewDraft: string | null = JSON.stringify({ createdCompanyId: COMPANY.id, agentName: "CEO", step: 4 });
+onboardingDraftStorage.read = () => previewDraft;
+onboardingDraftStorage.write = value => { previewDraft = value; };
+onboardingDraftStorage.clear = () => { previewDraft = null; };
+
+const root = createRoot(document.getElementById("root")!);
+if (location.hash === "#preview-claude") {
+  root.render(<main className="p-8">Return to the preview and enter the sample code <code>preview-code</code>.</main>);
+} else if (location.hash === "#preview-openai") {
+  root.render(<main className="p-8"><button onClick={() => {
+    localStorage.setItem(DEVICE_APPROVAL_KEY, String(Date.now()));
+    window.close();
+  }}>Approve preview code Q2RJ-E1YIF</button></main>);
+} else root.render(
   <StrictMode>
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>

@@ -8,6 +8,7 @@ import { museOAuth } from "../services/muse-oauth.js";
 import { McpOAuthError } from "../services/public-mcp/oauth.js";
 import { museReceiver } from "../services/muse-receiver.js";
 import { museReceiverAssets, musePublicOrigin } from "../services/muse-setup.js";
+import type { LiveOrigin } from "../services/live-origin.js";
 import { museInvitationService } from "../services/muse-invitations.js";
 import { agentService } from "../services/agents.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
@@ -16,7 +17,7 @@ import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { HttpError, badRequest, forbidden, notFound, unauthorized, payloadTooLarge } from "../errors.js";
 function bearer(req:Request) {const header=req.get("authorization")??"";if(!/^Bearer [A-Za-z0-9_-]{20,200}$/.test(header))throw unauthorized("A Muse bearer credential is required.");return header.slice(7);}
 /** Exact manifest is registered here and consumed by Cloud. No adjacent namespace has machine authority. */
-export function museTransportRoutes(db:Db,publicOrigin?:string,options:{allowLegacyCredentials?:boolean}={}) {
+export function museTransportRoutes(db:Db,publicOrigin?: LiveOrigin<string | undefined>,options:{allowLegacyCredentials?:boolean}={}) {
   const router=Router(),identity=museIdentity(db),broker=museExternalAgents(db,{publicOrigin}),receiver=museReceiver(db);
   router.use((req,res,next)=>{
     if(!req.originalUrl.startsWith("/api/muse"))return next();
@@ -81,7 +82,7 @@ export function museTransportRoutes(db:Db,publicOrigin?:string,options:{allowLeg
   }
   return router;
 }
-export function museBoardRoutes(db:Db,publicOrigin?:string) {
+export function museBoardRoutes(db:Db,publicOrigin?: LiveOrigin<string | undefined>) {
   const router=Router(),broker=museExternalAgents(db,{publicOrigin}),invitations=museInvitationService(db);
   async function scope(req:Request,write=false) {
     const companyId=z.uuid().parse(req.params.companyId);assertBoard(req);assertCompanyAccess(req,companyId);

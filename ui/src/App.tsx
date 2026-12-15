@@ -1,6 +1,7 @@
+import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
@@ -10,8 +11,9 @@ import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
-import { CasesExperimentalGate } from "./components/CasesExperimentalGate";
 import { StatusCardsExperimentalGate } from "./components/StatusCardsExperimentalGate";
+import { instanceSettingsApi } from "./api/instanceSettings";
+import { queryKeys } from "./lib/queryKeys";
 import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
 import { HiddenSettingsPageGate } from "./components/HiddenSettingsPageGate";
 import { IsolatedWorkspacesRouteGate } from "./components/IsolatedWorkspacesRouteGate";
@@ -34,9 +36,11 @@ import { useChatConnectorsEnabled } from "./hooks/useChatConnectorsEnabled";
 import { canEnterAppsConnect } from "./pages/apps/app-connect-policy";
 import { NotFoundPage } from "./pages/NotFound";
 import { useCompany } from "./context/CompanyContext";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
 import { loadLastInboxTab } from "./lib/inbox";
-import { TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
+import { isLikelyMineRoute, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
@@ -74,8 +78,6 @@ const BootstrapSetupUxLab = lazy(() => import("./pages/BootstrapSetupUxLab").the
 const ResponsibleUserDenialUxLab = lazy(() => import("./pages/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })));
 const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollaborationUxLab").then((module) => ({ default: module.CrossIssueCollaborationUxLab })));
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
-const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: module.Cases })));
-const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
 const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
@@ -90,6 +92,18 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
+const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
+const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
+const RecordPathRoute = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordPathRoute })));
+
+function RecordsExperimentalGate({ children }: { children: ReactNode }) {
+  const { data: experimentalSettings, isFetched } = useQuery({
+    queryKey: queryKeys.instance.experimentalSettings,
+    queryFn: () => instanceSettingsApi.getExperimental(),
+  });
+  if (!isFetched) return null;
+  return experimentalSettings?.enableRecords === true ? <>{children}</> : <CompanyHomeRedirect />;
+}
 const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) => ({ default: module.RoutineDetail })));
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));
@@ -210,6 +224,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="tools" element={<LegacyToolsRedirect />} />
       <Route path="tools/:tab" element={<LegacyToolsRedirect />} />
       <Route path="apps" element={<Browse />} />
+      <Route path="apps/plugin/:pluginKey" element={<Browse />} />
+      <Route path="apps/category/:categoryId" element={<Browse />} />
       <Route path="apps/tailscale" element={<TailscaleConnector />} />
       <Route path="apps/assistant-connection" element={<AssistantConnection />} />
       <Route path="apps/browse" element={<Navigate to="/apps" replace />} />
@@ -349,14 +365,6 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       ) : null}
       <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
       <Route
-        path="cases"
-        element={<CasesExperimentalGate><Cases /></CasesExperimentalGate>}
-      />
-      <Route
-        path="cases/:caseIdentifier"
-        element={<CasesExperimentalGate><CaseDetail /></CasesExperimentalGate>}
-      />
-      <Route
         path="status"
         element={<StatusCardsExperimentalGate><StatusCards /></StatusCardsExperimentalGate>}
       />
@@ -367,6 +375,18 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       {/* Back-compat: the board lived at /status-cards before PAP-15223. */}
       <Route path="status-cards" element={<StatusCardsLegacyRedirect />} />
       <Route path="status-cards/:cardId" element={<StatusCardsLegacyRedirect />} />
+      <Route
+        path="records"
+        element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
+      />
+      <Route
+        path="records/item/:recordId"
+        element={<RecordsExperimentalGate><RecordDetail /></RecordsExperimentalGate>}
+      />
+      <Route
+        path="records/*"
+        element={<RecordsExperimentalGate><RecordPathRoute /></RecordsExperimentalGate>}
+      />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
       <Route path="routines/:routineId/:section" element={<RoutineDetail />} />
@@ -468,8 +488,8 @@ function AppsConnectEntryRoute({
 } = {}) {
   const location = useLocation();
   const searchParams = new URLSearchParams(location.search);
-  const { enabled: chatConnectorsEnabled, githubEnabled: githubReviewBotsEnabled } = useChatConnectorsEnabled();
-  return canEnterAppsConnect(searchParams, { chatConnectorsEnabled, githubReviewBotsEnabled })
+  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
+  return canEnterAppsConnect(searchParams, { chatConnectorsEnabled })
     ? <AppsConnect credentialSource={credentialSource} />
     : <Navigate to="/apps" replace />;
 }
@@ -780,9 +800,11 @@ function NoCompaniesStartPage() {
 }
 
 export function App() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const queryClient = useContext(QueryClientContext);
+  const { selectedCompanyId } = useCompany();
   const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
-  const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded } = useCoordinatorWorkspaceEnabled();
+  const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded, userId } = useCoordinatorWorkspaceEnabled();
   const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
   const streamlinedUiLoaded = classicStreamlinedUiLoaded && coordinatorWorkspaceLoaded;
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
@@ -792,6 +814,14 @@ export function App() {
     if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
     else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
   }, [pathname]);
+  useEffect(() => {
+    // Start the Mine snapshot request as soon as company + identity resolve,
+    // without waiting for ShellConfigurationGate (workspace preferences) to settle.
+    if (!queryClient || !selectedCompanyId || !userId) return;
+    if (isLikelyMineRoute(pathname, search)) {
+      void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
+    }
+  }, [pathname, queryClient, search, selectedCompanyId, userId]);
 
   // One route tree for both the router and the page-load measurement, so
   // every page is measured under its route pattern.
@@ -832,12 +862,12 @@ export function App() {
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
-          <Route path="cases" element={<UnprefixedBoardRedirect />} />
-          <Route path="cases/:caseIdentifier" element={<UnprefixedBoardRedirect />} />
           <Route path="status" element={<UnprefixedBoardRedirect />} />
           <Route path="status/:cardId" element={<UnprefixedBoardRedirect />} />
           <Route path="status-cards" element={<UnprefixedBoardRedirect />} />
           <Route path="status-cards/:cardId" element={<UnprefixedBoardRedirect />} />
+          <Route path="records" element={<UnprefixedBoardRedirect />} />
+          <Route path="records/*" element={<UnprefixedBoardRedirect />} />
           <Route path="artifacts" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities/:responsibilityId" element={<UnprefixedBoardRedirect />} />
@@ -899,11 +929,11 @@ export function App() {
   );
 
   return (
-    <>
+    <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
       <PageLoadTracker routes={routeTree} />
       <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
       <OnboardingWizardVariant />
-    </>
+    </AnnouncementVisitProvider>
   );
 }

@@ -4,6 +4,7 @@ import { NATIVE_PROVIDER_CATALOGS } from "../native-provider-catalogs.js";
 import { classifyRailwayToolRisk, isRailwayEndpoint } from "../railway.js";
 import { braintrustRisk } from "./braintrust/risk.js";
 import { enterpretRisk } from "./enterpret/risk.js";
+import { okaraRisk } from "./okara/risk.js";
 
 interface ToolDescriptor {
   name: string;
@@ -50,6 +51,7 @@ const reviewedPolicies: ReviewedToolPolicy[] = [
   })),
   { sourceTemplateKey: "enterpret", quarantineNewEntries: true, classifyRisk: enterpretRisk },
   { sourceTemplateKey: "braintrust", quarantineNewEntries: true, classifyRisk: braintrustRisk },
+  { sourceTemplateKey: "okara", quarantineNewEntries: true, classifyRisk: okaraRisk },
 ];
 
 /**

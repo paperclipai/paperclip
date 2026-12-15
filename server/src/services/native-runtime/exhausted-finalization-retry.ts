@@ -1,4 +1,4 @@
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { heartbeatRuns, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { nativeSha256 } from "./canonical.js";
@@ -16,6 +16,18 @@ export const EXHAUSTED_FINALIZATION_FAILURE_CODE = "native_finalization_retry_ex
 export const EXHAUSTED_FINALIZATION_RETRY_KIND = "exhausted_finalization_retry";
 /** If the immediate re-finalization is lost (for example, a restart), the result-commit worker runs it then. */
 const REFINALIZATION_FALLBACK_DELAY_MS = 30_000;
+
+type FinalizationRowColumns = {
+  companyId: SQLWrapper;
+  runId: SQLWrapper;
+  issueId: SQLWrapper;
+  phase: SQLWrapper;
+  failureCode: SQLWrapper;
+  leaseOwner: SQLWrapper;
+  resultId: SQLWrapper;
+  failureDetail: SQLWrapper;
+  recoveryHistory: SQLWrapper;
+};
 
 /** True for a run row whose saved result only needs finalizing again. Correlated on `heartbeat_runs`. */
 export function exhaustedNativeFinalizationCondition(): SQL<boolean> {
@@ -35,6 +47,25 @@ export function exhaustedNativeFinalizationCondition(): SQL<boolean> {
 }
 
 /**
+ * Same predicate as `exhaustedNativeFinalizationCondition()`, evaluated against
+ * an already-LEFT-JOINed `native_run_finalizations` alias (`nrf`) to avoid an
+ * extra correlated lookup per row.
+ */
+export function exhaustedNativeFinalizationJoinedSql(nrf: FinalizationRowColumns): SQL<boolean> {
+  return sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
+    and ${nrf.runId} is not null and ${nrf.issueId} = ${heartbeatRuns.nativeIssueId}
+    and ${nrf.phase} = 'terminal_failure' and ${nrf.failureCode} = ${EXHAUSTED_FINALIZATION_FAILURE_CODE}
+    and ${nrf.leaseOwner} is null and ${nrf.resultId} is not null
+    and ${nrf.failureDetail}->'successorRunId' is null
+    then exists (select 1 from ${nativeRunResults}
+      where ${nativeRunResults.id} = ${nrf.resultId}
+        and ${nativeRunResults.companyId} = ${nrf.companyId}
+        and ${nativeRunResults.runId} = ${nrf.runId}
+        and ${nativeRunResults.schemaStatus} = 'accepted')
+    else false end`;
+}
+
+/**
  * True while a saved-result Retry of this succeeded run is still being applied
  * (including its bounded automatic retries). The task shows work in progress.
  * The finalizer ends it by committing or by going terminal again.
@@ -47,6 +78,18 @@ export function savedResultRetryPendingCondition(): SQL<boolean> {
         and ${nativeRunFinalizations.resultId} is not null
         and ${nativeRunFinalizations.phase} not in ('committed', 'terminal_failure')
         and ${nativeRunFinalizations.recoveryHistory} @> ${JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }])}::jsonb))`;
+}
+
+/**
+ * Same predicate as `savedResultRetryPendingCondition()`, evaluated against an
+ * already-LEFT-JOINed `native_run_finalizations` alias (`nrf`).
+ */
+export function savedResultRetryPendingJoinedSql(nrf: FinalizationRowColumns): SQL<boolean> {
+  return sql<boolean>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'succeeded'
+    and ${nrf.runId} is not null and ${nrf.resultId} is not null
+    and ${nrf.phase} not in ('committed', 'terminal_failure')
+    then coalesce(${nrf.recoveryHistory} @> ${JSON.stringify([{ kind: EXHAUSTED_FINALIZATION_RETRY_KIND }])}::jsonb, false)
+    else false end`;
 }
 
 /**

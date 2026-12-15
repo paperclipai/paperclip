@@ -1,6 +1,6 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { agents, authUsers, companyMemberships, issueComments, issues, type Db } from "@paperclipai/db";
-import type { LiveEvent } from "@paperclipai/shared";
+import { isUuidLike, type LiveEvent } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { redactActivityDetails } from "../services/activity-log.js";
@@ -16,27 +16,56 @@ export async function activityToastIdentity(
   const actorType = typeof payload.actorType === "string" ? payload.actorType : null;
   const actorId = typeof payload.actorId === "string" ? payload.actorId : null;
   const actorIdentity = { actorType, actorId };
-  if (!TOAST_ACTIONS.has(String(payload.action))) return actorIdentity;
 
   const issueId = payload.entityType === "issue" && typeof payload.entityId === "string"
     ? payload.entityId : null;
+  const details = payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
+    ? payload.details as Record<string, unknown> : {};
+  if (issueId && payload.action === "issue.queued_comment_steered" && typeof details.commentId === "string" && isUuidLike(details.commentId)) {
+    // Signed-in clients need only the affected comment in the authorized task.
+    try {
+      const [comment] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+        eq(issueComments.id, details.commentId), isNull(issueComments.deletedAt),
+      )).limit(1);
+      return { ...actorIdentity, commentInputId: comment?.id };
+    } catch (err) {
+      logger.warn({ err, companyId, issueId }, "steered comment identity lookup failed");
+      return actorIdentity;
+    }
+  }
+  // The committer inspected the locked issue and the final effects. The live
+  // hint carries no assessment, run, or linked-task identifiers.
+  if (issueId && payload.action === "issue.status_decision_recorded" && actorType === "system" &&
+      actorId === "native-status-committer" && payload.chatTaskPanelsUnchanged === true) {
+    return { ...actorIdentity, chatTaskPanelsUnchanged: true };
+  }
+  if (!TOAST_ACTIONS.has(String(payload.action))) return actorIdentity;
   let issueIdentifier: string | null = null;
   let issueTitle: string | null = null;
+  let chatTaskPanelsUnchanged = false;
   if (issueId) {
     try {
       const [issue] = await db
-        .select({ identifier: issues.identifier, title: issues.title })
+        .select({ identifier: issues.identifier, title: issues.title, conversationAgentId: issues.conversationAgentId })
         .from(issues)
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
         .limit(1);
       issueIdentifier = issue?.identifier ?? null;
       issueTitle = issue?.title ?? null;
+      if (issue?.conversationAgentId && payload.action === "issue.updated") {
+        // A chat's own title and status do not feed its linked-task projections.
+        // Unknown edits can change access or scope and must still refresh them.
+        chatTaskPanelsUnchanged = (actorType === "system" && actorId === "conversation")
+          || (Object.hasOwn(details, "status") || Object.hasOwn(details, "title"))
+             && Object.keys(details).every(key => ["status", "title", "identifier", "previousStatus", "source",
+               "reopened", "reopenedFrom", "_previous"].includes(key))
+             && Object.keys(details._previous ?? {}).every(key => key === "title" || key === "status");
+      }
     } catch (err) {
       logger.warn({ err, companyId, issueId }, "task toast identifier lookup failed");
     }
   }
-  const details = payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
-    ? payload.details as Record<string, unknown> : {};
   let notificationDetails = activityToastDetails(payload.action, { ...details, bodySnippet: undefined });
   if (issueId) {
     try {
@@ -47,9 +76,18 @@ export async function activityToastIdentity(
             eq(issueComments.id, details.commentId), isNull(issueComments.deletedAt))).limit(1);
         bodySnippet = comment?.body;
       }
+      // Task titles are checked for secrets when they are written (see
+      // task-title-secrets.ts), so only the comment body needs the task's run
+      // secret registry here. A failed body check never hides the task name.
+      const registeredSafe = bodySnippet
+        ? await createRunSecretRedactionRegistry(db).redactForIssueNotification(companyId, issueId, { bodySnippet })
+          .catch((err) => {
+            logger.warn({ err, companyId, issueId }, "task notification content redaction failed");
+            return {};
+          })
+        : {};
       if (issueTitle || bodySnippet) {
-        const registeredSafe = await createRunSecretRedactionRegistry(db).redactForIssueNotification(companyId, issueId, { issueTitle, bodySnippet });
-        const safe = await redactActivityDetails(db, registeredSafe);
+        const safe = await redactActivityDetails(db, { issueTitle, ...registeredSafe });
         issueTitle = typeof safe?.issueTitle === "string" ? safe.issueTitle : null;
         notificationDetails = activityToastDetails(payload.action, { ...details, bodySnippet: safe?.bodySnippet });
       }
@@ -59,7 +97,7 @@ export async function activityToastIdentity(
     }
   }
   const identity = { ...actorIdentity, ...(issueId ? {
-    issueIdentifier, issueTitle, notificationDetails,
+    issueIdentifier, issueTitle, notificationDetails, ...(chatTaskPanelsUnchanged ? { chatTaskPanelsUnchanged: true } : {}),
   } : {}) };
   if (!actorId) return identity;
 

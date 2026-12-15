@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { createActionsReader, readSourceVerification, SourceVerificationFailed, SourceVerificationDeferred } from "./cloud-source-verification.mjs";
 import { requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 import { createRunnerLossRetry } from "./cloud-readiness-runner-loss.mjs";
+import { GitHubActionsRateLimitError } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 
@@ -38,7 +39,7 @@ async function cancelFailedVerification({ api, cancel, sha }, failure) {
 
 export async function watchReleaseSource({ sha, runId, attempt, api, cancel, rerun, retryRunnerLoss, now = Date.now,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = console.log,
-  timeoutMs = 40 * 60_000, intervalMs = 30_000, requireProof = false, summary = async () => {} }) {
+  timeoutMs = 40 * 60_000, intervalMs = 60_000, requireProof = false, summary = async () => {} }) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "") || !Number.isSafeInteger(runId) || runId < 1 ||
       !Number.isSafeInteger(attempt) || attempt < 1) throw new Error("Invalid release identity.");
   const deadline = now() + timeoutMs;
@@ -92,23 +93,38 @@ export async function watchReleaseSource({ sha, runId, attempt, api, cancel, rer
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const token = process.env.GITHUB_TOKEN;
-  if (!token || process.env.GITHUB_REPOSITORY !== repository || process.env.GITHUB_REF !== "refs/heads/master") throw new Error("Canonical master token required.");
-  const requireProof = process.argv.includes("--require-proof");
-  const checkProof = process.argv.includes("--check-proof");
-  const api = createActionsReader({ token });
-  const proof = checkProof ? await readSourceVerification(process.env.GITHUB_SHA, api, { failFast: true }) : await watchReleaseSource({ requireProof, sha: process.env.GITHUB_SHA, runId: Number(process.env.GITHUB_RUN_ID), attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
-    api,
-    rerun: createReleaseRerunner(token),
-    retryRunnerLoss: createRunnerLossRetry({ token }),
-    cancel: async path => {
-      const response = await fetch(`https://api.github.com${path}`, { method: "POST", redirect: "error",
-        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(30_000) });
-      if (!response.ok) throw new Error(`Could not cancel failed-source image work: HTTP ${response.status}.`);
-    },
-    summary: text => process.env.GITHUB_STEP_SUMMARY ? appendFile(process.env.GITHUB_STEP_SUMMARY, text) : Promise.resolve(),
-  });
-  if (checkProof && !proof) throw new Error("Exact-source proof changed before publication.");
-  if (checkProof && !await readMigratorPublication(process.env.GITHUB_SHA, api)) throw new Error("Exact-source migrator has not published.");
-  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `verified=${Boolean(proof)}\n`);
+  try {
+    const writeToken = process.env.GITHUB_TOKEN;
+    const readToken = process.env.GITHUB_READ_TOKEN || writeToken;
+    const requireProof = process.argv.includes("--require-proof");
+    const checkProof = process.argv.includes("--check-proof");
+    if (!readToken || (!checkProof && !writeToken) || process.env.GITHUB_REPOSITORY !== repository || process.env.GITHUB_REF !== "refs/heads/master") throw new Error("Canonical master token required.");
+    const timeoutMs = checkProof ? 5 * 60_000 : 40 * 60_000;
+    const deadline = Date.now() + timeoutMs;
+    const api = createActionsReader({
+      token: readToken,
+      tokenSource: process.env.GITHUB_TOKEN_SOURCE,
+      fallbackToken: writeToken && writeToken !== readToken ? writeToken : undefined,
+      fallbackTokenSource: "github.token",
+      deadlineAt: () => deadline,
+      maxRetryAfterMs: timeoutMs,
+    });
+    const proof = checkProof ? await readSourceVerification(process.env.GITHUB_SHA, api, { failFast: true }) : await watchReleaseSource({ requireProof, timeoutMs, sha: process.env.GITHUB_SHA, runId: Number(process.env.GITHUB_RUN_ID), attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+      api,
+      rerun: createReleaseRerunner(writeToken),
+      retryRunnerLoss: createRunnerLossRetry({ token: writeToken, readToken }),
+      cancel: async path => {
+        const response = await fetch(`https://api.github.com${path}`, { method: "POST", redirect: "error",
+          headers: { Authorization: `Bearer ${writeToken}`, Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(30_000) });
+        if (!response.ok) throw new Error(`Could not cancel failed-source image work: HTTP ${response.status}.`);
+      },
+      summary: text => process.env.GITHUB_STEP_SUMMARY ? appendFile(process.env.GITHUB_STEP_SUMMARY, text) : Promise.resolve(),
+    });
+    if (checkProof && !proof) throw new Error("Exact-source proof changed before publication.");
+    if (checkProof && !await readMigratorPublication(process.env.GITHUB_SHA, api)) throw new Error("Exact-source migrator has not published.");
+    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `verified=${Boolean(proof)}\n`);
+  } catch (error) {
+    console.error(error instanceof GitHubActionsRateLimitError ? `::error title=GitHub API rate limited::${error.message}` : error.message);
+    process.exitCode = 1;
+  }
 }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns } from "@paperclipai/db";
+import { heartbeatRuns, issues } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
@@ -78,18 +78,49 @@ export function redactRegisteredSecretValues<T>(input: T, values: string[], cred
   ) as T;
 }
 
+/**
+ * Task titles never hold registered secrets. Titles are checked when written
+ * (see task-title-secrets.ts); a secret registered later is removed here from
+ * the titles of the tasks this run works on, so readers such as live alerts can
+ * show stored titles without re-reading run history.
+ */
+async function scrubRunTaskTitles(
+  db: Db,
+  companyId: string,
+  run: { contextSnapshot: unknown; issueId: string | null },
+  values: string[],
+) {
+  const context = asRecord(run.contextSnapshot);
+  const paperclipIssue = asRecord(context?.paperclipIssue);
+  const issueIds = [...new Set([run.issueId, context?.issueId, paperclipIssue?.id]
+    .filter((id): id is string => typeof id === "string" && UUID_RE.test(id)))];
+  if (issueIds.length === 0) return;
+  // Longest first, so a value containing another is replaced whole. Each
+  // update is atomic on the row and takes no run lock, so it cannot deadlock
+  // with title writers that lock the task before its run.
+  for (const value of [...values].filter(Boolean).sort((left, right) => right.length - left.length)) {
+    await db.update(issues)
+      .set({ title: sql`replace(${issues.title}, ${value}, ${REDACTED_EVENT_VALUE})`, updatedAt: new Date() })
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), sql`strpos(${issues.title}, ${value}) > 0`));
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function registerEncryptedValues(db: Db, key: string, companyId: string, runId: string, values: readonly string[]) {
   const provider = getSecretProvider("local_encrypted");
   const fingerprints = new Map(values.filter(Boolean).map((value) =>
     [createHash("sha256").update(value).digest("hex"), value] as const));
   if (fingerprints.size === 0) return;
+  let scrubTarget: { contextSnapshot: unknown; issueId: string | null } | null = null;
   await db.transaction(async (tx) => {
-    const row = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+    const row = await tx.select({ contextSnapshot: heartbeatRuns.contextSnapshot, issueId: heartbeatRuns.issueId })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))
       .for("update")
       .then((rows) => rows[0] ?? null);
     if (!row) throw new Error("Heartbeat run redaction registration failed");
+    scrubTarget = row;
     const registered = new Set(registryEntries(row.contextSnapshot, key).map((entry) => entry.fingerprintSha256));
     const added: RegistryEntry[] = [];
     for (const [fingerprintSha256, value] of fingerprints) {
@@ -109,6 +140,9 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
       })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
   });
+  // Also on a repeat registration, so a retry after a failed scrub still cleans.
+  const target = scrubTarget as { contextSnapshot: unknown; issueId: string | null } | null;
+  if (key === REGISTRY_KEY && target) await scrubRunTaskTitles(db, companyId, target, [...fingerprints.values()]);
 }
 
 export function withRunRedactionHistory<T extends Record<string, unknown>>(next: T, current: unknown): T {
@@ -131,6 +165,11 @@ export function createRunOutputSecretStore(db: Db) {
     },
   };
 }
+
+export type PreloadedRunRedactionRow = {
+  contextSnapshot: unknown;
+  credentialConnectionName?: string | null;
+};
 
 export function createRunSecretRedactionRegistry(db: Db) {
   const provider = getSecretProvider("local_encrypted");
@@ -193,35 +232,71 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return valuesForRuns(rows);
   }
 
+  async function prepareRedactorForRuns(
+    companyId: string,
+    runIds: readonly string[],
+    viewerUserId: string | null = null,
+    options?: {
+      preloadedRegistries?: ReadonlyMap<string, PreloadedRunRedactionRow>;
+    },
+  ) {
+    const uniqueIds = [...new Set(runIds)];
+    if (uniqueIds.length === 0) {
+      return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => withoutSqlRunError(run));
+    }
+    const preloaded = options?.preloadedRegistries;
+    const usePreloaded = Boolean(preloaded && uniqueIds.every((id) => preloaded.has(id)));
+    const rows = usePreloaded
+      ? uniqueIds.map((id) => {
+          const entry = preloaded!.get(id)!;
+          return {
+            id,
+            contextSnapshot: entry.contextSnapshot,
+            credentialConnectionName: entry.credentialConnectionName ?? null,
+          };
+        })
+      : await db.select({ id: heartbeatRuns.id, contextSnapshot: registrySnapshot, credentialConnectionName: credentialAccessConnectionNameSql(viewerUserId) })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, uniqueIds)));
+    // Resolve each encrypted value once per request, but apply only each run's
+    // own registry. Do not retain plaintext secrets across requests.
+    const resolved = new Map<string, Promise<string>>();
+    const valuesByRun = new Map(await Promise.all(rows.map(async (row) => {
+      const values = await Promise.all(registryEntries(row.contextSnapshot).map((entry) => {
+        let value = resolved.get(entry.fingerprintSha256);
+        if (!value) {
+          value = provider.resolveVersion({ material: entry.material, externalRef: null });
+          resolved.set(entry.fingerprintSha256, value);
+        }
+        return value;
+      }));
+      return [row.id, { values: values.sort((a, b) => b.length - a.length), credentialConnectionName: row.credentialConnectionName ?? null }] as const;
+    })));
+    return <T extends { id: string }>(runs: T[]): T[] => runs.map((run) => {
+      const disclosure = valuesByRun.get(run.id);
+      return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
+    });
+  }
+
   return {
     redactionValuesForRun: async (companyId: string, runId: string) => valuesForRuns(await db
       .select({ contextSnapshot: registrySnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))),
+    redactionValuesForIssue: (companyId: string, issueId: string) => valuesForIssue(companyId, issueId),
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
-    redactForRuns: async <T extends { id: string }>(companyId: string, runs: T[], viewerUserId: string | null = null): Promise<T[]> => {
+    prepareRedactorForRuns,
+    redactForRuns: async <T extends { id: string }>(
+      companyId: string,
+      runs: T[],
+      viewerUserId: string | null = null,
+      options?: {
+        preloadedRegistries?: ReadonlyMap<string, PreloadedRunRedactionRow>;
+      },
+    ): Promise<T[]> => {
       if (runs.length === 0) return [];
-      const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: registrySnapshot, credentialConnectionName: credentialAccessConnectionNameSql(viewerUserId) })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runs.map((run) => run.id))));
-      // Resolve each encrypted value once per request, but apply only each run's
-      // own registry. Do not retain plaintext secrets across requests.
-      const resolved = new Map<string, Promise<string>>();
-      const valuesByRun = new Map(await Promise.all(rows.map(async (row) => {
-        const values = await Promise.all(registryEntries(row.contextSnapshot).map((entry) => {
-          let value = resolved.get(entry.fingerprintSha256);
-          if (!value) {
-            value = provider.resolveVersion({ material: entry.material, externalRef: null });
-            resolved.set(entry.fingerprintSha256, value);
-          }
-          return value;
-        }));
-        return [row.id, { values: values.sort((a, b) => b.length - a.length), credentialConnectionName: row.credentialConnectionName ?? null }] as const;
-      })));
-      return runs.map((run) => {
-        const disclosure = valuesByRun.get(run.id);
-        return redactRegisteredSecretValues(withoutSqlRunError(run), disclosure?.values ?? [], disclosure?.credentialConnectionName ?? null);
-      });
+      const redact = await prepareRedactorForRuns(companyId, runs.map((run) => run.id), viewerUserId, options);
+      return redact(runs);
     },
     redactorForRun: async (companyId: string, runId: string, viewerUserId: string | null = null) => {
       const disclosure = await valuesForRun(companyId, runId, viewerUserId);

@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { authorizationCheckScopeActive } from "./authorization-read-scope.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agents, agentApiKeys, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
@@ -269,7 +270,7 @@ export function connectionManagementService(db: Db) {
       expandedTargets, referencedConnections, currentGatewayResource, savedConnection };
   }
 
-  async function evaluateTarget(prepared: PreparedAuthorization, targetAgentId: string | undefined): Promise<AuthorizationDecision> {
+  async function evaluateTarget(prepared: PreparedAuthorization, targetAgentId: string | undefined, companyTargets?: ReadonlySet<string>): Promise<AuthorizationDecision> {
     const { actor, action, resource, responsibleUserId } = prepared;
     const resolved = { ...resource, ...(targetAgentId ? { targetAgentId } : {}) };
     const decision = await authorization.decide({ actor, action, resource: resolved, scope: { ...resolved } });
@@ -284,7 +285,8 @@ export function connectionManagementService(db: Db) {
       if (!resourceTrust.allowed) throw forbidden(resourceTrust.explanation);
     }
     if (targetAgentId) {
-      const [target] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, targetAgentId), eq(agents.companyId, resource.companyId)));
+      const target = companyTargets ? companyTargets.has(targetAgentId)
+        : (await db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, targetAgentId), eq(agents.companyId, resource.companyId))))[0];
       if (!target) throw forbidden("Target agent is outside this company");
       if (targetAgentId === resource.targetAgentId && (prepared.options.mutation ?? action !== "connections:read")) {
         await assertAgentToolAssignmentInteractions(db, actor.type === "agent" ? actor.agentId : null, resource.companyId, [targetAgentId]);
@@ -306,9 +308,15 @@ export function connectionManagementService(db: Db) {
     const { actor, action, resource, options, responsibleUserId, workContext, capturedRun,
       expandedTargets, referencedConnections, currentGatewayResource } = prepared;
     const targets = [...new Set([...expandedTargets, ...(resource.targetAgentId ? [resource.targetAgentId] : [])])];
+    // Preserve the ordinary lookup for noncanonical UUID spellings. Decisions
+    // remain per target, including scoped grants and agent interaction checks.
+    const companyTargets = authorizationCheckScopeActive() && targets.length && targets.every(id => isUuidLike(id) && id === id.toLowerCase())
+      ? new Set((await db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, resource.companyId), inArray(agents.id, targets)))).map(row => row.id))
+      : undefined;
     let decision: AuthorizationDecision | undefined;
     for (const targetAgentId of targets.length ? targets : [undefined]) {
-      decision = await evaluateTarget(prepared, targetAgentId);
+      decision = await evaluateTarget(prepared, targetAgentId, companyTargets);
     }
     if (action === "connections:profiles" && resource.requestedInstallCompanyIds && !resource.selfServiceAgentInstalls) {
       await authorize(actor, "connections:configure", resource, options);

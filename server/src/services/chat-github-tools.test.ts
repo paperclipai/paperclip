@@ -51,6 +51,8 @@ describe("GitHub review tool contract", () => {
       description: expect.stringContaining("Do not repeat the summary"),
       maxLength: 12000,
     });
+    expect(submit.description).toContain("complete: true");
+    expect(submit.description).toContain("coverage.omittedPaths must be empty");
   });
 });
 

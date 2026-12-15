@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactElement } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { PreviewCard } from "@base-ui/react/preview-card";
-import { GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, TriangleAlert } from "lucide-react";
+import { GitMerge, GitPullRequest, GitPullRequestArrow, GitPullRequestClosed, GitPullRequestDraft, TriangleAlert } from "lucide-react";
 import type { LinkPreview as Preview, LinkPreviewResult, LinkPreviewState, LinkPreviewTarget } from "@paperclipai/shared";
 import { useLinkPreviewContext, type LinkPreviewContextValue } from "@/context/LinkPreviewContext";
 import { timeAgo } from "@/lib/timeAgo";
@@ -10,10 +10,10 @@ import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
 export const linkPreviewStateLabel: Record<LinkPreviewState, string> = {
-  unknown: "Status unknown", open: "Open", merged: "Merged", conflicts: "Merge conflicts", draft: "Draft", closed: "Closed",
+  unknown: "Status unknown", open: "Open", queued: "Queued", merged: "Merged", conflicts: "Merge conflicts", draft: "Draft", closed: "Closed",
 };
 export const linkPreviewStateIcon = {
-  unknown: GitPullRequest, open: GitPullRequest, merged: GitMerge,
+  unknown: GitPullRequest, open: GitPullRequest, queued: GitPullRequestArrow, merged: GitMerge,
   conflicts: TriangleAlert, draft: GitPullRequestDraft, closed: GitPullRequestClosed,
 };
 

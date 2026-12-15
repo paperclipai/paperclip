@@ -167,7 +167,7 @@ describe("tool access validators", () => {
     }).success).toBe(true);
   });
 
-  it("allows only curated app setup to resume an exact draft", () => {
+  it("allows curated and generic link setup to resume an exact draft", () => {
     const resumeConnectionId = "11111111-1111-4111-8111-111111111111";
     expect(connectToolAppSchema.safeParse({
       galleryKey: "notion",
@@ -175,6 +175,9 @@ describe("tool access validators", () => {
     }).success).toBe(true);
     expect(connectToolAppSchema.safeParse({
       link: "https://mcp.example.test/mcp",
+      resumeConnectionId,
+    }).success).toBe(true);
+    expect(connectToolAppSchema.safeParse({
       resumeConnectionId,
     }).success).toBe(false);
   });
