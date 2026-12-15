@@ -1079,10 +1079,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (closed.kind !== "carries_person_message") return null;
       }
     }
-    const [interactionDelivery, agent] = await Promise.all([
-      recheckQueuedRunInteractions(db, run),
-      prefetched?.agent ? Promise.resolve(prefetched.agent) : getAgent(run.agentId),
-    ]);
+    const interactionDelivery = await recheckQueuedRunInteractions(db, run);
     if (interactionDelivery.run.status !== "queued") return null;
     run = { ...run, contextSnapshot: interactionDelivery.run.contextSnapshot,
       resultJson: interactionDelivery.run.resultJson, updatedAt: interactionDelivery.run.updatedAt };
@@ -1099,6 +1096,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return null;
     }
+
+    const agent = prefetched?.agent ?? (await getAgent(run.agentId));
 
     const context = parseObject(run.contextSnapshot);
     const issueId = readNonEmptyString(context.issueId);
