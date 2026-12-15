@@ -206,6 +206,11 @@ describePostgres("every GET route and a Paperclip support session", () => {
     await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: blocked!.id, type: "blocks" });
     for (const sourceIssueId of [issueId, blocked!.id]) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId, kind: "stranded_assigned_issue", ownerType: "board", cause: "stranded_assigned_issue",
       fingerprint: "sweep", nextAction: QUOTE, resolutionNote: QUOTE, evidence: { runId: failed!.id, summary: QUOTE } });
+    // This task waits on the first one. Its own run did not use Google, but its recovery note quotes one that did.
+    const [waitingRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: blocked!.id, scopeKind: "issue", invocationSource: "assignment",
+      status: "failed", responsibleUserId: userId, startedAt: new Date(Date.now() - 300_000), finishedAt: new Date(Date.now() - 240_000),
+      createdAt: new Date(Date.now() - 300_000), contextSnapshot: { issueId: blocked!.id } }).returning();
+    Object.assign(ids, { waitingTask: blocked!.id, waitingRun: waitingRun!.id });
     const [application] = await db.insert(toolApplications).values({ companyId, name: "Mail", type: "mcp_http" }).returning();
     const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Mail", uid: "mail", transport: "mcp_remote" }).returning();
     await db.insert(toolInvocations).values({ companyId, issueId, runId: running!.id, agentId, connectionId: connection!.id, toolName: "search",
@@ -301,4 +306,20 @@ describePostgres("every GET route and a Paperclip support session", () => {
     expect(failed).toEqual([]);
     expect(EXERCISED.filter((path) => !exercised.includes(path))).toEqual([]);
   }, 180_000);
+
+  it("hides a recovery note that is nested in another record, or sits beside a run that did not use Google", async () => {
+    const detail = `/api/issues/${ids.waitingTask}`;
+    for (const [path, noteOf] of [
+      [detail, (body) => body.stalledDependencies[0].recoveryAction.nextAction],
+      [detail, (body) => body.blockedBy[0].activeRecoveryAction.nextAction],
+      [`${detail}/execution`, (body) => body.recoveryAction.nextAction],
+    ] as [string, (body: any) => string][]) {
+      expect(noteOf(JSON.parse((await readOnce(path, false)).text)), path).toBe(QUOTE);
+      const { status, text } = await readOnce(path, true);
+      expect(status).toBe(200);
+      expect(noteOf(JSON.parse(text)), path).toBe("Not shown in a Paperclip support session.");
+      expect(text).not.toContain(QUOTE);
+    }
+    expect(JSON.parse((await readOnce(`${detail}/execution`, true)).text).runId).toBe(ids.waitingRun);
+  });
 });

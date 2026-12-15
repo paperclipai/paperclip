@@ -17,6 +17,7 @@ import {
   withoutGoogleRunContentForSupportSession,
   withoutSavedRunTextForSupportSession,
   withoutGoalTextForSupportSession,
+  withoutNestedRunText,
   withoutGoogleToolRowsForSupportSession,
   withoutHandoffTextForSupportSession,
   withoutLeaseErrorForSupportSession,
@@ -104,5 +105,29 @@ describe("cloud support session", () => {
     expect(() => assertSupportSessionMayMintCredentials(support))
       .toThrow(expect.objectContaining({ status: 403, details: { code: "support_session_credentials_restricted" } }));
     expect(() => assertSupportSessionMayMintCredentials(owner)).not.toThrow();
+  });
+});
+
+describe("the filter over every answer to a support session", () => {
+  const support = { type: "board", source: "cloud_tenant", supportSession: true, companyIds: [] as string[] };
+  const text = "Reply to the bank";
+  const answer = { tasks: [{ waitsOn: [{ recovery: { cause: "stranded", nextAction: text, resolutionNote: text, evidence: { summary: text } } }] }],
+    blocker: { cause: "failed", nextAction: text, runError: text }, execution: { phase: "failed", nextAction: text },
+    goal: { objective: text, lastReason: text, status: "active" }, session: { id: "s", goalJson: { objective: text }, lastError: text },
+    agent: { adapterType: "process", errorReason: text }, handoff: { detectedProgressSummary: text },
+    run: { id: "run", status: "failed", resultJson: { summary: text }, stdoutExcerpt: text, error: text } };
+  const noLookup = { select: () => { throw new Error("looked up"); } } as never;
+
+  it("hides known run text at any depth and keeps the rest", async () => {
+    const shown = await withoutNestedRunText(noLookup, support, answer) as typeof answer;
+    expect(JSON.stringify(shown)).not.toContain(text);
+    expect([shown.run.status, shown.goal.status, shown.blocker.cause]).toEqual(["failed", "active", "failed"]);
+    expect(JSON.stringify(answer)).toContain(text);
+  });
+
+  it("leaves a person's own record alone, and every answer to another session", async () => {
+    const record = { fields: { nextAction: "Call the customer", objective: "Grow" } };
+    expect(await withoutNestedRunText(noLookup, support, record)).toEqual(record);
+    expect(await withoutNestedRunText(noLookup, { ...support, supportSession: false }, answer)).toBe(answer);
   });
 });

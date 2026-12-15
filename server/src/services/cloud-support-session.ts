@@ -327,3 +327,54 @@ function withoutActivityContent<T extends object>(row: T): T {
 }
 
 const UUID_PATTERN = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+
+/** The parts of a run that hold what it read or wrote. */
+const RUN_CONTENT_FIELDS = ["resultJson", "stdoutExcerpt", "stderrExcerpt", "contextSnapshot"];
+
+/**
+ * The backstop behind the masking of each read. It finds the known shapes that
+ * hold saved run text anywhere in an answer, so a copy nested in another
+ * record is hidden too. It knows records by their fields, so it cannot see run
+ * text that was copied into an unrelated string.
+ */
+export async function withoutNestedRunText(
+  db: Pick<Db, "select">,
+  actor: ActorLike & { companyIds?: string[] },
+  answer: unknown,
+): Promise<unknown> {
+  if (!isCloudSupportSession(actor) || !answer || typeof answer !== "object") return answer;
+  const copy: unknown = JSON.parse(JSON.stringify(answer));
+  const runs: { row: Record<string, unknown>; runId: string | null }[] = [];
+  const clear = (row: Record<string, unknown>, fields: string[]) => {
+    for (const field of fields) if (row[field] != null) row[field] = null;
+  };
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) return value.forEach(visit);
+    if (!value || typeof value !== "object") return;
+    const row = value as Record<string, unknown>;
+    // A recovery action, what blocks an execution, or an execution, which repeats its recovery action.
+    if (typeof row.nextAction === "string" && ["cause", "evidence", "phase"].some((field) => field in row)) {
+      row.nextAction = "phase" in row ? null : HIDDEN_TEXT;
+      clear(row, ["resolutionNote", "runError"]);
+      if (row.evidence) row.evidence = {};
+    }
+    if (typeof row.objective === "string" && "lastReason" in row) Object.assign(row, { objective: HIDDEN_TEXT, lastReason: null });
+    if ("sessionParamsJson" in row || "stateJson" in row || "goalJson" in row) clear(row, ["sessionParamsJson", "stateJson", "goalJson", "lastError"]);
+    if ("errorReason" in row && "adapterType" in row) clear(row, ["errorReason"]);
+    clear(row, ["detectedProgressSummary"]);
+    if (RUN_CONTENT_FIELDS.some((field) => row[field] != null)) {
+      const runId = "heartbeatRunId" in row ? row.heartbeatRunId : row.runId ?? row.id;
+      runs.push({ row, runId: typeof runId === "string" ? runId : null });
+    }
+    Object.values(row).forEach(visit);
+  };
+  visit(copy);
+  const hidden = new Set<string>();
+  for (const companyId of runs.length ? actor.companyIds ?? [] : []) {
+    for (const id of await runsHiddenFromSupportSession(db, actor, companyId, runs.map((run) => run.runId))) hidden.add(id);
+  }
+  for (const { row, runId } of runs) {
+    if (!runId || !actor.companyIds?.length || hidden.has(runId)) clear(row, [...RUN_CONTENT_FIELDS, "error", "nextAction", "livenessReason"]);
+  }
+  return copy;
+}
