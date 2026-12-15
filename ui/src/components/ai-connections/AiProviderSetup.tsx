@@ -29,6 +29,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
+import { BoundlessSignIn } from "./BoundlessSignIn";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -49,6 +50,12 @@ const providers = [
     id: "openrouter",
     name: "OpenRouter",
     description: "Models through one API key",
+    advanced: true,
+  },
+  {
+    id: "boundless",
+    name: "Boundless",
+    description: "Open models with zero data retention",
     advanced: true,
   },
   {
@@ -109,7 +116,8 @@ export function AiProviderSetup({
     reconnect
       ? reconnect.routing?.kind === "gateway" ||
         reconnect.routing?.kind === "local" ||
-        reconnect.routing?.kind === "bedrock"
+        reconnect.routing?.kind === "bedrock" ||
+        reconnect.routing?.kind === "boundless"
         ? reconnect.routing.kind
         : reconnect.provider
       : initialProvider,
@@ -134,6 +142,7 @@ export function AiProviderSetup({
     reconnect?.routing?.models.map((m) => m.id).join(", ") ?? "",
   );
   const [apiKey, setApiKey] = useState("");
+  const [boundlessKeyEntry, setBoundlessKeyEntry] = useState(false);
   const client = useQueryClient();
   const accounts = useQuery({
     queryKey: ["ai-connections", companyId, agentId],
@@ -149,9 +158,12 @@ export function AiProviderSetup({
   });
   const agentsView = useQueryView(agents);
   const label = providerLabel ?? providers.find((p) => p.id === provider)?.name ?? (provider === "github" ? "GitHub Copilot" : "provider");
-  const advanced = reconnect ? Boolean(reconnect.routing) : ["openrouter", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const advanced = reconnect ? Boolean(reconnect.routing) : ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(provider ?? "");
+  const boundless = provider === "boundless";
   const nativeProvider: AiProvider =
-    provider === "bedrock"
+    provider === "boundless"
+      ? "openai"
+      : provider === "bedrock"
       ? "anthropic"
       : provider === "gateway" || provider === "local"
         ? protocol === "messages"
@@ -191,14 +203,14 @@ export function AiProviderSetup({
         reconnect?.routing ??
         aiProviderRoutingSchema.parse({
           kind: provider,
-          protocol: provider === "bedrock" ? "bedrock" : protocol,
-          auth: provider === "openrouter" ? "bearer" : auth,
+          protocol: provider === "bedrock" ? "bedrock" : boundless ? "chat" : protocol,
+          auth: provider === "openrouter" || boundless ? "bearer" : auth,
           ...(provider === "bedrock"
             ? { region }
             : provider === "gateway" || provider === "local"
               ? { baseUrl }
               : {}),
-          models: models
+          models: boundless ? [] : models
             .split(",")
             .map((id) => id.trim())
             .filter(Boolean)
@@ -229,6 +241,7 @@ export function AiProviderSetup({
     setStep("connect");
     setApiKey("");
     setAuth("bearer");
+    setBoundlessKeyEntry(false);
     save.reset();
   }
   function choices(advancedFilter?: boolean) {
@@ -270,7 +283,7 @@ export function AiProviderSetup({
     <ConnectionAccessDefaults
       flat={providerGrid}
       companyId={companyId}
-      extra={advanced ? modelSettings : undefined}
+      extra={advanced && !boundless ? modelSettings : undefined}
       agents={agents.data ?? []}
       sentence={connectionDefaultSummarySentence({ grantKind: ownership === "shared" ? "organization" : "user", authKind: auth === "none" ? "none" : "api_key", installChoice: allAgents ? "all" : "specific", installCount: agentIds.size })}
       capabilities={{ canCreateOrganizationGrant: canManageConnections, canSetCompanyInstall: canManageConnections }}
@@ -338,6 +351,23 @@ export function AiProviderSetup({
           disabled={!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0}
           onComplete={complete}
         />
+      ) : boundless && !boundlessKeyEntry ? (
+        <div className="space-y-5">
+          {providerGrid && <AccountProviderTiles source={{ id: "boundless", label, icon: <AppLogo name={label} brandKey="boundless" /> }} mode="api" onOtherModels={cancel} />}
+          {accessDefaults}
+          <button type="button" className="text-xs text-muted-foreground underline" onClick={() => setBoundlessKeyEntry(true)}>
+            Paste a Boundless API key instead
+          </button>
+          <BoundlessSignIn
+            companyId={companyId}
+            reconnect={Boolean(reconnect)}
+            intent={{ name, ownership, allAgents, agentIds: [...agentIds], connectionId: reconnect?.id }}
+            disabled={accounts.isPending || accountsView.kind === "reconnecting" || accountsView.kind === "error" ||
+              (!reconnect && ownership === "shared" && !allAgents && agentIds.size === 0)}
+            secondaryAction={providerGrid ? undefined : <Button type="button" variant="ghost" onClick={cancel}>Back</Button>}
+            onConnected={complete}
+          />
+        </div>
       ) : (
         <form
           className="space-y-5"
@@ -403,7 +433,12 @@ export function AiProviderSetup({
               />
             </label>
           )}
-          {provider !== "openrouter" && (
+          {boundless && (
+            <button type="button" className="text-xs text-muted-foreground underline" onClick={() => setBoundlessKeyEntry(false)}>
+              Sign in with Boundless instead
+            </button>
+          )}
+          {provider !== "openrouter" && !boundless && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select
@@ -448,7 +483,7 @@ export function AiProviderSetup({
               </label>
             )
           }
-          {reconnect && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
+          {reconnect && !boundless && <details><summary className="cursor-pointer text-sm text-muted-foreground">Model settings</summary>{modelSettings}</details>}
           <p className="text-xs text-muted-foreground">
             Test the connection with your chosen model in the agent’s execution
             environment after connecting.

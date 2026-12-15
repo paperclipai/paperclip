@@ -48,7 +48,9 @@ export interface AiConnectionUsage {
   message?: string;
 }
 
-export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod): boolean {
+/** Routed connections report usage only for gateways with a fixed, documented balance endpoint. */
+export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod, routingKind?: string | null): boolean {
+  if (routingKind === "boundless") return method === "api_key";
   return method === "subscription"
     ? provider === "openai" || provider === "anthropic" || provider === "xai"
     : provider === "openrouter";

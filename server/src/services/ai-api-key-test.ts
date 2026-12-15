@@ -1,4 +1,4 @@
-import type { AiProvider } from "@paperclipai/shared";
+import { BOUNDLESS_GATEWAY_URL, type AiProvider } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { AI_KEY_VERIFICATION_FAILURES, type AiKeyVerificationFailure } from "./ai-api-key-failures.js";
@@ -65,7 +65,21 @@ export async function validateAiApiKey(
   request: typeof fetch = fetch,
 ) {
   if (provider === "github") throw unprocessable("Copilot requires verification in the selected execution environment.", { code: "copilot_environment_required" });
+  return verifyApiKey(provider, key, request);
+}
+
+/** Boundless's own setup treats an authenticated model list as proof that a key is valid. */
+export async function validateBoundlessApiKey(key: string, request: typeof fetch = fetch) {
+  return verifyApiKey("boundless", key, request);
+}
+
+async function verifyApiKey(
+  provider: Exclude<AiProvider, "github"> | "boundless",
+  key: string,
+  request: typeof fetch,
+) {
   const endpoints = {
+    boundless: `${BOUNDLESS_GATEWAY_URL}/v1/models`,
     anthropic: "https://api.anthropic.com/v1/models?limit=1",
     openai: "https://api.openai.com/v1/models",
     openrouter: "https://openrouter.ai/api/v1/key",

@@ -30,10 +30,13 @@ function isPrivateNetworkHost(hostname: string): boolean {
   return /^\[f[cd][0-9a-f]{2}:[0-9a-f:]+\]$/.test(normalized);
 }
 
+/** Boundless serves every supported wire format from one fixed gateway. */
+export const BOUNDLESS_GATEWAY_URL = "https://api.inference.boundless.network";
+
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
-    kind: z.enum(["openrouter", "bedrock", "gateway", "local"]),
+    kind: z.enum(["openrouter", "boundless", "bedrock", "gateway", "local"]),
     protocol: z.enum(["responses", "messages", "chat", "bedrock"]),
     baseUrl: z.string().trim().max(2048).optional(),
     auth: z
@@ -79,6 +82,11 @@ export const aiProviderRoutingSchema = z
       (route.baseUrl || route.auth !== "bearer")
     )
       invalid("OpenRouter uses its official endpoint and an API key.");
+    if (
+      route.kind === "boundless" &&
+      (route.baseUrl || route.auth !== "bearer")
+    )
+      invalid("Boundless uses its official endpoint and an API key.");
     if (route.auth === "api_key" && route.protocol !== "messages")
       invalid("API-key header authentication requires Anthropic Messages.");
     if (route.kind === "gateway" || route.kind === "local") {
@@ -137,6 +145,8 @@ export function isAiRoutingCompatible(
   harness: string,
 ): boolean {
   if (route.kind === "bedrock") return harness === "claude_local";
+  if (route.kind === "boundless")
+    return ["claude_local", "codex_local", "opencode_local", "hermes_local"].includes(harness);
   if (route.kind === "openrouter")
     return [
       "claude_local",
@@ -153,6 +163,8 @@ export function aiRoutingBaseUrl(
   route: AiProviderRouting,
   harness: string,
 ): string {
+  if (route.kind === "boundless")
+    return `${BOUNDLESS_GATEWAY_URL}${harness === "claude_local" ? "" : "/v1"}`;
   return route.kind === "openrouter"
     ? `https://openrouter.ai/api${harness === "claude_local" ? "" : "/v1"}`
     : (route.baseUrl ?? "").replace(/\/+$/, "");
@@ -181,7 +193,7 @@ export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProvi
 
 /** Direct catalog setup presets; legacy gateway links still open their existing setup. */
 export function aiProviderSetupPreset(source: string | null): {
-  provider: "openrouter" | "bedrock" | "gateway" | "local" | "google";
+  provider: "openrouter" | "boundless" | "bedrock" | "gateway" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
   label?: string;
 } | undefined {
@@ -193,7 +205,7 @@ export function aiProviderSetupPreset(source: string | null): {
     case "google":
     case "google-ai":
       return { provider: "google", label: "Antigravity" };
-    case "openrouter": case "bedrock": case "gateway": case "local": return { provider: source };
+    case "openrouter": case "boundless": case "bedrock": case "gateway": case "local": return { provider: source };
     default: return undefined;
   }
 }

@@ -1,9 +1,11 @@
 import { connectionManagementGuard, connectionRequestActor, connectionRequestContext, connectionRequestUserId, aiLoginUserAction, filterConnectionManagementRows } from "./connection-management-authz.js";
 import { connectionManagementService } from "../services/connection-management.js";
-import { validateAiApiKey } from "../services/ai-api-key-test.js";
+import { validateAiApiKey, validateBoundlessApiKey } from "../services/ai-api-key-test.js";
 export { validateAiApiKey } from "../services/ai-api-key-test.js";
 import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import { boundlessSignInStartFailure, pollBoundlessSignIn, startBoundlessSignIn } from "../services/boundless-sign-in.js";
+import { resolveDecisionSigningSecret } from "../services/decision-signing.js";
 import { z } from "zod";
 import { Router, type Request } from "express";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -29,6 +31,9 @@ import {
   type AiConnectionBinding,
   type AiConnectionList,
   aiConnectionPoolConfigSchema,
+  boundlessSignInPollSchema,
+  boundlessSignInStartSchema,
+  type BoundlessSignInStatus,
 } from "@paperclipai/shared";
 import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
@@ -359,7 +364,8 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
         await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
-      } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
+      } else if (input.routing?.kind === "boundless") await validateBoundlessApiKey(input.apiKey!);
+      else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
       const result = await service.save(
         companyId,
         userId,
@@ -370,6 +376,56 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         connectionRequestContext(req),
       );
       res.status(201).json(result);
+    },
+  );
+  // Sign in with Boundless: the server runs the device flow and the key
+  // exchange, then saves the new key like a pasted one. See boundless-sign-in.ts.
+  const boundlessRouting = { kind: "boundless", protocol: "chat", auth: "bearer", models: [] } as const;
+  router.post(
+    "/companies/:companyId/ai-connections/boundless/sign-in", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/boundless/sign-in", { personal: true }),
+    validate(boundlessSignInStartSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const input = boundlessSignInStartSchema.parse(req.body);
+      const userId = await assertAiConnectionCreateAccess(db, req, companyId, input);
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, { method: "api_key", provider: "openai", routing: boundlessRouting });
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        res.json(await startBoundlessSignIn({ companyId, userId }, resolveDecisionSigningSecret()));
+      } catch (error) {
+        const message = boundlessSignInStartFailure(error);
+        if (!message) throw error;
+        throw unprocessable(message, { code: "boundless_sign_in_unavailable" });
+      }
+    },
+  );
+  router.post(
+    "/companies/:companyId/ai-connections/boundless/sign-in/poll", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/boundless/sign-in/poll", { personal: true }),
+    validate(boundlessSignInPollSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      const { sessionToken, ...input } = boundlessSignInPollSchema.parse(req.body);
+      const userId = await assertAiConnectionCreateAccess(db, req, companyId, input);
+      await assertCompanyAiBillingPolicyAllowsConnection(db, companyId, { method: "api_key", provider: "openai", routing: boundlessRouting });
+      res.setHeader("Cache-Control", "no-store");
+      const attemptStartedAt = new Date();
+      const result = await pollBoundlessSignIn({ companyId, userId }, resolveDecisionSigningSecret(), sessionToken);
+      if (result.status !== "authorized") {
+        const status: BoundlessSignInStatus = result;
+        res.json(status);
+        return;
+      }
+      const saved = await service.save(
+        companyId,
+        userId,
+        createAiConnectionSchema.parse({ ...input, provider: "openai", method: "api_key", routing: boundlessRouting, apiKey: result.apiKey }),
+        result.apiKey,
+        undefined,
+        attemptStartedAt,
+        connectionRequestContext(req),
+      );
+      const status: BoundlessSignInStatus = { status: "connected", connectionId: saved.connectionId, grantId: saved.grantId, method: "api_key" };
+      res.status(201).json(status);
     },
   );
   router.post(

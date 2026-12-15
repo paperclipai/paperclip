@@ -264,6 +264,8 @@ export const createAiConnectionSchema = z
       ctx.addIssue({ code: "custom", message: "Unsupported sign-in method" });
     if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic")))
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
+    if (v.routing?.kind === "boundless" && v.provider !== "openai")
+      ctx.addIssue({ code: "custom", message: "Boundless connections use the OpenAI-compatible provider." });
     if (v.routing && ["gateway", "local"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
     if (v.routing?.auth === "none") {
@@ -283,6 +285,46 @@ export const createAiConnectionSchema = z
     }
   });
 export type CreateAiConnection = z.infer<typeof createAiConnectionSchema>;
+
+/** Connection settings sent with each Boundless sign-in poll; the key never reaches the browser. */
+export const boundlessSignInPollSchema = z
+  .object({
+    sessionToken: z.string().min(1).max(32768),
+    name: z.string().trim().min(1).max(160),
+    ownership: z.enum(["personal", "shared"]),
+    connectionId: z.string().uuid().optional(),
+    agentIds: z.array(z.string().uuid()).max(1000).default([]),
+    allAgents: z.boolean().default(false),
+  })
+  .strict();
+export type BoundlessSignInPollRequest = z.infer<typeof boundlessSignInPollSchema>;
+export const boundlessSignInStartSchema = boundlessSignInPollSchema.omit({ sessionToken: true });
+export type BoundlessSignInStartRequest = z.infer<typeof boundlessSignInStartSchema>;
+
+export type BoundlessSignInFailure =
+  | "invalid_session"
+  | "expired"
+  | "denied"
+  | "recovery_required"
+  | "account_error"
+  | "provider_error";
+
+export interface BoundlessSignInStart {
+  /** Opaque and sealed; send it back unchanged on the next poll. */
+  sessionToken: string;
+  userCode: string;
+  verificationUri: string;
+  /** Boundless page that shows the code, sign-in, and approval with the code applied. */
+  authorizeUrl: string;
+  /** Seconds to wait before the next poll. */
+  interval: number;
+  expiresAt: string;
+}
+
+export type BoundlessSignInStatus =
+  | { status: "pending"; sessionToken: string; interval: number }
+  | { status: "connected"; connectionId: string; grantId: string; method: "api_key" }
+  | { status: "failed"; code: BoundlessSignInFailure; message: string; recoveryUrl?: string };
 
 export const aiConnectionLoginIntentSchema = z
   .object({

@@ -1,4 +1,5 @@
 import {
+  BOUNDLESS_GATEWAY_URL,
   supportsAiConnectionUsage,
   type AiConnectionMetadata,
   type AiConnectionUsage,
@@ -315,6 +316,48 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
+/** Boundless `GET /v1/credits`: Team credits, this key's spend and cap, and the owner's seat plan. */
+async function boundless(credential: string, request: typeof fetch): Promise<Observation> {
+  const body = await readUsage(`${BOUNDLESS_GATEWAY_URL}/v1/credits`, {
+    Authorization: `Bearer ${requireToken(credential)}`,
+  }, request);
+  if (body.object !== "credits") throw new ProbeFailure("invalid_response");
+  const limits: AiConnectionUsageLimit[] = [];
+  const plan = object(body.plan);
+  if (Object.keys(plan).length) {
+    limits.push(limit({ id: "plan", label: `${string(plan.name) ?? "Seat"} plan`, scope: null,
+      used: number(plan.used), limit: number(plan.allowance), remaining: number(plan.left),
+      usedPercent: number(plan.percent), unit: "USD", resetsAt: timestamp(plan.period_end) }));
+  }
+  // Null Team credits mean the Team has no limit; that is not a zero balance.
+  const totalCredits = number(body.total_credits);
+  const totalSpent = number(body.total_spent);
+  if (totalCredits != null) {
+    const remaining = totalSpent == null ? null : Math.max(0, totalCredits - totalSpent);
+    limits.push(limit({ id: "team_credits", label: "Team credits", scope: "team",
+      used: totalSpent, limit: totalCredits, remaining, unit: "USD",
+      limitReached: remaining == null ? null : remaining <= 0 }));
+  }
+  const key = object(body.key);
+  const keyLimit = number(key.limit);
+  const keySpent = number(key.spent);
+  limits.push(limit({ id: "key_budget", label: "API key budget", scope: "api_key",
+    used: keySpent, limit: keyLimit,
+    remaining: keyLimit == null || keySpent == null ? null : Math.max(0, keyLimit - keySpent),
+    unit: "USD" }));
+  const spendable = balance(body.balance);
+  const unlimited = body.balance === null && body.total_credits === null;
+  const extra = overage({
+    enabled: Object.keys(plan).length ? bool(plan.overage) : null,
+    unlimited,
+    balance: spendable,
+    // Requests stop when the spendable balance reaches zero.
+    available: spendable != null && spendable <= 0 ? false : null,
+    unit: "USD",
+  });
+  return { source: "boundless_credits", planType: string(plan.name), limits, overage: extra };
+}
+
 const probes = { openai: codex, anthropic: claude, xai: grok, openrouter };
 const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   unsupported: "This provider does not expose usage limits through this sign-in method.",
@@ -332,11 +375,14 @@ export async function probeAiConnectionUsage(
   options: { request?: typeof fetch } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
   const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
-  if (metadata.provider === "google" || metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+  const provider = metadata.provider;
+  const probe = metadata.routing?.kind === "boundless" ? boundless
+    : provider === "google" || provider === "github" ? undefined : probes[provider];
+  if (!probe || !supportsAiConnectionUsage(provider, metadata.method, metadata.routing?.kind)) {
     return { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported };
   }
   try {
-    const observation = await probes[metadata.provider](credential, options.request ?? fetch);
+    const observation = await probe(credential, options.request ?? fetch);
     if (!observation.limits.some((entry) => entry.usedPercent != null || entry.used != null || entry.limit != null || entry.limitReached != null || entry.allowed != null)
       && !Object.values(observation.overage ?? {}).some((value) => typeof value === "number" || typeof value === "boolean")) throw new ProbeFailure("invalid_response");
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };

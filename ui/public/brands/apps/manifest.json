@@ -152,6 +152,13 @@
       "localAsset": "/brands/apps/bitly.svg"
     },
     {
+      "slug": "boundless",
+      "provider": "Boundless",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/boundless.svg",
+      "darkAsset": "/brands/apps/boundless-dark.svg"
+    },
+    {
       "slug": "box",
       "provider": "Box",
       "catalogVisible": true,

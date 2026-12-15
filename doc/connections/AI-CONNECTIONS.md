@@ -305,6 +305,7 @@ does not establish usage access. This probe cannot add scopes to a stored token.
 | Claude subscription | `GET https://api.anthropic.com/api/oauth/usage`, with stored OAuth token and `anthropic-beta: oauth-2025-04-20` | Legacy and structured session/weekly/scoped windows, monthly extra usage, structured spend when legacy extra usage is absent |
 | Grok subscription | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with stored token and `x-xai-token-auth: xai-grok-cli` | Included-plan utilization/period when reported, separately reported on-demand allowance and prepaid balance in USD cents |
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
+| Boundless API key | `GET https://api.inference.boundless.network/v1/credits` | Seat plan use and period end, Team credits, the key's spend and budget, spendable balance; null Team credits mean unlimited |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
 These subscription sources are provider-client endpoints, not a promise of a
@@ -870,7 +871,7 @@ fallback. Cloud cutover must settle any observed legacy credential files first.
 
 ## Advanced provider routing (2026-10-02)
 
-Use the regular rows on **Connectors** to add OpenRouter, Amazon Bedrock,
+Use the regular rows on **Connectors** to add OpenRouter, Boundless, Amazon Bedrock,
 Google Gemini, a Responses API, Messages API, Chat Completions API, or local
 endpoint connection. Each row has its own Connect action and saved accounts.
 The catalog tags these entries `model-provider`; no category UI is shown.
@@ -891,11 +892,11 @@ credentials belong to the connection; the model belongs to the agent.
 
 | Harness | Implemented managed routes |
 | --- | --- |
-| Codex legacy and Codex New Runner (app-server) | OpenRouter; custom/local OpenAI Responses endpoints |
-| Claude legacy and Claude New Runner (ACPX) | OpenRouter; custom/local Anthropic Messages; Bedrock API key |
-| OpenCode legacy and New Runner | OpenRouter; custom/local Chat Completions |
+| Codex legacy and Codex New Runner (app-server) | OpenRouter; Boundless; custom/local OpenAI Responses endpoints |
+| Claude legacy and Claude New Runner (ACPX) | OpenRouter; Boundless; custom/local Anthropic Messages; Bedrock API key |
+| OpenCode legacy and New Runner | OpenRouter; Boundless; custom/local Chat Completions |
 | Pi legacy and New Runner | OpenRouter; native OpenAI, Anthropic, and Google API keys with a matching `provider/model` |
-| Hermes local | OpenRouter; custom/local Chat Completions |
+| Hermes local | OpenRouter; Boundless; custom/local Chat Completions |
 | Gemini CLI, Grok | Their native API connections; custom routes are not advertised |
 
 Migration `0306` adds Google to both account-default provider constraints. Local
@@ -1008,6 +1009,53 @@ subscription combinations remain unqualified. Gemini CLI 0.58.0 has an upstream
 ACP new-file error conversion defect. The provider-free filesystem probe exposes
 that defect without modifying the installed CLI. Provider overloads and one
 follow-up timeout also remain live qualification limits.
+
+### Boundless
+
+[Boundless](https://boundless.network) serves open-weight models with zero
+data retention. Its gateway speaks Anthropic Messages, OpenAI Responses (a
+Codex-compatible subset) and Chat Completions with one key, so a Boundless
+connection is a fixed-endpoint route like OpenRouter: routing kind `boundless`,
+provider `openai`, bearer authentication, and no caller URL. One connection
+serves Claude, Codex, OpenCode and Hermes agents. Claude uses
+`https://api.inference.boundless.network`; the others use its `/v1` path.
+Pi is not offered because Pi custom gateways are not supported.
+
+**Sign in with Boundless** is the default setup. Paperclip runs Boundless's
+[documented setup flow](https://inference.boundless.network/setup.md) on the
+server: an OAuth device authorization on
+`https://clerk.inference.boundless.network` (discovered from its RFC 8414
+metadata, endpoints pinned to that origin), then `POST /api/setup/key`, which
+returns a new inference key. Paperclip saves that key in the vault exactly like
+a pasted key. The OAuth token is used once and is not stored, and no refresh
+token is requested. The device code and, while a transient exchange failure is
+retried for up to 90 seconds, the access token travel only inside an AES-GCM
+sealed session token bound to the company and user
+(`server/src/services/boundless-sign-in.ts`). The browser sees the user code
+and the Boundless approval page, never a credential. Routes:
+`POST /api/companies/:companyId/ai-connections/boundless/sign-in` and
+`POST …/boundless/sign-in/poll`. Both use the normal connection-management,
+company, ownership and billing-policy checks; saving logs the usual
+connection activity.
+
+Boundless publishes only one public OAuth client, the one its own setup tools
+use, so the approval page reads **Boundless local setup**. The UI tells the
+person to expect that name. Replace `BOUNDLESS_OAUTH_CLIENT_ID` if Boundless
+issues a Paperclip client. **Paste a Boundless API key instead** remains
+available, for example for console keys with a budget or expiry; pasted keys
+are checked with `GET /v1/models`. Reconnect mints a new key. Revoke old keys
+in the Boundless console, because Boundless documents no revoke API.
+`setup_recovery_required` links the person to the Boundless API keys page.
+
+Model pickers load Boundless's keyless catalog (`GET
+https://inference.boundless.network/api/catalog`, `provider=boundless` on the
+adapter models route). They list serving, tool-capable models without an
+access application or a retirement date, with context size and price. Manual
+model IDs still work. **Check usage** reads `/v1/credits`.
+
+Tests: `cd server && pnpm exec vitest run src/__tests__/boundless-connection.test.ts`.
+Live acceptance with a real Boundless account (sign-in, then Claude, Codex and
+OpenCode tasks with tool use) has not been run yet.
 
 ### Gateway completion compatibility
 

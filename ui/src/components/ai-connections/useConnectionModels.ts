@@ -22,13 +22,15 @@ export function useConnectionModelsState(
   );
   const routing = connection?.routing;
   const openRouter = routing?.kind === "openrouter" || (!routing && binding?.provider === "openrouter");
-  const discover = openRouter && !routing?.models.length;
+  const boundless = routing?.kind === "boundless";
+  const discover = (openRouter || boundless) && !routing?.models.length;
+  const catalogProvider = boundless ? "boundless" : "openrouter";
   // Reuse the existing public catalog and its query cache. It returns OpenCode IDs;
   // strip only that transport prefix for other harnesses (openrouter/auto is
   // itself a valid upstream model ID).
   const catalog = useQuery({
-    queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, "openrouter"),
-    queryFn: () => agentsApi.adapterModels(companyId!, "opencode_local", { provider: "openrouter" }),
+    queryKey: queryKeys.agents.adapterModels(companyId ?? "none", "opencode_local", null, catalogProvider),
+    queryFn: () => agentsApi.adapterModels(companyId!, "opencode_local", { provider: catalogProvider }),
     enabled: Boolean(companyId && discover),
     staleTime: 60_000,
   });
@@ -37,7 +39,8 @@ export function useConnectionModelsState(
     ? { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] }
     : undefined);
   const modelOptions = discover
-    ? (catalog.data ?? []).map((m) => ({ ...m, id: ["opencode_local", "pi_local"].includes(harness) ? m.id : m.id.replace(/^openrouter\//, "") }))
+    // Boundless IDs are upstream IDs; aiRoutingModel adds the OpenCode prefix.
+    ? (catalog.data ?? []).map((m) => ({ ...m, id: boundless || ["opencode_local", "pi_local"].includes(harness) ? m.id : m.id.replace(/^openrouter\//, "") }))
     : routing?.models ?? [];
   const connectionModels = effectiveRouting
     ? {
