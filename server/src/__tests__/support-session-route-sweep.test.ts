@@ -9,9 +9,9 @@ import express from "express";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentCommentary, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardEvents, companies, companyMemberships,
-  companySkills, companySkillTestRuns, companySkillVersions, createDb, environmentLeases, environments, executionWorkspaces,
+  companySkills, companySkillTestRuns, companySkillVersions, createDb, documents, environmentLeases, environments, executionWorkspaces,
   feedbackExports, feedbackVotes,
-  heartbeatRunEvents, heartbeatRuns, issueAttachments, issueRecoveryActions, issueRelations, issues, projects, toolApplications, toolConnections, toolInvocations, toolMcpAppViews,
+  heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issueRecoveryActions, issueRelations, issues, issueWorkProducts, projects, toolApplications, toolConnections, toolInvocations, toolMcpAppViews,
   workspaceOperations,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
@@ -235,13 +235,19 @@ describePostgres("every GET route and a Paperclip support session", () => {
       sourceType: "github", sourceLocator: "https://github.com/example/skills" }).returning();
     const [version] = await db.insert(companySkillVersions).values({ companyId, companySkillId: skill!.id, revisionNumber: 1 }).returning();
     const [testTask] = await db.insert(issues).values({ companyId, title: "Skill test", identifier: "SWP-3", issueNumber: 3, status: "done",
-      assigneeAgentId: agentId, responsibleUserId: userId, harnessKind: "skill_test", workMode: "skill_test" }).returning();
+      assigneeAgentId: agentId, responsibleUserId: userId, harnessKind: "skill_test", workMode: "skill_test", originKind: "skill_test" }).returning();
     const [testRun] = await db.insert(companySkillTestRuns).values({ companyId, skillId: skill!.id, inputSnapshot: "Sort", skillVersionId: version!.id, agentId,
       issueId: testTask!.id, status: "succeeded", outputSnapshot: QUOTE, harnessIssueDescription: "Sort", agentConfigSnapshot: {} }).returning();
     const file = await storage.putFile({ companyId, namespace: "sweep", originalFilename: "answer.txt", contentType: "text/plain", body: Buffer.from(QUOTE) });
     const [asset] = await db.insert(assets).values({ companyId, provider: file.provider, objectKey: file.objectKey, contentType: file.contentType,
       byteSize: file.byteSize, sha256: file.sha256, originalFilename: "answer.txt", createdByAgentId: agentId }).returning();
     const [attachment] = await db.insert(issueAttachments).values({ companyId, issueId: testTask!.id, assetId: asset!.id }).returning();
+    const [output] = await db.insert(documents).values({ companyId, title: "Output", format: "markdown", latestBody: QUOTE, createdByAgentId: agentId }).returning();
+    await db.insert(issueDocuments).values({ companyId, issueId: testTask!.id, documentId: output!.id, key: "output" });
+    const [testComment] = await db.insert(issueComments).values({ companyId, issueId: testTask!.id, authorAgentId: agentId, body: QUOTE }).returning();
+    await db.insert(issueWorkProducts).values({ companyId, issueId: testTask!.id, type: "artifact", provider: "paperclip", title: "Answer", status: "active", summary: QUOTE });
+    await db.insert(activityLog).values({ companyId, actorType: "user", actorId: userId, action: "issue.comment_added", entityType: "issue_comment",
+      entityId: testComment!.id, details: { issueId: testTask!.id, bodySnippet: QUOTE } });
     const [commentary] = await db.insert(agentCommentary).values({ companyId, agentId, runId: failed!.id, issueId, kind: "suggestion", body: QUOTE,
       idempotencyKey: "sweep", payloadHash: "sweep" }).returning();
     await db.insert(boardEvents).values({ companyId, eventType: "task.failed", issueId, identifier: "SWP-1", payload: { reason: QUOTE } });
@@ -252,7 +258,7 @@ describePostgres("every GET route and a Paperclip support session", () => {
     Object.assign(ids, { companies: companyId, agents: agentId, issues: issueId, projects: project!.id, users: userId,
       "heartbeat-runs": failed!.id, runs: failed!.id, "execution-workspaces": workspace!.id, "workspace-operations": operation!.id,
       "mcp-app-views": view!.id, environments: environment!.id, "environment-leases": lease!.id, "feedback-traces": trace!.id,
-      skills: skill!.id, "test-runs": testRun!.id, attachments: attachment!.id, assets: asset!.id, "agent-commentary": commentary!.id, "by-prefix": "SWP" });
+      skills: skill!.id, testTask: testTask!.id, testComment: testComment!.id, "test-runs": testRun!.id, attachments: attachment!.id, assets: asset!.id, "agent-commentary": commentary!.id, "by-prefix": "SWP" });
   }
 
   /** The path with each parameter filled from the segment before it, or null when the fixture has no such record. */
@@ -370,6 +376,31 @@ describePostgres("every GET route and a Paperclip support session", () => {
     const renamed = await write(true, "PATCH", agent, { title: "Assistant" });
     expect(JSON.parse(renamed.text).title).toBe("Assistant");
     expect(renamed.text).not.toContain(QUOTE);
+  });
+
+  it("refuses a support session the output of a skill test, on its own pages and through its task", async () => {
+    const company = `/api/companies/${ids.companies}`;
+    const task = `/api/issues/${ids.testTask}`;
+    const refused = [
+      `${company}/skills/${ids.skills}/test-runs`, `${company}/skills/${ids.skills}/test-runs/${ids["test-runs"]}`,
+      task, "/api/issues/SWP-3", `${task}/documents`, `${task}/documents/output`, `${task}/documents/output/revisions`, `${task}/comments`,
+      `${task}/comments/${ids.testComment}`, `${task}/work-products`, `${task}/attachments`, `${task}/activity`, `${task}/runs`, `${task}/interactions`,
+      `${task}/heartbeat-context`, `${company}/agent-commentary?q=bank`, `${company}/events/stream?after=evt_0`, `${company}/events/wait?after=evt_0`,
+    ];
+    for (const path of refused) {
+      const support = await readOnce(path, true);
+      expect(support.status, `${path} ${support.text.slice(0, 120)}`).toBe(403);
+      expect(JSON.parse(support.text).code, path).toBe("support_session_restricted");
+      expect((await readOnce(path, false)).status, path).toBe(200);
+    }
+    for (const path of [`/api/attachments/${ids.attachments}/content`, `/api/assets/${ids.assets}/content`]) {
+      expect((await readOnce(path, true)).status, path).toBe(404);
+      expect((await readOnce(path, false)).status, path).toBe(200);
+    }
+    // Lists leave the task out, and the rest of the company stays readable.
+    const listed = await readOnce(`${company}/issues?ids=${ids.testTask},${ids.issues}`, true);
+    expect(listed.text).not.toContain(ids.testTask);
+    expect((await readOnce(`/api/issues/${ids.issues}`, true)).status).toBe(200);
   });
 
   it("does not open a plugin event stream for a support session", async () => {

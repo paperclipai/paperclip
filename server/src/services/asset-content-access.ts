@@ -1,4 +1,3 @@
-import { isCloudSupportSession } from "./cloud-support-session.js";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   assets,
@@ -73,9 +72,6 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     } })).allowed) return false;
   }
   if (namespace(asset) === "cases") return false;
-  // The files of a skill test are output that a support session does not get.
-  if (isCloudSupportSession(actor) && attachments.length > 0 && (await db.select({ id: issues.id }).from(issues)
-    .where(and(inArray(issues.id, attachments.map((attachment) => attachment.issueId)), eq(issues.harnessKind, "skill_test"))).limit(1)).length > 0) return false;
 
   const recBindings = await db
     .select({

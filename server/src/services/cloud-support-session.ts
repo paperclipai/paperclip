@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { issues, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
 import { isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { googleConnectionIdsSql } from "./tool-access/connections/google-technical-information.js";
@@ -28,12 +28,20 @@ export function supportSessionGoogleDataRestricted() {
   );
 }
 
+export const SUPPORT_SESSION_RESTRICTED_CODE = "support_session_restricted";
+
 /**
  * Refuses a support session an output that carries what agents wrote but does
  * not say which run wrote it: live streams and skill test results.
  */
 export function assertNotSupportSession(actor: ActorLike) {
-  if (isCloudSupportSession(actor)) throw supportSessionGoogleDataRestricted();
+  if (!isCloudSupportSession(actor)) return;
+  throw forbidden("Paperclip support sessions can't open this. The workspace owner can.", { code: SUPPORT_SESSION_RESTRICTED_CODE });
+}
+
+/** The task that ran a skill test holds the test's whole output, so a support session does not open it. */
+export function isSkillTestTaskHiddenFrom(actor: ActorLike, task: { originKind?: string | null }): boolean {
+  return task.originKind === "skill_test" && isCloudSupportSession(actor);
 }
 
 export const SUPPORT_SESSION_CREDENTIALS_CODE = "support_session_credentials_restricted";
@@ -306,7 +314,7 @@ export async function withoutGoogleOperationsForSupportSession<T extends Operati
  * and an audit entry can quote the comment it is about. An entry is shown in
  * full only when its source is known: a run that did not use Google, a
  * connection that is not Google, or a person's own action. Anything in it that
- * names a hidden run, or a Google connection or call, hides it.
+ * names a hidden run, a skill test's task, or a Google connection or call, hides it.
  */
 export async function withoutGoogleActivityDetailsForSupportSession<T extends {
   runId: string | null;
@@ -316,25 +324,28 @@ export async function withoutGoogleActivityDetailsForSupportSession<T extends {
   details?: unknown;
 }>(db: Pick<Db, "select">, actor: ActorLike, companyId: string, rows: T[]): Promise<T[]> {
   if (!isCloudSupportSession(actor) || rows.length === 0) return rows;
-  const named = rows.map((row) => [...new Set([row.runId, row.entityId, JSON.stringify(row.details ?? null)]
+  const named = rows.map((row) => [...new Set([row.runId, row.entityId, JSON.stringify([row.details, (row as { entity?: unknown }).entity])]
     .flatMap((value) => value?.toLowerCase().match(UUID_PATTERN) ?? []))]);
   const ids = [...new Set(named.flat())];
   const calls = ids.length ? await db.select({ id: toolInvocations.id, connectionId: toolInvocations.connectionId })
     .from(toolInvocations).where(and(eq(toolInvocations.companyId, companyId), inArray(toolInvocations.id, ids))) : [];
   const connectionByCall = new Map(calls.map((call) => [call.id, call.connectionId]));
-  const [google, runs, connections] = await Promise.all([
+  const [google, runs, connections, skillTests] = await Promise.all([
     googleConnectionIdsAmong(db, companyId, [...ids, ...connectionByCall.values()]),
     runsHiddenFromSupportSession(db, actor, companyId, ids),
     ids.length ? db.select({ id: toolConnections.id }).from(toolConnections)
       .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids))) : [],
+    ids.length ? db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, ids), eq(issues.originKind, "skill_test"))) : [],
   ]);
+  const hiddenTasks = new Set(skillTests.map((task) => task.id));
   const known = new Set(connections.map((connection) => connection.id));
   return rows.map((row, index) => {
     const sources = named[index]!;
-    const quotesGoogle = sources.some((id) => runs.has(id) || google.has(id) || google.has(connectionByCall.get(id) ?? ""));
+    const isHidden = sources.some((id) => runs.has(id) || hiddenTasks.has(id) || google.has(id) || google.has(connectionByCall.get(id) ?? ""));
     const hasKnownSource = Boolean(row.runId) || sources.some((id) => known.has(id) || connectionByCall.get(id))
       || (row.actorType === "user" && !row.action.startsWith("tool"));
-    return quotesGoogle || !hasKnownSource ? withoutActivityContent(row) : row;
+    return isHidden || !hasKnownSource ? withoutActivityContent(row) : row;
   });
 }
 
