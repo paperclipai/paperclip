@@ -983,6 +983,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       expect(finished.error).toContain("Fixture version copy failed");
     }
     expect(JSON.stringify({ error: finished.error, resultJson: finished.resultJson })).not.toContain(f.credential);
+    expect(finished.contextSnapshot?.skillVersions).toMatchObject({ [skill.key]: skill.currentVersionId });
     expect(input).toBeUndefined();
     const retry = await configuration(f, { provider: "codex", homeMode: "isolated" }, finished.contextSnapshot!);
     const repaired = await retry.prepare();

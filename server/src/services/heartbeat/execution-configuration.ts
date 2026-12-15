@@ -492,35 +492,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
     });
   }
-  if (preparedSkills.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
-    const err = preparedSkills.reason;
-    if (err instanceof ConfigurationIncompleteFailure && typeof err.resultJson?.configurationIncomplete === "object" && err.resultJson.configurationIncomplete !== null) {
-      const info = err.resultJson.configurationIncomplete as Record<string, unknown>;
-      if (typeof info.detail === "string") {
-        info.detail = identityRedactor.redact(info.detail);
-        err.message = identityRedactor.redact(err.message);
-      }
-    }
-    throw err;
-  }
-  if (preparedAssignments.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
-    throw preparedAssignments.reason;
-  }
-  if (preparedInstructions.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
-    throw preparedInstructions.reason;
-  }
-  if (preparedAgentIdentity.status === "rejected") {
-    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
-    throw preparedAgentIdentity.reason;
-  }
-  if (aiRuntimeOutcome?.kind === "managed") {
-    skillDeliveryConfig = { ...skillDeliveryConfig, ...managedAiRuntime!.config };
-  } else if (aiRuntimeOutcome?.kind === "cloud_trial") {
-    skillDeliveryConfig = { ...skillDeliveryConfig, env: resolvedConfig.env, model: resolvedConfig.model };
-  }
   if (pendingSkillSnapshotPatch) {
     Object.assign(context, pendingSkillSnapshotPatch);
   }
@@ -552,6 +523,35 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   }
   if (postWaveUpdates.length > 0) {
     await Promise.all(postWaveUpdates);
+  }
+  if (preparedSkills.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    const err = preparedSkills.reason;
+    if (err instanceof ConfigurationIncompleteFailure && typeof err.resultJson?.configurationIncomplete === "object" && err.resultJson.configurationIncomplete !== null) {
+      const info = err.resultJson.configurationIncomplete as Record<string, unknown>;
+      if (typeof info.detail === "string") {
+        info.detail = identityRedactor.redact(info.detail);
+        err.message = identityRedactor.redact(err.message);
+      }
+    }
+    throw err;
+  }
+  if (preparedAssignments.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw preparedAssignments.reason;
+  }
+  if (preparedInstructions.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw preparedInstructions.reason;
+  }
+  if (preparedAgentIdentity.status === "rejected") {
+    await Promise.allSettled([mcpSkillsPreparation, mcpAppContextPreparation]);
+    throw preparedAgentIdentity.reason;
+  }
+  if (aiRuntimeOutcome?.kind === "managed") {
+    skillDeliveryConfig = { ...skillDeliveryConfig, ...managedAiRuntime!.config };
+  } else if (aiRuntimeOutcome?.kind === "cloud_trial") {
+    skillDeliveryConfig = { ...skillDeliveryConfig, env: resolvedConfig.env, model: resolvedConfig.model };
   }
   const runtimeSkillEntries = preparedSkills.value;
   if (reuseAdmittedSkills) {
