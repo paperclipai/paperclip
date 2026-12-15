@@ -945,6 +945,13 @@ const authorizationLoadIssuePolicyStatement = preparedStatement((db: Authorizati
     .prepare("authorization_load_issue_policy"),
 );
 
+export const authorizationPreparedStatements = {
+  loadAgent: authorizationLoadAgentStatement,
+  loadRunPolicy: authorizationLoadRunPolicyStatement,
+  loadIssue: authorizationLoadIssueStatement,
+  activeMembership: authorizationActiveMembershipStatement,
+};
+
 /** Filter every externally reachable task query with the same privacy predicate. */
 export async function readInstanceAdmin(db: Db | DbTransaction, userId: string): Promise<boolean> {
   return readCachedInstanceAdmin(db, userId, () =>

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { and, eq, fillPlaceholders, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -14,8 +14,11 @@ import {
   principalPermissionGrants,
   projects,
 } from "@paperclipai/db";
-import { authorizationService, readInstanceAdmin } from "../services/authorization.js";
-import { preparedStatement } from "../services/prepared-statements.js";
+import {
+  authorizationPreparedStatements,
+  authorizationService,
+  readInstanceAdmin,
+} from "../services/authorization.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const supported = (await getEmbeddedPostgresTestSupport()).supported;
@@ -178,75 +181,44 @@ describe.skipIf(!supported)("prepared authorization hot-loop queries", () => {
       return txDecision.allowed && txAdmin;
     });
     expect(txAllowed).toBe(true);
+
+    // After warm-up on `db`, repeated single-row authorization lookups must
+    // reuse cached prepared statements instead of calling `db.select(...)` again.
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      expect(await readInstanceAdmin(db, userId)).toBe(true);
+      const repeatedGrant = await authz.decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        action: "issue:mutate",
+        permissionKey: "tasks:assign",
+      });
+      expect(repeatedGrant.allowed).toBe(true);
+      const repeatedIssue = await authz.decide({
+        actor: agentActor,
+        action: "issue:read",
+        resource: { type: "issue", companyId, issueId, projectId },
+      });
+      expect(repeatedIssue.allowed).toBe(true);
+      // Only the dynamic privacy subquery (`readable` SQL expression) may call
+      // `db.select(...)` after warm-up; all fixed-shape loaders reuse cached statements.
+      const nonPrivacySelects = selectSpy.mock.calls.filter(
+        ([fields]) => !(fields && typeof fields === "object" && "readable" in fields),
+      );
+      expect(nonPrivacySelects).toHaveLength(0);
+    } finally {
+      selectSpy.mockRestore();
+    }
   }, 60_000);
 
   it("cuts Drizzle query-building CPU vs uncached builders for hot authorization queries", () => {
     const iterations = 1000;
 
-    const agentStmt = preparedStatement((client) =>
-      client
-        .select({
-          id: agents.id,
-          companyId: agents.companyId,
-          role: agents.role,
-          status: agents.status,
-          reportsTo: agents.reportsTo,
-          permissions: agents.permissions,
-        })
-        .from(agents)
-        .where(eq(agents.id, sql.placeholder("agentId")))
-        .prepare("bench_authz_agent"),
-    )(db) as unknown as { query: { params: unknown[] } };
-
-    const runPolicyStmt = preparedStatement((client) =>
-      client
-        .select({
-          id: heartbeatRuns.id,
-          companyId: heartbeatRuns.companyId,
-          agentId: heartbeatRuns.agentId,
-          contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
-        })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, sql.placeholder("runId")))
-        .prepare("bench_authz_run_policy"),
-    )(db) as unknown as { query: { params: unknown[] } };
-
-    const issueStmt = preparedStatement((client) =>
-      client
-        .select({
-          id: issues.id,
-          companyId: issues.companyId,
-          projectId: issues.projectId,
-          parentId: issues.parentId,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-          conversationAgentId: issues.conversationAgentId,
-          conversationUserId: issues.conversationUserId,
-          checkoutRunId: issues.checkoutRunId,
-          status: issues.status,
-          executionPolicy: issues.executionPolicy,
-          originKind: issues.originKind,
-          originId: issues.originId,
-        })
-        .from(issues)
-        .where(eq(issues.id, sql.placeholder("issueId")))
-        .prepare("bench_authz_issue"),
-    )(db) as unknown as { query: { params: unknown[] } };
-
-    const membershipStmt = preparedStatement((client) =>
-      client
-        .select()
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, sql.placeholder("companyId")),
-            eq(companyMemberships.principalType, sql.placeholder("principalType")),
-            eq(companyMemberships.principalId, sql.placeholder("principalId")),
-            eq(companyMemberships.status, "active"),
-          ),
-        )
-        .prepare("bench_authz_membership"),
-    )(db) as unknown as { query: { params: unknown[] } };
+    const agentStmt = authorizationPreparedStatements.loadAgent(db) as unknown as { query: { params: unknown[] } };
+    const runPolicyStmt = authorizationPreparedStatements.loadRunPolicy(db) as unknown as { query: { params: unknown[] } };
+    const issueStmt = authorizationPreparedStatements.loadIssue(db) as unknown as { query: { params: unknown[] } };
+    const membershipStmt = authorizationPreparedStatements.activeMembership(db) as unknown as { query: { params: unknown[] } };
 
     const t0 = performance.now();
     for (let i = 0; i < iterations; i++) {
