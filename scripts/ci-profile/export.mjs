@@ -17,7 +17,17 @@ const pages = (endpoint, field) => JSON.parse(gh(["--paginate", "--slurp", endpo
 function nextLink(header) {
   if (!header) return undefined;
   const match = header.match(/<([^>]+)>;\s*rel="next"/);
-  return match?.[1];
+  if (!match?.[1]) return undefined;
+  try {
+    const parsed = new URL(match[1]);
+    if (parsed.origin !== "https://api.github.com" || !parsed.pathname.startsWith(`${repoPath}/`)) {
+      throw new Error(`Refusing unexpected pagination URL: ${parsed.origin}${parsed.pathname}`);
+    }
+    return parsed.toString();
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Refusing unexpected pagination URL:")) throw error;
+    throw new Error("Refusing malformed pagination URL");
+  }
 }
 
 function rateLimitDelayMs(response, now, attempt, isRateLimited) {

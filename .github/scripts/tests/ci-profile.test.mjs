@@ -573,4 +573,16 @@ test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and
     /HTTP 429/,
   );
   assert.deepEqual(boundedWaits, []);
+
+  const crossOrigin = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl: async () => new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+      status: 200,
+      headers: { link: '<https://evil.example/repos/paperclipai/paperclip/commits/abc/check-runs?page=2>; rel="next"' },
+    }),
+  });
+  await assert.rejects(
+    crossOrigin("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
+    /Refusing unexpected pagination URL/,
+  );
 });

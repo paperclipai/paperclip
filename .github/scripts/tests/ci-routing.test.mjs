@@ -565,7 +565,6 @@ test("ci-routing deduplicates trusted master SHA and batches planner files via G
   assert.match(profileScript, /RUNNER_TEMP\/trusted-master-sha/);
   assert.match(profileScript, /RUNNER_TEMP\/aws-ci-owners\.mjs/);
 
-  // Route skips the base compare API call when EVENT_BASE_SHA equals live_base_ref_sha.
   assert.equal(
     executeStep("Validate PR identity and select runner", { TEST_COMPARE_FAIL: "1" }).runner,
     awsRunner,
