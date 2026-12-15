@@ -8,6 +8,7 @@ test("pastes the Skill Studio fixture as Markdown in the task composer", async (
   const editor = page.getByRole("textbox");
   await editor.evaluate(element => {
     element.addEventListener("paste", event => {
+      if (!(event instanceof ClipboardEvent)) return;
       event.preventDefault();
       element.textContent = event.clipboardData?.getData("text/plain") ?? "";
       element.setAttribute("data-pasted", "true");
