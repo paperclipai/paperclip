@@ -1,5 +1,4 @@
-import { performance } from "node:perf_hooks";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   classifyIssueGraphLiveness,
   createIssueGraphLivenessIndex,
@@ -68,28 +67,32 @@ describe("issue-graph-liveness lazy owner candidates and shared index", () => {
     }
   });
 
-  it("cuts classification CPU sharply when owner candidates are omitted for review attention", () => {
-    const input = buildWorkload(150, 120);
-    const iterations = 10;
+  it("skips invokableAgents enumeration when includeOwnerCandidates is false or reviewFinding exits early", () => {
+    const input = buildWorkload(40, 80);
+    const leanIndex = createIssueGraphLivenessIndex(input);
+    const leanSpy = vi.spyOn(leanIndex, "invokableAgents");
+    const leanFindings = classifyIssueGraphLiveness(input, {
+      index: leanIndex,
+      includeOwnerCandidates: false,
+    });
+    expect(leanFindings).toHaveLength(40);
+    expect(leanSpy).not.toHaveBeenCalled();
 
-    const t0 = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      classifyIssueGraphLiveness(input);
-      createIssueReviewPathClassifier(input);
-    }
-    const beforeMs = performance.now() - t0;
-
-    const t1 = performance.now();
-    for (let i = 0; i < iterations; i++) {
-      const index = createIssueGraphLivenessIndex(input);
-      classifyIssueGraphLiveness(input, { index, includeOwnerCandidates: false });
-      createIssueReviewPathClassifier(input, { index });
-    }
-    const afterMs = performance.now() - t1;
-
-    expect(afterMs).toBeLessThan(beforeMs);
-    console.log(
-      `[liveness-owner-candidates-bench] ${iterations}x(150 issues x 120 agents): before=${beforeMs.toFixed(2)}ms after=${afterMs.toFixed(2)}ms speedup=${(beforeMs / Math.max(afterMs, 0.01)).toFixed(1)}x`,
-    );
+    // When every in_review issue has a valid invokable participant (early return null),
+    // even default classification must not enumerate invokableAgents for owner candidates.
+    const coveredInput: IssueGraphLivenessInput = {
+      ...input,
+      issues: input.issues.map((issue) => ({
+        ...issue,
+        executionState: {
+          status: "pending",
+          currentParticipant: { type: "agent", agentId: "agent-0" },
+        },
+      })),
+    };
+    const coveredIndex = createIssueGraphLivenessIndex(coveredInput);
+    const coveredSpy = vi.spyOn(coveredIndex, "invokableAgents");
+    expect(classifyIssueGraphLiveness(coveredInput, { index: coveredIndex })).toEqual([]);
+    expect(coveredSpy).not.toHaveBeenCalled();
   });
 });
