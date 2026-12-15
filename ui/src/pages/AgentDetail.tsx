@@ -10,6 +10,7 @@ import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
 import { InstructionHistory } from "../components/InstructionHistory";
+import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
 import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
@@ -48,7 +49,7 @@ import { useAdapterCapabilities } from "@/adapters/use-adapter-capabilities";
 import { MarkdownEditor } from "../components/MarkdownEditor";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
-import { AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
+import { AgentPausePill, AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
 import { MarkdownBody } from "../components/MarkdownBody";
 import { CopyText } from "../components/CopyText";
 import { IssueRow } from "../components/IssueRow";
@@ -73,6 +74,7 @@ import { SourceResolvedFoldBadge } from "../components/SourceResolvedFoldBadge";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
 import { formatCents, formatDate, relativeTime, formatTokens, visibleRunCostUsd, visibleRunTokenTotal, hasUnavailableProviderAccounting, supportsRawProviderTrace } from "../lib/utils";
 import { cn } from "../lib/utils";
+import { getRunSnapshotIssueId, invocationSourceLabel, runInvocationSource } from "../lib/heartbeat-runs";
 import { ProviderLimitMessage } from "../components/ProviderLimitMessage";
 import { RunRetryDetails } from "../components/RunRetryDetails";
 import { Button } from "@/components/ui/button";
@@ -222,13 +224,6 @@ function shouldUseMarkdownInstructionsEditor(input: {
   return isMarkdown(input.selectedPath);
 }
 
-const sourceLabels: Record<string, string> = {
-  timer: "Timer",
-  assignment: "Assignment",
-  on_demand: "On-demand",
-  automation: "Automation",
-};
-
 export const DISCARD_AGENT_CONFIG_CHANGES_MESSAGE = "Discard unsaved agent configuration changes?";
 
 export function confirmAgentConfigNavigation(
@@ -346,11 +341,20 @@ export function AgentDetail() {
     runId?: string;
   }>();
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const { pushToast } = useToastActions();
   const { closePanel } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
+  const previewPause = import.meta.env.DEV && new URLSearchParams(location.search).get("preview") === "pause";
+  const [previewPhase, setPreviewPhase] = useState<"ready" | "pausing" | "paused" | "resuming">("ready");
+  const previewPending = previewPhase === "pausing" || previewPhase === "resuming";
+  useEffect(() => {
+    if (!previewPause || (previewPhase !== "pausing" && previewPhase !== "resuming")) return;
+    const timer = window.setTimeout(() => setPreviewPhase(previewPhase === "pausing" ? "paused" : "ready"), 1800);
+    return () => window.clearTimeout(timer);
+  }, [previewPause, previewPhase]);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dismissedLeftAgentIds, setDismissedLeftAgentIds] = useState<Set<string>>(() => new Set());
   const activeView: AgentDetailView = urlRunId ? "run-detail"
@@ -378,7 +382,7 @@ export function AgentDetail() {
   const onConfigSaved = useCallback(() => setConfigSaveVersion(value => value + 1), []);
   const [pendingLeave, setPendingLeave] = useState<HTMLAnchorElement | null>(null);
   const leaveBypassRef = useRef(false);
-  const saveConfigActionRef = useRef<(() => void) | null>(null);
+  const saveConfigActionRef = useRef<(() => Promise<boolean> | boolean | void) | null>(null);
   const cancelConfigActionRef = useRef<(() => void) | null>(null);
   const { isMobile } = useSidebar();
   const routeAgentRef = agentId ?? "";
@@ -389,7 +393,7 @@ export function AgentDetail() {
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
   const canFetchAgent = routeAgentRef.length > 0 && (isUuidLike(routeAgentRef) || Boolean(lookupCompanyId));
-  const setSaveConfigAction = useCallback((fn: (() => void) | null) => { saveConfigActionRef.current = fn; }, []);
+  const setSaveConfigAction = useCallback((fn: (() => Promise<boolean> | boolean | void) | null) => { saveConfigActionRef.current = fn; }, []);
   const setCancelConfigAction = useCallback((fn: (() => void) | null) => { cancelConfigActionRef.current = fn; }, []);
   const prepareAgentNavigation = useCallback(() => {
     if (activeView === "advanced" && configSaving) return false;
@@ -628,6 +632,49 @@ export function AgentDetail() {
     },
   });
 
+  const finishSetup = useMutation({
+    mutationFn: async () => {
+      if (!agent || !resolvedCompanyId) throw new Error("Select an organization to finish setup.");
+      if (configDirty && saveConfigActionRef.current) {
+        const saved = await Promise.resolve(saveConfigActionRef.current());
+        if (saved === false) return null;
+      }
+      const fresh = await agentsApi.get(agent.id, resolvedCompanyId);
+      return agentsApi.hire(resolvedCompanyId, {
+        setupAgentId: fresh.id,
+        name: fresh.name,
+        appearance: fresh.appearance,
+        role: fresh.role,
+        reportsTo: fresh.reportsTo,
+        adapterType: fresh.adapterType,
+        adapterConfig: fresh.adapterConfig,
+        defaultEnvironmentId: fresh.defaultEnvironmentId,
+        runtimeConfig: fresh.runtimeConfig,
+        budgetMonthlyCents: fresh.budgetMonthlyCents,
+      });
+    },
+    onSuccess: (response) => {
+      if (!response) return;
+      setActionError(null);
+      queryClient.setQueryData(queryKeys.agents.detail(response.agent.id), response.agent);
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
+      if (resolvedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+        queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(resolvedCompanyId) });
+      }
+      pushToast({
+        title: response.agent.status === "pending_approval" ? "Agent submitted for approval" : "Agent ready",
+        tone: "success",
+      });
+    },
+    onError: (err) => {
+      const message = describeError(err).body;
+      setActionError(message);
+      pushToast({ title: "Could not finish setup", body: message, tone: "error" });
+    },
+  });
+
   const updateIcon = useMutation({
     mutationFn: (icon: string) => agentsApi.update(agentLookupRef, { icon }, resolvedCompanyId ?? undefined),
     onSuccess: () => {
@@ -778,6 +825,10 @@ export function AgentDetail() {
   const currentAgent = lifecycle.data && (lifecycle.data.lifecycleVersion ?? 0) >= (agent.lifecycleVersion ?? 0)
     ? { ...agent, ...lifecycle.data } : agent;
   const isPendingApproval = currentAgent.status === "pending_approval";
+  const isNeedsSetup =
+    currentAgent.pauseReason === "setup" &&
+    currentAgent.status !== "terminated" &&
+    !["terminating", "cleaning_up", "terminated", "rejected"].includes(currentAgent.lifecycleState ?? "");
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pausedEscalationWarning = !hasInvalidOrgChain ? agent.orgChainHealth?.escalationWarning ?? null : null;
   const showConfigActionBar = (
@@ -791,6 +842,12 @@ export function AgentDetail() {
   const agentStarred = isStarred(membershipsQuery.data, "agent", agent.id);
   const agentStarPending = agentMembershipPending && membershipMutation.variables?.starred !== undefined;
   const agentJoinLeavePending = agentMembershipPending && membershipMutation.variables?.starred === undefined;
+
+  const pauseState = previewPause ? previewPhase : currentAgent.lifecycleState ?? currentAgent.status;
+  const sleeping = pauseState === "paused";
+  const characterState = sleeping ? "sleepy" : characterStateForAgent(currentAgent.status);
+  const showPausePill = (previewPause || !currentAgent.lifecycleError)
+    && (pauseState === "pausing" || pauseState === "paused" || pauseState === "resuming");
 
   return (
     <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`, showConfigActionBar && "agent-settings-with-save-bar")}>
@@ -860,8 +917,9 @@ export function AgentDetail() {
       ) : null}
       {/* Header */}
       <header className="agent-character-header flex items-center gap-2">
-        <div role="img" aria-label={`${agent.name} avatar`} className="shrink-0">
-          <AgentCharacter agent={agent} state={characterStateForAgent(currentAgent.status) === "rest" ? "idle" : characterStateForAgent(currentAgent.status)} size={128} className="agent-header-character" trackingScope="page" followCursor />
+        <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
+          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
+          {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
@@ -874,6 +932,7 @@ export function AgentDetail() {
               onSave={(name) => saveHeaderField({ name })}
             />
             <PrimaryAgentCrownButton agent={agent} />
+            <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
             <Link
@@ -896,9 +955,22 @@ export function AgentDetail() {
               onSave={(title) => saveHeaderField({ title: title || null })}
             />
           </div>
-          <AgentLifecycleStatus agent={currentAgent} refreshError={lifecycle.isError} onRetry={() => agentAction.mutate("retryLifecycle")} retryPending={agentAction.isPending} />
+          <AgentLifecycleStatus
+            agent={currentAgent}
+            refreshError={lifecycle.isError}
+            onRetry={() => agentAction.mutate("retryLifecycle")}
+            retryPending={agentAction.isPending}
+          />
         </div>
-        <AgentActionButtons
+        {previewPause ? (
+          <Button
+            variant="outline"
+            disabled={previewPending}
+            onClick={() => setPreviewPhase(previewPhase === "paused" ? "resuming" : "pausing")}
+          >
+            {previewPhase === "paused" || previewPhase === "resuming" ? "Preview resume" : "Preview pause"}
+          </Button>
+        ) : <AgentActionButtons
           agent={currentAgent}
           companyId={resolvedCompanyId}
           assignLabel="New task"
@@ -943,7 +1015,7 @@ export function AgentDetail() {
               <span className="text-(length:--text-micro) font-medium text-blue-600 dark:text-blue-400">Live</span>
             </Link>
           )}
-        </AgentActionButtons>
+        </AgentActionButtons>}
       </header>
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>
@@ -1026,9 +1098,34 @@ export function AgentDetail() {
       )}
 
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
+      {isNeedsSetup && (
+        <InlineBanner
+          tone="info"
+          title="Finish agent setup"
+          actions={
+            activeView === "runtime" ? (
+              <Button
+                size="sm"
+                onClick={() => finishSetup.mutate()}
+                disabled={finishSetup.isPending || configSaving}
+              >
+                {finishSetup.isPending ? "Finishing…" : "Finish setup"}
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" asChild>
+                <Link to={`/agents/${canonicalAgentRef}/runtime`}>
+                  Configure harness
+                </Link>
+              </Button>
+            )
+          }
+        >
+          This agent is paused until setup is finished. Review its harness settings below, then finish setup to activate it.
+        </InlineBanner>
+      )}
       {isPendingApproval && (
         <div className="flex flex-wrap items-center gap-3 rounded-md border border-amber-300/60 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-200">
-          <span>This agent is pending board approval and cannot be invoked yet.</span>
+          <span>This agent is awaiting approval. It can run once approved.</span>
           <Button
             variant="outline"
             size="sm"
@@ -1209,19 +1306,6 @@ function SummaryRow({ label, children }: { label: string; children: React.ReactN
 export type LatestRunIssue = { id: string; title: string; status: string; identifier?: string | null };
 
 /**
- * The id of the issue a run works on, read from its context snapshot. Newer
- * snapshots use `issueId`; older ones use `taskId`. Returns undefined for pure
- * timer heartbeats that carry no task reference.
- */
-export function getRunSnapshotIssueId(
-  run: Pick<HeartbeatRun, "contextSnapshot">,
-): string | undefined {
-  const ctx = run.contextSnapshot as Record<string, unknown> | null;
-  const issueId = ctx?.issueId ?? ctx?.taskId;
-  return issueId ? String(issueId) : undefined;
-}
-
-/**
  * Resolve the Live Run section's two navigation destinations and the task (if
  * any) the run works on. The run→task link lives in the run's context snapshot
  * (`issueId`, falling back to `taskId` for older snapshots); the `HeartbeatRun`
@@ -1302,6 +1386,7 @@ function LatestRunCard({
 
   if (!run) return null;
 
+  const source = runInvocationSource(run);
   const isLive = run.status === "running" || run.status === "queued";
   // Fold any directly-fetched fallback issue into the lookup, keyed by the same
   // snapshot id used to resolve the row so it hits regardless of id-vs-slug.
@@ -1363,12 +1448,12 @@ function LatestRunCard({
               <span className="font-mono text-xs text-muted-foreground">{run.id.slice(0, 8)}</span>
               <Badge variant="ghost" className={cn(
                 "px-1.5 text-(length:--text-nano)",
-                run.invocationSource === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
-                  : run.invocationSource === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
-                  : run.invocationSource === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
+                source === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
+                  : source === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
+                  : source === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
                   : "bg-muted text-muted-foreground"
               )}>
-                {sourceLabels[run.invocationSource] ?? run.invocationSource}
+                {invocationSourceLabel(source)}
               </Badge>
             </>
           )}
@@ -2807,6 +2892,7 @@ function PromptEditorSkeleton() {
 /* ---- Runs Tab ---- */
 
 function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelected: boolean; agentId: string }) {
+  const source = runInvocationSource(run);
   const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" };
   const StatusIcon = statusInfo.icon;
   const metrics = runMetrics(run);
@@ -2830,12 +2916,12 @@ function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelect
         </span>
         <Badge variant="ghost" className={cn(
           "px-1.5 text-(length:--text-nano)",
-          run.invocationSource === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
-            : run.invocationSource === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
-            : run.invocationSource === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
+          source === "timer" ? "bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300"
+            : source === "assignment" ? "bg-violet-100 text-violet-700 dark:bg-violet-900/50 dark:text-violet-300"
+            : source === "on_demand" ? "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/50 dark:text-cyan-300"
             : "bg-muted text-muted-foreground"
         )}>
-          {sourceLabels[run.invocationSource] ?? run.invocationSource}
+          {invocationSourceLabel(source)}
         </Badge>
         {sourceResolvedFold ? <SourceResolvedFoldBadge showIcon={false} className="shrink-0 text-(length:--text-nano) py-0" /> : null}
         <span className="ml-auto text-(length:--text-micro) text-muted-foreground shrink-0">

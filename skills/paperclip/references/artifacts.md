@@ -1,6 +1,6 @@
 # Generated Artifacts and Work Products
 
-When work produces a user-inspectable file, upload true deliverables to the current issue before final disposition. Local filesystem paths are not enough because board users, reviewers, and cloud operators may not have access to the agent workspace.
+When work produces a user-inspectable file, upload true deliverables to the current issue before final disposition. Local filesystem paths are not enough because users, reviewers, and cloud operators may not have access to the agent workspace.
 
 Use Bash to run the helper bundled with this skill; installed skill files may not retain executable permissions. From an installed `paperclip` skill directory, the helper lives at `scripts/paperclip-upload-artifact.sh`:
 
@@ -17,7 +17,7 @@ The helper uses `PAPERCLIP_API_URL`, `PAPERCLIP_API_KEY`, `PAPERCLIP_COMPANY_ID`
 Use a workspace-only reference only when the file should stay in the project or
 execution workspace, such as a source file, committed report, generated index,
 or other file whose value is tied to the checkout. This is not a substitute for
-uploading a deliverable file that a board user should be able to inspect outside
+uploading a deliverable file that a user should be able to inspect outside
 the workspace.
 
 Annotate the work product with `metadata.resourceRef`:

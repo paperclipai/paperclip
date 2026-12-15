@@ -97,7 +97,7 @@ export function executionControlSchedule(db: Db) {
     },
     async continuation() {
       const pending = and(
-        eq(issueRecoveryActions.status, "resolved"),
+        sql`${issueRecoveryActions.status} = 'resolved'`,
         sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
       );
       const rows = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)

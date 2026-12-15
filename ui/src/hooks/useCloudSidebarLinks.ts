@@ -3,6 +3,7 @@ import { cloudApi } from "@/api/cloud";
 import type { CloudInstanceHealthStatus } from "@/api/health";
 import { queryKeys } from "@/lib/queryKeys";
 import { cloudStackInviteUrl } from "@/lib/cloudLinks";
+import { LIVE_EVENT_FREE_STALE_TIME_MS } from "@/lib/live-reconcile";
 
 /**
  * Resolve the current tenant's feedback and invitation shortcuts from one portfolio read.
@@ -16,7 +17,7 @@ export function useCloudSidebarLinks(cloud: CloudInstanceHealthStatus | null) {
     queryKey: queryKeys.cloud.stacks,
     queryFn: () => cloudApi.listStacks(),
     enabled: isCloud,
-    staleTime: 30_000,
+    staleTime: LIVE_EVENT_FREE_STALE_TIME_MS,
   });
   if (!cloud) return { inviteUrl: null, slackFeedback: undefined };
   // Read from data, not `isError`: a cached stack list stays answerable while

@@ -562,6 +562,14 @@ that classification finishes.
 - A runner that died before its first authenticated connection can restart on
   the same run only when its durable root proves that no provider authority or
   checkpoint exists. Paperclip quarantines the incomplete root first.
+- A sandbox startup that passes its deadline is cancelled, and its task is stopped.
+  Paperclip queues the same wake again when the provider confirms the stop and the
+  saved evidence shows no process request, session, turn, Runner checkpoint, or
+  result. The new run uses the interrupted preparation retry limits. It resumes
+  the saved session when the stopped task still holds the session state of the
+  earlier run. Otherwise, it starts a new session. Messages that wait behind the
+  cancelled run stay in order behind the new run. A startup that a person, a pause,
+  a budget, or a reassignment stopped is not queued again.
 - A live but mismatched or unverifiable process fails closed. Paperclip does not
   signal it or spawn a replacement.
 - A persisted proposed or terminal result is reconciled before any runner or
@@ -602,6 +610,23 @@ Only successful turns retain a live warm provider session. A structured failed
 or cancelled result must retire that session and collect its managed files before
 heartbeat stops the reusable sandbox. A later retry can resume the same sandbox
 without inheriting the stopped provider transport.
+
+A stopped run has no accepted result, so `publishStoppedNativeSession` moves the
+task's session link to it after its environment lease is released. It does so
+only for an acknowledged Stop whose turn the provider accepted and then ended
+with no request or background work waiting, whose controller journal is settled,
+and whose provider reports that the task stopped and kept its session state. An
+existing link is replaced only when its run belongs to the same task and agent
+and finished before the stopped run started, which is the rule for accepted
+results. A newer run, a reset, a conversation or any missing evidence leaves the
+link unchanged. A task without a link then starts a new session on its next run.
+The outcome is logged as `stopped run's task session`. If the provider later
+confirms that the retained state is gone, the next run retires the stopped run's
+controller state and starts a new session.
+
+A Stop that ends a wait for background work counts as a Stop of that turn: the
+saved session records it as cancelled and no longer waiting, and the closing
+Runner commits the run terminal that it held for the wait.
 
 A rejected warm-session close retains its owner, even when no managed instruction
 copy exists. Idle expiry, failed-turn release, and restart must not report that
@@ -740,3 +765,45 @@ records rotation, unchanged credential, changed binding, undispatched task, or a
 null export. No secret bytes appear in PRP events or lease metadata. The plugin
 provider must support live account-bound exports before enabling the paired Core
 handler.
+
+## Native task context delivery
+
+`get_task_context` includes a bounded child-task overview. Child titles and
+descriptions can be excerpts, marked by `titleTruncated` or
+`descriptionTruncated`. Use `get_task_context` with `view: "full"` to read
+the complete authorized context JSON in bounded text pages, including child
+requirements and exact accepted/source plan revisions. Continue with the returned
+`nextOffset` and `contextDigest`; concatenate only pages with the same digest.
+The live authority retains one serialized snapshot, up to 16 MiB, and rechecks
+access before each page. Pages do not reload every child description or serialize
+the full context again. Start at offset 0 to refresh the snapshot. If a restart
+rebuilds a different snapshot, discard prior pages and restart. A larger snapshot
+returns `paperclip_runner_context_snapshot_too_large`; use scoped comment and
+document reads instead. This route also works
+for native reviewers, Muse, and skill tests without adding a tool grant.
+`childTasksTruncated` reports when the overview omits rows. The full view still
+includes at most 100 visible children; broader task discovery remains subject to
+the profile's existing read permissions.
+The overview does not rewrite the source tasks or shorten the active task's
+scope and approval context.
+
+Saved continuation review outcomes use the child's current task and channel
+access. Inaccessible outcomes are omitted from a fresh full-context read without
+changing the saved continuation. Cached pages recheck these children even when
+they are outside the current child-task overview. The semantic authority returns
+`paperclip_runner_context_access_revoked` if access changes between pages; start
+a new full-context read instead of retrying the old snapshot.
+
+The complete response must fit the native tool-result delivery budget. If the
+remaining active-task or approval context is too large, the tool returns
+`paperclip_runner_task_context_too_large` with bounded approval references and
+the same scoped paging read instead
+of leaving a result that the Runner cannot deliver. This is an incomplete read,
+not evidence that omitted requirements or approval gates are absent.
+The native tool fingerprint advances for the added paging arguments. Saved
+threads with the older tool schema receive a fresh provider bootstrap, while
+their saved session, workspace and command journal remain available to recovery.
+Completed children count as read only when the overview returns them or all
+pages of their full snapshot have been read in order. Failed reads and skipped
+pages do not clear the parent completion gate. Oversized overview failures retain
+the fresh run and saved-continuation authority used by completion drivers.

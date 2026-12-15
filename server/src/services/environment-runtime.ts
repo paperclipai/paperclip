@@ -28,7 +28,9 @@ import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisiti
 import { createOwnedSandbox, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
+import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
@@ -44,6 +46,7 @@ import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
+import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
@@ -74,7 +77,7 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure } from "@paperclipai/adapter-utils/ssh";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -1108,6 +1111,7 @@ async function waitForSettlingReusableLease(db: Db, input: {
 }) {
   const deadline = Date.now() + SETTLING_REUSABLE_LEASE_WAIT_MS;
   for (;;) {
+    const nowMs = Date.now();
     const [settling] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
       .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
         eq(heartbeatRuns.companyId, environmentLeases.companyId)))
@@ -1123,7 +1127,15 @@ async function waitForSettlingReusableLease(db: Db, input: {
           : and(sql`${environmentLeases.executionWorkspaceId} is null`, eq(environmentLeases.issueId, input.issueId!)),
         sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
         inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out"]),
-        sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
+        or(
+          sql`${heartbeatRuns.finishedAt} > now() - make_interval(secs => ${SETTLING_REUSABLE_LEASE_RECENT_MS / 1000})`,
+          and(
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`,
+            sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+            sql`${pendingCleanupDeadlineSql(nowMs)} > ${nowMs}`,
+          ),
+        ),
       )).limit(1);
     if (!settling || Date.now() >= deadline) return;
     await new Promise(resolve => setTimeout(resolve, 250));
@@ -1241,7 +1253,20 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
         throw new Error(`Expected SSH environment config for driver "${input.environment.driver}".`);
       }
 
-      const { remoteCwd } = await ensureSshWorkspaceReady(parsed.config);
+      let remoteCwd: string;
+      try {
+        ({ remoteCwd } = await ensureSshWorkspaceReady(parsed.config));
+      } catch (err) {
+        // The workspace probe cannot exit 255 itself, so a transport failure
+        // here means the host was unreachable or dropped the session before
+        // any agent work. The closed errno lets lease acquisition retry it
+        // like any other environment provider outage.
+        if (!isSshTransportFailure(err)) throw err;
+        throw Object.assign(
+          new Error(`SSH connection to the environment host failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err }),
+          { code: "CONNECTION_FAILED" },
+        );
+      }
       return await environmentsSvc.acquireLease({
         companyId: input.companyId,
         environmentId: input.environment.id,
@@ -3726,7 +3751,9 @@ function createPluginEnvironmentDriver(
         providerLeaseId: providerLease.providerLeaseId,
         expiresAt: providerAttestedLeaseExpiry(input.requestedExpiresAt, parseExpiresAt(providerLease.expiresAt)),
         metadata: {
-          ...(resumed && previous ? { ...previous.metadata, runnerTaskReused: true, runnerTaskPreviousLeaseId: previous.id } : {}),
+          ...(resumed && previous
+            ? { ...withoutPortableTaskHandoff(previous.metadata), runnerTaskReused: true, runnerTaskPreviousLeaseId: previous.id }
+            : {}),
           runnerTaskLifecyclePolicy: lifecyclePolicy, runnerTaskFingerprint: fingerprint,
           runnerTaskRequestedExpiresAt:requestedExpiresAtParam(input.requestedExpiresAt) ?? null,
           ...(warm ? {runnerTaskProjectIds:[...input.runnerTaskProjectIds ?? []]} : {}),remoteCwd:".",
@@ -4455,6 +4482,91 @@ export function environmentRuntimeService(
         );
       }
       return await driver.retryPendingSandboxTeardown(input);
+    },
+
+    async settleRunPendingCleanup(input: {
+      companyId: string;
+      heartbeatRunId: string;
+      environment: Environment;
+      leaseIds: readonly string[];
+      onLeaseReleaseError?: (leaseId: string, error: unknown) => void;
+    }): Promise<void> {
+      if (input.leaseIds.length === 0) return;
+      for (const leaseId of input.leaseIds) {
+        const [pending] = await db.select().from(environmentLeases).where(and(
+          eq(environmentLeases.id, leaseId),
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          eq(environmentLeases.status, "pending_cleanup"),
+        ));
+        if (!pending) continue;
+        const snapshot = toEnvironmentLeaseSnapshot(pending);
+        const driver = getDriver(getLeaseDriverKey(snapshot, input.environment));
+        if (driver?.isPendingCleanupWorkerReady && !await driver.isPendingCleanupWorkerReady({
+          environment: input.environment,
+          lease: snapshot,
+        })) {
+          input.onLeaseReleaseError?.(leaseId, new Error("Pending cleanup plugin worker is unavailable."));
+          continue;
+        }
+        const attemptId = randomUUID();
+        const nowMs = Date.now();
+        const controller = { ...await currentControllerProcess(), attemptId };
+        const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+          metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+            pendingCleanupAttemptId: attemptId,
+            pendingCleanupInFlight: true,
+            pendingCleanupLeaseExpiresAtMs: nowMs + 15 * 60_000,
+            pendingCleanupController: controller,
+          })}::jsonb`,
+          updatedAt: new Date(nowMs),
+        }).where(and(
+          eq(environmentLeases.id, leaseId),
+          eq(environmentLeases.companyId, input.companyId),
+          eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          eq(environmentLeases.status, "pending_cleanup"),
+          or(
+            sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`,
+            sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+              then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= ${nowMs}
+              else true end`,
+          ),
+        )).returning(), { companyId: input.companyId, runId: input.heartbeatRunId });
+        if (!claimed) continue;
+        const renewal = renewCleanupClaim(claimed.id, attemptId, "same-run pending cleanup ownership renewal failed");
+        try {
+          const claimedLease = toEnvironmentLeaseSnapshot(claimed);
+          const receipt = await this.retryPendingSandboxTeardown({
+            environment: input.environment,
+            lease: claimedLease,
+          });
+          const termination = remoteTerminationReceipt(claimedLease, receipt);
+          if (!termination) {
+            throw new Error("Pending cleanup teardown did not return a bound termination receipt.");
+          }
+          const settled = await environmentsSvc.releaseLease(claimed.id, "released", {
+            expectedPendingCleanupAttemptId: attemptId,
+            cleanupStatus: "success",
+            remoteExecutionTermination: termination,
+          });
+          if (!settled) {
+            throw new Error("Pending cleanup settlement ownership changed.");
+          }
+        } catch (error) {
+          input.onLeaseReleaseError?.(leaseId, error);
+          await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+            cleanupStatus: "failed",
+            metadata: sql`${pendingCleanupMetadataObjectSql()} || '{"pendingCleanupInFlight":false,"pendingCleanupLeaseExpiresAtMs":0}'::jsonb`,
+            updatedAt: new Date(),
+          }).where(and(
+            eq(environmentLeases.id, claimed.id),
+            eq(environmentLeases.status, "pending_cleanup"),
+            sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attemptId}`,
+          )), { companyId: input.companyId, runId: input.heartbeatRunId });
+        } finally {
+          clearInterval(renewal);
+        }
+      }
     },
 
     // Report whether the provider worker can run an orphan teardown now. The

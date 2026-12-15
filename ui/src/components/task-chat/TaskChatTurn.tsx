@@ -1,16 +1,16 @@
+import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import type {
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
 import { TaskChatStatusPill } from "./TaskChatStatusPill";
-import { TaskChatAgentIdentity } from "./TaskChatBubble";
+import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
@@ -79,69 +79,37 @@ export function TaskChatTurn({
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
-  // The new Paperclip Runner task surface owns one durable chronological
-  // timeline. The Worked/Stopped row is its stable header, so it stays directly
-  // below the preceding human bubble and above commentary, activity phases,
-  // request receipts, and plan artifacts. The classic task interface continues
-  // to use the run-wide fold below.
   if (item.standaloneHeader) {
+    const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
     return (
       <div
         data-testid="task-chat-turn"
         data-settled={item.settled ? "true" : "false"}
       >
         {item.agentName || !item.historical ? <div
-          className="flex min-h-8 w-full min-w-0 items-center gap-2 pb-1 pt-1.5 text-sm text-muted-foreground"
           data-testid="task-chat-turn-summary"
           data-turn-position="identity"
         >
-          {item.agentName ? (
-            <TaskChatAgentIdentity
-              agentName={item.agentName}
-              agentIcon={item.agentIcon} agent={item.agent}
-            />
-          ) : null}
-          {!item.historical ? <span className="min-w-0 truncate">
-            {item.continuedAfterSteering ? "Continued after steering · " : ""}
-            {item.summary.durationLabel
-              ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
-              : item.summary.failed
-                ? "Stopped"
-                : "Worked"}
-          </span> : null}
+          <TaskChatRunnerHeader
+            agentName={item.agentName}
+            agentIcon={item.agentIcon}
+            agent={item.agent}
+            status={item.summary.failed ? "failed" : "succeeded"}
+            startedAtMs={null}
+            statusContent={!item.historical && <span className="min-w-0 truncate text-sm text-muted-foreground">
+              {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
+              {completed ? null : item.summary.durationLabel
+                ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
+                : item.summary.failed
+                  ? "Stopped"
+                  : "Worked"}
+            </span>}
+          />
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
-        {item.items.length > 0 ? (
-          <div
-            className="flex min-w-0 flex-col gap-2 py-1"
-            data-testid="task-chat-turn-timeline"
-          >
-            {groupImageResources(item.items).map((child) => (
-              <div
-                className="min-w-0"
-                key={child.id}
-                data-testid="task-chat-turn-timeline-row"
-                data-timeline-row-id={child.id}
-                data-thread-anchor={child.id}
-              >
-                {renderChild(child)}
-              </div>
-            ))}
-          </div>
-        ) : null}
-        {item.finalResponse ? (
-          <div className="w-full" data-testid="task-chat-final-response">
-            <div
-              className="break-words px-1 py-2 text-sm text-foreground"
-              data-reply-run={item.finalResponse.sourceRunId}
-              data-testid="task-chat-agent-bubble"
-            >
-              <MarkdownBody softBreaks linkIssueReferences>
-                {item.finalResponse.text}
-              </MarkdownBody>
-            </div>
-          </div>
-        ) : null}
+        <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
+          history={item.workHistory} renderChild={renderChild} />
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} />}
       </div>
     );
   }

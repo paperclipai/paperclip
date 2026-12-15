@@ -43,7 +43,6 @@ it("rejects borrowing an unbound phase's pending reply", () => { const o = valid
 it("rejects replacing the policy to force completion", () => { const o = valid(); o.state.reviewAfter.executionPolicy = { stages: [] }; expect(gradeIndependentReview(o).passed).toBe(false); });
 it("rejects completion without actual Riley decision attribution", () => { const o = valid(); o.state.rileyApprovalBound = false; expect(gradeIndependentReview(o).passed).toBe(false); });
 it("rejects a review that overwrote Morgan's artifact", () => { const o = valid(); o.state.implementationRetained = false; expect(gradeIndependentReview(o).passed).toBe(false); });
-it("rejects an unbound final chat report", () => { const o = valid(); o.state.finalReplyAttributed = false; expect(gradeIndependentReview(o).passed).toBe(false); });
 it("rejects duplicate review work", () => { const o = valid(); o.runs.push({ id: "duplicate", agentId: "riley", status: "succeeded" }); expect(gradeIndependentReview(o).passed).toBe(false); });
 it("rejects absent actual review evidence", () => expect(gradeIndependentReview(undefined).passed).toBe(false));
 

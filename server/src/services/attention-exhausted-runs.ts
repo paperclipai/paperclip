@@ -1,9 +1,50 @@
-import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
-import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 
 import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
 
-export function listAttentionExhaustedRuns(db: Db, companyId: string) {
+const UUID_PATTERN = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
+
+export type ListAttentionExhaustedRunsOptions = {
+  /**
+   * Drop runs bound to issues that are already closed, hidden, harness-owned,
+   * or standing chats before evaluating per-run subqueries or returning rows.
+   * Unkeyed runs (no issueId/taskId) are always preserved.
+   */
+  excludeClosedIssues?: boolean;
+  /** Skip large error and exhaustion text columns when callers only need counts. */
+  compact?: boolean;
+};
+
+/**
+ * Resolve a run's issue id with the exact precedence of
+ * `boundTaskId ?? readRunIssueId(contextSnapshot)` so SQL pre-filtering matches
+ * the JS fallback on every JSONB value shape.
+ */
+function resolvedRunIssueTextSql() {
+  return sql<string | null>`coalesce(
+    ${heartbeatRuns.issueId}::text,
+    ${heartbeatRuns.nativeIssueId}::text,
+    case
+      when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'string'
+        then nullif(${heartbeatRuns.contextSnapshot} ->> 'issueId', '')
+      when ${heartbeatRuns.contextSnapshot} -> 'issueId' is null
+        or jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'null'
+        then case
+          when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'taskId') = 'string'
+            then nullif(${heartbeatRuns.contextSnapshot} ->> 'taskId', '')
+          else null
+        end
+      else null
+    end
+  )`;
+}
+
+export function listAttentionExhaustedRuns(
+  db: Db,
+  companyId: string,
+  options: ListAttentionExhaustedRunsOptions = {},
+) {
   // Recovery can revisit an exhausted run. Deduplicate its historical events
   // before joining run data so duplicate events never multiply the wire payload.
   const latestExhaustion = db
@@ -24,14 +65,17 @@ export function listAttentionExhaustedRuns(db: Db, companyId: string) {
     .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
     .as("latest_exhaustion");
 
-  return db
+  const resolvedIssueText = resolvedRunIssueTextSql();
+  const resolvedIssueUuid = sql<string | null>`case when ${resolvedIssueText} ~* ${UUID_PATTERN} then (${resolvedIssueText})::uuid else null end`;
+
+  const baseQuery = db
     .select({
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
       agentName: agents.name,
       status: heartbeatRuns.status,
-      error: heartbeatRuns.error,
+      error: options.compact ? sql<string | null>`null` : heartbeatRuns.error,
       errorCode: heartbeatRuns.errorCode,
       providerLimited: sql<boolean>`${usageLimitFailure} is true`,
       providerResumed: sql<boolean>`case when ${usageLimitFailure} then ${providerWorkResumed} else false end`,
@@ -53,16 +97,41 @@ export function listAttentionExhaustedRuns(db: Db, companyId: string) {
       createdAt: heartbeatRuns.createdAt,
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
-      exhaustionMessage: latestExhaustion.message,
+      exhaustionMessage: options.compact ? sql<string | null>`null` : latestExhaustion.message,
     })
     .from(heartbeatRuns)
     .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-    .innerJoin(latestExhaustion, eq(latestExhaustion.runId, heartbeatRuns.id))
+    .innerJoin(latestExhaustion, eq(latestExhaustion.runId, heartbeatRuns.id));
+
+  const joinedQuery = options.excludeClosedIssues
+    ? baseQuery.leftJoin(
+        issues,
+        and(
+          eq(issues.companyId, companyId),
+          sql`${issues.id} = ${resolvedIssueUuid}`,
+        ),
+      )
+    : baseQuery;
+
+  return joinedQuery
     .where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(agents.companyId, companyId),
       notInArray(agents.status, ["terminated"]),
       inArray(heartbeatRuns.status, ["failed", "timed_out"]),
+      options.excludeClosedIssues
+        ? or(
+            sql`${resolvedIssueText} is null`,
+            and(
+              sql`${issues.id} is not null`,
+              notInArray(issues.status, ["done", "cancelled"]),
+              isNull(issues.hiddenAt),
+              isNull(issues.harnessKind),
+              ne(issues.scope, "chat"),
+              isNull(issues.conversationAgentId),
+            ),
+          )
+        : undefined,
     ))
     .orderBy(desc(heartbeatRuns.createdAt), desc(latestExhaustion.eventId));
 }

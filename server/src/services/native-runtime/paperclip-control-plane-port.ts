@@ -37,6 +37,7 @@ import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeart
 import { publishLiveEvent } from "../live-events.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
+import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
@@ -713,6 +714,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // Capture compatibility diagnostics before canonical validation removes
     // legacy/non-actionable attention payloads. They are operator evidence,
     // not part of the authoritative semantic result.
+    assertNoRetiredCaseHandoffResult(value.result);
     const normalizationDiagnostics = normalizePrpResultSignals(value.result);
     const validated = validatePrpStructuredRunResult(value.result);
     if (!validated.ok) throw new Error(`native_result_schema_invalid:${validated.issues[0]?.message ?? "unknown"}`);

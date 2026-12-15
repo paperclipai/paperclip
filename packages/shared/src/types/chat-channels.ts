@@ -229,6 +229,8 @@ export interface ChatEndpointSetupState {
   testSkipped?: boolean;
   /** Set only after the provider has delivered a signed callback challenge. */
   webhookVerifiedAt?: string | null;
+  /** Active Telegram inbound transport mode: HTTPS webhook or local long-polling. */
+  telegramTransport?: "webhook" | "long_polling" | null;
   /** Nonsecret generation used to resume a requested signing-secret rotation. */
   credentialRotationId?: string | null;
   authorizationUrl?: string | null;
@@ -418,6 +420,8 @@ export interface SafeExternalChatCard {
     label: string;
     multiple?: boolean;
     submitLabel?: string;
+    prevActionId?: string;
+    nextActionId?: string;
     options: Array<{ actionId: string; label: string; description?: string; selected?: boolean }>;
   };
 }

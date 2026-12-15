@@ -1,7 +1,7 @@
 // ClipLab runtime adapted for Paperclip; geometry/animation model remain upstream.
 // See PROVENANCE.md and LICENSE.
 import { CharacterRenderer } from './renderer.js'
-import { sampleDefinition, animationDuration, type Definition } from './model.js'
+import { sampleDefinition, animationDuration, faceLayers, mixFaceLayers, mixPose, type Sample, type Definition } from './model.js'
 import { centeredGaze, easeGaze, pointerGaze } from './gaze.js'
 export interface CharacterOptions {
   animation?: string; followCursor?: boolean; followRotation?: boolean;
@@ -22,7 +22,27 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
   const coarse = window.matchMedia('(pointer: coarse)')
   const canRun = () => !destroyed && visible && !document.hidden && !reduced.matches
-  const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, sampleDefinition(definition, animation, elapsed), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
+  let transition: { from: Sample; seconds: number } | undefined
+  function currentSample(): Sample {
+    const next = sampleDefinition(definition, animation, elapsed)
+    if (!transition) return next
+    if (elapsed >= transition.seconds || reduced.matches) {
+      transition = undefined
+      return next
+    }
+    const { from, seconds } = transition
+    const progress = elapsed / seconds
+    const t = progress * progress * (3 - 2 * progress)
+    return {
+      ...next,
+      pose: mixPose(from.pose, next.pose, t),
+      faceLayers: mixFaceLayers(from.faceLayers ?? faceLayers(from.pose), next.faceLayers ?? faceLayers(next.pose), t),
+      blink: from.blink + (next.blink - from.blink) * t,
+      bob: from.bob + (next.bob - from.bob) * t,
+      breathe: from.breathe + (next.breathe - from.breathe) * t,
+    }
+  }
+  const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
   const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') goal = pointerGaze(event, target.getBoundingClientRect()) }
   const leave = () => { goal = centeredGaze() }
   function track(enabled: boolean) {
@@ -75,7 +95,13 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   } catch (error) { destroy(); throw error }
 
   return {
-    setAnimation(id: string) { if (animation === id) return; animation = id; elapsed = 0; renderSafely() },
+    setAnimation(id: string, transitionSeconds = 0) {
+      if (animation === id) return
+      transition = transitionSeconds > 0 && playing && canRun()
+        ? { from: currentSample(), seconds: transitionSeconds }
+        : undefined
+      animation = id; elapsed = 0; renderSafely()
+    },
     setDefinition(value: Definition) { definition = value; renderSafely() },
     seek(seconds: number) { elapsed = Math.max(0, seconds); renderSafely() },
     pause() { playing = false; sync() },

@@ -76,6 +76,7 @@ export interface ClaudeLoginContext {
 }
 
 export interface UpdateAgentOptions {
+  responsibleUserId?: string | null;
   expectedConfigurationRevision?: string;
   expectedConfiguration?: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
   recordRevision?: RevisionMetadata;
@@ -123,6 +124,22 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
 
 export function jsonEqual(left: unknown, right: unknown): boolean {
   return canonicalJson(left) === canonicalJson(right);
+}
+
+const INSTRUCTION_CONFIGURATION_KEYS = [
+  "instructionsBundleMode",
+  "instructionsRootPath",
+  "instructionsEntryFile",
+  "instructionsFilePath",
+  "agentsMdPath",
+  "promptTemplate",
+  "bootstrapPromptTemplate",
+];
+
+export function adapterConfigWithoutInstructions(adapterConfig: unknown) {
+  return adapterConfig && typeof adapterConfig === "object" && !Array.isArray(adapterConfig)
+    ? Object.fromEntries(Object.entries(adapterConfig).filter(([key]) => !INSTRUCTION_CONFIGURATION_KEYS.includes(key)))
+    : adapterConfig;
 }
 
 export function buildConfigSnapshot(
@@ -430,6 +447,29 @@ export function agentRecordQueries(db: Db) {
     return normalizeAgentRow(hydrated, chainRows);
   }
 
+  async function getIdentityById(id: string) {
+    const row = await db
+      .select({
+        id: agents.id,
+        name: agents.name,
+        appearance: agents.appearance,
+        adapterType: agents.adapterType,
+      })
+      .from(agents)
+      .where(eq(agents.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!row) return null;
+    const appearance = resolveAgentAppearance(row.appearance, row.id);
+    return {
+      id: row.id,
+      name: row.name,
+      appearance,
+      avatarUrl: agentAvatarUrl(appearance),
+      adapterType: row.adapterType,
+    };
+  }
+
   async function ensureManager(companyId: string, managerId: string) {
     const manager = await getById(managerId);
     if (!manager) throw notFound("Manager not found");
@@ -492,5 +532,5 @@ export function agentRecordQueries(db: Db) {
   }
 
   return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+    getById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

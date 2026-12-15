@@ -66,6 +66,16 @@ export function formatTaskChatCommentTimestamp(
   return formatTaskChatTimestamp(comment.createdAt);
 }
 
+export function isConversationSessionStartComment(
+  comment: Pick<IssueChatComment, "conversationSessionGeneration" | "origin">,
+): boolean {
+  return (
+    comment.origin !== "fast_response" &&
+    typeof comment.conversationSessionGeneration === "number" &&
+    comment.conversationSessionGeneration > 0
+  );
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
@@ -73,7 +83,7 @@ export function commentsToTaskChatItems(
   const items: TaskChatItem[] = [];
   for (const comment of comments) {
     if (comment.deletedAt) continue;
-    if (comment.conversationSessionGeneration != null) {
+    if (isConversationSessionStartComment(comment)) {
       items.push({ id: comment.id, kind: "marker", variant: "session_start", label: "New session",
         detail: "Earlier messages and files are still available.", createdAtIso: new Date(comment.createdAt).toISOString() });
       continue;
@@ -148,6 +158,7 @@ export function commentsToTaskChatItems(
       ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
+      ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,
       sourceChannel: kind === "human" ? comment.metadata?.sourceChannel : undefined,

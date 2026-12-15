@@ -62,6 +62,29 @@ it.each(["anthropic", "openai", "google", "openrouter"] as const)("offers %s API
   expect(options.some(option => option.textContent?.includes("Supported API account"))).toBe(true);
 });
 
+it.each(["anthropic", "openai", "google", "xai", "openrouter"] as const)("offers %s API accounts for OpenCode before a model is chosen", async provider => {
+  const options = await openConnections({ adapterType: "opencode_local", connections: [{
+    id: "key", grantId: "grant", companyId: "company", provider, method: "api_key",
+    name: "Supported OpenCode API account", ownership: "shared", status: "connected",
+  }] });
+  expect(options.some(option => option.textContent?.includes("Supported OpenCode API account"))).toBe(true);
+});
+
+it("offers Antigravity API keys for Google OpenCode models and rejects Antigravity subscriptions", async () => {
+  const connections = [
+    { id: "google-key", grantId: "grant-key", companyId: "company", provider: "google" as const, method: "api_key" as const,
+      name: "Antigravity API key", ownership: "shared" as const, status: "connected" as const },
+    { id: "google-sub", grantId: "grant-sub", companyId: "company", provider: "google" as const, method: "subscription" as const,
+      name: "Antigravity OAuth", ownership: "shared" as const, status: "connected" as const },
+  ];
+  const googleOptions = await openConnections({ adapterType: "opencode_local", model: "google/gemini-2.5-flash", connections });
+  expect(googleOptions.some(option => option.textContent?.includes("Antigravity API key"))).toBe(true);
+  expect(googleOptions.some(option => option.textContent?.includes("Antigravity OAuth"))).toBe(false);
+
+  const openaiOptions = await openConnections({ adapterType: "opencode_local", model: "openai/gpt-5", connections });
+  expect(openaiOptions.some(option => option.textContent?.includes("Antigravity API key"))).toBe(false);
+});
+
 it("uses the actual default account's sign-in method for harness compatibility", async () => {
   const options = await openConnections({ adapterType: "gemini_local", requirement: { companyId: "company", provider: "google" }, connections: [{
     id: "google", grantId: "grant", companyId: "company", provider: "google", method: "subscription",

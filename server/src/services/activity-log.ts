@@ -8,6 +8,9 @@ import { randomUUID } from "node:crypto";
 import { and, eq, is } from "drizzle-orm";
 import { PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+
+/** Activity persistence needs query/transaction capability, not a pool client. */
+type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
 import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
@@ -20,6 +23,12 @@ import { instanceSettingsService } from "./instance-settings.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
+  // Child creation routes (POST /issues/:id/children, accepted-plan
+  // decompositions) log only `issue.child_created`. Bridge it so plugins
+  // subscribed to `issue.created` observe every new issue, not just top-level
+  // creations. The activity row carries entityType "issue" and the new child
+  // issue id, so the bridged payload matches a top-level creation.
+  issue_child_created: "issue.created",
   issue_comment_added: "issue.comment.created",
   issue_comment_created: "issue.comment.created",
   issue_document_created: "issue.document.created",
@@ -83,7 +92,7 @@ export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
 }
 
-export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDetailsRedactor> {
+export async function createActivityDetailsRedactor(db: ActivityDb): Promise<ActivityDetailsRedactor> {
   const currentUserRedactionOptions = {
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   };
@@ -92,7 +101,7 @@ export async function createActivityDetailsRedactor(db: Db): Promise<ActivityDet
   );
 }
 
-export async function redactActivityDetails(db: Db, details: Record<string, unknown> | null) {
+export async function redactActivityDetails(db: ActivityDb, details: Record<string, unknown> | null) {
   if (!details) return null;
   return (await createActivityDetailsRedactor(db))(details);
 }
@@ -101,7 +110,7 @@ function readNonEmptyString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActivityInput) {
+export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input: LogActivityInput) {
   if (input.responsibleUserIdOverride !== undefined) {
     return readNonEmptyString(input.responsibleUserIdOverride);
   }
@@ -181,7 +190,7 @@ export function publishActivity(publication: ActivityPublication) {
 }
 
 async function prepareActivityRow(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   redactor?: ActivityDetailsRedactor,
 ) {
@@ -278,7 +287,7 @@ function buildActivityLogRow(
 }
 
 export async function persistActivity(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   receipt?: { id: string },
   options?: PersistActivityOptions,
@@ -288,7 +297,7 @@ export async function persistActivity(
     input,
     options?.redactor,
   );
-  const insert = (runner: Db) =>
+  const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
       .values(buildActivityLogRow(prepared, receipt))
@@ -300,7 +309,7 @@ export async function persistActivity(
   const [activity] =
     input.entityType === "issue"
       ? is(db, PgTransaction)
-        ? await insertIssueActivity(db)
+        ? await insertIssueActivity(db as unknown as Db)
         : await db.transaction(async (tx) => insertIssueActivity(tx as unknown as Db))
       : await insert(db);
 
@@ -315,7 +324,7 @@ export async function persistActivity(
 }
 
 export async function logActivity(
-  db: Db,
+  db: ActivityDb,
   input: LogActivityInput,
   postCommitPublications?: ActivityPublication[],
   options?: PersistActivityOptions,

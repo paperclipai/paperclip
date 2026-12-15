@@ -52,10 +52,23 @@ export interface RunFailureReportOptions {
    */
   sandboxResumeRetry?: "pending" | "scheduled" | "not_scheduled";
   /**
-   * The bounded retry decision for a workspace provider that reported project
-   * storage still pending before any workspace effect, with the same handshake.
+   * The bounded retry decision for a retryable pre-dispatch workspace storage
+   * failure (`workspace_storage_pending`, `workspace_storage_incomplete` or
+   * `workspace_runtime_updating`), with the same `pending` handshake.
    */
-  workspaceStoragePendingRetry?: "pending" | "scheduled" | "not_scheduled";
+  workspaceStorageRetry?: "pending" | "scheduled" | "not_scheduled";
+  repositoryCatalogRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The bounded retry decision for a remote project authentication check that
+   * could not finish before dispatch, with the same `pending` handshake.
+   */
+  projectAuthCheckRetry?: "pending" | "scheduled" | "not_scheduled";
+  /**
+   * The `runner_revision_wait` decision for a typed `runner_revision_mismatch`
+   * (the remote Runner host is still updating), from setup or a pre-turn native
+   * failure, with the same `pending` handshake.
+   */
+  runnerRevisionRetry?: "pending" | "scheduled" | "not_scheduled";
 }
 
 export interface RunFailureException {

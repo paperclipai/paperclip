@@ -10,15 +10,16 @@ import { CostDataQualityNotice } from "../components/CostDataQualityNotice";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type {
-  BudgetPolicySummary,
-  CostByAgentModel,
-  CostByBiller,
-  CostByProviderModel,
-  CostWindowSpendRow,
-  FinanceEvent,
-  QuotaWindow,
-  ProviderQuotaResult,
+import {
+  hidesCompanySection,
+  type BudgetPolicySummary,
+  type CostByAgentModel,
+  type CostByBiller,
+  type CostByProviderModel,
+  type CostWindowSpendRow,
+  type FinanceEvent,
+  type QuotaWindow,
+  type ProviderQuotaResult,
 } from "@paperclipai/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
 import { budgetsApi } from "../api/budgets";
@@ -38,7 +39,9 @@ import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -48,6 +51,24 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const NO_COMPANY = "__none__";
 export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
+
+export function resolveCostsMainTab(input: {
+  tab: string | null;
+  initialTab: CostsMainTab;
+  lockTab: boolean;
+  hideFastResponsesTab: boolean;
+}): CostsMainTab {
+  const allowedTabs: CostsMainTab[] = input.hideFastResponsesTab
+    ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
+    : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
+  const fallbackTab: CostsMainTab =
+    input.hideFastResponsesTab && input.initialTab === "fast-responses"
+      ? "overview"
+      : input.initialTab;
+  return !input.lockTab && input.tab && allowedTabs.includes(input.tab as CostsMainTab)
+    ? (input.tab as CostsMainTab)
+    : fallbackTab;
+}
 
 export interface CostsProps {
   /** Render inside Audit without a second page-level title or breadcrumb. */
@@ -176,9 +197,14 @@ export function Costs({
   lockTab = false,
   hideBudgetsTab = false,
 }: CostsProps = {}) {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const cloudInstance = useCloudInstance();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const hideFastResponsesTab =
+    cloudInstance?.managed === true ||
+    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
 
   const [searchParams, setSearchParams] = useSearchParams();
   const scopedAgentId = searchParams.get("agentId");
@@ -188,7 +214,14 @@ export function Costs({
     enabled: Boolean(selectedCompanyId && scopedAgentId),
   });
   const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && scopedAgent.adapterConfig.provider === "muse";
-  const [mainTab, setMainTab] = useState<CostsMainTab>(initialTab);
+  const [mainTab, setMainTab] = useState<CostsMainTab>(() =>
+    resolveCostsMainTab({
+      tab: searchParams.get("tab"),
+      initialTab,
+      lockTab,
+      hideFastResponsesTab,
+    }),
+  );
   const [activeProvider, setActiveProvider] = useState("all");
   const [activeBiller, setActiveBiller] = useState("all");
   const showSummaryChrome = !(embedded && lockTab && initialTab === "budgets");
@@ -210,9 +243,15 @@ export function Costs({
   }, [embedded, setBreadcrumbs]);
 
   useEffect(() => {
-    const tab = searchParams.get("tab");
-    setMainTab(!lockTab && tab && ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"].includes(tab) ? tab as CostsMainTab : initialTab);
-  }, [initialTab, lockTab, searchParams]);
+    setMainTab(
+      resolveCostsMainTab({
+        tab: searchParams.get("tab"),
+        initialTab,
+        lockTab,
+        hideFastResponsesTab,
+      }),
+    );
+  }, [hideFastResponsesTab, initialTab, lockTab, searchParams]);
 
   const [today, setToday] = useState(() => new Date().toDateString());
   const todayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -277,7 +316,7 @@ export function Costs({
   const policyMutation = useMutation({
     mutationFn: ({ summary, changes }: {
       summary: BudgetPolicySummary;
-      changes: Partial<Pick<BudgetPolicySummary, "amount" | "reservationCents" | "unpricedUsagePolicy">>;
+      changes: Partial<Pick<BudgetPolicySummary, "amount" | "windowKind" | "reservationCents" | "unpricedUsagePolicy">>;
     }) => budgetsApi.upsertPolicy(companyId, {
       scopeType: summary.scopeType,
       scopeId: summary.scopeId,
@@ -596,6 +635,10 @@ export function Costs({
     agent: budgetPolicies.filter((policy) => policy.scopeType === "agent"),
     project: budgetPolicies.filter((policy) => policy.scopeType === "project"),
   }), [budgetPolicies]);
+  const budgetPolicyById = useMemo(
+    () => new Map(budgetPolicies.map((policy) => [policy.policyId, policy])),
+    [budgetPolicies],
+  );
 
   if (!selectedCompanyId) {
     return <EmptyState icon={DollarSign} message="Select an organization to view costs." />;
@@ -747,12 +790,12 @@ export function Costs({
               <TabsTrigger value="billers">Billers</TabsTrigger>
               <TabsTrigger value="finance">Finance</TabsTrigger>
               <TabsTrigger value="decisions">Decisions</TabsTrigger>
-              <TabsTrigger value="fast-responses">Fast responses</TabsTrigger>
+              {!hideFastResponsesTab ? <TabsTrigger value="fast-responses">Fast responses</TabsTrigger> : null}
             </TabsList>
           </div>
         ) : null}
 
-        <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent>
+        {!hideFastResponsesTab ? <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent> : null}
         <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
         <TabsContent value="overview" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
@@ -887,12 +930,26 @@ export function Costs({
               </div>
 
               {activeBudgetIncidents.length > 0 ? (
-                <div className="grid gap-4 xl:grid-cols-2">
-                  {activeBudgetIncidents.slice(0, 2).map((incident) => (
+                <div className="space-y-3">
+                  {policyMutation.error && (
+                    <p role="alert" className="text-sm text-destructive">
+                      Could not update the budget policy. Review your settings and try again.
+                    </p>
+                  )}
+                  <div className="grid gap-4 xl:grid-cols-2">
+                  {activeBudgetIncidents.slice(0, 2).map((incident) => {
+                    const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
+                    return (
                     <BudgetIncidentCard
                       key={incident.id}
                       incident={incident}
-                      isMutating={incidentMutation.isPending}
+                      policy={matchedPolicy}
+                      isMutating={incidentMutation.isPending || policyMutation.isPending}
+                      onAllowUnpricedUsage={matchedPolicy ? () =>
+                        policyMutation.mutate({
+                          summary: matchedPolicy,
+                          changes: { unpricedUsagePolicy: "allow" },
+                        }) : undefined}
                       onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                       onRaiseAndResume={(amount) =>
                         incidentMutation.mutate({
@@ -901,7 +958,9 @@ export function Costs({
                           amount,
                         })}
                     />
-                  ))}
+                    );
+                  })}
+                  </div>
                 </div>
               ) : null}
 
@@ -945,7 +1004,7 @@ export function Costs({
                   <MetricTile
                     label="Pending approvals"
                     value={String(budgetData?.pendingApprovalCount ?? 0)}
-                    subtitle="Budget override approvals awaiting board action"
+                    subtitle="Budget overrides awaiting review"
                     icon={ArrowUpRight}
                   />
                   <MetricTile
@@ -972,11 +1031,19 @@ export function Costs({
                     </p>
                   </div>
                   <div className="grid gap-4 xl:grid-cols-2">
-                    {activeBudgetIncidents.map((incident) => (
+                    {activeBudgetIncidents.map((incident) => {
+                      const matchedPolicy = budgetPolicyById.get(incident.policyId) ?? null;
+                      return (
                       <BudgetIncidentCard
                         key={incident.id}
                         incident={incident}
-                        isMutating={incidentMutation.isPending}
+                        policy={matchedPolicy}
+                        isMutating={incidentMutation.isPending || policyMutation.isPending}
+                        onAllowUnpricedUsage={matchedPolicy ? () =>
+                          policyMutation.mutate({
+                            summary: matchedPolicy,
+                            changes: { unpricedUsagePolicy: "allow" },
+                          }) : undefined}
                         onKeepPaused={() => incidentMutation.mutate({ incidentId: incident.id, action: "keep_paused" })}
                         onRaiseAndResume={(amount) =>
                           incidentMutation.mutate({
@@ -985,14 +1052,49 @@ export function Costs({
                             amount,
                           })}
                       />
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
 
               <div className="space-y-5">
                 {(["company", "agent", "project"] as const).map((scopeType) => {
-                  const rows = budgetPoliciesByScope[scopeType];
+                  const savedRows = budgetPoliciesByScope[scopeType];
+                  const hasCompanyRunCap =
+                    scopeType === "company" && savedRows.some((p) => p.metric === "attempted_runs");
+                  const unsavedCompanyRunCap: BudgetPolicySummary[] =
+                    scopeType === "company" && !hasCompanyRunCap && companyId
+                      ? [
+                          {
+                            policyId: `unsaved-attempted-runs-${companyId}`,
+                            companyId,
+                            scopeType: "company",
+                            scopeId: companyId,
+                            scopeName: selectedCompany?.name ?? "Organization",
+                            metric: "attempted_runs",
+                            windowKind: "rolling_72h",
+                            amount: 0,
+                            observedAmount: 0,
+                            observedAmountExact: "0.0000000",
+                            unpricedEventCount: 0,
+                            pendingRunCount: 0,
+                            remainingAmount: 0,
+                            utilizationPercent: 0,
+                            warnPercent: 80,
+                            hardStopEnabled: true,
+                            unpricedUsagePolicy: "block",
+                            notifyEnabled: true,
+                            isActive: false,
+                            status: "ok",
+                            paused: selectedCompany?.status === "paused",
+                            pauseReason: selectedCompany?.pauseReason ?? null,
+                            windowStart: new Date(Date.now() - 72 * 60 * 60 * 1000),
+                            windowEnd: new Date(),
+                          },
+                        ]
+                      : [];
+                  const rows = [...savedRows, ...unsavedCompanyRunCap];
                   if (rows.length === 0) return null;
                   return (
                     <section key={scopeType} className="space-y-3">
@@ -1000,7 +1102,7 @@ export function Costs({
                         <h2 className="text-lg font-semibold capitalize">{scopeType === "company" ? "organization" : scopeType} budgets</h2>
                         <p className="text-sm text-muted-foreground">
                           {scopeType === "company"
-                            ? "Organization-wide monthly policy."
+                            ? "Organization-wide spend and pre-lease attempted-run cap policies."
                             : scopeType === "agent"
                               ? "Recurring monthly spend policies for individual agents."
                               : "Lifetime spend policies for execution-bound projects."}
@@ -1011,6 +1113,11 @@ export function Costs({
                           <BudgetPolicyCard
                             key={summary.policyId}
                             summary={summary}
+                            onWindowKindChange={
+                              summary.metric === "attempted_runs"
+                                ? (windowKind) => policyMutation.mutate({ summary, changes: { amount: summary.amount, windowKind } })
+                                : undefined
+                            }
                             onReservationChange={(reservationCents) => policyMutation.mutate({ summary, changes: { reservationCents } })}
                             onUnpricedUsagePolicyChange={(unpricedUsagePolicy) => policyMutation.mutate({ summary, changes: { unpricedUsagePolicy } })}
                             isSaving={policyMutation.isPending}
