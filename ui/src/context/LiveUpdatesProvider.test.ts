@@ -1987,6 +1987,51 @@ describe("LiveUpdatesProvider run lifecycle toasts", () => {
       ).toBeNull();
     }
   });
+
+  it("suppresses error toasts for any failed or timed-out run with an automatic retry scheduled", () => {
+    for (const payload of [
+      {
+        runId: "run-auto-1",
+        agentId: "agent-1",
+        status: "failed",
+        error: "Workspace storage operation timed out",
+        errorCode: "workspace_storage_incomplete",
+        autoRetryScheduled: true,
+      },
+      {
+        runId: "run-auto-2",
+        agentId: "agent-1",
+        status: "failed",
+        autoRetryScheduled: true,
+      },
+      {
+        runId: "run-auto-3",
+        agentId: "agent-1",
+        status: "timed_out",
+        error: "Transient upstream timeout",
+        autoRetryScheduled: true,
+      },
+    ]) {
+      expect(__liveUpdatesTestUtils.buildRunStatusToast(payload, () => "Codie")).toBeNull();
+    }
+
+    expect(
+      __liveUpdatesTestUtils.buildRunStatusToast(
+        {
+          runId: "run-exhausted",
+          agentId: "agent-1",
+          status: "failed",
+          error: "Workspace storage operation timed out",
+          errorCode: "workspace_storage_incomplete",
+          autoRetryScheduled: false,
+        },
+        () => "Codie",
+      ),
+    ).toMatchObject({
+      title: "Codie run failed",
+      tone: "error",
+    });
+  });
 });
 
 describe("applyRunLifecycleToCompanyLiveRuns", () => {
