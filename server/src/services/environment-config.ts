@@ -203,9 +203,11 @@ async function getSandboxProviderConfigSchema(
   db: Db,
   provider: string,
 ): Promise<Record<string, unknown> | null> {
+  // All callers in this module only traverse the schema read-only via collectSecretRefPaths.
   return resolvePluginSandboxProviderConfigSchema({
     db,
     driverKey: provider,
+    clone: false,
   });
 }
 
