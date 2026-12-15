@@ -935,6 +935,7 @@ export function heartbeatService(
     listCompanyAgentOrgRows,
     groupAgentOrgRowsByCompany,
     getIssueExecutionContext,
+    mergeCheckedOutIssueIntoExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
     resolveResponsibleUserIdForRunSeed,
@@ -2438,44 +2439,6 @@ export function heartbeatService(
           }
         }
         return readiness;
-      });
-      const mergeCheckedOutIssueIntoExecutionContext = (
-        current: NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>>,
-        checkedOut: Awaited<ReturnType<typeof issuesSvc.checkout>>,
-      ): NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>> => ({
-        ...current,
-        conversationAgentId: checkedOut.conversationAgentId,
-        conversationUserId: checkedOut.conversationUserId,
-        conversationState: checkedOut.conversationState,
-        conversationSessionGeneration: checkedOut.conversationSessionGeneration,
-        conversationBoundaryCommentId: checkedOut.conversationBoundaryCommentId,
-        id: checkedOut.id,
-        identifier: checkedOut.identifier,
-        title: checkedOut.title,
-        titleNeedsGeneration: checkedOut.titleNeedsGeneration,
-        description: checkedOut.description,
-        status: checkedOut.status,
-        workMode: checkedOut.workMode,
-        reviewPolicy: checkedOut.reviewPolicy,
-        priority: checkedOut.priority,
-        projectId: checkedOut.projectId,
-        projectWorkspaceId: checkedOut.projectWorkspaceId,
-        executionWorkspaceId: checkedOut.executionWorkspaceId,
-        executionWorkspacePreference: checkedOut.executionWorkspacePreference,
-        assigneeAgentId: checkedOut.assigneeAgentId,
-        assigneeAdapterOverrides: checkedOut.assigneeAdapterOverrides,
-        executionPolicy: checkedOut.executionPolicy,
-        executionState: checkedOut.executionState,
-        executionWorkspaceSettings: checkedOut.executionWorkspaceSettings,
-        parentId: checkedOut.parentId,
-        createdByUserId: checkedOut.createdByUserId,
-        responsibleUserId: checkedOut.responsibleUserId,
-        originKind: checkedOut.originKind,
-        originId: checkedOut.originId,
-        originRunId: checkedOut.originRunId,
-        originIdentityContextId: checkedOut.originIdentityContextId,
-        continuationIdentityContextId: checkedOut.continuationIdentityContextId,
-        updatedAt: checkedOut.updatedAt,
       });
       let [issueContext, issueDependencyReadiness, experimentalInstanceSettings] = await Promise.all([
         issueId
