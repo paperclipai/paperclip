@@ -155,7 +155,7 @@
     "@types/ws": "^8.18.2",
     "cross-env": "^10.1.0",
     "protobufjs": "7.6.6",
-    "supertest": "^7.0.0",
+    "supertest": "^7.3.2",
     "typescript": "^7.0.2",
     "vite": "^8.2.4",
     "vitest": "^5.0.3"
