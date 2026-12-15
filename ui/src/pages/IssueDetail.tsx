@@ -451,6 +451,7 @@ import {
   type WorkspaceFileRef,
   workspaceFileRefSchema,
   isUuidLike,
+  type CompactIssue,
   type ExecutionAgentQueue,
 } from "@paperclipai/shared";
 import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
@@ -484,6 +485,7 @@ const LazyIssueWorkspaceCard = lazy(() =>
 // (loading/idle), which destabilizes downstream memos and panel keys that
 // depend on it. Reusing one shared reference keeps those values stable.
 const EMPTY_ISSUES: Issue[] = [];
+const EMPTY_COMPACT_ISSUES: CompactIssue[] = [];
 const EMPTY_PROJECTS: Project[] = [];
 
 type StopAndFinalizeRunError = Error & {
@@ -1626,12 +1628,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // adapters expose the same composer queue with an interrupt fallback.
   const runtimeSelectionKnown =
     liveRunsFetched && (!activeRunQueryEnabled || activeRunFetched);
-  const hasCachedQueuedCommentEntries =
-    (queryClient.getQueryData<IssueQueuedCommentQueue>(queryKeys.issues.queuedComments(issueId))?.entries.length ?? 0) > 0;
   const queuedCommentQueueEnabled =
     !classicTaskInterfaceEnabled &&
     runtimeSelectionKnown &&
-    Boolean(liveRuntimeRun || locallyQueuedCommentRunIds.size > 0 || hasCachedQueuedCommentEntries);
+    Boolean(issueId) &&
+    !issueId.startsWith("chat:") &&
+    Boolean(issueAssigneeAgentId || liveRuntimeRun || locallyQueuedCommentRunIds.size > 0);
   const { data: authoritativeQueuedCommentQueue } = useQuery({
     queryKey: queryKeys.issues.queuedComments(issueId),
     queryFn: async () =>
@@ -3870,29 +3872,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       resolvedCompanyId ?? "pending",
       issue?.id ?? "pending",
     ),
-    queryFn: async ({ signal }) => {
-      const pageSize = 500;
-      const tasks = new Map<string, Issue>();
-      let afterId: string | undefined;
-      for (;;) {
-        const page = (await issuesApi.listCompact(
-          resolvedCompanyId!,
-          {
-            createdFromIssueId: issue!.id,
-            includeRoutineExecutions: true,
-            projection: "rows",
-            limit: pageSize,
-            sortField: "id",
-            sortDir: "asc",
-            afterId,
-          },
-          { signal },
-        )) as unknown as Issue[];
-        for (const task of page) tasks.set(task.id, task);
-        if (page.length < pageSize) return [...tasks.values()];
-        afterId = page[page.length - 1]!.id;
-      }
-    },
+    queryFn: ({ signal }) =>
+      issuesApi.listAll(
+        resolvedCompanyId!,
+        {
+          createdFromIssueId: issue!.id,
+          includeRoutineExecutions: true,
+        },
+        { signal },
+      ),
     enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady && (
       (taskChatShellEnabled && !conversation) || (streamlinedTaskDetailEnabled && !tasksTab)
     ),
@@ -3958,10 +3946,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // read (full rows) that never affects the first chat frame, so it starts once
   // the page's own reads have finished.
   const mentionPoolReady = usePageSettled();
-  const { data: mentionIssues = EMPTY_ISSUES } = useQuery({
+  const { data: mentionIssues = EMPTY_COMPACT_ISSUES } = useQuery({
     queryKey: resolvedCompanyId
-      ? queryKeys.issues.mentionPool(resolvedCompanyId)
-      : ["issues", "mention-pool", "pending"],
+      ? ([...queryKeys.issues.mentionPool(resolvedCompanyId), "index"] as const)
+      : ["issues", "mention-pool", "pending", "index"],
     queryFn: ({ signal }) =>
       issuesApi.listCompact(
         resolvedCompanyId!,
@@ -3972,10 +3960,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           sortDir: "desc",
         },
         { signal },
-      ) as Promise<Issue[]>,
+      ),
     enabled: !!resolvedCompanyId && mentionPoolReady,
     staleTime: 60_000,
-    placeholderData: keepPreviousDataForSameQueryTail<Issue[]>(
+    placeholderData: keepPreviousDataForSameQueryTail<CompactIssue[]>(
       resolvedCompanyId ?? "pending",
     ),
   });
@@ -8659,18 +8647,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const isInternalConversationTask = Boolean(conversation || issue.conversationAgentId);
-  const resolvedExternalChannelBinding = isInternalConversationTask
-    ? null
-    : issue.externalChannelBinding;
-  const waitingForDetailBinding =
-    !isInternalConversationTask &&
-    resolvedExternalChannelBinding === undefined &&
-    Boolean(issueId) &&
-    !issueId?.startsWith("chat:") &&
-    !queriedIssue &&
-    !error;
+  const isNonChannelSystemOrigin =
+    issue.originKind === "routine_execution" ||
+    issue.originKind === "onboarding_chat" ||
+    issue.originKind === "onboarding_first_task" ||
+    issue.originKind === "task_watchdog";
+  const externalChannelDisabled = isInternalConversationTask || isNonChannelSystemOrigin;
+  const emailChannelDisabled =
+    externalChannelDisabled ||
+    (issue.externalChannelBinding != null && issue.externalChannelBinding.provider !== "agentmail");
 
-  const externallyConnectedBanner = (
+  const externallyConnectedBanner = externalChannelDisabled ? null : (
     <ExternallyConnectedTaskBanner
       className={cn(shellSectionClass, !(taskChatShellEnabled && isMobile) && "mt-3")}
       key={issue.id}
@@ -8680,8 +8667,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       composerDraftRef={externalComposerDraftRef}
       issueId={issue.id}
       issueCacheRefs={issueCacheRefs}
-      externalChannelBinding={resolvedExternalChannelBinding}
-      waitForDetailBinding={waitingForDetailBinding}
     />
   );
 
@@ -8699,12 +8684,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const chatReadSource =
     conversation?.issue && conversation.issue.id === issue.id ? conversation.issue : issue;
   const chatIsUnreadForMe = chatReadSource.isUnreadForMe ?? issue.isUnreadForMe;
-  const chatInitialLastReadAt =
-    chatReadSource.myLastTouchAt ??
-    issue.myLastTouchAt ??
-    (chatIsUnreadForMe === false
-      ? (chatReadSource.lastExternalCommentAt ?? issue.lastExternalCommentAt ?? null)
-      : null);
+  const rawTouchAt = chatReadSource.myLastTouchAt ?? issue.myLastTouchAt ?? null;
+  const rawExternalAt = chatReadSource.lastExternalCommentAt ?? issue.lastExternalCommentAt ?? null;
+  const chatInitialLastReadAt = (() => {
+    if (chatIsUnreadForMe !== false) return rawTouchAt;
+    const touchMs = rawTouchAt ? new Date(rawTouchAt).getTime() : -Infinity;
+    const extMs = rawExternalAt ? new Date(rawExternalAt).getTime() : -Infinity;
+    if (Number.isFinite(extMs) && extMs > touchMs) return rawExternalAt;
+    return rawTouchAt ?? rawExternalAt;
+  })();
 
   return (
     <FileViewerProvider issueId={conversation && !conversation.issue ? "" : issue.id} enabled={fileViewerEnabled}>
@@ -9092,16 +9080,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   retryPreparing={taskRetry.optimistic}
                   queryIssueId={issueId ?? issue.id}
                   hasLiveConnection={hasLiveConnection}
-                  emailThreadEnabled={
-                    resolvedExternalChannelBinding === undefined
-                      ? !(waitingForDetailBinding && issue.originKind !== "chat_channel")
-                      : resolvedExternalChannelBinding !== null &&
-                        resolvedExternalChannelBinding.provider === "agentmail"
-                  }
+                  emailThreadEnabled={!emailChannelDisabled}
                   onOpenSkill={handleOpenSkill}
                   browsers={browserQuery.data}
                   onOpenBrowser={(id) => { setOpenBrowserId(id); if (isMobile) setMobilePropsOpen(true); else openTaskSidePanel(); }}
-                  threadHeader={<>{taskChatThreadHeader}<EmailTaskActivity key={issue.id} companyId={issue.companyId} issueId={issue.id} externalChannelBinding={resolvedExternalChannelBinding} waitForDetailBinding={waitingForDetailBinding && issue.originKind !== "chat_channel"} />
+                  threadHeader={<>{taskChatThreadHeader}<EmailTaskActivity key={issue.id} companyId={issue.companyId} issueId={issue.id} externalChannelBinding={issue.externalChannelBinding} disabled={emailChannelDisabled} />
                     {(childIssuesError || createdTasksQuery.isError) && (
                       <div role="alert" className="flex items-center gap-2 px-4 text-sm text-destructive">
                         <span>Could not load created tasks.</span>

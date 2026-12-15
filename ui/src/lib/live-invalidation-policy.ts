@@ -691,18 +691,34 @@ export function shouldRefreshInboxMineForHeartbeat(
 }
 
 function isInitialOpenFreshSkippableQuery(
-  _companyId: string,
-  _queryKey: readonly unknown[],
+  companyId: string,
+  queryKey: readonly unknown[],
   _onAttentionSurface: boolean,
 ): boolean {
-  return true;
+  return (
+    isAmbientCompanyQueryKey(companyId, queryKey) ||
+    isAttentionQueryKey(companyId, queryKey) ||
+    isAttentionSummaryQueryKey(companyId, queryKey) ||
+    startsWithQueryKey(queryKey, queryKeys.access.currentBoardAccess) ||
+    startsWithQueryKey(queryKey, queryKeys.companies.all) ||
+    startsWithQueryKey(queryKey, ["primary-agent", companyId]) ||
+    startsWithQueryKey(queryKey, queryKeys.cloudInference.status(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.resourceMemberships.mine(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.projects.all(companyId)) ||
+    startsWithQueryKey(queryKey, ["approvals", companyId]) ||
+    startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
+    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
+    startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
+    startsWithQueryKey(queryKey, ["issues", "active-run"])
+  );
 }
 
 /**
  * Predicate for the first healthy socket open right after mount (never for
- * reconnects or tab returns). Reconciles stale or restored-only saved reads
- * while skipping static, derived, in-flight, and freshly fetched queries that
- * just loaded during page boot.
+ * reconnects or tab returns). Keeps per-entity and stale queries reconciled
+ * across the read-before-subscribe gap while skipping static, derived,
+ * in-flight, and freshly booted company-wide or attention reads.
  */
 export function shouldReconcileOnInitialHealthyOpen(
   companyId: string,

@@ -45,12 +45,6 @@ function formatTokens(tokens: number) {
   return tokens >= 1_000 ? `${(tokens / 1_000).toFixed(tokens >= 10_000 ? 0 : 1)}k` : String(tokens);
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function unsupportedGoalProjection(
   issueId: string,
   agentId: string | null,
@@ -72,7 +66,10 @@ function unsupportedGoalProjection(
   };
 }
 
-function staticUnsupportedGoalCapability(agent: Pick<Agent, "adapterType" | "adapterConfig"> | null | undefined, agentId: string | null): RunnerGoalCapability | null {
+function passiveUnsupportedGoalCapability(
+  agent: Pick<Agent, "adapterType"> | null | undefined,
+  agentId: string | null,
+): RunnerGoalCapability | null {
   if (!agentId) {
     return {
       availability: "unsupported",
@@ -87,25 +84,9 @@ function staticUnsupportedGoalCapability(agent: Pick<Agent, "adapterType" | "ada
       reason: "Select an agent to use session goals.",
     };
   }
-  if (!agent) return null;
-  const config = asRecord(agent.adapterConfig) ?? {};
-  const engine = typeof config.engine === "string" ? config.engine : null;
-  const sessionMode = typeof config.mode === "string" ? config.mode : "persistent";
-  if (agent.adapterType === "paperclip_runner") {
-    const provider = typeof config.provider === "string" ? config.provider : "codex";
-    const acpxAgent = typeof config.acpxAgent === "string" ? config.acpxAgent : "pi";
-    if (
-      provider === "codex" ||
-      (provider === "acpx" && (acpxAgent === "codex" || acpxAgent === "claude"))
-    ) {
-      return null;
-    }
-    const reason =
-      provider === "opencode"
-        ? "Unsupported by OpenCode."
-        : provider === "acpx"
-          ? "This ACP agent does not advertise a structured session goal extension."
-          : "This Paperclip runner provider does not expose a durable session goal lifecycle.";
+  // Only native Paperclip Runner agents can expose session goals; provider-specific
+  // support rules stay owned by the server endpoint.
+  if (agent?.adapterType && agent.adapterType !== "paperclip_runner") {
     return {
       availability: "unsupported",
       verified: true,
@@ -115,46 +96,11 @@ function staticUnsupportedGoalCapability(agent: Pick<Agent, "adapterType" | "ada
       maxObjectiveChars: 4_000,
       tokenBudgetControl: false,
       usageReporting: false,
-      reasonCode:
-        provider === "opencode"
-          ? "opencode_structured_goals_unavailable"
-          : "persistent_session_goal_extension_required",
-      reason,
+      reasonCode: "persistent_session_goal_extension_required",
+      reason: "This runner does not expose a durable session goal lifecycle.",
     };
   }
-  const directAcp =
-    (agent.adapterType === "codex_local" || agent.adapterType === "claude_local") &&
-    engine !== "cli" &&
-    sessionMode !== "oneshot";
-  const reason =
-    agent.adapterType === "opencode_local"
-      ? "Unsupported by OpenCode."
-      : directAcp
-        ? "This direct ACP adapter has no live session goal controller. Use Paperclip Runner with a supported provider."
-        : (agent.adapterType === "claude_local" || agent.adapterType === "codex_local") && sessionMode === "oneshot"
-          ? "Session goals require a persistent ACP session."
-          : agent.adapterType === "claude_local"
-            ? "Requires persistent Claude ACP."
-            : agent.adapterType === "codex_local"
-              ? "Requires persistent Codex ACP."
-              : "This runner does not expose a durable session goal lifecycle.";
-  return {
-    availability: "unsupported",
-    verified: true,
-    actions: [],
-    autonomousUpdates: false,
-    persistentAcrossResume: false,
-    maxObjectiveChars: 4_000,
-    tokenBudgetControl: false,
-    usageReporting: false,
-    reasonCode:
-      agent.adapterType === "opencode_local"
-        ? "opencode_structured_goals_unavailable"
-        : directAcp
-          ? "direct_adapter_goal_controller_unavailable"
-          : "persistent_session_goal_extension_required",
-    reason,
-  };
+  return null;
 }
 
 export function useRunnerGoalControl(
@@ -175,7 +121,7 @@ export function useRunnerGoalControl(
     setDialog(null);
     setActionError(null);
   }, [issueId, agentId]);
-  const unsupportedCapability = staticUnsupportedGoalCapability(agent, agentId);
+  const unsupportedCapability = passiveUnsupportedGoalCapability(agent, agentId);
   const savedIssue = Boolean(issueId) && !issueId?.startsWith("chat:");
   const key = queryKeys.issues.runnerGoal(issueId ?? "__none__", agentId);
   const query = useQuery({
@@ -290,7 +236,7 @@ export function useRunnerGoalControl(
 
   return {
     ...query,
-    data: query.data ?? fallbackProjection,
+    data: unsupportedCapability ? fallbackProjection : query.data,
     expanded,
     setExpanded,
     dialog,

@@ -1,5 +1,6 @@
-import type { QueryClient } from "@tanstack/react-query";
-import type { InstanceExperimentalSettings, Issue, IssueComment } from "@paperclipai/shared";
+import { useEffect, useMemo, useRef } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { InstanceExperimentalSettings, InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
@@ -163,7 +164,7 @@ export function seedIssueDetailProjections(
       }
     }
   }
-  if (issue.externalChannelBinding !== undefined && issue.companyId && issue.id) {
+  if (issue.externalChannelBinding != null && issue.companyId && issue.id) {
     const bindingKey = ["issue-chat-binding", issue.companyId, issue.id] as const;
     if (canSeedProjection(bindingKey)) {
       queryClient.setQueryData(bindingKey, issue.externalChannelBinding, setOptions);
@@ -324,4 +325,128 @@ export function prefetchIssueDetailForNavigation(
         })]
       : []),
   ]);
+}
+
+const MAX_SETTLED_LEGACY_TRANSCRIPTS = 64;
+const settledLegacyTranscriptsByClient = new WeakMap<
+  QueryClient,
+  Map<string, { entries: unknown[]; truncated: boolean }>
+>();
+
+function getSettledLegacyTranscriptStore(queryClient: QueryClient) {
+  let store = settledLegacyTranscriptsByClient.get(queryClient);
+  if (!store) {
+    store = new Map();
+    settledLegacyTranscriptsByClient.set(queryClient, store);
+  }
+  return store;
+}
+
+export interface SettledLegacyTranscriptRunDescriptor {
+  id: string;
+  status: string;
+  runtimeMode?: string | null;
+  logBytes?: number | null;
+  lastOutputBytes?: number | null;
+  hasStoredOutput?: boolean;
+}
+
+/**
+ * Bounded per-QueryClient LRU cache for already-terminal legacy run log
+ * transcripts so warm task reopen renders on frame 1 without flashing
+ * TaskChatLoadingShell or re-fetching `/heartbeat-runs/:id/log`.
+ *
+ * Runs observed non-terminal during the current component mount stay owned by
+ * `useLiveRunTranscripts` so their final terminal log read is never skipped,
+ * and `censorUsernameInLogs` is part of the cache key so display-privacy
+ * toggles never serve stale entries.
+ */
+export function useSettledLegacyRunTranscriptCache<TEntry>(options: {
+  companyId: string | null | undefined;
+  runs: readonly SettledLegacyTranscriptRunDescriptor[];
+  compactHistory: boolean;
+  isTerminalStatus: (status: string) => boolean;
+  finishedAtByRunId: ReadonlyMap<string, { finishedAt?: string | Date | null }>;
+}) {
+  const { companyId, runs, compactHistory, isTerminalStatus, finishedAtByRunId } = options;
+  const queryClient = useQueryClient();
+  const censorUsernameInLogs =
+    queryClient.getQueryData<InstanceGeneralSettings>(queryKeys.instance.generalSettings)
+      ?.censorUsernameInLogs === true;
+  const observedLiveRunIdsRef = useRef(new Set<string>());
+  for (const run of runs) {
+    if (!isTerminalStatus(run.status) || run.status === "scheduled_retry") {
+      observedLiveRunIdsRef.current.add(run.id);
+    }
+  }
+
+  const keyForRun = (run: SettledLegacyTranscriptRunDescriptor) => {
+    const finishedAt = finishedAtByRunId.get(run.id)?.finishedAt ?? "";
+    return [
+      companyId ?? "",
+      run.id,
+      run.status,
+      String(finishedAt),
+      compactHistory ? "compact" : "full",
+      run.logBytes ?? "",
+      run.lastOutputBytes ?? "",
+      Boolean(run.hasStoredOutput),
+      censorUsernameInLogs ? "censored" : "raw",
+    ].join("|");
+  };
+
+  const cachedByRunId = useMemo(() => {
+    const hits = new Map<string, { entries: TEntry[]; truncated: boolean }>();
+    if (!companyId) return hits;
+    const store = getSettledLegacyTranscriptStore(queryClient);
+    for (const run of runs) {
+      if (run.runtimeMode === "native") continue;
+      if (!isTerminalStatus(run.status) || run.status === "scheduled_retry") continue;
+      if (observedLiveRunIdsRef.current.has(run.id)) continue;
+      const key = keyForRun(run);
+      const hit = store.get(key);
+      if (hit) {
+        // Refresh LRU position on read
+        store.delete(key);
+        store.set(key, hit);
+        hits.set(run.id, { entries: hit.entries as TEntry[], truncated: hit.truncated });
+      }
+    }
+    return hits;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companyId, queryClient, runs, compactHistory, censorUsernameInLogs, finishedAtByRunId]);
+
+  const recordHydrated = (params: {
+    transcriptByRun: ReadonlyMap<string, TEntry[]>;
+    hydratedLogRunIds: ReadonlySet<string> | undefined;
+    truncatedRunIds: ReadonlySet<string> | undefined;
+    logErrorsByRun: ReadonlyMap<string, unknown> | undefined;
+  }) => {
+    if (!companyId || !params.hydratedLogRunIds) return;
+    const store = getSettledLegacyTranscriptStore(queryClient);
+    for (const run of runs) {
+      if (run.runtimeMode === "native") continue;
+      if (!isTerminalStatus(run.status) || run.status === "scheduled_retry") continue;
+      if (observedLiveRunIdsRef.current.has(run.id)) continue;
+      if (cachedByRunId.has(run.id)) continue;
+      if (!params.hydratedLogRunIds.has(run.id) || params.logErrorsByRun?.has(run.id)) continue;
+      const key = keyForRun(run);
+      store.delete(key);
+      store.set(key, {
+        entries: params.transcriptByRun.get(run.id) ?? [],
+        truncated: Boolean(params.truncatedRunIds?.has(run.id)),
+      });
+      while (store.size > MAX_SETTLED_LEGACY_TRANSCRIPTS) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey === undefined) break;
+        store.delete(oldestKey);
+      }
+    }
+  };
+
+  return { cachedByRunId, useRecordEffect: (params: Parameters<typeof recordHydrated>[0]) => {
+    useEffect(() => {
+      recordHydrated(params);
+    });
+  } };
 }

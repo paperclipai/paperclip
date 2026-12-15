@@ -1096,14 +1096,15 @@ function activityChangesTaskIdentity(
   return issueActivityChangesTaskIdentity(action, details);
 }
 
-function refreshMentionPoolForActivity(
+function refreshSingleMentionPoolKey(
   queryClient: QueryClient,
   companyId: string,
+  queryKey: readonly unknown[],
+  refreshKey: string,
   entityId: string | null,
   identityChanged: boolean,
 ) {
-  const queryKey = queryKeys.issues.mentionPool(companyId);
-  const pool = queryClient.getQueryData<Issue[]>(queryKey);
+  const pool = queryClient.getQueryData<Array<Pick<Issue, "id" | "identifier">>>(queryKey);
   if (!pool) return;
   const cache = queryClient.getQueryCache();
   const query = cache.find({ queryKey, exact: true });
@@ -1123,7 +1124,7 @@ function refreshMentionPoolForActivity(
   if (index >= 0) {
     if (index > 0) {
       // Keep the freshness clock: a reorder is not a fetch.
-      queryClient.setQueryData<Issue[]>(
+      queryClient.setQueryData(
         queryKey,
         [pool[index], ...pool.slice(0, index), ...pool.slice(index + 1)],
         { updatedAt: query.state.dataUpdatedAt },
@@ -1136,8 +1137,8 @@ function refreshMentionPoolForActivity(
     refresh = new Map();
     mentionPoolRefreshes.set(cache, refresh);
   }
-  const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
-  refresh.set(companyId, state);
+  const state = refresh.get(refreshKey) ?? { lastRequestedAt: 0, timer: null };
+  refresh.set(refreshKey, state);
   if (state.timer !== null) return;
   // Count both the last completed fetch and the last one requested here, so a
   // burst that arrives before the refetch finishes cannot start another.
@@ -1146,8 +1147,19 @@ function refreshMentionPoolForActivity(
   state.timer = setTimeout(() => {
     state.timer = null;
     state.lastRequestedAt = Date.now();
-    queryClient.invalidateQueries({ queryKey });
+    queryClient.invalidateQueries({ queryKey, exact: true });
   }, wait);
+}
+
+function refreshMentionPoolForActivity(
+  queryClient: QueryClient,
+  companyId: string,
+  entityId: string | null,
+  identityChanged: boolean,
+) {
+  const baseKey = queryKeys.issues.mentionPool(companyId);
+  refreshSingleMentionPoolKey(queryClient, companyId, baseKey, companyId, entityId, identityChanged);
+  refreshSingleMentionPoolKey(queryClient, companyId, [...baseKey, "index"], `${companyId}:index`, entityId, identityChanged);
 }
 
 const TASK_INDEX_REFRESH_WINDOW_MS = 30_000;
@@ -1751,35 +1763,51 @@ function invalidateActivityQueries(
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
     const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
     const chatListKey = queryKeys.agentChats.list(companyId, readerId);
-    const knownChat = Boolean(
-      entityId &&
-        readerId &&
-        readerId === currentActor.userId &&
-        (queryClient.getQueryData<Issue[]>(chatListKey)?.some((chat) => chat.id === entityId) ||
+    const matchedChat =
+      entityId && readerId && readerId === currentActor.userId
+        ? (queryClient.getQueryData<Issue[]>(chatListKey)?.find((chat) => chat.id === entityId) ??
           queryClient
             .getQueriesData<Issue | null>({ queryKey: ["agent-chat", companyId, readerId] })
-            .some(([, chat]) => chat?.id === entityId)),
-    );
-    if (action === "issue.read_marked" && knownChat && readerId) {
-      queryClient.setQueryData<Issue[]>(chatListKey, (previous) =>
-        previous?.map((chat) =>
-          chat.id === entityId ? { ...chat, isUnreadForMe: false, unreadMessageCount: 0 } : chat,
-        ),
-      );
-      queryClient.setQueriesData<Issue | null>(
-        { queryKey: ["agent-chat", companyId, readerId] },
-        (previous) =>
-          previous && previous.id === entityId
-            ? { ...previous, isUnreadForMe: false, unreadMessageCount: 0 }
-            : previous,
-      );
-      for (const queryKey of [
-        queryKeys.issues.listMineByMe(companyId),
-        queryKeys.issues.listTouchedByMe(companyId),
-        queryKeys.issues.listUnreadTouchedByMe(companyId),
-        queryKeys.sidebarBadges(companyId),
-      ]) queryClient.invalidateQueries({ queryKey });
-      return;
+            .map(([, chat]) => chat)
+            .find((chat): chat is Issue => Boolean(chat && chat.id === entityId)) ??
+          null)
+        : null;
+    if (action === "issue.read_marked" && matchedChat && readerId) {
+      const rawLastReadAt = readString(details?.lastReadAt);
+      const confirmedMs = rawLastReadAt ? Date.parse(rawLastReadAt) : Number.NaN;
+      const latestExternalMs = matchedChat.lastExternalCommentAt
+        ? new Date(matchedChat.lastExternalCommentAt).getTime()
+        : Number.NaN;
+      const alreadyMarkedLocally =
+        matchedChat.isUnreadForMe === false && (matchedChat.unreadMessageCount ?? 0) === 0;
+      const receiptCoversLatest =
+        Number.isFinite(confirmedMs) &&
+        (!Number.isFinite(latestExternalMs) || latestExternalMs <= confirmedMs);
+      if (receiptCoversLatest || (!Number.isFinite(confirmedMs) && alreadyMarkedLocally)) {
+        if (Number.isFinite(confirmedMs)) {
+          const patchChat = (chat: Issue): Issue => {
+            const existingTouchMs = chat.myLastTouchAt ? new Date(chat.myLastTouchAt).getTime() : -Infinity;
+            const nextTouchAt = new Date(
+              Number.isFinite(existingTouchMs) && existingTouchMs > confirmedMs ? existingTouchMs : confirmedMs,
+            );
+            return { ...chat, isUnreadForMe: false, unreadMessageCount: 0, myLastTouchAt: nextTouchAt };
+          };
+          queryClient.setQueryData<Issue[]>(chatListKey, (previous) =>
+            previous?.map((chat) => (chat.id === entityId ? patchChat(chat) : chat)),
+          );
+          queryClient.setQueriesData<Issue | null>(
+            { queryKey: ["agent-chat", companyId, readerId] },
+            (previous) => (previous && previous.id === entityId ? patchChat(previous) : previous),
+          );
+        }
+        for (const queryKey of [
+          queryKeys.issues.listMineByMe(companyId),
+          queryKeys.issues.listTouchedByMe(companyId),
+          queryKeys.issues.listUnreadTouchedByMe(companyId),
+          queryKeys.sidebarBadges(companyId),
+        ]) queryClient.invalidateQueries({ queryKey });
+        return;
+      }
     }
     // Audit views show read receipts, while unread state belongs to one person.
     if (entityId) {

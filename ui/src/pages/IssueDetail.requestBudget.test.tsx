@@ -15,6 +15,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
 import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
+import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
 import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
 import { IssueDetail } from "./IssueDetail";
 
@@ -441,15 +442,15 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(planCalls).toHaveLength(0);
     expect(documentsListCalls).toHaveLength(0);
     expect(liveRunsCalls).toHaveLength(0);
-    expect(queuedCommentsCalls).toHaveLength(0);
-    expect(chatBindingCalls).toHaveLength(0);
-    expect(emailThreadCalls).toHaveLength(0);
+    expect(queuedCommentsCalls).toHaveLength(1);
+    expect(chatBindingCalls.length).toBeLessThanOrEqual(1);
+    expect(emailThreadCalls.length).toBeLessThanOrEqual(1);
     expect(runnerGoalCalls).toHaveLength(0);
     for (const call of mentionPoolCalls) {
       expect(call).toContain("view=index");
     }
 
-    // Warm reopen renders immediately on frame 1 with 0 TaskChatLoadingShell flash and 0 run log refetches!
+    // Warm reopen renders immediately on frame 1 with 0 TaskChatLoadingShell flash and 0 run log or satellite refetches!
     const logCallsBeforeReopen = requests.filter((r) => r.includes("/heartbeat-runs/")).length;
     expect(logCallsBeforeReopen).toBe(1);
     expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
@@ -477,6 +478,9 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     await settleUi(4);
     expect(requests.filter((r) => r.includes("/heartbeat-runs/"))).toHaveLength(0);
     expect(requests.filter((r) => r.includes("/issues/chat-bootstrap"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/queued-comments"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/email/tasks/"))).toHaveLength(0);
   });
 
   it("does not poll runs?view=recent or queued-comments every 1s when WebSocket is connected", async () => {
@@ -557,13 +561,13 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(requests).toHaveLength(0);
   });
 
-  it("skips initial healthy WebSocket onopen invalidation for any freshly fetched non-restored query including per-task and /decisions queries", () => {
+  it("skips initial healthy WebSocket onopen invalidation for freshly fetched live-runs and /decisions queries while reconciling per-entity detail reads", () => {
     const now = 100_000;
     const freshState = { data: { id: ISSUE_UUID }, dataUpdatedAt: now - 1_500, fetchStatus: "idle" };
     expect(
       shouldReconcileOnInitialHealthyOpen(
         COMPANY_ID,
-        { queryKey: queryKeys.issues.detail(ISSUE_KEY), state: freshState },
+        { queryKey: queryKeys.issues.liveRuns(ISSUE_KEY), state: freshState },
         { now, isRestoredSavedRead: false, onAttentionSurface: false },
       ),
     ).toBe(false);
@@ -574,20 +578,78 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         { now, isRestoredSavedRead: false, onAttentionSurface: true },
       ),
     ).toBe(false);
-    // Restored saved reads and stale (>10s) queries still reconcile
+    // Per-entity detail queries still reconcile the read-before-subscribe gap on initial healthy open
     expect(
       shouldReconcileOnInitialHealthyOpen(
         COMPANY_ID,
         { queryKey: queryKeys.issues.detail(ISSUE_KEY), state: freshState },
+        { now, isRestoredSavedRead: false, onAttentionSurface: false },
+      ),
+    ).toBe(true);
+    // Restored saved reads and stale (>10s) queries still reconcile
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: queryKeys.issues.liveRuns(ISSUE_KEY), state: freshState },
         { now, isRestoredSavedRead: true, onAttentionSurface: false },
       ),
     ).toBe(true);
     expect(
       shouldReconcileOnInitialHealthyOpen(
         COMPANY_ID,
-        { queryKey: queryKeys.issues.detail(ISSUE_KEY), state: { ...freshState, dataUpdatedAt: now - 12_000 } },
+        { queryKey: queryKeys.issues.liveRuns(ISSUE_KEY), state: { ...freshState, dataUpdatedAt: now - 12_000 } },
         { now, isRestoredSavedRead: false, onAttentionSurface: false },
       ),
     ).toBe(true);
+  });
+
+  it("prefers unsupported fallback over cached runner-goal data when agent transitions from paperclip_runner to legacy adapter", async () => {
+    client.setQueryData(queryKeys.issues.runnerGoal(ISSUE_UUID, AGENT.id), {
+      issueId: ISSUE_UUID,
+      agentId: AGENT.id,
+      adapterType: "paperclip_runner",
+      sessionId: "sess-1",
+      capability: {
+        availability: "available",
+        verified: true,
+        actions: ["set", "pause", "resume", "clear"],
+        autonomousUpdates: true,
+        persistentAcrossResume: true,
+        maxObjectiveChars: 4_000,
+        tokenBudgetControl: true,
+        usageReporting: true,
+        reasonCode: null,
+        reason: null,
+      },
+      goal: { objective: "Ship it", status: "active", workingNow: true },
+      workingNow: true,
+      activeRunId: null,
+      pendingAction: null,
+      revision: 1,
+      observedAt: null,
+    });
+
+    function GoalProbe({ adapterType }: { adapterType: Agent["adapterType"] }) {
+      const control = useRunnerGoalControl(ISSUE_UUID, AGENT.id, { adapterType, adapterConfig: {} });
+      return <output data-testid="goal-avail">{control.data?.capability.availability ?? "none"}</output>;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <GoalProbe adapterType="paperclip_runner" />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-testid="goal-avail"]')?.textContent).toBe("available");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <GoalProbe adapterType="claude_local" />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-testid="goal-avail"]')?.textContent).toBe("unsupported");
   });
 });

@@ -410,4 +410,92 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(mocks.getChat).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(secondIssue.id);
   });
+
+  it("preserves unread state and refreshes agentChats.list when a newer reply arrives while markRead is in flight, and patches myLastTouchAt on cross-tab read_marked", async () => {
+    let resolveMarkRead!: (receipt: { id: string; lastReadAt: Date }) => void;
+    mocks.markRead.mockImplementation(
+      () => new Promise((resolve) => { resolveMarkRead = resolve; }),
+    );
+
+    const chatIssue = {
+      id: CHAT_ID,
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+      isUnreadForMe: true,
+      unreadMessageCount: 1,
+      myLastTouchAt: new Date("2026-10-30T12:00:00.000Z"),
+      lastExternalCommentAt: new Date("2026-10-30T12:01:00.000Z"),
+    } as Issue;
+    const listKey = queryKeys.agentChats.list(COMPANY_ID, USER_ID);
+    client.setQueryData(listKey, [chatIssue]);
+    const listQueryFn = vi.fn(async () => [
+      {
+        ...chatIssue,
+        isUnreadForMe: true,
+        unreadMessageCount: 1,
+        lastExternalCommentAt: new Date("2026-10-30T12:04:00.000Z"),
+      },
+    ]);
+    const listObs = new QueryObserver(client, { queryKey: listKey, queryFn: listQueryFn, staleTime: 30_000 });
+    const unsubList = listObs.subscribe(() => {});
+    listQueryFn.mockClear();
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider issueId={CHAT_ID} companyId={COMPANY_ID} userId={USER_ID} isUnreadForMe={true}>
+            <div className="task-chat-scroll-viewport">
+              <ChatBubble id={MSG_1} createdAt="2026-10-30T12:01:00.000Z" />
+            </div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_1);
+
+    // Newer external reply arrives in cache before markRead resolves
+    client.setQueryData<Issue[]>(listKey, [
+      {
+        ...chatIssue,
+        isUnreadForMe: true,
+        unreadMessageCount: 2,
+        lastExternalCommentAt: new Date("2026-10-30T12:04:00.000Z"),
+      },
+    ]);
+
+    await act(async () => {
+      resolveMarkRead({ id: CHAT_ID, lastReadAt: new Date("2026-10-30T12:01:00.000Z") });
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Must NOT wipe isUnreadForMe to false; triggers list refresh to recompute count
+    expect(client.getQueryData<Issue[]>(listKey)?.[0]?.isUnreadForMe).toBe(true);
+    expect(listQueryFn).toHaveBeenCalledTimes(1);
+
+    // Cross-tab issue.read_marked covering the newer reply updates myLastTouchAt & clears unread in-place
+    listQueryFn.mockClear();
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      COMPANY_ID,
+      {
+        entityType: "issue",
+        entityId: CHAT_ID,
+        action: "issue.read_marked",
+        actorType: "user",
+        actorId: USER_ID,
+        details: { userId: USER_ID, lastReadAt: "2026-10-30T12:05:00.000Z" },
+      },
+      { userId: USER_ID, agentId: null },
+    );
+    expect(listQueryFn).not.toHaveBeenCalled();
+    const patched = client.getQueryData<Issue[]>(listKey)?.[0];
+    expect(patched?.isUnreadForMe).toBe(false);
+    expect(patched?.unreadMessageCount).toBe(0);
+    expect(new Date(patched!.myLastTouchAt!).toISOString()).toBe("2026-10-30T12:05:00.000Z");
+
+    unsubList();
+  });
 });

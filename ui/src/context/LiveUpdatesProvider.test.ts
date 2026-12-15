@@ -2634,7 +2634,8 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       queryKeys.access.joinRequests(companyId),
       queryKeys.inboxDismissals(companyId),
       queryKeys.recentTasks.all(companyId),
-      queryKeys.issues.detail("task-1"),
+      queryKeys.issues.liveRuns("task-1"),
+      queryKeys.issues.activeRun("task-1"),
       [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"] as const,
       [...queryKeys.attention(companyId), "history", "recent", "mine"] as const,
     ]) {
@@ -2644,7 +2645,8 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "history", "recent", "mine"], state: fresh }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(false);
     expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "fetching" } }, { now: openAt })).toBe(false);
 
-    // Restored-only saved reads and stale boot reads (>10s) still reconcile on initial healthy open.
+    // Per-entity detail queries (read-before-subscribe gap), restored-only saved reads, and stale boot reads (>10s) still reconcile on initial healthy open.
+    expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 500, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.detail("task-1"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);

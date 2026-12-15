@@ -23,6 +23,7 @@ import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
+import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
@@ -1098,79 +1099,30 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     props.compactHistory && run.runtimeMode === "native" && !inspectedRunIds.has(run.id) &&
     (!run.createdAt || toMs(run.createdAt) <= openedAt),
   ).map(run => run.id)), [runs, props.compactHistory, inspectedRunIds, openedAt]);
-  type CachedSettledRunTranscript = {
-    entries: TranscriptEntry[];
-    truncated: boolean;
-  };
-  const settledTranscriptCacheKey = useCallback(
-    (run: {
-      id: string;
-      status: string;
-      runtimeMode?: string | null;
-      logBytes?: number | null;
-      lastOutputBytes?: number | null;
-      hasStoredOutput?: boolean;
-    }) => {
-      const meta = linkedRunMetaById.get(run.id);
-      return [
-        "task-chat-settled-transcript",
-        companyId ?? "",
-        run.id,
-        run.status,
-        String(meta?.finishedAt ?? ""),
-        run.runtimeMode ?? "legacy",
-        Boolean(props.compactHistory),
-        inspectedRunIds.has(run.id),
-        run.logBytes ?? "",
-        run.lastOutputBytes ?? "",
-        Boolean(run.hasStoredOutput),
-      ] as const;
-    },
-    [companyId, inspectedRunIds, linkedRunMetaById, props.compactHistory],
-  );
-  const cachedSettledTranscripts = useMemo(() => {
-    const map = new Map<string, CachedSettledRunTranscript>();
-    if (!companyId) return map;
-    for (const run of transcriptRuns) {
-      if (!isTerminalRunStatus(run.status) || run.status === "scheduled_retry") continue;
-      const cached = queryClient.getQueryData<CachedSettledRunTranscript>(settledTranscriptCacheKey(run));
-      if (cached) map.set(run.id, cached);
-    }
-    return map;
-  }, [companyId, queryClient, settledTranscriptCacheKey, transcriptRuns]);
+  const settledLegacyCache = useSettledLegacyRunTranscriptCache<TranscriptEntry>({
+    companyId,
+    runs: transcriptRuns,
+    compactHistory: Boolean(props.compactHistory),
+    isTerminalStatus: isTerminalRunStatus,
+    finishedAtByRunId: linkedRunMetaById,
+  });
+  const cachedSettledTranscripts = settledLegacyCache.cachedByRunId;
   const nativeRuns = useMemo(
     () => transcriptRuns
-      .filter(run => run.runtimeMode === "native" && !cachedSettledTranscripts.has(run.id))
+      .filter(run => run.runtimeMode === "native")
       .map(run => ({
         ...run, conversationOnly: compactNativeRunIds.has(run.id),
       })),
-    [transcriptRuns, compactNativeRunIds, cachedSettledTranscripts],
+    [transcriptRuns, compactNativeRunIds],
   );
   const {
     transcriptByRun: nativeTranscriptByRun,
     errorsByRun: nativeTranscriptErrorsByRun,
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
-    hydratedRunIds: rawHydratedNativeRunIds,
-    terminalHydratedRunIds: rawTerminalHydratedRunIds,
+    hydratedRunIds: hydratedNativeRunIds,
+    terminalHydratedRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
-  const hydratedNativeRunIds = useMemo(() => {
-    if (!rawHydratedNativeRunIds) return rawHydratedNativeRunIds;
-    if (cachedSettledTranscripts.size === 0) return rawHydratedNativeRunIds;
-    const merged = new Set(rawHydratedNativeRunIds);
-    for (const run of transcriptRuns) {
-      if (run.runtimeMode === "native" && cachedSettledTranscripts.has(run.id)) merged.add(run.id);
-    }
-    return merged;
-  }, [rawHydratedNativeRunIds, cachedSettledTranscripts, transcriptRuns]);
-  const terminalHydratedRunIds = useMemo(() => {
-    if (cachedSettledTranscripts.size === 0) return rawTerminalHydratedRunIds;
-    const merged = new Set(rawTerminalHydratedRunIds);
-    for (const run of transcriptRuns) {
-      if (run.runtimeMode === "native" && cachedSettledTranscripts.has(run.id)) merged.add(run.id);
-    }
-    return merged;
-  }, [rawTerminalHydratedRunIds, cachedSettledTranscripts, transcriptRuns]);
   const logRuns = useMemo(() => transcriptRuns.filter((run) =>
     !cachedSettledTranscripts.has(run.id) &&
     (!nativeRuns.some((nativeRun) => nativeRun.id === run.id && nativeRun.conversationOnly) ||
@@ -1193,8 +1145,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     retry: retryLogs,
   } = useLiveRunTranscripts({ runs: logRuns, companyId, ...(props.compactHistory ? { logReadLimitBytes: COMPACT_RUN_LOG_READ_LIMIT_BYTES } : {}) });
   const hydratedLogRunIds = useMemo(() => {
-    if (!rawHydratedLogRunIds) return rawHydratedLogRunIds;
-    if (cachedSettledTranscripts.size === 0) return rawHydratedLogRunIds;
+    if (!rawHydratedLogRunIds || cachedSettledTranscripts.size === 0) return rawHydratedLogRunIds;
     const merged = new Set(rawHydratedLogRunIds);
     for (const [runId] of cachedSettledTranscripts) merged.add(runId);
     return merged;
@@ -1256,38 +1207,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     nativeTranscriptByRun,
     nativeTranscriptErrorsByRun,
   ]);
-  useEffect(() => {
-    if (!companyId) return;
-    for (const run of transcriptRuns) {
-      if (!isTerminalRunStatus(run.status) || run.status === "scheduled_retry") continue;
-      if (cachedSettledTranscripts.has(run.id)) continue;
-      const isNative = run.runtimeMode === "native";
-      if (isNative) {
-        if (!rawHydratedNativeRunIds?.has(run.id) || nativeTranscriptErrorsByRun.has(run.id)) continue;
-        const nativeLen = nativeTranscriptByRun.get(run.id)?.length ?? 0;
-        if (nativeLen === 0 && (!rawHydratedLogRunIds?.has(run.id) || logErrorsByRun?.has(run.id))) continue;
-      } else {
-        if (!rawHydratedLogRunIds?.has(run.id) || logErrorsByRun?.has(run.id)) continue;
-      }
-      queryClient.setQueryData<CachedSettledRunTranscript>(settledTranscriptCacheKey(run), {
-        entries: transcriptByRun.get(run.id) ?? [],
-        truncated: Boolean(rawTruncatedRunIds?.has(run.id)),
-      });
-    }
-  }, [
-    companyId,
-    transcriptRuns,
-    cachedSettledTranscripts,
-    rawHydratedNativeRunIds,
-    nativeTranscriptErrorsByRun,
-    nativeTranscriptByRun,
-    rawHydratedLogRunIds,
+  settledLegacyCache.useRecordEffect({
+    transcriptByRun: logTranscriptByRun,
+    hydratedLogRunIds: rawHydratedLogRunIds,
+    truncatedRunIds: rawTruncatedRunIds,
     logErrorsByRun,
-    rawTruncatedRunIds,
-    transcriptByRun,
-    queryClient,
-    settledTranscriptCacheKey,
-  ]);
+  });
 
   const tailOwner = liveRun ?? settlingRun;
   const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;

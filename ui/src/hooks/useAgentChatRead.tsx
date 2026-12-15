@@ -92,19 +92,27 @@ export function AgentChatReadProvider({
         scope.sentAt = Math.max(scope.sentAt, confirmedAt);
         scope.failures = 0;
         setError(false);
-        const touchAt = new Date(Number.isFinite(confirmedAt) ? confirmedAt : Date.now());
+        const confirmedMs = Number.isFinite(confirmedAt) ? confirmedAt : Date.now();
+        let uncoveredNewerReply = false;
+        const patchChatRead = (chat: Issue): Issue => {
+          const latestExternalMs = parseReadTimestamp(chat.lastExternalCommentAt);
+          const nextTouchMs = Math.max(parseReadTimestamp(chat.myLastTouchAt), confirmedMs);
+          const nextTouchAt = new Date(Number.isFinite(nextTouchMs) ? nextTouchMs : confirmedMs);
+          if (Number.isFinite(latestExternalMs) && latestExternalMs > confirmedMs) {
+            uncoveredNewerReply = true;
+            return { ...chat, myLastTouchAt: nextTouchAt };
+          }
+          return { ...chat, isUnreadForMe: false, unreadMessageCount: 0, myLastTouchAt: nextTouchAt };
+        };
         client.setQueryData<Issue[]>(queryKeys.agentChats.list(companyId, userId), (previous) =>
-          previous?.map((chat) =>
-            chat.id === issueId
-              ? { ...chat, isUnreadForMe: false, unreadMessageCount: 0, myLastTouchAt: touchAt }
-              : chat,
-          ),
+          previous?.map((chat) => (chat.id === issueId ? patchChatRead(chat) : chat)),
         );
         client.setQueriesData<Issue | null>({ queryKey: ["agent-chat", companyId, userId] }, (previous) =>
-          previous && previous.id === issueId
-            ? { ...previous, isUnreadForMe: false, unreadMessageCount: 0, myLastTouchAt: touchAt }
-            : previous,
+          previous && previous.id === issueId ? patchChatRead(previous) : previous,
         );
+        if (uncoveredNewerReply) {
+          void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
+        }
       }
     } finally { scope.busy = false; }
   }, [issueId, companyId, userId, client, scope]);

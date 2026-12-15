@@ -17,21 +17,22 @@ export function EmailTaskActivity({
   companyId,
   issueId,
   externalChannelBinding,
-  waitForDetailBinding = false,
+  disabled = false,
 }: {
   companyId: string;
   issueId: string;
   externalChannelBinding?: ExternalChannelBindingSummary | null;
-  waitForDetailBinding?: boolean;
+  disabled?: boolean;
 }) {
   const cache = useQueryClient();
   const threadKey = ["email-thread", companyId, issueId];
-  const eligibleBinding =
-    externalChannelBinding === undefined
-      ? !waitForDetailBinding
-      : externalChannelBinding !== null && externalChannelBinding.provider === "agentmail";
+  const nonEmailChannelBound =
+    externalChannelBinding != null && externalChannelBinding.provider !== "agentmail";
   const queryEnabled =
-    Boolean(companyId && issueId) && !issueId.startsWith("chat:") && eligibleBinding;
+    !disabled &&
+    Boolean(companyId && issueId) &&
+    !issueId.startsWith("chat:") &&
+    !nonEmailChannelBound;
   const thread = useEmailThread(companyId, queryEnabled ? issueId : "");
   const threadView = useQueryView(thread);
   if (!queryEnabled) return null;
