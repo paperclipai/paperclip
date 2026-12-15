@@ -130,6 +130,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
+  #eventPersistenceTail: Promise<void> = Promise.resolve();
+  #pendingEventPersistenceCount = 0;
   /**
    * Text deltas commit in batches. A caller may start the next append before
    * a delta's receipt settles; the receipt settles after its batch commits.
@@ -519,6 +521,44 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     };
   }
 
+  #enqueueEventPersistence(event: PrpEvent, startedAtMs: number, endedAtMs: number): void {
+    const observer = this.#onEventPersistence;
+    if (!observer) return;
+    this.#pendingEventPersistenceCount += 1;
+    const next = this.#eventPersistenceTail.then(async () => {
+      try {
+        await observer(event, startedAtMs, endedAtMs);
+      } catch {
+      } finally {
+        this.#pendingEventPersistenceCount -= 1;
+      }
+    });
+    this.#eventPersistenceTail = next;
+    void next;
+  }
+
+  async flushEventPersistenceObservers(options?: { signal?: AbortSignal }): Promise<void> {
+    if (this.#pendingEventPersistenceCount === 0) return;
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    let removeAbort = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      if (!signal) return;
+      const abort = () => reject(signal.reason ?? new Error("native event persistence observation aborted"));
+      signal.addEventListener("abort", abort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", abort);
+      if (signal.aborted) abort();
+    });
+    void aborted.catch(() => {});
+    try {
+      while (this.#pendingEventPersistenceCount > 0) {
+        await Promise.race([this.#eventPersistenceTail, aborted]);
+      }
+    } finally {
+      removeAbort();
+    }
+  }
+
   async #observePersistedEvent(
     event: PrpEvent,
     persisted: AppendHeartbeatRunEventResult,
@@ -526,7 +566,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     persistenceEndedAt: number,
     committedAtMs: number,
   ): Promise<void> {
-    try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    this.#enqueueEventPersistence(event, persistenceStartedAt, persistenceEndedAt);
     if (persisted.disposition === "committed") {
       recordRunEventCommitted(event.emittedAt, committedAtMs);
       try {
@@ -709,6 +749,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
+    if (this.#pendingEventPersistenceCount > 0) await this.flushEventPersistenceObservers(options);
     value = redactRunnerApiPayloads(this.#identityRedactor.redact(value));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
     // Capture compatibility diagnostics before canonical validation removes
