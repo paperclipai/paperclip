@@ -296,7 +296,8 @@ export const StaleEditor: Story = {
     await userEvent.type(editor, "Keep this unsaved draft. ");
     await userEvent.click(canvas.getByRole("button", { name: "Simulate agent edit" }));
     await userEvent.click(canvas.getByRole("button", { name: "Save changes" }));
-    await expect(await canvas.findByRole("alert")).toHaveTextContent("Your unsaved edits are retained.");
+    const retainedAlert = await canvas.findByText(/Your unsaved edits are retained\./i);
+    await expect(retainedAlert).toHaveAttribute("role", "alert");
     await expect(canvas.getByRole("textbox")).toHaveTextContent("Keep this unsaved draft.");
   },
 };
