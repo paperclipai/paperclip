@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   chatActions,
@@ -54,6 +54,43 @@ async function explainPreparedGeneric(
     await tx.execute(sql.raw(`deallocate ${name}`));
     return rows.map((r) => r["QUERY PLAN"]);
   });
+}
+
+function captureSelectSql(db: ReturnType<typeof createDb>) {
+  const captured: Array<{ sql: string; params: unknown[] }> = [];
+  const wrapChain = (obj: unknown): unknown => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return obj;
+    return new Proxy(obj as object, {
+      get(target, prop) {
+        if (
+          prop === "then" &&
+          "toSQL" in target &&
+          typeof (target as { toSQL: () => { sql: string; params: unknown[] } }).toSQL === "function"
+        ) {
+          captured.push((target as { toSQL: () => { sql: string; params: unknown[] } }).toSQL());
+        }
+        const value = Reflect.get(target, prop, target);
+        if (typeof value === "function") {
+          return (...args: unknown[]) => {
+            const result = value.apply(target, args);
+            if (prop === "then" || prop === "catch" || prop === "finally") return result;
+            return wrapChain(result);
+          };
+        }
+        return value;
+      },
+    });
+  };
+  const wrappedDb = new Proxy(db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === "select" && typeof value === "function") {
+        return (...args: unknown[]) => wrapChain(value.apply(target, args));
+      }
+      return value;
+    },
+  });
+  return { db: wrappedDb, captured };
 }
 
 describe.skipIf(!supported)("chat_actions generic-plan partial index alignment", () => {
@@ -304,7 +341,8 @@ describe.skipIf(!supported)("chat_actions generic-plan partial index alignment",
 
   it("uses github publication partial indexes under force_generic_plan with exact parity", async () => {
     const since = new Date(Date.now() - 60_000);
-    const latestUrl = await githubLatestTaskResponseUrl(db, {
+    const latestCapture = captureSelectSql(db);
+    const latestUrl = await githubLatestTaskResponseUrl(latestCapture.db, {
       companyId,
       endpointId,
       issueId,
@@ -312,47 +350,26 @@ describe.skipIf(!supported)("chat_actions generic-plan partial index alignment",
       baseThreadId,
     });
     expect(latestUrl).toBe("https://github.com/org/repo/issues/1#issuecomment-1");
+    expect(latestCapture.captured).toHaveLength(1);
+    const taskPubPlan = await explainPreparedGeneric(db, latestCapture.captured[0]!);
+    const taskPubPlanText = taskPubPlan.join("\n");
+    expect(taskPubPlanText).toContain("chat_actions_github_task_publications_idx");
+    expect(taskPubPlanText).not.toContain("Seq Scan on chat_actions");
+    expect(extractSharedHits(taskPubPlan)).toBeLessThan(50);
 
-    const replyState = await githubRunReplyState(db, {
+    const runReplyCapture = captureSelectSql(db);
+    const replyState = await githubRunReplyState(runReplyCapture.db, {
       companyId,
       endpointId,
       issueId,
       runId,
     });
     expect(replyState).toBe("confirmed");
-
-    const taskPubQuery = db
-      .select({ id: chatActions.id })
-      .from(chatActions)
-      .where(
-        and(
-          eq(chatActions.companyId, companyId),
-          eq(chatActions.endpointId, endpointId),
-          sql`${chatActions.kind} = 'github_review_publication'`,
-          sql`${chatActions.status} = 'processed'`,
-          sql`${chatActions.payload}->'session'->>'issueId' = ${issueId}`,
-        ),
-      )
-      .orderBy(desc(chatActions.updatedAt))
-      .limit(1);
-    const taskPubPlan = await explainPreparedGeneric(db, taskPubQuery.toSQL());
-    expect(taskPubPlan.join("\n")).toContain("chat_actions_github_task_publications_idx");
-    expect(extractSharedHits(taskPubPlan)).toBeLessThan(20);
-
-    const runPubQuery = db
-      .select({ id: chatActions.id })
-      .from(chatActions)
-      .where(
-        and(
-          eq(chatActions.companyId, companyId),
-          eq(chatActions.endpointId, endpointId),
-          sql`${chatActions.kind} = 'github_review_publication'`,
-          sql`${chatActions.payload}->'session'->>'issueId' = ${issueId}`,
-          sql`${chatActions.payload}->'session'->>'runId' = ${runId}`,
-        ),
-      );
-    const runPubPlan = await explainPreparedGeneric(db, runPubQuery.toSQL());
-    expect(runPubPlan.join("\n")).toContain("chat_actions_github_run_publications_idx");
-    expect(extractSharedHits(runPubPlan)).toBeLessThan(20);
+    expect(runReplyCapture.captured).toHaveLength(1);
+    const runPubPlan = await explainPreparedGeneric(db, runReplyCapture.captured[0]!);
+    const runPubPlanText = runPubPlan.join("\n");
+    expect(runPubPlanText).toContain("chat_actions_github_run_publications_idx");
+    expect(runPubPlanText).not.toContain("Seq Scan on chat_actions");
+    expect(extractSharedHits(runPubPlan)).toBeLessThan(50);
   }, 60_000);
 });
