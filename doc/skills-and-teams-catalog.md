@@ -18,6 +18,10 @@ Recorded storage outages keep their storage failure identity during skill
 preparation and use the existing bounded storage retry policy.
 Unknown configuration failures direct the operator to run details. Secret-binding
 failures name the affected setting and its scope when those fields are available.
+Personal-secret repairs follow the binding's error code: the responsible user
+supplies a missing or inactive value under Secrets → My secrets, a task without
+a responsible user needs one, and definition or declaration failures retain
+their own repair guidance.
 
 The [conversion and qualification guide](skill-ephemeral-web-servers.md) documents
 bounded eligibility/verification commands and the one-time writer maintenance

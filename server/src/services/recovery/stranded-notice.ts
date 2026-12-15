@@ -190,12 +190,51 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_config_invalid",
 ]);
 
+const PERSONAL_SECRET_REPAIRS = {
+  value: {
+    explanation: "The responsible user has not supplied an active personal secret value",
+    action: "The responsible user must add or update their values under Secrets → My secrets",
+  },
+  responsibleUser: {
+    explanation: "No responsible user is set for these personal secret settings",
+    action: "Set the task's responsible user so Paperclip can resolve their personal secrets",
+  },
+  definition: {
+    explanation: "The personal-secret definition is unavailable",
+    action: "Restore or activate the personal-secret definition in Secrets",
+  },
+  declaration: {
+    explanation: "The personal-secret binding is not declared",
+    action: "Repair the personal-secret declaration in the listed settings",
+  },
+  unknown: {
+    explanation: "Personal secrets could not be resolved",
+    action: "Check the run details and repair the personal-secret setup",
+  },
+};
+
+function personalSecretRepairKind(errorCode: unknown): keyof typeof PERSONAL_SECRET_REPAIRS {
+  switch (errorCode) {
+    case "user_secret_missing": case "secret_inactive": return "value";
+    case "responsible_user_missing": return "responsibleUser";
+    case "user_secret_definition_missing": case "user_secret_definition_inactive": return "definition";
+    case "binding_missing": return "declaration";
+    default: return "unknown";
+  }
+}
+
+function describeSecretSettings(settings: Set<string>): string {
+  const names = [...settings].slice(0, 5).join(", ");
+  return names + (settings.size > 5 ? ` and ${settings.size - 5} more` : "");
+}
+
 export function describeUnavailableCompanySecret(configuration: unknown) {
   if (!configuration || typeof configuration !== "object" ||
       !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
       !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
 
   const settings = new Set<string>();
+  const personalSettings = new Map<keyof typeof PERSONAL_SECRET_REPAIRS, Set<string>>();
   let hasAdapterSetting = false;
   let hasOtherMissingBindings = false;
   for (const binding of configuration.missingBindings) {
@@ -210,18 +249,36 @@ export function describeUnavailableCompanySecret(configuration: unknown) {
       continue;
     }
     const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    const setting = `${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`;
+    if (binding.bindingType === "user_secret_ref") {
+      const kind = personalSecretRepairKind(binding.errorCode);
+      const group = personalSettings.get(kind) ?? new Set<string>();
+      group.add(setting);
+      personalSettings.set(kind, group);
+      continue;
+    }
     hasAdapterSetting ||= adapterSetting;
-    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
+    settings.add(setting);
   }
-  if (!settings.size) return null;
-  const names = [...settings].slice(0, 5).join(", ");
-  const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
-  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  if (!settings.size && !personalSettings.size) return null;
+  const explanations: string[] = [];
+  const actions: string[] = [];
+  if (settings.size) {
+    const names = describeSecretSettings(settings);
+    const setting = hasAdapterSetting ? "setting" : "environment variable";
+    explanations.push(`These settings reference an unavailable secret: ${names}.`);
+    actions.push(`Remove the affected ${setting} or replace its secret in the listed settings for ${names}.`);
+  }
+  for (const [kind, group] of personalSettings) {
+    const names = describeSecretSettings(group), repair = PERSONAL_SECRET_REPAIRS[kind];
+    explanations.push(`${repair.explanation}: ${names}.`);
+    actions.push(`${repair.action} for ${names}.`);
+  }
   const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
   const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
   return {
-    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.${otherMissing}`,
-    nextAction: `Remove the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
+    body: `The agent could not start. ${explanations.join(" ")}${otherMissing}`,
+    nextAction: `${actions.join(" ")}${otherRepairs} Then press Retry.`,
   };
 }
 

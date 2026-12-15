@@ -842,7 +842,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   it.each([
     { reason: "skill_unavailable", skillKey: "github/example/revision/prepare-project-pr" },
     { reason: "future_configuration_reason" },
-    { reason: "secret_binding_missing", missingBindings: [{ bindingType: "user_secret_ref", consumerType: "agent", envKey: "REPORTING_API_KEY", configPath: "env.REPORTING_API_KEY" }] },
+    { reason: "secret_binding_missing", missingBindings: [{ bindingType: "user_secret_ref", consumerType: "agent", envKey: "REPORTING_API_KEY", configPath: "env.REPORTING_API_KEY", errorCode: "user_secret_missing" }] },
   ])("keeps configuration recovery guidance aligned with the notice: $reason", async configurationIncomplete => {
     const { coderId, sourceIssue } = await seedCompany();
     const latestRun = { ...makeUnresolvedBaseRefRun(coderId, sourceIssue.id)("unused", "unused"),
@@ -853,7 +853,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
     expect(action.nextAction).toBe(buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).nextAction);
     if (configurationIncomplete.reason !== "secret_binding_missing") expect(action.nextAction).not.toMatch(/secret/i);
-    else expect(action.nextAction).toMatch(/replace/i);
+    else expect(action.nextAction).toMatch(/My secrets/);
     const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
     expect(notice.body).toBe(buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).body);
   });

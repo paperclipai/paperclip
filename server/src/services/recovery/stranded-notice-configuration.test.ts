@@ -30,13 +30,48 @@ describe("configuration recovery notices", () => {
     },
   );
 
-  it.each(["secret_ref", "user_secret_ref"])("names the setting for an unavailable %s", bindingType => {
+  it("names the setting for an unavailable company secret", () => {
     const notice = buildConfigurationIncompleteRecoveryNoticeSeed({ reason: "secret_binding_missing", missingBindings: [{
-      bindingType, consumerType: "project", configPath: "env.REPORTING_API_KEY", envKey: "REPORTING_API_KEY",
+      bindingType: "secret_ref", consumerType: "project", configPath: "env.REPORTING_API_KEY", envKey: "REPORTING_API_KEY",
       secretId: "private-secret-identity", secretName: "private-secret-name",
     }] });
     expect(notice.body).toContain("REPORTING_API_KEY (project environment variables)");
     expect(notice.nextAction).toMatch(/replace/i);
     expect(JSON.stringify(notice)).not.toMatch(/private-secret/);
+  });
+
+  it.each([
+    { errorCode: "user_secret_missing", explanation: /responsible user.*value/i, repair: /Secrets → My secrets/ },
+    { errorCode: "secret_inactive", explanation: /responsible user.*value/i, repair: /Secrets → My secrets/ },
+    { errorCode: "responsible_user_missing", explanation: /no responsible user/i, repair: /set the task's responsible user/i },
+    { errorCode: "user_secret_definition_missing", explanation: /definition.*unavailable/i, repair: /restore or activate.*definition/i },
+    { errorCode: "user_secret_definition_inactive", explanation: /definition.*unavailable/i, repair: /restore or activate.*definition/i },
+    { errorCode: "binding_missing", explanation: /not declared/i, repair: /repair.*declaration/i },
+    { errorCode: undefined, explanation: /could not be resolved/i, repair: /run details/i },
+    { errorCode: "unknown_private_error", explanation: /could not be resolved/i, repair: /run details/i },
+  ])("gives the matching personal-secret repair for $errorCode", ({ errorCode, explanation, repair }) => {
+    const notice = buildConfigurationIncompleteRecoveryNoticeSeed({ reason: "secret_binding_missing", missingBindings: [{
+      bindingType: "user_secret_ref", consumerType: "project", configPath: "env.REPORTING_API_KEY", envKey: "REPORTING_API_KEY",
+      errorCode, secretId: "private-secret-identity", userSecretDefinitionKey: "private-definition-key",
+      responsibleUserId: "private-user-identity",
+    }] });
+    expect(notice.body).toContain("REPORTING_API_KEY (project environment variables)");
+    expect(notice.body).toMatch(explanation);
+    expect(notice.nextAction).toMatch(repair);
+    expect(notice.nextAction).not.toMatch(/remove|replace/i);
+    expect(JSON.stringify(notice)).not.toMatch(/private-secret|private-definition|private-user|unknown_private_error/);
+  });
+
+  it("keeps company-secret repairs separate from personal-value and responsible-user repairs", () => {
+    const notice = buildConfigurationIncompleteRecoveryNoticeSeed({ reason: "secret_binding_missing", missingBindings: [
+      { bindingType: "secret_ref", consumerType: "agent", envKey: "COMPANY_TOKEN", configPath: "env.COMPANY_TOKEN" },
+      { bindingType: "user_secret_ref", consumerType: "project", envKey: "PERSONAL_TOKEN", configPath: "env.PERSONAL_TOKEN", errorCode: "user_secret_missing" },
+      { bindingType: "user_secret_ref", consumerType: "routine", envKey: "OWNER_TOKEN", configPath: "env.OWNER_TOKEN", errorCode: "responsible_user_missing" },
+    ] });
+    const replacement = notice.nextAction.split(". ").filter(sentence => /remove|replace/i.test(sentence)).join(". ");
+    expect(replacement).toContain("COMPANY_TOKEN");
+    expect(replacement).not.toMatch(/PERSONAL_TOKEN|OWNER_TOKEN/);
+    expect(notice.nextAction).toMatch(/My secrets.*PERSONAL_TOKEN/);
+    expect(notice.nextAction).toMatch(/responsible user.*OWNER_TOKEN/);
   });
 });
