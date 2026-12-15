@@ -222,12 +222,15 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
               aria-label="Wake hold minutes"
               className="w-20 rounded-md border border-border bg-background px-2 py-1 text-sm"
               onBlur={(event) => {
-                const next = Number(event.currentTarget.value);
+                const input = event.currentTarget;
+                const next = Number(input.value);
                 if (!Number.isInteger(next) || next < 1 || next > MAX_WAKE_HOLD_MINUTES || next === wakeHoldMinutes) {
-                  event.currentTarget.value = String(wakeHoldMinutes);
+                  input.value = String(wakeHoldMinutes);
                   return;
                 }
-                updateGeneralMutation.mutate({ wakeHoldMinutes: next });
+                updateGeneralMutation.mutate({ wakeHoldMinutes: next }, {
+                  onError: () => { input.value = String(wakeHoldMinutes); },
+                });
               }}
             />
           </label>

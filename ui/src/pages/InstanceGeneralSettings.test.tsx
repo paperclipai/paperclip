@@ -125,6 +125,15 @@ describe("InstanceGeneralSettings wake hold", () => {
     expect(updateGeneralMock).toHaveBeenCalledWith({ wakeHoldMinutes: 15 });
   });
 
+  it("puts the saved hold time back when the save fails", async () => {
+    await render({ wakeHoldMinutes: 5 });
+    updateGeneralMock.mockRejectedValueOnce(new Error("Save failed"));
+    await blurWith("15");
+    expect(updateGeneralMock).toHaveBeenCalledWith({ wakeHoldMinutes: 15 });
+    expect(container.textContent).toContain("Save failed");
+    expect(minutes().value).toBe("5");
+  });
+
   it.each([["0"], ["61"], ["2.5"], ["abc"], ["5"]])("does not save %s and puts the saved value back", async (value) => {
     await render({ wakeHoldMinutes: 5 });
     await blurWith(value);

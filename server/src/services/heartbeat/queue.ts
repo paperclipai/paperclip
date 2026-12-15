@@ -4827,6 +4827,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
+          const wakeHoldKind = isConversation(issue) || wakeHoldOffByEnv() ? null : classifyWakeHold({
+            source, triggerDetail, reason, issueId: issue.id, manualUserWake: opts.manualUserWake,
+            hasExactReceipt: Boolean(executionWaitRequestId || receiptRequest || opts.taskRetryRequestId
+              || opts.queuedCommentInterruptId || opts.queuedCommentRequestId),
+          });
+          const holdUntil = wakeHoldKind && instanceSettings.getGeneral
+            ? wakeHoldUntil(wakeHoldKind, await instanceSettings.getGeneral()) : null;
+
           if (activeExecutionRun) {
             // The resolved action is already a durable retry outbox. Do not merge
             // its fresh-session contract into unrelated work or create a second
@@ -4934,7 +4942,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               wakeCommentId,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
-              contextSnapshot: enrichedContextSnapshot,
+              contextSnapshot: holdUntil ? enrichedContextSnapshot
+                : { ...enrichedContextSnapshot, [WAKE_HOLD_CONTEXT_KEY]: null },
               source,
               triggerDetail,
               payload,
@@ -5141,15 +5150,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
-          const wakeHoldKind = isConversation(issue) || wakeHoldOffByEnv() ? null : classifyWakeHold({
-            source, triggerDetail, reason, issueId: issue.id, manualUserWake: opts.manualUserWake,
-            hasExactReceipt: Boolean(executionWaitRequestId || receiptRequest || opts.taskRetryRequestId
-              || opts.queuedCommentInterruptId || opts.queuedCommentRequestId),
-          });
-          if (wakeHoldKind && instanceSettings.getGeneral) {
-            const holdUntil = wakeHoldUntil(wakeHoldKind, await instanceSettings.getGeneral());
-            if (holdUntil) enrichedContextSnapshot[WAKE_HOLD_CONTEXT_KEY] = holdUntil.toISOString();
-          }
+          if (holdUntil) enrichedContextSnapshot[WAKE_HOLD_CONTEXT_KEY] = holdUntil.toISOString();
 
           const freshRecovery = await busyRecovery.checkFreshAdmission();
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
