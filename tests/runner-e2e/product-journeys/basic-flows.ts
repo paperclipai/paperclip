@@ -4,7 +4,7 @@ import { createTaskThroughUi } from "../user-actions.js";
 import { questionEvidencePasses } from "./basic-evidence.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
-export async function taskCreate(context: JourneyContext, session: TargetSession, campaignId: string, evidence: JourneyEvidence) {
+export async function taskCreate(context: JourneyContext, session: Pick<TargetSession, "own">, campaignId: string, evidence: JourneyEvidence) {
   const title = `Journey QA create ${campaignId}`;
   const prompt = "Keep this task for me to review. No agent work is required.";
   const created = await createTaskThroughUi({ page: context.page, origin: context.api.origin, issuePrefix: context.company.issuePrefix,
@@ -19,12 +19,9 @@ export async function taskCreate(context: JourneyContext, session: TargetSession
   await page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues`, { waitUntil: "domcontentloaded" });
   await page.getByRole("link").filter({ hasText: title }).first().click();
   try {
-    // The visible task is the readback signal. An unrelated asset can keep
-    // the page's load event pending after the task has rendered.
     await page.reload({ waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: title, exact: true })).toBeVisible();
   } catch {
-    // Browser exceptions may contain private page data.
     throw new JourneyError("failed", "created_task_reload_failed");
   }
   const saved = await context.api.get(route);
