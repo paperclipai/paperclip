@@ -718,6 +718,118 @@ describe("release candidate admission", () => {
     assert.equal(await readSourceVerification(sha, f.api), undefined);
   });
 
+  test("a deferred completion racing transitioning jobs re-reads jobs instead of becoming a source failure", async () => {
+    const f = fixture();
+    const completed = f.runs[f.file][0];
+    f.runs[f.file] = [{ ...completed, status: "in_progress", conclusion: null }];
+    f.current[completed.id] = completed;
+    const settledJobs = [
+      job(completed, sourceAdmissionJob, "success"),
+      job(completed, "Runner chaos evals (not a publication gate)", "skipped"),
+      job(completed, sourceVerificationJob, "skipped"),
+      job(completed, "verify", "skipped"),
+    ];
+    let jobCalls = 0;
+    const api = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        jobCalls += 1;
+        return {
+          jobs: jobCalls === 1
+            ? [
+                settledJobs[0],
+                settledJobs[1],
+                settledJobs[2],
+                { ...settledJobs[3], status: "queued", conclusion: null },
+              ]
+            : settledJobs,
+        };
+      }
+      return f.api(path);
+    };
+    await assert.rejects(readSourceVerification(sha, api, { failFast: true }), SourceVerificationDeferred);
+    assert.equal(jobCalls, 2);
+
+    // If GitHub's jobs endpoint is still transitioning even on the re-read,
+    // wait for the next poll rather than cancelling the image build.
+    const apiStillTransitioning = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        return {
+          jobs: [
+            settledJobs[0],
+            settledJobs[1],
+            settledJobs[2],
+            { ...settledJobs[3], status: "queued", conclusion: null },
+          ],
+        };
+      }
+      return f.api(path);
+    };
+    assert.equal(await readSourceVerification(sha, apiStillTransitioning, { failFast: true }), undefined);
+
+    // A genuinely skipped source proof after verify ran still fails closed.
+    const apiVerifyRanProofSkipped = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        return {
+          jobs: [
+            settledJobs[0],
+            settledJobs[1],
+            settledJobs[2],
+            { ...settledJobs[3], conclusion: "success" },
+          ],
+        };
+      }
+      return f.api(path);
+    };
+    await assert.rejects(
+      readSourceVerification(sha, apiVerifyRanProofSkipped, { failFast: true }),
+      /did not pass/,
+    );
+
+    // If the run is already completed/success while the first jobs snapshot
+    // lagged with an unsettled proof job, re-reading jobs accepts the proof
+    // only after re-confirming the run attempt has not changed.
+    for (const attemptBumped of [false, true]) {
+      f.runs[f.file] = [completed];
+      let refreshJobCalls = 0;
+      let runReads = 0;
+      const apiRefreshedProof = async path => {
+        if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+          refreshJobCalls += 1;
+          return {
+            jobs: refreshJobCalls === 1
+              ? [
+                  settledJobs[0],
+                  settledJobs[1],
+                  { ...settledJobs[2], status: "in_progress", conclusion: null },
+                  { ...settledJobs[3], conclusion: "success" },
+                ]
+              : [
+                  settledJobs[0],
+                  settledJobs[1],
+                  { ...settledJobs[2], status: "completed", conclusion: "success" },
+                  { ...settledJobs[3], conclusion: "success" },
+                ],
+          };
+        }
+        if (path.endsWith(`/runs/${completed.id}`)) {
+          runReads += 1;
+          return runReads >= 2 && attemptBumped
+            ? { ...completed, run_attempt: 2 }
+            : completed;
+        }
+        return f.api(path);
+      };
+      const result = await readSourceVerification(sha, apiRefreshedProof, { failFast: true });
+      if (attemptBumped) {
+        assert.equal(result, undefined);
+      } else {
+        assert.deepEqual(result, { sha, runId: completed.id, attempt: 1, jobId: settledJobs[2].id });
+      }
+      assert.equal(refreshJobCalls, 2);
+      assert.equal(runReads, 2);
+    }
+  });
+
   test("a competing consumer's accepted retry does not fail the losing consumer", async () => {
     const f = fixture();
     f.rerun = async () => {

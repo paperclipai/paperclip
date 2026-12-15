@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { openPersonalInbox } from "./product-journeys/inbox-triage-flow.js";
 import { newProjectButton } from "./product-journeys/project-context-flow.js";
 import { storyArtifactDownloadLink } from "./story-artifact.js";
 import { taskProperties } from "./product-journeys/task-properties.js";
@@ -6,6 +7,26 @@ import { showPropertyRow } from "./product-journeys/task-panel.js";
 import type { JourneyContext, JourneyEvidence, TargetSession } from "./product-journeys/types.js";
 
 const id = "11111111-2222-4333-8444-555555555555";
+
+test("Mine waits for tasks when the inbox loads after the default assertion timeout", async ({ page }) => {
+  test.setTimeout(20_000);
+  const origin = "https://inbox-controls.test";
+  await page.route(`${origin}/QA/inbox/mine`, route => route.fulfill({
+    contentType: "text/html; charset=utf-8",
+    body: `<main id="main-content">
+      <input type="search" placeholder="Search tasks…" value="saved search">
+      <div role="status" aria-label="Loading tasks">Loading</div>
+      <script>setTimeout(() => {
+        document.querySelector('[role=status]').replaceWith(Object.assign(document.createElement('div'), {
+          innerHTML: '<div data-inbox-item>Resurfaced task</div>'
+        }));
+      }, 6000);</script>
+    </main>`,
+  }));
+  const context = { page, api: { origin }, company: { issuePrefix: "QA" } } as JourneyContext;
+  await openPersonalInbox(context, "mine");
+  await expect(page.getByText("Resurfaced task")).toBeVisible();
+});
 
 test("property reads select Properties from an open panel and exclude inactive duplicate rows", async ({ page }) => {
   const row = (value: string) => `<div data-property-row><span data-property-label="Project">Project</span><span data-property-value>${value}</span></div>`;
