@@ -94,6 +94,20 @@ export function issueWaitingOf(
 }
 
 /**
+ * Whether a task from {@link collectLiveIssueIds} has a live run that has
+ * actually started. Only started work may animate: a task whose runs are all
+ * still queued is waiting, not working, and its glyph must stay still while
+ * the Waiting chip reports the line (never imply progress that has not
+ * occurred — see `rules/product-harness-responsibility.mdc`).
+ */
+export function hasStartedLiveRun(
+  liveIssueIds: ReadonlySet<string> | null | undefined,
+  issueId: string,
+): boolean {
+  return liveIssueIds?.has(issueId) === true && !issueWaitingOf(liveIssueIds, issueId);
+}
+
+/**
  * Minimal tree node shape needed to roll live descendants up to their ancestors.
  * Both list and inbox issue objects satisfy this.
  */

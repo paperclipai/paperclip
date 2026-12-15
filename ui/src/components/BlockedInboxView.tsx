@@ -10,6 +10,7 @@ import { cn } from "../lib/utils";
 import { applyIssueFilters, type IssueFilterState, type IssueFilterWorkspaceContext } from "../lib/issue-filters";
 import { useIssueUpdatedFilterNow } from "../hooks/useIssueUpdatedFilterNow";
 import { resolveInboxIssueBlockerAttention } from "../lib/inbox-live-descendants";
+import { hasStartedLiveRun } from "../lib/liveIssueIds";
 import {
   blockedRowMatchesSearch,
   buildBlockedInboxRows,
@@ -384,7 +385,7 @@ function BlockedInboxRow({
       showDivider={presentation === "legacy"}
       statusSlot={presentation === "task"
         ? showStatusColumn
-          ? <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} live={liveIssueIds.has(row.issue.id)} />
+          ? <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} live={hasStartedLiveRun(liveIssueIds, row.issue.id)} />
           : <span className="inline-flex size-4" aria-hidden="true" />
         : undefined}
       showIdentifier={presentation === "task" ? showIdentifierColumn : undefined}
@@ -392,14 +393,14 @@ function BlockedInboxRow({
         <BlockedRowDesktopMeta
           row={row}
           blockerAttention={blockerAttention}
-          live={liveIssueIds.has(row.issue.id)}
+          live={hasStartedLiveRun(liveIssueIds, row.issue.id)}
           showStatusColumn={showStatusColumn}
           showIdentifierColumn={showIdentifierColumn}
         />
       ) : undefined}
       mobileLeading={
         <span className="flex shrink-0 items-center gap-1.5 pt-px">
-          <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} live={liveIssueIds.has(row.issue.id)} />
+          <StatusIcon {...taskStatusIconProps(row.issue)} blockerAttention={blockerAttention} live={hasStartedLiveRun(liveIssueIds, row.issue.id)} />
         </span>
       }
       titleSuffix={
