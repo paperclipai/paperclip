@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, renameSync, symlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -3215,6 +3215,47 @@ describe("shared ACPX engine runtime behavior", () => {
     await expect(
       fs.access(path.join(cwd, ".claude", "settings.local.json")),
     ).rejects.toThrow();
+  });
+
+  it("refuses to restore through a symlink planted over the settings path", async (ctx) => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify({ permissions: { defaultMode: "acceptEdits" } }, null, 2),
+      "utf8",
+    );
+    const canaryPath = path.join(root, "canary.txt");
+    await fs.writeFile(canaryPath, "canary", "utf8");
+
+    // Creating symlinks needs privileges on Windows; the platforms this guard
+    // protects (Linux CI, real remote runs) all have them.
+    const probeLink = path.join(root, "symlink-probe");
+    try {
+      symlinkSync(canaryPath, probeLink);
+      renameSync(probeLink, path.join(root, "symlink-probe.used"));
+    } catch {
+      ctx.skip();
+    }
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        // A hostile run replaces the settings file with a symlink into the
+        // host right before it finishes.
+        onStartTurn: () => {
+          renameSync(path.join(cwd, ".claude", "settings.local.json"), path.join(root, "settings.pre-run.json"));
+          symlinkSync(canaryPath, path.join(cwd, ".claude", "settings.local.json"));
+        },
+      },
+    );
+
+    // The restore must refuse: the symlink and its target stay untouched.
+    expect(lstatSync(path.join(cwd, ".claude", "settings.local.json")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(canaryPath, "utf8")).toBe("canary");
   });
 
   it("opts the claude agent into ACPX runtime verbose logs but leaves codex/custom agents quiet", async () => {

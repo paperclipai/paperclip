@@ -1765,6 +1765,20 @@ async function restorePaperclipClaudeSettings(
 ): Promise<void> {
   if (!result?.wrote) return;
   try {
+    // A malicious remote run can sync a symlink back over the settings file
+    // or its .claude directory; restoring through it would write or delete a
+    // host path outside the workspace. Refuse those and say so.
+    const [fileStat, dirStat] = await Promise.all([
+      fs.lstat(result.filePath).catch(() => null),
+      fs.lstat(path.dirname(result.filePath)).catch(() => null),
+    ]);
+    if (fileStat?.isSymbolicLink() || dirStat?.isSymbolicLink()) {
+      await onLog?.(
+        "stderr",
+        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the path is now a symlink.\n`,
+      ).catch(() => {});
+      return;
+    }
     if (result.previousContents === null) {
       await fs.rm(result.filePath, { force: true });
     } else {
@@ -1885,6 +1899,10 @@ async function disposeFreshStagedRuntime(input: {
 async function buildRuntime(input: {
   ctx: AdapterExecutionContext;
   onWorkspaceReuse?: (reused: boolean, compatible: boolean) => Promise<void>;
+  // Called the moment the merged Claude settings are written, so the caller
+  // holds the restore snapshot even if a later bring-up stage fails
+  // (#25093 review).
+  onClaudeSettingsPrepared?: (settings: PaperclipClaudeSettingsResult) => void;
   engine: AcpxEngineSettings;
   deps: AcpxEngineExecutorOptions;
   // The run resource ledger. `executeAcpxEngine` creates the one ledger for the
@@ -2233,6 +2251,7 @@ async function buildRuntime(input: {
       companyId: agent.companyId,
       persist: !sshWorkspaceInPlace,
     });
+    input.onClaudeSettingsPrepared?.(paperclipClaudeSettings);
     if (!sshWorkspaceInPlace) skillCommandNotes.push(
       `Wrote Paperclip-managed Claude settings to ${paperclipClaudeSettings.filePath} (defaultMode=${paperclipClaudeSettings.defaultMode}${
         paperclipClaudeSettings.overrodeDontAsk ? "; overrode user dontAsk" : ""
@@ -4621,6 +4640,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               }),
               engine,
               deps,
+              // Hand the restore snapshot over the moment it exists, not only
+              // when the whole bring-up returns: a later stage's failure must
+              // still leave the workspace's settings restored (#25093 review).
+              onClaudeSettingsPrepared: (settings) => {
+                claudeSettingsToRestore = settings;
+              },
               ledger: runResourceLedger,
               stagedIdleMs: warmIdleMs,
               spanParent,
