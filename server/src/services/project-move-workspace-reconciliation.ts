@@ -13,7 +13,7 @@ import {
   gateProjectExecutionWorkspacePolicy,
   parseProjectExecutionWorkspacePolicy,
 } from "./execution-workspace-policy.js";
-import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { hasRunningHeartbeatRunForIssue } from "./heartbeat-run-issue-lookup.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -96,7 +96,7 @@ export async function isProjectDerivedWorkspaceBindingStale(
     if (readExecutionWorkspaceMode(task.executionWorkspaceSettings) === "agent_default") {
       return false;
     }
-    const nextDefaultWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+    const nextDefaultWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
       companyId: input.companyId,
       projectId: task.projectId,
     });
@@ -149,7 +149,7 @@ export async function deriveProjectDefaultWorkspaceBinding(
       : (defaultIssueExecutionWorkspaceSettingsForProject(
           gateProjectExecutionWorkspacePolicy(projectPolicy, input.isolatedWorkspacesEnabled),
         ) as Record<string, unknown> | null);
-  const projectWorkspaceId = await resolveProjectDefaultWorkspaceId(tx, {
+  const projectWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
     companyId: input.companyId,
     projectId: input.projectId,
     policy: projectPolicy,
