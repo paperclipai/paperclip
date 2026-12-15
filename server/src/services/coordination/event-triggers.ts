@@ -705,7 +705,7 @@ export function coordinationDeadlinesService(
               newlySatisfiedByCompany.push(freshRr.id);
             }
             const depRes = await reconcileDependentsForEntityInTx({
-              tx, companyId: freshRr.companyId, recordRequirementId: freshRr.id, now,
+              tx, companyId: freshRr.companyId, recordRequirementId: freshRr.id, now, onNonConvergentCycle: "mark_unmet",
             });
             newlySatisfiedByCompany.push(...depRes.newlySatisfiedRecordRequirementIds);
           }

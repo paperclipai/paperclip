@@ -530,6 +530,10 @@ export function defaultRequirementScopeFinalized(
 export function assertAgentCannotWeakenProtectedRequirement(
   existing: RequirementRow,
   patch: {
+    title?: string;
+    description?: string | null;
+    ownerResponsibilityId?: string | null;
+    ownerDatabaseId?: string | null;
     kind?: string;
     strength?: string;
     blocksWhenCel?: string | null;
@@ -546,6 +550,12 @@ export function assertAgentCannotWeakenProtectedRequirement(
 
   const weakens =
     patch.archived === true ||
+    (patch.title !== undefined && patch.title !== existing.title) ||
+    (patch.description !== undefined && (patch.description ?? null) !== (existing.description ?? null)) ||
+    (patch.ownerResponsibilityId !== undefined &&
+      (patch.ownerResponsibilityId ?? null) !== (existing.ownerResponsibilityId ?? null)) ||
+    (patch.ownerDatabaseId !== undefined &&
+      (patch.ownerDatabaseId ?? null) !== (existing.ownerDatabaseId ?? null)) ||
     (patch.kind !== undefined && patch.kind !== existing.kind) ||
     (patch.strength !== undefined && patch.strength !== existing.strength) ||
     (patch.blocksWhenCel !== undefined &&
@@ -557,7 +567,7 @@ export function assertAgentCannotWeakenProtectedRequirement(
 
   if (weakens) {
     throw forbidden(
-      "Only a human user can archive, weaken, or alter the enforced gate or reviewer of an existing required or human-reviewed requirement",
+      "Only a human user can archive, weaken, or alter the enforced gate, guidance, or reviewer of an existing required or human-reviewed requirement",
       { code: "human_gate_invariant" },
     );
   }

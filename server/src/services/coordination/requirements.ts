@@ -635,6 +635,10 @@ export async function upsertRequirement(
       assertAgentCannotWeakenProtectedRequirement(
         existing,
         {
+          title: input.title,
+          ...(input.description !== undefined ? { description: input.description } : {}),
+          ...(input.ownerResponsibilityId !== undefined ? { ownerResponsibilityId: input.ownerResponsibilityId } : {}),
+          ...(ownerDatabaseId !== null ? { ownerDatabaseId } : {}),
           kind: input.kind,
           strength: input.strength,
           blocksWhenCel: input.blocksWhenCel,

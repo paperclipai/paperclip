@@ -774,6 +774,7 @@ export async function reconcileDependentsForEntityInTx(params: {
         return `${r.cachedOutcome}:${(r.resolvedAt ?? r.lastReviewedAt)?.getTime() ?? ""}`;
       }).join("|");
     const seenSccStates = new Set<string>([snapshotSccState()]);
+    const observedFutureEvalAtById = new Map<string, Date>();
     batchCtx.activeSccIds = new Set(scc);
     let settled = false;
     try {
@@ -797,6 +798,10 @@ export async function reconcileDependentsForEntityInTx(params: {
           if (evaluated.deferred) {
             deferredInPass = true;
             break;
+          }
+          if (evaluated.nextEvalAt && evaluated.nextEvalAt.getTime() > now.getTime()) {
+            const prev = observedFutureEvalAtById.get(id);
+            if (!prev || evaluated.nextEvalAt.getTime() < prev.getTime()) observedFutureEvalAtById.set(id, evaluated.nextEvalAt);
           }
           finalOutcomeById.set(id, evaluated.outcome);
           const prevMs = (pair.rr.resolvedAt ?? pair.rr.lastReviewedAt)?.getTime() ?? null;
@@ -824,18 +829,20 @@ export async function reconcileDependentsForEntityInTx(params: {
     }
     if (!settled) {
       if (params.onNonConvergentCycle === "mark_unmet") {
-        for (const id of scc) finalOutcomeById.set(id, "unmet");
-        await tx
-          .update(recordRequirements)
-          .set({
-            cachedOutcome: "unmet",
-            cachedReason: "Requirement dependency cycle failed to converge.",
-            cachedProgressLabel: null,
-            resolvedAt: null,
-            nextEvalAt: null,
-            updatedAt: now,
-          })
-          .where(and(eq(recordRequirements.companyId, companyId), inArray(recordRequirements.id, scc), isNull(recordRequirements.overrideOutcome)));
+        let anyKeptDeadline = false;
+        for (const id of scc) {
+          finalOutcomeById.set(id, "unmet");
+          const keptNextEvalAt = observedFutureEvalAtById.get(id) ?? null;
+          if (keptNextEvalAt !== null) anyKeptDeadline = true;
+          await tx
+            .update(recordRequirements)
+            .set({
+              cachedOutcome: "unmet", cachedReason: "Requirement dependency cycle failed to converge.",
+              cachedProgressLabel: null, resolvedAt: null, nextEvalAt: keptNextEvalAt, updatedAt: now,
+            })
+            .where(and(eq(recordRequirements.companyId, companyId), eq(recordRequirements.id, id), isNull(recordRequirements.overrideOutcome)));
+        }
+        if (anyKeptDeadline) await notifyDeliveryWork(tx, DELIVERY_QUEUES.coordinationDeadlines, companyId);
       } else {
         throw new HttpError(409, "Requirement dependency cycle failed to converge during reconciliation", {
           code: "requirement_reconciliation_cycle",
