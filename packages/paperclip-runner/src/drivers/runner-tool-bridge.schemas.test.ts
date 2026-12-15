@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
-import { startRunnerToolBridge, type RunnerToolBridge } from "./runner-tool-bridge.js";
+import {
+  SERVED_SCHEMA_CACHE_MAX_BYTES,
+  SERVED_SCHEMA_CACHE_MAX_ENTRIES,
+  servedToolSchemaCacheStats,
+  startRunnerToolBridge,
+  type RunnerToolBridge,
+} from "./runner-tool-bridge.js";
 
 type FixtureCase = { name: string; accepted: boolean; schema: Record<string, unknown>; valid?: unknown[]; invalid?: unknown[] };
 const fixtures = JSON.parse(readFileSync(new URL("../../test/fixtures/tool-input-schema-fixtures.json", import.meta.url), "utf8")) as { cases: FixtureCase[] };
@@ -13,7 +19,7 @@ async function rpc(bridge: RunnerToolBridge, body: Record<string, unknown>) {
     headers: { Authorization: `Bearer ${bridge.secret}`, "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", ...body }),
   });
-  return await response.json() as { result: { tools?: Array<{ name: string }>; isError?: boolean } };
+  return await response.json() as { id?: unknown; result: { tools?: Array<{ name: string }>; isError?: boolean } };
 }
 
 it("starts with every app schema dialect, reused $id values and an uncompilable schema, validating each tool on its own", async () => {
@@ -88,12 +94,19 @@ it("caches pre-serialized tools/list payloads and isolates caller schema mutatio
 
   const stringifySpy = vi.spyOn(JSON, "stringify");
   try {
+    const escapedId = 'req-"3"\\ok';
     const first = await rpc(bridge, { id: 1, method: "tools/list" });
     const second = await rpc(bridge, { id: "req-2", method: "tools/list" });
     const third = await rpc(bridge, { id: null, method: "tools/list" });
+    const fourth = await rpc(bridge, { id: escapedId, method: "tools/list" });
 
+    expect(first.id).toBe(1);
+    expect(second.id).toBe("req-2");
+    expect(third.id).toBeNull();
+    expect(fourth.id).toBe(escapedId);
     expect(first.result.tools).toEqual(second.result.tools);
     expect(second.result.tools).toEqual(third.result.tools);
+    expect(third.result.tools).toEqual(fourth.result.tools);
     const custom = first.result.tools!.find((tool) => tool.name === "custom_lookup") as
       | { name: string; inputSchema: Record<string, unknown> }
       | undefined;
@@ -113,7 +126,7 @@ it("caches pre-serialized tools/list payloads and isolates caller schema mutatio
   expect((await rpc(bridge, { id: 11, method: "tools/call", params: { name: "custom_lookup", arguments: { id: "abc-1" } } })).result.isError).not.toBe(true);
 });
 
-it("keys cached served schemas by dialect and compaction options", async () => {
+it("keys cached served schemas independently by dialect and compaction options and enforces byte bounds", async () => {
   const schema = {
     type: "object",
     title: "SharedDialectSchema",
@@ -124,28 +137,60 @@ it("keys cached served schemas by dialect and compaction options", async () => {
     required: ["code"],
     additionalProperties: false,
   };
-  const compactBridge = await startRunnerToolBridge({
+  const re2OnlyBridge = await startRunnerToolBridge({
     preserveToolNames: true,
     schemaPatternDialect: "re2",
-    compactToolSchemas: true,
+    compactToolSchemas: false,
     tools: [{ name: "shared_tool", description: "Tool desc", inputSchema: schema }],
     handler: async () => ({ ok: true }),
   });
-  const fullBridge = await startRunnerToolBridge({
+  const plainBridge = await startRunnerToolBridge({
     preserveToolNames: true,
     compactToolSchemas: false,
     tools: [{ name: "shared_tool", description: "Tool desc", inputSchema: schema }],
     handler: async () => ({ ok: true }),
   });
-  bridges.push(compactBridge, fullBridge);
+  const compactOnlyBridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    compactToolSchemas: true,
+    tools: [{ name: "shared_tool", description: "Tool desc", inputSchema: schema }],
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(re2OnlyBridge, plainBridge, compactOnlyBridge);
 
-  const compactTool = (await rpc(compactBridge, { id: 1, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
+  const re2Tool = (await rpc(re2OnlyBridge, { id: 1, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
     | { inputSchema: { properties: { code: { pattern?: string; description?: string } } } }
     | undefined;
-  const fullTool = (await rpc(fullBridge, { id: 2, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
+  const plainTool = (await rpc(plainBridge, { id: 2, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
     | { inputSchema: { properties: { code: { pattern?: string; description?: string } } } }
     | undefined;
-  expect(compactTool!.inputSchema.properties.code.pattern).toBeUndefined();
-  expect(fullTool!.inputSchema.properties.code.pattern).toBe("^(?!bad)[a-z]+$");
-  expect(fullTool!.inputSchema.properties.code.description).toBe("Code field");
+  const compactTool = (await rpc(compactOnlyBridge, { id: 3, method: "tools/list" })).result.tools!.find((t) => t.name === "shared_tool") as
+    | { inputSchema: { properties: { code: { pattern?: string; description?: string } } } }
+    | undefined;
+
+  expect(re2Tool!.inputSchema.properties.code.pattern).toBeUndefined();
+  expect(re2Tool!.inputSchema.properties.code.description).toBe("Code field");
+  expect(plainTool!.inputSchema.properties.code.pattern).toBe("^(?!bad)[a-z]+$");
+  expect(plainTool!.inputSchema.properties.code.description).toBe("Code field");
+  expect(compactTool!.inputSchema.properties.code.description).toBeUndefined();
+
+  const largePad = "x".repeat(320_000);
+  const largeTools = Array.from({ length: 60 }, (_, index) => ({
+    name: `large_schema_tool_${index}`,
+    inputSchema: {
+      type: "object",
+      title: `Large_${index}`,
+      description: `${largePad}-${index}`,
+      properties: { v: { type: "string" } },
+    },
+  }));
+  const boundedBridge = await startRunnerToolBridge({
+    preserveToolNames: true,
+    tools: largeTools,
+    handler: async () => ({ ok: true }),
+  });
+  bridges.push(boundedBridge);
+  const stats = servedToolSchemaCacheStats();
+  expect(stats.entries).toBeLessThanOrEqual(SERVED_SCHEMA_CACHE_MAX_ENTRIES);
+  expect(stats.bytes).toBeLessThanOrEqual(SERVED_SCHEMA_CACHE_MAX_BYTES);
 });

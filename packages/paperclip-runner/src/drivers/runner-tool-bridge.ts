@@ -172,8 +172,39 @@ export function canonicalRunnerToolName(name: string): string {
 }
 
 const RESERVED_TOOL_NAMES = new Set(RESERVED_TOOLS.map((tool) => tool.name));
-const SERVED_SCHEMA_CACHE_MAX_ENTRIES = 1024;
-const servedSchemaCache = new Map<string, Record<string, unknown>>();
+export const SERVED_SCHEMA_CACHE_MAX_ENTRIES = 1024;
+export const SERVED_SCHEMA_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+type ServedSchemaCacheEntry = { schema: Record<string, unknown>; bytes: number };
+const servedSchemaCache = new Map<string, ServedSchemaCacheEntry>();
+let servedSchemaCacheBytes = 0;
+
+export function servedToolSchemaCacheStats(): { entries: number; bytes: number } {
+  return { entries: servedSchemaCache.size, bytes: servedSchemaCacheBytes };
+}
+
+function forgetServedSchemaEntry(key: string): void {
+  const existing = servedSchemaCache.get(key);
+  if (!existing) return;
+  servedSchemaCache.delete(key);
+  servedSchemaCacheBytes -= existing.bytes;
+}
+
+function rememberServedSchemaEntry(key: string, schema: Record<string, unknown>): void {
+  const bytes = Buffer.byteLength(JSON.stringify(schema), "utf8");
+  if (bytes > SERVED_SCHEMA_CACHE_MAX_BYTES) return;
+  forgetServedSchemaEntry(key);
+  servedSchemaCache.set(key, { schema, bytes });
+  servedSchemaCacheBytes += bytes;
+  for (const oldest of servedSchemaCache.keys()) {
+    if (
+      servedSchemaCache.size <= SERVED_SCHEMA_CACHE_MAX_ENTRIES
+      && servedSchemaCacheBytes <= SERVED_SCHEMA_CACHE_MAX_BYTES
+    ) {
+      break;
+    }
+    forgetServedSchemaEntry(oldest);
+  }
+}
 
 function deepFreezeSchema<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -197,7 +228,7 @@ function getServedToolSchema(
     if (cached) {
       servedSchemaCache.delete(fullKey);
       servedSchemaCache.set(fullKey, cached);
-      return cached;
+      return cached.schema;
     }
   }
   let inputSchema = advertisedRunnerToolInputSchema(tool.name, tool.inputSchema);
@@ -209,11 +240,7 @@ function getServedToolSchema(
   }
   if (fullKey) {
     const frozen = deepFreezeSchema(inputSchema);
-    servedSchemaCache.set(fullKey, frozen);
-    if (servedSchemaCache.size > SERVED_SCHEMA_CACHE_MAX_ENTRIES) {
-      const oldest = servedSchemaCache.keys().next().value;
-      if (oldest !== undefined) servedSchemaCache.delete(oldest);
-    }
+    rememberServedSchemaEntry(fullKey, frozen);
     return frozen;
   }
   return inputSchema;
