@@ -196,35 +196,39 @@ function makeBaseInput(overrides?: {
   };
 }
 
+function createBarrier(expectedCount: number) {
+  let arrived = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    wait: async <T>(fn: () => T): Promise<T> => {
+      arrived += 1;
+      if (arrived === expectedCount) release();
+      await gate;
+      return fn();
+    },
+    arrived: () => arrived,
+  };
+}
+
 describe("selectHeartbeatEnvironment", () => {
-  it("overlaps Wave 1 reads concurrently, skips redundant settings/managed-sandbox/getById queries, and cuts 20ms-per-query latency by >3x", async () => {
+  it("overlaps Wave 1 reads concurrently and skips redundant settings, managed-sandbox, and getById queries", async () => {
     const db = makeFakeDb();
     const localEnv = makeEnvironment({ id: "env-local", driver: "local" });
     const sandboxEnv = makeEnvironment({ id: "env-sandbox", driver: "sandbox" });
     const settings = makeInstanceSettings({ enableManagedSandboxOnly: true });
 
-    let inFlight = 0;
-    let maxConcurrent = 0;
-    const delayMs = 20;
-    const timed = async <T>(fn: () => T): Promise<T> => {
-      inFlight += 1;
-      maxConcurrent = Math.max(maxConcurrent, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      try {
-        return fn();
-      } finally {
-        inFlight -= 1;
-      }
-    };
-
+    const barrier = createBarrier(4);
     const getStoredById = vi.fn((_companyId: string, id: string) =>
-      timed(() => makeExecutionWorkspace(id, "company-1")),
+      barrier.wait(() => makeExecutionWorkspace(id, "company-1")),
     );
-    const ensureLocalEnvironment = vi.fn(() => timed(() => localEnv));
-    const getSettings = vi.fn(() => timed(() => settings));
-    const getExperimental = vi.fn(() => timed(() => settings.experimental as never));
-    const findManagedSandboxEnvironment = vi.fn(() => timed(() => sandboxEnv));
-    const getById = vi.fn((id: string) => timed(() => (id === sandboxEnv.id ? sandboxEnv : null)));
+    const ensureLocalEnvironment = vi.fn(() => barrier.wait(() => localEnv));
+    const getSettings = vi.fn(() => barrier.wait(() => settings));
+    const getExperimental = vi.fn(async () => settings.experimental as never);
+    const findManagedSandboxEnvironment = vi.fn(async () => sandboxEnv);
+    const getById = vi.fn((id: string) => barrier.wait(() => (id === sandboxEnv.id ? sandboxEnv : null)));
 
     const input = makeBaseInput({
       services: {
@@ -249,12 +253,9 @@ describe("selectHeartbeatEnvironment", () => {
       },
     });
 
-    const startedAt = performance.now();
     const result = await selectHeartbeatEnvironment(db, input);
-    const elapsedMs = performance.now() - startedAt;
 
-    expect(maxConcurrent).toBe(4);
-    expect(elapsedMs).toBeLessThan(delayMs * 3);
+    expect(barrier.arrived()).toBe(4);
     expect(getStoredById).toHaveBeenCalledTimes(1);
     expect(ensureLocalEnvironment).toHaveBeenCalledTimes(1);
     expect(getSettings).toHaveBeenCalledTimes(1);
@@ -427,19 +428,7 @@ describe("selectHeartbeatEnvironment", () => {
       runtimeContext: nativeRuntimeContextFixture(),
     });
 
-    let inFlight = 0;
-    let maxConcurrent = 0;
-    const delay = async <T>(value: T): Promise<T> => {
-      inFlight += 1;
-      maxConcurrent = Math.max(maxConcurrent, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 15));
-      try {
-        return value;
-      } finally {
-        inFlight -= 1;
-      }
-    };
-
+    const barrier = createBarrier(4);
     const findManagedSandboxEnvironment = vi.fn(async () => null);
     await expect(
       selectHeartbeatEnvironment(
@@ -453,37 +442,37 @@ describe("selectHeartbeatEnvironment", () => {
           },
           services: {
             executionWorkspacesSvc: {
-              getStoredById: vi.fn(() => delay(makeExecutionWorkspace("ws-1", "company-1"))),
+              getStoredById: vi.fn(() => barrier.wait(() => makeExecutionWorkspace("ws-1", "company-1"))),
               validateStoredSelectionForRun: vi.fn(async () => ({}) as never),
               reopenClosedIsolatedExecutionWorkspaceForIssue: vi.fn(async () => ({ ok: true, reopened: false, generation: 1 }) as never),
               clearReopenPendingConsumptionForUnconsumedReopen: vi.fn(async () => undefined as never),
             },
             environmentsSvc: {
-              ensureLocalEnvironment: vi.fn(() => delay(localEnv)),
+              ensureLocalEnvironment: vi.fn(() => barrier.wait(() => localEnv)),
               findManagedSandboxEnvironment,
               findKubernetesEnvironment: vi.fn(async () => null),
               ensureKubernetesEnvironment: vi.fn(async () => localEnv),
               getById: vi.fn(async () => null),
               getLeaseById: vi.fn(() =>
-                delay({
+                barrier.wait(() => ({
                   id: "lease-1",
                   environmentId: "env-wrong",
                   companyId: "company-1",
                   heartbeatRunId: "run-1",
                   issueId: "issue-1",
                   metadata: { agentId: "agent-1" },
-                } as never),
+                }) as never),
               ),
             },
             instanceSettings: {
-              get: vi.fn(() => delay(settings)),
+              get: vi.fn(() => barrier.wait(() => settings)),
               getExperimental: vi.fn(async () => settings.experimental as never),
             },
           },
         }),
       ),
     ).rejects.toBeInstanceOf(ConfigurationIncompleteFailure);
-    expect(maxConcurrent).toBe(4);
+    expect(barrier.arrived()).toBe(4);
     expect(findManagedSandboxEnvironment).toHaveBeenCalledTimes(0);
   });
 });
