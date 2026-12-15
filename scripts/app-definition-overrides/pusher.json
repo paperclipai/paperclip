@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "slug": "pusher",
+  "name": "Pusher",
+  "description": "Inspect live Pusher Channels occupancy and trigger realtime WebSocket events via the Pusher Channels HTTP API.",
+  "categories": [
+    "developer",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/pusher.png"
+  },
+  "urlPatterns": [
+    "https://dashboard.pusher.com/*",
+    "https://*.pusher.com/*"
+  ],
+  "docsUrl": "https://pusher.com/docs/channels/library_auth_reference/rest-api/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://pusher.com/docs/channels/library_auth_reference/rest-api/",
+    "read": [
+      "pusher_list_channels",
+      "pusher_get_channel",
+      "pusher_get_channel_users"
+    ],
+    "write": [
+      "pusher_trigger_event",
+      "pusher_trigger_batch"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "pusher-default-v1",
+    "version": 1,
+    "text": "Use Pusher read tools to inspect occupied channels (pusher_list_channels), check a single channel's occupancy (pusher_get_channel), or list users in a presence- channel (pusher_get_channel_users), and use write tools (pusher_trigger_event, pusher_trigger_batch) only when explicitly asked to broadcast realtime events to subscribers. Keep event payloads concise (under 10 KiB) and scoped to the intended channels, never broadcast secrets or PII to public channels, and if a write fails with pusher_outcome_unknown or a call is rate-limited, report the exact status and error without retrying blindly."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Pusher",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Pusher Channels app using its Pusher App URL (`https://<key>:<secret>@api-<cluster>.pusher.com/apps/<app_id>`).",
+      "defaults": {
+        "serverUrl": "https://api.pusher.com"
+      },
+      "guidanceMd": "Open your Pusher Channels app App Keys page (https://dashboard.pusher.com/) and format your app credentials as `https://<key>:<secret>@api-<cluster>.pusher.com/apps/<app_id>` (the standard Pusher Channels URL format). Paperclip stores the URL in its encrypted vault and signs each request with HMAC-SHA256.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Pusher Channels App URL",
+          "type": "password",
+          "required": true,
+          "placeholder": "https://<key>:<secret>@api-<cluster>.pusher.com/apps/<app_id>",
+          "secret": true,
+          "helperMd": "Combine your App Key, Secret, Cluster, and App ID from https://dashboard.pusher.com/ as https://<key>:<secret>@api-<cluster>.pusher.com/apps/<app_id>."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.pusher.com/",
+        "docs": "https://pusher.com/docs/channels/library_auth_reference/rest-api/"
+      }
+    }
+  ]
+}
