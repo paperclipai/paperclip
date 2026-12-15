@@ -223,8 +223,8 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(result.visibleToA.every(tool => tool.connection === "first")).toBe(true);
       expect(result.catalog).toEqual(expect.arrayContaining([
         { tool: "SearchMeetings", risk: "read", status: "active" },
-        { tool: "ShareMeeting", risk: "write", status: "active" },
-        { tool: "ShareFolder", risk: "write", status: "active" },
+        { tool: "ShareMeeting", risk: "destructive", status: "active" },
+        { tool: "ShareFolder", risk: "destructive", status: "active" },
         { tool: "SubmitFeedback", risk: "write", status: "active" },
         { tool: "DeleteFolder", risk: "destructive", status: "active" },
       ]));
