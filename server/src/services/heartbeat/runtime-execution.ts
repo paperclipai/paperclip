@@ -118,10 +118,10 @@ import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/in
 const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
 
 export function resolveManagedAiCredentialHome(
-  managedAiRuntime: Pick<NonNullable<HeartbeatRuntimeExecutionInput["config"]["managedAiRuntime"]>, "config"> & { home?: unknown } | undefined,
+  managedAiRuntime: Pick<NonNullable<HeartbeatRuntimeExecutionInput["config"]["managedAiRuntime"]>, "config"> & { home?: unknown; ambientLocalLogin?: boolean } | undefined,
   provider?: NativeExecutionInput["provider"],
 ): string | undefined {
-  if (!managedAiRuntime) return undefined;
+  if (!managedAiRuntime || managedAiRuntime.ambientLocalLogin) return undefined;
   const env = parseObject(managedAiRuntime.config?.env);
   const preferredKey = provider?.kind === "acpx" && provider.agent === "grok"
     ? "GROK_HOME"

@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { supportsPaperclipRunnerPreconfiguredHome } from "./native-runtime/provider-profile.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
 import { secretService } from "./secrets.js";
@@ -246,6 +247,7 @@ export async function prepareManagedAiRuntime(
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    remoteExecutionTarget?: boolean;
     config: Record<string, unknown>;
   },
 ) {
@@ -303,6 +305,29 @@ export async function prepareManagedAiRuntime(
     const metadata = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
     const routing = metadata.routing;
     const ambientLocalLogin = metadata.ambientLocalLogin === true;
+    let ambientRunnerHomeMode: "preconfigured" | undefined;
+    if (ambientLocalLogin) {
+      if (input.remoteExecutionTarget) {
+        throw unprocessable(
+          "This connection uses the local host's Claude Code login and cannot run in a remote environment. Connect an isolated Claude subscription or API key instead.",
+          { code: "ai_connection_incompatible" },
+        );
+      }
+      if (input.adapterType === "paperclip_runner") {
+        if (harness !== "claude_local" || !supportsPaperclipRunnerPreconfiguredHome(input.config, { companyId: input.companyId })) {
+          throw unprocessable(
+            "Using the existing local Claude Code login with Paperclip Runner requires a local ACPX Claude agent with approve-all permissions. Switch permission mode to approve-all or connect an isolated Claude subscription or API key.",
+            { code: "ai_connection_incompatible" },
+          );
+        }
+        ambientRunnerHomeMode = "preconfigured";
+      } else if (input.adapterType !== "claude_local") {
+        throw unprocessable(
+          "This connection uses the local host's Claude Code login and only supports Claude Code or Paperclip Runner Claude agents.",
+          { code: "ai_connection_incompatible" },
+        );
+      }
+    }
     const noAuth = routing?.auth === "none" || ambientLocalLogin;
     if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
     const readFreshness = async () => {
@@ -616,6 +641,7 @@ export async function prepareManagedAiRuntime(
     })().finally(() => { cleanupRunning = undefined; });
     return {
       sessionIdentity,
+      ...(ambientLocalLogin ? { ambientLocalLogin: true as const } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
       ...(subscriptionFile && (input.binding.provider === "openai" || input.binding.provider === "xai") && credentialRef && freshness ? {
         credentialWriteback: { grantId: selection.grant.id, secretId: credentialRef.secretId, sessionEpoch: freshness.epoch,
@@ -629,6 +655,8 @@ export async function prepareManagedAiRuntime(
       config: {
         ...input.config,
         ...projected?.config,
+
+        ...(ambientRunnerHomeMode ? { homeMode: ambientRunnerHomeMode } : {}),
         ...(routing ? { managedAiRouting: routing } : {}),
         env,
         managedAiConnection: { ...attribution, identity, sessionIdentity },

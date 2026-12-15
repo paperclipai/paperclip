@@ -138,6 +138,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         homeMode: bindHeartbeatRunnerHomeMode({ ...parseObject(agent.adapterConfig), ...(sshRunnerHomeMode ? { homeMode: sshRunnerHomeMode } : {}) }, persistedNativeExecutionInput).homeMode }
     : input.config.sourceWorkspaceConfig;
   const preconfiguredHome = agent.adapterType === "paperclip_runner" && sourceWorkspaceConfig.homeMode === "preconfigured";
+  let effectivePreconfiguredHome = preconfiguredHome;
   if (preconfiguredHome && pinnedSkillTest) {
     throw new ConfigurationIncompleteFailure("Skill tests require an isolated Runner home to deliver the saved version.", {
       configurationIncomplete: { reason: "skill_unavailable", actionUrl: `/agents/${agent.id}/runtime` },
@@ -252,7 +253,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
   if (aiBinding) {
     try {
-      managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, { companyId: agent.companyId, agentId: agent.id, responsibleUserId, adapterType: agent.adapterType, binding: aiBinding, config: resolvedConfig }));
+      managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, { companyId: agent.companyId, agentId: agent.id, responsibleUserId, adapterType: agent.adapterType, binding: aiBinding, remoteExecutionTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"), config: resolvedConfig }));
       onManagedAiRuntimeAcquired(managedAiRuntime);
     } catch (error) {
       // Only fresh executions can receive a pre-provider wait receipt. A
@@ -291,6 +292,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
     }
     Object.assign(resolvedConfig, managedAiRuntime.config);
+    if (agent.adapterType === "paperclip_runner" && resolvedConfig.homeMode === "preconfigured") {
+      effectivePreconfiguredHome = true;
+      if (pinnedSkillTest) {
+        throw new ConfigurationIncompleteFailure("Skill tests require an isolated Runner home to deliver the saved version.", {
+          configurationIncomplete: { reason: "skill_unavailable", actionUrl: `/agents/${agent.id}/runtime` },
+        });
+      }
+    }
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
     await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
@@ -337,7 +346,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     }) : [];
   const selectedConfig = pinnedSkillTest
     ? writePaperclipSkillSyncPreference(resolvedConfig, [pinnedSkillTest])
-    : applyRunScopedMentionedSkillKeys(resolvedConfig, runScopedSkillKeys);
+    : applyRunScopedMentionedSkillKeys(resolvedConfig, effectivePreconfiguredHome ? [] : runScopedSkillKeys);
   const { config: effectiveResolvedConfig, skillKeys: environmentSkills, shadowedSkills } = hasStoredVersions
     ? { config: selectedConfig, skillKeys: [], shadowedSkills: savedShadowedSkills }
     : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, selectedConfig);
@@ -429,10 +438,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       throw error;
     }
   };
-  const skillsPreparation = (preconfiguredHome ? Promise.resolve([])
+  const skillsPreparation = (effectivePreconfiguredHome ? Promise.resolve([])
     : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
     .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
-  const assignmentsPreparation = preconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
+  const assignmentsPreparation = effectivePreconfiguredHome ? Promise.resolve([]) : time("configuration_connector_assignments", () => resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id, issueId: typeof context.issueId === "string" ? context.issueId : undefined }));
   // Context that MCP Apps widgets on this task reported (`ui/update-model-context`).
   // One indexed read beside the other preparation; it never fails or delays the run on error.
   const mcpAppContextPreparation = typeof context.issueId === "string"
@@ -445,7 +454,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     : Promise.resolve(null);
   // Approved skills from connected apps load beside company skills. A skill
   // that cannot load now is left out with a warning; it never fails the run.
-  const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
+  const mcpSkillsPreparation = effectivePreconfiguredHome ? Promise.resolve(null)
     : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, { companyId: agent.companyId, agentId: agent.id, runId: run.id }))
       .catch((error) => {
         logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");

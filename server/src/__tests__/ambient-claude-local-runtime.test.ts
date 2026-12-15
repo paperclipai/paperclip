@@ -41,6 +41,7 @@ vi.mock("../services/subscription-refresh.js", () => ({
 }));
 
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { resolveManagedAiCredentialHome } from "../services/heartbeat/runtime-execution.js";
 
 describe("prepareManagedAiRuntime with ambientLocalLogin", () => {
   afterEach(() => vi.clearAllMocks());
@@ -70,5 +71,69 @@ describe("prepareManagedAiRuntime with ambientLocalLogin", () => {
     } finally {
       await prepared.cleanup();
     }
+  });
+
+  it("sets preconfigured homeMode for local paperclip_runner ACPX Claude and omits managedAiCredentialHome", async () => {
+    const db = {} as unknown as Db;
+    const prepared = await prepareManagedAiRuntime(db, {
+      companyId: "company-1",
+      agentId: "agent-1",
+      adapterType: "paperclip_runner",
+      binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+      config: { provider: "acpx", acpxAgent: "claude", env: { ANTHROPIC_API_KEY: "stale-key" } },
+      responsibleUserId: "alice",
+    });
+    try {
+      expect(prepared.ambientLocalLogin).toBe(true);
+      expect((prepared.config as Record<string, unknown>).homeMode).toBe("preconfigured");
+      const env = prepared.config.env as Record<string, unknown>;
+      expect(env.ANTHROPIC_API_KEY).toBe("");
+      expect(env).not.toHaveProperty("CLAUDE_CONFIG_DIR");
+      expect(env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
+      expect(env).not.toHaveProperty("HOME");
+      expect(resolveManagedAiCredentialHome(prepared)).toBeUndefined();
+    } finally {
+      await prepared.cleanup();
+    }
+  });
+
+  it("rejects paperclip_runner ACPX Claude when permission mode cannot use preconfigured home", async () => {
+    const db = {} as unknown as Db;
+    await expect(
+      prepareManagedAiRuntime(db, {
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "paperclip_runner",
+        binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+        config: { provider: "acpx", acpxAgent: "claude", acpxPermissionMode: "approve-paperclip" },
+        responsibleUserId: "alice",
+      }),
+    ).rejects.toThrow(/approve-all/i);
+  });
+
+  it("rejects ambientLocalLogin on remote execution targets and unsupported adapters", async () => {
+    const db = {} as unknown as Db;
+    await expect(
+      prepareManagedAiRuntime(db, {
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "paperclip_runner",
+        binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+        config: { provider: "acpx", acpxAgent: "claude" },
+        remoteExecutionTarget: true,
+        responsibleUserId: "alice",
+      }),
+    ).rejects.toThrow(/remote environment/i);
+
+    await expect(
+      prepareManagedAiRuntime(db, {
+        companyId: "company-1",
+        agentId: "agent-1",
+        adapterType: "opencode_local",
+        binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+        config: {},
+        responsibleUserId: "alice",
+      }),
+    ).rejects.toThrow(/only supports Claude Code or Paperclip Runner Claude/i);
   });
 });
