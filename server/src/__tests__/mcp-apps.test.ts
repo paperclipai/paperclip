@@ -4,7 +4,7 @@ import http from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
+  activityLog, agents, approvals, companies, companyMemberships, connectionGrants, createDb, heartbeatRunEvents, heartbeatRuns, issues, plugins, principalPermissionGrants, toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolMcpAppViews, toolPolicies, issueComments,
 } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { MCP_APP_MIME_TYPE, MCP_APPS_EXTENSION_ID } from "@paperclipai/shared";
@@ -515,5 +515,57 @@ const support = await getEmbeddedPostgresTestSupport();
     const views = await db.select().from(toolMcpAppViews).where(eq(toolMcpAppViews.companyId, f.company.id));
     expect(views).toHaveLength(1);
     expect(views[0]?.upstreamToolName).toBe("DisplayMeetings");
+  });
+
+  it("serves issue-scoped plugin chat embeds to readable task viewers and blocks agents or invalid ids", async () => {
+    const f = await fixture();
+    const pluginKey = "example.chat-embed-route";
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [{
+            type: "detailTab",
+            id: "browser",
+            entityTypes: ["agent"],
+            chatEmbed: {
+              availabilityPath: "/agents/:entityId/browser/availability",
+              activation: { namespace: "example.computer", activityKey: "view.opened" },
+              preferInline: true,
+            },
+          }],
+        },
+      } as never,
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      runId: f.run.id,
+      seq: 3,
+      eventType: "runtime.activity.recorded",
+      payload: {
+        prpEvent: {
+          sourceKind: "runner",
+          eventType: "runtime.activity.recorded",
+          payload: { namespace: "example.computer", activityKey: "view.opened" },
+        },
+      },
+    });
+
+    const ok = await http(f.app).get(`/issues/${f.issue.id}/plugin-chat-embeds`).expect(200);
+    expect(ok.body).toEqual([expect.objectContaining({
+      runId: f.run.id,
+      agentId: f.agent.id,
+      pluginKey,
+      slotId: "browser",
+      lastSeq: 3,
+    })]);
+
+    await http(f.app).get("/issues/not-a-uuid/plugin-chat-embeds").expect(404);
+    f.setActor("agent");
+    await http(f.app).get(`/issues/${f.issue.id}/plugin-chat-embeds`).expect(403);
   });
 });
