@@ -1118,7 +1118,7 @@ function refreshSingleMentionPoolKey(
   if (query.getObserversCount() === 0) {
     // Nobody shows the picker. A task outside the pool or with an identity change
     // refetches on the next mount; a reorder alone can wait for that mount too.
-    if (identityChanged || index < 0) queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+    if (identityChanged || index < 0) queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
     return;
   }
   if (index >= 0) {

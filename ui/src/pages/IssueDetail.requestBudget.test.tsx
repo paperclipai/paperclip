@@ -15,6 +15,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
 import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
+import { useIssueChatBinding } from "@/components/chat/ExternallyConnectedTaskBanner";
 import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
 import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
 import { IssueDetail } from "./IssueDetail";
@@ -561,7 +562,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(requests).toHaveLength(0);
   });
 
-  it("skips initial healthy WebSocket onopen invalidation for freshly fetched live-runs and /decisions queries while reconciling per-entity detail reads", () => {
+  it("skips initial healthy WebSocket onopen invalidation for freshly fetched live-runs and off-surface attention queries while reconciling active attention surfaces and per-entity detail reads", () => {
     const now = 100_000;
     const freshState = { data: { id: ISSUE_UUID }, dataUpdatedAt: now - 1_500, fetchStatus: "idle" };
     expect(
@@ -575,9 +576,16 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       shouldReconcileOnInitialHealthyOpen(
         COMPANY_ID,
         { queryKey: [...queryKeys.attention(COMPANY_ID), "history", "recent", "mine"], state: freshState },
-        { now, isRestoredSavedRead: false, onAttentionSurface: true },
+        { now, isRestoredSavedRead: false, onAttentionSurface: false },
       ),
     ).toBe(false);
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: [...queryKeys.attention(COMPANY_ID), "history", "recent", "mine"], state: freshState },
+        { now, isRestoredSavedRead: false, onAttentionSurface: true },
+      ),
+    ).toBe(true);
     // Per-entity detail queries still reconcile the read-before-subscribe gap on initial healthy open
     expect(
       shouldReconcileOnInitialHealthyOpen(
@@ -601,6 +609,34 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         { now, isRestoredSavedRead: false, onAttentionSurface: false },
       ),
     ).toBe(true);
+  });
+
+  it("skips GET /issues/:id/chat-binding when skipExternalBinding is true while fetching normally when false", async () => {
+    function BindingProbe({ skip }: { skip: boolean }) {
+      const { binding, isLoading } = useIssueChatBinding(COMPANY_ID, ISSUE_UUID, skip);
+      return <output data-testid="binding">{isLoading ? "loading" : binding?.provider ?? "none"}</output>;
+    }
+
+    requests.length = 0;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <BindingProbe skip={true} />
+        </QueryClientProvider>,
+      );
+    });
+    await settleUi(2);
+    expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(0);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <BindingProbe skip={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settleUi(2);
+    expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(1);
   });
 
   it("prefers unsupported fallback over cached runner-goal data when agent transitions from paperclip_runner to legacy adapter", async () => {

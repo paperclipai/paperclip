@@ -8652,12 +8652,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     issue.originKind === "onboarding_chat" ||
     issue.originKind === "onboarding_first_task" ||
     issue.originKind === "task_watchdog";
-  const externalChannelDisabled = isInternalConversationTask || isNonChannelSystemOrigin;
   const emailChannelDisabled =
-    externalChannelDisabled ||
+    isInternalConversationTask ||
+    isNonChannelSystemOrigin ||
     (issue.externalChannelBinding != null && issue.externalChannelBinding.provider !== "agentmail");
 
-  const externallyConnectedBanner = externalChannelDisabled ? null : (
+  const externallyConnectedBanner = (
     <ExternallyConnectedTaskBanner
       className={cn(shellSectionClass, !(taskChatShellEnabled && isMobile) && "mt-3")}
       key={issue.id}
@@ -8667,6 +8667,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       composerDraftRef={externalComposerDraftRef}
       issueId={issue.id}
       issueCacheRefs={issueCacheRefs}
+      skipExternalBinding={isInternalConversationTask}
     />
   );
 

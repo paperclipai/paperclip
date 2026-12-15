@@ -14,6 +14,7 @@ import {
   countActiveIssueFilters,
   defaultIssueFilterState,
   issueStatusOrder,
+  issueUpdatedTime,
   issueUpdatedTimeRange,
   type IssueFilterState,
 } from "@/lib/issue-filters";
@@ -78,27 +79,50 @@ function PanelMessage({ children, tone = "muted" }: { children: React.ReactNode;
 const cardClassName =
   "flex flex-col gap-1 rounded-lg border border-border bg-card p-3 transition-colors hover:border-foreground/20 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-function filterCompactAgentTasks<T extends AgentPanelTask>(
+export function filterCompactAgentTasks<T extends AgentPanelTask>(
   tasks: readonly T[],
   state: IssueFilterState,
   now?: Date,
 ): T[] {
   const updatedRange = issueUpdatedTimeRange(state, now);
   return tasks.filter((task) => {
-    if (state.statuses.length > 0 && !state.statuses.includes(task.status)) return false;
-    if (state.priorities.length > 0 && !state.priorities.includes(task.priority)) return false;
-    if (
-      state.projects.length > 0 &&
-      !(task.projectId ? state.projects.includes(task.projectId) : state.projects.includes("__none__"))
-    ) {
+    if (updatedRange) {
+      const time = new Date(
+        issueUpdatedTime(
+          task as Pick<Issue, "updatedAt" | "lastActivityAt" | "lastExternalCommentAt">,
+        ),
+      ).getTime();
+      if (!Number.isFinite(time)) return false;
+      if (updatedRange.start != null && time < updatedRange.start) return false;
+      if (updatedRange.end != null && time >= updatedRange.end) return false;
+    }
+    if (state.liveOnly && !task.executionRunId && !task.checkoutRunId) return false;
+    if (state.routineTasksOnly && task.originKind !== "routine_execution") return false;
+    if (state.statuses.length > 0 && !state.statuses.includes(task.displayStatus ?? task.status)) {
       return false;
     }
-    if (state.routineTasksOnly && task.originKind !== "routine_execution") return false;
-    if (updatedRange) {
-      const updatedMs = new Date(task.updatedAt).getTime();
-      if (!Number.isFinite(updatedMs)) return false;
-      if (updatedRange.start != null && updatedMs < updatedRange.start) return false;
-      if (updatedRange.end != null && updatedMs >= updatedRange.end) return false;
+    if (state.priorities.length > 0 && !state.priorities.includes(task.priority)) return false;
+    if (state.assignees.length > 0) {
+      const matchesAssignee = state.assignees.some((assignee) => {
+        if (assignee === "__unassigned") return !task.assigneeAgentId && !task.assigneeUserId;
+        return task.assigneeAgentId === assignee;
+      });
+      if (!matchesAssignee) return false;
+    }
+    if (state.creators.length > 0) {
+      const matchesCreator = state.creators.some((creator) => {
+        if (creator.startsWith("agent:")) {
+          return task.createdByAgentId === creator.slice("agent:".length);
+        }
+        if (creator.startsWith("user:")) {
+          return task.createdByUserId === creator.slice("user:".length);
+        }
+        return false;
+      });
+      if (!matchesCreator) return false;
+    }
+    if (state.projects.length > 0 && (task.projectId == null || !state.projects.includes(task.projectId))) {
+      return false;
     }
     return true;
   });
@@ -207,6 +231,7 @@ export function AgentTasksPanel({
           activeFilterCount={activeFilterCount}
           projects={projectsQuery.data?.map((project) => ({ id: project.id, name: project.name }))}
           enableExternalObjectFilters={false}
+          enableLiveRunsFilter={false}
           buttonVariant="outline"
           iconOnly
           presentation="streamlined"

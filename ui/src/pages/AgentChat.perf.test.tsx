@@ -4,10 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { Agent, CompactIssue, Issue } from "@paperclipai/shared";
 import { AgentChatReadProvider, useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
-import { AgentTasksPanel } from "@/components/chat/AgentWorkPanels";
+import { AgentTasksPanel, filterCompactAgentTasks } from "@/components/chat/AgentWorkPanels";
+import { defaultIssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { AgentChat } from "./AgentChat";
@@ -497,5 +498,92 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(new Date(patched!.myLastTouchAt!).toISOString()).toBe("2026-10-30T12:05:00.000Z");
 
     unsubList();
+  });
+
+  it("filters compact agent tasks consistently across assignees, displayStatus, liveOnly, projects, and canonical issueUpdatedTime", () => {
+    const now = new Date("2026-10-31T12:00:00.000Z");
+    const makeCompactTask = (overrides: Partial<CompactIssue>): CompactIssue =>
+      ({
+        listProjection: "index",
+        id: "task-1",
+        companyId: COMPANY_ID,
+        projectId: "proj-1",
+        projectWorkspaceId: null,
+        goalId: null,
+        parentId: null,
+        visibility: "company",
+        privacyRootIssueId: null,
+        title: "Task 1",
+        description: null,
+        status: "in_progress",
+        displayStatus: undefined,
+        scope: "company",
+        workMode: "task",
+        priority: "medium",
+        reviewPolicy: "none",
+        assigneeAgentId: AGENT.id,
+        assigneeUserId: null,
+        checkoutRunId: null,
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        createdByAgentId: null,
+        createdByUserId: USER_ID,
+        issueNumber: 1,
+        identifier: "ACME-1",
+        originKind: "manual",
+        originId: null,
+        originRunId: null,
+        requestDepth: 0,
+        billingCode: null,
+        executionWorkspaceId: null,
+        startedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        createdAt: new Date("2026-10-20T00:00:00.000Z"),
+        updatedAt: new Date("2026-10-20T00:00:00.000Z"),
+        lastActivityAt: null,
+        lastExternalCommentAt: null,
+        externalConversationState: null,
+        ...overrides,
+      }) as CompactIssue;
+
+    const activeAssigned = makeCompactTask({
+      id: "active-assigned",
+      executionRunId: "run-1",
+      lastExternalCommentAt: new Date("2026-10-31T08:00:00.000Z"),
+    });
+    const unassignedDone = makeCompactTask({
+      id: "unassigned-done",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      status: "in_progress",
+      displayStatus: "done",
+      projectId: "proj-2",
+      updatedAt: new Date("2026-10-25T00:00:00.000Z"),
+    });
+
+    const tasks = [activeAssigned, unassignedDone];
+
+    expect(
+      filterCompactAgentTasks(tasks, { ...defaultIssueFilterState, assignees: ["__unassigned"] }, now).map((t) => t.id),
+    ).toEqual(["unassigned-done"]);
+
+    expect(
+      filterCompactAgentTasks(tasks, { ...defaultIssueFilterState, statuses: ["done"] }, now).map((t) => t.id),
+    ).toEqual(["unassigned-done"]);
+
+    expect(
+      filterCompactAgentTasks(tasks, { ...defaultIssueFilterState, liveOnly: true }, now).map((t) => t.id),
+    ).toEqual(["active-assigned"]);
+
+    expect(
+      filterCompactAgentTasks(tasks, { ...defaultIssueFilterState, projects: ["proj-2"] }, now).map((t) => t.id),
+    ).toEqual(["unassigned-done"]);
+
+    // updatedAt is 11 days old, but lastExternalCommentAt is 4h ago -> included in 24h window via issueUpdatedTime
+    expect(
+      filterCompactAgentTasks(tasks, { ...defaultIssueFilterState, updatedWithin: "24h" }, now).map((t) => t.id),
+    ).toEqual(["active-assigned"]);
   });
 });

@@ -444,9 +444,24 @@ export function useSettledLegacyRunTranscriptCache<TEntry>(options: {
     }
   };
 
-  return { cachedByRunId, useRecordEffect: (params: Parameters<typeof recordHydrated>[0]) => {
-    useEffect(() => {
-      recordHydrated(params);
-    });
-  } };
+  return {
+    cachedByRunId,
+    useRecordEffect: (params: Parameters<typeof recordHydrated>[0]) => {
+      useEffect(() => {
+        recordHydrated(params);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [
+        companyId,
+        queryClient,
+        runs,
+        compactHistory,
+        censorUsernameInLogs,
+        finishedAtByRunId,
+        params.transcriptByRun,
+        params.hydratedLogRunIds,
+        params.truncatedRunIds,
+        params.logErrorsByRun,
+      ]);
+    },
+  };
 }

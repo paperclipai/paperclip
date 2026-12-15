@@ -173,4 +173,26 @@ describe("LiveUpdatesProvider @task mention pool", () => {
     pool.unsubscribe();
     otherList.unsubscribe();
   });
+
+  it("refetches active compact index mention-pool observers even when inactive base mention-pool cache exists", async () => {
+    const basePool = mountQuery(client, POOL_KEY, POOL);
+    const indexKey = [...POOL_KEY, "index"] as const;
+    const indexPool = mountQuery(client, indexKey, POOL);
+    await settle();
+    expect(basePool.queryFn).toHaveBeenCalledTimes(1);
+    expect(indexPool.queryFn).toHaveBeenCalledTimes(1);
+
+    // Unmount legacy base observer while keeping compact index observer mounted.
+    basePool.unsubscribe();
+
+    emit(client, authenticatedEvent("t9", "issue.updated", true));
+    await settle();
+    expect(client.getQueryState(POOL_KEY)?.isInvalidated).toBe(true);
+    expect(indexPool.queryFn).toHaveBeenCalledTimes(1);
+
+    await settle(WINDOW_MS);
+    expect(basePool.queryFn).toHaveBeenCalledTimes(1);
+    expect(indexPool.queryFn).toHaveBeenCalledTimes(2);
+    indexPool.unsubscribe();
+  });
 });

@@ -693,11 +693,11 @@ export function shouldRefreshInboxMineForHeartbeat(
 function isInitialOpenFreshSkippableQuery(
   companyId: string,
   queryKey: readonly unknown[],
-  _onAttentionSurface: boolean,
+  onAttentionSurface: boolean,
 ): boolean {
   return (
     isAmbientCompanyQueryKey(companyId, queryKey) ||
-    isAttentionQueryKey(companyId, queryKey) ||
+    (!onAttentionSurface && isAttentionQueryKey(companyId, queryKey)) ||
     isAttentionSummaryQueryKey(companyId, queryKey) ||
     startsWithQueryKey(queryKey, queryKeys.access.currentBoardAccess) ||
     startsWithQueryKey(queryKey, queryKeys.companies.all) ||
