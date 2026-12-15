@@ -533,6 +533,7 @@ async function awaitInFlightSnapshotDownload(
   }
   return new Promise<void>((resolve, reject) => {
     let settled = false;
+    let pendingAbortError: Error | null = null;
     const settleResolve = () => {
       if (settled) return;
       settled = true;
@@ -545,17 +546,24 @@ async function awaitInFlightSnapshotDownload(
     };
     const onAbort = () => {
       const abortedFlight = releaseWaiter(true);
-      const abortError = createAbortError(signal);
-      if (abortedFlight) {
-        void flight.promise.catch(() => undefined).finally(() => settleReject(abortError));
-      } else {
-        settleReject(abortError);
+      pendingAbortError = createAbortError(signal);
+      if (!abortedFlight) {
+        settleReject(pendingAbortError);
       }
     };
     signal.addEventListener("abort", onAbort, { once: true });
     flight.promise.then(
-      () => { signal.removeEventListener("abort", onAbort); releaseWaiter(false); settleResolve(); },
-      (error) => { signal.removeEventListener("abort", onAbort); releaseWaiter(false); settleReject(error); },
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        if (pendingAbortError) settleReject(pendingAbortError);
+        else settleResolve();
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        settleReject(pendingAbortError ?? error);
+      },
     );
   });
 }
