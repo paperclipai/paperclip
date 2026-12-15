@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AppWindow, ChevronDown, ChevronUp, Globe, Monitor, PanelRight, RotateCw } from "lucide-react";
 import { api, ApiError } from "@/api/client";
+import { queryViewKind } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import { PluginSlotMount, type ResolvedPluginSlot } from "@/plugins/slots";
 import type { PluginRenderEnvironmentContext } from "@/plugins/bridge";
@@ -141,8 +142,9 @@ function PluginChatEmbedCard({ group }: { group: PluginChatEmbedGroup }) {
     );
   }
 
-  const isCheckingAvailability = Boolean(availabilityPath) && availabilityQuery.isPending;
-  const isAvailable = !availabilityPath || (!availabilityQuery.isError && availabilityQuery.data?.available === true);
+  const availabilityKind = queryViewKind(availabilityQuery);
+  const isCheckingAvailability = Boolean(availabilityPath) && availabilityKind === "loading";
+  const isAvailable = !availabilityPath || (availabilityKind !== "error" && availabilityQuery.data?.available === true);
 
   return (
     <section
