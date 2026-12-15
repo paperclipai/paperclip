@@ -282,7 +282,8 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
     if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
   }
-  const stagedAttachment = readNativeStagedAttachmentError(options.error);
+  const stagedAttachment = readNativeStagedAttachmentError(options.error) ??
+    readNativeStagedAttachmentError(options.nativeCloseFailure);
   if (stagedAttachment) {
     execution.nativeStagedAttachmentCheck = stagedAttachment.check;
     if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");

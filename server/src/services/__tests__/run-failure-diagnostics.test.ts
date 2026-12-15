@@ -343,6 +343,15 @@ describe("run failure diagnostics", () => {
     expect(every.truncatedFields).toEqual([]);
   });
 
+  it("exports staged attachment refusals the executor reports as its close failure", () => {
+    const closeFailure = nativeStagedAttachmentRefusal({ check: "connect_recheck", refusedBy: ["target_identity_changed"] });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: closeFailure }).execution)
+      .toMatchObject({ nativeStagedAttachmentCheck: "connect_recheck", nativeStagedAttachmentRefusedBy: "target_identity_changed" });
+    const remote = nativeStagedAttachmentRefusal({ check: "remote_runner_state", refusedBy: ["warm_transition_unproven"] });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { nativeCloseFailure: remote }).execution)
+      .toMatchObject({ nativeStagedAttachmentCheck: "remote_runner_state", nativeStagedAttachmentRefusedBy: "warm_transition_unproven" });
+  });
+
   it("exports the remote recovery stage and reason from an error thrown before the result was saved", () => {
     const thrown = Object.assign(new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running" }),
       { path: "private-path", pid: 123 });
