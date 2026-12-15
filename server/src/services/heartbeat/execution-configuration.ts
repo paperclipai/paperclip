@@ -549,7 +549,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     throw preparedAgentIdentity.reason;
   }
   if (aiRuntimeOutcome?.kind === "managed") {
-    skillDeliveryConfig = { ...skillDeliveryConfig, ...managedAiRuntime!.config };
+    const preparedSkillSync = skillDeliveryConfig.paperclipSkillSync;
+    skillDeliveryConfig = {
+      ...skillDeliveryConfig,
+      ...managedAiRuntime!.config,
+      ...(preparedSkillSync !== undefined ? { paperclipSkillSync: preparedSkillSync } : {}),
+    };
   } else if (aiRuntimeOutcome?.kind === "cloud_trial") {
     skillDeliveryConfig = { ...skillDeliveryConfig, env: resolvedConfig.env, model: resolvedConfig.model };
   }
