@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -165,12 +166,15 @@ async function resolveRoutineResponsibleUserId(db: Db, companyId: string, actorU
   return resolveCompanyDefaultResponsibleUserId(db, companyId);
 }
 
+export type RoutineActor = Actor;
 type Actor = {
   agentId?: string | null;
   agentCompanyId?: string;
   userId?: string | null;
   actorResponsibleUserId?: string | null;
   runId?: string | null;
+  /** The request's actor. A support session gets no webhook secret. */
+  requester?: Parameters<typeof assertSupportSessionMayMintCredentials>[0];
 };
 
 export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
@@ -1541,6 +1545,7 @@ export function routineService(
     actor: Actor,
     executor?: Db,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     const secretValue = crypto.randomBytes(24).toString("hex");
     const providerId = getConfiguredSecretProvider();
     const input = {
@@ -3243,6 +3248,7 @@ export function routineService(
         throw unprocessable("Only webhook triggers can rotate secrets");
       }
 
+      assertSupportSessionMayMintCredentials(actor.requester);
       const secretValue = crypto.randomBytes(24).toString("hex");
       await secretsSvc.rotate(existing.secretId, { value: secretValue }, actor);
       const { trigger, revision } = await db.transaction(async (tx) => {

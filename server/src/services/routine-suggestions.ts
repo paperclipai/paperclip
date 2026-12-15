@@ -33,7 +33,7 @@ import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company
 import { instanceSettingsService } from "./instance-settings.js";
 import { isAcceptClaimLost, issueThreadInteractionService, type AcceptClaim } from "./issue-thread-interactions.js";
 import { responsibilityService } from "./responsibilities.js";
-import { routineService } from "./routines.js";
+import { routineService, type RoutineActor } from "./routines.js";
 import { workspacePreferenceService } from "./workspace-preferences.js";
 
 /** Parent chains are short; the bound only protects against a corrupt cycle. */
@@ -312,7 +312,7 @@ export function routineSuggestionService(
       projectId: string | null;
       trigger: AutomationFromTaskTrigger;
     },
-    actor: { userId: string; runId: string | null },
+    actor: Pick<RoutineActor, "requester"> & { userId: string; runId: string | null },
     /** Called once the routine exists, before its trigger; a throw archives it. */
     onRoutineCreated?: (routineId: string) => Promise<void>,
   ): Promise<AutomationFromTask> {

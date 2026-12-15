@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { chatCredentialRotationId, connectionIntentService, savedChatSetupPath } from "../services/connection-intents.js";
 import { companies } from "@paperclipai/db";
@@ -347,6 +348,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     res.json(await github.personalConnections(endpointId(req), githubUser(req)));
   });
   router.post("/chat-endpoints/:endpointId/github/identity", (req, _res, next) => { assertBoard(req); next(); }, validate(z.object({ connectionId: z.string().uuid(), confirmedGithubUserId: z.string().regex(/^[1-9][0-9]*$/).optional() }).strict()), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointAccess(req, res, service))) return;
     res.json(await github.identity(endpointId(req), req.body.connectionId, githubUser(req), req.body.confirmedGithubUserId));
   });
@@ -380,12 +382,14 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
       ? await setupHandoff(req, "Complete the required GitHub authentication or installation step from this saved setup.") : {}) });
   });
   router.post("/chat-endpoints/:endpointId/github/identity/start", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/github/identity/start"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     if (req.actor.type === "agent") { res.json(await setupHandoff(req, "The responsible user must authenticate and confirm their own GitHub identity.", "confirm_identity")); return; }
     res.json(await service.githubWizard.startIdentity(endpointId(req), githubUser(req), req.actor));
   });
   router.post("/chat-endpoints/:endpointId/github/identity/confirm", (req, _res, next) => { assertBoard(req); next(); }, validate(z.object({ githubUserId: z.string().regex(/^[1-9][0-9]*$/) }).strict()), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     res.json(await service.githubWizard.confirmIdentity(endpointId(req), githubUser(req), req.body.githubUserId));
@@ -454,6 +458,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   );
 
   router.post("/chat-endpoints/:endpointId/setup-secret", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/setup-secret"), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     if (!(await assertEndpointManagementAccess(req, res))) return;
     res.set("Cache-Control", "no-store");
     if (req.actor.type === "agent") {
@@ -522,6 +527,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     "/chat-endpoints/:endpointId/principals/:principalId/link-intent", managementGuard("connections:configure", "POST /chat-endpoints/:endpointId/principals/:principalId/link-intent"),
     validate(createChatIdentityLinkIntentSchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       if (!(await assertEndpointManagementAccess(req, res))) return;
       res
         .status(201)
@@ -551,6 +557,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     "/chat-identity-links/confirm",
     validate(confirmChatIdentityLinkSchema),
     async (req, res) => {
+      assertSupportSessionMayMintCredentials(req.actor);
       const { userId, experimental } = await assertIdentityLinkAccess(req);
       const preview = await service.previewIdentityLink(req.body.token, userId);
       assertIdentityProviderEnabled(preview.provider, experimental);
@@ -559,6 +566,7 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
   );
 
   router.post("/chat-identity-links/request-access", validate(confirmChatIdentityLinkSchema), async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { userId, experimental } = await assertIdentityLinkAccess(req);
     const preview = await service.previewIdentityLink(req.body.token, userId);
     assertIdentityProviderEnabled(preview.provider, experimental);
