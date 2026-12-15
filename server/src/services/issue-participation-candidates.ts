@@ -403,7 +403,9 @@ export async function selectParticipationCandidates(
       ) raw_fast_participants
     ),
     comment_candidate_rows AS MATERIALIZED (
-      SELECT ${issueComments.id} AS comment_id, ${issueComments.issueId} AS issue_id
+      SELECT
+        ${issueComments.issueId} AS issue_id,
+        array_agg(${issueComments.id}) AS comment_ids
       FROM ${issueComments}
       WHERE ${issueComments.companyId} = ${companyId}
         AND ${issueComments.authorUserId} = ${touchedByUserId}
@@ -413,16 +415,20 @@ export async function selectParticipationCandidates(
           FROM fast_participant_ids fp
           WHERE fp.id = ${issueComments.issueId}
         )
+      GROUP BY ${issueComments.issueId}
     ),
     participant_ids AS MATERIALIZED (
       SELECT id FROM fast_participant_ids
       UNION
-      SELECT ${issueComments.issueId} AS id
+      SELECT cc.issue_id AS id
       FROM comment_candidate_rows cc
-      INNER JOIN ${issueComments}
-        ON ${issueComments.companyId} = ${companyId}
-        AND ${issueComments.id} = cc.comment_id
-      WHERE ${directHumanCommentPostIndexCondition()}
+      WHERE EXISTS (
+        SELECT 1
+        FROM ${issueComments}
+        WHERE ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.id} = ANY(cc.comment_ids)
+          AND ${directHumanCommentPostIndexCondition()}
+      )
     )${archiveCte},
     eligible AS MATERIALIZED (
       SELECT
@@ -700,6 +706,7 @@ export async function selectParticipationCandidates(
       remaining_eligible AS MATERIALIZED (
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
@@ -718,8 +725,9 @@ export async function selectParticipationCandidates(
           MAX(${issueComments.createdAt}) AS latest_comment_at
         FROM ${issueComments}
         WHERE (SELECT cnt FROM remaining_stats) > ${PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD}
+          AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
           AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.createdAt} >= COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)
+          AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
         GROUP BY ${issueComments.issueId}
       ),
       bulk_logs AS MATERIALIZED (
@@ -736,6 +744,7 @@ export async function selectParticipationCandidates(
       remaining_probed AS (
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
@@ -791,33 +800,32 @@ export async function selectParticipationCandidates(
         UNION ALL
         SELECT
           e.id,
+          e.parent_id,
           e.updated_at,
           e.completed_at,
           e.status,
           e.priority_rank,
           e.archived_at,
           e.needs_archive_check,
-          ${hasAboveBoundaryRemaining ? sql`COALESCE(bc.latest_comment_at, lc_fallback.latest_comment_at)` : sql`bc.latest_comment_at`} AS latest_comment_at,
+          COALESCE(bc.latest_comment_at, lc_fallback.latest_comment_at) AS latest_comment_at,
           COALESCE(bl.latest_log_at, ll_fallback.latest_log_at) AS latest_log_at,
           GREATEST(
             e.updated_at,
-            COALESCE(${hasAboveBoundaryRemaining ? sql`bc.latest_comment_at, lc_fallback.latest_comment_at` : sql`bc.latest_comment_at`}, to_timestamp(0)),
+            COALESCE(bc.latest_comment_at, lc_fallback.latest_comment_at, to_timestamp(0)),
             COALESCE(bl.latest_log_at, ll_fallback.latest_log_at, to_timestamp(0))
           ) AS canonical_at
         FROM remaining_eligible e
         LEFT JOIN bulk_comments bc
           ON ${hasAboveBoundaryRemaining ? sql`NOT ${aboveBoundaryExpr} AND ` : sql``}bc.issue_id = e.id
-        ${hasAboveBoundaryRemaining
-          ? sql`LEFT JOIN LATERAL (
-              SELECT ${issueComments.createdAt} AS latest_comment_at
-              FROM ${issueComments}
-              WHERE ${aboveBoundaryExpr}
-                AND ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = e.id
-              ORDER BY ${issueComments.createdAt} DESC
-              LIMIT 1
-            ) lc_fallback ON TRUE`
-          : sql``}
+        LEFT JOIN LATERAL (
+          SELECT ${issueComments.createdAt} AS latest_comment_at
+          FROM ${issueComments}
+          WHERE ((SELECT t_cutoff FROM cutoff) IS NULL${hasAboveBoundaryRemaining ? sql` OR ${aboveBoundaryExpr}` : sql``})
+            AND ${issueComments.companyId} = ${companyId}
+            AND ${issueComments.issueId} = e.id
+          ORDER BY ${issueComments.createdAt} DESC
+          LIMIT 1
+        ) lc_fallback ON TRUE
         LEFT JOIN bulk_logs bl
           ON ${hasAboveBoundaryRemaining ? sql`NOT ${aboveBoundaryExpr} AND ` : sql``}bl.entity_id = e.id::text
         LEFT JOIN LATERAL (
@@ -843,6 +851,7 @@ export async function selectParticipationCandidates(
         FROM (
           SELECT
             s.id,
+            s.parent_id,
             s.updated_at,
             s.completed_at,
             s.status,
@@ -856,6 +865,7 @@ export async function selectParticipationCandidates(
           UNION ALL
           SELECT
             rp.id,
+            rp.parent_id,
             rp.updated_at,
             rp.completed_at,
             rp.status,
@@ -871,13 +881,14 @@ export async function selectParticipationCandidates(
       )
     SELECT
       page.id::text AS id,
-      _pe.parent_id::text AS parent_id,
+      page.parent_id::text AS parent_id,
       page.latest_comment_at,
       page.latest_log_at,
       page.has_archive${archivePageSelect}
     FROM (
       SELECT
         r.id,
+        r.parent_id,
         r.priority_rank,
         r.canonical_at,
         r.updated_at,
@@ -888,7 +899,6 @@ export async function selectParticipationCandidates(
       ${finalArchiveFilterClause}
       ${limitOffsetClause}
     ) page
-    LEFT JOIN eligible _pe ON _pe.id = page.id
     ${archivePageJoin}
     ORDER BY ${orderSpec.pageOrderBy}
   `);
