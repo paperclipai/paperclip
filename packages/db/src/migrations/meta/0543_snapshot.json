@@ -1,5 +1,5 @@
 {
-  "id": "ed64e8d6-cf90-414d-8301-d315ceb03c7a",
+  "id": "b5460e11-40e9-4dba-9696-c31b82d618ad",
   "prevId": "d4fd814c-9230-49e4-8cce-af6b102e20b7",
   "version": "7",
   "dialect": "postgresql",
@@ -1649,40 +1649,6 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_log_company_agent_files_updated_idx": {
-          "name": "activity_log_company_agent_files_updated_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "entity_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity_log\".\"entity_type\" = 'agent' AND \"activity_log\".\"action\" IN ('agent.files_updated', 'agent.instructions_file_updated')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -50096,6 +50062,54 @@
           ],
           "isUnique": false,
           "where": "\"native_run_finalizations\".\"phase\" = 'retryable_failure' AND \"native_run_finalizations\".\"result_id\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_finalizations_recovery_state_idx": {
+          "name": "native_run_finalizations_recovery_state_idx",
+          "columns": [
+            {
+              "expression": "recovery_state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"recovery_state\" is not null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_finalizations_active_controller_boot_idx": {
+          "name": "native_run_finalizations_active_controller_boot_idx",
+          "columns": [
+            {
+              "expression": "controller_boot_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"controller_boot_id\" is not null AND \"native_run_finalizations\".\"phase\" not in ('committed', 'terminal_failure', 'applied')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "native_run_finalizations_active_lease_owner_idx": {
+          "name": "native_run_finalizations_active_lease_owner_idx",
+          "columns": [
+            {
+              "expression": "lease_owner",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"native_run_finalizations\".\"lease_owner\" is not null",
           "concurrently": true,
           "method": "btree",
           "with": {}

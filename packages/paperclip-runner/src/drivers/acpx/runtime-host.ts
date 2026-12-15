@@ -723,26 +723,11 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
-      admissionStage = "command";
-      command = await acquireAbortableAdmissionResource({
-        signal: options.signal,
-        acquire: () => installation.openCommand({ signal: options.signal }),
-        resource: "command",
-        releaseLate: (lateCommand) => lateCommand.close(),
-        reportFailure: (failure) =>
-          dependencies.reportRetainedCleanupFailure(failure),
-      });
-      const commandOwner = createAcpxCommandLeaseOwner(
-        command,
-        signal => installation.openCommand({ signal }),
-      );
-      command = commandOwner.command;
-      admissionStage = "tool_bridge";
       const extraStdioMcpServers = options.providerPolicy?.readOnly
         ? []
         : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
-      toolBridge = options.semanticTools
-        ? await acquireAbortableAdmissionResource({
+      const startBridge = () => options.semanticTools
+        ? acquireAbortableAdmissionResource({
             signal: options.signal,
             acquire: () => startRunnerToolBridge({
               ...options.semanticTools!,
@@ -768,7 +753,44 @@ export class AcpxRuntimeHost {
             reportFailure: (failure) =>
               dependencies.reportRetainedCleanupFailure(failure),
           })
-        : null;
+        : Promise.resolve(null);
+      const openProviderCommand = () => acquireAbortableAdmissionResource({
+        signal: options.signal,
+        acquire: () => installation.openCommand({ signal: options.signal }),
+        resource: "command",
+        releaseLate: (lateCommand) => lateCommand.close(),
+        reportFailure: (failure) =>
+          dependencies.reportRetainedCleanupFailure(failure),
+      });
+      // Pi verifies signed command bytes at the command boundary before opening
+      // any tool bridge; other agents can overlap command open with tool bridge setup.
+      if (options.agent === "pi") {
+        admissionStage = "command";
+        command = await openProviderCommand();
+        admissionStage = "tool_bridge";
+        toolBridge = await startBridge();
+      } else {
+        admissionStage = "command";
+        const [commandResult, toolBridgeResult] = await Promise.allSettled([
+          openProviderCommand(),
+          startBridge(),
+        ]);
+        if (commandResult.status === "fulfilled") command = commandResult.value;
+        if (toolBridgeResult.status === "fulfilled") toolBridge = toolBridgeResult.value;
+        if (commandResult.status === "rejected") {
+          admissionStage = "command";
+          throw commandResult.reason;
+        }
+        if (toolBridgeResult.status === "rejected") {
+          admissionStage = "tool_bridge";
+          throw toolBridgeResult.reason;
+        }
+      }
+      const commandOwner = createAcpxCommandLeaseOwner(
+        command!,
+        signal => installation.openCommand({ signal }),
+      );
+      command = commandOwner.command;
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");

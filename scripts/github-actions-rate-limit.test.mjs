@@ -245,3 +245,45 @@ globalThis.fetch = async (url, init) => {
     assert.ok(writes.every(r => r.auth === "Bearer job-write-token"), `all POSTs must use GITHUB_TOKEN: ${JSON.stringify(writes)}`);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("readSourceVerification caches static workflow metadata per reader instance", async () => {
+  const { readSourceVerification } = await import("./cloud-source-verification.mjs");
+  const sha = "a".repeat(40);
+  let workflowLookups = 0;
+  const api = async (path) => {
+    if (path.endsWith("/actions/workflows/cloud-readiness.yml")) {
+      workflowLookups += 1;
+      return { id: 42, path: ".github/workflows/cloud-readiness.yml" };
+    }
+    if (path.includes("/actions/workflows/42/runs")) {
+      return { total_count: 0, workflow_runs: [] };
+    }
+    throw new Error(`unexpected path: ${path}`);
+  };
+  await readSourceVerification(sha, api);
+  await readSourceVerification(sha, api);
+  await readSourceVerification(sha, api);
+  assert.equal(workflowLookups, 1);
+});
+
+test("listRunnerImageRuns uses provided ETag-capable actions reader", async () => {
+  const { listRunnerImageRuns } = await import("./runner-image-resolve.mjs");
+  const sha = "b".repeat(40);
+  const seen = [];
+  const api = createActionsReader({
+    token: "app-read-token",
+    fetchImpl: async (_url, init) => {
+      seen.push(init.headers["If-None-Match"]);
+      if (seen.length === 1) {
+        return new Response(JSON.stringify({ workflow_runs: [{ id: 7 }] }), {
+          status: 200,
+          headers: { etag: 'W/"runner-runs-1"' },
+        });
+      }
+      return new Response(null, { status: 304 });
+    },
+  });
+  assert.deepEqual(await listRunnerImageRuns(sha, { api }), [{ id: 7 }]);
+  assert.deepEqual(await listRunnerImageRuns(sha, { api }), [{ id: 7 }]);
+  assert.deepEqual(seen, [undefined, 'W/"runner-runs-1"']);
+});

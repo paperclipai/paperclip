@@ -232,8 +232,23 @@ function sanitizeCredentialText(input: string): string {
 }
 
 function truncateByCodePoint(input: string, limit: number): string {
+  if (limit <= 0) return "";
   if (input.length <= limit) return input;
-  return Array.from(input).slice(0, limit).join("");
+  let codePoints = 0;
+  let index = 0;
+  const len = input.length;
+  while (index < len && codePoints < limit) {
+    const code = input.charCodeAt(index);
+    index +=
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      index + 1 < len &&
+      (input.charCodeAt(index + 1) & 0xfc00) === 0xdc00
+        ? 2
+        : 1;
+    codePoints += 1;
+  }
+  return index >= len ? input : input.slice(0, index);
 }
 
 /**
