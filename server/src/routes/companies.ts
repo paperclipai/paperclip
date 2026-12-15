@@ -281,6 +281,8 @@ function wantsAsyncImport(req: Request) {
 export interface CompanyRoutesOptions {
   /** Overridable in tests; defaults to `<instance root>/import-transfers`. */
   importTransferSpoolRoot?: string;
+  /** The operator explicitly turned permanent company deletion off. */
+  companyDeletionDisabled?: boolean;
 }
 
 export function companyRoutes(db: Db, storage?: StorageService, options?: CompanyRoutesOptions) {
@@ -383,6 +385,18 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (actorAgent.role !== "ceo") {
       throw forbidden(`Only CEO agents can manage ${capability}`);
     }
+  }
+
+  /** Every route that archives, restores or deletes a company checks the caller's saved role here. */
+  async function assertCompanyLifecycleAccess(
+    req: Request,
+    companyId: string,
+    action: "company:archive" | "company:delete",
+  ) {
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const decision = await access.decide({ actor: req.actor, action, resource: { type: "company", companyId } });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
   router.get("/", async (req, res) => {
@@ -1286,6 +1300,11 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       return;
     }
 
+    // A status change into or out of "archived" is the archive action.
+    if (body.status !== undefined && (body.status === "archived" || existingCompany.status === "archived")) {
+      await assertCompanyLifecycleAccess(req, companyId, "company:archive");
+    }
+
     // PAP-749 task 1d-lite: ownerless cards route to the default decision owner,
     // so it must be a person who is an active member of this company.
     if (typeof body.defaultDecisionOwnerUserId === "string") {
@@ -1388,8 +1407,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
   router.post("/:companyId/archive", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
+    await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     const company = await svc.archive(companyId, getActorInfo(req));
     if (!company) {
       res.status(404).json({ error: "Company not found" });
@@ -1415,6 +1433,10 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     );
     if (isViewer) {
       throw forbidden("Viewers cannot trigger company Emergency STOP");
+    }
+    // Stopping an archived company moves it to "paused", which restores it.
+    if ((await svc.getById(companyId))?.status === "archived") {
+      await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     }
     const heartbeat = heartbeatService(db);
     const status = await emergencyStopCompany(
@@ -1445,8 +1467,10 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
   router.delete("/:companyId", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
+    await assertCompanyLifecycleAccess(req, companyId, "company:delete");
+    if (options?.companyDeletionDisabled) {
+      throw forbidden("Organization deletion is turned off on this server.", { code: "company_deletion_disabled" });
+    }
     const company = await svc.remove(companyId, req.actor.type === "board" ? req.actor.userId : undefined);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
