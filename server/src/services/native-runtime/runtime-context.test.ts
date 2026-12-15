@@ -504,3 +504,88 @@ it("keeps instructions, selected skills, and MCP concurrent and distinguishes co
     vi.unstubAllEnvs();
   }
 });
+
+it("runs exportFiles and readCommittedForRuntime concurrently for managed instruction bundles", async () => {
+  let releaseExport!: () => void;
+  let releaseCommitted!: () => void;
+  const exportGate = new Promise<void>((resolve) => { releaseExport = resolve; });
+  const committedGate = new Promise<void>((resolve) => { releaseCommitted = resolve; });
+
+  serviceMocks.exportFiles.mockImplementation(async () => {
+    await exportGate;
+    return {
+      entryFile: "AGENTS.md",
+      files: { "AGENTS.md": "Disk projection\n", "notes.md": "Sibling\n" },
+    };
+  });
+  serviceMocks.readCommittedForRuntime.mockImplementation(async () => {
+    await committedGate;
+    return {
+      revision: { entryFile: "AGENTS.md" },
+      content: "Committed canonical\n",
+    };
+  });
+
+  const pending = buildNativeRuntimeContext({
+    db: {} as Db,
+    agent: {
+      id: "agent-1",
+      companyId: "company-1",
+      name: "Reviewer",
+      adapterType: "paperclip_runner",
+      adapterConfig: { instructionsBundleMode: "managed" },
+    },
+    runId: "run-parallel-instructions",
+    runtimeConfig: {},
+    runtimeSkillEntries: [],
+  });
+
+  await vi.waitFor(() => {
+    expect(serviceMocks.exportFiles).toHaveBeenCalledTimes(1);
+    expect(serviceMocks.readCommittedForRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  releaseExport();
+  releaseCommitted();
+  const context = await pending;
+  expect(await readFile(path.join(context.instructions.bundle.rootPath, "AGENTS.md"), "utf8"))
+    .toBe("Committed canonical\n");
+  expect(await readFile(path.join(context.instructions.bundle.rootPath, "notes.md"), "utf8"))
+    .toBe("Sibling\n");
+});
+
+it("deduplicates concurrent cold skill materialization for the same source", async () => {
+  serviceMocks.exportFiles.mockResolvedValue({
+    entryFile: "AGENTS.md",
+    files: { "AGENTS.md": "Shared instructions\n" },
+  });
+  const source = path.join(temporaryRoots.at(-1)!, "shared-cold-skill");
+  await mkdir(source, { recursive: true });
+  await writeFile(path.join(source, "SKILL.md"), "# Shared skill\n");
+
+  const openSpy = vi.spyOn(fs, "open");
+  const baseInput = {
+    db: {} as Db,
+    agent: {
+      id: "agent-1",
+      companyId: "company-1",
+      name: "Reviewer",
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+    },
+    runtimeConfig: { paperclipSkillSync: { desiredSkills: ["company-1/shared"] } },
+    runtimeSkillEntries: [{ key: "company-1/shared", runtimeName: "shared", source, versionId: "v-1" }],
+  };
+
+  const results = await Promise.all([
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c1" }),
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c2" }),
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c3" }),
+    buildNativeRuntimeContext({ ...baseInput, runId: "run-c4" }),
+  ]);
+  const digests = new Set(results.map((result) => result.skills[0]!.bundle.digest));
+  expect(digests.size).toBe(1);
+  const sourceOpens = openSpy.mock.calls.filter(([file]) => String(file).startsWith(source));
+  expect(sourceOpens).toHaveLength(1);
+  openSpy.mockRestore();
+});

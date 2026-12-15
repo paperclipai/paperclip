@@ -672,6 +672,7 @@ export function activityService(db: Db) {
         .from(heartbeatRunEvents)
         .where(
           and(
+            eq(heartbeatRunEvents.companyId, companyId),
             inUuidArray(heartbeatRunEvents.runId, runIds),
             eq(heartbeatRunEvents.eventType, "lifecycle"),
             sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,

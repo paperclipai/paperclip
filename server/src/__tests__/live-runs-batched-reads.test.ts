@@ -413,4 +413,61 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(queuedRow?.execution?.phase).toBe("queued");
     expect(queuedRow?.execution?.cause).toBe("previous_run_settling");
   });
+
+  it("skips privacy SQL subqueries and projects reads for instance-admin/local-board decideReadsForActors while preserving dashboard conversation privacy", async () => {
+    const dashboardIssueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: dashboardIssueId,
+      companyId: f.companyId,
+      title: "Personal dashboard conversation",
+      status: "todo",
+      originKind: "responsibility_dashboard",
+      originId: f.users.owner,
+      responsibleUserId: f.users.owner,
+    });
+    const resources = [
+      { type: "issue" as const, companyId: f.companyId, issueId: f.publicIds[0]!, projectId: f.openProjectId },
+      { type: "issue" as const, companyId: f.companyId, issueId: f.unreadablePrivateIds[0]!, projectId: null },
+      { type: "issue" as const, companyId: f.companyId, issueId: f.privateProjectIssueIds[0]!, projectId: f.privateProjectId },
+      { type: "issue" as const, companyId: f.companyId, issueId: dashboardIssueId, projectId: null },
+      { type: "project" as const, companyId: f.companyId, projectId: f.privateProjectId },
+    ];
+
+    for (const actorName of ["instance admin", "local implicit board"] as const) {
+      const actor = f.actors[actorName];
+      const { db, statements } = recording();
+      const [batched] = await authorizationService(db).decideReadsForActors([actor], resources);
+      const singles = await Promise.all(resources.map((resource) =>
+        authorizationService(ctx.db).decide({
+          actor,
+          action: resource.type === "project" ? "project:read" : "issue:read",
+          resource,
+        }),
+      ));
+      expect(batched!.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(
+        singles.map((d) => ({ allowed: d.allowed, reason: d.reason })),
+      );
+      // Personal dashboard conversation owned by f.users.owner is still denied to other board actors.
+      expect(batched![3]!.allowed).toBe(false);
+      expect(batched![3]!.reason).toBe("deny_dashboard_conversation_private");
+      expect(statements.some((s) => /from "projects"/i.test(s))).toBe(false);
+      expect(statements.some((s) => /privacy_ancestors/i.test(s))).toBe(false);
+    }
+
+    // Non-admin actors (including cloud_tenant) keep exact parity across private issues and projects.
+    for (const actorName of ["board owner", "cloud tenant owner", "board admin"] as const) {
+      const actor = f.actors[actorName];
+      const [batched] = await authorizationService(ctx.db).decideReadsForActors([actor], resources);
+      const singles = await Promise.all(resources.map((resource) =>
+        authorizationService(ctx.db).decide({
+          actor,
+          action: resource.type === "project" ? "project:read" : "issue:read",
+          resource,
+        }),
+      ));
+      expect(batched!.map((d) => ({ allowed: d.allowed, reason: d.reason }))).toEqual(
+        singles.map((d) => ({ allowed: d.allowed, reason: d.reason })),
+      );
+    }
+  });
 });
