@@ -18076,7 +18076,7 @@ async function createRunnerdBackendWithinSessionClaim(
       : Promise.resolve(undefined),
   ]);
   const releaseUnusedAssignedMcp = () => {
-    if (preparedAssignedMcp.status === "fulfilled") preparedAssignedMcp.value?.close();
+    if (preparedAssignedMcp.status === "fulfilled") preparedAssignedMcp.value?.close?.();
   };
   if (preparedWakeComments.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedWakeComments.reason; }
   if (preparedReviewRun.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedReviewRun.reason; }

@@ -625,6 +625,102 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(await verifySkillPackageDirectory(root, skillPackageManifest(files).files)).toBe(true);
   });
 
+  it("shares one cold archive download across distinct skills even when cache publication is busy", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    const read = vi.spyOn(storage, "getObject");
+    await packageCache.withActiveSkillPackage(root, async () => {
+      const [first, second] = await Promise.all([
+        f.store.readVersionFile(f.skills[0]!.version, "SKILL.md"),
+        f.store.readVersionFile(f.skills[1]!.version, "SKILL.md"),
+      ]);
+      expect(first).toMatchObject({ content: files[0]!.content });
+      expect(second).toMatchObject({ content: files[1]!.content });
+    });
+    expect(read.mock.calls.filter(call => call[1].endsWith("files.tar.gz"))).toHaveLength(1);
+  });
+
+  it("shares a cold package fill with an in-flight transaction on a one-connection pool without deadlocking", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    let calls = 0;
+    let secondCheck!: () => void;
+    const readyToEnterFill = new Promise<void>(resolve => { secondCheck = resolve; });
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const lstat = fs.lstat.bind(fs);
+    const stat = vi.spyOn(fs, "lstat").mockImplementation(async (...args) => {
+      if (String(args[0]) === root && ++calls === 2) {
+        secondCheck();
+        await blocked;
+      }
+      return lstat(...args);
+    });
+    const read = vi.spyOn(storage, "getObject");
+    const outside = f.store.readVersionFile(f.skills[0]!.version, "SKILL.md");
+    try {
+      await readyToEnterFill;
+      await db.transaction(async tx => {
+        await tx.execute(sql`select 1`);
+        release();
+        const cancellation = new AbortController();
+        const timer = setTimeout(() => cancellation.abort(new Error("Same-package cold read deadlocked the pool")), 2_000);
+        try {
+          const inner = await skillPackageStore(tx as unknown as typeof db, storage, db)
+            .versionFiles(f.skills[1]!.version, true, cancellation.signal);
+          expect(inner).toEqual([{ path: "SKILL.md", kind: "skill", content: files[1]!.content }]);
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+      expect(await outside).toMatchObject({ content: files[0]!.content });
+      expect(read.mock.calls.filter(call => call[1].endsWith("files.tar.gz"))).toHaveLength(1);
+    } finally {
+      release();
+      stat.mockRestore();
+      await outside.catch(() => undefined);
+    }
+  });
+
+  it("honors caller cancellation during post-fill cleanup without aborting a peer reader", async () => {
+    const f = await fixture();
+    let enteredTrim!: () => void;
+    const trimStarted = new Promise<void>(resolve => { enteredTrim = resolve; });
+    let releaseTrim!: () => void;
+    const trimBlocked = new Promise<void>(resolve => { releaseTrim = resolve; });
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
+      enteredTrim();
+      await trimBlocked;
+    });
+    const cancellation = new AbortController();
+    const cancelled = f.store.versionFiles(f.skills[0]!.version, true, cancellation.signal).catch(error => error);
+    const peer = f.store.versionFiles(f.skills[1]!.version);
+    try {
+      await trimStarted;
+      cancellation.abort(new Error("Caller cancelled during trim"));
+      expect((await cancelled).message).toBe("Caller cancelled during trim");
+      releaseTrim();
+      expect(await peer).toEqual([{ path: "SKILL.md", kind: "skill", content: files[1]!.content }]);
+    } finally {
+      releaseTrim();
+      await Promise.allSettled([cancelled, peer]);
+    }
+  });
+
+  it("recovers joined cold readers when the published cache directory is evicted before they read", async () => {
+    const f = await fixture();
+    const root = skillPackagePaths(f.companyId, f.id).directory;
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementationOnce(async () => {
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const [first, second] = await Promise.all([
+      f.store.readVersionFile(f.skills[0]!.version, "SKILL.md"),
+      f.store.readVersionFile(f.skills[1]!.version, "SKILL.md"),
+    ]);
+    expect(first).toMatchObject({ content: files[0]!.content });
+    expect(second).toMatchObject({ content: files[1]!.content });
+  });
+
   it("shares a cold manifest while allowing one caller to cancel without aborting another", async () => {
     const f = await fixture();
     const get = storage.getObject.bind(storage);
@@ -807,9 +903,10 @@ describe.skipIf(!support.supported)("external skill packages", () => {
       await db.transaction(async tx => {
         await tx.execute(sql`select 1`);
         release();
-        // Their second cache misses now queue the cold fallback while this
-        // transaction owns the only ordinary connection.
-        await vi.waitFor(() => expect([...roots.values()]).toEqual([2, 2]));
+        // Their second cache misses now enter the cold fallback (and may even
+        // complete trimSkillPackageCache's stat) without stalling on the
+        // ordinary connection held by this transaction.
+        await vi.waitFor(() => expect([...roots.values()].every(count => count >= 2)).toBe(true));
         const cancellation = new AbortController();
         timeout = setTimeout(() => cancellation.abort(new Error("Cold read deadlocked the pool")), 1_000);
         const third = fixtures[2]!;
