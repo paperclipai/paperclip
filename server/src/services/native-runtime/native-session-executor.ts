@@ -13248,8 +13248,7 @@ async function executePaperclipNativeSessionAttempt(
       : input.execution;
   try {
     const usesPluginTask = input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox" && !!input.runnerExecutionTarget.runnerTask;
-    let prepareRunnerEnvironmentPromise: Promise<NodeJS.ProcessEnv | undefined> | undefined;
-    const prepareRunnerEnvironment = () => (prepareRunnerEnvironmentPromise ??= (async () => {
+    const prepareRunnerEnvironment = async () => {
       if (needsCoreGitHubAccess(input) && input.execution.schema !== "paperclip.native-execution-input.v6" && input.execution.schema !== "paperclip.native-execution-input.v8") {
         if (!input.execution.workspace.cwd) throw new Error("native_workspace_required");
         githubAccess ??= await timeController("github_access", () => createNativeGitHubAccess({
@@ -13266,10 +13265,7 @@ async function executePaperclipNativeSessionAttempt(
         input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
       }
       return input.runnerEnvironment;
-    })().catch((error) => {
-      prepareRunnerEnvironmentPromise = undefined;
-      throw error;
-    }));
+    };
     const overlapGitHubPreparation = needsCoreGitHubAccess(input) && input.useRunnerd && input.backend === undefined
       && input.runnerExecutionTarget?.kind === "remote"
       && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "opencode")
