@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "../../../scripts/ci-profile/trace.mjs";
-import { sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { createEtagPaginatedClient, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
 import { associatedOwnerPr, associatedProfilePr, ciOwners, exportMode, sampleRate, trustedOwnerIds } from "../../../scripts/ci-profile/authorize.mjs";
 
 const at = (seconds) => new Date(1_800_000_000_000 + seconds * 1000).toISOString();
@@ -497,4 +497,46 @@ test("artifact parsing never extracts paths or executes files and rejects oversi
     execFileSync("python3", ["-c", "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('large.ndjson', 'x'*33000); z.close()", archive]);
     assert.notEqual(spawnSync("python3", [reader, archive]).status, 0);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("createEtagPaginatedClient reuses cached bodies on 304 and backs off on rate limits", async () => {
+  const seen = [];
+  const waits = [];
+  let clock = 1_000_000;
+  let calls = 0;
+  const fetchImpl = async (url, init) => {
+    seen.push({ url, ifNoneMatch: init.headers["If-None-Match"] });
+    calls += 1;
+    if (calls === 1) {
+      return new Response(JSON.stringify({ check_runs: [{ id: 1 }] }), {
+        status: 200,
+        headers: { etag: 'W/"etag-1"' },
+      });
+    }
+    if (calls === 2) {
+      return new Response(null, { status: 304 });
+    }
+    if (calls === 3) {
+      return new Response("", {
+        status: 429,
+        headers: { "retry-after": "5" },
+      });
+    }
+    return new Response(JSON.stringify({ check_runs: [{ id: 2 }] }), {
+      status: 200,
+      headers: { etag: 'W/"etag-2"' },
+    });
+  };
+  const fetchPages = createEtagPaginatedClient({
+    token: "test-token",
+    fetchImpl,
+    pause: async (ms) => { waits.push(ms); clock += ms; },
+    now: () => clock,
+  });
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 1 }]);
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 1 }]);
+  assert.deepEqual(await fetchPages("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"), [{ id: 2 }]);
+  assert.equal(seen[1].ifNoneMatch, 'W/"etag-1"');
+  assert.equal(seen[2].ifNoneMatch, 'W/"etag-1"');
+  assert.deepEqual(waits, [5000]);
 });

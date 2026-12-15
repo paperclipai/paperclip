@@ -200,13 +200,19 @@ test("incomplete discovery and API failures cannot bless a release", async () =>
 test("a missing or pending source proof waits and has a bounded deadline", async () => {
   let time = 0;
   let polls = 0;
+  let workflowLookups = 0;
   const { api } = fixture({ runs: [] });
   await assert.rejects(waitForSourceVerification(sha, {
-    api: async (path) => { if (path.endsWith(".yml")) polls += 1; return api(path); },
+    api: async (path) => {
+      if (path.endsWith(".yml")) workflowLookups += 1;
+      if (path.includes("/runs?")) polls += 1;
+      return api(path);
+    },
     now: () => time, sleep: async (ms) => { time += ms; }, timeoutMs: 50, intervalMs: 30, log: () => {},
   }), /timed out/);
   assert.equal(time, 50);
   assert.equal(polls, 2);
+  assert.equal(workflowLookups, 1);
 });
 
 test("pending verification succeeds when its exact job completes", async () => {

@@ -34,14 +34,25 @@ function trustedRun(run, sha, workflowId) {
     Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
 }
 
+const workflowCache = new WeakMap();
+
+async function resolveWorkflow(api) {
+  let workflow = workflowCache.get(api);
+  if (!workflow) {
+    workflow = await api(`/repos/${repository}/actions/workflows/cloud-readiness.yml`);
+    if (workflow.path !== workflowPath || !Number.isSafeInteger(workflow.id) || workflow.id < 1) {
+      throw new Error("Cloud readiness workflow identity does not match.");
+    }
+    workflowCache.set(api, workflow);
+  }
+  return workflow;
+}
+
 // Consume one versioned job, independent of image/migrator availability. A
 // failed image build must not invalidate source checks that already passed.
 export async function readSourceVerification(sha, api, { failFast = false, onJobs } = {}) {
   assertSha(sha);
-  const workflow = await api(`/repos/${repository}/actions/workflows/cloud-readiness.yml`);
-  if (workflow.path !== workflowPath || !Number.isSafeInteger(workflow.id) || workflow.id < 1) {
-    throw new Error("Cloud readiness workflow identity does not match.");
-  }
+  const workflow = await resolveWorkflow(api);
   const listing = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?head_sha=${sha}&event=push&branch=master&per_page=100`);
   if (!Array.isArray(listing.workflow_runs) || !Number.isSafeInteger(listing.total_count) ||
       listing.total_count < 0 || listing.total_count > 100 || listing.workflow_runs.length !== listing.total_count) {

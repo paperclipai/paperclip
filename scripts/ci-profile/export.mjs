@@ -14,6 +14,90 @@ const get = (endpoint) => JSON.parse(gh([endpoint]).toString());
 const pages = (endpoint, field) => JSON.parse(gh(["--paginate", "--slurp", endpoint]).toString())
   .flatMap((page) => field ? page[field] : page);
 
+function nextLink(header) {
+  if (!header) return undefined;
+  const match = header.match(/<([^>]+)>;\s*rel="next"/);
+  return match?.[1];
+}
+
+function rateLimitDelayMs(response, now, attempt) {
+  const rawRetryAfter = response.headers?.get?.("retry-after");
+  const retryAfterTarget = rawRetryAfter == null || rawRetryAfter.trim() === ""
+    ? NaN
+    : /^\d+(?:\.\d+)?$/.test(rawRetryAfter) ? now + Number(rawRetryAfter) * 1000 : Date.parse(rawRetryAfter);
+  const retryAfter = Number.isFinite(retryAfterTarget) && retryAfterTarget > now ? retryAfterTarget - now : undefined;
+  const rawReset = response.headers?.get?.("x-ratelimit-reset");
+  const resetSeconds = /^\d+$/.test(rawReset ?? "") ? Number(rawReset) : undefined;
+  const resetWait = response.headers?.get?.("x-ratelimit-remaining") === "0" && resetSeconds !== undefined && resetSeconds * 1000 > now
+    ? resetSeconds * 1000 - now + 1000
+    : undefined;
+  return Math.max(retryAfter ?? 0, resetWait ?? 0) || Math.min(60_000, 1000 * 2 ** (attempt - 1));
+}
+
+export function createEtagPaginatedClient({
+  token,
+  fetchImpl = fetch,
+  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = Date.now,
+  attempts = 4,
+  maxWaitMs = 5 * 60_000,
+} = {}) {
+  const cached = new Map();
+  const transient = new Set([408, 425, 500, 502, 503, 504]);
+
+  async function fetchJson(url) {
+    for (let attempt = 1; ; attempt += 1) {
+      const entry = cached.get(url);
+      const response = await fetchImpl(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          ...(entry?.etag ? { "If-None-Match": entry.etag } : {}),
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (response.status === 304 && entry) {
+        return { body: structuredClone(entry.body), next: entry.next };
+      }
+      if (response.ok) {
+        const body = await response.json();
+        const etag = response.headers?.get?.("etag");
+        const next = nextLink(response.headers?.get?.("link"));
+        if (etag) cached.set(url, { etag, body: structuredClone(body), next });
+        else cached.delete(url);
+        return { body, next };
+      }
+      void response.body?.cancel?.().catch(() => {});
+      const isRateLimited = response.status === 429 || (response.status === 403 && (
+        response.headers?.get?.("retry-after") != null ||
+        response.headers?.get?.("x-ratelimit-remaining") === "0"
+      ));
+      if ((isRateLimited || transient.has(response.status)) && attempt < attempts) {
+        const waitMs = rateLimitDelayMs(response, now(), attempt);
+        if (waitMs <= maxWaitMs) {
+          await pause(waitMs);
+          continue;
+        }
+      }
+      throw new Error(`GitHub API request failed (HTTP ${response.status}) for ${url}`);
+    }
+  }
+
+  return async function fetchPages(endpoint, field) {
+    const items = [];
+    let url = `https://api.github.com${endpoint}`;
+    while (url) {
+      const { body, next } = await fetchJson(url);
+      const pageItems = field ? body[field] : body;
+      if (Array.isArray(pageItems)) items.push(...pageItems);
+      url = next;
+    }
+    return items;
+  };
+}
+
 export async function sendEvents(events, apiKey, dataset, fetcher = fetch, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
   if (!apiKey) throw new Error("HONEYCOMB_CI_API_KEY is not configured");
   const transient = new Set([429, 500, 502, 503, 504]);
@@ -53,10 +137,10 @@ export async function settledChecks(run, load, { waitMs = 15 * 60_000, intervalM
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), now = Date.now } = {}) {
   // The deadline is on the wall clock, so slow GitHub responses count against it.
   const deadline = now() + waitMs;
-  let checks = load();
+  let checks = await load();
   while (now() < deadline && pendingChecks(run, checks).length) {
     await pause(Math.min(intervalMs, deadline - now()));
-    checks = load();
+    checks = await load();
   }
   return checks;
 }
@@ -110,10 +194,12 @@ async function main() {
   const artifacts = mode === "sampled" ? [] : pages(`${repoPath}/actions/runs/${runId}/artifacts?per_page=100`, "artifacts")
     .filter((artifact) => artifact.name.startsWith(`ci-profile-${attempt}-`));
   if (!/^[a-f\d]{40}$/.test(run.head_sha)) throw new Error("Invalid head commit");
-  const loadChecks = () => normalizeChecks(run, {
-    checkRuns: pages(`${repoPath}/commits/${run.head_sha}/check-runs?per_page=100`, "check_runs"),
-    statuses: pages(`${repoPath}/commits/${run.head_sha}/statuses?per_page=100`),
-    workflowRuns: pages(`${repoPath}/actions/runs?head_sha=${run.head_sha}&per_page=100`, "workflow_runs"),
+  const pollToken = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  const pollPages = pollToken ? createEtagPaginatedClient({ token: pollToken }) : (endpoint, field) => Promise.resolve(pages(endpoint, field));
+  const loadChecks = async () => normalizeChecks(run, {
+    checkRuns: await pollPages(`${repoPath}/commits/${run.head_sha}/check-runs?per_page=100`, "check_runs"),
+    statuses: await pollPages(`${repoPath}/commits/${run.head_sha}/statuses?per_page=100`),
+    workflowRuns: await pollPages(`${repoPath}/actions/runs?head_sha=${run.head_sha}&per_page=100`, "workflow_runs"),
   });
   const checks = await settledChecks(run, loadChecks, args.includes("--dry-run") ? { waitMs: 0 } : {});
   const directory = mkdtempSync(path.join(tmpdir(), "paperclip-ci-export-"));
