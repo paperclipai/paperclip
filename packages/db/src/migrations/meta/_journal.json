@@ -3855,8 +3855,15 @@
     {
       "idx": 552,
       "version": "7",
-      "when": 1797430598164,
-      "tag": "0552_classy_ink",
+      "when": 1797433623263,
+      "tag": "0552_opposite_sabretooth",
+      "breakpoints": true
+    },
+    {
+      "idx": 553,
+      "version": "7",
+      "when": 1797436698250,
+      "tag": "0553_natural_red_wolf",
       "breakpoints": true
     }
   ]

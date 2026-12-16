@@ -30,6 +30,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createAgentAvatarService, avatarCacheKey, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import {
   createAgentAvatarPool,
+  DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
   DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
   shouldUseTsxWorkerBootstrap,
 } from "../services/agent-avatar-pool.js";
@@ -592,4 +593,52 @@ describe("on-demand agent avatars", () => {
       }
     }
   }, 20_000);
+
+  it("short-circuits matching If-None-Match to 304 on a cold service with 0 renders while still validating invalid params", async () => {
+    // First obtain the deterministic strong ETag from one instance.
+    const firstRender = vi.fn(async () => Buffer.from("png-bytes"));
+    const firstUrl = await serve(createAgentAvatarService(await storage(), firstRender));
+    const initial = await fetch(`${firstUrl}?size=24&scale=2`);
+    expect(initial.status).toBe(200);
+    const etag = initial.headers.get("etag")!;
+    expect(etag).toMatch(/^"[a-f0-9]{64}"$/);
+    await initial.arrayBuffer();
+    expect(firstRender).toHaveBeenCalledTimes(1);
+
+    // On a brand-new cold service (empty memory cache, empty storage), matching If-None-Match
+    // returns 304 without ever calling storage or rendering.
+    const coldProvider = await storage();
+    const coldGetSpy = vi.spyOn(coldProvider, "getObject");
+    const coldRender = vi.fn(async () => Buffer.from("should-not-render"));
+    const coldService = createAgentAvatarService(coldProvider, coldRender);
+    const coldUrl = await serve(coldService);
+
+    const exact304 = await fetch(`${coldUrl}?size=24&scale=2`, { headers: { "If-None-Match": etag } });
+    expect(exact304.status).toBe(304);
+    expect(exact304.headers.get("etag")).toBe(etag);
+    expect(exact304.headers.get("cache-control")).toContain("immutable");
+
+    const weak304 = await fetch(`${coldUrl}?size=24&scale=2`, { headers: { "If-None-Match": `W/${etag}` } });
+    expect(weak304.status).toBe(304);
+
+    const wildcard304 = await fetch(`${coldUrl}?size=24&scale=2`, { headers: { "If-None-Match": "*" } });
+    expect(wildcard304.status).toBe(304);
+
+    // Invalid params still return 400 even when If-None-Match: * is supplied.
+    for (const badUrl of [
+      `${coldUrl}?size=99999`,
+      `${coldUrl}?scale=3`,
+      coldUrl.replace("arctic-blue", "not-a-palette"),
+      coldUrl.replace("rest.png", "not-a-pose.png"),
+    ]) {
+      const invalid = await fetch(badUrl, { headers: { "If-None-Match": "*" } });
+      expect(invalid.status).toBe(400);
+      expect(invalid.headers.get("cache-control")).toBe("no-store");
+      await invalid.text();
+    }
+
+    expect(coldRender).not.toHaveBeenCalled();
+    expect(coldGetSpy).not.toHaveBeenCalled();
+    expect(DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY).toBe(Math.min(4, Math.max(2, os.availableParallelism())));
+  });
 });

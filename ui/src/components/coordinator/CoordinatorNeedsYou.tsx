@@ -35,8 +35,8 @@ import { DecisionResolver } from "@/components/DecisionResolver";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { useSidePanelTabs } from "@/components/side-panel";
 import { EmptyState } from "@/components/EmptyState";
-import { InboxFilter } from "@/components/InboxFilter";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { CoordinatorNeedsYouFiltersPopover } from "./CoordinatorNeedsYouFiltersPopover";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -76,6 +76,8 @@ function documentKeyLabel(key: string) {
   const words = key.replace(/[-_]+/g, " ").trim();
   return words.charAt(0).toLocaleUpperCase() + words.slice(1);
 }
+
+const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
 
 const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   mine: "You're caught up.",
@@ -314,6 +316,20 @@ export function CoordinatorNeedsYou() {
     keepToolbar({ assignee: value });
     setView(target.view, target.forUserId);
   };
+  const clearAllFilters = () => {
+    if (waitingOpen) {
+      setWaitingFilters({ agentId: "", projectId: "" });
+      keepToolbar({ groupBy: "type" });
+      return;
+    }
+    keepToolbar({
+      agentId: "",
+      project: null,
+      groupBy: "type",
+      ...(assignee && assignee !== "me" ? { assignee: "me" } : {}),
+    });
+    if (assignee && assignee !== "me") setView("mine", null);
+  };
   const showHistory = () => changeFolder("history");
   // Cards whose artifact can open beside them: the + launcher lists these.
   const reviewable = useMemo(() => pendingItems.filter(item => !!needsYouArtifact(item)), [pendingItems]);
@@ -505,19 +521,24 @@ export function CoordinatorNeedsYou() {
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
-        <InboxFilter label="Filter decisions by agent" heading="Agents" value={agentFilter} onChange={chooseAgent}
-          defaultLabel={agentFilter ? undefined : "By agents"}
-          options={[{ value: "", label: "All agents" }, ...(agentQuery.data ?? []).map(agent => ({ value: agent.id, label: agent.name }))]} />
-        <InboxFilter label="Filter decisions by project" heading="Projects" value={projectFilter} onChange={chooseProject}
-          defaultLabel={projectFilter ? undefined : "By projects"}
-          options={[{ value: "", label: "All projects" }, ...projects.map(([value, label]) => ({ value, label }))]} />
-        {!waitingOpen && assignee && <InboxFilter label="Filter decisions by assignee" heading="Assigned to" value={assignee} onChange={chooseAssignee}
-          disabled={awaitingEveryone}
-          options={assignee.startsWith("user:") && !assigneeOptions.some(option => option.value === assignee)
-            ? [...assigneeOptions, { value: assignee, label: "Someone else" }] : assigneeOptions} />}
-        <InboxFilter<NeedsYouGroup> label="Group decisions" heading="Group by" value={groupBy} onChange={next => keepToolbar({ groupBy: next })}
-          options={[{ value: "type", label: "By type" }, { value: "task", label: "By task" }, { value: "agent", label: "By agent" },
-            { value: "project", label: "By project" }, { value: "none", label: "No grouping" }]} />
+        <div className="design-toolbar-filter">
+          <CoordinatorNeedsYouFiltersPopover
+            agentFilter={agentFilter}
+            onAgentChange={chooseAgent}
+            agents={agentQuery.data ?? EMPTY_AGENTS}
+            projectFilter={projectFilter}
+            onProjectChange={chooseProject}
+            projects={projects}
+            assignee={assignee}
+            assigneeOptions={assigneeOptions}
+            onAssigneeChange={chooseAssignee}
+            assigneeDisabled={awaitingEveryone}
+            showAssigneeFilter={!waitingOpen && Boolean(assignee)}
+            groupBy={groupBy}
+            onGroupByChange={(next) => keepToolbar({ groupBy: next })}
+            onClear={clearAllFilters}
+          />
+        </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="sm" data-attention-view-menu>View<ChevronDown className="size-4" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end" collisionPadding={8} className="w-(--sz-260px)">
