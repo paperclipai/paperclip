@@ -6369,6 +6369,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#diagnostic(
           `runner did not prove durable suspension before checkpoint: ${JSON.stringify({
             ...suspensionState, providerDrained, proofWindowEnd, connections: this.#core.activeRunnerConnectionCount(),
+            // A Runner that ended on its own explains a suspend nobody answered.
+            runnerExitCode: this.#evidence.runnerExitCode, failureCode: /^[a-z_]+/.exec(this.#failure?.message ?? "")?.[0] ?? null,
+            runnerNotes: Array.isArray(state?.diagnostics) ? state.diagnostics.slice(-4) : [],
             timings: { ...timings, totalMs: Date.now() - closeStartedAt },
           })}`,
         );
