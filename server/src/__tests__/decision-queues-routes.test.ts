@@ -14,6 +14,7 @@ import {
   decisionQueues,
   decisionTriage,
   decisionTriageEvents,
+  issueComments,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
@@ -544,7 +545,7 @@ describeEmbeddedPostgres("decision queue routes", () => {
     expect(unauthorized.body).toEqual(missing.body);
   });
 
-  it("gates a mention queue item on the issue's visibility", async () => {
+  it("gates a mention queue item on the comment's issue visibility", async () => {
     const { companyId, issueId } = await seed();
     const hiddenId = randomUUID();
     await db.insert(issues).values({
@@ -555,12 +556,24 @@ describeEmbeddedPostgres("decision queue routes", () => {
       status: "todo",
       hiddenAt: new Date(),
     });
+    const [visibleComment] = await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      body: "ping [@board](user://board-user)",
+    }).returning({ id: issueComments.id });
+    const [hiddenComment] = await db.insert(issueComments).values({
+      companyId,
+      issueId: hiddenId,
+      body: "ping [@board](user://board-user)",
+    }).returning({ id: issueComments.id });
     const board = app(boardActor(companyId));
     await request(board).post(`/api/companies/${companyId}/decision-queues`)
       .send({ key: "mentions", title: "Mentions" }).expect(201);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
-      .send({ sourceKind: "mention", sourceId: issueId }).expect(201);
+      .send({ sourceKind: "mention", sourceId: visibleComment.id }).expect(201);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
-      .send({ sourceKind: "mention", sourceId: hiddenId }).expect(404);
+      .send({ sourceKind: "mention", sourceId: hiddenComment.id }).expect(404);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: randomUUID() }).expect(404);
   });
 });

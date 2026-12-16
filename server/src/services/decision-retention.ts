@@ -18,6 +18,7 @@ import {
   decisions,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -322,7 +323,7 @@ export function decisionRetentionService(
       approval: "approvals", join_request: "join_requests", decision: "decisions",
       issue_thread_interaction: "issue_thread_interactions", recovery_action: "issue_recovery_actions",
       failed_run: "heartbeat_runs", productivity_review: "issues", blocker_attention: "issues", review: "issues",
-      budget_alert: "budget_incidents", agent_error_alert: "agents", mention: "issues",
+      budget_alert: "budget_incidents", agent_error_alert: "agents", mention: "issue_comments",
     };
     const existingState = () => database.select({ id: decisionRetention.id }).from(decisionRetention).where(and(
       eq(decisionRetention.companyId, input.companyId), eq(decisionRetention.sourceKind, input.sourceKind),
@@ -355,7 +356,25 @@ export function decisionRetentionService(
       }]);
       return;
     }
-    if (["review", "blocker_attention", "productivity_review", "mention"].includes(input.sourceKind)) {
+    if (input.sourceKind === "mention") {
+      const [comment] = await database.select().from(issueComments).where(and(
+        eq(issueComments.companyId, input.companyId),
+        eq(issueComments.id, input.sourceId),
+        isNull(issueComments.deletedAt),
+      )).for("update");
+      if (!comment) throw notFound("Attention source not found");
+      if (!await existingState()) {
+        const [visible] = await database.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, input.companyId), eq(issues.id, comment.issueId), attentionIssueCondition(false),
+        ));
+        if (!visible) throw notFound("Attention source not found");
+      }
+      await decisionRetentionService(database).syncItems(input.companyId, [{
+        sourceKind: input.sourceKind, subject: { id: comment.id }, activityAt: comment.updatedAt.toISOString(),
+      }]);
+      return;
+    }
+    if (["review", "blocker_attention", "productivity_review"].includes(input.sourceKind)) {
       const [source] = await database.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceId))).for("update");
       if (!source) throw notFound("Attention source not found");
       if (!await existingState()) {
@@ -363,9 +382,7 @@ export function decisionRetentionService(
           eq(issues.companyId, input.companyId), eq(issues.id, source.id), attentionIssueCondition(false),
         ));
         let eligible = false;
-        if (visible && input.sourceKind === "mention") {
-          eligible = true;
-        } else if (visible && input.sourceKind === "review" && source.status === "in_review") {
+        if (visible && input.sourceKind === "review" && source.status === "in_review") {
           const [pendingApproval] = await database.select({ id: approvals.id }).from(issueApprovals)
             .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId)).where(and(
               eq(issueApprovals.companyId, input.companyId), eq(approvals.companyId, input.companyId),

@@ -48,6 +48,13 @@ describe("mention attention items", () => {
       decisionVerbs: [],
     });
     expect(items[0]?.subject).toMatchObject({
+      kind: "mention",
+      id: "c1",
+      identifier: "TES-42",
+      href: "/TES/issues/TES-42",
+      metadata: { issueId: "issue-1", commentId: "c1" },
+    });
+    expect(items[0]?.relatedIssue).toMatchObject({
       kind: "issue",
       id: "issue-1",
       identifier: "TES-42",

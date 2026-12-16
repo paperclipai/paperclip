@@ -917,18 +917,19 @@ export function buildMentionAttentionItems(input: {
     }
     if (!mentioned) continue;
     const authorLabel = comment.authorAgentName ?? comment.authorUserLabel ?? null;
+    const issueHref = `/${input.prefix}/issues/${comment.issueIdentifier ?? comment.issueId}`;
     items.push({
       companyId: input.companyId,
       sourceKind: "mention",
       subject: {
-        kind: "issue",
-        id: comment.issueId,
+        kind: "mention",
+        id: comment.id,
         companyId: input.companyId,
         title: comment.issueTitle,
         identifier: comment.issueIdentifier,
         status: comment.issueStatus,
-        href: `/${input.prefix}/issues/${comment.issueIdentifier ?? comment.issueId}`,
-        metadata: { commentId: comment.id },
+        href: issueHref,
+        metadata: { issueId: comment.issueId, commentId: comment.id },
       },
       whyNow: authorLabel ? `${authorLabel} mentioned you in a comment.` : "You were mentioned in a comment.",
       decisionVerbs: [],
@@ -940,7 +941,16 @@ export function buildMentionAttentionItems(input: {
       activityAt: toIso(comment.createdAt),
       createdAt: toIso(comment.createdAt),
       updatedAt: toIso(comment.updatedAt),
-      relatedIssue: null,
+      relatedIssue: {
+        kind: "issue",
+        id: comment.issueId,
+        companyId: input.companyId,
+        title: comment.issueTitle,
+        identifier: comment.issueIdentifier,
+        status: comment.issueStatus,
+        href: issueHref,
+        metadata: { commentId: comment.id },
+      },
       detail: {
         kind: "mention",
         commentId: comment.id,
@@ -1862,7 +1872,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         });
         for (const input of mentionInputs) {
           const item = createItem(input);
-          add(item, { issueId: item.subject.id, addresseeUserId: mentionUserId }, {
+          add(item, {
+            issueId: typeof input.subject.metadata?.issueId === "string" ? input.subject.metadata.issueId : null,
+            addresseeUserId: mentionUserId,
+          }, {
             content: {
               commentId: input.detail?.kind === "mention" ? input.detail.commentId : null,
               commentExcerpt: input.detail?.kind === "mention" ? input.detail.commentExcerpt : null,
