@@ -1,5 +1,6 @@
 import { canActorReadAssetContent } from "../services/asset-content-access.js";
 import {
+  AssetCacheClientAbortedError,
   AssetCacheOversizeStreamError,
   getAssetContentCache,
   hasValidAssetSha256Etag,
@@ -415,9 +416,19 @@ export function assetRoutes(db: Db, storage: StorageService) {
       && asset.byteSize <= MAX_CACHEABLE_ASSET_BYTES
     ) {
       const cacheKey = `${asset.companyId}:${asset.id}:${asset.sha256}`;
+      const requestAbort = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          requestAbort.abort();
+        }
+      };
+      res.on("close", onClose);
       try {
-        const loaded = await contentCache.getOrLoad(cacheKey, asset.byteSize, () =>
-          storage.getObject(asset.companyId, asset.objectKey),
+        const loaded = await contentCache.getOrLoad(
+          cacheKey,
+          asset.byteSize,
+          (signal) => storage.getObject(asset.companyId, asset.objectKey, { signal }),
+          { signal: requestAbort.signal },
         );
         if (res.writableEnded || res.destroyed) return;
         const responseContentType = asset.contentType || loaded.contentType || "application/octet-stream";
@@ -433,10 +444,15 @@ export function assetRoutes(db: Db, storage: StorageService) {
         }
         return;
       } catch (err) {
+        if (err instanceof AssetCacheClientAbortedError || res.writableEnded || res.destroyed) {
+          return;
+        }
         if (!(err instanceof AssetCacheOversizeStreamError)) {
           next(err);
           return;
         }
+      } finally {
+        res.off("close", onClose);
       }
     }
 

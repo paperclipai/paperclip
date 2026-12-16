@@ -453,4 +453,83 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     expect(Buffer.from(cachedAfterRecovery.body)).toEqual(smallBytes);
     expect(storage.getObject).toHaveBeenCalledTimes(7);
   });
+
+  it("cancels shared in-flight loads when all waiting clients disconnect or the load times out, while surviving single-waiter disconnects", async () => {
+    const { createAssetContentCache, AssetCacheClientAbortedError } = await import("../services/asset-content-cache.js");
+    const payload = Buffer.from("coalesced-bytes");
+
+    // 1. Partial disconnect: waiter A aborts, waiter B stays connected -> stream stays alive and caches result.
+    const cache1 = createAssetContentCache({ loadTimeoutMs: 5_000 });
+    const stream1 = new PassThrough();
+    const waitA = new AbortController();
+    const waitB = new AbortController();
+
+    const pA = cache1.getOrLoad(
+      "c1:a1:sha1",
+      payload.byteLength,
+      async () => ({ stream: stream1, contentType: "image/png" }),
+      { signal: waitA.signal },
+    );
+    const pB = cache1.getOrLoad(
+      "c1:a1:sha1",
+      payload.byteLength,
+      async () => ({ stream: stream1, contentType: "image/png" }),
+      { signal: waitB.signal },
+    );
+
+    waitA.abort();
+    await expect(pA).rejects.toBeInstanceOf(AssetCacheClientAbortedError);
+    expect(stream1.destroyed).toBe(false);
+    expect(cache1.inFlightSize).toBe(1);
+
+    stream1.end(payload);
+    const resB = await pB;
+    expect(resB.body).toEqual(payload);
+    expect(resB.cached).toBe(true);
+    expect(cache1.inFlightSize).toBe(0);
+
+    // 2. Total disconnect: all waiting clients abort -> stream is destroyed and inFlight is cleared so a new read succeeds.
+    const cache2 = createAssetContentCache({ loadTimeoutMs: 5_000 });
+    const stalledStream = new PassThrough();
+    let capturedLoadSignal: AbortSignal | undefined;
+    const onlyWaiter = new AbortController();
+
+    const abandonedPromise = cache2.getOrLoad(
+      "c1:a2:sha2",
+      payload.byteLength,
+      async (signal) => {
+        capturedLoadSignal = signal;
+        return { stream: stalledStream, contentType: "image/png" };
+      },
+      { signal: onlyWaiter.signal },
+    );
+    await vi.waitFor(() => {
+      expect(capturedLoadSignal).toBeDefined();
+    });
+
+    onlyWaiter.abort();
+    await expect(abandonedPromise).rejects.toBeInstanceOf(AssetCacheClientAbortedError);
+    expect(capturedLoadSignal?.aborted).toBe(true);
+    expect(stalledStream.destroyed).toBe(true);
+    expect(cache2.inFlightSize).toBe(0);
+
+    const freshAfterAbandon = await cache2.getOrLoad(
+      "c1:a2:sha2",
+      payload.byteLength,
+      async () => ({ stream: Readable.from(payload), contentType: "image/png" }),
+    );
+    expect(freshAfterAbandon.body).toEqual(payload);
+
+    // 3. Bounded load lifetime: a stalled upstream read times out, destroys the stream, and clears inFlight.
+    const cache3 = createAssetContentCache({ loadTimeoutMs: 25 });
+    const timedOutStream = new PassThrough();
+    await expect(
+      cache3.getOrLoad("c1:a3:sha3", payload.byteLength, async () => ({
+        stream: timedOutStream,
+        contentType: "image/png",
+      })),
+    ).rejects.toThrow(/timed out/i);
+    expect(timedOutStream.destroyed).toBe(true);
+    expect(cache3.inFlightSize).toBe(0);
+  });
 });

@@ -3,6 +3,7 @@ import type { GetObjectResult, StorageService } from "../storage/types.js";
 
 export const MAX_CACHEABLE_ASSET_BYTES = 256 * 1024;
 export const DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_ASSET_CACHE_LOAD_TIMEOUT_MS = 30_000;
 
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -78,7 +79,18 @@ export class AssetCacheOversizeStreamError extends Error {
   }
 }
 
-function readBoundedStream(stream: Readable, maxBytes: number): Promise<Buffer> {
+export class AssetCacheClientAbortedError extends Error {
+  constructor() {
+    super("Asset read aborted because waiting client disconnected");
+    this.name = "AssetCacheClientAbortedError";
+  }
+}
+
+function readBoundedStream(
+  stream: Readable,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -90,6 +102,7 @@ function readBoundedStream(stream: Readable, maxBytes: number): Promise<Buffer> 
       stream.removeListener("end", onEnd);
       stream.removeListener("error", onError);
       stream.removeListener("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
     };
 
     const fail = (err: unknown) => {
@@ -101,6 +114,19 @@ function readBoundedStream(stream: Readable, maxBytes: number): Promise<Buffer> 
       }
       reject(err instanceof Error ? err : new Error(String(err)));
     };
+
+    const onAbort = () => {
+      fail(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new AssetCacheClientAbortedError(),
+      );
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
 
     const onData = (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -130,6 +156,7 @@ function readBoundedStream(stream: Readable, maxBytes: number): Promise<Buffer> 
       }
     };
 
+    signal?.addEventListener("abort", onAbort, { once: true });
     stream.on("data", onData);
     stream.on("end", onEnd);
     stream.on("error", onError);
@@ -140,6 +167,11 @@ function readBoundedStream(stream: Readable, maxBytes: number): Promise<Buffer> 
 export interface AssetContentCacheOptions {
   maxEntryBytes?: number;
   maxTotalBytes?: number;
+  loadTimeoutMs?: number;
+}
+
+export interface AssetContentCacheLoadOptions {
+  signal?: AbortSignal;
 }
 
 export interface AssetContentCache {
@@ -147,17 +179,26 @@ export interface AssetContentCache {
   getOrLoad(
     key: string,
     expectedByteSize: number,
-    loader: () => Promise<GetObjectResult>,
+    loader: (signal: AbortSignal) => Promise<GetObjectResult>,
+    options?: AssetContentCacheLoadOptions,
   ): Promise<LoadedAssetContent>;
   readonly totalBytes: number;
   readonly size: number;
+  readonly inFlightSize: number;
+}
+
+interface InFlightLoadEntry {
+  promise: Promise<LoadedAssetContent>;
+  activeWaiters: number;
+  abortSharedLoad: (reason: Error) => void;
 }
 
 export function createAssetContentCache(options?: AssetContentCacheOptions): AssetContentCache {
   const maxEntryBytes = options?.maxEntryBytes ?? MAX_CACHEABLE_ASSET_BYTES;
   const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES;
+  const loadTimeoutMs = options?.loadTimeoutMs ?? DEFAULT_ASSET_CACHE_LOAD_TIMEOUT_MS;
   const entries = new Map<string, CachedAssetContent>();
-  const inFlight = new Map<string, Promise<LoadedAssetContent>>();
+  const inFlight = new Map<string, InFlightLoadEntry>();
   let currentTotalBytes = 0;
 
   function get(key: string): CachedAssetContent | undefined {
@@ -194,48 +235,144 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     currentTotalBytes += byteLength;
   }
 
+  function startSharedLoad(
+    key: string,
+    expectedByteSize: number,
+    loader: (signal: AbortSignal) => Promise<GetObjectResult>,
+  ): InFlightLoadEntry {
+    const sharedController = new AbortController();
+    let activeStream: Readable | null = null;
+    let settled = false;
+
+    const entry: InFlightLoadEntry = {
+      promise: null as unknown as Promise<LoadedAssetContent>,
+      activeWaiters: 0,
+      abortSharedLoad: (reason: Error) => {
+        if (settled) return;
+        if (inFlight.get(key) === entry) {
+          inFlight.delete(key);
+        }
+        if (!sharedController.signal.aborted) {
+          sharedController.abort(reason);
+        }
+        if (activeStream && !activeStream.destroyed) {
+          activeStream.destroy(reason);
+        }
+      },
+    };
+
+    const timeoutTimer =
+      loadTimeoutMs > 0
+        ? setTimeout(() => {
+          entry.abortSharedLoad(new Error(`Asset cache load timed out after ${loadTimeoutMs}ms`));
+        }, loadTimeoutMs)
+        : null;
+    timeoutTimer?.unref?.();
+
+    const sharedPromise = (async (): Promise<LoadedAssetContent> => {
+      try {
+        const object = await loader(sharedController.signal);
+        activeStream = object.stream;
+        if (sharedController.signal.aborted) {
+          if (!object.stream.destroyed) {
+            object.stream.destroy();
+          }
+          throw sharedController.signal.reason instanceof Error
+            ? sharedController.signal.reason
+            : new AssetCacheClientAbortedError();
+        }
+        const body = await readBoundedStream(object.stream, maxEntryBytes, sharedController.signal);
+        const isCompleteCacheableBody =
+          expectedByteSize > 0
+          && body.byteLength === expectedByteSize
+          && body.byteLength <= maxEntryBytes;
+
+        if (isCompleteCacheableBody) {
+          set(key, { body, contentType: object.contentType });
+          return { body, contentType: object.contentType, cached: true };
+        }
+
+        return { body, contentType: object.contentType, cached: false };
+      } finally {
+        settled = true;
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (inFlight.get(key) === entry) {
+          inFlight.delete(key);
+        }
+      }
+    })();
+
+    // Prevent unhandled rejection if every caller detaches before sharedPromise settles.
+    void sharedPromise.catch(() => {});
+
+    entry.promise = sharedPromise;
+    inFlight.set(key, entry);
+    return entry;
+  }
+
   function getOrLoad(
     key: string,
     expectedByteSize: number,
-    loader: () => Promise<GetObjectResult>,
+    loader: (signal: AbortSignal) => Promise<GetObjectResult>,
+    loadOptions?: AssetContentCacheLoadOptions,
   ): Promise<LoadedAssetContent> {
+    const callerSignal = loadOptions?.signal;
+    if (callerSignal?.aborted) {
+      return Promise.reject(new AssetCacheClientAbortedError());
+    }
+
     const cached = get(key);
     if (cached) {
       return Promise.resolve({ ...cached, cached: true });
     }
 
-    const existingInFlight = inFlight.get(key);
-    if (existingInFlight) {
-      return existingInFlight;
+    const entry = inFlight.get(key) ?? startSharedLoad(key, expectedByteSize, loader);
+    entry.activeWaiters += 1;
+
+    if (!callerSignal) {
+      return entry.promise.finally(() => {
+        entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+      });
     }
 
-    const loadPromise = (async (): Promise<LoadedAssetContent> => {
-      const object = await loader();
-      const body = await readBoundedStream(object.stream, maxEntryBytes);
-      const isCompleteCacheableBody =
-        expectedByteSize > 0
-        && body.byteLength === expectedByteSize
-        && body.byteLength <= maxEntryBytes;
+    return new Promise<LoadedAssetContent>((resolve, reject) => {
+      let detached = false;
 
-      if (isCompleteCacheableBody) {
-        set(key, { body, contentType: object.contentType });
-        return { body, contentType: object.contentType, cached: true };
+      const onCallerAbort = () => {
+        if (detached) return;
+        detached = true;
+        entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+        const abortError = new AssetCacheClientAbortedError();
+        if (entry.activeWaiters === 0) {
+          entry.abortSharedLoad(abortError);
+        }
+        reject(abortError);
+      };
+
+      if (callerSignal.aborted) {
+        onCallerAbort();
+        return;
       }
 
-      return { body, contentType: object.contentType, cached: false };
-    })();
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
 
-    inFlight.set(key, loadPromise);
-    void loadPromise.then(
-      () => {
-        if (inFlight.get(key) === loadPromise) inFlight.delete(key);
-      },
-      () => {
-        if (inFlight.get(key) === loadPromise) inFlight.delete(key);
-      },
-    );
-
-    return loadPromise;
+      entry.promise.then(
+        (result) => {
+          if (detached) return;
+          detached = true;
+          callerSignal.removeEventListener("abort", onCallerAbort);
+          entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+          resolve(result);
+        },
+        (err) => {
+          if (detached) return;
+          detached = true;
+          callerSignal.removeEventListener("abort", onCallerAbort);
+          entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+          reject(err);
+        },
+      );
+    });
   }
 
   return {
@@ -246,6 +383,9 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     },
     get size() {
       return entries.size;
+    },
+    get inFlightSize() {
+      return inFlight.size;
     },
   };
 }
