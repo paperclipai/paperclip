@@ -424,6 +424,17 @@ interface InFlightLoadEntry {
   abortSharedLoad: (reason: Error) => void;
 }
 
+interface QueuedComputeWaiter {
+  key: string;
+  expectedSourceBytes: number;
+  reservedSourceBytes: number;
+  loader: (signal: AbortSignal) => Promise<ComputedAssetContent>;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  resolve: (result: ComputedAssetResult) => void;
+  reject: (err: unknown) => void;
+}
+
 export function createAssetContentCache(options?: AssetContentCacheOptions): AssetContentCache {
   const maxEntryBytes = options?.maxEntryBytes ?? MAX_CACHEABLE_ASSET_BYTES;
   const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES;
@@ -444,16 +455,7 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
   const entries = new Map<string, CachedAssetContent>();
   const inFlight = new Map<string, InFlightLoadEntry>();
   const uncacheableComputeKeys = new Set<string>();
-  const queuedComputeWaiters: Array<{
-    key: string;
-    expectedSourceBytes: number;
-    reservedSourceBytes: number;
-    loader: (signal: AbortSignal) => Promise<ComputedAssetContent>;
-    signal?: AbortSignal;
-    onAbort?: () => void;
-    resolve: (result: ComputedAssetResult) => void;
-    reject: (err: unknown) => void;
-  }> = [];
+  const queuedComputeWaiters: QueuedComputeWaiter[] = [];
   let currentTotalBytes = 0;
   let currentInFlightBytes = 0;
   let activeBackgroundLoads = 0;
@@ -723,51 +725,49 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     return result;
   }
 
+  function dequeueComputeWaiter(waiter: QueuedComputeWaiter): boolean {
+    const idx = queuedComputeWaiters.indexOf(waiter);
+    if (idx === -1) return false;
+    queuedComputeWaiters.splice(idx, 1);
+    if (waiter.onAbort) {
+      waiter.signal?.removeEventListener("abort", waiter.onAbort);
+    }
+    return true;
+  }
+
   function drainComputeQueue(): void {
     while (queuedComputeWaiters.length > 0) {
       const next = queuedComputeWaiters[0]!;
       if (next.signal?.aborted) {
-        queuedComputeWaiters.shift();
-        if (next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
+        dequeueComputeWaiter(next);
         next.reject(new AssetCacheClientAbortedError());
         continue;
       }
       const cached = get(next.key);
       if (cached) {
-        queuedComputeWaiters.shift();
-        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
-        next.resolve({
-          kind: "buffer",
-          body: cached.body,
-          contentType: cached.contentType,
-          cached: true,
-        });
+        dequeueComputeWaiter(next);
+        next.resolve({ kind: "buffer", body: cached.body, contentType: cached.contentType, cached: true });
         continue;
       }
-      if (uncacheableComputeKeys.has(next.key)) {
-        queuedComputeWaiters.shift();
-        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+      if (
+        uncacheableComputeKeys.has(next.key)
+        || maxInFlightComputes <= 0
+        || next.reservedSourceBytes > maxComputeSourceBytes
+      ) {
+        dequeueComputeWaiter(next);
         next.reject(new AssetCacheBypassError());
         continue;
       }
       const existing = inFlight.get(next.key);
       if (existing) {
-        queuedComputeWaiters.shift();
-        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+        dequeueComputeWaiter(next);
         awaitSharedComputeEntry(existing, next.signal).then(next.resolve, next.reject);
-        continue;
-      }
-      if (maxInFlightComputes <= 0 || next.reservedSourceBytes > maxComputeSourceBytes) {
-        queuedComputeWaiters.shift();
-        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
-        next.reject(new AssetCacheBypassError());
         continue;
       }
       if (!canStartCompute(next.reservedSourceBytes)) {
         break;
       }
-      queuedComputeWaiters.shift();
-      if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+      dequeueComputeWaiter(next);
       try {
         const entry = startSharedCompute(next.key, next.expectedSourceBytes, next.loader);
         awaitSharedComputeEntry(entry, next.signal).then(next.resolve, next.reject);
@@ -971,7 +971,7 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     }
 
     return new Promise<ComputedAssetResult>((resolve, reject) => {
-      const waiter: (typeof queuedComputeWaiters)[number] = {
+      const waiter: QueuedComputeWaiter = {
         key,
         expectedSourceBytes,
         reservedSourceBytes,
@@ -982,9 +982,7 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
       };
       if (callerSignal) {
         waiter.onAbort = () => {
-          const idx = queuedComputeWaiters.indexOf(waiter);
-          if (idx !== -1) {
-            queuedComputeWaiters.splice(idx, 1);
+          if (dequeueComputeWaiter(waiter)) {
             drainComputeQueue();
           }
           reject(new AssetCacheClientAbortedError());

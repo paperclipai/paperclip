@@ -8,6 +8,9 @@ export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 15 * 60_000;
 export const DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY = Math.min(4, Math.max(2, os.availableParallelism()));
 
 export interface AgentAvatarPoolOptions {
+  concurrency?: number;
+  maxQueue?: number;
+  idleTimeoutMs?: number;
   prewarmOnCreate?: boolean;
 }
 
@@ -58,11 +61,18 @@ let cachedWorkerTarget: ReturnType<typeof resolveWorkerTarget> | undefined;
 
 /** Lazy, bounded workers isolate geometry/rasterization from the API event loop. */
 export function createAgentAvatarPool(
-  concurrency = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
-  maxQueue = 64,
-  idleTimeoutMs = DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
-  options?: AgentAvatarPoolOptions,
+  concurrencyOrOptions: number | AgentAvatarPoolOptions = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
+  maxQueueArg = 64,
+  idleTimeoutMsArg = DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+  optionsArg?: AgentAvatarPoolOptions,
 ) {
+  const options = typeof concurrencyOrOptions === "object" ? concurrencyOrOptions : optionsArg;
+  const concurrency =
+    typeof concurrencyOrOptions === "number"
+      ? concurrencyOrOptions
+      : (options?.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY);
+  const maxQueue = options?.maxQueue ?? maxQueueArg;
+  const idleTimeoutMs = options?.idleTimeoutMs ?? idleTimeoutMsArg;
   const queue: Job[] = [];
   let active = 0;
   const idle: Worker[] = [];
