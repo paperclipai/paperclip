@@ -48,7 +48,7 @@ import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRe
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import type {
@@ -1161,44 +1161,27 @@ export async function listReusableSandboxLeaseCandidates(db: Db, input: {
   issueId: string | null;
   agentId: string;
   heartbeatRunId: string;
+  environmentsSvc?: ReturnType<typeof environmentService>;
 }): Promise<EnvironmentLease[]> {
-  const rows = await db
-    .select()
-    .from(environmentLeases)
-    .where(
-      and(
-        eq(environmentLeases.companyId, input.companyId),
-        eq(environmentLeases.environmentId, input.environmentId),
-        eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-        reusableSandboxNotKeptAfterReplacementSql(),
-        or(
-          inArray(environmentLeases.status, ["released", "retained"]),
-          and(
-            eq(environmentLeases.status, "active"),
-            eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
-          ),
-        ),
-        input.executionWorkspaceId !== null
-          ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
-          : and(
-              sql`${environmentLeases.executionWorkspaceId} is null`,
-              eq(environmentLeases.issueId, input.issueId!),
-            ),
-        sql`${environmentLeases.metadata}->>'agentId' = ${input.agentId}`,
-      ),
-    )
-    .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt));
-  return rows
-    .map(toEnvironmentLeaseSnapshot)
-    .filter(
-      (lease) =>
-        lease.leasePolicy === "reuse_by_environment" &&
-        !reusableSandboxKeptAfterReplacement(lease) &&
-        reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
-        lease.executionWorkspaceId === input.executionWorkspaceId &&
-        (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
-        lease.metadata?.agentId === input.agentId,
-    );
+  const svc = input.environmentsSvc ?? environmentService(db);
+  const leases = await svc.listLeases(input.environmentId, {
+    companyId: input.companyId,
+    leasePolicy: "reuse_by_environment",
+    reusableForRunId: input.heartbeatRunId,
+    executionWorkspaceId: input.executionWorkspaceId,
+    issueId: input.issueId,
+    agentId: input.agentId,
+    excludeKeptAfterReplacement: true,
+  });
+  return leases.filter(
+    (lease) =>
+      lease.leasePolicy === "reuse_by_environment" &&
+      !reusableSandboxKeptAfterReplacement(lease) &&
+      reusableLeaseCanBeResumed({ lease, heartbeatRunId: input.heartbeatRunId }) &&
+      lease.executionWorkspaceId === input.executionWorkspaceId &&
+      (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
+      lease.metadata?.agentId === input.agentId,
+  );
 }
 
 function reusableLeaseCanBeResumed(input: {
@@ -1881,6 +1864,7 @@ function createSandboxEnvironmentDriver(
               issueId: input.issueId,
               agentId: input.agentId!,
               heartbeatRunId: input.heartbeatRunId!,
+              environmentsSvc,
             }),
           ),
         ]);
