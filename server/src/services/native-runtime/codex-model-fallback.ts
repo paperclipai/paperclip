@@ -84,7 +84,8 @@ function readCachedRemoteCodexVersion(
   runner: CommandManagedRuntimeRunner,
   nowMs: number,
 ): string | null {
-  if (target.transport === "sandbox" && !target.leaseId) {
+  if (target.transport !== "sandbox") return null;
+  if (!target.leaseId) {
     const map = sandboxRunnerCodexCliVersionCache.get(runner);
     const entry = map?.get(target.remoteCwd);
     if (!entry) return null;
@@ -94,9 +95,7 @@ function readCachedRemoteCodexVersion(
     }
     return entry.version;
   }
-  const key = target.transport === "ssh"
-    ? `ssh:${target.spec.host}:${target.spec.port ?? 22}:${target.spec.username ?? ""}:${target.remoteCwd}`
-    : `sandbox:${target.environmentId ?? ""}:${target.leaseId}:${target.remoteCwd}`;
+  const key = `sandbox:${target.environmentId ?? ""}:${target.leaseId}:${target.remoteCwd}`;
   const entry = remoteCodexCliVersionCache.get(key);
   if (!entry) return null;
   if (nowMs - entry.cachedAtMs >= REMOTE_CODEX_CLI_VERSION_CACHE_TTL_MS) {
@@ -114,7 +113,8 @@ function rememberRemoteCodexVersion(
   version: string,
   nowMs: number,
 ): void {
-  if (target.transport === "sandbox" && !target.leaseId) {
+  if (target.transport !== "sandbox") return;
+  if (!target.leaseId) {
     let map = sandboxRunnerCodexCliVersionCache.get(runner);
     if (!map) {
       map = new Map();
@@ -123,9 +123,7 @@ function rememberRemoteCodexVersion(
     map.set(target.remoteCwd, { version, cachedAtMs: nowMs });
     return;
   }
-  const key = target.transport === "ssh"
-    ? `ssh:${target.spec.host}:${target.spec.port ?? 22}:${target.spec.username ?? ""}:${target.remoteCwd}`
-    : `sandbox:${target.environmentId ?? ""}:${target.leaseId}:${target.remoteCwd}`;
+  const key = `sandbox:${target.environmentId ?? ""}:${target.leaseId}:${target.remoteCwd}`;
   remoteCodexCliVersionCache.delete(key);
   while (remoteCodexCliVersionCache.size >= MAX_CACHED_REMOTE_CODEX_CLI_VERSIONS) {
     remoteCodexCliVersionCache.delete(remoteCodexCliVersionCache.keys().next().value!);

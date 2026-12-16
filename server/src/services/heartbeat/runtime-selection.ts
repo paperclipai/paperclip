@@ -680,6 +680,34 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             remoteCodexNpmSpec: runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC,
           }))
         : Promise.resolve(null),
+      nativeRuntimeResolution.profile.backend === "muse_external"
+        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
+        : Promise.resolve(undefined),
+      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
+        ? dotRunnerBroker(db).snapshot(
+            agent.companyId,
+            agent.id,
+            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
+            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+          )
+        : Promise.resolve(undefined),
+    ]);
+    const resumeStatePromise = loadResumeState();
+    const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
+    resumeStatePromise.catch(() => {});
+    readOnlyInputsPromise.catch(() => {});
+    let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
+    try {
+      preparedInstructions = input.config.preparedInstructionsPromise
+        ? await input.config.preparedInstructionsPromise
+        : { runtimeConfig, instructionCopy };
+    } catch (error) {
+      await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
+      throw error;
+    }
+    const preparedRuntimeConfig = preparedInstructions.runtimeConfig;
+    const preparedInstructionCopy = preparedInstructions.instructionCopy;
+    const loadFreshPostInstructionInputs = () => Promise.allSettled([
       context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
         ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
             db,
@@ -710,6 +738,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 ? [interactionId]
                 : [],
           })),
+      measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        db,
+        agent,
+        runId: run.id,
+        runtimeConfig: preparedRuntimeConfig,
+        runtimeSkillEntries,
+        instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
+      })),
       agent.adapterType === "paperclip_runner"
         ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
             resolveAntigravitySwarmRun(db, {
@@ -718,54 +754,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             }),
           )
         : Promise.resolve(false as const),
-      nativeRuntimeResolution.profile.backend === "muse_external"
-        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
-        : Promise.resolve(undefined),
-      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
-        ? dotRunnerBroker(db).snapshot(
-            agent.companyId,
-            agent.id,
-            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
-            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
-          )
-        : Promise.resolve(undefined),
     ]);
-    const resumeStatePromise = loadResumeState();
-    const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
-    const completionContractPromise = loadCompletionContract();
-    resumeStatePromise.catch(() => {});
-    readOnlyInputsPromise.catch(() => {});
-    completionContractPromise.catch(() => {});
-    let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
-    try {
-      preparedInstructions = input.config.preparedInstructionsPromise
-        ? await input.config.preparedInstructionsPromise
-        : { runtimeConfig, instructionCopy };
-    } catch (error) {
-      await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise, completionContractPromise]);
-      throw error;
-    }
-    const preparedRuntimeConfig = preparedInstructions.runtimeConfig;
-    const preparedInstructionCopy = preparedInstructions.instructionCopy;
-    const loadFreshPostInstructionInputs = () =>
-      measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
-        db,
-        agent,
-        runId: run.id,
-        runtimeConfig: preparedRuntimeConfig,
-        runtimeSkillEntries,
-        instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
-      }));
-    const [resumeStateResult, readOnlyInputsResult, completionContractResult, nativeRuntimeContextResult] = await Promise.allSettled([
+    const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
       resumeStatePromise,
       readOnlyInputsPromise,
-      completionContractPromise,
+      loadCompletionContract(),
       persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshPostInstructionInputs(),
     ]);
     if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
     if (readOnlyInputsResult.status === "rejected") throw readOnlyInputsResult.reason;
     if (completionContractResult.status === "rejected") throw completionContractResult.reason;
-    if (nativeRuntimeContextResult.status === "rejected") throw nativeRuntimeContextResult.reason;
+    if (postInstructionInputsResult.status === "rejected") throw postInstructionInputsResult.reason;
     const completionContract = completionContractResult.value;
     const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
     if (portable) pluginTaskDescription = portable.description;
@@ -872,11 +871,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         pinnedReviewContextResult,
         workspaceMigrationResult,
         codexCliVersionResult,
-        interactionResponsesResult,
-        antigravitySwarmResult,
         museBindingResult,
         dotBindingResult,
       ] = readOnlyInputsResult.value!;
+      const [
+        interactionResponsesResult,
+        nativeRuntimeContextResult,
+        antigravitySwarmResult,
+      ] = postInstructionInputsResult.value!;
       const interactionResponses = unwrapSettled(interactionResponsesResult);
       const managedProfile = unwrapSettled(managedProfileResult);
       const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
@@ -884,7 +886,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       const pinnedReviewContext = unwrapSettled(pinnedReviewContextResult);
       const museBinding = unwrapSettled(museBindingResult);
       const dotBinding = unwrapSettled(dotBindingResult);
-      const nativeRuntimeContext = nativeRuntimeContextResult.value!;
+      const nativeRuntimeContext = unwrapSettled(nativeRuntimeContextResult);
       const workspaceMigration = unwrapSettled(workspaceMigrationResult);
       const antigravitySwarm = unwrapSettled(antigravitySwarmResult);
       const preloadedCodexCliVersion = unwrapSettled(codexCliVersionResult);
