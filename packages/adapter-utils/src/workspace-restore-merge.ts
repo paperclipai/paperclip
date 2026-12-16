@@ -4,7 +4,7 @@ import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkspaceManifest, WorkspaceManifestMap, workspacePathMatcher, type PathManifest, type WorkspacePaths, type WorkspaceManifestWriter } from "./workspace-manifest.js";
-import { describeRestoredRepositories, isWithheldEntry, planRestoredRepositories, writeOrdinarySettings, opensRepository } from "./restored-repositories.js";
+import { describeRestoredRepositories, planRestoredRepositories, writeOrdinarySettings, opensRepository } from "./restored-repositories.js";
 import { shouldExcludePath } from "./exclude-patterns.js";
 import { runSnapshotThread } from "./workspace-snapshot-thread.js";
 import type { WorkspaceRestoreDiagnostic } from "./workspace-restore-diagnostics.js";
@@ -827,18 +827,18 @@ export async function mergeDirectoryWithBaseline(input: {
         if (message) await input.onRepositoryFilesLeftOut?.(message);
         await input.beforeApply?.();
         for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
-          if (baselineEntry.kind === "dir" || source.entries.has(relative) || plan?.kept.has(relative)) continue;
+          if (baselineEntry.kind === "dir" || source.entries.has(relative) || plan?.staysLocal(relative)) continue;
           if (!entriesMatch(current.entries.get(relative), baselineEntry)) continue;
           await fs.rm(path.join(canonicalTargetDir, relative), { recursive: true, force: true });
         }
         // Reverse path order visits descendants before their parent directory.
         for (const [relative, entry] of orderedEntries(input.baseline, true)) {
-          if (entry.kind === "dir" && !source.entries.has(relative) && !plan?.kept.has(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
+          if (entry.kind === "dir" && !source.entries.has(relative) && !plan?.staysLocal(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "ENOTDIR") throw error;
           });
         }
         const apply = async (relative: string, entry: SnapshotEntry) => {
-          if (plan && isWithheldEntry(relative, plan.withheld)) return;
+          if (plan?.staysLocal(relative)) return;
           if (!entriesMatch(input.baseline.entries.get(relative), entry) &&
               !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude);
         }
@@ -853,6 +853,22 @@ export async function mergeDirectoryWithBaseline(input: {
       } finally { await disposeDirectorySnapshot(current); }
     });
   } finally { await disposeDirectorySnapshot(source); }
+}
+
+export async function mergeDirectoryWithoutBaseline(input: {
+  sourceDir: string;
+  targetDir: string;
+  exclude: string[];
+  onRepositoryFilesLeftOut?: (message: string) => void | Promise<void>;
+}): Promise<void> {
+  const { exclude, ...directories } = input;
+  await fs.mkdir(input.targetDir, { recursive: true });
+  const baseline = await captureDirectorySnapshot(input.targetDir, { exclude, diskBacked: true });
+  try {
+    await mergeDirectoryWithBaseline({ ...directories, baseline, checkRepositories: true });
+  } finally {
+    await disposeDirectorySnapshot(baseline);
+  }
 }
 
 export async function directoryEntryMatchesBaseline(

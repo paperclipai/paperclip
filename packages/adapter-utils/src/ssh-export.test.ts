@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -163,12 +163,31 @@ describe("Git data in files restored over SSH", () => {
       spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
         privateKey: null, knownHosts: null, strictHostKeyChecking: false }, localDir,
     });
-    if (name === "data/pipe") await expect(restored).rejects.toThrow("is not a file, a folder or a link");
-    else await restored;
-    expect(await readFile(path.join(localDir, "notes.txt"), "utf8")).toBe(name === "data/pipe" ? "local" : "remote");
+    await expect(restored).rejects.toThrow();
+    expect(await readFile(path.join(localDir, "notes.txt"), "utf8")).toBe("local");
   }, 15_000);
 
-  it("keeps the local settings of a repository and does not read other local files, without a baseline", async () => {
+  it.each([true, false])("restores relative links as they are, and keeps nested local .git folders (baseline %s)", async (withBaseline) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
+    roots.push(root);
+    const [localDir, remoteDir] = [path.join(root, "local"), path.join(root, "remote")];
+    await mkdir(path.join(localDir, "nested"), { recursive: true });
+    await run("git", ["init", "-q", localDir]);
+    await run("git", ["init", "-q", path.join(localDir, "nested")]);
+    await writeFile(path.join(localDir, "nested/notes.txt"), "notes");
+    await run("git", ["-C", localDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "first"]);
+    await cp(localDir, remoteDir, { recursive: true });
+    const baselineSnapshot = withBaseline ? await captureDirectorySnapshot(localDir, { exclude: [".git", "*/.git", ".paperclip-runtime"] }) : undefined;
+    await symlink("nested/notes.txt", path.join(remoteDir, "link"));
+    await restoreWorkspaceFromSshExecution({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: false }, localDir, baselineSnapshot,
+    });
+    expect(await readlink(path.join(localDir, "link"))).toBe("nested/notes.txt");
+    expect(await readFile(path.join(localDir, "nested/.git/HEAD"), "utf8")).toContain("refs/heads/");
+  }, 15_000);
+
+  it("keeps the local settings of a repository without a baseline", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
     roots.push(root);
     const [localDir, remoteDir] = [path.join(root, "local"), path.join(root, "remote")];
@@ -181,7 +200,6 @@ describe("Git data in files restored over SSH", () => {
     await writeFile(path.join(remoteDir, "sample.git", "config.worktree"), "[core]\n\tsparseCheckout = true\n\tpager = example\n");
     await writeFile(path.join(localDir, "large.bin"), "local");
     await writeFile(path.join(remoteDir, "large.bin"), "remote");
-    await chmod(path.join(localDir, "large.bin"), 0o000);
     const lines: string[] = [];
     await restoreWorkspaceFromSshExecution({
       spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,

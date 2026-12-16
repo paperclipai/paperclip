@@ -21,8 +21,7 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
-import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
-import { applyRepositoryPlanToStaging, describeRestoredRepositories } from "./restored-repositories.js";
+import { mergeDirectoryWithBaseline, mergeDirectoryWithoutBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
   type RuntimeProgressDirection,
@@ -649,27 +648,9 @@ async function runSshScript(
   );
 }
 
-async function clearLocalDirectory(
-  localDir: string,
-  preserveEntries: string[] = [],
-  preserveNamesAtAnyDepth: string[] = [],
-): Promise<void> {
+async function clearLocalDirectory(localDir: string): Promise<void> {
   await fs.mkdir(localDir, { recursive: true });
-  const preserve = new Set([...preserveEntries, ...preserveNamesAtAnyDepth]);
-  const entries = await fs.readdir(localDir, { withFileTypes: true });
-  await Promise.all(
-    entries
-      .filter((entry) => !preserve.has(entry.name))
-      .map(async (entry) => {
-        const entryPath = path.join(localDir, entry.name);
-        if (preserveNamesAtAnyDepth.length > 0 && entry.isDirectory()) {
-          await clearLocalDirectory(entryPath, [], preserveNamesAtAnyDepth);
-          if ((await fs.readdir(entryPath)).length === 0) await fs.rmdir(entryPath);
-          return;
-        }
-        await fs.rm(entryPath, { recursive: true, force: true });
-      }),
-  );
+  for (const name of await fs.readdir(localDir)) await fs.rm(path.join(localDir, name), { recursive: true, force: true });
 }
 
 async function copyDirectoryContents(sourceDir: string, targetDir: string): Promise<void> {
@@ -680,6 +661,7 @@ async function copyDirectoryContents(sourceDir: string, targetDir: string): Prom
       recursive: true,
       force: true,
       preserveTimestamps: true,
+      verbatimSymlinks: true,
     });
   }));
 }
@@ -1940,9 +1922,6 @@ export async function syncDirectoryFromSsh(input: {
   remoteDir: string;
   localDir: string;
   exclude?: string[];
-  preserveLocalEntries?: string[];
-  preserveLocalNamesAtAnyDepth?: string[];
-  checkRepositorySettings?: boolean;
   onProgress?: RuntimeProgressSink;
   progressLabel?: string;
 }): Promise<void> {
@@ -2043,19 +2022,7 @@ export async function syncDirectoryFromSsh(input: {
     });
     await progress?.finish();
 
-    if (input.checkRepositorySettings) {
-      const preservedNames = new Set(input.preserveLocalNamesAtAnyDepth);
-      const preservedEntries = new Set([...input.preserveLocalEntries ?? [], ...preservedNames]);
-      const message = describeRestoredRepositories(await applyRepositoryPlanToStaging({
-        stagingDir, localDir: input.localDir,
-        isPreserved: (relative) => {
-          const names = relative.split("/");
-          return preservedEntries.has(names[0]!) || names.some((name) => preservedNames.has(name));
-        },
-      }));
-      if (message) await input.onProgress?.(message);
-    }
-    await clearLocalDirectory(input.localDir, input.preserveLocalEntries, input.preserveLocalNamesAtAnyDepth);
+    await clearLocalDirectory(input.localDir);
     await copyDirectoryContents(stagingDir, input.localDir);
   } catch (error) {
     await progress?.fail();
@@ -2247,39 +2214,36 @@ async function restoreWorkspaceRootFromSsh(input: {
     }
     return;
   }
-  const gitSnapshot = await readLocalGitWorkspaceSnapshot(input.localDir);
-
-  if (gitSnapshot) {
-    const projectRepositoryEntries = input.hasProjectRepositories ? [PROJECT_REPOSITORIES_DIR] : [];
+  const excluded = [".paperclip-runtime"];
+  if (await readLocalGitWorkspaceSnapshot(input.localDir)) {
+    excluded.push(".git");
+    if (input.hasProjectRepositories) excluded.push(PROJECT_REPOSITORIES_DIR);
     await exportGitWorkspaceFromSsh({
       spec: input.spec,
       remoteDir,
       localDir: input.localDir,
       onProgress: input.onProgress,
     });
+  }
+  const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-sync-back-"));
+  try {
     await syncDirectoryFromSsh({
       spec: input.spec,
       remoteDir,
-      localDir: input.localDir,
-      exclude: [".git", ".paperclip-runtime", ...projectRepositoryEntries],
-      preserveLocalEntries: projectRepositoryEntries,
-      preserveLocalNamesAtAnyDepth: [".git"],
-      checkRepositorySettings: true,
+      localDir: stagingDir,
+      exclude: excluded,
       onProgress: input.onProgress,
       progressLabel: input.progressLabel,
     });
-    return;
+    await mergeDirectoryWithoutBaseline({
+      sourceDir: stagingDir,
+      targetDir: input.localDir,
+      exclude: excluded.map((name) => `*/${name}`),
+      onRepositoryFilesLeftOut: (message) => input.onProgress?.(message),
+    });
+  } finally {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   }
-
-  await syncDirectoryFromSsh({
-    spec: input.spec,
-    remoteDir,
-    localDir: input.localDir,
-    exclude: [".paperclip-runtime"],
-    checkRepositorySettings: true,
-    onProgress: input.onProgress,
-    progressLabel: input.progressLabel,
-  });
 }
 
 export async function ensureSshWorkspaceReady(

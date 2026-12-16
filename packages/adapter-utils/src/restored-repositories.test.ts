@@ -5,8 +5,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatRepositorySettings, readRepositorySettingsFile } from "./repository-settings.js";
-import { applyRepositoryPlanToStaging, planRestoredRepositories } from "./restored-repositories.js";
-import { captureDirectorySnapshot, mergeDirectoryWithBaseline, type DirectorySnapshot } from "./workspace-restore-merge.js";
+import { planRestoredRepositories, type RestoredSettingsLimits } from "./restored-repositories.js";
+import { captureDirectorySnapshot, mergeDirectoryWithBaseline, mergeDirectoryWithoutBaseline, type DirectorySnapshot } from "./workspace-restore-merge.js";
 
 const git = async (...args: string[]) => (await promisify(execFile)("git", args, {
   env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull },
@@ -57,7 +57,13 @@ async function restore(change: (directory: string) => Promise<void>, meanwhile?:
     await removeUnchangedFiles(sourceDir, baseline, source);
   }
   await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir: local, ...source ? { snapshots: { source } } : {}, checkRepositories: true, onRepositoryFilesLeftOut: (message) => { messages.push(message); } });
-  return [...(messages[0] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]!).sort();
+  return namesIn(messages);
+}
+const namesIn = (texts: string[]) => texts.flatMap((text) => [...text.matchAll(/"([^"]+)"/g)].map((match) => match[1]!)).sort();
+async function restoreWithoutBaseline() {
+  messages = [];
+  await mergeDirectoryWithoutBaseline({ sourceDir: incoming, targetDir: local, exclude: [], onRepositoryFilesLeftOut: (message) => { messages.push(message); } });
+  return namesIn(messages);
 }
 const exists = (relative: string) => fs.lstat(path.join(local, relative)).then(() => true, () => false);
 const place = async (directory: string, at: string) => {
@@ -198,7 +204,7 @@ describe("Git data in restored files", () => {
       await fs.mkdir(path.join(directory, "project/.git/hooks"));
       await fs.writeFile(path.join(directory, "project/.git/hooks/post-checkout"), "example");
     });
-    expect(reported).toEqual(["project/.git/HEAD", "project/.git/hooks", "project/.git/hooks/post-checkout", "project/.git/logs/HEAD", "project/.git/logs/refs"]);
+    expect(reported).toEqual(["HEAD", "hooks", "logs/HEAD", "logs/refs", "objects", "refs"].map((name) => `project/.git/${name}`));
   });
 
   it("completes a repository when the same run replaces unknown settings from an earlier run", async () => {
@@ -374,9 +380,8 @@ describe("files that a run deletes from a repository", () => {
     await prepare();
     await fs.cp(local, incoming, { recursive: true });
     await remove(...stays ? ["project/.git/config", "project/.git/hooks"] : ["project/.git"])(incoming);
-    const plan = await applyRepositoryPlanToStaging({ stagingDir: incoming, localDir: local, isPreserved: () => false });
-    expect([...plan.kept].sort()).toEqual(stays ? ["project/.git/config", "project/.git/hooks/pre-commit"] : []);
-    expect(await fs.lstat(path.join(incoming, "project/.git/hooks/pre-commit")).then(() => true, () => false)).toBe(stays);
+    expect(await restoreWithoutBaseline()).toEqual(stays ? ["project/.git/config", "project/.git/hooks/pre-commit"] : []);
+    expect(await exists("project/.git/hooks/pre-commit")).toBe(stays);
   });
 });
 
@@ -408,7 +413,7 @@ describe("files that stay, change or disappear next to a restored repository", (
     expect(await restore(async (directory) => {
       await fs.rm(path.join(directory, "link"), { recursive: true });
       await write(directory, { link: `link:${path.join(root, "outside")}` });
-    })).toEqual(["link", "link/repo"]);
+    })).toEqual(["link"]);
   });
 
   it("uses a local HEAD file that became valid during the run", async () => {
@@ -434,7 +439,7 @@ describe("files that stay, change or disappear next to a restored repository", (
     expect(await restore(async (directory) => {
       await fs.rm(path.join(directory, "link"), { recursive: true });
       await write(directory, { link: `link:${path.join(root, "outside")}` });
-    }, (directory) => write(directory, { "p/.git": "gitdir: ../link/repo\n" }))).toEqual(["link", "link/repo"]);
+    }, (directory) => write(directory, { "p/.git": "gitdir: ../link/repo\n" }))).toEqual(["link"]);
   });
 
   it("keeps a local file that changed during the run although the run deleted it", async () => {
@@ -500,6 +505,13 @@ describe("files that stay, change or disappear next to a restored repository", (
     })).toEqual(["link", "r/config"]);
   });
 
+  it.runIf(process.platform === "darwin")("checks a .git file that replaces one in another letter case", async () => {
+    await place(local, "inside");
+    await fs.mkdir(path.join(local, "p"));
+    expect(await restore((directory) => write(directory, { "p/.git": "gitdir: ../../outside\n" }), (directory) => write(directory, { "p/.GIT": "gitdir: ../inside\n" }))).toEqual(["p/.git"]);
+    expect(await fs.readFile(path.join(local, "p/.git"), "utf8")).toBe("gitdir: ../inside\n");
+  });
+
   it.runIf(process.platform === "darwin")("follows names in another letter case where the file system does", async () => {
     await write(local, { ...worktree, "w/commondir": "../COMMON\n", ...common });
     expect(await restore((directory) => write(directory, { "common/config": UNKNOWN }))).toEqual(["common/config"]);
@@ -530,8 +542,6 @@ describe("a workspace that changes during the check", () => {
 });
 
 describe("a restore without a baseline", () => {
-  const plan = () => applyRepositoryPlanToStaging({ stagingDir: incoming, localDir: local, isPreserved: () => false });
-
   it.each(["config", "hooks/pre-commit"])("finds a change in a large %s file with the same size and time", async (name) => {
     await place(local, "project/.git");
     await fs.mkdir(path.join(local, "project/.git/hooks"));
@@ -542,8 +552,8 @@ describe("a restore without a baseline", () => {
     await fs.writeFile(changed, (await fs.readFile(file, "utf8")).replace("pager = first", "pager = other"));
     const { atime, mtime } = await fs.stat(file);
     await fs.utimes(changed, atime, mtime);
-    expect([...(await plan()).withheld]).toEqual([`project/.git/${name}`]);
-    expect(await fs.readFile(changed, "utf8")).toBe(await fs.readFile(file, "utf8"));
+    expect(await restoreWithoutBaseline()).toEqual([`project/.git/${name}`]);
+    expect(await fs.readFile(file, "utf8")).toContain("pager = first");
   });
 
   it.skipIf(process.platform === "win32").each(["config", "HEAD", "commondir", "hooks/pre-commit", "../.git"])("does not wait for a named pipe at %s", async (name) => {
@@ -552,7 +562,7 @@ describe("a restore without a baseline", () => {
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.rm(file, { recursive: true, force: true });
     await promisify(execFile)("mkfifo", [file === path.join(incoming, "project/.git") ? path.join(incoming, "project/.git") : file]);
-    const result = await Promise.race([plan().then(() => "finished"), new Promise((resolve) => setTimeout(resolve, 5_000, "waiting"))]);
+    const result = await Promise.race([restoreWithoutBaseline().then(() => "finished"), new Promise((resolve) => setTimeout(resolve, 5_000, "waiting"))]);
     expect(result).toBe("finished");
   }, 10_000);
 });
@@ -595,13 +605,16 @@ describe.each(SENT)("ordinary projects when the run sends %s", (mode) => {
 
 describe("the limit for settings files in one restore", () => {
   beforeEach(() => { sent = "all files"; });
-  const plan = async (limits: { files: number; timeMs: number }) => {
+  const plan = async (limits: Partial<RestoredSettingsLimits>) => {
     const entries = (await captureDirectorySnapshot(incoming, { exclude: [] })).entries;
-    return await planRestoredRepositories({ sourceDir: incoming, targetDir: local, source: entries, local: new Map(), isChanged: () => true, isRemoved: () => false, limits });
+    return await planRestoredRepositories({ sourceDir: incoming, targetDir: local, source: entries, local: new Map(), isChanged: () => true, isRemoved: () => false, limits: { files: 1_000, bytes: 1024 * 1024, timeMs: 30_000, ...limits } });
   };
 
-  it.each([["files", { files: 3, timeMs: 30_000 }, 2], ["time", { files: 1_000, timeMs: 0 }, 5]] as const)("leaves out the settings above the limit for %s", async (_name, limits, count) => {
-    for (let index = 0; index < 5; index += 1) await place(incoming, `modules/${index}`);
+  it.each([["files", { files: 3 }, 2], ["bytes", { bytes: 400 }, 3], ["time", { timeMs: 0 }, 5]] as const)("leaves out the settings above the limit for %s", async (_name, limits, count) => {
+    for (let index = 0; index < 5; index += 1) {
+      await place(incoming, `modules/${index}`);
+      await fs.writeFile(path.join(incoming, `modules/${index}/config`), `# ${"a".repeat(170)}\n[core]\n\tbare = false\n`);
+    }
     const result = await plan(limits);
     expect(result.overLimit).toBe(true);
     expect([...result.withheld].filter((relative) => relative.endsWith("/config"))).toHaveLength(count);
@@ -612,7 +625,7 @@ describe("the limit for settings files in one restore", () => {
     for (let index = 0; index < 4; index += 1) await place(local, `modules/${index}`);
     expect(await restore((directory) => fs.writeFile(path.join(directory, "modules/0/refs/heads/second"), "example"))).toEqual([]);
     const entries = (await captureDirectorySnapshot(local, { exclude: [] })).entries;
-    const result = await planRestoredRepositories({ sourceDir: local, targetDir: local, source: entries, local: entries, isChanged: () => false, isRemoved: () => false, limits: { files: 0, timeMs: 30_000 } });
+    const result = await planRestoredRepositories({ sourceDir: local, targetDir: local, source: entries, local: entries, isChanged: () => false, isRemoved: () => false, limits: { files: 0, bytes: 0, timeMs: 30_000 } });
     expect(result.overLimit).toBe(false);
   });
 });
@@ -628,10 +641,22 @@ describe("the time for unusual content in one restore", () => {
     expect([...result.withheld]).toEqual(["project/.git/hooks/pre-commit"]);
   }, 15_000);
 
-  it("stays short for a settings file that includes itself many times", async () => {
+  const spellings = (name: string) => Array.from({ length: 40_000 }, (_, index) => `\tpath = ${index}/../${name}\n`).join("");
+
+  it("stays short for two settings files that include each other many times", async () => {
     const reported = await restore(async (directory) => {
       await place(directory, "project/.git");
-      await fs.writeFile(path.join(directory, "project/.git/config"), "[core]\n\tbare = false\n" + "[include]\n\tpath = config\n\tpath = ./config\n".repeat(20));
+      await fs.writeFile(path.join(directory, "project/.git/config"), `[core]\n\tbare = false\n[include]\n${spellings("other")}`);
+      await fs.writeFile(path.join(directory, "project/.git/other"), `[include]\n${spellings("config")}`);
+    });
+    expect(reported).toContain("project/.git/config");
+    expect(reported).toContain("project/.git/other");
+  }, 15_000);
+
+  it("stays short for a settings file of almost 1 MB that includes itself many times", async () => {
+    const reported = await restore(async (directory) => {
+      await place(directory, "project/.git");
+      await fs.writeFile(path.join(directory, "project/.git/config"), "[core]\n\tbare = false\n[include]\n" + spellings("config"));
     });
     expect(reported).toEqual(["project/.git/config"]);
     expect(await git("config", "--file", path.join(local, "project/.git/config"), "--list")).toBe("core.bare=false");
@@ -650,6 +675,45 @@ describe("the time for unusual content in one restore", () => {
     expect(await fs.readFile(path.join(local, "project/.git/end"), "utf8")).not.toContain("unknown");
   });
 
+  it("leaves a few include files of the local settings as they are", async () => {
+    await place(local, "project/.git");
+    await fs.appendFile(path.join(local, "project/.git/config"), "[include]\n\tpath = first\n\tpath = ../second\n[includeIf \"onbranch:main\"]\n\tpath = missing\n");
+    await fs.writeFile(path.join(local, "project/.git/first"), "[example]\n\tknown = 1\n[include]\n\tpath = ../second\n");
+    await fs.writeFile(path.join(local, "project/second"), "[example]\n\tknown = 2\n");
+    expect(await restore(async (directory) => {
+      await git("-C", path.join(directory, "project"), "branch", "second");
+      await git("config", "-f", path.join(directory, "project/second"), "user.name", "Example");
+    })).toEqual([]);
+    expect(await exists("project/.git/refs/heads/second")).toBe(true);
+    expect(await fs.readFile(path.join(local, "project/second"), "utf8")).toContain("name = Example");
+  });
+
+  it("stays short for many worktrees that share one folder with many hooks", async () => {
+    for (let index = 0; index < 400; index += 1) {
+      await fs.mkdir(path.join(incoming, `worktrees/${index}`), { recursive: true });
+      await fs.writeFile(path.join(incoming, `worktrees/${index}/HEAD`), "ref: refs/heads/main\n");
+      await fs.writeFile(path.join(incoming, `worktrees/${index}/commondir`), "../../shared\n");
+    }
+    await place(incoming, "shared");
+    await fs.mkdir(path.join(incoming, "shared/hooks"));
+    for (let index = 0; index < 2_000; index += 1) await fs.writeFile(path.join(incoming, `shared/hooks/${index}`), "example");
+    expect(await restoreWithoutBaseline()).toEqual(["shared/hooks"]);
+    expect(await exists("shared/hooks")).toBe(false);
+    expect(await exists("worktrees/399/commondir")).toBe(true);
+  }, 15_000);
+
+  it("stays short for many hooks behind a long chain of links", async () => {
+    await place(incoming, "project/.git");
+    await fs.mkdir(path.join(incoming, "project/.git/hooks"));
+    await fs.mkdir(path.join(incoming, "folder"));
+    for (let index = 0; index < 39; index += 1) await fs.symlink(`${"folder/../".repeat(60)}${index === 38 ? "end" : `link-${index + 1}`}`, path.join(incoming, `link-${index}`));
+    await fs.writeFile(path.join(incoming, "end"), "example");
+    for (let index = 0; index < 2_000; index += 1) await fs.symlink("../../../link-0", path.join(incoming, `project/.git/hooks/${index}`));
+    await restoreWithoutBaseline();
+    expect(await exists("project/.git/HEAD")).toBe(true);
+    expect(await exists("project/.git/hooks/1")).toBe(false);
+  }, 15_000);
+
   it.each(["commondir", ".git"])("stays short for a very long path in a %s file, and leaves the file out", async (name) => {
     const reported = await restore(async (directory) => {
       await place(directory, "project");
@@ -657,6 +721,139 @@ describe("the time for unusual content in one restore", () => {
     });
     expect(reported).toEqual([`project/${name}`]);
   }, 15_000);
+});
+
+describe("a folder with more than 100 hooks", () => {
+  beforeEach(async () => {
+    sent = "all files";
+    await place(local, "project/.git");
+    await fs.mkdir(path.join(local, "project/.git/hooks"));
+    for (let index = 0; index < 150; index += 1) await fs.writeFile(path.join(local, `project/.git/hooks/${index}`), "local");
+  });
+
+  it("stays as it is when the run changes other files", async () => {
+    expect(await restore((directory) => fs.writeFile(path.join(directory, "project/.git/refs/heads/second"), "example"))).toEqual([]);
+    expect(await exists("project/.git/refs/heads/second")).toBe(true);
+  });
+
+  it("keeps all its local files when the run changes one hook", async () => {
+    expect(await restore(async (directory) => {
+      await fs.writeFile(path.join(directory, "project/.git/hooks/7"), "changed");
+      await fs.rm(path.join(directory, "project/.git/hooks/8"));
+    })).toContain("project/.git/hooks/7");
+    for (const name of [7, 8]) expect(await fs.readFile(path.join(local, `project/.git/hooks/${name}`), "utf8")).toBe("local");
+  });
+});
+
+describe("a local settings file above 1 MB", () => {
+  const prepare = async (megabytes: number) => {
+    sent = "all files";
+    await place(local, "project/.git");
+    await fs.writeFile(path.join(local, "project/.git/config"), `[core]\n\tbare = false\n[include]\n\tpath = extra\n${`# ${"a".repeat(1021)}\n`.repeat(megabytes * 1024)}`);
+    await fs.writeFile(path.join(local, "project/.git/extra"), "[core]\n\tabbrev = 12\n");
+    await fs.writeFile(path.join(local, "project/notes.txt"), "local");
+  };
+  const change = async (directory: string) => {
+    await fs.writeFile(path.join(directory, "project/.git/extra"), "[example]\n\tunknown = 1\n");
+    await fs.writeFile(path.join(directory, "project/.git/refs/heads/second"), "example");
+    await fs.writeFile(path.join(directory, "project/notes.txt"), "changed");
+  };
+
+  it("still has its include files checked", async () => {
+    await prepare(2);
+    expect(await restore(change)).toEqual(["project/.git/extra"]);
+    expect(await exists("project/.git/refs/heads/second")).toBe(true);
+  });
+
+  it("keeps its whole Git folder when it is above 16 MB, and says so in the log", async () => {
+    await prepare(17);
+    expect(await restore(change)).toEqual(["project/.git"]);
+    expect(messages[0]).toContain("too large to check");
+    expect(await fs.readFile(path.join(local, "project/.git/extra"), "utf8")).toContain("abbrev");
+    expect(await exists("project/.git/refs/heads/second")).toBe(false);
+    expect(await fs.readFile(path.join(local, "project/notes.txt"), "utf8")).toBe("changed");
+    expect(await restore((directory) => fs.writeFile(path.join(directory, "project/notes.txt"), "again"))).toEqual([]);
+  });
+});
+
+describe.each([...SENT, "all files, without a baseline"] as const)("local files when the run sends %s", (mode) => {
+  const run = async (change: (directory: string) => Promise<void>) => {
+    if (mode !== "all files, without a baseline") {
+      sent = mode;
+      return await restore(change);
+    }
+    await fs.cp(local, incoming, { recursive: true, verbatimSymlinks: true });
+    await change(incoming);
+    return await restoreWithoutBaseline();
+  };
+  const replaceWithLink = (name: string, target: string) => async (directory: string) => {
+    await fs.rm(path.join(directory, name), { recursive: true });
+    await fs.symlink(target, path.join(directory, name));
+  };
+
+  it("stay when the run replaces their .git folder with a link outside the workspace", async () => {
+    await place(local, "project/.git");
+    await fs.writeFile(path.join(local, "project/.git/notes.txt"), "notes");
+    const before = (await fs.readdir(path.join(local, "project/.git"), { recursive: true })).sort();
+    expect(await run(replaceWithLink("project/.git", "../../outside"))).toEqual(["project/.git"]);
+    expect((await fs.readdir(path.join(local, "project/.git"), { recursive: true })).sort()).toEqual(before);
+  });
+
+  it("stay when a link out of the workspace replaces the folder that a worktree uses", async () => {
+    await place(local, "link");
+    await fs.writeFile(path.join(local, "link/notes.txt"), "notes");
+    await fs.mkdir(path.join(local, "w"));
+    await fs.writeFile(path.join(local, "w/HEAD"), "ref: refs/heads/main\n");
+    await fs.writeFile(path.join(local, "w/commondir"), "../link\n");
+    const before = (await fs.readdir(path.join(local, "link"), { recursive: true })).sort();
+    expect(await run(async (directory) => {
+      await replaceWithLink("link", "../outside")(directory);
+    })).toEqual(["link"]);
+    expect((await fs.readdir(path.join(local, "link"), { recursive: true })).sort()).toEqual(before);
+  });
+
+  it("are all named in the log when they stay or are left out", async () => {
+    await place(local, "project/.git");
+    const names = Array.from({ length: 12 }, (_, index) => `project/.git/hooks/${index + 10}`);
+    expect(await run(async (directory) => {
+      await fs.mkdir(path.join(directory, "project/.git/hooks"));
+      for (const name of names) await fs.writeFile(path.join(directory, name), "example");
+    })).toEqual(names);
+  });
+
+  it("are read by Git with the letter case that the disk uses", async () => {
+    await fs.mkdir(path.join(root, "outside"));
+    await place(path.join(root, "outside"), "repository");
+    const ignoresCase = await fs.lstat(path.join(root, "LOCAL")).then(() => true, () => false);
+    const reported = await run(async (directory) => {
+      await fs.mkdir(path.join(directory, "deep/nested"), { recursive: true });
+      await place(directory, "outside/repository");
+      await fs.symlink("deep/nested", path.join(directory, "A"));
+      if (!ignoresCase) await fs.mkdir(path.join(directory, "a"));
+      await fs.mkdir(path.join(directory, "p"));
+      await fs.writeFile(path.join(directory, "p/.git"), "gitdir: ../a/../../outside/repository\n");
+    });
+    expect(reported).toEqual(ignoresCase ? [] : ["p/.git"]);
+  });
+});
+
+describe("a settings file that changes during the check", () => {
+  it.each(["config", "hooks/pre-commit"])("is read again (%s)", async (name) => {
+    await place(local, "project/.git");
+    const file = path.join(local, "project/.git", name);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "[core]\n\tbare = false\n");
+    const entries = (await captureDirectorySnapshot(local, { exclude: [] })).entries;
+    let changes = 0;
+    await expect(planRestoredRepositories({
+      sourceDir: local, targetDir: local, source: entries, local: entries, isRemoved: () => false,
+      isChanged: async (relative) => {
+        if (relative === "project/.git/HEAD") await fs.writeFile(file, `[example]\n\tunknown = ${changes += 1}\n`);
+        return false;
+      },
+    })).rejects.toMatchObject({ code: "WORKSPACE_RESTORE_INVALID_GIT_METADATA" });
+    expect(changes).toBe(3);
+  });
 });
 
 describe("repository settings written back", () => {

@@ -45,12 +45,12 @@ export function parseRepositorySettings(output: string): RepositorySetting[] {
   });
 }
 
-export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000): Promise<RepositorySetting[] | null> {
+export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000, maxBytes = 1024 * 1024): Promise<RepositorySetting[] | null> {
   const stats = await fs.lstat(file).catch(() => null);
-  if (!stats?.isFile() || stats.size > 1024 * 1024) return null;
+  if (!stats?.isFile() || stats.size > maxBytes) return null;
   return await new Promise((resolve) => {
     execFile("git", ["config", "--file", file, "--no-includes", "--list", "--null"], {
-      cwd: os.tmpdir(), timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+      cwd: os.tmpdir(), timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * maxBytes,
       env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull },
     }, (error, stdout) => resolve(error ? null : parseRepositorySettings(stdout)));
   });
