@@ -529,6 +529,16 @@ jobs:
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
 
+      - name: Package the cross-arch Linux SSH runtime
+        if: steps.promote.outputs.digest == '' && needs.runner_image.outputs.mode == 'published'
+        timeout-minutes: 10
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUNNER_BUILD_CONTEXTS: ${{ needs.runner_image.outputs.build_contexts }}
+          RUNNER_INPUTS_DIGEST: ${{ needs.runner_image.outputs.inputs_digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
+        run: node scripts/macos-runner-runtime.mjs package-cross-linux "$ARCH" "$RUNNER_BUILD_CONTEXTS" "$RUNNER_INPUTS_DIGEST" "$RUNTIME_INPUTS_DIGEST" docker/remote-runtimes
+
       # Deployment tooling reads these labels from the registry to verify an
       # image's schema expectations against a migrator before deploying it,
       # without pulling the image. The server refuses to start when the
