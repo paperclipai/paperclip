@@ -429,12 +429,17 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         && /\blimit\b/i.test(entry.query),
     );
     expect(candidateRunQuery).toBeDefined();
-    // Outer union preserves global created_at DESC ordering before applying LIMIT 5000.
+    // Outer union preserves global created_at DESC ordering before applying LIMIT 5000,
+    // and uses literal status predicates so partial indexes match under generic prepared plans.
     expect(candidateRunQuery!.query).toMatch(/union all[\s\S]*order by\s+"created_at"\s+desc\s+limit/i);
-    const explain = await db.$client.unsafe(
-      `explain (analyze, format json) ${candidateRunQuery!.query}`,
-      candidateRunQuery!.parameters as any[],
-    );
+    expect(candidateRunQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    const explain = await db.$client.begin(async (tx) => {
+      await tx.unsafe("set local plan_cache_mode = force_generic_plan");
+      return tx.unsafe(
+        `explain (analyze, format json) ${candidateRunQuery!.query}`,
+        candidateRunQuery!.parameters as any[],
+      );
+    });
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
     const runScans = collectNodes(explain[0]!["QUERY PLAN"][0].Plan).filter(
       (node) => node["Relation Name"] === "heartbeat_runs",

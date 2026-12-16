@@ -38,7 +38,7 @@ import {
   type CompanyImportTransferStatus,
 } from "@paperclipai/shared/company-import-transfer";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { authorizationDeniedDetails, issuePrivacyMode, issueReadSqlCondition } from "../services/authorization.js";
 import { PORTABLE_ZIP_UPLOAD_LIMIT_BYTES } from "../http/body-limits.js";
 import { logger } from "../middleware/logger.js";
 import { validate } from "../middleware/validate.js";
@@ -469,11 +469,18 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
     const query = timelineQuerySchema.parse(req.query);
     const timeline = workTimelineService(db);
-    // Board actors are fully authorized by company_scope:read + issueReadSqlCondition
-    // (privacy + personal conversation filters). Agent actors may additionally hit
-    // per-issue or per-project executionPolicy trust boundaries (e.g. low_trust_review),
-    // so keep the issue:read policy check for agent callers.
-    const canReadIssue = req.actor.type === "agent"
+    // Standard board actors are fully authorized by company_scope:read + issueReadSqlCondition
+    // (privacy + personal conversation filters). Keep the per-issue access.decide check for
+    // agent callers (per-issue/project trust policies like low_trust_review) and for board
+    // shapes where access.decide diverges from SQL pushdown (mcp_oauth, ignoreInstanceAdmin,
+    // authorizingUserId, or shadow-mode logging), matching routes/recent-tasks.ts.
+    const needsPerIssueAccessCheck =
+      req.actor.type === "agent"
+      || req.actor.source === "mcp_oauth"
+      || Boolean(req.actor.ignoreInstanceAdmin)
+      || Boolean(req.actor.authorizingUserId)
+      || issuePrivacyMode() === "shadow";
+    const canReadIssue = needsPerIssueAccessCheck
       ? async (issue: {
           id: string;
           companyId: string;
