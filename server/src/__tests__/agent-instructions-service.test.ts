@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agentInstructionsService } from "../services/agent-instructions.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 
 type TestAgent = {
   id: string;
@@ -147,6 +148,25 @@ describe("agent instructions service", () => {
     expect(result.bundle.files.map((file) => file.path)).toEqual(["AGENTS.md", "docs/TOOLS.md"]);
     await expect(fs.readFile(path.join(result.bundle.managedRootPath, "AGENTS.md"), "utf8")).resolves.toBe("# External Agent\n");
     await expect(fs.readFile(path.join(result.bundle.managedRootPath, "docs", "TOOLS.md"), "utf8")).resolves.toBe("## Tools\n");
+  });
+
+  it("refuses external bundles by effective mode and never touches the external root when the managed sandbox is required", async () => {
+    const externalRoot = await makeTempDir("paperclip-agent-instructions-floor-");
+    cleanupDirs.add(externalRoot);
+    const svc = agentInstructionsService();
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      await expect(
+        svc.updateBundle(makeAgent({ instructionsBundleMode: "managed" }), { mode: "external", rootPath: externalRoot, entryFile: "AGENTS.md" }),
+      ).rejects.toMatchObject({ status: 422 });
+      await expect(
+        svc.updateBundle(
+          makeAgent({ instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" }),
+          { rootPath: externalRoot },
+        ),
+      ).rejects.toMatchObject({ status: 422 });
+      expect(await fs.readdir(externalRoot)).toEqual([]);
+    } finally { restoreFloor(); }
   });
 
   it("refuses an external root without the entry file when the entry must already exist", async () => {

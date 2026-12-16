@@ -3,6 +3,7 @@ import request from "supertest";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
+import { unprocessable } from "../errors.js";
 
 const mockAgentService = vi.hoisted(() => ({
   create: vi.fn(),
@@ -414,6 +415,9 @@ describe("agent instructions bundle routes", () => {
 
   it("keeps instructions in managed storage on a Cloud managed instance, also for an instance admin", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentInstructionsService.updateBundle.mockRejectedValue(
+      unprocessable("This instance keeps agent instructions in managed storage."),
+    );
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
     try {
       const app = await createApp();
@@ -423,8 +427,27 @@ describe("agent instructions bundle routes", () => {
       const patch = await request(app).patch(agent).send({ adapterConfig: {
         instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" } });
       expect(patch.status, JSON.stringify(patch.body)).toBe(422);
-      expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
       expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("lets a saved external bundle switch back to managed on a Cloud managed instance", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent(),
+      adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" },
+    });
+    mockAgentInstructionsService.updateBundle.mockResolvedValue({
+      bundle: { mode: "managed", rootPath: "/managed/root", entryFile: "AGENTS.md" },
+      adapterConfig: { instructionsBundleMode: "managed" },
+    });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const agent = "/api/agents/11111111-1111-4111-8111-111111111111";
+      const res = await request(app).patch(`${agent}/instructions-bundle`).send({ mode: "managed" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentInstructionsService.updateBundle).toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
   });
 

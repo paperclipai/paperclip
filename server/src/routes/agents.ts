@@ -5487,9 +5487,9 @@ export function agentRoutes(
     if (!existing) return;
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
-    if (req.body.mode === "external") {
+    const effectiveBundleMode = req.body.mode ?? agentInstructionsBundleMode(existing) ?? "managed";
+    if (effectiveBundleMode === "external") {
       assertInstanceAdmin(req);
-      if (await hostCommandsRestricted()) throw unprocessable("This instance keeps agent instructions in managed storage.");
     }
 
     const actor = getActorInfo(req);

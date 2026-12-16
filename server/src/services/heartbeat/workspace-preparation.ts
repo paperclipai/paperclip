@@ -753,6 +753,7 @@ async function prepareHeartbeatWorkspaceLocked(
     }
   }
   const assertAllowedEnvironment = (environment: Environment) => {
+    if (adapterStartsNoHostProcess(agent.adapterType)) return;
     const allowlistDecision = evaluateExecutionAllowlist(executionPolicy, {
       driver: environment.driver,
       provider:

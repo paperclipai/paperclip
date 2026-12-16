@@ -1,3 +1,4 @@
+import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { heartbeatExternalProvider, nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
@@ -190,6 +191,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // regimes are active.
   const managedSandboxOnly =
     managedSandboxRequired(resolvedInstanceSettings.experimental);
+  const startsNoHostProcess = adapterStartsNoHostProcess(agent.adapterType);
   if (admittedLeaseResult.status === "rejected") throw admittedLeaseResult.reason;
   const admittedLease = admittedLeaseResult.value;
   if (admittedLeaseId && (!admittedLease?.environmentId || admittedLease.companyId !== agent.companyId
@@ -213,6 +215,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   const needsManagedSandboxRedirect =
     managedSandboxOnly &&
     !providerApiPlacement &&
+    !startsNoHostProcess &&
     !admittedLease?.environmentId &&
     baseEnvironmentResolution.environmentId === localEnvironment.id;
   const managedSandboxEnvironment = needsManagedSandboxRedirect
@@ -246,7 +249,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
   let selectedEnvironmentId = environmentResolution.environmentId;
   let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
-  if (executionForcedToKubernetes && !providerApiPlacement) {
+  if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
     kubernetesEnvironment =
       await environmentsSvc.findKubernetesEnvironment(agent.companyId);
     if (!kubernetesEnvironment) {

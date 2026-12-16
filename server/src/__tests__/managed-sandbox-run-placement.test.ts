@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   adapterStartsNoHostProcess, findServerAdapter, registerServerAdapter, unregisterServerAdapter,
 } from "../adapters/index.js";
-import { permittedInstructionsConfig, resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { permittedInstructionsConfig } from "../services/agent-instructions-policy.js";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";

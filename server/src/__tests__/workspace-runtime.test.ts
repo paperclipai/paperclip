@@ -3997,6 +3997,13 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       issue: { id: "issue-cl", identifier: "PAP-cl", title: "Cleanup" },
       agent: { id: "agent-cl", name: "Codex", companyId: "company-cl" },
     });
+    const nestedCheckout = path.join(workspace.worktreePath, "vendor", "nested-repo");
+    await fs.mkdir(nestedCheckout, { recursive: true });
+    await execFileAsync("git", ["init"], { cwd: nestedCheckout });
+    const nestedMarker = path.join(nestedCheckout, "KEEP");
+    await fs.writeFile(nestedMarker, "keep");
+    const worktreeSentinel = path.join(workspace.worktreePath, "SENTINEL");
+    await fs.writeFile(worktreeSentinel, "untouched");
     const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
     try {
       const cleanup = await cleanupExecutionWorkspaceArtifacts({
@@ -4011,7 +4018,11 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       });
       expect(cleanup.cleaned).toBe(true);
       await expect(fs.stat(marker)).rejects.toThrow();
-      expect(operations).toContainEqual({ phase: "workspace_teardown", status: "skipped" });
+      await expect(fs.stat(workspace.worktreePath)).resolves.toBeDefined();
+      await expect(fs.stat(worktreeSentinel)).resolves.toBeDefined();
+      await expect(fs.stat(nestedMarker)).resolves.toBeDefined();
+      await expect(fs.stat(path.join(nestedCheckout, ".git"))).resolves.toBeDefined();
+      expect(operations).toEqual([{ phase: "workspace_teardown", status: "skipped" }]);
     } finally { restoreFloor(); }
   });
 
