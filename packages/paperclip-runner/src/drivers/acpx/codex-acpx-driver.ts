@@ -528,6 +528,7 @@ export class CodexAcpxDriver implements HarnessDriver {
         host,
         agent: this.#options.agent ?? "codex",
         input,
+        environment: this.#options.environment,
         ...(this.#options.harnessStateDirectory === undefined
           ? {}
           : { harnessStateDirectory: this.#options.harnessStateDirectory }),
@@ -775,6 +776,7 @@ class CodexAcpxSession implements HarnessSession {
   readonly #host: CodexAcpxHost;
   readonly #agent: QualifiedAcpxAgent;
   readonly #input: OpenHarnessSessionInput;
+  readonly #environment: NodeJS.ProcessEnv;
   readonly #harnessStateDirectory: string | undefined;
   readonly #dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
   readonly #completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
@@ -845,6 +847,7 @@ class CodexAcpxSession implements HarnessSession {
     host: CodexAcpxHost;
     agent: QualifiedAcpxAgent;
     input: OpenHarnessSessionInput;
+    environment?: NodeJS.ProcessEnv;
     harnessStateDirectory?: string;
     dynamicToolHandler?: CodexAcpxDriverOptions["dynamicToolHandler"];
     completionFeedback?: CodexAcpxDriverOptions["completionFeedback"];
@@ -863,6 +866,7 @@ class CodexAcpxSession implements HarnessSession {
     this.#host = input.host;
     this.#agent = input.agent;
     this.#input = structuredClone(input.input);
+    this.#environment = { ...input.environment };
     this.#harnessStateDirectory = input.harnessStateDirectory;
     this.#dynamicToolHandler = input.dynamicToolHandler;
     this.#completionFeedback = input.completionFeedback;
@@ -1637,7 +1641,7 @@ class CodexAcpxSession implements HarnessSession {
         );
       } else {
         const providerFailure = terminalSessionFailure.value
-          ? acpxProviderFailure(result.error, this.#agent, "turn", {}, true, terminalSessionFailure.value)
+          ? acpxProviderFailure(result.error, this.#agent, "turn", this.#environment, true, terminalSessionFailure.value)
           : null;
         const reaffirmedSemanticResult =
           this.#pendingSemanticTransfer?.turnId === turnId
