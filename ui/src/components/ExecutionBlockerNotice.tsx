@@ -86,15 +86,22 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   if (!optimistic && presentation?.state === "waiting_for_user" && presentation.userAction === "question") return null;
   const needsSignIn = presentation?.userAction === "reconnect";
   if (!optimistic && !presentation?.retryWait && presentation?.providerFailure && ["failed", "retry_scheduled", "waiting_for_user"].includes(presentation.state)) {
+    const retryingAutomatically =
+      presentation.state === "retry_scheduled" &&
+      presentation.responsibility === "system" &&
+      !needsSignIn &&
+      presentation.userAction !== "provider_billing" &&
+      !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    return <ProviderFailureNotice failure={presentation.providerFailure} className={className}
+    return <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
+      retryingAutomatically={retryingAutomatically} className={className}
       actions={<>
         {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
         {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
         {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
       </>}>
-      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : "Paperclip will retry automatically."}</p>}
+      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : `Paperclip will retry automatically. ${retryIn}`}</p>}
       {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
       {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
       {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}

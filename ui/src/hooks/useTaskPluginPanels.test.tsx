@@ -86,6 +86,21 @@ it("offers manual access while idle without reading activation history or readin
   expect(get).not.toHaveBeenCalled();
 });
 
+it("suppresses side-panel autoOpen when the slot prefers inline chat embedding", async () => {
+  const inlineSlot = {
+    ...slot,
+    chatEmbed: {
+      availabilityPath: slot.taskSidePanel!.availabilityPath,
+      activation: slot.taskSidePanel!.activation!,
+      preferInline: true,
+    },
+  } as ResolvedPluginSlot;
+  plugin.slots = [inlineSlot];
+  await render();
+  expect(panels).toEqual([{ entityId: "agent", runId: "run", autoOpen: false, slot: inlineSlot }]);
+  expect(current).toEqual([]);
+});
+
 it("offers the assigned agent's view before activity and after run completion", async () => {
   history.mockResolvedValue([]);
   await render();

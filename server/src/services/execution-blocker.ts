@@ -12,33 +12,44 @@ import {
 } from "./execution-blocker-candidates.js";
 import { and, desc, eq, inArray, not, or, sql, type SQL } from "drizzle-orm";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker, listConversationOwnershipBlockers } from "./conversation-continuation.js";
-import { z } from "zod";
 import { agentWakeupRequests, chatConversations, chatEndpoints, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, toolConnections, workspaceOperations, type Db } from "@paperclipai/db";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { cancelledNativeStartupRunIds } from "./cancelled-native-startup.js";
 import { heldRetryOffersRetry, resolveHeldTaskRetryRefusals } from "./task-retry-eligibility.js";
-import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { readRunFailureCause, withoutSqlStatementText, type ExecutionBlocker } from "@paperclipai/shared";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
 import { NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES, unreconciledNativeExportPredicate } from "./native-runtime/native-workspace-reconstruction.js";
-import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import {
+  hasRecoveredCleanupStopReceipt,
+  hasRemoteTerminationReceipt,
+  hasStoppedEphemeralPluginTaskCleanupReceipt,
+  remoteExecutionHasStopped,
+} from "./remote-execution-termination.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { completedWorkspaceRecoveryCondition, recoveredWorkMessage, savedWorkOffersRetry, verifiedWorkspaceRepairRunIds, workspaceRecoveryDisplay } from "./workspace-recovery-receipt.js";
-import { nativeManualAdmissionHeldRunIds } from "./native-runtime/native-runner-ownership.js";
+import { nativeManualAdmissionHoldMatches } from "./native-runtime/native-runner-ownership.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
 import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLINE_MESSAGE } from "./execution-control-deadline.js";
 import { NATIVE_HUMAN_SELF_HANDOFF_KEY } from "./native-runtime/native-human-self-handoff.js";
+import { withoutSupersededLostFilesHolds } from "./superseded-lost-files-hold.js";
+
+const sqlStringList = (values: readonly string[]) =>
+  sql.join(values.map((value) => sql.raw(`'${value.replaceAll("'", "''")}'`)), sql`, `);
+const sqlStringLiteral = (value: string) => sql.raw(`'${value.replaceAll("'", "''")}'`);
 
 const blockerContextKeys = ["issueId", "taskId", "source", "connectionIntentResolution",
   "interactionKind", "interactionStatus", "mutation", "interactionId"] as const;
 const blockerProfileKeys = ["adapterDispatch", "nativeExecutionInput", "nativeWorkspaceSync", "remoteWorkspace", "legacyWorkspaceRecoveryMigration", "finalizedWorkspaceRecoveryMigration"] as const;
+const blockerContextKeysSql = sqlStringList(blockerContextKeys);
+const blockerProfileKeysSql = sqlStringList(blockerProfileKeys);
 const blockerContextColumn = sql<Record<string, unknown> | null>`case
   when ${heartbeatRuns.contextSnapshot} is null then null else (
     select coalesce(jsonb_object_agg(field.key, field.value), '{}'::jsonb)
     from jsonb_each(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
       then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${sql.join(blockerContextKeys.map(key => sql`${key}`), sql`, `)})
+    where field.key in (${blockerContextKeysSql})
   ) end`;
 const blockerProfileColumn = sql<Record<string, unknown> | null>`case
   when ${heartbeatRuns.runnerProfileJson} is null then null else (
@@ -52,7 +63,7 @@ const blockerProfileColumn = sql<Record<string, unknown> | null>`case
       else field.value end), '{}'::jsonb)
     from jsonb_each(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
       then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${sql.join(blockerProfileKeys.map(key => sql`${key}`), sql`, `)})
+    where field.key in (${blockerProfileKeysSql})
   ) end`;
 const blockerRunFields = {
   id: heartbeatRuns.id,
@@ -85,78 +96,95 @@ const blockerRunFields = {
 export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
   "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
 
+/** SQL predicate for environment leases whose runtime or cleanup ownership has not settled. */
+function uncleanedEnvironmentLeaseCondition() {
+  return sql`((${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
+      ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+        AND ${environmentLeases.cleanupStatus} = 'success', false))
+    OR ${environmentLeases.status} IN ('active', 'pending_cleanup') OR ${environmentLeases.cleanupStatus} = 'failed'
+    OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'
+    OR (${heartbeatRuns.runtimeMode} = 'native' AND NOT COALESCE(
+      (${environmentLeases.status} IN ('released', 'expired', 'failed')
+        AND ${environmentLeases.releasedAt} IS NOT NULL AND (${environmentLeases.cleanupStatus} = 'success'
+          OR (${environmentLeases.cleanupStatus} IS NULL AND (
+            (${environmentLeases.provider} = 'local' AND ${environmentLeases.providerLeaseId} IS NULL)
+            OR (${environmentLeases.provider} = 'ssh' AND ${environmentLeases.metadata}->>'driver' = 'ssh'
+              AND ${environmentLeases.providerLeaseId} LIKE 'ssh://%')))))
+      OR (${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+        AND ${environmentLeases.cleanupStatus} = 'success'), false)))`;
+}
+
 /**
- * Batched cleanup-pending check for a set of predecessor runs in one company.
- * Preserves the exact admission predicate used by `hasPendingRunCleanup` without
- * issuing 3 queries per predecessor run.
+ * Batched cleanup-pending check for predecessor runs in one company. Preserves the
+ * `hasPendingRunCleanup` predicate in one fixed-arity SQL pass without `SELECT *`.
  */
 export async function pendingRunCleanupRunIds(
-  db: Db,
-  companyId: string,
-  runIds: readonly string[],
+  db: Db, companyId: string, runIds: readonly string[],
 ): Promise<Set<string>> {
-  const uniqueIds = [...new Set(runIds)];
-  const pending = new Set<string>();
+  const uniqueIds = [...new Set(runIds)], pending = new Set<string>();
   if (uniqueIds.length === 0) return pending;
 
-  // Read manual-admission holds (delegating to the canonical helper) and
-  // recovery-cleanup stop leases in one parallel wave instead of per run.
-  const [heldRunIds, recoveryLeases] = await Promise.all([
-    nativeManualAdmissionHeldRunIds(db, companyId, uniqueIds),
-    db.select()
-      .from(environmentLeases)
-      .where(and(
-        eq(environmentLeases.companyId, companyId),
-        inArray(environmentLeases.heartbeatRunId, uniqueIds),
-        sql`${environmentLeases.metadata}->'workspaceRecoveryCleanup' is not null`,
-      )),
-  ]);
-  for (const runId of heldRunIds) pending.add(runId);
+  type ProjectedLease = {
+    id: string; companyId: string; heartbeatRunId: string | null; leasePolicy: string; status: string;
+    releasedAt: unknown; cleanupStatus: string | null; provider: string | null; providerLeaseId: string | null;
+    metadata: Record<string, unknown> | null;
+  };
+  type ProjectedManualHoldOwner = Parameters<typeof nativeManualAdmissionHoldMatches>[1];
 
-  const remaining = uniqueIds.filter((id) => !pending.has(id));
-  if (remaining.length === 0) return pending;
+  const uncleanedLeaseSql = uncleanedEnvironmentLeaseCondition();
+  const directPendingSql = sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
+      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
+          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure')))
+    OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL)`;
+  const manualHoldWhereSql = sql`${heartbeatRuns.runtimeMode} = 'native'
+    AND ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+    AND ${nativeRunFinalizations.issueId} = ${heartbeatRuns.nativeIssueId} AND ${nativeRunFinalizations.phase} = 'terminal_failure'
+    AND ${nativeRunFinalizations.failureCode} IN ('native_restart_recovery_blocked', 'native_retry_cancelled')
+    AND ${nativeRunFinalizations.resultId} IS NULL`;
+  const leaseExistsSql = sql`EXISTS (SELECT 1 FROM ${environmentLeases}
+    WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id} AND ${uncleanedLeaseSql})`;
 
-  // Recovery saved the files and re-stopped this sandbox before queueing its
-  // destroy. That destroy is resource cleanup, not a live owner of the run.
-  const recoveredStopped = recoveryLeases
-    .filter(hasRecoveredCleanupStopReceipt)
-    .map((lease) => lease.id);
+  // Missing or clean predecessor rows return 0 rows (invariants 3 and 7).
+  const rows = await db.execute<{
+    id: string; directPending: boolean; uncleanedLeases: ProjectedLease[]; manualHold: ProjectedManualHoldOwner | null;
+  }>(sql`
+    SELECT ${heartbeatRuns.id} AS id, (${directPendingSql}) AS "directPending",
+      COALESCE((SELECT jsonb_agg(jsonb_build_object(
+          'id', ${environmentLeases.id}, 'companyId', ${environmentLeases.companyId},
+          'heartbeatRunId', ${environmentLeases.heartbeatRunId}, 'leasePolicy', ${environmentLeases.leasePolicy},
+          'status', ${environmentLeases.status}, 'releasedAt', ${environmentLeases.releasedAt},
+          'cleanupStatus', ${environmentLeases.cleanupStatus}, 'provider', ${environmentLeases.provider},
+          'providerLeaseId', ${environmentLeases.providerLeaseId},
+          'metadata', jsonb_strip_nulls(jsonb_build_object(
+            'workspaceRecoveryCleanup', ${environmentLeases.metadata}->'workspaceRecoveryCleanup',
+            'runnerTaskLease', ${environmentLeases.metadata}->'runnerTaskLease',
+            'runnerTaskExecutionStopped', ${environmentLeases.metadata}->'runnerTaskExecutionStopped',
+            'remoteExecutionTermination', ${environmentLeases.metadata}->'remoteExecutionTermination'))))
+        FROM ${environmentLeases} WHERE ${environmentLeases.companyId} = ${companyId}
+          AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id} AND ${uncleanedLeaseSql}), '[]'::jsonb) AS "uncleanedLeases",
+      (SELECT jsonb_build_object(
+          'runId', ${nativeRunFinalizations.runId}, 'companyId', ${nativeRunFinalizations.companyId},
+          'issueId', ${nativeRunFinalizations.issueId}, 'phase', ${nativeRunFinalizations.phase},
+          'resultId', ${nativeRunFinalizations.resultId}, 'failureCode', ${nativeRunFinalizations.failureCode},
+          'failureDetail', jsonb_build_object('systemRecovery', ${nativeRunFinalizations.failureDetail}->'systemRecovery'))
+        FROM ${nativeRunFinalizations} WHERE ${manualHoldWhereSql} LIMIT 1) AS "manualHold"
+    FROM ${heartbeatRuns} WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${inUuidArray(heartbeatRuns.id, uniqueIds)}
+      AND (${directPendingSql} OR ${leaseExistsSql} OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations} WHERE ${manualHoldWhereSql}))`);
 
-  // A missing predecessor row owns nothing: deleting a run nulls its leases'
-  // run reference and removes its finalization coordinator. Failing closed on
-  // absence stranded the successor with no next action (invariants 3 and 7).
-  const rows = await db
-    .select({ id: heartbeatRuns.id })
-    .from(heartbeatRuns)
-    .where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      inArray(heartbeatRuns.id, remaining),
-      sql`(
-        ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL
-        OR EXISTS (SELECT 1 FROM ${environmentLeases}
-          WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
-            ${recoveredStopped.length ? sql`AND ${environmentLeases.id}::text NOT IN (${sql.join(recoveredStopped.map((id) => sql`${id}`), sql`, `)})` : sql``}
-            AND (( ${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
-                ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
-                  AND ${environmentLeases.cleanupStatus} = 'success', false))
-              OR ${environmentLeases.status} IN ('active', 'pending_cleanup') OR ${environmentLeases.cleanupStatus} = 'failed'
-              OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'
-              OR (${heartbeatRuns.runtimeMode} = 'native' AND NOT COALESCE(
-                (${environmentLeases.status} IN ('released', 'expired', 'failed')
-                  AND ${environmentLeases.releasedAt} IS NOT NULL AND (${environmentLeases.cleanupStatus} = 'success'
-                    OR (${environmentLeases.cleanupStatus} IS NULL AND (
-                      (${environmentLeases.provider} = 'local' AND ${environmentLeases.providerLeaseId} IS NULL)
-                      OR (${environmentLeases.provider} = 'ssh' AND ${environmentLeases.metadata}->>'driver' = 'ssh'
-                        AND ${environmentLeases.providerLeaseId} LIKE 'ssh://%')))))
-                OR (${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
-                  AND ${environmentLeases.cleanupStatus} = 'success'), false))))
-        OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
-          WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
-            AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
-              OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure')))
-      )`,
-    ));
-  for (const row of rows) pending.add(row.id);
+  const manualHoldChecks: string[] = [];
+  for (const row of rows) {
+    if (row.directPending) { pending.add(row.id); continue; }
+    const hasBlockingLease = (row.uncleanedLeases ?? []).some(
+      (lease) => !(hasRecoveredCleanupStopReceipt(lease) || hasStoppedEphemeralPluginTaskCleanupReceipt(lease)),
+    );
+    if (hasBlockingLease) pending.add(row.id);
+    else if (row.manualHold && nativeManualAdmissionHoldMatches({ companyId, runId: row.id }, row.manualHold)) manualHoldChecks.push(row.id);
+  }
+  if (manualHoldChecks.length > 0) {
+    const stillHeld = await Promise.all(manualHoldChecks.map(async (id) => (await remoteExecutionHasStopped(db, companyId, id)) ? null : id));
+    for (const runId of stillHeld) if (runId) pending.add(runId);
+  }
   return pending;
 }
 
@@ -204,9 +232,9 @@ const SERVER_TURN_WORK_EVENT_PREFIXES = ["turn.", "item.", "tool.", "semantic_to
 const SERVER_TURN_WORK_EVENT_TYPES = ["provider.event", "provider.rpc_result"] as const;
 
 const anyPrefix = (eventType: SQL, prefixes: readonly string[]) =>
-  sql.join(prefixes.map(prefix => sql`starts_with(${eventType}, ${prefix})`), sql` or `);
+  sql.join(prefixes.map(prefix => sql`starts_with(${eventType}, ${sqlStringLiteral(prefix)})`), sql` or `);
 const anyType = (eventType: SQL, types: readonly string[]) =>
-  sql`${eventType} in (${sql.join(types.map(type => sql`${type}`), sql`, `)})`;
+  sql`${eventType} in (${sqlStringList(types)})`;
 
 /** SQL truth for an event row (alias columns) that may prove provider turn work. */
 export function providerTurnWorkEventCondition(eventType: SQL, sourceEventId: SQL) {
@@ -257,7 +285,7 @@ export function interruptedPreparationBeforeProviderWorkCondition() {
     and not exists (select 1 from ${heartbeatRunEvents} work
       where work.company_id = stopped.company_id and work.run_id = stopped.id
         and (work.source_event_id is not null
-          or work.event_type in ('adapter.invoke', ${PROCESS_START_REQUESTED}, ${PROCESS_IDENTITY_RECORDED})
+          or work.event_type in ('adapter.invoke', ${sqlStringLiteral(PROCESS_START_REQUESTED)}, ${sqlStringLiteral(PROCESS_IDENTITY_RECORDED)})
           or ${providerTurnWorkEventCondition(sql`work.event_type`, sql`work.source_event_id`)}))
     and not exists (select 1 from ${nativeRunFinalizations} coordinator
       where coordinator.company_id = stopped.company_id and coordinator.run_id = stopped.id)
@@ -386,8 +414,36 @@ type BlockerChatBinding = {
   connectionEnabled: boolean | null;
 };
 
+const GUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
 function isGuid(value: unknown): value is string {
-  return z.string().guid().safeParse(value).success;
+  return typeof value === "string" && GUID_RE.test(value);
+}
+
+function mayHaveCompletedRestoreRelease(action: BlockerAction): boolean {
+  const ev = action.evidence;
+  if (ev.workspaceRestoreFailure === "restore_unsafe_archive") return false;
+  const wrr = ev.workspaceRestoreRecovery as Record<string, unknown> | null | undefined;
+  if (!wrr || typeof wrr !== "object" || wrr.schema !== LEGACY_WORKSPACE_RECOVERY_SCHEMA) return false;
+  const sr = ev.systemRecovery as Record<string, unknown> | null | undefined;
+  if (!sr || typeof sr !== "object" || sr.schema !== "paperclip.system-recovery.v1" || sr.state !== "complete") return false;
+  if (sr.policyVersion !== 1 && sr.policyVersion !== "1") return false;
+  if (!Array.isArray(sr.preservationOperationIds) || sr.preservationOperationIds.length === 0) return false;
+  const wr = ev.workspaceRecovery as Record<string, unknown> | null | undefined;
+  if (!wr || typeof wr !== "object" || wr.schema !== "paperclip.workspace-recovery.v1" || wr.status !== "recovered") return false;
+  const sourceRunId = ev.runId ?? ev.sourceRunId;
+  if (!isGuid(sourceRunId)) return false;
+  return sr.sourceRunId === sourceRunId && wr.runId === sourceRunId;
+}
+
+function classifyBlockerCandidate(action: BlockerAction) {
+  const meta = classifyCandidateAction(action);
+  if (!meta.needsRestoreReleaseCheck || mayHaveCompletedRestoreRelease(action)) return meta;
+  return {
+    ...meta,
+    needsRestoreReleaseCheck: false,
+    needsSqlVerification: meta.isExportCause || meta.isLegacyReconciliation,
+  };
 }
 
 async function listExecutionOwnershipBlockers(
@@ -513,12 +569,12 @@ export async function listExecutionBlockersForIssues(
   issueIds: readonly string[],
   options?: ListExecutionBlockersOptions,
 ): Promise<Map<string, ExecutionBlocker | null>> {
-  const uniqueIds = [...new Set(issueIds)];
+  const uniqueIds = issueIds.length <= 1 ? [...issueIds] : [...new Set(issueIds)];
   const result = new Map<string, ExecutionBlocker | null>(uniqueIds.map((id) => [id, null]));
   if (!uniqueIds.length) return result;
 
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
-  const loadCandidateRecoveryActions = () => db
+  const loadCandidateRecoveryActions = (restoreOnly: boolean) => db
     .select()
     .from(issueRecoveryActions)
     .where(and(
@@ -526,38 +582,40 @@ export async function listExecutionBlockersForIssues(
       uniqueIds.length === 1
         ? eq(issueRecoveryActions.sourceIssueId, uniqueIds[0]!)
         : inArray(issueRecoveryActions.sourceIssueId, uniqueIds),
+      ...(restoreOnly ? [restoreHoldCandidateSql()] : []),
       executionBlockerRowCandidateSql(),
     ))
     .orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
-  const loadRestoreHolds = (targetIds: readonly string[]) => {
-    if (targetIds.length === 0) return Promise.resolve([] as BlockerAction[]);
-    const where = and(
-      eq(issueRecoveryActions.companyId, companyId),
-      targetIds.length === 1
-        ? eq(issueRecoveryActions.sourceIssueId, targetIds[0]!)
-        : inArray(issueRecoveryActions.sourceIssueId, targetIds),
-      restoreHoldCandidateSql(), executionBlockerPredicate(), not(restoreHoldReleasedForCurrentOwnerPredicate()), restoreHoldPredicate(),
-    );
-    return targetIds.length === 1
-      ? db.select().from(issueRecoveryActions).where(where)
-        .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)).limit(1)
-      : db.selectDistinctOn([issueRecoveryActions.sourceIssueId]).from(issueRecoveryActions).where(where)
-        .orderBy(issueRecoveryActions.sourceIssueId, desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
-  };
   const loadIssues = (ids: readonly string[]) => {
     const missing = ids.filter((id) => { const l = options?.lockedIssues?.get(id); return !(l && l.id === id && l.companyId === companyId); });
-    return missing.length ? db.select(blockerIssueFields).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, missing))) : Promise.resolve([] as BlockerIssue[]);
+    return missing.length
+      ? db.select(blockerIssueFields).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        missing.length === 1 ? eq(issues.id, missing[0]!) : inArray(issues.id, missing),
+      ))
+      : Promise.resolve([] as BlockerIssue[]);
   };
   const loadWakeups = (ids: readonly string[]) => ids.length ? db.select({
-    id: agentWakeupRequests.id, issueId: wakeIssue, reason: agentWakeupRequests.reason, runId: agentWakeupRequests.runId, requestedAt: agentWakeupRequests.requestedAt,
-    payload: agentWakeupRequests.payload,
+    id: agentWakeupRequests.id,
+    issueId: wakeIssue,
+    reason: agentWakeupRequests.reason,
+    runId: agentWakeupRequests.runId,
+    requestedAt: agentWakeupRequests.requestedAt,
+    commentId: sql<string | null>`${agentWakeupRequests.payload}->>'commentId'`,
+    wakeCommentId: sql<string | null>`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentId}'`,
+    wakeCommentIds: sql<unknown>`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}'`,
     taskRetrySourceRunId: sql<string | null>`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}'`,
     executionWaitReason: sql<string | null>`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
   }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, inArray(wakeIssue, [...ids]),
+    eq(agentWakeupRequests.companyId, companyId),
+    sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+    ids.length === 1 ? eq(wakeIssue, ids[0]!) : inArray(wakeIssue, [...ids]),
   )) : Promise.resolve([]);
   const loadRuns = (runIds: readonly string[]) => runIds.length
-    ? db.select(blockerRunFields).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, [...runIds])))
+    ? db.select(blockerRunFields).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      runIds.length === 1 ? eq(heartbeatRuns.id, runIds[0]!) : inArray(heartbeatRuns.id, [...runIds]),
+    ))
     : Promise.resolve([] as BlockerRun[]);
   const chatBindingSelect = {
     issueId: chatConversations.issueId, state: chatConversations.state, endpointStatus: chatEndpoints.status,
@@ -578,9 +636,11 @@ export async function listExecutionBlockersForIssues(
       : Promise.resolve([]);
 
   const conversationByIssue = new Map<string, BlockerIssue>();
-  for (const id of uniqueIds) {
-    const locked = options?.lockedIssues?.get(id);
-    if (locked && locked.id === id && locked.companyId === companyId) conversationByIssue.set(id, locked);
+  if (options?.lockedIssues?.size) {
+    for (const id of uniqueIds) {
+      const locked = options.lockedIssues.get(id);
+      if (locked && locked.id === id && locked.companyId === companyId) conversationByIssue.set(id, locked);
+    }
   }
 
   let restoreHoldByIssue: Map<string, BlockerAction>;
@@ -590,18 +650,40 @@ export async function listExecutionBlockersForIssues(
   let chatBindingRows: Awaited<ReturnType<typeof loadChatBindings>>;
 
   if (options?.restoreHoldsOnly) {
-    const restoreHoldRows = await loadRestoreHolds(uniqueIds);
-    if (!restoreHoldRows.length) return result;
-    restoreHoldByIssue = new Map(restoreHoldRows.map((row) => [row.sourceIssueId, row]));
-    const heldIssueIds = restoreHoldRows.map((row) => row.sourceIssueId);
-    const heldRunIds = [...new Set(restoreHoldRows.flatMap((row) => { const c = row.evidence.runId ?? row.evidence.sourceRunId; return isGuid(c) ? [c] : []; }))];
-    const [issueRows, ownershipByIssue, runRows, fetchedWakeups, fetchedChatBindings] = await Promise.all([
-      loadIssues(heldIssueIds),
-      options.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, heldIssueIds),
-      loadRuns(heldRunIds),
-      loadWakeups(heldIssueIds),
-      loadChatBindings(heldIssueIds),
+    const candidateActions = await withoutSupersededLostFilesHolds(db, companyId, await loadCandidateRecoveryActions(true));
+    if (!candidateActions.length) return result;
+    const entries = candidateActions.map((action) => ({ action, meta: classifyBlockerCandidate(action) }));
+    const toVerify = entries.filter((entry) => entry.meta.needsSqlVerification);
+    const candidateIssueIdSet = new Set<string>();
+    const candidateRunIdSet = new Set<string>();
+    for (const entry of entries) {
+      candidateIssueIdSet.add(entry.action.sourceIssueId);
+      const candidateRunId = entry.action.evidence.runId ?? entry.action.evidence.sourceRunId;
+      if (isGuid(candidateRunId)) candidateRunIdSet.add(candidateRunId);
+    }
+    const candidateIssueIds = [...candidateIssueIdSet];
+    const [verifiedRows, issueRows, ownershipByIssue, runRows, fetchedWakeups, fetchedChatBindings] = await Promise.all([
+      toVerify.length
+        ? verifyCandidateRecoveryActions(db, companyId, toVerify, restoreHoldReleasedForCurrentOwnerPredicate)
+        : Promise.resolve([] as Array<{ id: string }>),
+      loadIssues(candidateIssueIds),
+      options.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, candidateIssueIds),
+      loadRuns([...candidateRunIdSet]),
+      loadWakeups(candidateIssueIds),
+      loadChatBindings(candidateIssueIds),
     ]);
+    const sqlVerifiedIds = new Set(verifiedRows.map((row) => row.id));
+    restoreHoldByIssue = new Map();
+    const restoreHoldRows: BlockerAction[] = [];
+    for (const entry of entries) {
+      const id = entry.action.sourceIssueId;
+      if (restoreHoldByIssue.has(id)) continue;
+      if (!entry.meta.needsSqlVerification || sqlVerifiedIds.has(entry.action.id)) {
+        restoreHoldByIssue.set(id, entry.action);
+        restoreHoldRows.push(entry.action);
+      }
+    }
+    if (!restoreHoldRows.length) return result;
     for (const row of issueRows) conversationByIssue.set(row.id, row);
     actionByIssue = new Map();
     for (const row of restoreHoldRows) {
@@ -614,7 +696,7 @@ export async function listExecutionBlockersForIssues(
     chatBindingRows = fetchedChatBindings;
   } else {
     const [candidateActions, issueRows, ownershipByIssue] = await Promise.all([
-      loadCandidateRecoveryActions(),
+      loadCandidateRecoveryActions(false).then((actions) => withoutSupersededLostFilesHolds(db, companyId, actions)),
       loadIssues(uniqueIds),
       options?.recoveryHoldOnly ? Promise.resolve(new Map<string, ExecutionBlocker>()) : listExecutionOwnershipBlockers(db, companyId, uniqueIds),
     ]);
@@ -641,12 +723,12 @@ export async function listExecutionBlockersForIssues(
       return result;
     }
 
-    const candidatesByIssue = new Map<string, Array<{ action: BlockerAction; meta: ReturnType<typeof classifyCandidateAction> }>>();
-    const toVerify: Array<{ action: BlockerAction; meta: ReturnType<typeof classifyCandidateAction> }> = [];
+    const candidatesByIssue = new Map<string, Array<{ action: BlockerAction; meta: ReturnType<typeof classifyBlockerCandidate> }>>();
+    const toVerify: Array<{ action: BlockerAction; meta: ReturnType<typeof classifyBlockerCandidate> }> = [];
     for (const action of candidateActions) {
       const id = action.sourceIssueId;
       if (ownershipByIssue.has(id) && !options?.conversationResetCommentIds?.has(id)) continue;
-      const entry = { action, meta: classifyCandidateAction(action) };
+      const entry = { action, meta: classifyBlockerCandidate(action) };
       const list = candidatesByIssue.get(id) ?? [];
       list.push(entry);
       candidatesByIssue.set(id, list);
@@ -744,9 +826,13 @@ export async function listExecutionBlockersForIssues(
 
     const fallbackActionIds = [...actionByIssue.keys()];
     if (!fallbackActionIds.length) return result;
-    const actionRunIds = [...new Set([...actionByIssue.values()].flatMap((a) => { const c = a.evidence.runId ?? a.evidence.sourceRunId; return isGuid(c) ? [c] : []; }))];
+    const actionRunIdSet = new Set<string>();
+    for (const action of actionByIssue.values()) {
+      const candidateRunId = action.evidence.runId ?? action.evidence.sourceRunId;
+      if (isGuid(candidateRunId)) actionRunIdSet.add(candidateRunId);
+    }
     const [runRows, fetchedWakeups, fetchedChatBindings] = await Promise.all([
-      loadRuns(actionRunIds),
+      loadRuns([...actionRunIdSet]),
       loadWakeups(fallbackActionIds),
       loadChatBindings(fallbackActionIds),
     ]);
@@ -757,21 +843,41 @@ export async function listExecutionBlockersForIssues(
 
   const actionIssueIds = [...actionByIssue.keys()];
   if (!actionIssueIds.length) return result;
-  const knownActionsById = new Map([...actionByIssue.values()].map((action) => [action.id, action]));
+  const knownActionsById = new Map<string, BlockerAction>();
+  for (const action of actionByIssue.values()) knownActionsById.set(action.id, action);
   const savedIdsByIssue = new Map<string, Set<string>>();
   const wakeupsByIssue = new Map<string, typeof wakeupRows>();
+  const allSavedCommentIdSet = new Set<string>();
   for (const entry of wakeupRows) {
+    if (!actionByIssue.has(entry.issueId)) continue;
     const list = wakeupsByIssue.get(entry.issueId) ?? [];
     list.push(entry);
     wakeupsByIssue.set(entry.issueId, list);
-    const context = entry.payload?._paperclipWakeContext as Record<string, unknown> | undefined;
-    for (const id of [...queuedCommentIdsFromWakePayload(entry.payload), entry.payload?.commentId, context?.wakeCommentId]) {
-      if (!isGuid(id)) continue;
-      const set = savedIdsByIssue.get(entry.issueId) ?? new Set<string>();
-      set.add(id);
-      savedIdsByIssue.set(entry.issueId, set);
+    let set = savedIdsByIssue.get(entry.issueId);
+    if (Array.isArray(entry.wakeCommentIds)) {
+      for (const id of entry.wakeCommentIds) {
+        if (!isGuid(id)) continue;
+        if (!set) { set = new Set<string>(); savedIdsByIssue.set(entry.issueId, set); }
+        set.add(id);
+        allSavedCommentIdSet.add(id);
+      }
+    }
+    if (isGuid(entry.commentId)) {
+      if (!set) { set = new Set<string>(); savedIdsByIssue.set(entry.issueId, set); }
+      set.add(entry.commentId);
+      allSavedCommentIdSet.add(entry.commentId);
+    }
+    if (isGuid(entry.wakeCommentId)) {
+      if (!set) { set = new Set<string>(); savedIdsByIssue.set(entry.issueId, set); }
+      set.add(entry.wakeCommentId);
+      allSavedCommentIdSet.add(entry.wakeCommentId);
     }
   }
+
+  const runsNeedingRepairMap = new Map<string, BlockerRun>();
+  const exportLeaseIdSet = new Set<string>();
+  const retryableRunCandidatesMap = new Map<string, BlockerRun>();
+  const heldRefusalCandidates = new Map<string, { sourceRunId: string; reason: string }>();
 
   const issueContexts = actionIssueIds.map((issueId) => {
     const action = actionByIssue.get(issueId)!;
@@ -781,18 +887,34 @@ export async function listExecutionBlockersForIssues(
     const runId = isGuid(rawRunId) ? rawRunId : null;
     const run = runId ? runById.get(runId) : undefined;
     const withoutWorkspace = Boolean(run?.driverKind === "grok_bot_mcp" && nativeRunHasNoWorkspaceAccess(run));
-    const exportSource = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
+    const exportSource = NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSE_SET.has(action.cause)
       ? readNativeWorkspaceSyncReference(run?.runnerProfileJson?.nativeWorkspaceSync) : null;
-    return { issueId, action, restoreHold, conversation, runId, run, withoutWorkspace, exportSource };
+    const workspaceRecoveryState = workspaceRecoveryDisplay(action.evidence, runId);
+    if (restoreHold && !withoutWorkspace && run) runsNeedingRepairMap.set(run.id, run);
+    if (exportSource && isGuid(exportSource.leaseId)) exportLeaseIdSet.add(exportSource.leaseId);
+    const ownerCanRetry = Boolean(run && conversation?.assigneeAgentId === run.agentId && !["done", "cancelled"].includes(conversation.status));
+    if (ownerCanRetry && run && (!restoreHold || (workspaceRecoveryState != null && (run.status === "failed" || run.status === "timed_out")))) {
+      retryableRunCandidatesMap.set(run.id, run);
+      if (run.errorCode !== "native_session_cleanup_quarantined") {
+        let latest: (typeof wakeupRows)[number] | undefined;
+        for (const wake of wakeupsByIssue.get(issueId) ?? []) {
+          if (wake.reason !== "task_retry" || wake.runId !== null || wake.executionWaitReason === null) continue;
+          if (!latest || wake.requestedAt > latest.requestedAt || (wake.requestedAt.getTime() === latest.requestedAt.getTime() && wake.id > latest.id)) latest = wake;
+        }
+        if (latest?.executionWaitReason && latest.taskRetrySourceRunId) {
+          heldRefusalCandidates.set(issueId, { sourceRunId: latest.taskRetrySourceRunId, reason: latest.executionWaitReason });
+        }
+      }
+    }
+    return { issueId, action, restoreHold, conversation, runId, run, withoutWorkspace, exportSource, workspaceRecoveryState };
   });
 
-  const runsNeedingRepairCheck = [...new Map(issueContexts.flatMap((c) => (c.restoreHold && !c.withoutWorkspace && c.run ? [[c.run.id, c.run] as const] : []))).values()];
-  const exportLeaseIds = [...new Set(issueContexts.flatMap((c) => (c.exportSource && isGuid(c.exportSource.leaseId) ? [c.exportSource.leaseId] : [])))];
+  const exportLeaseIds = [...exportLeaseIdSet];
   const savedIssueIds = [...savedIdsByIssue.keys()];
-  const allSavedCommentIds = [...new Set([...savedIdsByIssue.values()].flatMap((set) => [...set]))];
+  const allSavedCommentIds = [...allSavedCommentIdSet];
 
-  const [verifiedRepairRunIds, exportLeaseRows, savedCommentRows] = await Promise.all([
-    verifiedWorkspaceRepairRunIds(db, companyId, runsNeedingRepairCheck, knownActionsById),
+  const [verifiedRepairRunIds, exportLeaseRows, savedCommentRows, retryableRunIds, heldRefusalByIssue] = await Promise.all([
+    verifiedWorkspaceRepairRunIds(db, companyId, [...runsNeedingRepairMap.values()], knownActionsById),
     exportLeaseIds.length ? db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), inArray(environmentLeases.id, exportLeaseIds))) : [],
     allSavedCommentIds.length ? db.select({ id: issueComments.id, issueId: issueComments.issueId }).from(issueComments).where(and(
       eq(issueComments.companyId, companyId), inArray(issueComments.issueId, savedIssueIds), inArray(issueComments.id, allSavedCommentIds),
@@ -809,6 +931,8 @@ export async function listExecutionBlockersForIssues(
         and (consumed.comment_id = ${issueComments.id}::text
           or consumed.comment_ids @> jsonb_build_array(${issueComments.id}::text)))`,
     )) : [],
+    canRetryStoppedRunIds(db, companyId, [...retryableRunCandidatesMap.values()]),
+    heldRefusalCandidates.size ? resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates) : Promise.resolve(new Map<string, string>()),
   ]);
 
   const exportLeasesById = new Map(exportLeaseRows.map((lease) => [lease.id, lease]));
@@ -817,9 +941,15 @@ export async function listExecutionBlockersForIssues(
     if (savedIdsByIssue.get(row.issueId)?.has(row.id)) savedCountByIssue.set(row.issueId, (savedCountByIssue.get(row.issueId) ?? 0) + 1);
   }
 
-  const evaluated = issueContexts.map((ctx) => {
+  const chatBindingByIssue = new Map<string, BlockerChatBinding>();
+  for (const row of chatBindingRows) {
+    if (!chatBindingByIssue.has(row.issueId)) {
+      chatBindingByIssue.set(row.issueId, { state: row.state, endpointStatus: row.endpointStatus, connectionStatus: row.connectionStatus, connectionEnabled: row.connectionEnabled });
+    }
+  }
+
+  for (const ctx of issueContexts) {
     const workspaceRepairRequired = Boolean(ctx.restoreHold && !ctx.withoutWorkspace && (!ctx.run || !verifiedRepairRunIds.has(ctx.run.id)));
-    const workspaceRecoveryState = workspaceRecoveryDisplay(ctx.action.evidence, ctx.runId);
     const leaseCandidate = ctx.exportSource && ctx.run ? exportLeasesById.get(ctx.exportSource.leaseId) : undefined;
     const exportLease = leaseCandidate && ctx.run && ctx.exportSource && leaseCandidate.heartbeatRunId === ctx.run.id
       && leaseCandidate.providerLeaseId === ctx.exportSource.providerLeaseId ? leaseCandidate : undefined;
@@ -832,50 +962,18 @@ export async function listExecutionBlockersForIssues(
       && ctx.action.evidence.continuationDelivery === "pending");
     const eligibleContinuation = Boolean(!ctx.restoreHold && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status) && canContinueCancelledRun(ctx.run));
-    const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
+    const recoveredFailure = Boolean(ctx.restoreHold && savedWorkOffersRetry(ctx.workspaceRecoveryState, ctx.run?.status, workspaceRepairRequired, ctx.action.evidence));
     const canRetryCandidate = Boolean((!ctx.restoreHold || recoveredFailure) && ctx.run && ctx.conversation?.assigneeAgentId === ctx.run.agentId
       && !["done", "cancelled"].includes(ctx.conversation.status));
-    return { ...ctx, workspaceRepairRequired, workspaceRecoveryState, canReconstructWorkspace, reconstructionPending, eligibleContinuation, recoveredFailure, canRetryCandidate };
-  });
-
-  const retryableRunIds = await canRetryStoppedRunIds(db, companyId,
-    [...new Map(evaluated.flatMap((c) => (c.canRetryCandidate && c.run ? [[c.run.id, c.run] as const] : []))).values()]);
-
-  const heldRefusalCandidates = new Map<string, { sourceRunId: string; reason: string }>();
-  for (const ctx of evaluated) {
-    const canRetry = ctx.canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
-    if (!canRetry) continue;
-    let latest: (typeof wakeupRows)[number] | undefined;
-    for (const wake of wakeupsByIssue.get(ctx.issueId) ?? []) {
-      if (wake.reason !== "task_retry" || wake.runId !== null || wake.executionWaitReason === null) continue;
-      if (!latest || wake.requestedAt > latest.requestedAt || (wake.requestedAt.getTime() === latest.requestedAt.getTime() && wake.id > latest.id)) latest = wake;
-    }
-    if (latest?.executionWaitReason && latest.taskRetrySourceRunId) {
-      heldRefusalCandidates.set(ctx.issueId, { sourceRunId: latest.taskRetrySourceRunId, reason: latest.executionWaitReason });
-    }
-  }
-
-  const heldRefusalByIssue = heldRefusalCandidates.size
-    ? await resolveHeldTaskRetryRefusals(db, companyId, heldRefusalCandidates)
-    : new Map<string, string>();
-
-  const chatBindingByIssue = new Map<string, BlockerChatBinding>();
-  for (const row of chatBindingRows) {
-    if (!chatBindingByIssue.has(row.issueId)) {
-      chatBindingByIssue.set(row.issueId, { state: row.state, endpointStatus: row.endpointStatus, connectionStatus: row.connectionStatus, connectionEnabled: row.connectionEnabled });
-    }
-  }
-
-  for (const ctx of evaluated) {
-    const canRetry = ctx.canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
-    const heldRefusal = heldRefusalByIssue.get(ctx.issueId);
+    const canRetry = canRetryCandidate && Boolean(ctx.run && retryableRunIds.has(ctx.run.id));
+    const heldRefusal = canRetry ? heldRefusalByIssue.get(ctx.issueId) : undefined;
     result.set(ctx.issueId, projectExecutionBlocker({
       action: ctx.action, restoreHold: ctx.restoreHold, conversation: ctx.conversation, run: ctx.run, runId: ctx.runId,
-      withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired: ctx.workspaceRepairRequired,
-      workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace: ctx.canReconstructWorkspace,
-      reconstructionPending: ctx.reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
-      eligibleContinuation: ctx.eligibleContinuation, recoveredFailure: ctx.recoveredFailure,
-      canRetry, chatBinding: ctx.eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
+      withoutWorkspace: ctx.withoutWorkspace, workspaceRepairRequired,
+      workspaceRecoveryState: ctx.workspaceRecoveryState, canReconstructWorkspace,
+      reconstructionPending, savedMessageCount: savedCountByIssue.get(ctx.issueId) ?? 0,
+      eligibleContinuation, recoveredFailure,
+      canRetry, chatBinding: eligibleContinuation || canRetry ? chatBindingByIssue.get(ctx.issueId) : undefined, heldRefusal,
     }));
   }
   return result;

@@ -28,6 +28,7 @@ import {
   type IssueReviewPolicy,
 } from "@paperclipai/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
 import { DECISION_QUEUE_SEEDS, decisionQueueService } from "./decision-queues.js";
@@ -89,31 +90,34 @@ const WORK_PRODUCT_ISSUE_CHUNK_SIZE = 1_000;
  * issue-hydration queries.
  */
 export async function loadIdleExternalChatIssueIds(db: Db, companyId: string): Promise<string[]> {
-  const candidates = await db
-    .selectDistinct({ issueId: chatConversations.issueId })
-    .from(chatConversations)
-    .innerJoin(chatEndpoints, and(
-      eq(chatEndpoints.id, chatConversations.endpointId),
-      eq(chatEndpoints.companyId, chatConversations.companyId),
+  const waitingCandidates = db.$with("waiting_external_chat_issues").as(
+    db
+      .selectDistinct({ issueId: chatConversations.issueId })
+      .from(chatConversations)
+      .innerJoin(chatEndpoints, and(
+        eq(chatEndpoints.id, chatConversations.endpointId),
+        eq(chatEndpoints.companyId, chatConversations.companyId),
+      ))
+      .where(and(
+        eq(chatConversations.companyId, companyId),
+        sql`${chatConversations.state} = 'waiting'`,
+        isNotNull(chatConversations.issueId),
+        sql`${chatEndpoints.provider} in ('slack', 'speko')`,
+        sql`${chatEndpoints.status} in ('active', 'verifying')`,
+      )),
+  );
+  const idleRows = await db
+    .with(waitingCandidates)
+    .select({ id: issues.id })
+    .from(waitingCandidates)
+    .innerJoin(issues, and(
+      eq(issues.id, waitingCandidates.issueId),
+      eq(issues.companyId, companyId),
     ))
     .where(and(
-      eq(chatConversations.companyId, companyId),
-      eq(chatConversations.state, "waiting"),
-      isNotNull(chatConversations.issueId),
-      inArray(chatEndpoints.provider, ["slack", "speko"]),
-      inArray(chatEndpoints.status, ["active", "verifying"]),
-    ));
-  const candidateIds = candidates.map((row) => row.issueId).filter((id): id is string => Boolean(id));
-  if (candidateIds.length === 0) return [];
-  const idleRows = await db
-    .select({ id: issues.id })
-    .from(issues)
-    .where(and(
-      eq(issues.companyId, companyId),
-      sql`${issues.id} = any(${sql.param(candidateIds)}::uuid[])`,
       // Pre-filter columns that `externalConversationStateSql()` requires for
       // `'waiting'` so PostgreSQL skips the correlated subplan on other rows.
-      eq(issues.status, "in_review"),
+      sql`${issues.status} = 'in_review'`,
       isNull(issues.executionRunId),
       isNull(issues.monitorNextCheckAt),
       sql`not (${nonIdleSlackIssueCondition()})`,
@@ -228,7 +232,7 @@ export async function loadBlockedAttentionRootsFast(
     .from(issues)
     .where(and(
       eq(issues.companyId, companyId),
-      eq(issues.status, "blocked"),
+      sql`${issues.status} = 'blocked'`,
       visibleIssueCondition(),
       nonChatAndChannelIssueCondition(),
       nonPluginOperation,
@@ -336,25 +340,35 @@ export async function resolveTiedBlockedRootWinners<T extends { id: string; prio
 }
 
 export type DeferredIssueContext = {
+  companyId: string;
+  status: string;
+  executionWorkspaceId: string | null;
   project: AttentionProjectRef | null;
   workspace: AttentionWorkspaceRef | null;
 };
 
 /**
- * Hydrate project and workspace presentation context only for the issues
- * referenced by the final returned page of attention cards.
+ * Hydrate project, workspace, status, and executionWorkspaceId presentation
+ * context only for the issues referenced by the final returned page of
+ * attention cards. When `options?.alreadyReadChecked` is true (issues already
+ * passed `readCondition` during `attention_sources`), omit re-evaluating the
+ * recursive `readCondition` subplan.
  */
 export async function loadIssueContextByIds(
   db: Db,
   companyId: string,
   issueIds: readonly string[],
   readCondition: SQL<boolean>,
+  options?: { alreadyReadChecked?: boolean },
 ): Promise<Map<string, DeferredIssueContext>> {
   const uniqueIds = [...new Set(issueIds)];
   if (uniqueIds.length === 0) return new Map();
   const rows = await db
     .select({
       id: issues.id,
+      companyId: issues.companyId,
+      status: issues.status,
+      executionWorkspaceId: issues.executionWorkspaceId,
       projectId: projects.id,
       projectName: projects.name,
       projectColor: projects.color,
@@ -368,8 +382,15 @@ export async function loadIssueContextByIds(
       eq(issues.projectWorkspaceId, projectWorkspaces.id),
       eq(projectWorkspaces.companyId, companyId),
     ))
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIds), readCondition));
+    .where(and(
+      eq(issues.companyId, companyId),
+      inUuidArray(issues.id, uniqueIds),
+      options?.alreadyReadChecked ? undefined : readCondition,
+    ));
   return new Map(rows.map((row) => [row.id, {
+    companyId: row.companyId,
+    status: row.status,
+    executionWorkspaceId: row.executionWorkspaceId,
     project: row.projectId && row.projectName
       ? {
           id: row.projectId,
@@ -644,7 +665,7 @@ export async function issueImageMap(
   db: Db,
   companyId: string,
   issueIds: Array<string | null | undefined>,
-  readCondition: SQL<boolean> = sql<boolean>`true`,
+  _readCondition?: SQL<boolean>,
 ) {
   const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
   if (ids.length === 0) return new Map<string, AttentionDetailImage[]>();
@@ -656,13 +677,11 @@ export async function issueImageMap(
     })
     .from(issueAttachments)
     .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
-    .innerJoin(issues, and(eq(issueAttachments.issueId, issues.id), eq(issues.companyId, companyId)))
     .where(and(
       eq(issueAttachments.companyId, companyId),
       eq(assets.companyId, companyId),
-      inArray(issueAttachments.issueId, ids),
+      inUuidArray(issueAttachments.issueId, ids),
       sql`${assets.contentType} like 'image/%'`,
-      readCondition,
     ))
     .orderBy(asc(issueAttachments.issueId), asc(issueAttachments.createdAt), asc(issueAttachments.id));
 
@@ -680,25 +699,31 @@ export async function planDocumentMap(
   db: Db,
   companyId: string,
   issueIds: Array<string | null | undefined>,
-  readCondition: SQL<boolean> = sql<boolean>`true`,
+  _readCondition?: SQL<boolean>,
 ) {
   const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
   if (ids.length === 0) return new Map<string, PlanDocumentSummary>();
+  const strippedBacktickFences = sql`regexp_replace(left(${documents.latestBody}, 4096), '\`\`\`.*?\`\`\`', ' ', 'g')`;
+  const strippedClosedFences = sql`regexp_replace(${strippedBacktickFences}, '~~~.*?~~~', ' ', 'g')`;
+  const strippedCutOffBackticks = sql`regexp_replace(${strippedClosedFences}, '\`\`\`.*$', ' ')`;
+  const strippedAllFences = sql`regexp_replace(${strippedCutOffBackticks}, '~~~.*$', ' ')`;
   const rows = await db
     .select({
       issueId: issueDocuments.issueId,
       title: documents.title,
-      body: documents.latestBody,
+      // Slice the first 4 KB TOAST prefix, strip closed backtick/tilde fenced
+      // code blocks in separate non-greedy passes (avoiding POSIX `|` greedy
+      // promotion across multiple blocks) and drop any trailing cut-off fence
+      // before taking 1 KB.
+      body: sql<string>`left(${strippedAllFences}, 1024)`,
     })
     .from(issueDocuments)
     .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-    .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, companyId)))
     .where(and(
       eq(issueDocuments.companyId, companyId),
       eq(documents.companyId, companyId),
       eq(issueDocuments.key, "plan"),
-      inArray(issueDocuments.issueId, ids),
-      readCondition,
+      inUuidArray(issueDocuments.issueId, ids),
     ));
   return new Map(rows.map((row) => [row.issueId, { title: row.title, body: row.body }]));
 }
@@ -724,7 +749,7 @@ export async function blockingIssueMap(
       eq(issueRelations.companyId, companyId),
       eq(issues.companyId, companyId),
       eq(issueRelations.type, "blocks"),
-      inArray(issueRelations.relatedIssueId, ids),
+      inUuidArray(issueRelations.relatedIssueId, ids),
       isNull(issues.hiddenAt),
       readCondition,
     ))

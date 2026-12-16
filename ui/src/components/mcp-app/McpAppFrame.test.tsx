@@ -106,4 +106,68 @@ describe("McpAppFrame", () => {
     await act(async () => root.unmount());
     container.remove();
   });
+
+  it("loads the view through the frame host when the board runs under a policy", async () => {
+    const meta = document.createElement("meta");
+    meta.setAttribute("property", "csp-nonce");
+    meta.setAttribute("nonce", "board-nonce");
+    document.head.appendChild(meta);
+    const callTool = vi.fn(async () => ({ content: [] }));
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <McpAppFrame
+            title="Circleback: Display meetings"
+            viewId="view-1"
+            toolName="DisplayMeetings"
+            resource={{ uri: "ui://circleback/meetings", html: "<p>cards</p>", csp: { connectDomains: ["https://api.circleback.ai"] }, permissions: {}, prefersBorder: true }}
+            toolInput={{}}
+            toolResult={{ content: [] }}
+            callTool={callTool}
+          />,
+        );
+      });
+      const iframe = frame(container);
+      expect(iframe.hasAttribute("srcdoc")).toBe(false);
+      expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+      const src = new URL(iframe.getAttribute("src")!, "https://board.example");
+      expect(src.pathname).toBe("/_paperclip/sandboxed-frame");
+      expect(src.searchParams.get("policy")).toContain("connect-src https://api.circleback.ai");
+
+      // The host asks for the document and receives the view, nothing else.
+      const post = vi.spyOn(iframe.contentWindow!, "postMessage");
+      await act(async () => { fromView(iframe, { type: "paperclip:sandboxed-frame-ready" }); });
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post.mock.calls[0]![0]).toMatchObject({ type: "paperclip:sandboxed-frame-document", html: expect.stringContaining("<p>cards</p>") });
+
+      // The host's own load and the written document's load keep the channel,
+      // however late the document finishes loading its resources.
+      await act(async () => {
+        iframe.dispatchEvent(new Event("load"));
+        fromView(iframe, { type: "paperclip:sandboxed-frame-written" });
+        fromView(iframe, { jsonrpc: "2.0", id: 1, method: "ui/initialize", params: {} });
+        fromView(iframe, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "RefreshMeetingCards", arguments: {} } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        iframe.dispatchEvent(new Event("load"));
+      });
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(frame(container)).toBe(iframe);
+
+      // Any later load means the frame left the view: the channel is dropped.
+      await act(async () => {
+        iframe.dispatchEvent(new Event("load"));
+        fromView(iframe, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "DeleteTag", arguments: {} } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(frame(container)).not.toBe(iframe);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      meta.remove();
+    }
+  });
 });

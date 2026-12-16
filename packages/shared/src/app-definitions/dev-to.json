@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "dev-to",
+  "name": "DEV.to",
+  "description": "Read-only discovery of DEV.to developer articles, tags, user profiles, article comments, and podcast episodes.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/dev-to.svg",
+    "darkLogoUrl": "/brands/apps/dev-to-dark.svg"
+  },
+  "urlPatterns": [
+    "https://dev.to/*"
+  ],
+  "docsUrl": "https://developers.forem.com/api/v1",
+  "methods": [
+    {
+      "key": "rest-public",
+      "label": "Connect DEV.to",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect immediately to DEV.to's public Forem REST API with no sign-in or API key required.",
+      "defaults": {
+        "serverUrl": "https://dev.to/api"
+      },
+      "guidanceMd": "Connect DEV.to's public REST API immediately with no account or API key required. Public access provides read-only access to published articles, tags, user profiles, comments, and podcast episodes; switch to the API key method if you want authenticated rate limits.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "keys": "https://dev.to/settings/extensions",
+        "docs": "https://developers.forem.com/api/v1"
+      },
+      "warnings": [
+        "Queries are sent to DEV.to's public API. Do not include secrets, personal data, or confidential text in queries."
+      ]
+    },
+    {
+      "key": "rest-api-key",
+      "label": "Connect with API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a DEV.to Forem API key (`api-key: <key>`) for authenticated read-only access.",
+      "defaults": {
+        "serverUrl": "https://dev.to/api"
+      },
+      "guidanceMd": "Generate a DEV Community API key at https://dev.to/settings/extensions and paste it here. Paperclip stores the key in its encrypted vault and sends it in the `api-key` request header.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "DEV.to API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your DEV.to API key",
+          "secret": true,
+          "helperMd": "Create a DEV Community API key under https://dev.to/settings/extensions. Paperclip invokes only reviewed read-only endpoints in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "api-key",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://dev.to/settings/extensions",
+        "docs": "https://developers.forem.com/api/v1"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "dev-to-default-v1",
+    "version": 1,
+    "text": "Use DEV.to for read-only discovery of developer articles, tags, user profiles, comments, and podcast episodes:\n- Start with `dev_to_list_articles` using focused `tag`, `username`, `state`, or `top` filters and modest `perPage` values (5-15).\n- Once you have a numeric `articleId`, call `dev_to_get_article` for the full markdown body or `dev_to_list_article_comments` for discussion threads.\n- Use `dev_to_list_tags`, `dev_to_get_user`, and `dev_to_list_podcast_episodes` for topic, author, and podcast discovery.\n- Never include private user data, credentials, or confidential internal text in public DEV.to queries."
+  }
+}

@@ -130,5 +130,15 @@ export const agentWakeupRequests = pgTable(
         sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed') AND (${table.payload} ->> 'recoveryActionId') IS NOT NULL`,
       )
       .concurrently(),
+    activeStatusIdx: index("agent_wakeup_requests_active_status_idx")
+      .on(table.status, table.companyId, table.updatedAt, table.id)
+      .where(sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed')`)
+      .concurrently(),
+    companySystemDispatchActorIdx: index("agent_wakeup_requests_company_system_dispatch_actor_idx")
+      .on(table.companyId, table.requestedByActorId, table.requestedAt.desc())
+      .where(
+        sql`${table.requestedByActorType} = 'system' AND ${table.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
+      )
+      .concurrently(),
   }),
 );

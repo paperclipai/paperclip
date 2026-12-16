@@ -258,7 +258,7 @@ export function createManagedGoogleAccessRemoval(db: Db, deps: {
             consumerId: connection.id,
             actorType: actor?.actorType ?? "system",
             actorId: actor?.actorId ?? null,
-          });
+          }, "provider");
           const sentVersion = typeof refreshRef.versionSelector === "number" ? refreshRef.versionSelector : latestVersion;
           revocations.push({ kind: "call", subject, token: value, grantId: grant.id, secretId, version: sentVersion });
           sentSecrets.push({ secretId, version: latestVersion });

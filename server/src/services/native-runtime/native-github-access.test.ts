@@ -427,3 +427,174 @@ it.each([false, true])("keeps anonymous launchers usable when the remote broker 
   expect(result.stdout).toBe("anonymous");
   expect(b.resolveCredentials).not.toHaveBeenCalled();
 });
+
+it("overlaps remote bridge readiness probe with launcher staging to cut post-bridge latency", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "native-github-overlap-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const remoteTarget = {
+    kind: "remote" as const,
+    transport: "sandbox" as const,
+    providerKey: "test",
+    remoteCwd: root,
+    runner: { execute: vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() })) },
+    streamRunLogs: false,
+  };
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  let markBothActive!: () => void;
+  const bothActive = new Promise<void>(resolve => { markBothActive = resolve; });
+  let releaseBoth!: () => void;
+  const barrier = new Promise<void>(resolve => { releaseBoth = resolve; });
+
+  const stopSpy = vi.fn(async () => undefined);
+  const startBridge = vi.fn(async () => ({
+    env: { PAPERCLIP_API_URL: "http://127.0.0.1:41234", PAPERCLIP_API_KEY: "bridge-token-1", PAPERCLIP_API_BRIDGE_MODE: "http2_v1" },
+    stop: stopSpy,
+    markOrderlyCompletion: vi.fn(),
+    readRunDisposition: () => ({ failed: false, lossReason: null }),
+  }));
+  const runProcess = vi.fn(async () => {
+    concurrent++;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    if (concurrent === 2) markBothActive();
+    await barrier;
+    concurrent--;
+    return { exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() };
+  });
+  const prepareLaunchers = vi.fn(async (opts: { env: Record<string, string>; broker?: { url: string; token: string } }) => {
+    concurrent++;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    if (concurrent === 2) markBothActive();
+    await barrier;
+    concurrent--;
+    return { ...opts.env, PAPERCLIP_GITHUB_LAUNCHER_DIR: path.join(root, "launchers") };
+  });
+
+  const accessPromise = createNativeGitHubAccess(
+    {
+      scope,
+      target: remoteTarget,
+      cwd: root,
+      env: { PATH: "/usr/bin:/bin" },
+      resolveCredentials: vi.fn(async () => ({ status: "available", env: {} })),
+    },
+    startBridge,
+    { prepareLaunchers, runProcess },
+  );
+  await bothActive;
+  releaseBoth();
+  const accessHandle = await accessPromise;
+  cleanups.push(accessHandle.stop);
+
+  expect(maxConcurrent).toBe(2);
+  expect(runProcess).toHaveBeenCalledTimes(1);
+  expect(prepareLaunchers).toHaveBeenCalledTimes(1);
+  expect(prepareLaunchers.mock.calls[0]![0].broker).toEqual({ url: "http://127.0.0.1:41234", token: "bridge-token-1" });
+  expect(accessHandle.ready).toBe(true);
+  expect(accessHandle.env.PAPERCLIP_GITHUB_BROKER_URL).toBe("http://127.0.0.1:41234");
+  expect(accessHandle.env.PAPERCLIP_GITHUB_BRIDGE_TOKEN).toBe("bridge-token-1");
+});
+
+it("drains in-flight launcher staging before overwriting with anonymous launchers when remote probe fails", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "native-github-probe-fail-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const remoteTarget = {
+    kind: "remote" as const,
+    transport: "sandbox" as const,
+    providerKey: "test",
+    remoteCwd: root,
+    runner: { execute: vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() })) },
+    streamRunLogs: false,
+  };
+  const events: string[] = [];
+  let releaseFirstStage!: () => void;
+  const firstStageGate = new Promise<void>(resolve => { releaseFirstStage = resolve; });
+  let firstStageStarted!: () => void;
+  const firstStageReady = new Promise<void>(resolve => { firstStageStarted = resolve; });
+
+  const stopSpy = vi.fn(async () => undefined);
+  const startBridge = vi.fn(async () => ({
+    env: { PAPERCLIP_API_URL: "http://127.0.0.1:41235", PAPERCLIP_API_KEY: "bridge-token-failed", PAPERCLIP_API_BRIDGE_MODE: "queue_v1" },
+    stop: stopSpy,
+    markOrderlyCompletion: vi.fn(),
+    readRunDisposition: () => ({ failed: false, lossReason: null }),
+  }));
+  const runProcess = vi.fn(async () => {
+    events.push("probe-failed");
+    return { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() };
+  });
+  let stageCall = 0;
+  const prepareLaunchers = vi.fn(async (opts: { env: Record<string, string>; broker?: { url: string; token: string } }) => {
+    const call = ++stageCall;
+    if (call === 1) {
+      firstStageStarted();
+      await firstStageGate;
+      events.push("first-stage-settled");
+    } else {
+      events.push("anonymous-stage-started");
+    }
+    return { ...opts.env, PAPERCLIP_GITHUB_LAUNCHER_DIR: path.join(root, "launchers") };
+  });
+
+  const accessPromise = createNativeGitHubAccess(
+    {
+      scope,
+      target: remoteTarget,
+      cwd: root,
+      env: { PATH: "/usr/bin:/bin" },
+      resolveCredentials: vi.fn(async () => ({ status: "available", env: {} })),
+    },
+    startBridge,
+    { prepareLaunchers, runProcess },
+  );
+  await firstStageReady;
+  await new Promise(resolve => setTimeout(resolve, 15));
+  expect(events).toEqual(["probe-failed"]);
+  releaseFirstStage();
+
+  const accessHandle = await accessPromise;
+  cleanups.push(accessHandle.stop);
+  expect(events).toEqual(["probe-failed", "first-stage-settled", "anonymous-stage-started"]);
+  expect(accessHandle.ready).toBe(false);
+  expect(prepareLaunchers).toHaveBeenCalledTimes(2);
+  expect(prepareLaunchers.mock.calls[1]![0].broker).toEqual({ url: "", token: "" });
+  expect(accessHandle.env.PAPERCLIP_GITHUB_BROKER_TOKEN).toBe("");
+  expect(stopSpy).toHaveBeenCalledOnce();
+});
+
+it("propagates launcher staging failure when remote bridge probe succeeds and stops the bridge", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "native-github-stage-err-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const remoteTarget = {
+    kind: "remote" as const,
+    transport: "sandbox" as const,
+    providerKey: "test",
+    remoteCwd: root,
+    runner: { execute: vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() })) },
+    streamRunLogs: false,
+  };
+  const stopSpy = vi.fn(async () => undefined);
+  const startBridge = vi.fn(async () => ({
+    env: { PAPERCLIP_API_URL: "http://127.0.0.1:41236", PAPERCLIP_API_KEY: "bridge-token-ok", PAPERCLIP_API_BRIDGE_MODE: "http2_v1" },
+    stop: stopSpy,
+    markOrderlyCompletion: vi.fn(),
+    readRunDisposition: () => ({ failed: false, lossReason: null }),
+  }));
+  const runProcess = vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: new Date().toISOString() }));
+  const prepareLaunchers = vi.fn(async () => { throw new Error("launcher_stage_disk_error"); });
+
+  await expect(
+    createNativeGitHubAccess(
+      {
+        scope,
+        target: remoteTarget,
+        cwd: root,
+        env: { PATH: "/usr/bin:/bin" },
+        resolveCredentials: vi.fn(async () => ({ status: "available", env: {} })),
+      },
+      startBridge,
+      { prepareLaunchers, runProcess },
+    ),
+  ).rejects.toThrow("launcher_stage_disk_error");
+  expect(stopSpy).toHaveBeenCalledOnce();
+});

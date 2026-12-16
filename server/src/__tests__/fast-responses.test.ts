@@ -358,6 +358,31 @@ describe("fast response accepted turns", () => {
     expect(row.costEventId).toBeTruthy();
   });
 
+  it.each([
+    ['"The studio is ready. Reference example."', "The studio is ready. Reference example.", "suppressed"],
+    ["“The studio is ready. Reference example.”", "The studio is ready. Reference example.", "suppressed"],
+    ["`The studio is ready. Reference example.`", "The studio is ready. Reference example.", "suppressed"],
+    ['"The studio is ready. Reference example."', "I’ll follow the new direction and leave the project as it is.", "published"],
+  ])("handles a requested verbatim reply %s and receipt %s with publication status %s", async (literal, text, publicationStatus) => {
+    const f = await fixture();
+    await db.update(issueComments)
+      .set({ body: `Change direction. Leave the project as it is. Reply with just this short note: ${literal}` })
+      .where(eq(issueComments.id, f.comment.id));
+    f.provider.mockResolvedValueOnce({ ...outcome, text });
+    const request = await f.enqueue();
+
+    await f.service.process(request);
+
+    const [row] = await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.id, request.id));
+    expect(row.publicationStatus).toBe(publicationStatus);
+    expect(row.costEventId).toBeTruthy();
+    if (publicationStatus === "suppressed") {
+      expect(row).toMatchObject({ commentId: null, errorCode: "invalid_output" });
+    } else {
+      expect(row.commentId).toBeTruthy();
+    }
+  });
+
   it.each(["recent", "source"] as const)("keeps quarantined %s text out of the acknowledgement prompt", async location => {
     const f = await fixture();
     const untrusted = "QUARANTINED_PRIVATE_FINDING_DO_NOT_PROMOTE";

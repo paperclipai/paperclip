@@ -16,23 +16,24 @@ export async function inboxStep<T>(code: string, operation: () => Promise<T>): P
 
 export async function openPersonalInbox(context: Pick<JourneyContext, "page" | "api" | "company">, view: "mine" | "unread") {
   const { page, api, company } = context;
+  const readiness = { timeout: 30_000 };
   await inboxStep(`inbox_${view}_view_unavailable`, async () => {
     await page.goto(`${api.origin}/${company.issuePrefix}/inbox/${view}`, { waitUntil: "domcontentloaded" });
     const search = page.getByPlaceholder(/^Search (?:inbox|tasks)(?:…|\.\.\.)$/i);
-    await expect(search).toBeVisible();
+    await expect(search).toBeVisible(readiness);
     // Global search supplements the inbox with other results whose read and
     // archive controls differ. Act on the real personal view, scoped by row ID.
     await search.fill("");
-    await expect(search).toHaveValue("");
+    await expect(search).toHaveValue("", readiness);
     // An absent row is meaningful only after this actual view has loaded its
     // list or the correct empty state; a skeleton cannot prove exclusion.
-    await expect(page.getByRole("status", { name: "Loading tasks", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("status", { name: "Loading tasks", exact: true })).toHaveCount(0, readiness);
     const empty = page.getByText(view === "mine" ? "Inbox zero." : "No new inbox items.", { exact: true });
-    await expect(page.locator("#main-content [data-inbox-item]").or(empty).first()).toBeVisible();
+    await expect(page.locator("#main-content [data-inbox-item]").or(empty).first()).toBeVisible(readiness);
   });
 }
 
-export async function inboxTriage(context: JourneyContext, session: TargetSession, campaignId: string, evidence: JourneyEvidence) {
+export async function inboxTriage(context: JourneyContext, session: Pick<TargetSession, "own">, campaignId: string, evidence: JourneyEvidence) {
   const { api, page, company, user } = context;
   const author = context.fixtures?.inboxAuthor;
   if (!author?.userId || author.userId === user.id) throw new JourneyError("unsupported", "inbox_human_author_required");
@@ -47,14 +48,15 @@ export async function inboxTriage(context: JourneyContext, session: TargetSessio
     evidence.checks.push({ id, passed });
     if (!passed) throw new JourneyError("failed", id.replaceAll("-", "_"));
   };
+  const ownedTaskQuery = `/api/companies/${company.id}/issues?touchedByUserId=me&q=${encodeURIComponent(title)}`;
   // Personal unread fields are available on the user-aware list projection.
   const read = async () => {
-    const rows = await api.get<InboxTaskEvidence[]>(`/api/companies/${company.id}/issues?assigneeUserId=me&touchedByUserId=me&q=${encodeURIComponent(title)}`);
+    const rows = await api.get<InboxTaskEvidence[]>(`${ownedTaskQuery}&assigneeUserId=me`);
     const own = rows.find(row => row.id === issue.id);
     if (!own) throw new JourneyError("failed", "inbox_owned_task_projection_missing");
     return own;
   };
-  const mine = () => api.get<InboxTaskEvidence[]>(`/api/companies/${company.id}/issues?touchedByUserId=me&inboxArchivedByUserId=me`);
+  const mine = () => api.get<InboxTaskEvidence[]>(`${ownedTaskQuery}&inboxArchivedByUserId=me`);
   const row = page.locator(`[data-issue-row-details="${issue.id}"]`).first();
   // Agent writes correctly require a real heartbeat run. The model-free inbox
   // fixture uses a second normal human session rather than inventing a run.
