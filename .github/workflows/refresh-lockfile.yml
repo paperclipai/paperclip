@@ -320,4 +320,4 @@ jobs:
         run: |
           # Merge only the commit this job pushed. Anything else pushed to the
           # branch since then makes GitHub refuse the merge.
-          gh pr merge "$PR_URL" --squash --admin --delete-branch --match-head-commit "$HEAD_SHA"
+          gh pr merge "$PR_URL" --squash --auto --match-head-commit "$HEAD_SHA"

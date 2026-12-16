@@ -297,7 +297,7 @@ async function createPortableRoutineTrigger(
   routines: ReturnType<typeof routineService>,
   routineId: string,
   trigger: CompanyPortabilityIssueRoutineTriggerManifestEntry,
-  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null },
+  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null; requester: import("./routines.js").SupportSessionActor | null },
 ) {
   if (trigger.kind === "schedule") {
     await routines.createTrigger(routineId, {
@@ -6369,9 +6369,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               continue;
             }
             const createdRoutine = await routines.create(targetCompany.id, {
-              projectId,
-              goalId: null,
-              parentIssueId: null,
               ...routineFields,
               status: pauseAutomations
                 ? "paused"
