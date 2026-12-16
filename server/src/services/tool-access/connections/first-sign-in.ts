@@ -93,11 +93,25 @@ class KeptConnection {
   row: ConnectionRow | null = null;
 }
 
+export type FirstSignInGrantEvidence = GrantEvidence & { companyId?: string };
+
 export function createFirstSignInDrafts(db: Db, { removeConnection }: Dependencies) {
-  async function annotateFirstSignInPending(companyId: string, rows: ConnectionRow[], connections: ToolConnection[]) {
+  async function annotateFirstSignInPending(
+    companyId: string,
+    rows: ConnectionRow[],
+    connections: ToolConnection[],
+    preloadedGrants?: readonly FirstSignInGrantEvidence[],
+  ) {
     const candidates = rows.filter((row) => connectionAwaitsFirstSignIn(row, []));
     if (candidates.length === 0) return;
-    const grants = await grantEvidence(db, companyId, candidates.map((row) => row.id));
+    const candidateIds = new Set(candidates.map((row) => row.id));
+    const grants = preloadedGrants !== undefined
+      ? preloadedGrants.filter(
+          (grant) =>
+            (grant.companyId === undefined || grant.companyId === companyId) &&
+            candidateIds.has(grant.connectionId),
+        )
+      : await grantEvidence(db, companyId, [...candidateIds]);
     const grantsByConnection = new Map<string, GrantEvidence[]>();
     for (const grant of grants) grantsByConnection.set(grant.connectionId, [...(grantsByConnection.get(grant.connectionId) ?? []), grant]);
     const pending = new Set(candidates
