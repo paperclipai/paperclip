@@ -301,4 +301,36 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
       .expect(200);
     expect(res.body.fileInventory).toContainEqual({ path: "guide.md", kind: "markdown" });
   }, 60_000);
+
+  it("invalidates request-cached skills when ensureSkillInventoryCurrent removes a missing local_path skill on fork-precheck", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skill Fork Precheck Reconcile");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+    const skillId = randomUUID();
+    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-local-missing-"));
+    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Ephemeral Local Skill\n", "utf8");
+
+    await ctx.db.insert(companySkills).values({
+      id: skillId,
+      companyId: company.companyId,
+      key: `company/${company.companyId}/ephemeral-local`,
+      slug: "ephemeral-local",
+      name: "Ephemeral Local",
+      description: null,
+      markdown: "# Ephemeral Local Skill\n",
+      sourceType: "local_path",
+      sourceLocator: skillDir,
+      trustLevel: "markdown_only",
+      compatibility: "compatible",
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      metadata: { sourceKind: "local_path" },
+    });
+
+    // Remove the external directory before the request so ensureSkillInventoryCurrent deletes the unused row
+    // after router.param("skillId") has already resolved and cached it.
+    await fs.rm(skillDir, { recursive: true, force: true });
+
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills/ephemeral-local/fork-precheck`)
+      .expect(404);
+  }, 60_000);
 });

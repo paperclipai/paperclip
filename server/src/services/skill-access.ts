@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { RequestHandler } from 'express';
 import { and, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { activityLog, companySkills, companySkillSources, projectSkillSources, projects, type Db } from '@paperclipai/db';
+import type { CompanySkill } from '@paperclipai/shared';
 import { textAsUuid } from '../database-id-filter.js';
 import { authorizationService, projectReadSqlCondition, type AuthorizationActor } from './authorization.js';
 import { notFound } from '../errors.js';
@@ -11,8 +12,8 @@ import { notFound } from '../errors.js';
 // Background operations must install their stored, revalidated setup identity explicitly.
 type SkillRequestReadCache = {
   visibleSourceIds: WeakMap<object, Map<string, Promise<string[] | null>>>;
-  skillsById: WeakMap<object, Map<string, unknown>>;
-  skillsByRouteRef: WeakMap<object, Map<string, unknown>>;
+  skillsById: WeakMap<object, Map<string, CompanySkill>>;
+  skillsByRouteRef: WeakMap<object, Map<string, CompanySkill>>;
 };
 
 type SkillAccessContext = {
@@ -21,10 +22,10 @@ type SkillAccessContext = {
 };
 
 export type SkillRequestLookupCache = {
-  getById<T>(companyId: string, id: string): T | undefined;
-  setById<T>(companyId: string, id: string, value: T): void;
-  getByRouteRef<T>(companyId: string, ref: string): T | undefined;
-  setByRouteRef<T>(companyId: string, ref: string, value: T): void;
+  getById(companyId: string, id: string): CompanySkill | undefined;
+  setById(companyId: string, id: string, value: CompanySkill): void;
+  getByRouteRef(companyId: string, ref: string): CompanySkill | undefined;
+  setByRouteRef(companyId: string, ref: string, value: CompanySkill): void;
 };
 
 const contexts = new AsyncLocalStorage<SkillAccessContext>();
@@ -74,10 +75,10 @@ export function currentSkillRequestLookupCache(
     return map;
   };
   return {
-    getById: <T>(companyId: string, id: string) => byId().get(`${companyId}:${id}`) as T | undefined,
-    setById: <T>(companyId: string, id: string, value: T) => { byId().set(`${companyId}:${id}`, value); },
-    getByRouteRef: <T>(companyId: string, ref: string) => byRouteRef().get(`${companyId}:${ref}`) as T | undefined,
-    setByRouteRef: <T>(companyId: string, ref: string, value: T) => { byRouteRef().set(`${companyId}:${ref}`, value); },
+    getById: (companyId, id) => byId().get(`${companyId}:${id}`),
+    setById: (companyId, id, value) => { byId().set(`${companyId}:${id}`, value); },
+    getByRouteRef: (companyId, ref) => byRouteRef().get(`${companyId}:${ref}`),
+    setByRouteRef: (companyId, ref, value) => { byRouteRef().set(`${companyId}:${ref}`, value); },
   };
 }
 

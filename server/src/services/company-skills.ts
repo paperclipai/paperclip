@@ -3717,6 +3717,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const existingRefresh = refreshes.get(companyId);
     if (existingRefresh) {
       await measureRunPhase("skills.inventory.wait", () => existingRefresh);
+      invalidateSkillRequestCache(db, companyId);
       return;
     }
 
@@ -3757,14 +3758,19 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const folderCheck = bundledFolderAssignments(inventoryRows);
         if (bundledResult.mutated || folderSvc.bundledCategoriesNeedReconciliation(folderViews, folderCheck.usedFolderIds, folderCheck.assignments)) {
           await reconcilePaperclipSkillFolders(companyId);
+          invalidateSkillRequestCache(db, companyId);
         }
       });
       const shouldCheckLocalSources = options.force || !isSkillInventoryFresh(db, companyId);
       await measureRunPhase("skills.inventory.local_sources", async () => {
         if (shouldCheckLocalSources && hasExternalLocalPathSkills(inventoryRows)) {
           await reconcileLocalPathSkillSources(companyId);
+          invalidateSkillRequestCache(db, companyId);
         }
       });
+      if (bundledResult.mutated) {
+        invalidateSkillRequestCache(db, companyId);
+      }
       if (shouldCheckLocalSources) {
         markSkillInventoryFresh(db, companyId);
       }
@@ -4054,7 +4060,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function getById(companyId: string, id: string, database: DbOrTransaction = db) {
     const requestCache = database === db ? currentSkillRequestLookupCache(db, options.actor) : null;
-    const cached = requestCache?.getById<CompanySkill>(companyId, id);
+    const cached = requestCache?.getById(companyId, id);
     if (cached) return cached;
     const row = await database
       .select(selectCompanySkillColumns())
@@ -4099,8 +4105,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function getByRouteRef(companyId: string, ref: string) {
     const requestCache = currentSkillRequestLookupCache(db, options.actor);
-    const cached = requestCache?.getByRouteRef<CompanySkill>(companyId, ref)
-      ?? (isUuidLike(ref) ? requestCache?.getById<CompanySkill>(companyId, ref) : undefined);
+    const cached = requestCache?.getByRouteRef(companyId, ref)
+      ?? (isUuidLike(ref) ? requestCache?.getById(companyId, ref) : undefined);
     if (cached) return cached;
     const skill = (isUuidLike(ref) ? await getById(companyId, ref) : null)
       ?? await getBySlugIfUnique(companyId, ref)
@@ -4125,8 +4131,23 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return row ? toCompanySkillVersion({ ...row, fileInventory: await packageReader.versionFiles(row) }) : null;
   }
 
-  async function versionSummary(row: StoredSkillVersion): Promise<CompanySkillVersionSummary> {
+  async function versionSummaryFromRow(
+    row: StoredSkillVersion,
+    inlineFileInventory?: Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }> | null,
+  ): Promise<CompanySkillVersionSummary> {
+    if (!row.packageSnapshotId && inlineFileInventory !== undefined) {
+      return { ...toCompanySkillVersion(row), fileInventory: inlineFileInventory ?? [] };
+    }
+    if (row.packageSnapshotId && row.packageFileMap) {
+      return {
+        ...toCompanySkillVersion(row),
+        fileInventory: row.packageFileMap.map(({ path, kind }) => ({ path, kind })),
+      };
+    }
     return { ...toCompanySkillVersion(row), fileInventory: await packageReader.versionInventory(row) };
+  }
+  async function versionSummary(row: StoredSkillVersion): Promise<CompanySkillVersionSummary> {
+    return versionSummaryFromRow(row);
   }
   async function readVersionSummaryWithRow(
     companyId: string,
@@ -4143,13 +4164,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       ));
     if (!selected) return null;
     const { inlineFileInventory, ...row } = selected;
-    if (!row.packageSnapshotId) {
-      return {
-        row,
-        summary: { ...toCompanySkillVersion(row), fileInventory: inlineFileInventory ?? [] },
-      };
-    }
-    return { row, summary: await versionSummary(row) };
+    return { row, summary: await versionSummaryFromRow(row, inlineFileInventory) };
   }
   async function getVersionSummary(companyId: string, skillId: string, versionId: string) {
     if (!await getById(companyId, skillId)) return null;
@@ -4414,16 +4429,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .map((row) => row.id);
     const summarizeRow = async (selected: (typeof rows)[number]): Promise<CompanySkillVersionSummary> => {
       const { inlineFileInventory, ...row } = selected;
-      if (!row.packageSnapshotId) {
-        return { ...toCompanySkillVersion(row), fileInventory: inlineFileInventory ?? [] };
-      }
-      if (row.packageFileMap) {
-        return {
-          ...toCompanySkillVersion(row),
-          fileInventory: row.packageFileMap.map(({ path, kind }) => ({ path, kind })),
-        };
-      }
-      return versionSummary(row);
+      return versionSummaryFromRow(row, inlineFileInventory);
     };
     if (packageVersionIdsToPrefetch.length === 0) {
       return Promise.all(rows.map(summarizeRow));
