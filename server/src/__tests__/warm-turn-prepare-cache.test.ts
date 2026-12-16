@@ -540,5 +540,10 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     await db.delete(projectAccessMembers).where(eq(projectAccessMembers.id, membership!.id));
     await runPrepare(f, cache);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+
+    await db.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.companyId, f.companyId));
+    await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
   });
 });

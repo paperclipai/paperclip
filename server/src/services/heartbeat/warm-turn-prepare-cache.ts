@@ -36,8 +36,12 @@ export interface WarmTurnPrepareRevisionFingerprint {
   secretsRev: string;
   toolConnectionsRev: string;
   connectionGrantsRev: string;
+  connectionGrantAccessRev: string;
   toolProfileBindingsRev: string;
+  toolAuthPoliciesRev: string;
   toolMcpSkillsRev: string;
+  companyMembershipsRev: string;
+  chatEndpointsRev: string;
   instructionHeadRev: string;
   instanceSettingsRev: string;
   workspaceRev: string;
@@ -89,7 +93,7 @@ export function computeWarmTurnPrepareInputDigest(input: {
   selectedEnvironmentForConfig: unknown;
   aiBinding: AiConnectionBinding | undefined;
   sourceWorkspaceConfig: Record<string, unknown>;
-  trustPresetKind: string;
+  trustPreset: unknown;
   useIsolatedTaskDirectory: boolean;
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
@@ -116,8 +120,12 @@ export function fingerprintsEqual(
     a.secretsRev === b.secretsRev &&
     a.toolConnectionsRev === b.toolConnectionsRev &&
     a.connectionGrantsRev === b.connectionGrantsRev &&
+    a.connectionGrantAccessRev === b.connectionGrantAccessRev &&
     a.toolProfileBindingsRev === b.toolProfileBindingsRev &&
+    a.toolAuthPoliciesRev === b.toolAuthPoliciesRev &&
     a.toolMcpSkillsRev === b.toolMcpSkillsRev &&
+    a.companyMembershipsRev === b.companyMembershipsRev &&
+    a.chatEndpointsRev === b.chatEndpointsRev &&
     a.instructionHeadRev === b.instructionHeadRev &&
     a.instanceSettingsRev === b.instanceSettingsRev &&
     a.workspaceRev === b.workspaceRev &&
@@ -166,8 +174,12 @@ export async function readWarmTurnPrepareRevisionFingerprint(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(max(latest_version)::text, '0') FROM company_secrets WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM connection_grants WHERE company_id = ${params.companyId}::uuid) AS connection_grants_rev,
+        (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_delegations WHERE company_id = ${params.companyId}::uuid) AS connection_grant_access_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid) AS tool_profile_bindings_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_skills WHERE company_id = ${params.companyId}::uuid) AS tool_mcp_skills_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(md5(string_agg(principal_type || ':' || principal_id || ':' || status || ':' || coalesce(membership_role, ''), ',' ORDER BY id)), '') FROM company_memberships WHERE company_id = ${params.companyId}::uuid) AS company_memberships_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid) AS chat_endpoints_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
         ${workspaceExpr} AS workspace_rev,
@@ -193,8 +205,12 @@ export async function readWarmTurnPrepareRevisionFingerprint(
       secretsRev: asString(row.secrets_rev),
       toolConnectionsRev: asString(row.tool_connections_rev),
       connectionGrantsRev: asString(row.connection_grants_rev),
+      connectionGrantAccessRev: asString(row.connection_grant_access_rev),
       toolProfileBindingsRev: asString(row.tool_profile_bindings_rev),
+      toolAuthPoliciesRev: asString(row.tool_auth_policies_rev),
       toolMcpSkillsRev: asString(row.tool_mcp_skills_rev),
+      companyMembershipsRev: asString(row.company_memberships_rev),
+      chatEndpointsRev: asString(row.chat_endpoints_rev),
       instructionHeadRev: asString(row.instruction_head_rev),
       instanceSettingsRev: asString(row.instance_settings_rev),
       workspaceRev: asString(row.workspace_rev),
@@ -346,6 +362,7 @@ export function isWarmTurnPrepareCacheEligible(input: {
   context: Record<string, unknown>;
   hasStoredSkillVersions?: boolean;
   agentStatus: string;
+  trustPresetKind?: string;
   pinnedSkillTest: unknown;
   persistedNativeExecutionInput: unknown;
   adoptingLiveRunner?: boolean;
@@ -355,6 +372,7 @@ export function isWarmTurnPrepareCacheEligible(input: {
 }): boolean {
   if (!input.issueId) return false;
   if (input.agentStatus === "paused" || input.agentStatus === "terminated") return false;
+  if (input.trustPresetKind && input.trustPresetKind !== "standard") return false;
   if (input.context.forceFreshSession === true) return false;
   if (input.context.refreshTools === true || input.context.paperclipRefreshTools === true) return false;
   if (input.hasStoredSkillVersions === true || Object.prototype.hasOwnProperty.call(input.context, "skillVersions")) return false;
