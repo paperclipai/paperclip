@@ -667,17 +667,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             interactionId,
           })
         : Promise.resolve(null),
-      nativeRuntimeResolution.profile.backend === "muse_external"
-        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
-        : Promise.resolve(undefined),
-      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
-        ? dotRunnerBroker(db).snapshot(
-            agent.companyId,
-            agent.id,
-            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
-            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
-          )
-        : Promise.resolve(undefined),
       persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId })
         : Promise.resolve(null),
@@ -750,6 +739,17 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
           })
         : Promise.resolve(false as const),
+      nativeRuntimeResolution.profile.backend === "muse_external"
+        ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
+        : Promise.resolve(undefined),
+      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
+        ? dotRunnerBroker(db).snapshot(
+            agent.companyId,
+            agent.id,
+            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
+            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+          )
+        : Promise.resolve(undefined),
     ]);
     const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
       resumeStatePromise,
@@ -865,8 +865,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         agentCoreProfileResult,
         pinnedPlanResult,
         pinnedReviewContextResult,
-        museBindingResult,
-        dotBindingResult,
         workspaceMigrationResult,
         codexCliVersionResult,
       ] = readOnlyInputsResult.value!;
@@ -874,6 +872,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         interactionResponsesResult,
         nativeRuntimeContextResult,
         antigravitySwarmResult,
+        museBindingResult,
+        dotBindingResult,
       ] = postInstructionInputsResult.value!;
       const interactionResponses = unwrapSettled(interactionResponsesResult);
       const managedProfile = unwrapSettled(managedProfileResult);
