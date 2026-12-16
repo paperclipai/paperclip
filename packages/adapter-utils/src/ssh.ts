@@ -1,3 +1,4 @@
+import { projectInheritedExecutionEnv } from "./inherited-env.js";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -480,7 +481,7 @@ function tarExcludeArgs(exclude: string[] | undefined): string[] {
 
 function tarSpawnEnv(): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    ...projectInheritedExecutionEnv(),
     // Prevent macOS bsdtar from emitting AppleDouble metadata files like ._README.md.
     COPYFILE_DISABLE: "1",
   };
