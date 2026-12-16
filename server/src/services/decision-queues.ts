@@ -28,6 +28,7 @@ import type {
   DecisionQueueSeedRule,
   DecisionTriage,
 } from "@paperclipai/shared";
+import { extractUserMentionIds } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { notFound, unprocessable } from "../errors.js";
 import { logActivitiesBatch, logActivity } from "./activity-log.js";
@@ -210,6 +211,12 @@ async function loadIssueResource(db: Db, companyId: string, issueId: string): Pr
     .then((rows) => rows[0] ? ({ type: "issue", ...rows[0] } as const) : null);
 }
 
+export function parseMentionSourceId(sourceId: string): { commentId: string; userId: string } | null {
+  const separator = sourceId.lastIndexOf(":");
+  if (separator <= 0 || separator === sourceId.length - 1) return null;
+  return { commentId: sourceId.slice(0, separator), userId: sourceId.slice(separator + 1) };
+}
+
 async function sourceIssueId(
   db: Db,
   companyId: string,
@@ -287,7 +294,9 @@ async function sourceIssueId(
       return { exists: Boolean(row), issueId: null };
     }
     case "mention": {
-      const row = await db.select({ issueId: issueComments.issueId })
+      const parsed = parseMentionSourceId(sourceId);
+      if (!parsed) return { exists: false, issueId: null };
+      const row = await db.select({ issueId: issueComments.issueId, body: issueComments.body })
         .from(issueComments)
         .innerJoin(issues, and(
           eq(issues.id, issueComments.issueId),
@@ -296,11 +305,12 @@ async function sourceIssueId(
         ))
         .where(and(
           eq(issueComments.companyId, companyId),
-          eq(issueComments.id, sourceId),
+          eq(issueComments.id, parsed.commentId),
           isNull(issueComments.deletedAt),
         ))
         .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.issueId ?? null };
+      const mentionsRecipient = row ? extractUserMentionIds(row.body).includes(parsed.userId) : false;
+      return { exists: Boolean(row) && mentionsRecipient, issueId: row?.issueId ?? null };
     }
     case "budget_alert": {
       const row = await db.select({ id: budgetIncidents.id })

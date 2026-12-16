@@ -921,12 +921,13 @@ export function buildMentionAttentionItems(input: {
     if (!mentioned) continue;
     const authorLabel = comment.authorAgentName ?? comment.authorUserLabel ?? null;
     const issueHref = `/${input.prefix}/issues/${comment.issueIdentifier ?? comment.issueId}`;
+    const sourceId = `${comment.id}:${input.userId}`;
     items.push({
       companyId: input.companyId,
       sourceKind: "mention",
       subject: {
         kind: "mention",
-        id: comment.id,
+        id: sourceId,
         companyId: input.companyId,
         title: comment.issueTitle,
         identifier: comment.issueIdentifier,
@@ -939,7 +940,7 @@ export function buildMentionAttentionItems(input: {
       inlineResolvable: false,
       entryRule: "An issue comment mentioned you within the last 30 days.",
       exitRule: "Dismiss the row, or wait 30 days for the mention to leave the feed.",
-      dedupKey: `mention:${comment.id}`,
+      dedupKey: `mention:${sourceId}`,
       severity: "low",
       activityAt: toIso(comment.createdAt),
       createdAt: toIso(comment.createdAt),
