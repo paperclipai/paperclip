@@ -12354,19 +12354,21 @@ export function createToolGatewayService(
             updatedAt: now,
           })
           .returning();
-        await tx
-          .insert(toolProfileBindings)
-          .values({
-            companyId: input.companyId,
-            profileId: input.body.profileId,
-            targetType: "gateway",
-            targetId: gateway.id,
-            priority: 10,
-            metadata: { source: "named_mcp_gateway" },
-            createdByAgentId: input.actor?.agentId ?? null,
-            createdByUserId: input.actor?.userId ?? null,
-          })
-          .onConflictDoNothing();
+        await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          tx
+            .insert(toolProfileBindings)
+            .values({
+              companyId: input.companyId,
+              profileId: input.body.profileId,
+              targetType: "gateway",
+              targetId: gateway.id,
+              priority: 10,
+              metadata: { source: "named_mcp_gateway" },
+              createdByAgentId: input.actor?.agentId ?? null,
+              createdByUserId: input.actor?.userId ?? null,
+            })
+            .onConflictDoNothing(),
+        );
         return gateway;
       }));
       await writeAudit({
