@@ -8655,6 +8655,7 @@ export function issueService(db: Db) {
 
   async function clearExecutionRunIfTerminal(
     issueId: string,
+    expectedCompanyId?: string,
   ): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
@@ -8665,7 +8666,7 @@ export function issueService(db: Db) {
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      if (!issue?.executionRunId) return false;
+      if (!issue?.executionRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
@@ -8706,7 +8707,10 @@ export function issueService(db: Db) {
   // bundled execution lock cols) when the row's checkoutRunId points at a
   // heartbeat run that is terminal or no longer exists. No assignee/status
   // precondition. Explicit retry claims remain owned by queue-first settlement.
-  async function clearCheckoutRunIfTerminal(issueId: string): Promise<boolean> {
+  async function clearCheckoutRunIfTerminal(
+    issueId: string,
+    expectedCompanyId?: string,
+  ): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
         sql`select ${issues.id} from ${issues} where ${issues.id} = ${issueId} for no key update`,
@@ -8721,7 +8725,7 @@ export function issueService(db: Db) {
         .from(issues)
         .where(eq(issues.id, issueId))
         .then((rows) => rows[0] ?? null);
-      if (!issue?.checkoutRunId) return false;
+      if (!issue?.checkoutRunId || (expectedCompanyId && issue.companyId !== expectedCompanyId)) return false;
 
       await tx.execute(
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
@@ -13945,8 +13949,8 @@ export function issueService(db: Db) {
         });
       }
 
-      await clearExecutionRunIfTerminal(id);
-      await clearCheckoutRunIfTerminal(id);
+      await clearExecutionRunIfTerminal(id, companyId);
+      await clearCheckoutRunIfTerminal(id, companyId);
 
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
@@ -13998,7 +14002,7 @@ export function issueService(db: Db) {
                 originKind: issues.originKind,
               })
               .from(issues)
-              .where(eq(issues.id, id))
+              .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
               .for("update")
               .then((rows) => rows[0] ?? null)
           : null;
@@ -14044,6 +14048,7 @@ export function issueService(db: Db) {
           .where(
             and(
               eq(issues.id, id),
+              eq(issues.companyId, companyId),
               inArray(issues.status, expectedStatuses),
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
@@ -14096,7 +14101,7 @@ export function issueService(db: Db) {
           executionRunId: issues.executionRunId,
         })
         .from(issues)
-        .where(eq(issues.id, id))
+        .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
         .then((rows) => rows[0] ?? null);
 
       if (!current) throw notFound("Issue not found");
@@ -14121,6 +14126,7 @@ export function issueService(db: Db) {
           .where(
             and(
               eq(issues.id, id),
+              eq(issues.companyId, companyId),
               eq(issues.status, "in_progress"),
               eq(issues.assigneeAgentId, agentId),
               isNull(issues.checkoutRunId),
@@ -14211,6 +14217,7 @@ export function issueService(db: Db) {
               .where(
                 and(
                   eq(issues.id, id),
+                  eq(issues.companyId, companyId),
                   inArray(issues.status, expectedStatuses),
                   eq(issues.executionRunId, staleExecutionRunId),
                   or(

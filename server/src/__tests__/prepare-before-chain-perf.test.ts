@@ -391,4 +391,29 @@ describe.skipIf(!support.supported)("prepare_before_environment chain optimizati
     expect(payload).not.toBeNull();
     expect(payload?.executionContinuation).toEqual(expectedContinuation);
   });
+
+  it("fails closed without mutating a cross-tenant issue when options.companyId does not match the issue company", async () => {
+    const tenantA = await seedFixture();
+    const tenantB = await seedFixture();
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "failed" })
+      .where(eq(heartbeatRuns.id, tenantB.runId));
+    await db
+      .update(issues)
+      .set({ checkoutRunId: tenantB.runId, executionRunId: tenantB.runId })
+      .where(eq(issues.id, tenantB.issueId));
+
+    const svc = issueService(db);
+    await expect(
+      svc.checkout(tenantB.issueId, tenantA.agentId, ["todo"], tenantA.runId, {
+        companyId: tenantA.companyId,
+      }),
+    ).rejects.toThrow("Task not found");
+
+    const [afterIssueB] = await db.select().from(issues).where(eq(issues.id, tenantB.issueId));
+    expect(afterIssueB?.status).toBe("todo");
+    expect(afterIssueB?.checkoutRunId).toBe(tenantB.runId);
+    expect(afterIssueB?.executionRunId).toBe(tenantB.runId);
+  });
 });
