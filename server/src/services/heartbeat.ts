@@ -3733,6 +3733,7 @@ export function heartbeatService(
         const runtimeServices = await timePreparation("runtime_services", () => startHeartbeatRuntimeServices(db, {
           run, agent, issueId, issueRef, executionWorkspace, context, issuesSvc, onLog,
           persistedExecutionWorkspace, hostExecutionWorkspaceConfig, skipHostProvision, adapterEnv, workspaceOperationRecorder,
+          unusedSavedFolder: resolvedWorkspace.unusedSavedFolder,
         }));
         const adapter = getServerAdapter(agent.adapterType);
         const durableGoalControlRun =

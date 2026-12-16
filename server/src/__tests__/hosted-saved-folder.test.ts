@@ -1,0 +1,184 @@
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { environments, executionWorkspaces, issues, projectWorkspaces } from "@paperclipai/db";
+import { captureDirectorySnapshot, directorySnapshotSha256, disposeDirectorySnapshot, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
+import { eq } from "drizzle-orm";
+import { afterEach, describe, expect, it } from "vitest";
+import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
+import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
+import { executionWorkspaceService } from "../services/execution-workspaces.js";
+import { environmentService } from "../services/environments.js";
+import {
+  db, externalDatabaseUrl, fixture, home, persistRecoveryInput, readIssue, reuse, support, useWorkspacePreparationHarness,
+} from "../services/heartbeat/__tests__/workspace-preparation-harness.js";
+import { prepareHeartbeatWorkspace } from "../services/heartbeat/workspace-preparation.js";
+import { nativeWorkspaceSyncInternals } from "../services/native-runtime/native-workspace-sync.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
+
+describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a hosted instance", () => {
+  useWorkspacePreparationHarness();
+  let hosted = false;
+  let restoreFloor = () => {};
+  afterEach(() => { restoreFloor(); hosted = false; });
+
+  async function setup(isolated = false) {
+    restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: hosted }) });
+    const base = await fixture(isolated);
+    const { input } = base;
+    const [row] = await db.insert(environments).values({ name: `Managed ${randomUUID()}`, status: "active", driver: "sandbox",
+      config: { provider: "fake", image: "ubuntu:24.04", reuseLease: false } }).returning();
+    const environment = (await environmentService(db).getById(row!.id))!;
+    input.services.envOrchestrator = environmentRunOrchestrator(db, { environmentRuntime: {
+      supportsTasks: async () => true, supportsSync: async () => false, resolveCapabilities: async () => null,
+      realizeWorkspace: async () => ({ cwd: "/workspace", metadata: {} }),
+      acquireRunLease: async () => ({ environment, leaseContext: { executionWorkspaceId: null, executionWorkspaceMode: null },
+        lease: await environmentService(db).acquireLease({ companyId: input.agent.companyId, environmentId: environment.id,
+          heartbeatRunId: input.run.id, issueId: input.task.issueId, leasePolicy: "ephemeral", provider: "sandbox",
+          providerLeaseId: randomUUID(), metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId: input.agent.id } }) }),
+      releaseRunLeases: async () => [],
+    } as unknown as EnvironmentRuntimeService });
+    input.agent.adapterType = "paperclip_runner";
+    input.environment.selectedEnvironmentId = environment.id;
+    input.environment.selectedEnvironmentForConfig = environment;
+    input.environment.environmentResolution = { environmentId: environment.id, source: "managed" };
+    return base;
+  }
+
+  type Base = Awaited<ReturnType<typeof setup>>;
+  const managed = async (cwd: string) => !path.relative(await realpath(home), await realpath(cwd)).startsWith("..") && cwd.includes("/instances/");
+  async function earlierTask(isolated: boolean, change?: (base: Base) => Promise<unknown> | unknown) {
+    const base = await setup(isolated);
+    await change?.(base);
+    const before = await prepareHeartbeatWorkspace(db, base.input);
+    const earlier = before.executionWorkspace.cwd;
+    expect(await managed(earlier)).toBe(false);
+    await writeFile(path.join(earlier, "unsaved.txt"), "work");
+    return { ...base, before, earlier, workspace: before.persistedExecutionWorkspace! };
+  }
+  type Earlier = Awaited<ReturnType<typeof earlierTask>>;
+  /** The record the server writes when a run's files go to its sandbox. */
+  async function sentToSandbox(base: Earlier, localCwd: string, runId = base.input.run.id) {
+    const baseline = await captureDirectorySnapshot(base.earlier, { exclude: [] });
+    try {
+      await mkdir(path.dirname(nativeWorkspaceSyncInternals.durableSeedPaths(runId).workspaceArchivePath), { recursive: true });
+      await nativeWorkspaceSyncInternals.persistSnapshotManifests(runId, { baseline, gitSnapshot: null });
+      return await nativeWorkspaceSyncInternals.writeDescriptor({ schema: "paperclip.native-workspace-sync/v3",
+        binding: { runId, companyId: base.issue.companyId, workspaceId: base.workspace.id, leaseId: randomUUID(),
+          providerLeaseId: randomUUID(), localCwd, remoteCwd: "/workspace" },
+        state: "prepared", baselineSha256: directorySnapshotSha256(baseline), baseline: serializeDirectorySnapshot(baseline),
+        gitSnapshot: null, seed: null, createdAt: new Date().toISOString(), finalizedAt: null, finalHostSha256: null,
+        resourceDisposition: null });
+    } finally { await disposeDirectorySnapshot(baseline); }
+  }
+  async function continues(base: Earlier) {
+    const after = await prepareHeartbeatWorkspace(db, base.input);
+    expect(await managed(after.executionWorkspace.cwd), after.executionWorkspace.cwd).toBe(true);
+    expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
+    return after;
+  }
+
+  describe.each([["a shared folder", false], ["its own worktree", true]] as const)("an earlier task in %s", (_name, isolated) => {
+    it("continues, stays there, and still runs after going back to the earlier release", async () => {
+      const base = await earlierTask(isolated);
+      hosted = true;
+      await reuse(base.input, base.workspace);
+      const after = await continues(base);
+      expect(after.resolvedWorkspace.unusedSavedFolder).toEqual({ savedOn: "project", folder: base.source, taskFolder: base.earlier });
+      expect(after.resolvedWorkspace.warnings.join("\n")).toContain("The folder saved for this project isn't used");
+      expect(after.resolvedWorkspace.warnings.join("\n")).not.toContain(base.source);
+      expect((await readIssue(base.issue.id)).executionWorkspaceId).toBe(after.persistedExecutionWorkspace!.id);
+      for (const restricted of [true, false]) {
+        hosted = restricted;
+        await reuse(base.input, after.persistedExecutionWorkspace!);
+        const next = await prepareHeartbeatWorkspace(db, base.input);
+        expect(next.executionWorkspace.cwd).toBe(after.executionWorkspace.cwd);
+      }
+    }, 90_000);
+
+    it.each(["reuse_issue_workspace", "fresh_isolated_workspace"] as const)("continues on a Retry (%s)", async (mode) => {
+      const base = await earlierTask(isolated);
+      hosted = true;
+      const sourceRunId = base.input.run.id;
+      await reuse(base.input, base.workspace);
+      base.input.task.freshWorkspace = mode === "reuse_issue_workspace"
+        ? { mode, retryIntentId: randomUUID(), sourceRunId, workspaceId: base.workspace.id, cwd: base.earlier }
+        : { mode, retryIntentId: randomUUID(), sourceRunId, retainedSourceIds: [] };
+      if (mode === "fresh_isolated_workspace") {
+        Object.assign(base.input.reuse, { requestedShouldReuseExisting: false, existingExecutionWorkspace: null, reusableExistingExecutionWorkspace: null });
+      }
+      await continues(base);
+    }, 90_000);
+
+    it("continues a task that works in another task's folder", async () => {
+      const base = await earlierTask(isolated);
+      const [child] = await db.insert(issues).values({ companyId: base.issue.companyId, title: "Subtask", identifier: "WSP-2",
+        projectId: base.issue.projectId, projectWorkspaceId: base.issue.projectWorkspaceId, assigneeAgentId: base.input.agent.id,
+        parentId: base.issue.id, executionWorkspaceId: base.workspace.id, executionWorkspacePreference: "reuse_existing" }).returning();
+      hosted = true;
+      base.input.task = { ...base.input.task, issueRef: child!, issueId: child!.id, context: { issueId: child!.id, projectId: child!.projectId } };
+      await reuse(base.input, base.workspace);
+      await continues(base);
+      expect((await readIssue(child!.id)).executionWorkspaceId).not.toBe(base.workspace.id);
+      expect((await readIssue(base.issue.id)).executionWorkspaceId).toBe(base.workspace.id);
+    }, 90_000);
+
+    it("continues a finished task that is opened again", async () => {
+      const base = await earlierTask(isolated);
+      await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date(), cleanupReason: "issue_terminal" })
+        .where(eq(executionWorkspaces.id, base.workspace.id));
+      hosted = true;
+      const service = executionWorkspaceService(db);
+      const reopened = await service.reopenClosedIsolatedExecutionWorkspaceForIssue({ workspaceId: base.workspace.id,
+        issue: base.issue, actor: { agentId: null, actorType: "user" },
+        authorizationActor: { type: "board", userId: "local-board", source: "local_implicit", isInstanceAdmin: true, companyIds: [base.issue.companyId] } as never });
+      if (isolated) expect(reopened).toMatchObject({ ok: true, reopened: false });
+      const stored = await service.getStoredById(base.issue.companyId, base.workspace.id);
+      await reuse(base.input, stored as never);
+      base.input.reuse.reusableExistingExecutionWorkspace = null;
+      await continues(base);
+    }, 90_000);
+
+    it("lets a run that a restart interrupted finish where its sandbox got the files", async () => {
+      const base = await earlierTask(isolated);
+      hosted = true;
+      await reuse(base.input, base.workspace);
+      await persistRecoveryInput(base.input, base.workspace.id, base.earlier);
+      base.input.reuse.nativeRecoveryExecutionWorkspaceId = base.workspace.id;
+      base.input.run.runnerProfileJson = { ...base.input.run.runnerProfileJson, nativeWorkspaceSync: await sentToSandbox(base, base.earlier) };
+      const after = await prepareHeartbeatWorkspace(db, base.input);
+      expect(after.executionWorkspace.cwd).toBe(base.earlier);
+      expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
+    }, 90_000);
+
+    it.each([
+      ["another folder was recorded when it started", (base: Earlier) => sentToSandbox(base, base.source + "-other")],
+      ["another run's record is named", async (base: Earlier) => sentToSandbox(base, base.earlier, randomUUID())],
+      ["nothing was recorded", async () => undefined],
+    ] as const)("does not let a run use the earlier folder when %s", async (_case, record) => {
+      const base = await earlierTask(isolated);
+      hosted = true;
+      await reuse(base.input, base.workspace);
+      await persistRecoveryInput(base.input, base.workspace.id, base.earlier);
+      base.input.reuse.nativeRecoveryExecutionWorkspaceId = base.workspace.id;
+      base.input.run.runnerProfileJson = { ...base.input.run.runnerProfileJson, nativeWorkspaceSync: await record(base) };
+      await expect(prepareHeartbeatWorkspace(db, base.input)).rejects.toThrow();
+      expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
+    }, 90_000);
+  });
+
+  const others: Array<[string, boolean, (base: Base) => Promise<unknown> | unknown]> = [
+    ["a saved folder for worktrees", true, ({ input }) => { (input.config.mergedConfig.workspaceStrategy as Record<string, unknown>).worktreeParentDir = path.join(home, "trees"); }],
+    ["a repository on the server as the project's source", false, async ({ input, source }) => {
+      await db.update(projectWorkspaces).set({ repoUrl: source }).where(eq(projectWorkspaces.projectId, input.task.issueRef!.projectId!)); }],
+    ["a repository on the server, in its own worktree", true, async ({ input, source }) => {
+      await db.update(projectWorkspaces).set({ repoUrl: source }).where(eq(projectWorkspaces.projectId, input.task.issueRef!.projectId!)); }],
+    ["a saved setup command", true, ({ input }) => { (input.config.mergedConfig.workspaceStrategy as Record<string, unknown>).provisionCommand = "true"; }],
+  ];
+  it.each(others)("continues an earlier task with %s", async (_name, isolated, change) => {
+    const base = await earlierTask(isolated, change);
+    hosted = true;
+    await reuse(base.input, base.workspace);
+    await continues(base);
+  }, 90_000);
+});

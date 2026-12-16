@@ -49,6 +49,9 @@ import {
 } from "./workspaces.js";
 import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
+import { permittedHostFolder } from "../managed-sandbox-host-floor.js";
+import { ensureManagedLocalRepository } from "../managed-repository-checkout.js";
+import { unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
@@ -494,6 +497,21 @@ async function prepareHeartbeatWorkspaceLocked(
     reusableExistingExecutionWorkspace = null;
     requestedShouldReuseExisting = false;
   }
+  // A task prepared before this instance used only managed folders can still be
+  // bound to another one. It continues in a managed folder; the old one stays.
+  // A recovery stays bound to the workspace it was admitted with: it finishes
+  // there when its sandbox already has the files, or a new run continues it.
+  let unusedTaskFolder: string | null = null;
+  const boundHostWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
+  if (boundHostWorkspace?.cwd && !controllerOnly && !pluginTaskWorkspace && !remoteAuthority
+    && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
+    && (boundHostWorkspace.providerType === "local_fs" || boundHostWorkspace.providerType === "git_worktree")
+    && await permittedHostFolder(boundHostWorkspace.cwd, { companyId: agent.companyId, agentId: agent.id }) === null) {
+    unusedTaskFolder = boundHostWorkspace.cwd;
+    existingExecutionWorkspace = null;
+    reusableExistingExecutionWorkspace = null;
+    requestedShouldReuseExisting = false;
+  }
   const workspaceServices = parseObject(mergedConfig.workspaceRuntime).services;
   if (pluginTaskWorkspace && Array.isArray(workspaceServices) && workspaceServices.length > 0) {
     throw new WorkspaceValidationFailure("The selected plugin environment does not support Core workspace services.",
@@ -717,6 +735,17 @@ async function prepareHeartbeatWorkspaceLocked(
         : workspace;
     },
   }));
+  if (unusedTaskFolder) {
+    resolvedWorkspace.unusedSavedFolder = { savedOn: "task", folder: unusedTaskFolder, ...resolvedWorkspace.unusedSavedFolder, taskFolder: unusedTaskFolder };
+  }
+  // The record of what this run's sandbox received is written once, when the run
+  // starts, and only for a folder that was permitted then.
+  const admittedSync = nativeRecoveryExecutionWorkspaceId
+    ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
+  const finishingAdmittedRun = admittedSync !== null && reusableExistingExecutionWorkspace?.cwd != null
+    && await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id,
+      workspaceId: nativeRecoveryExecutionWorkspaceId!, reference: admittedSync })
+      .then((cwd) => path.resolve(cwd) === path.resolve(reusableExistingExecutionWorkspace!.cwd!), () => false);
   if (detachedWorkspaceId) {
     resolvedWorkspace.warnings.push("This run uses a separate workspace. Files from the previous workspace stay in its original environment.");
   }
@@ -977,6 +1006,11 @@ async function prepareHeartbeatWorkspaceLocked(
       { reason: "plugin_workspace_strategy_unsupported" });
   }
   let copyOnlyProvisioning = true;
+  if (resolvedWorkspace.unusedSavedFolder && !resolvedWorkspace.repoUrl && latestWorkspaceStrategyType === "git_worktree" && !pluginTaskWorkspace && !pluginPrepared && !remoteAuthority) {
+    const strategy = parseObject(rawHostExecutionWorkspaceConfig.workspaceStrategy);
+    await ensureManagedLocalRepository(resolvedWorkspace.cwd,
+      [readNonEmptyString(strategy.baseRef), resolvedWorkspace.repoRef, readNonEmptyString(strategy.existingBranch)]);
+  }
   if (!pluginPrepared && !remoteAuthority) {
     const [provisionPolicyResult, baseValidationResult] = await Promise.allSettled([
       timeWorkspace("workspace_provision_policy", () => workspaceRequiresCopyOnlyProvisioning(db, {
@@ -1178,6 +1212,7 @@ async function prepareHeartbeatWorkspaceLocked(
                 cwd: reusableExistingExecutionWorkspace.cwd!, agentId: agent.id, runId: run.id, sourceCwd,
               }) : undefined,
               skipHostProvision,
+              finishingAdmittedRun,
               db,
               base: executionWorkspaceBase,
               workspace: {
@@ -1977,6 +2012,9 @@ async function prepareHeartbeatWorkspaceLocked(
         : executionWorkspace.cwd;
     await timeWorkspace("workspace_recovery_root", () => executionWorkspacesSvc.assertTaskRepositoryRecoveryBinding({ companyId: agent.companyId,
       issueId, workspaceId, cwd, agentId: agent.id, runId: run.id }));
+  }
+  if (resolvedWorkspace.unusedSavedFolder) {
+    resolvedWorkspace.warnings.push(unusedFolderText(resolvedWorkspace.unusedSavedFolder, executionWorkspace));
   }
   // Preserve the host-owned source before adapter context can share lease
   // metadata. A later copy-back failure must not adopt a rebound source.

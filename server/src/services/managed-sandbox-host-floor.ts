@@ -149,7 +149,11 @@ export async function permittedWorkingFolderConfig(
 
 const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
 
+export async function repositorySourceAllowed(repoUrl: string): Promise<boolean> {
+  return NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted());
+}
+
 export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {
-  if (NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted())) return;
+  if (await repositorySourceAllowed(repoUrl)) return;
   throw new Error("This instance prepares repositories only from a network URL");
 }

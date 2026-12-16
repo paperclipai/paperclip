@@ -79,6 +79,27 @@ async function isMissingRef(cloneCwd: string, ref: string, checkoutError: unknow
   return true;
 }
 
+/**
+ * Makes a managed folder that replaces a saved local repository a repository of
+ * its own, so a task can still get its own worktree there. `refs` are the
+ * configured names the worktree starts from; here they all name the first commit.
+ */
+export async function ensureManagedLocalRepository(cwd: string, refs: Array<string | null>): Promise<void> {
+  const git = (...args: string[]) => execFile("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { timeout: 30_000 })
+    .then((result) => result.stdout.trim());
+  const ready = async () => await fs.stat(path.join(cwd, ".git")).then(() => true, () => false)
+    && await git("rev-parse", "--verify", "--quiet", "HEAD^{commit}").then(() => true, () => false);
+  if (await ready()) return;
+  await git("init", "--quiet", "--initial-branch=main");
+  await git("-c", "user.name=Paperclip", "-c", "user.email=noreply@paperclip.ing", "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Start")
+    // Another run of this project may have made the first commit meanwhile.
+    .catch(async (error) => { if (!await ready()) throw error; });
+  for (const ref of new Set(refs)) {
+    const name = ref && `refs/heads/${ref}`;
+    if (name && await git("check-ref-format", name).then(() => true, () => false)) await git("update-ref", name, "HEAD");
+  }
+}
+
 export async function materializeManagedProjectWorkspace(
   cwd: string,
   input: {

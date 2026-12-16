@@ -1,5 +1,6 @@
-import { hostCommandsRestricted, permittedHostFolder } from "../managed-sandbox-host-floor.js";
+import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
+import type { UnusedSavedFolder } from "./unused-saved-settings.js";
 import { isGitMountBoundaryMessage } from "../git-mount-boundary-message.js";
 import { localWorkspaceSourcePaths } from "../execution-workspace-source-roots.js";
 import { effectiveProjectWorkspacePolicy } from "../project-workspace-provider.js";
@@ -537,6 +538,11 @@ export async function prepareProjectRepositoryWorkspaces(input: {
     const existing = await fs.lstat(cwd).catch(() => null);
     if (!existing && input.restoredContents?.checkouts.some(checkout => checkout.name === key)) throw new GitCacheRestorationFailure();
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) throw new Error("Invalid project repository checkout path");
+    if (!await repositorySourceAllowed(repoUrl)) {
+      // A copy made earlier stays in use. A new one is not made; the project's other sources still are.
+      if (existing) results.push({ workspaceId: workspace.id, cwd, repoUrl, repoRef: workspace.repoRef });
+      continue;
+    }
     const baseCandidates = input.sharedBase ? nestedRepositoryBaseCandidates({ ...input.sharedBase, repoUrl }) : null;
     const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(() => {
       throw new Error("Invalid project repository checkout path");
@@ -595,21 +601,30 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   repoUrl: string | null;
   resolveGitAuth?: GitRemoteAuthProvider | null;
   prepareLocalSource?: PrepareManagedLocalSource;
-}): Promise<{ cwd: string; warning: string | null }> {
-  const savedCwd = readNonEmptyString(input.cwd);
-  const configuredCwd = savedCwd === REPO_ONLY_CWD_SENTINEL ? null
-    : await permittedHostFolder(savedCwd, { companyId: input.companyId });
+}): Promise<{ cwd: string; warning: string | null; repoUrl: string | null; unusedFolder?: string }> {
+  const repoUrl = readNonEmptyString(input.repoUrl);
+  const savedCwd = readNonEmptyString(input.cwd) === REPO_ONLY_CWD_SENTINEL ? null : readNonEmptyString(input.cwd);
+  const configuredCwd = await permittedHostFolder(savedCwd, { companyId: input.companyId });
   if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
-    return { cwd: configuredCwd, warning: null };
+    return { cwd: configuredCwd, warning: null, repoUrl };
   }
-  return ensureManagedProjectWorkspace({
+  if (repoUrl && !await repositorySourceAllowed(repoUrl)) {
+    // Keep working in the copy made from this repository earlier, or in an empty folder.
+    const cwd = resolveManagedProjectWorkspaceDir({ companyId: input.companyId, projectId: input.projectId,
+      repoName: deriveRepoNameFromRepoUrl(repoUrl) });
+    await retainCurrentWorkspaceSource(cwd);
+    await fs.mkdir(cwd, { recursive: true });
+    return { cwd, warning: null, repoUrl: null, unusedFolder: savedCwd ?? localRepositoryPath(repoUrl) ?? repoUrl };
+  }
+  const managed = await ensureManagedProjectWorkspace({
     companyId: input.companyId,
     projectId: input.projectId,
-    repoUrl: readNonEmptyString(input.repoUrl),
+    repoUrl,
     resolveGitAuth: input.resolveGitAuth ?? null,
     prepareLocalSource: input.prepareLocalSource,
   });
+  return { ...managed, repoUrl, ...(savedCwd ? { unusedFolder: savedCwd } : {}) };
 }
 
 /**
@@ -1363,6 +1378,8 @@ export type ResolvedWorkspaceForRun = {
   baseCwdFallback: boolean;
   /** Failed materialization attempts behind {@link baseCwdFallback}; empty when every candidate resolved or none was attempted. */
   materializationFailures: WorkspaceMaterializationFailure[];
+  /** Set when a saved folder would have been used, but this instance uses only managed folders. */
+  unusedSavedFolder?: UnusedSavedFolder;
   /** True only for an explicitly configured local project path without a repository URL. */
   localPathOnlyWorkspace?: boolean;
   /** Current configuration for drift reporting; never an alternative restore source. */
@@ -3599,7 +3616,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             repoRef: workspace.repoRef, workspaceHints, warnings: [], baseCwdFallback: false, materializationFailures: [] };
         }
         let projectCwd: string;
+        let projectRepoUrl: string | null;
         let managedWorkspaceWarning: string | null = null;
+        let unusedFolder: string | undefined;
         try {
           const resolvedCwd = await resolveConfiguredOrManagedProjectCwd({
             companyId: agent.companyId,
@@ -3611,7 +3630,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             prepareLocalSource: managedLocalSourceGuard(agent, issueId, readNonEmptyString(context.executionIdentityRunId)),
           });
           projectCwd = resolvedCwd.cwd;
+          projectRepoUrl = resolvedCwd.repoUrl;
           managedWorkspaceWarning = resolvedCwd.warning;
+          unusedFolder = resolvedCwd.unusedFolder;
         } catch (error) {
           const scrubbedError = scrubGitCredentialText(
             error instanceof Error ? error.message : String(error),
@@ -3642,7 +3663,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             source: "project_primary" as const,
             projectId: resolvedProjectId,
             workspaceId: workspace.id,
-            repoUrl: workspace.repoUrl,
+            repoUrl: projectRepoUrl,
             repoRef: workspace.repoRef,
             workspaceHints,
             warnings: [
@@ -3651,6 +3672,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
             ].filter((value): value is string => Boolean(value)),
             baseCwdFallback: false,
             materializationFailures,
+            ...(unusedFolder ? { unusedSavedFolder: { savedOn: "project" as const, folder: unusedFolder } } : {}),
             localPathOnlyWorkspace:
               (workspace.sourceType === "local_path" || workspace.sourceType === "non_git_path") &&
               Boolean(readNonEmptyString(workspace.cwd)) && workspace.cwd !== REPO_ONLY_CWD_SENTINEL &&
@@ -3710,9 +3732,13 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       }
     }
 
+    // The run configuration already drops a folder that is not permitted, so
+    // the agent's own settings say whether one was saved.
+    const savedAgentCwd = readNonEmptyString(parseObject(agent.adapterConfig).cwd);
     const configuredCwd = forceTaskDirectory ? null : await permittedHostFolder(
-      opts?.configuredCwd !== undefined ? opts.configuredCwd : readNonEmptyString(parseObject(agent.adapterConfig).cwd),
-      folderOwner);
+      opts?.configuredCwd !== undefined ? opts.configuredCwd : savedAgentCwd, folderOwner);
+    const unusedAgentFolder = !forceTaskDirectory && !configuredCwd && savedAgentCwd
+      && await permittedHostFolder(savedAgentCwd, folderOwner) === null ? savedAgentCwd : null;
     const cwd = configuredCwd ? path.resolve(configuredCwd)
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);
@@ -3747,6 +3773,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       warnings,
       baseCwdFallback: false,
       materializationFailures: [],
+      ...(unusedAgentFolder ? { unusedSavedFolder: { savedOn: "agent" as const, folder: unusedAgentFolder } } : {}),
     };
   }
 
