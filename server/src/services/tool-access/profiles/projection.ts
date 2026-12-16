@@ -304,7 +304,6 @@ export function profileCatalogMatcher(entries: ProfileEntryMatch[]) {
 }
 
 export interface ProfileCatalogStats {
-  totalToolCount: number;
   uniqueToolCount: number;
   distinctApplicationCount: number;
 }
@@ -322,7 +321,6 @@ export function createProfileCatalogStats(
       if (entry.applicationId) applicationIds.add(entry.applicationId);
     }
     cached = {
-      totalToolCount: catalog.length,
       uniqueToolCount: uniqueIds.size,
       distinctApplicationCount: applicationIds.size,
     };
@@ -335,7 +333,7 @@ export function summarizeProfile(input: {
   entries: ProfileSummaryEntry[];
   bindings: Pick<typeof toolProfileBindings.$inferSelect, "targetType" | "targetId">[];
   catalog: ProfileCatalogEntry[];
-  catalogStats?: ProfileCatalogStats | (() => ProfileCatalogStats);
+  catalogStats?: () => ProfileCatalogStats;
   agentIds: string[];
   agentIdSet?: ReadonlySet<string>;
 }): ToolProfileSummary {
@@ -351,10 +349,7 @@ export function summarizeProfile(input: {
   let excludedToolCount = 0;
 
   if (excludeEntries.length === 0 && input.profile.defaultAction === "allow") {
-    const stats =
-      typeof input.catalogStats === "function"
-        ? input.catalogStats()
-        : (input.catalogStats ?? createProfileCatalogStats(input.catalog)());
+    const stats = (input.catalogStats ?? createProfileCatalogStats(input.catalog))();
     allowedToolCount = stats.uniqueToolCount;
     allowedApplicationCount = stats.distinctApplicationCount;
     excludedToolCount = 0;
@@ -581,7 +576,7 @@ export function buildProfileDetails(input: {
   bindings: Array<typeof toolProfileBindings.$inferSelect>;
   catalog: ProfileCatalogEntry[];
   catalogById?: Map<string, ProfileCatalogEntry> | (() => Map<string, ProfileCatalogEntry>);
-  catalogStats?: ProfileCatalogStats | (() => ProfileCatalogStats);
+  catalogStats?: () => ProfileCatalogStats;
   agentIds: string[];
   agentIdSet?: ReadonlySet<string>;
 }): ToolProfileWithDetails {

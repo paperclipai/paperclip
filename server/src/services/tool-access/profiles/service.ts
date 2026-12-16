@@ -19,9 +19,12 @@ import {
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
+import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
 
-const inFlightListProfilesByDb = new WeakMap<object, Map<string, Promise<ToolProfileWithDetails[]>>>();
+const coalesceListProfiles = createRequestPromiseMemo<Db, ToolProfileWithDetails[]>({
+  shouldCache: () => false,
+});
 
 function groupByProfile<T extends { profileId: string }>(rows: T[]) {
   const groups = new Map<string, T[]>();
@@ -451,15 +454,8 @@ export function createToolProfileService(db: Db, now: () => Date) {
       });
     },
 
-    listProfiles: (companyId: string): Promise<ToolProfileWithDetails[]> => {
-      let inFlight = inFlightListProfilesByDb.get(db);
-      if (!inFlight) {
-        inFlight = new Map();
-        inFlightListProfilesByDb.set(db, inFlight);
-      }
-      const existing = inFlight.get(companyId);
-      if (existing) return existing;
-      const promise = (async () => {
+    listProfiles: (companyId: string): Promise<ToolProfileWithDetails[]> =>
+      coalesceListProfiles(db, companyId, async () => {
         const profiles = await db
           .select()
           .from(toolProfiles)
@@ -494,12 +490,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
           agentIds,
           agentIdSet,
         }));
-      })().finally(() => {
-        if (inFlight.get(companyId) === promise) inFlight.delete(companyId);
-      });
-      inFlight.set(companyId, promise);
-      return promise;
-    },
+      }),
 
     createProfile: async (
       companyId: string,

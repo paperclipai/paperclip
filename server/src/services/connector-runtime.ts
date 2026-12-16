@@ -23,6 +23,7 @@ import {
 import { materializeAsset } from "./native-runtime/runtime-context.js";
 import { BROWSER_USE_CLOUD_SKILL } from "./connectors/browser-use-cloud/skill.js";
 import { measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
+import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
 
 type AgentBinding = { companyId: string; agentId: string; runId?: string; issueId?: string };
 type ToolBinding = AgentBinding & {
@@ -124,30 +125,16 @@ export type ConnectorAssignment = {
   tools: Tool[];
 };
 
-const inFlightConnectorAssignmentsByDb = new WeakMap<
-  object,
-  Map<string, Promise<ConnectorAssignment[]>>
->();
-
-function getInFlightConnectorAssignmentsMap(db: Db) {
-  let map = inFlightConnectorAssignmentsByDb.get(db);
-  if (!map) {
-    map = new Map();
-    inFlightConnectorAssignmentsByDb.set(db, map);
-  }
-  return map;
-}
+const coalesceConnectorAssignments = createRequestPromiseMemo<Db, ConnectorAssignment[]>({
+  shouldCache: () => false,
+});
 
 export function resolveConnectorAssignments(
   db: Db,
   binding: AgentBinding,
 ): Promise<ConnectorAssignment[]> {
-  const inFlight = getInFlightConnectorAssignmentsMap(db);
   const key = `${binding.companyId}\0${binding.agentId}\0${binding.issueId ?? ""}\0${binding.runId ?? ""}`;
-  const existing = inFlight.get(key);
-  if (existing) return existing;
-
-  const promise = (async () => {
+  return coalesceConnectorAssignments(db, key, async () => {
     const results = await Promise.allSettled(connectors.map(async (connector) => {
       const resources = await measureRunPhase(connector.resolvePhase, () => connector.resolve(db, binding));
       return resources.length ? [{
@@ -162,14 +149,7 @@ export function resolveConnectorAssignments(
       if (result.status === "rejected") throw result.reason;
       return result.value;
     });
-  })().finally(() => {
-    if (inFlight.get(key) === promise) {
-      inFlight.delete(key);
-    }
   });
-
-  inFlight.set(key, promise);
-  return promise;
 }
 
 export function connectorToolDefinitionsForSkills(skillKeys: ReadonlySet<string>): Pick<ConnectorAssignment, "tools">[] {
