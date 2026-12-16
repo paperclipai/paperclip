@@ -90,10 +90,6 @@ export function agentOverviewSkillsSnapshotQueryOptions(input: {
   };
 }
 
-/**
- * Reads any already-cached company skill catalog entries reactively without
- * triggering a full `GET /companies/:id/skills` fetch from AgentDetail Overview.
- */
 export function agentOverviewCompanySkillsCacheQueryOptions(input: {
   companyId: string | null | undefined;
   listCompanySkills?: typeof companySkillsApi.list;

@@ -148,14 +148,12 @@ describe("AgentDetail overview query bounds", () => {
       ],
     };
 
-    // Uncached: resolves human-readable runtimeName without fetching company skills.
     expect(selectAgentOverviewSkillNames(snapshot, undefined)).toEqual([
       "paperclip",
       "triage-helper",
       "custom/orphan-skill",
     ]);
 
-    // Cached: prefers canonical company skill display name when already in React Query cache.
     expect(
       selectAgentOverviewSkillNames(snapshot, [
         { key: "company/c1/triage-helper", name: "Triage Helper" },
@@ -167,5 +165,57 @@ describe("AgentDetail overview query bounds", () => {
     ]);
 
     expect(selectAgentOverviewSkillNames(undefined, undefined)).toEqual([]);
+  });
+
+  it("resolves large cached and uncached skill catalogs in linear deterministic work", () => {
+    const catalogSize = 400;
+    const desiredCount = 200;
+    let cachedKeyReads = 0;
+    let cachedNameReads = 0;
+    let entryKeyReads = 0;
+    let entryRuntimeNameReads = 0;
+
+    const cachedCompanySkills = Array.from({ length: catalogSize }, (_, index) => ({
+      get key() {
+        cachedKeyReads += 1;
+        return `company/c1/skill-${index}`;
+      },
+      get name() {
+        cachedNameReads += 1;
+        return `Skill ${index}`;
+      },
+    }));
+
+    const entries = Array.from({ length: catalogSize }, (_, index) => ({
+      get key() {
+        entryKeyReads += 1;
+        return `company/c1/skill-${index}`;
+      },
+      get runtimeName() {
+        entryRuntimeNameReads += 1;
+        return `skill-${index}`;
+      },
+    }));
+
+    const desiredSkills = Array.from({ length: desiredCount }, (_, index) => `company/c1/skill-${index * 2}`);
+
+    const uncachedNames = selectAgentOverviewSkillNames({ desiredSkills, entries }, undefined);
+    expect(uncachedNames).toHaveLength(desiredCount);
+    expect(uncachedNames[0]).toBe("skill-0");
+    expect(uncachedNames[desiredCount - 1]).toBe(`skill-${(desiredCount - 1) * 2}`);
+    expect(entryKeyReads).toBeLessThanOrEqual(catalogSize * 2);
+    expect(entryRuntimeNameReads).toBeLessThanOrEqual(catalogSize * 2);
+
+    entryKeyReads = 0;
+    entryRuntimeNameReads = 0;
+
+    const cachedNames = selectAgentOverviewSkillNames({ desiredSkills, entries }, cachedCompanySkills);
+    expect(cachedNames).toHaveLength(desiredCount);
+    expect(cachedNames[0]).toBe("Skill 0");
+    expect(cachedNames[desiredCount - 1]).toBe(`Skill ${(desiredCount - 1) * 2}`);
+    expect(cachedKeyReads).toBeLessThanOrEqual(catalogSize);
+    expect(cachedNameReads).toBeLessThanOrEqual(catalogSize);
+    expect(entryKeyReads).toBeLessThanOrEqual(catalogSize * 2);
+    expect(entryRuntimeNameReads).toBeLessThanOrEqual(catalogSize * 2);
   });
 });

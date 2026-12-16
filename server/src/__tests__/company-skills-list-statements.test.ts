@@ -377,7 +377,6 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       const company = await seedCompanyWithBoardAccess(ctx.db, "Skills single wave");
       const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
-      // Seed a custom skill with a version so lastEditor is populated and verified for payload parity.
       const created = await request(app)
         .post(`/api/companies/${company.companyId}/skills`)
         .send({
@@ -388,7 +387,6 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
         .expect(201);
       expect(created.body.id).toBeTruthy();
 
-      // Warm up bundled skills, release cache, and core skill id cache.
       const warmBaseline = await request(app)
         .get(`/api/companies/${company.companyId}/skills`)
         .expect(200);
@@ -400,7 +398,6 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
         warmLastEditorBaseline.body.find((item: { id: string }) => item.id === created.body.id)?.lastEditor?.kind,
       ).toBe("user");
 
-      // Warm default list: single DB wait wave (release verification overlaps with skills/folders/agents).
       const beforeDefault = statements.read();
       const warmDefault = await request(app)
         .get(`/api/companies/${company.companyId}/skills`)
@@ -411,7 +408,6 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect(afterDefault.transactions - beforeDefault.transactions).toBe(0);
       expect(afterDefault.waits - beforeDefault.waits).toBe(1);
 
-      // Warm unfiltered list with include=lastEditor: also single DB wait wave.
       const beforeLastEditor = statements.read();
       const warmLastEditor = await request(app)
         .get(`/api/companies/${company.companyId}/skills`)
@@ -423,7 +419,6 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       expect(afterLastEditor.transactions - beforeLastEditor.transactions).toBe(0);
       expect(afterLastEditor.waits - beforeLastEditor.waits).toBe(1);
 
-      // Deleting the core paperclip skill directly in SQL still recovers cleanly on the next list().
       const coreSkill = warmBaseline.body.find((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip");
       expect(coreSkill?.id).toBeTruthy();
       await ctx.db.delete(companySkills).where(eq(companySkills.id, coreSkill.id));
