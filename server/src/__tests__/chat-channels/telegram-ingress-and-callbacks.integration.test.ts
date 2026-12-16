@@ -106,12 +106,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!linkToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(linkToken, linkedUserId);
+    await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
     const interaction = await issueThreadInteractionService(db).create(
       {
@@ -1578,6 +1579,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
           endpoint.id,
           principal.id,
           1800,
+          null,
         );
         expect(intent.confirmationUrl).toMatch(
           new RegExp(
@@ -3923,12 +3925,13 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const identityToken = new URL(intent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!identityToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(identityToken, linkedUserId);
+    await service.confirmIdentityLink(identityToken, linkedUserId, null);
 
     async function publishQuestion(title: string) {
       const interaction = await issueThreadInteractionService(db).create(

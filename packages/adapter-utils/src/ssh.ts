@@ -1,3 +1,4 @@
+import { ownRemoteCommandEnvironment } from "./remote-command-environment.js";
 import { randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, createReadStream, createWriteStream, promises as fs } from "node:fs";
@@ -1709,7 +1710,7 @@ export async function runSshCommand(
     const auth = await createSshAuthArgs(config);
     cleanup = auth.cleanup;
     const sshArgs = [...auth.args];
-    const envEntries = Object.entries(options.env ?? {})
+    const envEntries = Object.entries(ownRemoteCommandEnvironment(options.env, "ssh command") ?? {})
       .filter((entry): entry is [string, string] => typeof entry[1] === "string");
     for (const [key] of envEntries) {
       if (!isValidShellEnvKey(key)) {
@@ -1764,14 +1765,15 @@ export async function buildSshSpawnTarget(input: {
   stdinPrefix: string;
   cleanup: () => Promise<void>;
 }> {
-  for (const key of Object.keys(input.env)) {
+  const env = ownRemoteCommandEnvironment(input.env, "ssh command");
+  for (const key of Object.keys(env)) {
     if (!isValidShellEnvKey(key)) {
       throw new Error(`Invalid SSH environment variable key: ${key}`);
     }
   }
   const auth = await createSshAuthArgs(input.spec);
   const sshArgs = [...auth.args];
-  const envArgs = Object.entries(input.env)
+  const envArgs = Object.entries(env)
     .filter((entry): entry is [string, string] => typeof entry[1] === "string")
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
@@ -2272,6 +2274,32 @@ export async function ensureSshWorkspaceReady(
   return {
     remoteCwd: result.stdout.trim(),
   };
+}
+
+// OpenSSH exits 255 for its own failures. These client messages name a host
+// that could not be reached or a session that the host or network dropped.
+const SSH_TRANSPORT_FAILURE_OUTPUT =
+  /connection refused|connection timed out|operation timed out|no route to host|network is unreachable|connection reset|connection closed by|closed by remote host|kex_exchange_identification|broken pipe/i;
+// Credentials, host keys and host names do not change on a retry.
+const SSH_PERMANENT_FAILURE_OUTPUT =
+  /permission denied|host key verification failed|remote host identification has changed|could not resolve hostname|bad configuration option|load key/i;
+
+/**
+ * Whether a failed `runSshCommand` shows that the local ssh client could not
+ * reach the host or lost its session: exit status 255 with no output, or with
+ * a connection-level client message. Use it only for a remote command that
+ * cannot exit 255 itself, such as `ensureSshWorkspaceReady`. Authentication,
+ * host key, name resolution and local configuration failures do not count,
+ * and neither does a command that this module stopped at its deadline.
+ */
+export function isSshTransportFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as { code?: unknown; killed?: unknown; stderr?: unknown; stdout?: unknown };
+  if (failure.code !== 255 || failure.killed === true) return false;
+  const stderr = typeof failure.stderr === "string" ? failure.stderr.trim() : "";
+  const stdout = typeof failure.stdout === "string" ? failure.stdout.trim() : "";
+  if (stderr.length === 0) return stdout.length === 0;
+  return !SSH_PERMANENT_FAILURE_OUTPUT.test(stderr) && SSH_TRANSPORT_FAILURE_OUTPUT.test(stderr);
 }
 
 const SSH_ENV_LAB_FIXTURE_PATH_FIELDS = [

@@ -45,6 +45,7 @@ import { deliverReconciledExecutions, markExecutionReconciliation } from "../ser
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { buildConfigurationIncompleteRecoveryNoticeSeed } from "../services/recovery/stranded-notice.js";
 import { issueService } from "../services/issues.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -837,6 +838,42 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           },
         },
       }) as const;
+
+  it.each([
+    { reason: "skill_unavailable", skillKey: "github/example/revision/prepare-project-pr" },
+    { reason: "future_configuration_reason" },
+    { reason: "secret_binding_missing", missingBindings: [{ bindingType: "user_secret_ref", consumerType: "agent", envKey: "REPORTING_API_KEY", configPath: "env.REPORTING_API_KEY", errorCode: "user_secret_missing" }] },
+  ])("keeps configuration recovery guidance aligned with the notice: $reason", async configurationIncomplete => {
+    const { coderId, sourceIssue } = await seedCompany();
+    const latestRun = { ...makeUnresolvedBaseRefRun(coderId, sourceIssue.id)("unused", "unused"),
+      resultJson: { configurationIncomplete } };
+    await recoveryService(db, { enqueueWakeup: async () => null }).escalateStrandedAssignedIssue({
+      issue: sourceIssue, previousStatus: "in_progress", latestRun, recoveryCause: "configuration_incomplete",
+    });
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+    expect(action.nextAction).toBe(buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).nextAction);
+    if (configurationIncomplete.reason !== "secret_binding_missing") expect(action.nextAction).not.toMatch(/secret/i);
+    else expect(action.nextAction).toMatch(/My secrets/);
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
+    expect(notice.body).toBe(buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).body);
+  });
+
+  it("keeps one skill notice per failed run and leaves preparation diagnostics with the run", async () => {
+    const { coderId, sourceIssue } = await seedCompany();
+    const recovery = recoveryService(db, { enqueueWakeup: async () => null });
+    const run = { ...makeUnresolvedBaseRefRun(coderId, sourceIssue.id)("unused", "unused"),
+      error: "Cannot copy /private/skill-cache: fixture-private-diagnostic",
+      resultJson: { configurationIncomplete: { reason: "skill_unavailable", skillKey: "github/example/revision/prepare-project-pr" } } };
+    const second = { ...run, id: randomUUID() };
+    for (const latestRun of [run, second, second]) {
+      await recovery.escalateStrandedAssignedIssue({ issue: (await issueService(db).getById(sourceIssue.id))!,
+        previousStatus: "in_progress", latestRun, recoveryCause: "configuration_incomplete" });
+    }
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
+    expect(comments).toHaveLength(2);
+    expect(comments.map(comment => comment.metadata?.sourceRunId).sort()).toEqual([run.id, second.id].sort());
+    expect(JSON.stringify(comments)).not.toMatch(/fixture-private-diagnostic|\/private\/skill-cache/);
+  });
 
   it("bounds configuration-incomplete recovery by the unresolved base ref fingerprint", async () => {
     const { coderId, sourceIssue } = await seedCompany();

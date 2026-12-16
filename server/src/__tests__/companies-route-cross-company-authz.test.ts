@@ -24,6 +24,8 @@ const mockAgentService = vi.hoisted(() => ({
 const mockAccessService = vi.hoisted(() => ({
   ensureMembership: vi.fn(),
   ensureRoleDefaultGrants: vi.fn(),
+  // Role decisions have their own database test; this file covers the company boundary in front of them.
+  decide: vi.fn(),
 }));
 
 const mockBudgetService = vi.hoisted(() => ({
@@ -153,6 +155,7 @@ function importResult(companyId = companyBId) {
 }
 
 function resetMockDefaults() {
+  mockAccessService.decide.mockResolvedValue({ allowed: true });
   mockCompanyService.getById.mockImplementation(async (id: string) => {
     if (id === companyAId || id === companyBId) return createCompany(id);
     return null;
@@ -389,8 +392,11 @@ describe("company route cross-company authorization", () => {
     }));
     await request(memberApp).patch(`/api/companies/${companyBId}`).send({ description: "Updated" }).expect(200);
     await request(memberApp).patch(`/api/companies/${companyBId}/branding`).send({ description: "Branding" }).expect(200);
-    await request(memberApp).post(`/api/companies/${companyBId}/archive`).send({}).expect(200);
-    await request(memberApp).delete(`/api/companies/${companyBId}`).expect(200);
+    mockAccessService.decide.mockResolvedValue({ allowed: false, reason: "deny_missing_grant", explanation: "Role required" });
+    await request(memberApp).post(`/api/companies/${companyBId}/archive`).send({}).expect(403);
+    await request(memberApp).delete(`/api/companies/${companyBId}`).expect(403);
+    expect(mockCompanyService.archive).not.toHaveBeenCalled();
+    expect(mockCompanyService.remove).not.toHaveBeenCalled();
     await request(memberApp).post(`/api/companies/${companyBId}/export`).send(exportRequest).expect(200);
     await request(memberApp).post(`/api/companies/${companyBId}/exports/preview`).send(exportRequest).expect(200);
     await request(memberApp).post(`/api/companies/${companyBId}/imports/preview`).send(importRequest()).expect(200);

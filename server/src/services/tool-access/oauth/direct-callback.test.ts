@@ -111,7 +111,7 @@ function makeFakeDb(
       select: () => {
         const idx = txSelectIndex++;
         if (idx === 0) return makeSelectChain([{ id: "mem-1", membershipRole: "owner" }]);
-        if (idx === 3) return makeSelectChain([{ status: "draft", lastError: null }]);
+        if (idx === 3) return makeSelectChain([makeConnection({ credentialDestinations: { endpoint: "https://workspacemcp.googleapis.com" } })]);
         return makeSelectChain([{ id: "row-1" }]);
       },
       update: (table: unknown) => {

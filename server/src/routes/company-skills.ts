@@ -1,3 +1,4 @@
+import { assertNotSupportSession } from "../services/cloud-support-session.js";
 import { logger } from "../middleware/logger.js";
 import { managedSkillContent } from "../services/managed-skill-content.js";
 import type { SkillContentPublication } from "../services/managed-skill-content.js";
@@ -54,7 +55,11 @@ import {
   issueService,
   logActivity,
 } from "../services/index.js";
-import { isGitRepoSkillImportSource, parseSkillImportSourceInput } from "../services/company-skills.js";
+import {
+  isGitRepoSkillImportSource,
+  measureCompanySkillListRefresh,
+  parseSkillImportSourceInput,
+} from "../services/company-skills.js";
 import {
   getCatalogSkillOrThrow,
   listCatalogSkillsOrEmpty,
@@ -358,18 +363,22 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const actor = getActorInfo(req);
     const publications: ActivityPublication[] = [];
     const setup = await projectSkillSetupIdentity(db, companyId, req.actor);
-    const result = await operation({
-      actor: skillActor(req),
-      setup: { userId: setup.refreshUserId, agentId: setup.refreshAgentId, localTrusted: setup.refreshLocalTrusted },
-      read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId),
-      authorize: (action, resource) => assertCanMutateCompanySkills(req, companyId, action, resource),
-      audit: async (tx, sourceId, action, details) => {
-        const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
-        publications.push(publication);
-      },
-    });
-    publications.forEach(publishActivity);
-    return result;
+    try {
+      const result = await operation({
+        actor: skillActor(req),
+        setup: { userId: setup.refreshUserId, agentId: setup.refreshAgentId, localTrusted: setup.refreshLocalTrusted },
+        read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId),
+        authorize: (action, resource) => assertCanMutateCompanySkills(req, companyId, action, resource),
+        audit: async (tx, sourceId, action, details) => {
+          const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
+          publications.push(publication);
+        },
+      });
+      publications.forEach(publishActivity);
+      return result;
+    } finally {
+      svc.invalidateInventoryFreshness?.(companyId);
+    }
   }
 
   router.get("/companies/:companyId/skill-sources/project-repositories", async (req, res) => {
@@ -505,27 +514,37 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
   });
 
   router.get("/companies/:companyId/skills", async (req, res) => {
+    const start = performance.now();
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.list(companyId, companySkillListQuerySchema.parse({
-      q: firstQueryString(req.query.q),
-      sort: firstQueryString(req.query.sort),
-      categories: [
-        ...queryStringArray(req.query.category),
-        ...queryStringArray(req.query.categories),
-        ...queryStringArray(req.query["categories[]"]),
-        ...queryStringArray(req.query.tag),
-        ...queryStringArray(req.query.tags),
-        ...queryStringArray(req.query["tags[]"]),
-      ],
-      scope: firstQueryString(req.query.scope),
-      include: [
-        ...queryStringArray(req.query.include),
-        ...queryStringArray(req.query["include[]"]),
-      ],
-      folderId: firstQueryString(req.query.folderId),
-      includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
-    }));
+    const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
+      svc.list(
+        companyId,
+        companySkillListQuerySchema.parse({
+          q: firstQueryString(req.query.q),
+          sort: firstQueryString(req.query.sort),
+          categories: [
+            ...queryStringArray(req.query.category),
+            ...queryStringArray(req.query.categories),
+            ...queryStringArray(req.query["categories[]"]),
+            ...queryStringArray(req.query.tag),
+            ...queryStringArray(req.query.tags),
+            ...queryStringArray(req.query["tags[]"]),
+          ],
+          scope: firstQueryString(req.query.scope),
+          include: [
+            ...queryStringArray(req.query.include),
+            ...queryStringArray(req.query["include[]"]),
+          ],
+          folderId: firstQueryString(req.query.folderId),
+          includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
+        }),
+      ),
+    );
+    res.setHeader(
+      "Server-Timing",
+      `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
+    );
     res.json(result);
   });
 
@@ -755,6 +774,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const companyId = req.params.companyId as string;
     const skillId = req.params.skillId as string;
     assertCompanyAccess(req, companyId);
+    assertNotSupportSession(req.actor);
     const query = companySkillTestRunListQuerySchema.parse({
       inputId: firstQueryString(req.query.inputId),
     });
@@ -766,6 +786,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const skillId = req.params.skillId as string;
     const runId = req.params.runId as string;
     assertCompanyAccess(req, companyId);
+    assertNotSupportSession(req.actor);
     const result = await svc.getTestRunDetail(companyId, skillId, runId);
     if (!result) {
       res.status(404).json({ error: "Test run not found" });

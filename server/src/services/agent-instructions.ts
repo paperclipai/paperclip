@@ -1,18 +1,31 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
-import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { expandHomePrefix, resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
+import { adapterInstructionsPathKey } from "../adapters/registry.js";
+
+export const MANAGED_INSTRUCTIONS_STORAGE_MESSAGE = "This instance keeps agent instructions in managed storage.";
+
+export async function permittedInstructionsRoot(agent: AgentLike, rootPath: string | null): Promise<boolean> {
+  if (!rootPath || !(await hostCommandsRestricted())) return true;
+  const managedRoot = resolveManagedInstructionsRoot(agent);
+  const companyRoot = path.resolve(resolvePaperclipInstanceRoot(), "companies", agent.companyId);
+  return (await canonicalRelativeWithin(rootPath, managedRoot)) !== null
+    || (await canonicalRelativeWithin(rootPath, companyRoot)) !== null;
+}
 
 const ENTRY_FILE_DEFAULT = "AGENTS.md";
-const MODE_KEY = "instructionsBundleMode";
-const ROOT_KEY = "instructionsRootPath";
-const ENTRY_KEY = "instructionsEntryFile";
-const FILE_KEY = "instructionsFilePath";
+export const MODE_KEY = "instructionsBundleMode";
+export const ROOT_KEY = "instructionsRootPath";
+export const ENTRY_KEY = "instructionsEntryFile";
+export const FILE_KEY = "instructionsFilePath";
 const PROMPT_KEY = "promptTemplate";
 /** @deprecated Use the managed instructions bundle system instead. */
 const BOOTSTRAP_PROMPT_KEY = "bootstrapPromptTemplate";
@@ -32,7 +45,7 @@ const IGNORED_INSTRUCTIONS_DIRECTORY_NAMES = new Set([
 
 type BundleMode = "managed" | "external";
 
-type AgentLike = {
+export type AgentLike = {
   id: string;
   companyId: string;
   name: string;
@@ -85,6 +98,7 @@ type BundleState = {
   warnings: string[];
   legacyPromptTemplateActive: boolean;
   legacyBootstrapPromptTemplateActive: boolean;
+  hostRootBlocked?: boolean;
 };
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -92,7 +106,7 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function asString(value: unknown): string | null {
+export function asString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
@@ -168,6 +182,65 @@ function resolveLegacyInstructionsPath(candidatePath: string, config: Record<str
     );
   }
   return path.resolve(cwd, candidatePath);
+}
+
+const INSTRUCTION_FILE_KEYS = [FILE_KEY, "agentsMdPath"] as const;
+
+export function instructionLocationPaths(
+  config: Record<string, unknown>,
+  adapterTypes: Array<string | null | undefined> = [],
+): Array<{ key: string; absolute: string | null; isRoot: boolean }> {
+  const fileKeys = new Set<string>(INSTRUCTION_FILE_KEYS);
+  for (const type of adapterTypes) {
+    const key = adapterInstructionsPathKey(type);
+    if (key && key !== ROOT_KEY) fileKeys.add(key);
+  }
+  const out: Array<{ key: string; absolute: string | null; isRoot: boolean }> = [];
+  const isSet = (raw: unknown) => raw !== undefined && raw !== null && !(typeof raw === "string" && !raw.trim());
+  const resolveFile = (raw: unknown): string | null => {
+    const value = asString(raw);
+    if (!value) return null;
+    try {
+      return path.resolve(resolveLegacyInstructionsPath(expandHomePrefix(value), config));
+    } catch {
+      return null;
+    }
+  };
+  for (const key of fileKeys) {
+    if (!isSet(config[key])) continue;
+    out.push({ key, absolute: resolveFile(config[key]), isRoot: false });
+  }
+  if (isSet(config[ROOT_KEY])) {
+    const rootValue = asString(config[ROOT_KEY]);
+    out.push({ key: ROOT_KEY, absolute: rootValue ? resolveHomeAwarePath(rootValue) : null, isRoot: true });
+  }
+  return out;
+}
+
+async function readInstructionFileNoFollow(file: string): Promise<string> {
+  const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function createInstructionFileNoFollow(file: string, content: string): Promise<boolean> {
+  let handle;
+  try {
+    handle = await fs.open(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o644);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "ELOOP") return false;
+    throw error;
+  }
+  try {
+    await handle.writeFile(content, "utf8");
+    return true;
+  } finally {
+    await handle.close();
+  }
 }
 
 async function statIfExists(targetPath: string) {
@@ -249,7 +322,9 @@ async function readLegacyInstructions(agent: AgentLike, config: Record<string, u
   if (instructionsFilePath) {
     try {
       const resolvedPath = resolveLegacyInstructionsPath(instructionsFilePath, config);
-      return await fs.readFile(resolvedPath, "utf8");
+      if (await permittedInstructionsRoot(agent, resolvedPath)) {
+        return await hostCommandsRestricted() ? await readInstructionFileNoFollow(resolvedPath) : await fs.readFile(resolvedPath, "utf8");
+      }
     } catch {
       // Fall back to promptTemplate below.
     }
@@ -524,8 +599,19 @@ export function syncInstructionsBundleConfigFromFilePath(
 
 export function agentInstructionsService(db?: Db) {
   if (db) db = fileStorageDb(db);
-  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">): Promise<{ createdAt?: string; updatedAt?: string }> {
+  async function resolveBundleState(agent: AgentLike): Promise<BundleState> {
     const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
+    if (!state.rootPath || await permittedInstructionsRoot(agent, state.rootPath)) return state;
+    return {
+      ...state,
+      rootPath: null,
+      resolvedEntryPath: null,
+      hostRootBlocked: true,
+      warnings: [...state.warnings, MANAGED_INSTRUCTIONS_STORAGE_MESSAGE],
+    };
+  }
+  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">): Promise<{ createdAt?: string; updatedAt?: string }> {
+    const state = await resolveBundleState(agent);
     if (!state.rootPath) return {};
     const filename = await assertInstructionPathSafe(state.rootPath, relativePath);
     if (connection && contentHash) {
@@ -562,12 +648,12 @@ export function agentInstructionsService(db?: Db) {
     if (head) throw unprocessable("This entry has revision history. Use the instruction content API with its baseRevisionId to update it.", { code: "INSTRUCTION_REVISION_REQUIRED" });
   }
   async function getBundleLocation(agent: AgentLike): Promise<{ rootPath: string | null; entryFile: string }> {
-    const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
+    const state = await resolveBundleState(agent);
     if (state.rootPath) await assertInstructionPathSafe(state.rootPath, state.entryFile);
     return { rootPath: state.rootPath, entryFile: state.entryFile };
   }
   async function getBundle(agent: AgentLike): Promise<AgentInstructionsBundle> {
-    const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
+    const state = await resolveBundleState(agent);
     if (!state.rootPath) return toBundle(agent, state, []);
     await assertInstructionPathSafe(state.rootPath, state.entryFile);
     const stat = await statIfExists(state.rootPath);
@@ -587,7 +673,7 @@ export function agentInstructionsService(db?: Db) {
   }
 
   async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">): Promise<AgentInstructionsFileDetail> {
-    const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
+    const state = await resolveBundleState(agent);
     if (relativePath === LEGACY_PROMPT_TEMPLATE_PATH) {
       const content = asString(state.config[PROMPT_KEY]);
       if (content === null) throw notFound("Instructions file not found");
@@ -637,12 +723,12 @@ export function agentInstructionsService(db?: Db) {
 
     const entryPath = await assertInstructionPathSafe(managedRoot, entryFile);
     const entryStat = await statIfExists(entryPath);
-    if (!entryStat?.isFile()) {
+    if (!entryStat) {
       const legacyInstructions = await readLegacyInstructions(agent, current.config);
       if (legacyInstructions.trim().length > 0) {
         await assertUnversionedEntry(agent, entryFile);
         await fs.mkdir(path.dirname(entryPath), { recursive: true });
-        await fs.writeFile(entryPath, legacyInstructions, "utf8");
+        await createInstructionFileNoFollow(entryPath, legacyInstructions);
       }
     }
 
@@ -662,7 +748,7 @@ export function agentInstructionsService(db?: Db) {
       requireExistingEntry?: boolean;
     },
   ): Promise<{ bundle: AgentInstructionsBundle; adapterConfig: Record<string, unknown> }> {
-    const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
+    const state = await resolveBundleState(agent);
     const nextMode = input.mode ?? state.mode ?? "managed";
     if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true" && nextMode === "external") {
       throw unprocessable("Volume-free servers require managed agent instructions");
@@ -684,6 +770,10 @@ export function agentInstructionsService(db?: Db) {
       nextRootPath = resolvedRoot;
     }
 
+    if (nextMode === "external" && !(await permittedInstructionsRoot(agent, nextRootPath))) {
+      throw unprocessable(MANAGED_INSTRUCTIONS_STORAGE_MESSAGE);
+    }
+
     await assertInstructionPathSafe(nextRootPath, nextEntryFile);
     if (nextMode === "external" && input.requireExistingEntry) {
       await assertExistingExternalEntry(nextRootPath, nextEntryFile);
@@ -694,7 +784,7 @@ export function agentInstructionsService(db?: Db) {
     if (nextMode === "managed" && !existingFiles.includes(nextEntryFile)) {
       await assertUnversionedEntry(agent, nextEntryFile);
     }
-    const exported = await exportFiles(agent);
+    const exported = state.hostRootBlocked && db ? await exportSavedRevisions(agent) : await exportFiles(agent);
     if (existingFiles.length === 0) {
       await writeBundleFiles(nextRootPath, exported.files);
     }
@@ -738,7 +828,8 @@ export function agentInstructionsService(db?: Db) {
       return { bundle, file, adapterConfig };
     }
 
-    const configured = await recoverManagedBundleState(agent, current);
+    const configured = await resolveBundleState(agent);
+    if (configured.hostRootBlocked) throw unprocessable(MANAGED_INSTRUCTIONS_STORAGE_MESSAGE);
     if (normalizeRelativeFilePath(relativePath) === configured.entryFile) {
       throw unprocessable("Entry edits require the canonical instruction commit service and baseRevisionId", { code: "INSTRUCTION_REVISION_REQUIRED" });
     }
@@ -766,10 +857,11 @@ export function agentInstructionsService(db?: Db) {
     adapterConfig: Record<string, unknown>;
   }> {
     const derived = deriveBundleState(agent);
-    const state = await recoverManagedBundleState(agent, derived);
+    const state = await resolveBundleState(agent);
     if (relativePath === LEGACY_PROMPT_TEMPLATE_PATH) {
       throw unprocessable("Cannot delete the legacy promptTemplate pseudo-file");
     }
+    if (state.hostRootBlocked) throw unprocessable(MANAGED_INSTRUCTIONS_STORAGE_MESSAGE);
     if (!state.rootPath) throw notFound("Agent instructions bundle is not configured");
     const normalizedPath = normalizeRelativeFilePath(relativePath);
     if (normalizedPath === state.entryFile) {
@@ -814,7 +906,7 @@ export function agentInstructionsService(db?: Db) {
     entryFile: string;
     warnings: string[];
   }> {
-    const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
+    const state = await resolveBundleState(agent);
     if (state.rootPath) {
       const stat = await statIfExists(state.rootPath);
       if (stat?.isDirectory()) {

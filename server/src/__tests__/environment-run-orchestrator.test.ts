@@ -1,6 +1,6 @@
 import { RetainedSandboxAbsentError } from "../services/retained-sandbox-absent-error.js";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, onTestFinished } from "vitest";
 import { randomUUID } from "node:crypto";
 import * as remoteWorkspaces from "../services/remote-workspaces.js";
 
@@ -507,7 +507,9 @@ describe("environmentRunOrchestrator — realizeForRun", () => {
     expect(result.persistedExecutionWorkspace).toEqual(updatedEw);
   });
 
-  it("runs a remote provision command after workspace realization when configured", async () => {
+  it.each([false, true])("runs a remote provision command after workspace realization when configured (Cloud managed: %s)", async (cloudManaged) => {
+    if (cloudManaged) vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", "{}");
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     mockBuildWorkspaceRealizationRequest.mockReturnValue({
       version: 1,
       adapterType: "claude_local",
@@ -873,7 +875,8 @@ describe("native runner lifecycle changes before lease acquisition", () => {
     ["a provider with reusable leases", {}, true, true, true],
     ["a provider without reusable leases (E2B, Modal, fake)", {}, false, true, false],
     ["an explicit per-turn agent", { lifecycleMode: "per_turn" }, true, false, false],
-    ["a managed Claude account", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", managed: true }, true, false, false],
+    ["a managed Claude account", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", managed: true }, true, true, true],
+    ["an unmeasured managed Cursor account", { provider: "acpx", acpxAgent: "cursor", model: "cursor-default", managed: true }, true, false, false],
   ] as const)("defaults an inheriting sandbox run to warm only on %s", async (_name, agent, supported, probed, warm) => {
     const environment = { ...makeEnvironment("sandbox"), config: { provider: "daytona", reuseLease: false } };
     mockGetEnvironment.mockResolvedValue(environment);
