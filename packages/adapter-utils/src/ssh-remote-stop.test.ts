@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -62,7 +62,6 @@ async function startRemoteRun(home: string, script: string) {
     args: ["-c", script],
     env: { FOO: "bar" },
   });
-  await target.cleanup();
   const remoteScript = Buffer.from(target.stdinPrefix.trim(), "base64").toString("utf8");
   const pidFile = remoteScript.match(/paperclip_pgid_file=("[^"]+")/)?.[1];
   expect(pidFile).toMatch(/paperclip-run-[0-9a-f-]+\.pgid"$/);
@@ -98,6 +97,7 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     await vi.waitFor(() => expect(isAlive(bgPid)).toBe(false), { timeout: 5_000 });
     await expect(stat(run.pidFilePath)).rejects.toThrow();
     expect(spawnSync("sh", ["-c", buildSshRemoteStopScript(run.pidFile, "SIGKILL", 0)], { env: run.env }).status).toBe(0);
+    await run.target.cleanup();
   });
 
   it("never starts the remote command when the stop arrives before it registers its group", async () => {
@@ -110,6 +110,7 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     expect(await run.exited).toBe(143);
     await expect(stat(marker)).rejects.toThrow();
     await expect(stat(run.pidFilePath)).rejects.toThrow();
+    await run.target.cleanup();
   });
 
   it("keeps the group reachable after the main command exits and kills a background command that ignores SIGTERM, over ssh", async () => {
@@ -135,6 +136,84 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(900);
     await vi.waitFor(() => expect(isAlive(bgPid)).toBe(false), { timeout: 5_000 });
     await expect(stat(run.pidFilePath)).rejects.toThrow();
+    await run.target.cleanup();
+  });
+
+  it("removes the stop marker left after the run ended and ignores stops after cleanup", async () => {
+    const home = await tempDir("pc-ssh-stop-");
+    const bin = await tempDir("pc-fake-ssh-");
+    const calls = path.join(home, "ssh-calls");
+    await writeFile(path.join(bin, "ssh"), `#!/bin/sh\necho call >> ${calls}\n${FAKE_SSH.slice(10)}`);
+    await chmod(path.join(bin, "ssh"), 0o755);
+    const run = await startRemoteRun(home, "true");
+    run.child.stdin.end(run.target.stdinPrefix);
+    expect(await run.exited).toBe(0);
+    process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+    process.env.HOME = home;
+    process.env.TMPDIR = home;
+
+    await expect(run.target.remoteStop("SIGTERM", 1_000)).resolves.toBe(true);
+    await expect(readFile(run.pidFilePath, "utf8")).resolves.toBe("stopped\n");
+    await run.target.cleanup();
+    await expect(stat(run.pidFilePath)).rejects.toThrow();
+    await expect(run.target.remoteStop("SIGKILL", 0)).resolves.toBe(true);
+    await expect(stat(run.pidFilePath)).rejects.toThrow();
+    expect((await readFile(calls, "utf8")).split("\n").filter(Boolean)).toHaveLength(2);
+  });
+
+  it("waits for a stop still in flight before it removes the marker", async () => {
+    const home = await tempDir("pc-ssh-stop-");
+    const bin = await tempDir("pc-fake-ssh-");
+    await writeFile(
+      path.join(bin, "ssh"),
+      '#!/bin/sh\nIFS= read -r b64; cmd=$(printf %s "$b64" | base64 -d)\ncase "$cmd" in *"echo stopped"*) sleep 0.5;; esac\neval "$cmd"\n',
+    );
+    await chmod(path.join(bin, "ssh"), 0o755);
+    const run = await startRemoteRun(home, "true");
+    run.child.stdin.end(run.target.stdinPrefix);
+    expect(await run.exited).toBe(0);
+    process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+    process.env.HOME = home;
+    process.env.TMPDIR = home;
+
+    const stop = run.target.remoteStop("SIGTERM", 1_000);
+    await run.target.cleanup();
+    await expect(stop).resolves.toBe(true);
+    await expect(stat(run.pidFilePath)).rejects.toThrow();
+  });
+
+  it("gives the remote stop its grace period plus 15 seconds before it gives up", async () => {
+    const bin = await tempDir("pc-fake-ssh-");
+    const started = path.join(bin, "started");
+    await writeFile(path.join(bin, "ssh"), `#!/bin/sh\ntouch ${started}\nexec sleep 300\n`);
+    await chmod(path.join(bin, "ssh"), 0o755);
+    process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+    const actual = await vi.importActual<typeof import("./ssh.js")>("./ssh.js");
+    const target = await actual.buildSshSpawnTarget({ spec, command: "true", args: [], env: {} });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let settled = false;
+      const stop = target.remoteStop("SIGTERM", 60_000).finally(() => { settled = true; });
+      while (!(await stat(started).then(() => true, () => false))) await new Promise((r) => setImmediate(r));
+      await vi.advanceTimersByTimeAsync(74_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(stop).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not reach the remote host on cleanup when no stop ran", async () => {
+    const bin = await tempDir("pc-fake-ssh-");
+    const calls = path.join(bin, "ssh-calls");
+    await writeFile(path.join(bin, "ssh"), `#!/bin/sh\necho call >> ${calls}\n`);
+    await chmod(path.join(bin, "ssh"), 0o755);
+    process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
+    const actual = await vi.importActual<typeof import("./ssh.js")>("./ssh.js");
+    const target = await actual.buildSshSpawnTarget({ spec, command: "true", args: [], env: {} });
+    await target.cleanup();
+    await expect(stat(calls)).rejects.toThrow();
   });
 
   it("reports a failed remote stop and still signals the local ssh client", async () => {
@@ -144,7 +223,6 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
     process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
     const actual = await vi.importActual<typeof import("./ssh.js")>("./ssh.js");
     const target = await actual.buildSshSpawnTarget({ spec, command: "true", args: [], env: {} });
-    await target.cleanup();
     await expect(target.remoteStop("SIGTERM", 1_000)).resolves.toBe(false);
 
     const local = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
@@ -154,6 +232,7 @@ describe.skipIf(process.platform === "win32")("SSH remote process-group stop", (
       { signal: "SIGTERM" },
     );
     expect(await exited).toBe("SIGTERM");
+    await target.cleanup();
   });
 
   it("signals the remote target when terminal-result cleanup stops an SSH run", async () => {
