@@ -402,61 +402,68 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(document.activeElement).toBe(menuButton);
   });
 
-  it("keeps Layout health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation", async () => {
-    vi.useFakeTimers();
-    try {
-      mockHealthGet.mockResolvedValue({
-        status: "ok",
-        deploymentMode: "authenticated",
-        devServer: { enabled: false },
-      });
-      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
-      root = createRoot(container);
-
-      const renderLayout = () => {
-        flushSync(() => {
-          root!.render(
-            <QueryClientProvider client={queryClient}>
-              <MemoryRouter initialEntries={["/PAP/agents/codexcoder/overview"]}>
-                <Routes>
-                  <Route path="/:companyPrefix" element={<Layout />}>
-                    <Route path="agents/:agentId/:tab" element={<div>Agent Page</div>} />
-                  </Route>
-                </Routes>
-              </MemoryRouter>
-            </QueryClientProvider>,
-          );
+  it.each([
+    ["Layout", Layout, "/PAP/agents/codexcoder/overview", "agents/:agentId/:tab"],
+    ["ProductionLayout", ProductionLayout, "/PAP/tasks", "tasks"],
+  ] as const)(
+    "keeps %s health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation",
+    async (_label, LayoutComponent, initialPath, childPath) => {
+      vi.useFakeTimers();
+      try {
+        mockHealthGet.mockReset();
+        mockHealthGet.mockResolvedValue({
+          status: "ok",
+          deploymentMode: "authenticated",
+          devServer: { enabled: false },
         });
-      };
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+        root = createRoot(container);
 
-      renderLayout();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(mockHealthGet).toHaveBeenCalledTimes(1);
+        const renderLayout = () => {
+          flushSync(() => {
+            root!.render(
+              <QueryClientProvider client={queryClient}>
+                <MemoryRouter initialEntries={[initialPath]}>
+                  <Routes>
+                    <Route path="/:companyPrefix" element={<LayoutComponent />}>
+                      <Route path={childPath} element={<div>Child Page</div>} />
+                    </Route>
+                  </Routes>
+                </MemoryRouter>
+              </QueryClientProvider>,
+            );
+          });
+        };
 
-      // Remount after 45s (past global 30s staleTime, within 5m health staleTime) -> 0 refetch.
-      flushSync(() => root!.unmount());
-      await vi.advanceTimersByTimeAsync(45_000);
-      root = createRoot(container);
-      renderLayout();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(mockHealthGet).toHaveBeenCalledTimes(1);
+        renderLayout();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockHealthGet).toHaveBeenCalledTimes(1);
 
-      // Explicit invalidation still refreshes immediately.
-      mockHealthGet.mockResolvedValue({
-        status: "ok",
-        deploymentMode: "local_trusted",
-        devServer: { enabled: true },
-      });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.health });
-      expect(mockHealthGet).toHaveBeenCalledTimes(2);
+        // Remount after 45s (past global 30s staleTime, within 5m health staleTime) -> 0 refetch.
+        flushSync(() => root!.unmount());
+        await vi.advanceTimersByTimeAsync(45_000);
+        root = createRoot(container);
+        renderLayout();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockHealthGet).toHaveBeenCalledTimes(1);
 
-      // When devServer.enabled becomes true, 2s polling remains active.
-      await vi.advanceTimersByTimeAsync(2_100);
-      expect(mockHealthGet).toHaveBeenCalledTimes(3);
+        // Explicit invalidation still refreshes immediately.
+        mockHealthGet.mockResolvedValue({
+          status: "ok",
+          deploymentMode: "local_trusted",
+          devServer: { enabled: true },
+        });
+        await queryClient.invalidateQueries({ queryKey: queryKeys.health });
+        expect(mockHealthGet).toHaveBeenCalledTimes(2);
 
-      queryClient.clear();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        // When devServer.enabled becomes true, 2s polling remains active.
+        await vi.advanceTimersByTimeAsync(2_100);
+        expect(mockHealthGet).toHaveBeenCalledTimes(3);
+
+        queryClient.clear();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });

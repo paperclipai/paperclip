@@ -229,6 +229,11 @@ export function Layout() {
   const { data: health } = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
+    staleTime: (query) => {
+      const data = query.state.data as
+        { devServer?: { enabled?: boolean } } | undefined;
+      return data?.devServer?.enabled ? 0 : 5 * 60_000;
+    },
     refetchInterval: (query) => {
       const data = query.state.data as
         { devServer?: { enabled?: boolean } } | undefined;
