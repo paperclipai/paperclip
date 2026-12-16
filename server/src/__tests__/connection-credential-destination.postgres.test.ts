@@ -413,6 +413,7 @@ const CASES: Case[] = [
     const keyless = await seed(CASES[4]!);
     const addressless = await seed(CASES[6]!);
     const movedLater = await seed(CASES[6]!);
+    const uncataloged = await seed({ ...CASES[6]!, slug: "app-no-longer-in-catalog" });
     const save = (id: string, values: Partial<typeof toolConnections.$inferInsert>) => db.update(toolConnections).set(values).where(eq(toolConnections.id, id));
     await save(sentry.connection.id, { config: { ...sentry.config, url: OTHER }, healthStatus: "ok" });
     await save(keyless.connection.id, { config: { ...keyless.config, url: OTHER }, credentialRefs: [], credentialSecretRefs: [], healthStatus: "ok" });
@@ -420,10 +421,11 @@ const CASES: Case[] = [
     await save(addressless.connection.id, { config: {}, healthStatus: "ok" });
     await save(custom.connection.id, { healthStatus: "ok" });
     await save(movedLater.connection.id, { healthStatus: "ok" });
+    await save(uncataloged.connection.id, { healthStatus: "ok" });
 
     const first = await recordExistingCredentialDestinations(db);
     expect(first).toEqual({
-      recorded: 2, alreadyRecorded: 0, skipped: 3, needAttention: 1,
+      recorded: 3, alreadyRecorded: 0, skipped: 3, needAttention: 1,
       skippedByReason: {
         address_differs_from_catalog: { sentry: 1 },
         address_differs_without_credential: { linear: 1 },
@@ -433,11 +435,13 @@ const CASES: Case[] = [
     expect(await row(sentry.connection.id)).toMatchObject({
       healthStatus: "error", healthMessage: expect.stringContaining("Add the app again"), credentialDestinations: null, enabled: true,
     });
-    for (const { connection } of [custom, keyless, addressless]) expect((await row(connection.id)).healthStatus).toBe("ok");
 
     await save(movedLater.connection.id, { config: { ...movedLater.config, url: OTHER } });
     const updatedAt = (await row(sentry.connection.id)).updatedAt;
-    expect(await recordExistingCredentialDestinations(db)).toMatchObject({ recorded: 0, alreadyRecorded: 2, skipped: 3, needAttention: 2 });
+    expect(await recordExistingCredentialDestinations(db)).toMatchObject({ recorded: 0, alreadyRecorded: 3, skipped: 3, needAttention: 2 });
+    for (const { connection } of [custom, keyless, addressless, uncataloged]) expect((await row(connection.id)).healthStatus).toBe("ok");
+    await assertCredentialDestination(db, await row(addressless.connection.id));
+    await assertCredentialDestination(db, await row(uncataloged.connection.id));
     expect((await row(movedLater.connection.id)).healthStatus).toBe("error");
     expect((await row(sentry.connection.id)).updatedAt).toEqual(updatedAt);
 
