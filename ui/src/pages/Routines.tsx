@@ -206,8 +206,8 @@ export function Routines() {
   }, [setBreadcrumbs]);
 
   const routinesQuery = useQuery({
-    queryKey: queryKeys.routines.list(selectedCompanyId!),
-    queryFn: () => routinesApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
   });
   const { data: routines, isLoading } = routinesQuery;

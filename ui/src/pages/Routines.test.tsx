@@ -330,4 +330,21 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
     const storedAfterExpand = JSON.parse(localStorage.getItem(routineViewStorageKey("company-1", "user-1")) ?? "{}");
     expect(storedAfterExpand.folderRailCollapsed).toBe(false);
   });
+
+  it("requests view=list and preserves prefix invalidation on queryKeys.routines.list(companyId)", async () => {
+    await renderPage();
+
+    expect(routinesApi.list).toHaveBeenCalledTimes(1);
+    expect(routinesApi.list).toHaveBeenCalledWith("company-1", { view: "list" });
+
+    // Prefix invalidation against queryKeys.routines.list("company-1") refreshes the view=list query
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.routines.list("company-1") });
+    });
+
+    await vi.waitFor(() => {
+      expect(routinesApi.list).toHaveBeenCalledTimes(2);
+    });
+    expect(routinesApi.list).toHaveBeenLastCalledWith("company-1", { view: "list" });
+  });
 });

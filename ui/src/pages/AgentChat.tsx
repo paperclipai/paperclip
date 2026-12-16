@@ -54,17 +54,19 @@ export function AgentChat() {
     agentRef: string;
     promise: Promise<Issue | null>;
   } | null>(null);
+  const consumedByRefUpdatedAt = useRef<number | null>(null);
   const readyAtStartRef = useRef(false);
   readyAtStartRef.current = Boolean(agent && session.isFetched);
   useEffect(() => {
+    consumedByRefUpdatedAt.current = null;
     if (!enabled || !selectedCompanyId || !agentRef || readyAtStartRef.current) return;
     let cancelled = false;
     const byRefKey = queryKeys.agentChats.byRef(selectedCompanyId, agentRef);
     const promise = client.fetchQuery({
       queryKey: byRefKey,
       queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
-      staleTime: 0,
-      gcTime: 0,
+      staleTime: 30_000,
+      gcTime: 60_000,
     });
     inFlightByRef.current = { companyId: selectedCompanyId, agentRef, promise };
     void promise
@@ -83,8 +85,17 @@ export function AgentChat() {
             prefetched.conversationUserId ?? null,
             prefetched.conversationAgentId,
           );
-          if (client.getQueryState(detailKey)?.data === undefined) {
+          const existingDetail = client.getQueryState(detailKey);
+          if (
+            !existingDetail ||
+            existingDetail.data === undefined ||
+            existingDetail.isInvalidated
+          ) {
             client.setQueryData<Issue | null>(detailKey, prefetched);
+            const byRefUpdatedAt = client.getQueryState(byRefKey)?.dataUpdatedAt;
+            if (byRefUpdatedAt) {
+              consumedByRefUpdatedAt.current = byRefUpdatedAt;
+            }
           }
         }
       })
@@ -117,10 +128,45 @@ export function AgentChat() {
               resolved.conversationAgentId === agent!.id &&
               (resolved.conversationUserId ?? null) === userId)
           ) {
+            const byRefUpdatedAt = client.getQueryState(
+              queryKeys.agentChats.byRef(selectedCompanyId, pending.agentRef),
+            )?.dataUpdatedAt;
+            if (byRefUpdatedAt) {
+              consumedByRefUpdatedAt.current = byRefUpdatedAt;
+            }
             return resolved;
           }
         } catch {
           // Fall through to canonical detail read on error.
+        }
+      }
+      if (
+        selectedCompanyId &&
+        agentRef &&
+        (agent!.id === agentRef || agentRouteRef(agent!) === agentRef)
+      ) {
+        const byRefState = client.getQueryState<Issue | null>(
+          queryKeys.agentChats.byRef(selectedCompanyId, agentRef),
+        );
+        if (
+          byRefState &&
+          byRefState.status === "success" &&
+          !byRefState.isInvalidated &&
+          byRefState.dataUpdatedAt > 0 &&
+          Date.now() - byRefState.dataUpdatedAt < 30_000 &&
+          consumedByRefUpdatedAt.current !== byRefState.dataUpdatedAt
+        ) {
+          const cached = byRefState.data;
+          if (
+            cached === null ||
+            (cached !== undefined &&
+              cached.companyId === selectedCompanyId &&
+              cached.conversationAgentId === agent!.id &&
+              (cached.conversationUserId ?? null) === userId)
+          ) {
+            consumedByRefUpdatedAt.current = byRefState.dataUpdatedAt;
+            return cached;
+          }
         }
       }
       return agentChatsApi.get(selectedCompanyId!, agent!.id);

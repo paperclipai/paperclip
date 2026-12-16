@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useMemo } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useQueryView } from "../components/QueryView";
 import type {
   ExternalObjectMention,
@@ -14,6 +14,64 @@ import type { ExternalObjectPillData } from "../components/ExternalObjectPill";
 import { instanceSettingsApi } from "../api/instanceSettings";
 
 export const EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE = 500;
+const EXTERNAL_OBJECT_SUMMARY_STALE_MS = 60_000;
+
+interface CachedExternalObjectSummaryEntry {
+  summary: ExternalObjectSummary | null;
+  fetchedAt: number;
+}
+
+interface CompanyExternalObjectSummaryCache {
+  entries: Map<string, CachedExternalObjectSummaryEntry>;
+  inFlight: Map<string, Promise<ExternalObjectSummary | null>>;
+}
+
+interface QueryClientExternalObjectSummaryCache {
+  byCompany: Map<string, CompanyExternalObjectSummaryCache>;
+  subscribed: boolean;
+}
+
+const externalObjectSummaryCacheByClient = new WeakMap<
+  QueryClient,
+  QueryClientExternalObjectSummaryCache
+>();
+
+function getCompanySummaryCache(
+  queryClient: QueryClient,
+  companyId: string,
+): CompanyExternalObjectSummaryCache {
+  let clientCache = externalObjectSummaryCacheByClient.get(queryClient);
+  if (!clientCache) {
+    clientCache = { byCompany: new Map(), subscribed: false };
+    externalObjectSummaryCacheByClient.set(queryClient, clientCache);
+  }
+  if (!clientCache.subscribed) {
+    clientCache.subscribed = true;
+    const cacheRef = clientCache;
+    queryClient.getQueryCache().subscribe((event) => {
+      const key = event.query.queryKey;
+      if (key[0] !== "external-objects" || key[1] !== "issue-summaries") return;
+      const targetCompanyId = key[2];
+      if (typeof targetCompanyId !== "string") return;
+      if (event.type === "updated" && event.action.type === "invalidate") {
+        cacheRef.byCompany.delete(targetCompanyId);
+      } else if (
+        event.type === "removed" &&
+        queryClient.getQueryCache().findAll({
+          queryKey: ["external-objects", "issue-summaries", targetCompanyId],
+        }).length === 0
+      ) {
+        cacheRef.byCompany.delete(targetCompanyId);
+      }
+    });
+  }
+  let companyCache = clientCache.byCompany.get(companyId);
+  if (!companyCache) {
+    companyCache = { entries: new Map(), inFlight: new Map() };
+    clientCache.byCompany.set(companyId, companyCache);
+  }
+  return companyCache;
+}
 
 export async function fetchIssueExternalObjectSummariesInBatches(
   companyId: string,
@@ -25,6 +83,71 @@ export async function fetchIssueExternalObjectSummariesInBatches(
     const response = await externalObjectsApi.getIssueSummaries(companyId, batch);
     Object.assign(summaries, response.summaries);
   }
+  return { summaries };
+}
+
+export async function fetchIssueExternalObjectSummariesWithCache(
+  queryClient: QueryClient,
+  companyId: string,
+  issueIds: readonly string[],
+) {
+  const companyCache = getCompanySummaryCache(queryClient, companyId);
+  const now = Date.now();
+  const summaries: Record<string, ExternalObjectSummary> = {};
+  const pending: Array<{ issueId: string; promise: Promise<ExternalObjectSummary | null> }> = [];
+  const missingIds: string[] = [];
+
+  for (const issueId of issueIds) {
+    const cached = companyCache.entries.get(issueId);
+    if (cached && now - cached.fetchedAt < EXTERNAL_OBJECT_SUMMARY_STALE_MS) {
+      if (cached.summary !== null) {
+        summaries[issueId] = cached.summary;
+      }
+      continue;
+    }
+    const existingInFlight = companyCache.inFlight.get(issueId);
+    if (existingInFlight) {
+      pending.push({ issueId, promise: existingInFlight });
+      continue;
+    }
+    missingIds.push(issueId);
+  }
+
+  if (missingIds.length > 0) {
+    const batchPromise = fetchIssueExternalObjectSummariesInBatches(companyId, missingIds);
+    const itemPromises = new Map<string, Promise<ExternalObjectSummary | null>>();
+    for (const issueId of missingIds) {
+      const itemPromise = batchPromise.then((response) => {
+        const summary = response.summaries[issueId] ?? null;
+        companyCache.entries.set(issueId, { summary, fetchedAt: Date.now() });
+        return summary;
+      });
+      itemPromises.set(issueId, itemPromise);
+      companyCache.inFlight.set(issueId, itemPromise);
+      pending.push({ issueId, promise: itemPromise });
+    }
+    void batchPromise
+      .finally(() => {
+        for (const issueId of missingIds) {
+          if (companyCache.inFlight.get(issueId) === itemPromises.get(issueId)) {
+            companyCache.inFlight.delete(issueId);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  if (pending.length > 0) {
+    const resolved = await Promise.all(
+      pending.map(async ({ issueId, promise }) => ({ issueId, summary: await promise })),
+    );
+    for (const { issueId, summary } of resolved) {
+      if (summary !== null) {
+        summaries[issueId] = summary;
+      }
+    }
+  }
+
   return { summaries };
 }
 
@@ -214,6 +337,7 @@ export function useIssueExternalObjectSummaries(
   error: Error | null;
   refetch: () => void;
 } {
+  const queryClient = useQueryClient();
   const externalObjectsFeature = useExternalObjectsFeature();
   const normalizedIssueIds = useMemo(
     () => [...new Set(issueIds.filter((issueId) => issueId.length > 0))].sort(),
@@ -222,22 +346,38 @@ export function useIssueExternalObjectSummaries(
   const enabled = externalObjectsFeature.isEnabled && Boolean(companyId) && normalizedIssueIds.length > 0;
   const query = useQuery({
     queryKey: queryKeys.externalObjects.issueSummaries(companyId ?? "__none__", normalizedIssueIds),
-    queryFn: () => fetchIssueExternalObjectSummariesInBatches(companyId!, normalizedIssueIds),
+    queryFn: () => fetchIssueExternalObjectSummariesWithCache(queryClient, companyId!, normalizedIssueIds),
     enabled,
-    staleTime: 60_000,
+    staleTime: EXTERNAL_OBJECT_SUMMARY_STALE_MS,
+    refetchOnWindowFocus: false,
   });
   const view = useQueryView(query);
   const summaries = useMemo(
     () => new Map(Object.entries(query.data?.summaries ?? {})),
     [query.data?.summaries],
   );
+  const refetch = useCallback(() => {
+    if (externalObjectsFeature.view.kind === "error") {
+      externalObjectsFeature.view.retry();
+      return;
+    }
+    if (companyId) {
+      const companyCache = externalObjectSummaryCacheByClient.get(queryClient)?.byCompany.get(companyId);
+      if (companyCache) {
+        for (const issueId of normalizedIssueIds) {
+          companyCache.entries.delete(issueId);
+        }
+      }
+    }
+    view.retry();
+  }, [companyId, externalObjectsFeature.view, normalizedIssueIds, queryClient, view]);
   return {
     summaries,
     isLoading: (!externalObjectsFeature.isLoaded && externalObjectsFeature.view.kind !== "error")
       || (enabled && (query.isLoading || view.kind === "reconnecting")),
     isReady: externalObjectsFeature.isLoaded && (!enabled || query.data !== undefined),
     error: externalObjectsFeature.view.kind === "error" ? externalObjectsFeature.error : view.kind === "error" ? query.error : null,
-    refetch: externalObjectsFeature.view.kind === "error" ? externalObjectsFeature.view.retry : view.retry,
+    refetch,
   };
 }
 

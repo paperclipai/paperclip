@@ -980,4 +980,95 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     mocks.pins = [];
     mocks.pinKeys = new Set();
   });
+
+  it("reuses resolved byRef GET /chats/:agentRef when it settles before agents + session and preserves detail invalidation parity", async () => {
+    const chatIssue = {
+      id: CHAT_ID,
+      identifier: "ACME-99",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+    } as Issue;
+
+    let resolveAgents!: (value: Agent[]) => void;
+    mocks.listAgents.mockImplementation(
+      () => new Promise<Agent[]>((resolve) => { resolveAgents = resolve; }),
+    );
+    mocks.getChat.mockResolvedValue(chatIssue);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Let speculative byRef resolve while agents list is still pending
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+
+    // Now settle agents list so chat query enables
+    await act(async () => {
+      resolveAgents([AGENT]);
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+
+    // Explicit invalidation of the canonical detail key must still refetch fresh data
+    const updatedChat = { ...chatIssue, title: "Updated" } as Issue;
+    mocks.getChat.mockResolvedValueOnce(updatedChat);
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
+      });
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(2);
+    expect(mocks.getChat).toHaveBeenLastCalledWith(COMPANY_ID, AGENT.id);
+  });
+
+  it("reuses a resolved null byRef draft response when it settles before agents + session", async () => {
+    let resolveAgents!: (value: Agent[]) => void;
+    mocks.listAgents.mockImplementation(
+      () => new Promise<Agent[]>((resolve) => { resolveAgents = resolve; }),
+    );
+    mocks.getChat.mockResolvedValue(null);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveAgents([AGENT]);
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe("draft");
+  });
 });

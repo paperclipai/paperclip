@@ -21,12 +21,18 @@ export function useAgentChatNavigation() {
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId!), queryFn: () => agentsApi.list(companyId!),
+    queryKey: queryKeys.agents.list(companyId!),
+    queryFn: () => agentsApi.list(companyId!),
     enabled: enabled && !!companyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const chats = useQuery({
-    queryKey: queryKeys.agentChats.list(companyId, userId), queryFn: () => agentChatsApi.list(companyId!),
+    queryKey: queryKeys.agentChats.list(companyId, userId),
+    queryFn: () => agentChatsApi.list(companyId!),
     enabled: enabled && !!companyId && session.isSuccess,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }

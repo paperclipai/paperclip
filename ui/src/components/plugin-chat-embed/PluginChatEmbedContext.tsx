@@ -402,6 +402,8 @@ export function PluginChatEmbedProvider({
     queryKey: queryKeys.environments.list(companyId ?? "pending"),
     queryFn: () => environmentsApi.list(companyId!),
     enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const environmentsData =
     queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;
