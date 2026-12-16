@@ -140,6 +140,7 @@ Code state moves between runs through the local execution-workspace cwd alone â€
 - Each run's prepare step bundles the local worktree to the run's remote dir over ssh, with no `git remote` configured.
 - Other project repositories under `.paperclip-repositories/` make the same round trip. Each one is bundled and restored as its own Git checkout.
 - The adapter's restore step at the end of the run writes any new remote commits back into the local worktree directly.
+- If restored files contain a Git repository, its ordinary settings come back: remotes, branches, user name and email, Git LFS, and common `core` settings. Paperclip leaves out hooks and settings that it does not recognize, and names them in the run log. An existing local version of such a file stays as it is. All other files are restored.
 - Adapters must never `git push` from runtime code, and must never assume a remote exists.
 - A failed restore is a run-level error and records `workspace_finalize=failed` on the execution workspace, which gates dependent issue wakes until the next successful finalize.
 

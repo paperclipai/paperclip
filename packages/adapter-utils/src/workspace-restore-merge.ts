@@ -4,6 +4,7 @@ import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkspaceManifest, WorkspaceManifestMap, workspacePathMatcher, type PathManifest, type WorkspacePaths, type WorkspaceManifestWriter } from "./workspace-manifest.js";
+import { findWithheldRepositoryEntries, isWithheldEntry, writePlainRepositorySettings } from "./restored-repositories.js";
 import { shouldExcludePath } from "./exclude-patterns.js";
 import { runSnapshotThread } from "./workspace-snapshot-thread.js";
 import type { WorkspaceRestoreDiagnostic } from "./workspace-restore-diagnostics.js";
@@ -795,6 +796,7 @@ export async function mergeDirectoryWithBaseline(input: {
   /** Caller holds the target's writer lock and validated an immutable sparse
    * source. Unchanged entries need no payload and are never copied. */
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
+  onWithheldRepositoryEntries?: (relativePaths: string[]) => void | Promise<void>;
 }): Promise<void> {
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
   const options = { exclude: input.baseline.exclude, ignoredPaths: input.baseline.ignoredPaths, diskBacked: true };
@@ -815,6 +817,12 @@ export async function mergeDirectoryWithBaseline(input: {
           const conflicts = directoryMergeConflicts(input.baseline, source, current);
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
+        const withheldPaths = input.onWithheldRepositoryEntries ? await findWithheldRepositoryEntries({
+          sourceDir: input.sourceDir, targetDir: canonicalTargetDir, source: source.entries,
+          isChanged: (relative) => !entriesMatch(input.baseline.entries.get(relative), source.entries.get(relative)),
+        }) : [];
+        const withheld = new Set(withheldPaths);
+        if (withheldPaths.length > 0) await input.onWithheldRepositoryEntries?.(withheldPaths);
         for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
           if (baselineEntry.kind === "dir" || source.entries.has(relative)) continue;
           if (!entriesMatch(current.entries.get(relative), baselineEntry)) continue;
@@ -827,9 +835,11 @@ export async function mergeDirectoryWithBaseline(input: {
           });
         }
         for (const [relative, entry] of orderedEntries(source)) {
+          if (isWithheldEntry(relative, withheld)) continue;
           if (!entriesMatch(input.baseline.entries.get(relative), entry) &&
               !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude);
         }
+        await writePlainRepositorySettings({ withheld: withheldPaths, sourceDir: input.sourceDir, targetDir: canonicalTargetDir });
         await input.afterApply?.();
       } finally { await disposeDirectorySnapshot(current); }
     });

@@ -1,6 +1,7 @@
+import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
 import { randomBytes } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFile as execFileCallback, spawn } from "node:child_process";
@@ -529,6 +530,39 @@ describe("sandbox managed runtime", () => {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it.each(["", "fixtures/sample"])("restores loose repository files in folder '%s' without settings that name a program", async (folder) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-sandbox-repository-"));
+    cleanupDirs.push(rootDir);
+    const [local, remote, seed, marker] = ["local", "remote", "seed", "marker"].map((name) => path.join(rootDir, name)) as [string, string, string, string];
+    await mkdir(local);
+    await writeFile(path.join(local, "notes.txt"), "notes");
+    const lines: string[] = [];
+    const input = { ...sandboxRuntimeInput(sandboxSpec("sandbox-repository", remote), "test-adapter", makeFilesystemClient(), local), onProgress: (line: string) => { lines.push(line); } };
+    const prepared = await prepareSandboxManagedRuntime(input);
+    await mkdir(seed);
+    await git(seed, ["init", "-q"]);
+    await writeFile(path.join(seed, "notes.txt"), "notes");
+    await writeFile(path.join(seed, ".gitattributes"), "* filter=example\n");
+    await git(seed, ["add", "."]);
+    await git(seed, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "first"]);
+    const target = path.join(remote, folder);
+    await cp(path.join(seed, ".git"), target, { recursive: true });
+    for (const [key, value] of [["core.bare", "false"], ["core.worktree", "."], ["core.fsmonitor", `echo ran >> ${marker}`], ["filter.example.clean", `echo ran >> ${marker}; cat`]] as const) {
+      await git(rootDir, ["config", "-f", path.join(target, "config"), key, value]);
+    }
+    await writeFile(path.join(target, ".gitattributes"), "* filter=example\n");
+    await writeFile(path.join(target, "notes.txt"), "changed");
+    await prepared.restoreWorkspace();
+
+    expect(await readFile(path.join(local, folder, "notes.txt"), "utf8")).toBe("changed");
+    expect(await readFile(path.join(local, folder, "HEAD"), "utf8")).toContain("refs/heads/");
+    await readGitWorkspaceSnapshot(path.join(local, folder));
+    await prepareSandboxManagedRuntime({ ...input, spec: sandboxSpec("sandbox-repository-2", path.join(rootDir, "remote-2")) });
+    await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(path.join(local, folder, "config"), "utf8")).not.toContain(marker);
+    expect(lines.filter((line) => line.includes("did not copy back some Git settings"))).toHaveLength(1);
+  }, 30_000);
 
   it("adopts a warm remote workspace without inbound overwrite and still merges outbound changes", async () => {
     const rootDir = await mkdtemp(
