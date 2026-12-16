@@ -39,6 +39,7 @@ import { attentionService } from "../services/attention.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { decisionHistoryService } from "../services/decision-history.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
+import { listFailedRunsWithNewerRun } from "../services/attention-source-eligibility.js";
 import { scheduledProviderWaits } from "../services/attention-provider-limits.js";
 import { agentService } from "../services/agents.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
@@ -451,6 +452,171 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
     expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id).sort())
       .toEqual([...keptIds].sort());
   }, 180_000);
+
+  it("deduplicates keyed newer-run probes per (agentId, issueId) and matches legacy EXISTS parity", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ATD");
+    const issueA = await insertIssue({ companyId, identifier: "ATD-1", title: "Multi-failure issue", status: "in_progress" });
+    const issueB = await insertIssue({ companyId, identifier: "ATD-2", title: "Task-id issue", status: "in_progress" });
+    const issueC = await insertIssue({ companyId, identifier: "ATD-3", title: "Self-superseded chain", status: "in_progress" });
+    const otherIssue = await insertIssue({ companyId, identifier: "ATD-4", title: "Other issue", status: "in_progress" });
+
+    const baseAt = new Date("2026-07-09T12:00:00.000Z");
+    const run = (id: string, agentId: string, status: string, contextSnapshot: Record<string, unknown>, at: Date) => ({
+      id, companyId, agentId, invocationSource: "automation", status, contextSnapshot,
+      createdAt: at, updatedAt: at, finishedAt: at,
+    });
+
+    // 1,100 historical failed runs on (workerId, issueA) — exceeds FAILED_RUN_PROBE_BATCH_SIZE (1000)
+    // so an un-deduplicated implementation must issue >= 2 SQL queries.
+    const repeatedFailureProbes: Array<{ id: string; agentId: string; issueId: string | null; createdAt: Date }> = [];
+    const repeatedRows = Array.from({ length: 1_100 }, (_, index) => {
+      const id = randomUUID();
+      const at = new Date(baseAt.getTime() + index * 10);
+      repeatedFailureProbes.push({ id, agentId: workerId, issueId: issueA, createdAt: at });
+      return run(id, workerId, "failed", { issueId: issueA }, at);
+    });
+    const afterAllRepeatedAt = new Date(baseAt.getTime() + 1_100 * 10 + 1_000);
+
+    // Chain on (workerId, issueC): older fails at +0ms, middle fails at +1000ms, newest fails at +2000ms.
+    // No later run after newest -> older & middle are superseded by newest, newest is kept.
+    const chainOldId = randomUUID();
+    const chainMidId = randomUUID();
+    const chainNewId = randomUUID();
+    const chainOldAt = new Date("2026-07-09T13:00:00.000Z");
+    const chainMidAt = new Date("2026-07-09T13:00:01.000Z");
+    const chainNewAt = new Date("2026-07-09T13:00:02.000Z");
+
+    // Same-millisecond tie on (reviewerId, issueC): +400us failed vs +600us succeeded -> NOT newer.
+    const tieFailedId = randomUUID();
+    const tieLaterUsId = randomUUID();
+    const tieAt = new Date("2026-07-09T13:05:00.000Z");
+
+    // Exact +1ms later run on (reviewerId, issueB) via taskId when issueId is JSON null -> IS newer.
+    const plus1msFailedId = randomUUID();
+    const plus1msLaterId = randomUUID();
+    const plus1msAt = new Date("2026-07-09T13:06:00.000Z");
+
+    // Empty-string issueId with matching taskId and mismatched issueId with matching taskId -> NOT newer.
+    const emptyGuardFailedId = randomUUID();
+    const emptyGuardAt = new Date("2026-07-09T13:07:00.000Z");
+    const emptyGuardLaterAt = new Date("2026-07-09T13:08:00.000Z");
+
+    for (let start = 0; start < repeatedRows.length; start += 500) {
+      await db.insert(heartbeatRuns).values(repeatedRows.slice(start, start + 500));
+    }
+    await db.insert(heartbeatRuns).values([
+      run(randomUUID(), workerId, "succeeded", { issueId: issueA }, afterAllRepeatedAt),
+      run(chainOldId, workerId, "failed", { issueId: issueC }, chainOldAt),
+      run(chainMidId, workerId, "failed", { issueId: issueC }, chainMidAt),
+      run(chainNewId, workerId, "failed", { issueId: issueC }, chainNewAt),
+      run(tieFailedId, reviewerId, "failed", { issueId: issueC }, tieAt),
+      run(tieLaterUsId, reviewerId, "succeeded", { issueId: issueC }, tieAt),
+      run(plus1msFailedId, reviewerId, "failed", { taskId: issueB }, plus1msAt),
+      run(plus1msLaterId, reviewerId, "succeeded", { issueId: null, taskId: issueB }, new Date(plus1msAt.getTime() + 1)),
+      run(emptyGuardFailedId, workerId, "failed", { taskId: issueB }, emptyGuardAt),
+      run(randomUUID(), workerId, "succeeded", { issueId: "", taskId: issueB }, emptyGuardLaterAt),
+      run(randomUUID(), workerId, "succeeded", { issueId: otherIssue, taskId: issueB }, emptyGuardLaterAt),
+      // Unkeyed probe in the same call to ensure keyed + unkeyed coexist cleanly.
+      run(randomUUID(), reviewerId, "failed", {}, emptyGuardAt),
+    ]);
+    await db.execute(sql`update heartbeat_runs set created_at = created_at + interval '400 microseconds'
+      where id = ${tieFailedId}::uuid`);
+    await db.execute(sql`update heartbeat_runs set created_at = created_at + interval '600 microseconds'
+      where id = ${tieLaterUsId}::uuid`);
+    await db.execute(sql`ANALYZE heartbeat_runs`);
+
+    const probes = [
+      ...repeatedFailureProbes,
+      { id: chainOldId, agentId: workerId, issueId: issueC, createdAt: chainOldAt },
+      { id: chainMidId, agentId: workerId, issueId: issueC, createdAt: chainMidAt },
+      { id: chainNewId, agentId: workerId, issueId: issueC, createdAt: chainNewAt },
+      { id: tieFailedId, agentId: reviewerId, issueId: issueC, createdAt: tieAt },
+      { id: plus1msFailedId, agentId: reviewerId, issueId: issueB, createdAt: plus1msAt },
+      { id: emptyGuardFailedId, agentId: workerId, issueId: issueB, createdAt: emptyGuardAt },
+    ];
+
+    // Capture SQL executions during `listFailedRunsWithNewerRun`.
+    const events: Array<Record<string, unknown>> = [];
+    const now = Date.now();
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, (event) => events.push(event));
+    installDatabaseResponseCapture(db, { heartbeatRuns }, capture);
+    let actual!: Set<string>;
+    try {
+      actual = await listFailedRunsWithNewerRun(db, companyId, probes);
+    } finally {
+      capture.flush();
+    }
+
+    // Reference legacy EXISTS semantics (must match 100%).
+    const expected = new Set<string>([
+      ...repeatedFailureProbes.map((p) => p.id),
+      chainOldId,
+      chainMidId,
+      plus1msFailedId,
+    ]);
+    expect([...actual].sort()).toEqual([...expected].sort());
+    expect(actual.has(chainNewId)).toBe(false);
+    expect(actual.has(tieFailedId)).toBe(false);
+    expect(actual.has(emptyGuardFailedId)).toBe(false);
+
+    // 1,106 keyed probes collapse to 5 unique (agentId, issueId) pairs -> exactly 1 execute call.
+    const executeCalls = events
+      .filter((event) => event.event === "paperclip.test_db_response_capture.entry.v1"
+        && event.table === "heartbeat_runs" && event.operation === "execute")
+      .reduce((sum, event) => sum + Number(event.calls), 0);
+    expect(executeCalls).toBe(1);
+  });
+
+  it("avoids context_snapshot detoast on non-compact exhausted-run reads when issue_id or native_issue_id is bound", async () => {
+    const { companyId, workerId } = await seedCompany("DET");
+    const boundIssueId = await insertIssue({ companyId, identifier: "DET-1", title: "Bound issue", status: "in_progress" });
+    const nativeBoundIssueId = await insertIssue({ companyId, identifier: "DET-2", title: "Native bound issue", status: "in_progress" });
+    const legacyTaskId = await insertIssue({ companyId, identifier: "DET-3", title: "Legacy task", status: "in_progress" });
+    const at = new Date("2026-07-09T12:00:00.000Z");
+
+    const boundRunId = randomUUID();
+    const nativeRunId = randomUUID();
+    const legacyRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: boundRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: boundIssueId,
+        status: "failed", contextSnapshot: { issueId: boundIssueId, prompt: "p".repeat(16_000) },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: nativeRunId, companyId, agentId: workerId, nativeIssueId: nativeBoundIssueId,
+        status: "failed", contextSnapshot: { taskId: nativeBoundIssueId, prompt: "q".repeat(16_000) },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+      {
+        id: legacyRunId, companyId, agentId: workerId,
+        status: "failed", contextSnapshot: { taskId: legacyTaskId, prompt: "r".repeat(16_000) },
+        createdAt: at, updatedAt: at, finishedAt: at,
+      },
+    ]);
+    await db.insert(heartbeatRunEvents).values([boundRunId, nativeRunId, legacyRunId].map((runId) => ({
+      companyId, agentId: workerId, runId, seq: 1, eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts",
+    })));
+    // Simulate a legacy pre-backfill run with neither issue_id nor native_issue_id populated.
+    await db.execute(sql`update heartbeat_runs set scope_kind = 'company', issue_id = null where id = ${legacyRunId}::uuid`);
+
+    const feedSql = listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: true,
+      compact: false,
+    }).toSQL();
+    // Non-compact feed reads must short-circuit context_snapshot via issue_id / native_issue_id.
+    expect(feedSql.sql).toMatch(/when "heartbeat_runs"\."issue_id" is not null then jsonb_build_object/i);
+
+    const rows = await listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: true,
+      compact: false,
+    });
+    expect(rows.find((row) => row.id === boundRunId)?.contextSnapshot).toEqual({ issueId: boundIssueId, taskId: null });
+    expect(rows.find((row) => row.id === nativeRunId)?.contextSnapshot).toEqual({ issueId: nativeBoundIssueId, taskId: null });
+    expect(rows.find((row) => row.id === legacyRunId)?.contextSnapshot).toEqual({ issueId: null, taskId: legacyTaskId });
+    expect(rows.every((row) => row.providerRetryAt === null)).toBe(true);
+  });
 
   it("enriches interaction details with project, workspace, plan metadata, and images", async () => {
     const { companyId, workerId } = await seedCompany("ATE");
