@@ -4738,7 +4738,8 @@ export function CompanySkills() {
       let enableFailures = 0;
       for (const agentId of enableTargets) {
         try {
-          await agentsApi.syncSkills(agentId, [{ key: result.skill.key, versionId: null }], "add", selectedCompanyId ?? undefined);
+          const snapshot = await agentsApi.syncSkills(agentId, [{ key: result.skill.key, versionId: null }], "add", selectedCompanyId ?? undefined);
+          queryClient.setQueryData(queryKeys.agents.skills(agentId), snapshot);
           enabledCount += 1;
         } catch {
           enableFailures += 1;
@@ -4747,6 +4748,9 @@ export function CompanySkills() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, result.skill.id) }),
+        ...enableTargets.map((agentId) =>
+          queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(agentId) }),
+        ),
       ]);
       setInstallDialogState((current) => ({ ...current, open: false, error: null }));
       pushToast({
@@ -5047,8 +5051,10 @@ export function CompanySkills() {
     mutationFn: async (input: { agentId: string; desiredSkills: Array<string | AgentDesiredSkillEntry> }) => {
       return agentsApi.syncSkills(input.agentId, input.desiredSkills, "replace", selectedCompanyId ?? undefined);
     },
-    onSuccess: async () => {
+    onSuccess: async (snapshot, input) => {
+      queryClient.setQueryData(queryKeys.agents.skills(input.agentId), snapshot);
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.skills(input.agentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list(selectedCompanyId!) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.detail(selectedCompanyId!, selectedSkillId ?? "") }),
         queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.versions(selectedCompanyId!, selectedSkillId ?? "") }),

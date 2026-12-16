@@ -21,19 +21,7 @@ import {
 import { normalizeKey } from "../identifiers.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
 
-const inFlightListProfilesByDb = new WeakMap<
-  object,
-  Map<string, Promise<ToolProfileWithDetails[]>>
->();
-
-function getInFlightListProfilesMap(db: Db) {
-  let map = inFlightListProfilesByDb.get(db);
-  if (!map) {
-    map = new Map();
-    inFlightListProfilesByDb.set(db, map);
-  }
-  return map;
-}
+const inFlightListProfilesByDb = new WeakMap<object, Map<string, Promise<ToolProfileWithDetails[]>>>();
 
 function groupByProfile<T extends { profileId: string }>(rows: T[]) {
   const groups = new Map<string, T[]>();
@@ -463,10 +451,12 @@ export function createToolProfileService(db: Db, now: () => Date) {
       });
     },
 
-    listProfiles: (
-      companyId: string,
-    ): Promise<ToolProfileWithDetails[]> => {
-      const inFlight = getInFlightListProfilesMap(db);
+    listProfiles: (companyId: string): Promise<ToolProfileWithDetails[]> => {
+      let inFlight = inFlightListProfilesByDb.get(db);
+      if (!inFlight) {
+        inFlight = new Map();
+        inFlightListProfilesByDb.set(db, inFlight);
+      }
       const existing = inFlight.get(companyId);
       if (existing) return existing;
       const promise = (async () => {
@@ -477,48 +467,16 @@ export function createToolProfileService(db: Db, now: () => Date) {
           .orderBy(desc(toolProfiles.updatedAt));
         if (profiles.length === 0) return [];
         const profileIds = profiles.map((profile) => profile.id);
-        const [
-          entries,
-          bindings,
-          catalog,
-          companyAgents,
-        ] = await Promise.all([
-          db
-            .select()
-            .from(toolProfileEntries)
-            .where(
-              and(
-                eq(toolProfileEntries.companyId, companyId),
-                inArray(toolProfileEntries.profileId, profileIds),
-              ),
-            )
+        const [entries, bindings, catalog, companyAgents] = await Promise.all([
+          db.select().from(toolProfileEntries)
+            .where(and(eq(toolProfileEntries.companyId, companyId), inArray(toolProfileEntries.profileId, profileIds)))
             .orderBy(asc(toolProfileEntries.createdAt), asc(toolProfileEntries.id)),
-          db
-            .select()
-            .from(toolProfileBindings)
-            .where(
-              and(
-                eq(toolProfileBindings.companyId, companyId),
-                inArray(toolProfileBindings.profileId, profileIds),
-              ),
-            )
-            .orderBy(
-              asc(toolProfileBindings.priority),
-              asc(toolProfileBindings.createdAt),
-            ),
-          db
-            .select(profileCatalogColumns)
-            .from(toolCatalogEntries)
-            .where(
-              and(
-                eq(toolCatalogEntries.companyId, companyId),
-                eq(toolCatalogEntries.status, "active"),
-              ),
-            ),
-          db
-            .select({ id: agents.id })
-            .from(agents)
-            .where(eq(agents.companyId, companyId)),
+          db.select().from(toolProfileBindings)
+            .where(and(eq(toolProfileBindings.companyId, companyId), inArray(toolProfileBindings.profileId, profileIds)))
+            .orderBy(asc(toolProfileBindings.priority), asc(toolProfileBindings.createdAt)),
+          db.select(profileCatalogColumns).from(toolCatalogEntries)
+            .where(and(eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.status, "active"))),
+          db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId)),
         ]);
         const entriesByProfile = groupByProfile(entries);
         const bindingsByProfile = groupByProfile(bindings);
@@ -526,22 +484,18 @@ export function createToolProfileService(db: Db, now: () => Date) {
         const agentIdSet = new Set(agentIds);
         const getCatalogById = createCatalogById(catalog);
         const getCatalogStats = createProfileCatalogStats(catalog);
-        return profiles.map((profile) =>
-          buildProfileDetails({
-            profile,
-            entries: entriesByProfile.get(profile.id) ?? [],
-            bindings: bindingsByProfile.get(profile.id) ?? [],
-            catalog,
-            catalogById: getCatalogById,
-            catalogStats: getCatalogStats,
-            agentIds,
-            agentIdSet,
-          }),
-        );
+        return profiles.map((profile) => buildProfileDetails({
+          profile,
+          entries: entriesByProfile.get(profile.id) ?? [],
+          bindings: bindingsByProfile.get(profile.id) ?? [],
+          catalog,
+          catalogById: getCatalogById,
+          catalogStats: getCatalogStats,
+          agentIds,
+          agentIdSet,
+        }));
       })().finally(() => {
-        if (inFlight.get(companyId) === promise) {
-          inFlight.delete(companyId);
-        }
+        if (inFlight.get(companyId) === promise) inFlight.delete(companyId);
       });
       inFlight.set(companyId, promise);
       return promise;
