@@ -28,6 +28,7 @@ import type {
   AttentionItem,
   AttentionSourceKind,
 } from "@paperclipai/shared";
+import { extractUserMentionIds } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -363,6 +364,9 @@ export function decisionRetentionService(
         isNull(issueComments.deletedAt),
       )).for("update");
       if (!comment) throw notFound("Attention source not found");
+      if (!input.actor.userId || !extractUserMentionIds(comment.body).includes(input.actor.userId)) {
+        throw notFound("Attention source not found");
+      }
       if (!await existingState()) {
         const [visible] = await database.select({ id: issues.id }).from(issues).where(and(
           eq(issues.companyId, input.companyId), eq(issues.id, comment.issueId), attentionIssueCondition(false),

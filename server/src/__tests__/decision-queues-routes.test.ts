@@ -576,4 +576,23 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
       .send({ sourceKind: "mention", sourceId: randomUUID() }).expect(404);
   });
+
+  it("binds mention retention to a mentioned recipient", async () => {
+    const { companyId, issueId } = await seed();
+    const [comment] = await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      body: "hey [@board](user://board-user)",
+    }).returning({ id: issueComments.id });
+
+    await request(app(boardActor(companyId, "board-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}`)
+      .send({ keep: true })
+      .expect(200);
+
+    await request(app(boardActor(companyId, "other-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}`)
+      .send({ keep: true })
+      .expect(404);
+  });
 });
