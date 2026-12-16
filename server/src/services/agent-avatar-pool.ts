@@ -4,8 +4,12 @@ import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 type Job = { request: AgentAvatarRequest; resolve: (png: Buffer) => void; reject: (error: Error) => void };
 
-export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 5 * 60_000;
+export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 15 * 60_000;
 export const DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY = Math.min(4, Math.max(2, os.availableParallelism()));
+
+export interface AgentAvatarPoolOptions {
+  prewarmOnCreate?: boolean;
+}
 
 const bundledWorkerChunk = () => import("./agent-avatar-worker.js");
 
@@ -57,6 +61,7 @@ export function createAgentAvatarPool(
   concurrency = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
   maxQueue = 64,
   idleTimeoutMs = DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+  options?: AgentAvatarPoolOptions,
 ) {
   const queue: Job[] = [];
   let active = 0;
@@ -78,6 +83,23 @@ export function createAgentAvatarPool(
       clearTimeout(timers.get(worker)); timers.delete(worker); workers.delete(worker);
     });
     return worker;
+  }
+  function parkIdle(worker: Worker) {
+    worker.unref(); idle.push(worker);
+    const timer = setTimeout(() => {
+      const index = idle.indexOf(worker);
+      if (index >= 0) idle.splice(index, 1);
+      timers.delete(worker); workers.delete(worker); void worker.terminate();
+    }, Math.max(1, idleTimeoutMs));
+    timer.unref(); timers.set(worker, timer);
+  }
+  function prewarm(): boolean {
+    if (closed || concurrency <= 0 || workers.size > 0) return false;
+    let worker: Worker;
+    try { worker = spawn(); }
+    catch { return false; }
+    parkIdle(worker);
+    return true;
   }
   function drain() {
     while (!closed && active < concurrency && queue.length) {
@@ -103,13 +125,7 @@ export function createAgentAvatarPool(
           job.reject(error ?? new Error("Avatar pool closed"));
         } else {
           job.resolve(Buffer.from(png!));
-          worker.unref(); idle.push(worker);
-          const timer = setTimeout(() => {
-            const index = idle.indexOf(worker);
-            if (index >= 0) idle.splice(index, 1);
-            timers.delete(worker); workers.delete(worker); void worker.terminate();
-          }, Math.max(1, idleTimeoutMs));
-          timer.unref(); timers.set(worker, timer);
+          parkIdle(worker);
         }
         drain();
       }
@@ -117,16 +133,26 @@ export function createAgentAvatarPool(
       try { worker.postMessage(job.request); } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
     }
   }
+  async function close() {
+    closed = true;
+    for (const job of queue.splice(0)) job.reject(new Error("Avatar pool closed"));
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    idle.length = 0;
+    await Promise.all([...workers].map(worker => worker.terminate()));
+  }
+  if (options?.prewarmOnCreate) {
+    prewarm();
+  }
   return {
     render(request: AgentAvatarRequest): Promise<Buffer> {
       if (closed || queue.length >= maxQueue) return Promise.reject(new Error("Avatar renderer is busy"));
       return new Promise((resolve, reject) => { queue.push({ request, resolve, reject }); drain(); });
     },
-    async close() {
-      closed = true;
-      for (const job of queue.splice(0)) job.reject(new Error("Avatar pool closed"));
-      for (const timer of timers.values()) clearTimeout(timer);
-      await Promise.all([...workers].map(worker => worker.terminate()));
-    },
+    prewarm,
+    close,
+    dispose: close,
+    get workerCount() { return workers.size; },
+    get idleCount() { return idle.length; },
   };
 }

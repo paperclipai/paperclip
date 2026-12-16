@@ -419,7 +419,7 @@ describe("on-demand agent avatars", () => {
     expect(offlineDb.execute).not.toHaveBeenCalled();
   });
 
-  it("uses tsx worker bootstrap only for TypeScript sources without an inherited tsx loader and keeps workers warm for 5 minutes", () => {
+  it("uses tsx worker bootstrap only for TypeScript sources without an inherited tsx loader and keeps workers warm for 15 minutes", () => {
     expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: false, execArgv: [] })).toBe(false);
     expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: false, execArgv: ["--import", "tsx"] })).toBe(false);
     expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true, execArgv: [] })).toBe(true);
@@ -429,8 +429,54 @@ describe("on-demand agent avatars", () => {
         execArgv: ["--import", "file:///node_modules/tsx/dist/loader.mjs"],
       }),
     ).toBe(false);
-    expect(DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS).toBe(5 * 60_000);
+    expect(DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS).toBe(15 * 60_000);
   });
+
+  it("prewarms one unref'd idle worker on demand and cleans up deterministically on dispose", async () => {
+    const pool = createAgentAvatarPool(2, 64, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS, { prewarmOnCreate: true });
+    cleanups.push(() => pool.dispose());
+    expect(pool.workerCount).toBe(1);
+    expect(pool.idleCount).toBe(1);
+    // Calling prewarm again while a worker already exists is an idempotent no-op.
+    expect(pool.prewarm()).toBe(false);
+    expect(pool.workerCount).toBe(1);
+
+    const png = await pool.render(request);
+    expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
+    expect(pool.workerCount).toBe(1);
+    expect(pool.idleCount).toBe(1);
+
+    await pool.dispose();
+    expect(pool.workerCount).toBe(0);
+    expect(pool.idleCount).toBe(0);
+    expect(pool.prewarm()).toBe(false);
+
+    // Verify prewarmed worker + idle timer stay unref'd so a Node process exits cleanly without calling dispose().
+    const execFileAsync = promisify(execFile);
+    const dir = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-prewarm-unref-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const poolModuleUrl = new URL("../services/agent-avatar-pool.ts", import.meta.url).href;
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const probePath = path.join(dir, "prewarm-unref-probe.ts");
+    await writeFile(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    await writeFile(
+      probePath,
+      [
+        `import { createAgentAvatarPool, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS } from ${JSON.stringify(poolModuleUrl)};`,
+        "const pool = createAgentAvatarPool(1, 64, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS, { prewarmOnCreate: true });",
+        "process.stdout.write(JSON.stringify({ workerCount: pool.workerCount, idleCount: pool.idleCount }));",
+      ].join("\n"),
+    );
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    const { stdout } = await execFileAsync(process.execPath, ["--import", tsxLoaderUrl, probePath], {
+      cwd: serverRoot,
+      env,
+      timeout: 10_000,
+    });
+    expect(JSON.parse(stdout)).toEqual({ workerCount: 1, idleCount: 1 });
+  }, 20_000);
 
   it("renders PNGs from TypeScript source when Node inherits --import tsx in process.execArgv", async () => {
     const execFileAsync = promisify(execFile);

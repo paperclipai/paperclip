@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import type { AgentAppearance, AgentAvatarSize, AgentAvatarBackground, AgentAvatarView, CharacterState } from "@paperclipai/shared";
 import type { StorageProvider } from "../storage/types.js";
 import { createInviteRateLimiter } from "./invite-rate-limit.js";
-import { createAgentAvatarPool } from "./agent-avatar-pool.js";
+import {
+  createAgentAvatarPool,
+  DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
+  DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+} from "./agent-avatar-pool.js";
 
 export interface AgentAvatarRequest {
   appearance: AgentAppearance;
@@ -22,6 +26,7 @@ export interface AgentAvatarResult {
 
 export interface AgentAvatarServiceOptions {
   maxCacheBytes?: number;
+  prewarmWorker?: boolean;
 }
 
 export const DEFAULT_AGENT_AVATAR_CACHE_BYTES = 32 * 1024 * 1024;
@@ -94,7 +99,17 @@ export function createAgentAvatarService(
   render?: (request: AgentAvatarRequest) => Promise<Buffer>,
   options?: AgentAvatarServiceOptions,
 ) {
-  const pool = render ? undefined : createAgentAvatarPool();
+  const shouldPrewarm =
+    options?.prewarmWorker
+    ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test");
+  const pool = render
+    ? undefined
+    : createAgentAvatarPool(
+        DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
+        64,
+        DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+        { prewarmOnCreate: shouldPrewarm },
+      );
   const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
   const memoryCache = new Map<string, AgentAvatarResult>();
   let cachedBytes = 0;

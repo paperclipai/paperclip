@@ -7,8 +7,9 @@ export const DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_ASSET_CACHE_LOAD_TIMEOUT_MS = 30_000;
 export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS = 16;
 export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
-export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES = 2;
-export const DEFAULT_ASSET_CACHE_MAX_COMPUTE_SOURCE_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES = 4;
+export const DEFAULT_ASSET_CACHE_MAX_COMPUTE_SOURCE_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_ASSET_CACHE_MAX_QUEUED_COMPUTES = 32;
 const MAX_UNCACHEABLE_COMPUTE_KEYS = 4096;
 
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
@@ -19,9 +20,9 @@ const RESIZABLE_RASTER_CONTENT_TYPES = new Set([
   "image/jpg",
   "image/webp",
 ]);
-// Cap decoded raster inputs at 4 MP (2048x2048, <=16 MiB RGBA per flight) so
-// maxInFlightComputes (2) bounds worst-case native sharp decode memory to <=32 MiB.
-export const MAX_RESIZABLE_INPUT_PIXELS = 4_194_304;
+// Cap decoded raster inputs at 8 MP (e.g. 2880x1800 / 3024x1964 Retina screenshots, <=32 MiB RGBA per flight)
+// so maxInFlightComputes (4) bounds worst-case native sharp decode memory to <=128 MiB.
+export const MAX_RESIZABLE_INPUT_PIXELS = 8_388_608;
 
 /**
  * Only server-owned company logo (`<companyId>/assets/companies/...`), agent
@@ -373,6 +374,7 @@ export interface AssetContentCacheOptions {
   maxInFlightBytes?: number;
   maxInFlightComputes?: number;
   maxComputeSourceBytes?: number;
+  maxQueuedComputes?: number;
 }
 
 export interface AssetContentCacheLoadOptions {
@@ -399,6 +401,7 @@ export interface AssetContentCache {
   readonly size: number;
   readonly inFlightSize: number;
   readonly computeInFlightSize: number;
+  readonly computeQueuedSize: number;
 }
 
 type InternalSharedOutcome =
@@ -434,9 +437,23 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     options?.maxInFlightComputes ?? DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES;
   const maxComputeSourceBytes =
     options?.maxComputeSourceBytes ?? DEFAULT_ASSET_CACHE_MAX_COMPUTE_SOURCE_BYTES;
+  const maxQueuedComputes = Math.max(
+    0,
+    options?.maxQueuedComputes ?? DEFAULT_ASSET_CACHE_MAX_QUEUED_COMPUTES,
+  );
   const entries = new Map<string, CachedAssetContent>();
   const inFlight = new Map<string, InFlightLoadEntry>();
   const uncacheableComputeKeys = new Set<string>();
+  const queuedComputeWaiters: Array<{
+    key: string;
+    expectedSourceBytes: number;
+    reservedSourceBytes: number;
+    loader: (signal: AbortSignal) => Promise<ComputedAssetContent>;
+    signal?: AbortSignal;
+    onAbort?: () => void;
+    resolve: (result: ComputedAssetResult) => void;
+    reject: (err: unknown) => void;
+  }> = [];
   let currentTotalBytes = 0;
   let currentInFlightBytes = 0;
   let activeBackgroundLoads = 0;
@@ -564,9 +581,9 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
         });
       } finally {
         settled = true;
-        releaseReservation();
         if (timeoutTimer) clearTimeout(timeoutTimer);
         deleteInFlight();
+        releaseReservation();
       }
     })();
 
@@ -686,18 +703,87 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     });
   }
 
+  function canStartCompute(reservedSourceBytes: number): boolean {
+    return (
+      maxInFlightComputes > 0
+      && activeComputeLoads < maxInFlightComputes
+      && reservedSourceBytes <= maxComputeSourceBytes
+      && currentComputeSourceBytes + reservedSourceBytes <= maxComputeSourceBytes
+    );
+  }
+
+  async function awaitSharedComputeEntry(
+    entry: InFlightLoadEntry,
+    callerSignal?: AbortSignal,
+  ): Promise<ComputedAssetResult> {
+    const result = await awaitSharedEntry(entry, callerSignal);
+    if (result.kind !== "buffer") {
+      throw new AssetCacheBypassError();
+    }
+    return result;
+  }
+
+  function drainComputeQueue(): void {
+    while (queuedComputeWaiters.length > 0) {
+      const next = queuedComputeWaiters[0]!;
+      if (next.signal?.aborted) {
+        queuedComputeWaiters.shift();
+        if (next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
+        next.reject(new AssetCacheClientAbortedError());
+        continue;
+      }
+      const cached = get(next.key);
+      if (cached) {
+        queuedComputeWaiters.shift();
+        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+        next.resolve({
+          kind: "buffer",
+          body: cached.body,
+          contentType: cached.contentType,
+          cached: true,
+        });
+        continue;
+      }
+      if (uncacheableComputeKeys.has(next.key)) {
+        queuedComputeWaiters.shift();
+        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+        next.reject(new AssetCacheBypassError());
+        continue;
+      }
+      const existing = inFlight.get(next.key);
+      if (existing) {
+        queuedComputeWaiters.shift();
+        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+        awaitSharedComputeEntry(existing, next.signal).then(next.resolve, next.reject);
+        continue;
+      }
+      if (maxInFlightComputes <= 0 || next.reservedSourceBytes > maxComputeSourceBytes) {
+        queuedComputeWaiters.shift();
+        if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+        next.reject(new AssetCacheBypassError());
+        continue;
+      }
+      if (!canStartCompute(next.reservedSourceBytes)) {
+        break;
+      }
+      queuedComputeWaiters.shift();
+      if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+      try {
+        const entry = startSharedCompute(next.key, next.expectedSourceBytes, next.loader);
+        awaitSharedComputeEntry(entry, next.signal).then(next.resolve, next.reject);
+      } catch (err) {
+        next.reject(err);
+      }
+    }
+  }
+
   function startSharedCompute(
     key: string,
     expectedSourceBytes: number,
     loader: (signal: AbortSignal) => Promise<ComputedAssetContent>,
   ): InFlightLoadEntry {
     const reservedSourceBytes = Math.max(1, expectedSourceBytes);
-    if (
-      maxInFlightComputes <= 0
-      || activeComputeLoads >= maxInFlightComputes
-      || reservedSourceBytes > maxComputeSourceBytes
-      || currentComputeSourceBytes + reservedSourceBytes > maxComputeSourceBytes
-    ) {
+    if (!canStartCompute(reservedSourceBytes)) {
       throw new AssetCacheBypassError();
     }
 
@@ -709,16 +795,16 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
       reservationReleased = true;
       activeComputeLoads = Math.max(0, activeComputeLoads - 1);
       currentComputeSourceBytes = Math.max(0, currentComputeSourceBytes - reservedSourceBytes);
+      drainComputeQueue();
     };
 
-    return startSharedFlight(key, releaseReservation, async ({ signal, releaseReservation: release }) => {
+    return startSharedFlight(key, releaseReservation, async ({ signal }) => {
       const computed = await loader(signal);
       if (signal.aborted) {
         throw signal.reason instanceof Error
           ? signal.reason
           : new AssetCacheClientAbortedError();
       }
-      release();
       const isCacheableBody =
         computed.cacheable !== false
         && computed.body.byteLength > 0
@@ -865,15 +951,48 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
       throw new AssetCacheBypassError();
     }
 
-    let entry = inFlight.get(key);
-    if (!entry) {
-      entry = startSharedCompute(key, expectedSourceBytes, loader);
+    const existing = inFlight.get(key);
+    if (existing) {
+      return awaitSharedComputeEntry(existing, callerSignal);
     }
-    const result = await awaitSharedEntry(entry, callerSignal);
-    if (result.kind !== "buffer") {
+
+    const reservedSourceBytes = Math.max(1, expectedSourceBytes);
+    if (maxInFlightComputes <= 0 || reservedSourceBytes > maxComputeSourceBytes) {
       throw new AssetCacheBypassError();
     }
-    return result;
+
+    if (queuedComputeWaiters.length === 0 && canStartCompute(reservedSourceBytes)) {
+      const entry = startSharedCompute(key, expectedSourceBytes, loader);
+      return awaitSharedComputeEntry(entry, callerSignal);
+    }
+
+    if (maxQueuedComputes <= 0 || queuedComputeWaiters.length >= maxQueuedComputes) {
+      throw new AssetCacheBypassError();
+    }
+
+    return new Promise<ComputedAssetResult>((resolve, reject) => {
+      const waiter: (typeof queuedComputeWaiters)[number] = {
+        key,
+        expectedSourceBytes,
+        reservedSourceBytes,
+        loader,
+        signal: callerSignal,
+        resolve,
+        reject,
+      };
+      if (callerSignal) {
+        waiter.onAbort = () => {
+          const idx = queuedComputeWaiters.indexOf(waiter);
+          if (idx !== -1) {
+            queuedComputeWaiters.splice(idx, 1);
+            drainComputeQueue();
+          }
+          reject(new AssetCacheClientAbortedError());
+        };
+        callerSignal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      queuedComputeWaiters.push(waiter);
+    });
   }
 
   return {
@@ -897,6 +1016,9 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     },
     get computeInFlightSize() {
       return activeComputeLoads;
+    },
+    get computeQueuedSize() {
+      return queuedComputeWaiters.length;
     },
   };
 }

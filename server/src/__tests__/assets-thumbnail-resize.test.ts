@@ -332,6 +332,7 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
       maxTotalBytes: 4096,
       maxInFlightComputes: 2,
       maxComputeSourceBytes: 5 * 1024 * 1024,
+      maxQueuedComputes: 0,
       loadTimeoutMs: 5_000,
     });
 
@@ -448,5 +449,150 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
       .get("/api/assets/record-img-1/content?size=128")
       .expect(404);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
+  });
+
+  it("queues a burst of 16 concurrent 1.4 MiB ?size=64 avatar computes without bypassing to raw originals", async () => {
+    const {
+      createAssetContentCache,
+      DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES,
+      DEFAULT_ASSET_CACHE_MAX_COMPUTE_SOURCE_BYTES,
+      DEFAULT_ASSET_CACHE_MAX_QUEUED_COMPUTES,
+    } = await import("../services/asset-content-cache.js");
+
+    expect(DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES).toBe(4);
+    expect(DEFAULT_ASSET_CACHE_MAX_COMPUTE_SOURCE_BYTES).toBe(32 * 1024 * 1024);
+    expect(DEFAULT_ASSET_CACHE_MAX_QUEUED_COMPUTES).toBe(32);
+
+    const cache = createAssetContentCache();
+    const avatarSourceBytes = Math.round(1.4 * 1024 * 1024);
+    const thumbBody = Buffer.from("resized-64px-thumb");
+    let maxConcurrentObserved = 0;
+    let currentConcurrent = 0;
+    const resolvers: Array<() => void> = [];
+
+    const promises = Array.from({ length: 16 }, (_, idx) =>
+      cache.getOrCompute(
+        `c1:avatar-${idx}:sha-${idx}:s64`,
+        avatarSourceBytes,
+        async () => {
+          currentConcurrent += 1;
+          maxConcurrentObserved = Math.max(maxConcurrentObserved, currentConcurrent);
+          await new Promise<void>((resolve) => {
+            resolvers.push(() => {
+              currentConcurrent -= 1;
+              resolve();
+            });
+          });
+          return { body: thumbBody, contentType: "image/png" };
+        },
+      ),
+    );
+
+    await vi.waitFor(() => {
+      expect(cache.computeInFlightSize).toBe(4);
+      expect(cache.computeQueuedSize).toBe(12);
+    });
+
+    while (resolvers.length > 0 || cache.computeInFlightSize > 0 || cache.computeQueuedSize > 0) {
+      const batch = resolvers.splice(0);
+      for (const release of batch) release();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    const results = await Promise.all(promises);
+    expect(maxConcurrentObserved).toBe(4);
+    expect(results).toHaveLength(16);
+    for (const res of results) {
+      expect(res.kind).toBe("buffer");
+      expect(res.body).toEqual(thumbBody);
+      expect(res.cached).toBe(true);
+    }
+    expect(cache.computeInFlightSize).toBe(0);
+    expect(cache.computeInFlightBytes).toBe(0);
+    expect(cache.computeQueuedSize).toBe(0);
+  });
+
+  it("resizes 2880x1800 (5.18 MP) Retina raster images cleanly instead of bypassing", async () => {
+    const { tryResizeRasterAssetImage, MAX_RESIZABLE_INPUT_PIXELS } = await import(
+      "../services/asset-content-cache.js"
+    );
+    expect(MAX_RESIZABLE_INPUT_PIXELS).toBe(8_388_608);
+
+    const retinaPng = await sharp({
+      create: { width: 2880, height: 1800, channels: 4, background: { r: 30, g: 90, b: 180, alpha: 1 } },
+    })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+
+    const resized = await tryResizeRasterAssetImage(retinaPng, "image/png", 128);
+    expect(resized).not.toBeNull();
+    expect(resized!.contentType).toBe("image/png");
+    const meta = await sharp(resized!.body).metadata();
+    expect(meta).toMatchObject({ format: "png", width: 128, height: 80 });
+  });
+
+  it("cleans up aborted queued compute waiters without leaking slots and rejects overflow beyond maxQueuedComputes", async () => {
+    const {
+      createAssetContentCache,
+      AssetCacheBypassError,
+      AssetCacheClientAbortedError,
+    } = await import("../services/asset-content-cache.js");
+
+    const cache = createAssetContentCache({
+      maxInFlightComputes: 1,
+      maxComputeSourceBytes: 4 * 1024 * 1024,
+      maxQueuedComputes: 2,
+      loadTimeoutMs: 5_000,
+    });
+
+    let finishActive!: (value: { body: Buffer; contentType: string }) => void;
+    const activeLoader = vi.fn(
+      () => new Promise<{ body: Buffer; contentType: string }>((resolve) => { finishActive = resolve; }),
+    );
+    const pActive = cache.getOrCompute("c1:k1:sha1:s64", 2 * 1024 * 1024, activeLoader);
+    expect(cache.computeInFlightSize).toBe(1);
+    expect(cache.computeQueuedSize).toBe(0);
+
+    // Queue waiter 1 (abortable) and waiter 2 (surviving).
+    const abortCtrl = new AbortController();
+    const abortedLoader = vi.fn(async () => ({ body: Buffer.from("never"), contentType: "image/png" }));
+    const pQueuedAborted = cache.getOrCompute("c1:k2:sha2:s64", 2 * 1024 * 1024, abortedLoader, {
+      signal: abortCtrl.signal,
+    });
+    const survivingLoader = vi.fn(async () => ({ body: Buffer.from("survived"), contentType: "image/png" }));
+    const pQueuedSurviving = cache.getOrCompute("c1:k3:sha3:s64", 2 * 1024 * 1024, survivingLoader);
+
+    expect(cache.computeQueuedSize).toBe(2);
+
+    // Queue is full (2/2) -> 3rd queued waiter must throw AssetCacheBypassError immediately.
+    await expect(
+      cache.getOrCompute("c1:k4:sha4:s64", 2 * 1024 * 1024, async () => ({
+        body: Buffer.from("overflow"),
+        contentType: "image/png",
+      })),
+    ).rejects.toBeInstanceOf(AssetCacheBypassError);
+
+    // Abort waiter 1 while queued -> rejects immediately, removes from queue, never calls loader.
+    abortCtrl.abort();
+    await expect(pQueuedAborted).rejects.toBeInstanceOf(AssetCacheClientAbortedError);
+    expect(abortedLoader).not.toHaveBeenCalled();
+    expect(cache.computeQueuedSize).toBe(1);
+
+    // A duplicate waiter for k3 can now enter the freed queue slot and will hit cache after k3 completes.
+    const dupLoader = vi.fn(async () => ({ body: Buffer.from("should-not-run"), contentType: "image/png" }));
+    const pQueuedDup = cache.getOrCompute("c1:k3:sha3:s64", 2 * 1024 * 1024, dupLoader);
+    expect(cache.computeQueuedSize).toBe(2);
+
+    // Finish active compute -> k3 runs, caches, and duplicate k3 resolves from cache without calling dupLoader.
+    finishActive({ body: Buffer.from("active-thumb"), contentType: "image/png" });
+    const [resActive, resSurviving, resDup] = await Promise.all([pActive, pQueuedSurviving, pQueuedDup]);
+    expect(resActive.body).toEqual(Buffer.from("active-thumb"));
+    expect(resSurviving.body).toEqual(Buffer.from("survived"));
+    expect(resDup.body).toEqual(Buffer.from("survived"));
+    expect(survivingLoader).toHaveBeenCalledTimes(1);
+    expect(dupLoader).not.toHaveBeenCalled();
+    expect(cache.computeInFlightSize).toBe(0);
+    expect(cache.computeInFlightBytes).toBe(0);
+    expect(cache.computeQueuedSize).toBe(0);
   });
 });
