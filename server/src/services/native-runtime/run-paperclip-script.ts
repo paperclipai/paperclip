@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -21,6 +22,8 @@ export const SCRIPT_MIN_TIMEOUT_MS = 100;
 export const SCRIPT_MAX_TIMEOUT_MS = 60_000;
 const SCRIPT_MAX_STDOUT_LINE_BYTES = 2 * 1024 * 1024;
 const SCRIPT_MAX_STDERR_BYTES = 16 * 1024;
+const SCRIPT_MAX_CHILD_RSS_BYTES = 256 * 1024 * 1024;
+const SCRIPT_RSS_POLL_INTERVAL_MS = 50;
 const BWRAP_PATH = "/usr/bin/bwrap";
 const BWRAP_PROBE_TIMEOUT_MS = 2_000;
 
@@ -413,6 +416,26 @@ function capLogs(rawLogs: unknown, rawTruncated: unknown): { logs: string[]; log
   return { logs, logsTruncated };
 }
 
+async function readProcVmRssBytes(pid: number): Promise<number> {
+  try {
+    const status = await readFile(`/proc/${pid}/status`, "utf8");
+    const match = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status);
+    let total = match ? Number(match[1]) * 1024 : 0;
+    const childrenRaw = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8").catch(() => "");
+    for (const token of childrenRaw.trim().split(/\s+/)) {
+      const childPid = Number(token);
+      if (Number.isInteger(childPid) && childPid > 0 && childPid !== pid) {
+        const childStatus = await readFile(`/proc/${childPid}/status`, "utf8").catch(() => "");
+        const childMatch = /^VmRSS:\s+(\d+)\s+kB$/m.exec(childStatus);
+        if (childMatch) total += Number(childMatch[1]) * 1024;
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Execute a script in an isolated ephemeral Node process locked with `env: {}`,
  * `--permission` (no `--allow-*`), `--disallow-code-generation-from-strings`,
@@ -456,8 +479,13 @@ export async function executePaperclipScript(
   const inFlightDispatches = new Set<Promise<void>>();
 
   return new Promise<ScriptExecutionEnvelope>((resolve, reject) => {
+    let rssMonitor: ReturnType<typeof setInterval> | null = null;
     const cleanup = (killChild: boolean) => {
       clearTimeout(timeoutTimer);
+      if (rssMonitor) {
+        clearInterval(rssMonitor);
+        rssMonitor = null;
+      }
       if (!abortController.signal.aborted) {
         abortController.abort(new Error("Script execution terminated"));
       }
@@ -506,6 +534,30 @@ export async function executePaperclipScript(
         ),
       );
     }, context.input.timeoutMs);
+
+    if (process.platform === "linux" && child.pid) {
+      const rootPid = child.pid;
+      let checkingRss = false;
+      rssMonitor = setInterval(() => {
+        if (checkingRss || terminating || settled) return;
+        checkingRss = true;
+        void readProcVmRssBytes(rootPid)
+          .then((rssBytes) => {
+            if (!terminating && !settled && rssBytes > SCRIPT_MAX_CHILD_RSS_BYTES) {
+              fail(
+                unprocessable(
+                  "paperclip_runner_script_memory_limit_exceeded: Child process RSS exceeded the 256 MiB sandbox ceiling.",
+                  { code: "paperclip_runner_script_memory_limit_exceeded" },
+                ),
+              );
+            }
+          })
+          .finally(() => {
+            checkingRss = false;
+          });
+      }, SCRIPT_RSS_POLL_INTERVAL_MS);
+      rssMonitor.unref();
+    }
 
     const handleInnerCall = (frame: Record<string, unknown>) => {
       if (terminating || settled) return;

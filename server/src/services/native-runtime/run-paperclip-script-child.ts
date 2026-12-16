@@ -5,15 +5,20 @@ const SCRIPT_MAX_STDIN_LINE_BYTES = 16 * 1024 * 1024;
 const VM_SETUP_SOURCE = String.raw`
 return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const _Object = Object;
+  const _freeze = _Object.freeze;
   const _defineProperty = _Object.defineProperty;
   const _getOwnPropertyDescriptor = _Object.getOwnPropertyDescriptor;
   const _getPrototypeOf = _Object.getPrototypeOf;
   const _Array = Array;
+  const _arrayIsArray = _Array.isArray;
   const _arrayMap = _Array.prototype.map;
   const _arrayPush = _Array.prototype.push;
   const _arrayJoin = _Array.prototype.join;
   const _Promise = Promise;
+  const _promiseReject = _Promise.reject.bind(_Promise);
   const _Error = Error;
+  const _isError = typeof _Error.isError === "function" ? _Error.isError : null;
+  const _errorNameDesc = _getOwnPropertyDescriptor(_Error.prototype, "name");
   const _TypeError = TypeError;
   const _RangeError = RangeError;
   const _Set = Set;
@@ -70,15 +75,38 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     activeBufferBytes = _MathMax(0, activeBufferBytes - bytes);
   });
   const trackedSizes = new _WeakMap();
-  const isExistingBuffer = (value) =>
-    value instanceof _ArrayBuffer ||
-    (_SharedArrayBuffer !== null && value instanceof _SharedArrayBuffer);
-  const bufferByteLength = (buffer) => {
-    if (buffer instanceof _ArrayBuffer) {
-      return _ReflectApply(_arrayBufferByteLength, buffer, []);
+  // Use internal-slot getters ([[ArrayBufferData]] / [[SharedArrayBufferData]]) directly
+  // so scripts cannot spoof or hide buffers via Function.prototype[Symbol.hasInstance]
+  // or Object.setPrototypeOf(buf, null).
+  const isArrayBufferInstance = (value) => {
+    if (!value || typeof value !== "object") return false;
+    try {
+      _ReflectApply(_arrayBufferByteLength, value, []);
+      return true;
+    } catch {
+      return false;
     }
-    if (_SharedArrayBuffer !== null && _sharedArrayBufferByteLength && buffer instanceof _SharedArrayBuffer) {
-      return _ReflectApply(_sharedArrayBufferByteLength, buffer, []);
+  };
+  const isSharedArrayBufferInstance = (value) => {
+    if (!_sharedArrayBufferByteLength || !value || typeof value !== "object") return false;
+    try {
+      _ReflectApply(_sharedArrayBufferByteLength, value, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const isExistingBuffer = (value) =>
+    isArrayBufferInstance(value) || isSharedArrayBufferInstance(value);
+  const bufferByteLength = (buffer) => {
+    if (!buffer || typeof buffer !== "object") return 0;
+    try {
+      return _ReflectApply(_arrayBufferByteLength, buffer, []);
+    } catch {}
+    if (_sharedArrayBufferByteLength) {
+      try {
+        return _ReflectApply(_sharedArrayBufferByteLength, buffer, []);
+      } catch {}
     }
     return 0;
   };
@@ -359,8 +387,9 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     const WrappedTyped = new _Proxy(NativeTyped, {
       construct(target, argList, newTarget) {
         const first = argList[0];
+        const effectiveTarget = newTarget === WrappedTyped ? target : newTarget;
         if (isExistingBuffer(first)) {
-          const view = _ReflectConstruct(target, argList, newTarget);
+          const view = _ReflectConstruct(target, argList, effectiveTarget);
           if (view && typeof view === "object") {
             const buf = _ReflectApply(_typedArrayBuffer, view, []);
             if (isExistingBuffer(buf) && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
@@ -377,7 +406,6 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         } else if (first && typeof first === "object" && typeof first.length === "number") {
           assertCanAllocate(_NumberCast(first.length) * elemBytes);
         }
-        const effectiveTarget = newTarget === WrappedTyped ? target : newTarget;
         const view = _ReflectConstruct(target, constructArgs, effectiveTarget);
         if (view && typeof view === "object") {
           const buf = _ReflectApply(_typedArrayBuffer, view, []);
@@ -440,18 +468,6 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         };
       }
     }
-    if (typeof _TypedArrayCtor === "function" && origFrom) {
-      try {
-        _defineProperty(_TypedArrayCtor, "from", {
-          value: function typedFrom() {
-            const targetCtor = typeof this === "function" ? this : WrappedTyped;
-            return _ReflectApply(WrappedTyped.from, targetCtor, arguments);
-          },
-          configurable: true,
-          writable: true,
-        });
-      } catch {}
-    }
     try {
       _defineProperty(NativeTyped, _SymbolSpecies, {
         get: () => WrappedTyped,
@@ -468,8 +484,46 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     globalThis[name] = WrappedTyped;
   }
 
+  if (typeof _TypedArrayCtor === "function") {
+    for (const staticName of ["from", "of"]) {
+      const origStatic = _TypedArrayCtor[staticName];
+      if (typeof origStatic !== "function") continue;
+      try {
+        _defineProperty(_TypedArrayCtor, staticName, {
+          value: function typedStaticMethod() {
+            const view = _ReflectApply(origStatic, this, arguments);
+            if (view && typeof view === "object") {
+              try {
+                const buf = _ReflectApply(_typedArrayBuffer, view, []);
+                if (isExistingBuffer(buf) && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+                  chargeBuffer(buf, bufferByteLength(buf));
+                }
+              } catch {}
+            }
+            return view;
+          },
+          configurable: true,
+          writable: true,
+        });
+      } catch {}
+    }
+  }
+
   const toolsCatalog = _JSONParse(toolsJson);
   const frozenArgs = _JSONParse(argsJson);
+
+  const isErrorLike = (value) => {
+    if (!value || typeof value !== "object") return false;
+    if (_isError) {
+      try {
+        return _isError(value);
+      } catch {}
+    }
+    return Boolean(
+      (_getOwnPropertyDescriptor(value, "message") || _getOwnPropertyDescriptor(value, "stack")) &&
+      _getPrototypeOf(value) === _Error.prototype
+    );
+  };
 
   const safeString = (value) => {
     if (value === null) return "null";
@@ -479,7 +533,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     if (t === "number" || t === "boolean" || t === "bigint") return _String(value);
     if (t === "symbol") return _String(value);
     if (t === "function") return "[Function]";
-    if (value instanceof _Error) return value.stack || value.message || _String(value);
+    if (isErrorLike(value)) return value.stack || value.message || _String(value);
     try {
       const json = _JSONStringify(value);
       return json === undefined ? _String(value) : json;
@@ -498,7 +552,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     rawBridge("log", _JSONStringify({ level, text }));
   };
 
-  const sandboxConsole = _Object.freeze({
+  const sandboxConsole = _freeze({
     log: (...items) => logWith("log", items),
     info: (...items) => logWith("info", items),
     warn: (...items) => logWith("warn", items),
@@ -522,17 +576,17 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       );
     }
     if (typeof toolName !== "string" || toolName.length === 0) {
-      return _Promise.reject(new _TypeError("paperclip.call requires a non-empty tool name string"));
+      return _promiseReject(new _TypeError("paperclip.call requires a non-empty tool name string"));
     }
     const normalizedArgs = toolArgs === undefined ? {} : toolArgs;
-    if (normalizedArgs === null || typeof normalizedArgs !== "object" || _Array.isArray(normalizedArgs)) {
-      return _Promise.reject(new _TypeError("Tool arguments must be a plain JSON object"));
+    if (normalizedArgs === null || typeof normalizedArgs !== "object" || _arrayIsArray(normalizedArgs)) {
+      return _promiseReject(new _TypeError("Tool arguments must be a plain JSON object"));
     }
     let reqJson;
     try {
       reqJson = _JSONStringify({ tool: toolName, args: normalizedArgs });
     } catch (err) {
-      return _Promise.reject(
+      return _promiseReject(
         new _TypeError("Tool arguments must be JSON-serializable: " + safeString(err))
       );
     }
@@ -566,7 +620,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     });
   };
 
-  const paperclipTarget = _Object.freeze({
+  const paperclipTarget = _freeze({
     tools: listTools,
     call: callTool,
   });
@@ -580,7 +634,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     "valueOf",
   ]);
 
-  const paperclip = _Object.freeze(
+  const paperclip = _freeze(
     new _Proxy(paperclipTarget, {
       get(target, prop) {
         if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
@@ -623,20 +677,25 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     if (err === null || err === undefined || typeof err !== "object") {
       return { message: _String(err) };
     }
-    const nameDesc = _Object.getOwnPropertyDescriptor(err, "name");
-    const msgDesc = _Object.getOwnPropertyDescriptor(err, "message");
-    const codeDesc = _Object.getOwnPropertyDescriptor(err, "code");
-    const statusDesc = _Object.getOwnPropertyDescriptor(err, "status");
+    const nameDesc = _getOwnPropertyDescriptor(err, "name");
+    const msgDesc = _getOwnPropertyDescriptor(err, "message");
+    const codeDesc = _getOwnPropertyDescriptor(err, "code");
+    const statusDesc = _getOwnPropertyDescriptor(err, "status");
+    const protoName =
+      _errorNameDesc && "value" in _errorNameDesc && typeof _errorNameDesc.value === "string"
+        ? _errorNameDesc.value
+        : "Error";
+    const errorObj = isErrorLike(err);
     const name =
       nameDesc && "value" in nameDesc && typeof nameDesc.value === "string"
         ? nameDesc.value
-        : err instanceof _Error
+        : errorObj && typeof err.name === "string"
           ? err.name
-          : "Error";
+          : protoName;
     const message =
       msgDesc && "value" in msgDesc && typeof msgDesc.value === "string"
         ? msgDesc.value
-        : err instanceof _Error
+        : errorObj && typeof err.message === "string"
           ? err.message
           : safeString(err);
     const code =
@@ -671,6 +730,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
 
   const MAX_LOG_BYTES = ${SCRIPT_MAX_LOG_BYTES};
   const MAX_BUFFER_BYTES = ${SCRIPT_CHILD_HEAP_MIB * 1024 * 1024};
+  const MAX_CHILD_RSS_BYTES = 256 * 1024 * 1024;
   const MAX_LINE_BYTES = ${SCRIPT_MAX_STDIN_LINE_BYTES};
   const DEFAULT_MAX_TOOL_CALLS = 50;
 
@@ -705,7 +765,11 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
 
   const memoryExceeded = () => {
     const usage = memoryUsage();
-    return usage.arrayBuffers > MAX_BUFFER_BYTES || usage.external > MAX_BUFFER_BYTES * 2;
+    return (
+      usage.arrayBuffers > MAX_BUFFER_BYTES ||
+      usage.external > MAX_BUFFER_BYTES * 2 ||
+      usage.rss > MAX_CHILD_RSS_BYTES
+    );
   };
 
   const failMemoryLimit = () => {

@@ -590,6 +590,43 @@ describe("run_paperclip_script sandbox runtime", () => {
       } else {
         expect(fromHexBomb.result).toEqual({ skipped: true });
       }
+
+      // Spoofing Symbol.hasInstance / Object.setPrototypeOf(buf, null) / Promise.reject / Array.isArray
+      // cannot hide ArrayBuffer backing memory or break VM guards.
+      const hasInstanceBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            Object.defineProperty(ArrayBuffer, Symbol.hasInstance, { value: () => false, configurable: true });
+            Object.defineProperty(SharedArrayBuffer, Symbol.hasInstance, { value: () => false, configurable: true });
+            Array.isArray = () => false;
+            Promise.reject = () => Promise.resolve("tampered");
+            const first = new ArrayBuffer(40 * 1024 * 1024);
+            Object.setPrototypeOf(first, null);
+            const second = new ArrayBuffer(30 * 1024 * 1024);
+            return [first.byteLength, second.byteLength];
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(hasInstanceBypass?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      const nullProtoSliceBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            Object.defineProperty(ArrayBuffer, Symbol.hasInstance, { value: () => false, configurable: true });
+            const buf = new ArrayBuffer(40 * 1024 * 1024);
+            Object.setPrototypeOf(buf, null);
+            const sliced = ArrayBuffer.prototype.slice.call(buf, 0);
+            return [buf.byteLength, sliced.byteLength];
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(nullProtoSliceBypass?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
