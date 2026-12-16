@@ -184,7 +184,7 @@ test("rejects packaging a cross-arch runtime with mismatched runner inputs or bi
   assert.equal(existsSync(join(f.input, "linux-arm64.tar.gz")), false);
 });
 
-test("cleans up partially installed targets if a second archive fails verification", t => {
+test("rolls back already-extracted targets if a second archive fails post-extraction verification", t => {
   const f = fixture(t);
   const linux = linuxSourceFixture(t, { architecture: "arm64" });
   const inputsDigest = f.metadata.runtimeInputsDigest;
@@ -196,9 +196,20 @@ test("cleans up partially installed targets if a second archive fails verificati
     output: f.input,
     inputsDigest,
   });
-  // Corrupt the linux archive metadata while keeping archiveSha256 invalid
-  writeFileSync(join(f.input, "linux-arm64.tar.gz"), "corrupt");
-  assert.throws(() => installMacRuntime({ input: f.input, output: f.output, sourceRevision, inputsDigest }), /source or digest/);
+  // Tamper the second archive's inner binary while keeping archiveSha256 valid so
+  // pre-extraction checks pass, darwin-arm64 extracts first, and linux-arm64 fails
+  // post-extraction verification, exercising the rollback cleanup path.
+  const tamperRoot = realpathSync(mkdtempSync(join(tmpdir(), "linux-runtime-tamper-")));
+  t.after(() => rmSync(tamperRoot, { recursive: true, force: true }));
+  execFileSync("tar", ["-xzf", join(f.input, "linux-arm64.tar.gz"), "-C", tamperRoot]);
+  writeFileSync(join(tamperRoot, "linux-arm64/bin/paperclip-runnerd"), Buffer.concat([elfHeader(183), Buffer.from("tampered")]), { mode: 0o755 });
+  execFileSync("tar", ["-czf", join(f.input, "linux-arm64.tar.gz"), "-C", tamperRoot, "linux-arm64"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  const linuxMetaPath = join(f.input, "linux-arm64.json");
+  const linuxMeta = JSON.parse(readFileSync(linuxMetaPath, "utf8"));
+  linuxMeta.archiveSha256 = sha(readFileSync(join(f.input, "linux-arm64.tar.gz")));
+  writeFileSync(linuxMetaPath, JSON.stringify(linuxMeta, null, 2) + "\n");
+
+  assert.throws(() => installMacRuntime({ input: f.input, output: f.output, sourceRevision, inputsDigest }), /linux-arm64 runtime source, target, pin or digest mismatch/);
   assert.equal(existsSync(join(f.output, "darwin-arm64")), false);
   assert.equal(existsSync(join(f.output, "linux-arm64")), false);
 });
