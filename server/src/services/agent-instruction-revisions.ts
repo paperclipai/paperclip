@@ -273,10 +273,9 @@ export function agentInstructionRevisionService(db: Db) {
         const row = await currentFile(tx, target, lockedState);
         return row ? snapshot(await withSaveRecord(tx, row)) : null;
       }), { singleflight: true }),
-      async (tx, agent, root, durableHead) => {
+      async (tx, agent, _root, durableHead) => {
         await authorizeRead(tx, actor, target);
         const entryFile = instructionPath(deriveBundleState(agent).entryFile);
-        await assertInstructionPathSafe(root, entryFile);
         const entry = durableHead.entries.find((item) => item.path === entryFile);
         if (!entry) return async () => null;
         if (entry.kind === "dir") {

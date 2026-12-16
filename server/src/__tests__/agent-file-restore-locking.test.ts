@@ -341,6 +341,20 @@ describe("agent file restore locking", () => {
     await expect(instructions.readFile(agentRow!, "missing.md")).rejects.toMatchObject({ status: 404 });
     await expect(instructions.readFile(agentRow!, "docs")).rejects.toMatchObject({ status: 422 });
     expect(objects.downloads).toEqual([]);
+
+    // 6. Stale local tree with a conflicting file type (e.g. old file at "docs" while committed head has "docs/TOOLS.md")
+    // must not block direct durable reads.
+    await fs.mkdir(root, { recursive: true });
+    await fs.writeFile(path.join(root, "docs"), "stale file", "utf8");
+    const staleConflictTools = await instructions.readFile(agentRow!, "docs/TOOLS.md");
+    expect(staleConflictTools).toEqual(warmTools);
+    expect(objects.downloads).toEqual([{ objectKey: objectKeyOf("docs/TOOLS.md"), agentRowLocked: false }]);
+
+    // 7. getBundleLocation still restores the local projection so callers receiving rootPath get current files on disk.
+    objects.downloads.length = 0;
+    const location = await instructions.getBundleLocation(agentRow!);
+    expect(location.rootPath).toBe(root);
+    expect(await fs.readFile(path.join(root, "docs/TOOLS.md"), "utf8")).toBe("## Tools\n");
     expect(await stagingLeftovers()).toEqual([]);
   });
 

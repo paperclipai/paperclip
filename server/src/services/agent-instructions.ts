@@ -1128,16 +1128,10 @@ export function agentInstructionsService(db?: Db) {
     );
   }
 
-  async function readDurableBundleLocation(current: AgentLike, _connection: Pick<Db, "select">, head: DurableAgentFileHead) {
-    const state = await resolveDurableBundleState(current, head.entries);
-    if (state.rootPath) await assertInstructionPathSafe(state.rootPath, state.entryFile);
-    return async () => ({ rootPath: state.rootPath, entryFile: state.entryFile });
-  }
-
   async function readDurableBundle(current: AgentLike, _connection: Pick<Db, "select">, head: DurableAgentFileHead) {
     const state = await resolveDurableBundleState(current, head.entries);
     if (!state.rootPath) return async () => toBundle(current, state, []);
-    await assertInstructionPathSafe(state.rootPath, state.entryFile);
+    instructionPath(state.entryFile);
     const summaries = head.entries
       .filter((entry): entry is Extract<DurableAgentFileEntry, { kind: "file" }> => entry.kind === "file")
       .map((entry) => summarizeDurableEntry(instructionPath(entry.path), state.entryFile, entry));
@@ -1168,7 +1162,6 @@ export function agentInstructionsService(db?: Db) {
     }
     if (!state.rootPath) throw notFound("Agent instructions bundle is not configured");
     const normalizedPath = instructionPath(relativePath);
-    await assertInstructionPathSafe(state.rootPath, normalizedPath);
     const entry = head.entries.find((item) => item.path === normalizedPath);
     if (!entry) throw notFound("Instructions file not found");
     if (entry.kind === "dir") {
@@ -1192,7 +1185,7 @@ export function agentInstructionsService(db?: Db) {
   return {
     getManagedEntryFingerprint,
     getFileDates: (agent: AgentLike, relativePath: string, hash?: string) => getFileDates(agent, relativePath, hash, db),
-    getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation, false, readDurableBundleLocation),
+    getBundleLocation: (agent: AgentLike) => withProjection(agent, false, getBundleLocation),
     getBundle: (agent: AgentLike) => withProjection(agent, false, getBundle, false, readDurableBundle),
     readFile: (agent: AgentLike, relativePath: string) => withProjection(
       agent,
