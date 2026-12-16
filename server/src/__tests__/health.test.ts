@@ -502,6 +502,7 @@ describe("GET /health", () => {
       } as unknown as Db;
       for (const actor of [{ type: "none", source: "none" }, { type: "board", userId: "user-1", source: "session" }]) {
         const app = express();
+        const passwordAuthDisabled = actor.type === "board";
         app.use((req, _res, next) => {
           (req as any).actor = actor;
           next();
@@ -514,7 +515,7 @@ describe("GET /health", () => {
             authReady: true,
             companyDeletionEnabled: false,
             authSignUpMode,
-            passwordAuthDisabled: true,
+            passwordAuthDisabled,
             serverInfo: testServerInfo,
           }),
         );
@@ -522,8 +523,8 @@ describe("GET /health", () => {
         const res = await request(app).get("/health");
 
         expect(res.status).toBe(200);
-        expect(res.body.authSignUpMode).toBe(authSignUpMode);
-        expect(res.body.passwordAuthDisabled).toBe(true);
+        expect(res.body.authSignUpMode).toBe(passwordAuthDisabled ? "disabled" : authSignUpMode);
+        expect(Boolean(res.body.passwordAuthDisabled)).toBe(passwordAuthDisabled);
       }
     },
   );

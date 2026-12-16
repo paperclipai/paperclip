@@ -7,6 +7,7 @@ import { onboardingModels } from "../services/onboarding-models.js";
 import type { Db } from "@paperclipai/db";
 import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
+import { readRegistrationMode } from "../services/registration-settings.js";
 import type { AuthSignUpMode, DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import {
   readPersistedDevServerStatus,
@@ -134,6 +135,7 @@ export function healthRoutes(
     authReady: boolean;
     companyDeletionEnabled: boolean;
     authSignUpMode?: AuthSignUpMode;
+    authSignUpManaged?: boolean;
     passwordAuthDisabled?: boolean;
     serverInfo?: ServerInfoSnapshot;
     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;
@@ -455,9 +457,12 @@ export function healthRoutes(
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
+    const effectiveMode = opts.passwordAuthDisabled ? "disabled"
+      : opts.deploymentMode === "authenticated" && opts.authSignUpManaged === false
+        ? await readRegistrationMode(db) : opts.authSignUpMode;
     const signUpMode =
       opts.deploymentMode === "authenticated"
-        ? { authSignUpMode: opts.authSignUpMode, ...(opts.passwordAuthDisabled ? { passwordAuthDisabled: true } : {}) }
+        ? { authSignUpMode: effectiveMode, ...(opts.passwordAuthDisabled ? { passwordAuthDisabled: true } : {}) }
         : {};
 
     if (!exposeFullDetails) {

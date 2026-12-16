@@ -528,6 +528,7 @@ export async function createApp(
     chatWebhookPublicBaseUrl?: string;
     authReady: boolean;
     authSignUpMode?: AuthSignUpMode;
+    authSignUpManaged?: boolean;
     companyDeletionEnabled: boolean;
     companyDeletionDisabled?: boolean;
     announcements?: { enabled: boolean; feedUrl: string };
@@ -571,12 +572,19 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
+  const registrationConfig = {
+    deploymentMode: opts.deploymentMode,
+    authSignUpMode: opts.authSignUpMode ?? "open",
+    authSignUpManaged: opts.authSignUpManaged ?? true,
+    passwordAuthDisabled: opts.passwordAuthDisabled ?? isPasswordAuthDisabled(),
+  };
   const health = healthRoutes(db, {
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
     authReady: opts.authReady,
     authSignUpMode: opts.authSignUpMode,
-    passwordAuthDisabled: opts.passwordAuthDisabled ?? isPasswordAuthDisabled(),
+    authSignUpManaged: registrationConfig.authSignUpManaged,
+    passwordAuthDisabled: registrationConfig.passwordAuthDisabled,
     companyDeletionEnabled: opts.companyDeletionEnabled,
     databaseBackupHealth: opts.databaseBackupHealth,
     isWarmStandby,
@@ -1038,7 +1046,7 @@ export async function createApp(
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
-    input => resourceLifecycleDelivery.prepareForIdleSleep(input)));
+    input => resourceLifecycleDelivery.prepareForIdleSleep(input), registrationConfig));
   api.use(ephemeralEnrollmentRoutes(db));
   if (opts.databaseBackupService) {
     api.use(instanceDatabaseBackupRoutes(opts.databaseBackupService));

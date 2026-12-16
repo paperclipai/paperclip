@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AUTH_SIGN_UP_MODES, type AuthSignUpMode } from "../constants.js";
 import { DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE } from "../types/feedback.js";
 import {
   DAILY_RETENTION_PRESETS,
@@ -31,10 +32,14 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  registration: z.object({ mode: z.enum(AUTH_SIGN_UP_MODES), locked: z.boolean() }).strict().optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z
-  .object(shapeWithoutDefaults(instanceGeneralSettingsSchema.shape))
+  .object({
+    ...shapeWithoutDefaults(instanceGeneralSettingsSchema.omit({ registration: true }).shape),
+    registrationMode: z.enum(AUTH_SIGN_UP_MODES),
+  })
   .partial()
   .strict();
 
@@ -161,7 +166,9 @@ export const startTaskDrainRequestSchema = z.object({
 export type InstanceGeneralSettings = z.infer<typeof instanceGeneralSettingsSchema>;
 // The patch schema removes each default so an absent key stays absent. Declare
 // the type from the full settings type, so every field keeps its precise type.
-export type PatchInstanceGeneralSettings = Partial<InstanceGeneralSettings>;
+export type PatchInstanceGeneralSettings = Partial<Omit<InstanceGeneralSettings, "registration">> & {
+  registrationMode?: AuthSignUpMode;
+};
 export type InstanceExperimentalSettings = z.infer<typeof instanceExperimentalSettingsSchema>;
 export type PatchInstanceExperimentalSettings = Partial<
   Omit<

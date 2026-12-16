@@ -74,13 +74,13 @@ describeEmbeddedPostgres("invite-only sign-up", () => {
     rateLimit: process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED,
   };
 
-  async function buildApp(mode: AuthSignUpMode) {
+  async function buildApp(mode: AuthSignUpMode, managed = true) {
     const { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } = await import(
       "../auth/better-auth.js"
     );
     const { actorMiddleware } = await import("../middleware/auth.js");
     const { accessRoutes } = await import("../routes/access.js");
-    const auth = createBetterAuthInstance(db, testConfig(mode), [ORIGIN]);
+    const auth = createBetterAuthInstance(db, { ...testConfig(mode), authSignUpManaged: managed }, [ORIGIN]);
     const app = express();
     app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
     app.use(express.json());
@@ -155,6 +155,29 @@ describeEmbeddedPostgres("invite-only sign-up", () => {
     else process.env.BETTER_AUTH_SECRET = originalEnv.secret;
     if (originalEnv.rateLimit === undefined) delete process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
     else process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = originalEnv.rateLimit;
+  });
+
+  it("applies saved policy to two already-running servers without overriding operator settings", async () => {
+    const { writeRegistrationMode } = await import("../services/registration-settings.js");
+    const first = await buildApp("open", false);
+    const second = await buildApp("open", false);
+    const submit = (app: express.Express, email: string, token?: string) => {
+      const req = request(app).post("/api/auth/sign-up/email").set("origin", ORIGIN);
+      if (token) req.set(TOKEN_HEADER, token);
+      return req.send({ email, password: PASSWORD, name: "Invitee" });
+    };
+    await writeRegistrationMode(db, "disabled");
+    expect((await submit(first, "blocked@example.com")).status).toBe(403);
+    expect(await userExists("blocked@example.com")).toBe(false);
+    await writeRegistrationMode(db, "invite");
+    expect((await submit(second, "uninvited@example.com")).status).toBe(403);
+    const { token } = await createInvite();
+    expect((await submit(first, "valid@example.com", token)).status).toBe(200);
+    expect((await submit(second, "reused@example.com", token)).status).toBe(403);
+    await writeRegistrationMode(db, "open");
+    expect((await submit(second, "public@example.com")).status).toBe(200);
+    expect((await signUp("disabled", "still-closed@example.com")).status).toBe(400);
+    expect((await signUp("invite", "still-invite@example.com")).status).toBe(403);
   });
 
   it("open mode still lets anyone sign up without a token", async () => {

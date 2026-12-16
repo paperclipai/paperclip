@@ -89,11 +89,19 @@ export async function assertInviteSignUpAllowed(
   if (!decision.allowed) throw inviteSignUpRejectedError();
 }
 
-export function inviteSignUpAuthOptions(db: Db) {
+export function inviteSignUpAuthOptions(db: Db, readMode?: () => Promise<AuthSignUpMode>) {
+  async function needsInvite() {
+    const mode = readMode ? await readMode() : "invite";
+    if (mode === "disabled") {
+      throw APIError.from("FORBIDDEN", { code: "EMAIL_PASSWORD_SIGN_UP_DISABLED", message: "Registration is disabled." });
+    }
+    return mode === "invite";
+  }
+
   return {
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
-        if (ctx.path !== "/sign-up/email") return;
+        if (ctx.path !== "/sign-up/email" || !(await needsInvite())) return;
         await assertInviteSignUpAllowed(db, { mode: "invite", headers: ctx.headers });
       }),
     },
@@ -101,6 +109,7 @@ export function inviteSignUpAuthOptions(db: Db) {
       user: {
         create: {
           before: async (user: Record<string, unknown>, ctx: { headers?: Headers } | null) => {
+            if (!(await needsInvite())) return { data: user };
             const token = normalizeInviteSignUpToken(ctx?.headers?.get(INVITE_SIGN_UP_TOKEN_HEADER));
             const invite = token ? await loadInviteBySignUpToken(db, token) : null;
             if (!evaluateInviteSignUp({ mode: "invite", token, invite }).allowed || !invite) {

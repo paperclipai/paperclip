@@ -76,6 +76,7 @@ export interface Config extends StorageConfig {
   authPublicBaseUrl: string | undefined;
   chatWebhookPublicBaseUrl: string | undefined;
   authSignUpMode: AuthSignUpMode;
+  authSignUpManaged: boolean;
   databaseMode: DatabaseMode;
   databaseUrl: string | undefined;
   databaseMigrationUrl: string | undefined;
@@ -391,6 +392,10 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       process.env.PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL,
     ),
     authSignUpMode,
+    authSignUpManaged: isCloudManagedInstance() || Boolean(
+      process.env.PAPERCLIP_AUTH_SIGN_UP?.trim() || process.env.PAPERCLIP_AUTH_DISABLE_SIGN_UP !== undefined
+      || fileConfig?.auth?.signUp || fileConfig?.auth?.disableSignUp
+    ),
     databaseMode: fileDatabaseMode,
     databaseUrl: process.env.DATABASE_URL ?? fileDbUrl,
     databaseMigrationUrl: process.env.DATABASE_MIGRATION_URL,

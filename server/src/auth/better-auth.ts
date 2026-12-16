@@ -13,6 +13,7 @@ import {
 import type { Config } from "../config.js";
 import { isPasswordAuthDisabled } from "./password-auth-policy.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
+import { readRegistrationMode, registrationPolicy } from "../services/registration-settings.js";
 import { inviteSignUpAuthOptions } from "./invite-sign-up-gate.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -264,14 +265,16 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
-  const inviteOptions = config.authSignUpMode === "invite" ? inviteSignUpAuthOptions(db) : undefined;
+  const editable = registrationPolicy(config)?.locked === false;
+  const inviteOptions = editable ? inviteSignUpAuthOptions(db, () => readRegistrationMode(db))
+    : config.authSignUpMode === "invite" ? inviteSignUpAuthOptions(db) : undefined;
   const authConfig = {
     baseURL: baseUrl,
     secret,
     trustedOrigins,
     database: drizzleAdapter(db, {
       provider: "pg",
-      transaction: config.authSignUpMode === "invite",
+      transaction: Boolean(inviteOptions),
       schema: {
         user: authUsers,
         session: authSessions,

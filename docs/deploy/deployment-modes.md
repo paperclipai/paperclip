@@ -85,6 +85,10 @@ The server reads the first value that is set, in this order:
 
 Existing configurations that set only the legacy flag keep their behavior. `PAPERCLIP_AUTH_DISABLE_PASSWORD=true` disables password sign-in and sign-up in every mode. An invitation cannot enable password authentication.
 
+On a self-hosted authenticated instance, instance administrators can change **Account registration** in **Instance Settings → General**. This affects future sign-ups across all companies, not existing sessions or company membership. Choosing Open requires confirmation. Each server reads the saved mode during sign-up, so no restart is needed. Reload an already open sign-in page to refresh its options.
+
+Explicit environment settings, `auth.signUp`, `auth.disableSignUp: true` and disabled password authentication lock the control. Removing an override restores the saved policy, or Open if none was saved. The legacy file default `disableSignUp: false` is not a lock. Cloud-managed and local-trusted instances do not offer this control.
+
 Invite mode also accepts the bootstrap CEO invite from `paperclipai auth bootstrap-ceo`, so a new instance can start in invite mode.
 
 Each invite can register **one account**. Registration atomically binds the invite to
