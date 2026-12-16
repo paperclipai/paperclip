@@ -90,9 +90,10 @@ export interface InstanceExperimentalSettings {
   enablePaperclipNotebook: boolean;
   /** Show and allow the built-in Google Workspace connector while its Google verification is pending. */
   enableGoogleWorkspaceConnector: boolean;
+  /** Show and allow the self-managed Google Workspace Paperclip Closed Beta connector. */
+  enableGoogleWorkspaceSelfManagedConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
-  enableCases: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
@@ -112,6 +113,8 @@ export interface InstanceExperimentalSettings {
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
+  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  enableRecords: boolean;
   enableDecisions: boolean;
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;

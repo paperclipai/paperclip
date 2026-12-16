@@ -116,7 +116,7 @@ export const PROVIDERS: ProviderCase[] = [
     secondaryResourceLabel: "Maya group chat",
     resourceType: "direct_message",
     externalUrl: "https://t.me/maya_paperclip_bot",
-    setupHeading: /Create Maya in Telegram/i,
+    setupHeading: /Create a Telegram bot for Maya/i,
     setupButton: "Connect bot",
   },
 ];
@@ -715,7 +715,11 @@ export async function installChatControlPlaneMock(
       await fulfill(route, { messageReceivedAt: null });
       return;
     }
-    if (pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-slack-self/link-intent` && method === "POST") {
+    if (
+      (pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-slack-self/link-intent` ||
+        pathname === `/api/chat-endpoints/${endpoint.id}/principals/principal-telegram-self/link-intent`) &&
+      method === "POST"
+    ) {
       await fulfill(route, { confirmationUrl: `https://paperclip.example.test/${seed.prefix}/chat-identity/confirm?token=e2e-self` });
       return;
     }
@@ -757,9 +761,9 @@ export async function installChatControlPlaneMock(
     ) {
       await fulfill(route, {
         principals: [
-          ...(provider.provider === "slack" && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
-            id: "link-slack-self", principalId: "principal-slack-self", externalLabel: "Test operator",
-            externalDetail: "operator@slack", lastConnectAt: new Date().toISOString(),
+          ...((provider.provider === "slack" || provider.provider === "telegram") && (slackIdentityLinked || endpoint.setup.step === "test") ? [{
+            id: `link-${provider.provider}-self`, principalId: `principal-${provider.provider}-self`, externalLabel: "Test operator",
+            externalDetail: `operator@${provider.provider}`, lastConnectAt: new Date().toISOString(),
             paperclipUserId: slackIdentityLinked ? "local-board" : null,
             status: slackIdentityLinked ? "linked" : "pending",
           }] : []),
@@ -1016,7 +1020,9 @@ export async function fillProviderSetup(page: Page, provider: ProviderCase) {
     await page.getByLabel("Server ID").fill("1457808928258658549");
     await page.getByLabel("Bot token").fill("discord-e2e-redacted");
   } else {
-    await page.getByLabel("Bot token").fill("123456:e2e-redacted");
+    await page
+      .getByLabel("Bot token")
+      .fill("123456:AAH_e2e-redacted-token-0123456789abcdef");
   }
   await page.getByRole("button", { name: provider.setupButton }).click();
 }
@@ -1033,11 +1039,14 @@ export function expectedCredentialKeys(provider: Provider): string[] {
 export async function expectSetupRail(page: Page, newDraft = false) {
   const rail = page.getByRole("navigation", { name: "Connection setup progress" });
   await expect(rail).toBeVisible();
-  const labels = new URL(page.url()).searchParams.get("provider") === "slack"
+  const provider = new URL(page.url()).searchParams.get("provider");
+  const labels = provider === "slack"
     ? newDraft
       ? ["Choose agent", "App configuration access token", "Install Slack app", "Send a message"]
       : ["Choose agent", "Create Slack app", "Add credentials", "Verify Slack connection", "Connect your Slack account", "Try it"]
-    : ["Choose agent", "Connect provider", "Try it"];
+    : provider === "telegram"
+      ? ["Choose agent", "Create bot & connect", "Bot avatar", "Connect your Telegram account", "Try it"]
+      : ["Choose agent", "Connect provider", "Try it"];
   await expect(rail.getByRole("listitem")).toHaveCount(labels.length);
   for (const label of labels) {
     await expect(rail.getByText(label, { exact: true })).toBeVisible();
@@ -1212,16 +1221,12 @@ export async function expectMinimumProviderSetup(page: Page, provider: ProviderC
 
   await expect(page.getByText("/newbot", { exact: true })).toBeVisible();
   await expect(page.getByText(/username ending in/)).toBeVisible();
-  await expect(page.getByText(/\/task@bot_username/)).toBeVisible();
-  await expect(
-    page.getByText(/ordinary mentions are not delivered/),
-  ).toBeVisible();
   await expect(page.getByLabel("Bot token")).toHaveAttribute(
     "type",
     "password",
   );
   await expect(
-    page.getByRole("button", { name: "Open BotFather" }),
+    page.getByRole("link", { name: /Open @BotFather/ }),
   ).toBeVisible();
 }
 
@@ -1235,6 +1240,14 @@ export async function expectProviderTryInstructions(
     }
     await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
     await expect(page.getByRole("link", { name: "Open Slack", exact: true })).toHaveCount(0);
+    return;
+  }
+  if (provider.provider === "telegram") {
+    const botLink = page.getByRole("link", { name: /Open @maya_paperclip_bot in Telegram/ });
+    await expect(botLink).toBeVisible();
+    await expect(botLink).toHaveAttribute("href", provider.externalUrl);
+    await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
+    await expect(page.getByText(/\/task@maya_paperclip_bot/)).toBeVisible();
     return;
   }
   const expected =

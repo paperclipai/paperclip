@@ -412,6 +412,59 @@ describe("managed GitHub launcher environment", () => {
     expect(JSON.parse(env.PAPERCLIP_GIT_METADATA_ROOTS!)).toEqual([await realpath(path.join(fixture.root, ".git"))]);
   });
 
+  describe("over a slow SSH link", () => {
+    // Each SSH command opens a new connection (ConnectTimeout=10) and sources
+    // the host's login profiles before it runs. Model a link whose round trip
+    // exceeds 15 seconds but stays within that connection budget plus profile
+    // startup; the runner enforces the caller's timeout like runSshCommand.
+    async function slowSshTarget(linkLatencyMs: number) {
+      const fixture = await sandbox("usr/bin");
+      const execute = fixture.runner.execute.getMockImplementation()!;
+      fixture.runner.execute.mockImplementation(async (input) => {
+        if ((input.timeoutMs ?? 15_000) < linkLatencyMs) {
+          return { exitCode: null, signal: null, timedOut: true, stdout: "", stderr: "",
+            pid: null, startedAt: new Date().toISOString() };
+        }
+        return execute(input);
+      });
+      vi.spyOn(ssh, "createSshCommandManagedRuntimeRunner").mockReturnValue(fixture.runner);
+      const target = { kind: "remote" as const, transport: "ssh" as const, remoteCwd: fixture.root,
+        spec: { host: "mac.example.test", port: 22, username: "runner", remoteCwd: fixture.root,
+          remoteWorkspacePath: fixture.root, privateKey: null, knownHosts: null, strictHostKeyChecking: true } };
+      return { fixture, target };
+    }
+
+    it("prepares the Git context and GitHub launchers when a command takes 20 seconds", async () => {
+      const { fixture, target } = await slowSshTarget(20_000);
+      const env = await prepareGitHubExecutionEnvironment({
+        target, cwd: "/controller-only", env: {}, hostCredentials: false, networkAccess: true,
+      });
+      expect(env.PAPERCLIP_GITHUB_AUTH_MODE).toBe("managed");
+
+      const launchers = await prepareGitHubOperationLaunchers({
+        runId: "slow-ssh", target, cwd: "/controller-only", env,
+      });
+      expect(launchers.PAPERCLIP_GITHUB_LAUNCHER_DIR).toContain(path.join(fixture.root, ".paperclip-runtime"));
+      await expect(cleanupGitHubOperationLaunchers({ runId: "slow-ssh", target })).resolves.toBeUndefined();
+    });
+
+    it("still reports a hung SSH Git context probe with the stable code", async () => {
+      const { target } = await slowSshTarget(120_000);
+      await expect(prepareGitHubExecutionEnvironment({
+        target, cwd: "/controller-only", env: {}, hostCredentials: false, networkAccess: true,
+      })).rejects.toMatchObject({ code: EXECUTION_TARGET_GIT_CONTEXT_UNAVAILABLE_CODE,
+        message: "Could not read execution-target Git context: the probe timed out" });
+    });
+
+    it("keeps the sandbox preparation budget unchanged", async () => {
+      const fixture = await sandbox("usr/bin");
+      await prepareGitHubExecutionEnvironment({
+        target: fixture.target, cwd: fixture.root, env: {}, hostCredentials: false, networkAccess: true,
+      });
+      expect(fixture.runner.execute).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 15_000 }));
+    });
+  });
+
   it("uses target Git configuration without importing controller credentials", async () => {
     const fixture = await sandbox("usr/bin");
     vi.stubEnv("GH_TOKEN", "controller-secret");

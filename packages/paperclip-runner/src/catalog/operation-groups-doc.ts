@@ -101,7 +101,7 @@ export interface OperationGroupsInput {
 
 const EXPECTED_EVENT_COUNT = 108;
 const EXPECTED_COMMAND_COUNT = 18;
-const EXPECTED_SCENARIO_COUNT = 106;
+const EXPECTED_SCENARIO_COUNT = 103;
 const EXPECTED_BEHAVIOR_GROUP_COUNT = 16;
 
 export function validateOperationGroupsInput(input: OperationGroupsInput): void {
@@ -280,7 +280,7 @@ export function renderOperationGroupsDocument(input: OperationGroupsInput): stri
     "",
     "Status: canonical explanatory contract for the Paperclip runner V1 surface.",
     "",
-    "This document keeps three independent meanings of **group** separate. PRP families describe wire evidence and controller commands; capability placement decides who owns an operation; behavioral eval groups organize the 106 scenario corpus. None of the three axes can be used as a substitute for another.",
+    "This document keeps three independent meanings of **group** separate. PRP families describe wire evidence and controller commands; capability placement decides who owns an operation; behavioral eval groups organize the 103 scenario corpus. None of the three axes can be used as a substitute for another.",
     "",
     `The generated totals are **${eventTypes.length} PRP events in ${families(eventTypes).length} event families**, **${commandTypes.length} controller commands in ${families(commandTypes).length} command families**, **${controlPlaneOperationIds.length} control-plane operations**, **${canonicalOperations.length} reconciled semantic operations** (${always.length} always, ${optional.length} optional), and **${scenarios.length} scenarios in ${source.behaviorGroups.length} behavior groups**.`,
     "",
@@ -470,7 +470,7 @@ export function renderOperationGroupsDocument(input: OperationGroupsInput): stri
     "- the package-exported `CAPABILITY_CANONICAL_CATALOG` in `src/catalog/` — the 41-operation authority, including enriched mock/redaction and divergence facts.",
     "- `src/tools/capability-semantic-tool-types.ts` — 10 control-plane-owned operation IDs.",
     "- `protocol/schemas/event.schema.json` and `command.schema.json` — PRP event/command members and families.",
-    "- `spec/capability/eval-traceability.yaml` — all 16 groups and 106 scenario identities/source anchors.",
+    "- `spec/capability/eval-traceability.yaml` — all 16 groups and 103 scenario identities/source anchors.",
     "- `spec/capability/source-contract.json` and `mcp-tool-map.yaml` — legacy MCP placement and fold authority.",
     "- `generated/capability/semantic-tool-contracts.json` — generated provider contract; it must equal the live catalog exactly.",
     "- `src/catalog/index.ts` and `src/index.ts` — package export path for the canonical reconciliation authority.",

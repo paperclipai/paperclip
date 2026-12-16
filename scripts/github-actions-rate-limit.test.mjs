@@ -122,3 +122,168 @@ test("the release CLI reports safe quota evidence and cannot publish proof or ca
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("release-ci-reader token source is reported safely and falls back once on HTTP 401", async () => {
+  const seenAuth = [];
+  const logs = [];
+  let clock = Date.UTC(2000, 0, 1);
+  const responses = [
+    { status: 401 },
+    { status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "1000", "x-ratelimit-reset": reset } },
+    { status: 200 },
+  ];
+  const api = createActionsReader({
+    token: "app-read-secret",
+    tokenSource: "release-ci-reader",
+    fallbackToken: "job-fallback-secret",
+    fallbackTokenSource: "github.token",
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+    log: message => logs.push(message),
+    fetchImpl: async (_url, init) => {
+      seenAuth.push(init.headers.Authorization);
+      const next = responses.shift();
+      return new Response(JSON.stringify({ ok: true }), next);
+    },
+  });
+  await api("/repos/paperclipai/paperclip/actions/runs");
+  assert.deepEqual(seenAuth, ["Bearer app-read-secret", "Bearer job-fallback-secret", "Bearer job-fallback-secret"]);
+  assert.match(logs[0], /read token expired \(HTTP 401\); falling back to job token/);
+  assert.match(logs[1], /credential: github\.token/);
+  assert.doesNotMatch(logs.join(""), /app-read-secret|job-fallback-secret/);
+
+  // A direct rate limit on the app token reports credential: release-ci-reader.
+  const appLimited = fixture([{ status: 429, headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0" } }],
+    { attempts: 1, tokenSource: "release-ci-reader" });
+  await assert.rejects(appLimited.api("/repos/x"), /HTTP 429; credential: release-ci-reader; limit: 5000; remaining: 0/);
+
+  // If the fallback token also returns 401, fail immediately without looping.
+  const doubleExpired = fixture([{ status: 401 }, { status: 401 }], {
+    token: "app-read-secret",
+    fallbackToken: "job-fallback-secret",
+  });
+  await assert.rejects(doubleExpired.api("/repos/x"), /GitHub Actions read failed \(HTTP 401\)/);
+  assert.equal(doubleExpired.calls.length, 2);
+});
+
+test("watch-release-source separates GITHUB_READ_TOKEN for GET reads from GITHUB_TOKEN for writes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "watch-release-token-split-"));
+  try {
+    const mock = join(dir, "fetch.mjs");
+    const authLog = join(dir, "auth.jsonl");
+    const sha = "a".repeat(40);
+    writeFileSync(mock, `import { appendFileSync } from "node:fs";
+const sha = ${JSON.stringify(sha)};
+const logPath = ${JSON.stringify(authLog)};
+globalThis.fetch = async (url, init) => {
+  const method = init?.method ?? "GET";
+  appendFileSync(logPath, JSON.stringify({ method, url: String(url), auth: init?.headers?.Authorization }) + "\\n");
+  const path = new URL(url).pathname;
+  if (method === "GET") {
+    if (path.endsWith("/actions/workflows/cloud-migrator-artifacts.yml")) return Response.json({ id: 2, path: ".github/workflows/cloud-migrator-artifacts.yml" });
+    if (path.endsWith("/actions/workflows/2/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
+    if (path.endsWith("/actions/runs/10/attempts/1/jobs")) return Response.json({ total_count: 0, jobs: [] });
+    if (path.endsWith("/actions/workflows/cloud-readiness.yml")) return Response.json({ id: 1, path: ".github/workflows/cloud-readiness.yml" });
+    if (path.endsWith("/actions/workflows/1/runs")) return Response.json({
+      total_count: 1,
+      workflow_runs: [{
+        id: 50, workflow_id: 1, path: ".github/workflows/cloud-readiness.yml",
+        head_sha: sha, head_branch: "master", event: "push", run_attempt: 1, status: "in_progress",
+        repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+        head_repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+      }],
+    });
+    if (path.endsWith("/actions/runs/50/attempts/1/jobs")) return Response.json({
+      total_count: 1,
+      jobs: [{
+        id: 501, name: "ci / verify", status: "completed", conclusion: "failure",
+        head_sha: sha, run_id: 50, run_attempt: 1,
+        html_url: "https://github.com/paperclipai/paperclip/actions/runs/50/job/501",
+      }],
+    });
+    if (path.endsWith("/actions/runs/50")) return Response.json({
+      id: 50, workflow_id: 1, path: ".github/workflows/cloud-readiness.yml",
+      head_sha: sha, head_branch: "master", event: "push", run_attempt: 1, status: "in_progress",
+      repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+      head_repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+    });
+    if (path.endsWith("/check-runs/501/annotations")) return Response.json([{ message: "Test assertion failed" }]);
+    if (path.endsWith("/actions/runs/10")) return Response.json({
+      id: 10, run_attempt: 1, head_sha: sha, head_branch: "master", event: "push",
+      path: ".github/workflows/docker.yml", status: "in_progress",
+      repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+      head_repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+    });
+  }
+  if (method === "POST" && (path.endsWith("/actions/runs/50/cancel") || path.endsWith("/actions/runs/10/cancel"))) {
+    return new Response(null, { status: 202 });
+  }
+  return new Response("unexpected " + method + " " + path, { status: 500 });
+};`);
+    const result = spawnSync(process.execPath, ["--import", mock, new URL("./watch-release-source.mjs", import.meta.url).pathname], {
+      encoding: "utf8",
+      timeout: 5000,
+      env: {
+        ...process.env,
+        GITHUB_TOKEN: "job-write-token",
+        GITHUB_READ_TOKEN: "app-read-token",
+        GITHUB_TOKEN_SOURCE: "release-ci-reader",
+        GITHUB_REPOSITORY: "paperclipai/paperclip",
+        GITHUB_REF: "refs/heads/master",
+        GITHUB_SHA: sha,
+        GITHUB_RUN_ID: "10",
+        GITHUB_RUN_ATTEMPT: "1",
+      },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    const records = readFileSync(authLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const reads = records.filter(r => r.method === "GET");
+    const writes = records.filter(r => r.method === "POST");
+    assert.ok(reads.length > 0, "expected GET reads");
+    assert.equal(writes.length, 2, "expected cancel POSTs for readiness and image runs");
+    assert.ok(reads.every(r => r.auth === "Bearer app-read-token"), `all GETs must use GITHUB_READ_TOKEN: ${JSON.stringify(reads)}`);
+    assert.ok(writes.every(r => r.auth === "Bearer job-write-token"), `all POSTs must use GITHUB_TOKEN: ${JSON.stringify(writes)}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("readSourceVerification caches static workflow metadata per reader instance", async () => {
+  const { readSourceVerification } = await import("./cloud-source-verification.mjs");
+  const sha = "a".repeat(40);
+  let workflowLookups = 0;
+  const api = async (path) => {
+    if (path.endsWith("/actions/workflows/cloud-readiness.yml")) {
+      workflowLookups += 1;
+      return { id: 42, path: ".github/workflows/cloud-readiness.yml" };
+    }
+    if (path.includes("/actions/workflows/42/runs")) {
+      return { total_count: 0, workflow_runs: [] };
+    }
+    throw new Error(`unexpected path: ${path}`);
+  };
+  await readSourceVerification(sha, api);
+  await readSourceVerification(sha, api);
+  await readSourceVerification(sha, api);
+  assert.equal(workflowLookups, 1);
+});
+
+test("listRunnerImageRuns uses provided ETag-capable actions reader", async () => {
+  const { listRunnerImageRuns } = await import("./runner-image-resolve.mjs");
+  const sha = "b".repeat(40);
+  const seen = [];
+  const api = createActionsReader({
+    token: "app-read-token",
+    fetchImpl: async (_url, init) => {
+      seen.push(init.headers["If-None-Match"]);
+      if (seen.length === 1) {
+        return new Response(JSON.stringify({ workflow_runs: [{ id: 7 }] }), {
+          status: 200,
+          headers: { etag: 'W/"runner-runs-1"' },
+        });
+      }
+      return new Response(null, { status: 304 });
+    },
+  });
+  assert.deepEqual(await listRunnerImageRuns(sha, { api }), [{ id: 7 }]);
+  assert.deepEqual(await listRunnerImageRuns(sha, { api }), [{ id: 7 }]);
+  assert.deepEqual(seen, [undefined, 'W/"runner-runs-1"']);
+});

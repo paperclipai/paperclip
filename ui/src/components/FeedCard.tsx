@@ -289,6 +289,7 @@ function resolveContent(
   agentMap: Map<string, Agent>,
   entityNameMap: Map<string, string>,
   entityTitleMap: Map<string, string> | undefined,
+  userLabels?: ReadonlyMap<string, string>,
 ): CardContent {
   const details = event.details as Record<string, unknown> | null;
   const actor = event.actorType === "agent" ? agentMap.get(event.actorId) ?? null : null;
@@ -297,7 +298,7 @@ function resolveContent(
     (event.actorType === "system"
       ? "System"
       : event.actorType === "user"
-        ? "Board"
+        ? userLabels?.get(event.actorId) ?? "User"
         : event.actorId || "Unknown");
 
   const entityTitle = entityTitleMap?.get(`${event.entityType}:${event.entityId}`) ?? null;
@@ -401,6 +402,7 @@ interface FeedCardProps {
   agentMap: Map<string, Agent>;
   entityNameMap: Map<string, string>;
   entityTitleMap?: Map<string, string>;
+  userLabels?: ReadonlyMap<string, string>;
   isActive?: boolean;
   /** Tier 2 treatment: mutes the verb and title text. Actor name and
    *  timestamp retain their color; leading icon retains its color. */
@@ -416,13 +418,14 @@ export function FeedCard({
   agentMap,
   entityNameMap,
   entityTitleMap,
+  userLabels,
   isActive = false,
   isMuted = false,
   isPinned = false,
   className,
 }: FeedCardProps) {
   const details = event.details as Record<string, unknown> | null;
-  const content = resolveContent(event, agentMap, entityNameMap, entityTitleMap);
+  const content = resolveContent(event, agentMap, entityNameMap, entityTitleMap, userLabels);
   const verb = formatVerb(event.action, details, isPinned ? "pinned" : "chronological");
   const iconSpec = getIconSpec(event, details, isActive);
 

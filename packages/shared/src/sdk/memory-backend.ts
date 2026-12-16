@@ -1,4 +1,8 @@
 import {
+  extractTagLabelsFromKvLabels,
+  mergeLegacyLabelsIntoKvLabels,
+} from "../unified-labels.js";
+import {
   applyKvLabelMutation,
   BUILT_IN_COMPANY_SCHEMAS,
   canonicalizeJsonSchema,
@@ -47,6 +51,7 @@ import {
   type WhoAmIView,
 } from "../headless/index.js";
 import type { IssuePriority, IssueStatus } from "../constants.js";
+import { createInMemoryRecordsStore } from "./memory-records.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -222,7 +227,7 @@ export function createInMemoryPaperclipBackend(
     return {
       ...view,
       kvLabels: { ...view.kvLabels },
-      tagLabels: [...view.tagLabels],
+      tagLabels: extractTagLabelsFromKvLabels(view.kvLabels, view.tagLabels),
       blocks: [...view.blocks],
       blockedByIssueIds: [...view.blockedByIssueIds],
     };
@@ -280,6 +285,17 @@ export function createInMemoryPaperclipBackend(
     }
     return null;
   };
+
+  const recordsStore = createInMemoryRecordsStore({
+    companyId,
+    nextUuid: () => makeUuid(uuidSeq++),
+    nowIso,
+    findIssue: (idOrIdentifier) => {
+      const found = findIssue(idOrIdentifier);
+      return found ? publicIssueView(found) : null;
+    },
+    findAgentRole: (agentId) => agents.get(agentId)?.role ?? null,
+  });
 
   const authenticate = (
     headers: Headers,
@@ -770,7 +786,9 @@ export function createInMemoryPaperclipBackend(
     const pathname = url.pathname;
 
     let bodyJson: unknown = undefined;
-    if (typeof init?.body === "string" && init.body.length > 0) {
+    if (typeof FormData !== "undefined" && init?.body instanceof FormData) {
+      bodyJson = init.body;
+    } else if (typeof init?.body === "string" && init.body.length > 0) {
       try {
         bodyJson = JSON.parse(init.body);
       } catch {
@@ -1017,6 +1035,10 @@ export function createInMemoryPaperclipBackend(
       const assigneeAgentId =
         typeof rawAssigneeAgentId === "string" ? rawAssigneeAgentId : null;
 
+      const unifiedPostKvLabels = mergeLegacyLabelsIntoKvLabels(
+        parsed.data.labels ?? {},
+        (parsed.data.tagLabels ?? []).map((name) => ({ name })),
+      );
       const stored: StoredIssue = {
         id,
         companyId,
@@ -1032,8 +1054,8 @@ export function createInMemoryPaperclipBackend(
         assigneeAgentId,
         assigneeUserId: null,
         actorProfile: actor.actorProfile,
-        kvLabels: { ...(parsed.data.labels ?? {}) },
-        tagLabels: [...(parsed.data.tagLabels ?? [])],
+        kvLabels: unifiedPostKvLabels,
+        tagLabels: extractTagLabelsFromKvLabels(unifiedPostKvLabels),
         blocks: combinedBlocks,
         resultSchemaRef: resultSchemaRef ?? null,
         blockedByIssueIds: [],
@@ -1176,6 +1198,10 @@ export function createInMemoryPaperclipBackend(
         const ts = nowIso();
         const scope: IssueScope = task.board ? "board" : ch ? "channel" : "board";
 
+        const unifiedTaskKvLabels = mergeLegacyLabelsIntoKvLabels(
+          task.labels,
+          task.tagLabels.map((name) => ({ name })),
+        );
         const stored: StoredIssue = {
           id,
           companyId,
@@ -1191,8 +1217,8 @@ export function createInMemoryPaperclipBackend(
           assigneeAgentId: task.assigneeAgentId ?? null,
           assigneeUserId: null,
           actorProfile: actor.actorProfile,
-          kvLabels: { ...task.labels },
-          tagLabels: [...task.tagLabels],
+          kvLabels: unifiedTaskKvLabels,
+          tagLabels: extractTagLabelsFromKvLabels(unifiedTaskKvLabels),
           blocks: [...task.blocks],
           resultSchemaRef: task.resultSchema ?? null,
           blockedByIssueIds,
@@ -1523,6 +1549,7 @@ export function createInMemoryPaperclipBackend(
       }
 
       issue.kvLabels = applied.labels;
+      issue.tagLabels = extractTagLabelsFromKvLabels(applied.labels);
       issue.updatedAt = nowIso();
       const evt = emitEvent("labels.changed", actor, {
         channel: issue.channel,
@@ -2471,6 +2498,11 @@ export function createInMemoryPaperclipBackend(
           "cache-control": "no-cache",
         },
       });
+    }
+
+    const recordsResponse = recordsStore.handleRequest(method, url, bodyJson, actor);
+    if (recordsResponse) {
+      return recordsResponse;
     }
 
     return errorResponse(

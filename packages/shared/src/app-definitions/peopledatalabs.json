@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "peopledatalabs",
+  "name": "People Data Labs",
+  "description": "Autocomplete and normalize B2B companies, locations, and schools, and enrich person, company, and job title records in People Data Labs.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/peopledatalabs.png"
+  },
+  "urlPatterns": [
+    "https://api.peopledatalabs.com/*",
+    "https://dashboard.peopledatalabs.com/*",
+    "https://www.peopledatalabs.com/*"
+  ],
+  "docsUrl": "https://docs.peopledatalabs.com/docs/reference-api-overview",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.peopledatalabs.com/docs/reference-api-overview",
+    "read": [
+      "peopledatalabs_autocomplete",
+      "peopledatalabs_clean_company",
+      "peopledatalabs_clean_location",
+      "peopledatalabs_clean_school",
+      "peopledatalabs_enrich_person",
+      "peopledatalabs_enrich_company",
+      "peopledatalabs_enrich_job_title"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "peopledatalabs-default-v1",
+    "version": 1,
+    "text": "When using People Data Labs, prefer zero-credit autocomplete and clean lookups before running credit-consuming enrichment calls. For person or company enrichment, supply specific identifiers such as email, domain, or social profile and set minLikelihood when precision matters. Never loop unbounded enrichment batches without confirming the expected credit budget, and stop and report cleanly on HTTP 402 (credits exhausted) or 429 (rate limited)."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a People Data Labs API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to People Data Labs API v5 with your API key from the People Data Labs Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.peopledatalabs.com/v5"
+      },
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "People Data Labs API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your People Data Labs API key",
+          "secret": true,
+          "helperMd": "Copy your API key from the People Data Labs Dashboard (https://dashboard.peopledatalabs.com/api-keys). Paperclip sends it as the X-Api-Key header to https://api.peopledatalabs.com/v5."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-Api-Key"
+      },
+      "guidanceMd": "Copy your API key from the People Data Labs Dashboard (https://dashboard.peopledatalabs.com/api-keys), then paste it here. Paperclip stores it in the vault and sends it to https://api.peopledatalabs.com/v5.",
+      "warnings": [
+        "Person, company, and job title enrichment calls consume account enrichment credits on match; autocomplete and clean lookups are zero-credit.",
+        "Discovered read actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://dashboard.peopledatalabs.com/api-keys",
+        "docs": "https://docs.peopledatalabs.com/docs/reference-api-overview"
+      },
+      "riskTier": "S2",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Autocomplete, normalize, and enrich B2B data",
+        "description": "Autocomplete entities, normalize companies, locations, and schools, and enrich person, company, and job title records."
+      }
+    }
+  ]
+}

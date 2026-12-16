@@ -6,14 +6,20 @@ import {
   channels,
   companies,
   issueBatchIdempotencyKeys,
+  issueLabels,
   issueRelations,
   issues,
+  labels,
   primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
 import {
   applyKvLabelMutation,
+  effectiveLabelCatalogKey,
+  extractTagLabelsFromKvLabels,
+  isReservedKvLabelKey,
   KvLabelMutationSchema,
+  mergeLegacyLabelsIntoKvLabels,
   validateAndSortBatchPlan,
   type BatchCreatedTaskItem,
   type BatchCreateIssuesResult,
@@ -146,7 +152,26 @@ export async function mutateIssueKvLabels(
       enforceHeadlessScopes(actor, { action: "label" });
     }
 
-    const currentKvLabels = (locked.kvLabels ?? {}) as Record<string, string>;
+    const existingLegacyRows = await tx
+      .select({
+        labelId: labels.id,
+        name: labels.name,
+        labelKey: labels.labelKey,
+        labelValue: labels.labelValue,
+      })
+      .from(issueLabels)
+      .innerJoin(labels, eq(issueLabels.labelId, labels.id))
+      .where(
+        and(
+          eq(issueLabels.issueId, locked.id),
+          eq(issueLabels.companyId, actor.companyId),
+        ),
+      );
+
+    const currentKvLabels = mergeLegacyLabelsIntoKvLabels(
+      (locked.kvLabels ?? {}) as Record<string, string>,
+      existingLegacyRows,
+    );
     const applied = applyKvLabelMutation(currentKvLabels, parsed.data);
     if (!applied.ok) {
       throw conflict("Label Compare-And-Swap precondition failed", {
@@ -165,6 +190,41 @@ export async function mutateIssueKvLabels(
         updatedAt: now,
       })
       .where(eq(issues.id, locked.id));
+
+    // Keep legacy `issue_labels` consistent when empty-string tags are added, upgraded, or removed.
+    const nextTagKeys = Object.entries(applied.labels)
+      .filter(([k, v]) => !isReservedKvLabelKey(k) && v === "")
+      .map(([k]) => k);
+    if (existingLegacyRows.length > 0 || nextTagKeys.length > 0) {
+      const companyLabelRows = await tx
+        .select({
+          id: labels.id,
+          name: labels.name,
+          labelKey: labels.labelKey,
+          labelValue: labels.labelValue,
+        })
+        .from(labels)
+        .where(eq(labels.companyId, actor.companyId));
+      const matchedLabelIds = new Set<string>();
+      for (const tagKey of nextTagKeys) {
+        const match = companyLabelRows.find(
+          (row) =>
+            (row.labelValue === null || row.labelValue === "") &&
+            effectiveLabelCatalogKey(row) === tagKey,
+        );
+        if (match) matchedLabelIds.add(match.id);
+      }
+      await tx.delete(issueLabels).where(eq(issueLabels.issueId, locked.id));
+      if (matchedLabelIds.size > 0) {
+        await tx.insert(issueLabels).values(
+          Array.from(matchedLabelIds).map((labelId) => ({
+            issueId: locked.id,
+            labelId,
+            companyId: actor.companyId,
+          })),
+        );
+      }
+    }
 
     await touchChannelsLastActivity(tx, [locked.channelId], now);
 
@@ -427,6 +487,11 @@ export async function createBatchIssuesPlan(
       const taskIssueId = randomUUID();
       const privacyRootIssueId = taskVisibility === "private" ? taskIssueId : null;
 
+      const unifiedBatchTaskKv = mergeLegacyLabelsIntoKvLabels(
+        task.labels,
+        task.tagLabels.map((name) => ({ name })),
+      );
+
       const [inserted] = await tx
         .insert(issues)
         .values({
@@ -446,7 +511,7 @@ export async function createBatchIssuesPlan(
           createdByUserId: actor.agentId ? null : actor.userId,
           createdByProfile: actor.actorProfile,
           responsibleUserId: actor.responsibleUserId,
-          kvLabels: task.labels,
+          kvLabels: unifiedBatchTaskKv,
           schemaBlocks: task.blocks,
           resultSchemaRef: cfg.resultSchemaRef,
           issueNumber,
@@ -463,10 +528,14 @@ export async function createBatchIssuesPlan(
         createdByKey.set(task.key, inserted!);
       }
 
-      const attachedTagNames =
+      const rawAttachedTagNames =
         task.tagLabels.length > 0
           ? await attachTagLabels(tx, companyId, inserted!.id, task.tagLabels)
           : [];
+      const attachedTagNames = extractTagLabelsFromKvLabels(
+        unifiedBatchTaskKv,
+        rawAttachedTagNames,
+      );
 
       const blockerIds: string[] = [];
       let hasOpenBlocker = false;
@@ -545,8 +614,8 @@ export async function createBatchIssuesPlan(
           key: task.key,
           title: credentialSafeTaskTitle(task.title),
           ...(description ? { description: description.slice(0, 4000) } : {}),
-          labels: task.labels,
-          kvLabels: task.labels,
+          labels: unifiedBatchTaskKv,
+          kvLabels: unifiedBatchTaskKv,
           tagLabels: attachedTagNames,
           blockedByIssueIds: blockerIds,
         },
@@ -560,7 +629,7 @@ export async function createBatchIssuesPlan(
           type: "task.ready",
           payload: {
             key: task.key,
-            kvLabels: task.labels,
+            kvLabels: unifiedBatchTaskKv,
             tagLabels: attachedTagNames,
           },
         });

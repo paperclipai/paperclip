@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "slug": "aftership",
+  "name": "AfterShip",
+  "description": "Track shipments, inspect delivery checkpoints, list enabled carriers, and create, update, or delete trackings via AfterShip Tracking API.",
+  "categories": [
+    "commerce",
+    "productivity"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/aftership.png"
+  },
+  "urlPatterns": [
+    "https://admin.aftership.com/*",
+    "https://www.aftership.com/*",
+    "https://api.aftership.com/*"
+  ],
+  "docsUrl": "https://www.aftership.com/docs/tracking/quickstart/api-quick-start",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.aftership.com/docs/tracking/quickstart/api-quick-start",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "aftership_list_couriers",
+      "aftership_list_trackings",
+      "aftership_get_tracking"
+    ],
+    "write": [
+      "aftership_create_tracking",
+      "aftership_update_tracking"
+    ],
+    "destructive": [
+      "aftership_delete_tracking"
+    ]
+  },
+  "agentInstructions": {
+    "id": "aftership-default-v1",
+    "version": 1,
+    "title": "Tell agents to use AfterShip",
+    "text": "Use AfterShip to inspect shipping carriers, list and search shipment trackings, read delivery checkpoints, and create, update, or delete trackings in the connected AfterShip account. Start with aftership_list_couriers or aftership_list_trackings to resolve exact carrier slugs and tracking IDs before calling aftership_get_tracking, aftership_update_tracking, or aftership_delete_tracking. Share only the non-secret tracking numbers, order IDs, and carrier statuses needed for the user's request, and if a write fails or times out with an uncertain outcome, list trackings before retrying to avoid duplicates."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect AfterShip Tracking with an API key from Organization Settings -> API keys.",
+      "defaults": {
+        "serverUrl": "https://api.aftership.com"
+      },
+      "keyPlacement": {
+        "location": "header",
+        "name": "as-api-key",
+        "prefix": ""
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "AfterShip API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your AfterShip API key",
+          "helperMd": "Create a Tracking API key in AfterShip under Organization Settings -> API keys."
+        }
+      ],
+      "guidanceMd": "Create a Tracking API key in **AfterShip Admin** (`Organization Settings -> API keys`) with Tracking read/write and Carriers read permissions, and paste it here. Paperclip sends the key in the `as-api-key` header to `https://api.aftership.com` and exposes 6 reviewed tools (3 read, 3 write) defaulted to Allowed.",
+      "consoleLinks": {
+        "console": "https://admin.aftership.com/tracking/",
+        "docs": "https://www.aftership.com/docs/tracking/quickstart/api-quick-start"
+      },
+      "riskTier": "S3",
+      "recommendedDefaults": {
+        "access": "all_agents",
+        "askFirstRiskLevels": []
+      },
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "List carriers, read shipment trackings and checkpoints, and create, update, or delete trackings in AfterShip."
+      }
+    }
+  ]
+}

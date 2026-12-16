@@ -9,6 +9,10 @@ import { directHumanCommentCondition } from "./issue-participation.js";
  */
 export const ISSUE_BATCH_CHUNK_CONCURRENCY = 4;
 
+export function toArray<T>(rows: unknown): T[] {
+  return (Array.isArray(rows) ? rows : Array.from(rows as Iterable<unknown>)) as T[];
+}
+
 export function parseSqlTimestamp(value: unknown): Date | null {
   if (value == null) return null;
   if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
@@ -132,6 +136,7 @@ export async function readUserCommentStatsForIssues(
         LEFT JOIN ${issueReadStates} rs
           ON rs.company_id = ${companyId}
           AND rs.issue_id = ${issues.id}
+          AND rs.issue_id = ANY(${sql.param(issueIdChunk)}::uuid[])
           AND rs.user_id = ${userId}
         WHERE ${issues.companyId} = ${companyId}
           AND ${issues.id} = ANY(${sql.param(issueIdChunk)}::uuid[])
