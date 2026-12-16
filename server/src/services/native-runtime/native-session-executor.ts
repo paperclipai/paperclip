@@ -6237,7 +6237,7 @@ export async function recoverPluginRunnerCheckpoint(input: {
   db: Db;
   execution: NativeExecutionInput;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
-}, scoped: string): Promise<{ checkpointUnavailable?: true } | void> {
+}, scoped: string): Promise<{ checkpointUnavailable?: true; quarantinedOwnerRetired?: true } | void> {
   const target = input.runnerExecutionTarget;
   if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask || !target.leaseId ||
       target.sandboxLeaseAcquisition?.outcome === "resumed") return;
@@ -6304,8 +6304,9 @@ export async function recoverPluginRunnerCheckpoint(input: {
     if (isConfirmedStoppedUnavailablePluginCheckpoint(error)) {
       if (!journalUnchanged()) return deny("journal_changed");
       if (quarantined) {
-        const retired = resolve(dirname(root), `${basename(scoped)}.retired_unavailable.${Date.now()}-${randomUUID()}`);
+        const retired = resolve(dirname(root), `${basename(scoped)}.retired_unavailable.${Date.now()}.${process.pid}.${randomUUID()}`);
         renameSync(root, retired);
+        return { checkpointUnavailable: true, quarantinedOwnerRetired: true };
       }
       return { checkpointUnavailable: true };
     }
@@ -6894,7 +6895,7 @@ async function readAndSavePluginRunnerCheckpoint(
   savePluginRunnerCheckpoint(root, result.state, identity);
 }
 
-async function migrateRunnerdStateRootForExecution(
+export async function migrateRunnerdStateRootForExecution(
   input: Omit<Parameters<typeof migrateRunnerdStateRoot>[0], "onPriorOwnerRetired">,
 ): Promise<{ binding?: VerifiedWarmTransitionBinding; priorOwnerRetired: boolean }> {
   let priorOwnerRetired = false;
@@ -6933,6 +6934,7 @@ async function migrateRunnerdStateRoot(input: {
   if (!input.restartRecovery && !input.retainedWarmOwnerRunId && !pluginCheckpointUnavailableConfirmed && !input.pluginCheckpointRecoveryAttempted) {
     const recovered = await recoverPluginRunnerCheckpoint(input, scoped);
     if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
+    if (recovered?.quarantinedOwnerRetired) input.onPriorOwnerRetired?.();
   }
   if (
     input.allowLocalRecovery &&
@@ -12203,6 +12205,7 @@ async function executePaperclipNativeSessionAttempt(
         pluginCheckpointRecoveryAttempted = true;
         const recovered = await recoverPluginRunnerCheckpoint(input, root);
         if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
+        if (recovered?.quarantinedOwnerRetired) priorOwnerRetired = true;
       }
     }
     if (durableIdentityMatchesSession(identity, input.execution) && identity.runId !== input.execution.binding.runId) {
@@ -12276,7 +12279,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointRecoveryAttempted,
     }));
     retainedTransition = migration.binding;
-    priorOwnerRetired = migration.priorOwnerRetired;
+    priorOwnerRetired = priorOwnerRetired || migration.priorOwnerRetired;
   }
   let durableRunnerBinding = input.useRunnerd
     ? loadRunnerdDurableBinding(input.execution, retainedTransition)
@@ -12700,7 +12703,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointUnavailableConfirmed,
     }));
     retainedTransition = migration.binding;
-    priorOwnerRetired = migration.priorOwnerRetired;
+    priorOwnerRetired = priorOwnerRetired || migration.priorOwnerRetired;
     const nextBinding = loadRunnerdDurableBinding(input.execution, retainedTransition);
     const nextRunnerInstanceId = nextBinding?.runnerInstanceId ?? input.runnerInstanceId;
     const runnerInstanceChanged = nextRunnerInstanceId !== effectiveRunnerInstanceId;
