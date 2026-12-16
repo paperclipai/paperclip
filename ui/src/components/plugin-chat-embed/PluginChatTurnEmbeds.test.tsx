@@ -554,4 +554,68 @@ describe("PluginChatTurnEmbeds", () => {
     expect(observedGroupMaps.at(-1)).toBe(populatedMap);
     expect(parseCalls).toBe(parseCallsBeforeRerender);
   });
+
+  it("recovers embeds posted during an active run's pre-subscription window when stream becomes healthy, while skipping self-invalidation on idle initial socket settlement", async () => {
+    // 1. Active run starts while stream.healthy is initially false -> post-subscription recovery fetches missed card
+    pluginState.connected = true;
+    pluginState.healthy = false;
+    pluginState.epoch = 0;
+    listRuns.mockResolvedValue([{ id: "run-active", agentId: "agent-1", status: "running" } as LiveRunForIssue]);
+    listEmbeds.mockResolvedValueOnce([]).mockResolvedValue([
+      {
+        runId: "run-active",
+        agentId: "agent-1",
+        pluginKey: "example.live-view",
+        slotId: "browser",
+        lastSeq: 1,
+        recordedAt: "2026-01-01T00:01:00.000Z",
+      },
+    ]);
+
+    await renderTree({ runIds: ["run-active"] });
+    expect(listEmbeds).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="mounted-browser"]')).toBeNull();
+
+    // Stream subscription becomes healthy for run-active -> recovers once and does not loop
+    pluginState.healthy = true;
+    pluginState.epoch = 1;
+    await renderTree({ runIds: ["run-active"] });
+    expect(listEmbeds).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-testid="mounted-browser"]')).not.toBeNull();
+
+    await renderTree({ runIds: ["run-active"] });
+    expect(listEmbeds).toHaveBeenCalledTimes(2);
+
+    // 2. Idle task (no active runs) settling connected: false -> true on initial mount does 0 extra fetches
+    const idleIssue = { ...issue, id: "issue-idle" } as Issue;
+    listRuns.mockResolvedValue([]);
+    listEmbeds.mockClear();
+    pluginState.connected = false;
+    pluginState.healthy = false;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <PluginChatEmbedProvider issue={idleIssue}>
+            <div />
+          </PluginChatEmbedProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    expect(listEmbeds).toHaveBeenCalledTimes(1);
+
+    pluginState.connected = true;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <PluginChatEmbedProvider issue={idleIssue}>
+            <div />
+          </PluginChatEmbedProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    expect(listEmbeds).toHaveBeenCalledTimes(1);
+  });
 });
