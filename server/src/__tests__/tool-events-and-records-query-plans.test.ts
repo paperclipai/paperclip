@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { sql } from "drizzle-orm";
+import { inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   applyPendingMigrations,
@@ -56,7 +56,15 @@ describe.skipIf(!support.supported)("tool_call_events and records concurrent ind
     await db.$client.unsafe(`DROP INDEX IF EXISTS "${TOOL_CALL_EVENTS_INDEX}"`);
     await db.$client.unsafe(`DROP INDEX IF EXISTS "${RECORDS_ACTIVE_ORDER_INDEX}"`);
 
+    // Initial concurrent build outside a transaction.
     await applyPendingMigrations(database.connectionString);
+
+    // Replay the migration SQL directly with both indexes already present to prove
+    // CREATE INDEX CONCURRENTLY IF NOT EXISTS succeeds idempotently on retry.
+    await db.$client`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+    await applyPendingMigrations(database.connectionString);
+
+    // A subsequent run with the migration already recorded must be a no-op.
     await applyPendingMigrations(database.connectionString);
 
     const [history] = await db.$client<{ count: number }[]>`
@@ -112,6 +120,7 @@ describe.skipIf(!support.supported)("tool_call_events and records concurrent ind
     const targetCompanyId = companyIds[0]!;
     const otherCompanyId = companyIds[1]!;
 
+    try {
     await db.insert(companies).values(
       companyIds.map((id, i) => ({
         id,
@@ -272,5 +281,8 @@ describe.skipIf(!support.supported)("tool_call_events and records concurrent ind
           (node.type === "Index Scan" || node.type === "Index Only Scan"),
       ),
     ).toBe(true);
+    } finally {
+      await db.delete(companies).where(inArray(companies.id, companyIds));
+    }
   }, 90_000);
 });
