@@ -271,43 +271,32 @@ export async function tryServeAttachmentThumbnail(options: {
       contentType = cached.contentType;
     } else {
       const release = await runtime.semaphore.acquire(requestAbort.signal);
+      let loaderPromise: Promise<unknown> | null = null;
       try {
-        try {
-          const loaded = await runtime.cache.getOrCompute(
-            cacheKey,
-            attachment.byteSize,
-            (signal) =>
-              computeAttachmentThumbnail({
-                storage,
-                attachment,
-                effectiveThumbnailSize,
-                resolveResponseContentType,
-                signal,
-              }),
-            { signal: requestAbort.signal },
-          );
-          body = loaded.body;
-          contentType = loaded.contentType;
-        } catch (cacheErr) {
-          // If the LRU cache marked a large (>512 KiB) thumbnail uncacheable on an earlier
-          // request, still compute and serve the resized thumbnail uncached rather than
-          // inconsistently falling back to the full raw original.
-          if (cacheErr instanceof AssetCacheBypassError && attachment.byteSize <= MAX_ATTACHMENT_BYTES) {
-            const uncached = await computeAttachmentThumbnail({
+        const loaded = await runtime.cache.getOrCompute(
+          cacheKey,
+          attachment.byteSize,
+          (signal) => {
+            const p = computeAttachmentThumbnail({
               storage,
               attachment,
               effectiveThumbnailSize,
               resolveResponseContentType,
-              signal: requestAbort.signal,
+              signal,
             });
-            body = uncached.body;
-            contentType = uncached.contentType;
-          } else {
-            throw cacheErr;
-          }
-        }
+            loaderPromise = p;
+            return p;
+          },
+          { signal: requestAbort.signal },
+        );
+        body = loaded.body;
+        contentType = loaded.contentType;
       } finally {
-        release();
+        if (loaderPromise) {
+          void Promise.resolve(loaderPromise).then(release, release);
+        } else {
+          release();
+        }
       }
     }
 
