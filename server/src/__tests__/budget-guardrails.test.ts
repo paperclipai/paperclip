@@ -624,7 +624,6 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
           createdAt: newestTs,
           updatedAt: newestTs,
         },
-        // Another company's failed cleanup lease must never leak into companyId counts or rows.
         {
           id: randomUUID(),
           companyId: otherCompanyId,

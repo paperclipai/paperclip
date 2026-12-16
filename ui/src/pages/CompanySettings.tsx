@@ -120,8 +120,6 @@ export function CompanySettings() {
     queryKey: ["companies", selectedCompanyId, "stop-status"],
     queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    // Keep drain proof fresh while an emergency stop is actively draining;
-    // otherwise reuse the cached status across Settings tab switches.
     staleTime: (query) =>
       query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
     refetchOnWindowFocus: false,
@@ -130,8 +128,6 @@ export function CompanySettings() {
   const emergencyStopMutation = useMutation({
     mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
     onSuccess: () => {
-      // queryKeys.companies.all is ["companies"], which also invalidates
-      // ["companies", selectedCompanyId, "stop-status"] without double-refetching it.
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
     },
   });

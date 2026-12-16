@@ -240,7 +240,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     });
     const root = createRoot(container);
 
-    // 1. Mount General (CompanySettings)
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -255,7 +254,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     expect(stopStatusMock).toHaveBeenCalledTimes(1);
     expect(listMembersMock).toHaveBeenCalledTimes(1);
 
-    // 2. Switch to Members (CompanyAccess)
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -269,7 +267,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
 
     expect(listMembersMock).toHaveBeenCalledTimes(1);
 
-    // 3. Switch back to General (CompanySettings)
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -295,7 +292,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     });
     const root = createRoot(container);
 
-    // Trigger emergency stop from active state and confirm invalidation refetches stop-status
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -328,7 +324,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     expect(emergencyStopMock).toHaveBeenCalledTimes(1);
     expect(stopStatusMock).toHaveBeenCalledTimes(2);
 
-    // Now simulate an actively draining emergency stop (emergencyStopped=true, verifiedStopped=false)
     stopStatusMock.mockResolvedValue(
       makeStopStatus({
         companyStatus: "paused",
@@ -343,7 +338,6 @@ describe("CompanySettings and CompanyAccess query deduplication", () => {
     await flushReact();
     const callsBeforeRemount = stopStatusMock.mock.calls.length;
 
-    // Remounting while actively draining must immediately refresh stop-status
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
