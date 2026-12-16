@@ -41,6 +41,10 @@ export interface WarmTurnPrepareRevisionFingerprint {
   instanceSettingsRev: string;
   workspaceRev: string;
   issueConfigRev: string;
+  observabilityRev: string;
+  mcpAppViewsRev: string;
+  environmentRev: string;
+  pluginSettingsRev: string;
 }
 
 export interface WarmTurnExecutionConfigurationSnapshot {
@@ -62,7 +66,6 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   skillSnapshotPatch: Record<string, unknown> | null;
   shadowedSkills: Array<{ key: string; shadowedBy: string }>;
   identityRedactorValues: string[];
-  failureSecretValues: string[];
   hasAiBinding: boolean;
 }
 
@@ -81,6 +84,7 @@ export function formatWarmTurnPrepareCacheKey(key: WarmTurnPrepareCacheKey): str
 export function computeWarmTurnPrepareInputDigest(input: {
   responsibleUserId: string | null;
   selectedEnvironmentId: string | null;
+  selectedEnvironmentForConfig: unknown;
   aiBinding: AiConnectionBinding | undefined;
   sourceWorkspaceConfig: Record<string, unknown>;
   trustPresetKind: string;
@@ -114,7 +118,11 @@ export function fingerprintsEqual(
     a.instructionHeadRev === b.instructionHeadRev &&
     a.instanceSettingsRev === b.instanceSettingsRev &&
     a.workspaceRev === b.workspaceRev &&
-    a.issueConfigRev === b.issueConfigRev
+    a.issueConfigRev === b.issueConfigRev &&
+    a.observabilityRev === b.observabilityRev &&
+    a.mcpAppViewsRev === b.mcpAppViewsRev &&
+    a.environmentRev === b.environmentRev &&
+    a.pluginSettingsRev === b.pluginSettingsRev
   );
 }
 
@@ -125,6 +133,7 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     agentId: string;
     issueId: string;
     executionWorkspaceId: string | null;
+    selectedEnvironmentId?: string | null;
     wakeCommentIds?: readonly string[];
   },
 ): Promise<{ fingerprint: WarmTurnPrepareRevisionFingerprint; wakeCommentSkillMentions: number } | null> {
@@ -137,6 +146,9 @@ export async function readWarmTurnPrepareRevisionFingerprint(
       : sql`0::int`;
     const workspaceExpr = params.executionWorkspaceId
       ? sql`(SELECT coalesce(updated_at::text, '') || ':' || coalesce(status, '') FROM execution_workspaces WHERE id = ${params.executionWorkspaceId}::uuid AND company_id = ${params.companyId}::uuid)`
+      : sql`''::text`;
+    const environmentExpr = params.selectedEnvironmentId && /^[0-9a-f-]{36}$/i.test(params.selectedEnvironmentId)
+      ? sql`(SELECT coalesce(status, '') || ':' || coalesce(updated_at::text, '') FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
       : sql`''::text`;
 
     const rows = await db.execute<Record<string, unknown>>(sql`
@@ -155,6 +167,10 @@ export async function readWarmTurnPrepareRevisionFingerprint(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
         ${workspaceExpr} AS workspace_rev,
         (SELECT coalesce(project_id::text, '') || ':' || coalesce(execution_workspace_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
+        (SELECT coalesce(revision::text, '') || ':' || coalesce(enabled::text, '') || ':' || coalesce(updated_at::text, '') FROM company_observability WHERE company_id = ${params.companyId}::uuid) AS observability_rev,
+        (SELECT count(*)::text || ':' || coalesce(max(model_context_updated_at)::text, '') FROM tool_mcp_app_views WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS mcp_app_views_rev,
+        ${environmentExpr} AS environment_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM plugin_company_settings WHERE company_id = ${params.companyId}::uuid) AS plugin_settings_rev,
         ${wakeMentionsExpr} AS wake_comment_skill_mentions
     `);
     const row = Array.isArray(rows) ? rows[0] : (rows as { rows?: Record<string, unknown>[] })?.rows?.[0];
@@ -177,6 +193,10 @@ export async function readWarmTurnPrepareRevisionFingerprint(
       instanceSettingsRev: asString(row.instance_settings_rev),
       workspaceRev: asString(row.workspace_rev),
       issueConfigRev: asString(row.issue_config_rev),
+      observabilityRev: asString(row.observability_rev),
+      mcpAppViewsRev: asString(row.mcp_app_views_rev),
+      environmentRev: asString(row.environment_rev),
+      pluginSettingsRev: asString(row.plugin_settings_rev),
     };
     const wakeCommentSkillMentions = Number(row.wake_comment_skill_mentions ?? 0);
     return {
@@ -209,7 +229,6 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     skillSnapshotPatch: snapshot.skillSnapshotPatch ? structuredClone(snapshot.skillSnapshotPatch) : null,
     shadowedSkills: snapshot.shadowedSkills.map((entry) => ({ ...entry })),
     identityRedactorValues: [...snapshot.identityRedactorValues],
-    failureSecretValues: [...snapshot.failureSecretValues],
   };
 }
 
@@ -259,6 +278,7 @@ export class WarmTurnPrepareCache {
     key: WarmTurnPrepareCacheKey,
     inputDigest: string,
     wakeCommentIds?: readonly string[],
+    selectedEnvironmentId?: string | null,
   ): Promise<WarmTurnExecutionConfigurationSnapshot | null> {
     const formatted = formatWarmTurnPrepareCacheKey(key);
     const entry = this.entries.get(formatted);
@@ -273,6 +293,7 @@ export class WarmTurnPrepareCache {
     }
     const validation = await readWarmTurnPrepareRevisionFingerprint(db, {
       ...key,
+      selectedEnvironmentId,
       wakeCommentIds,
     });
     if (
@@ -316,6 +337,7 @@ export const defaultWarmTurnPrepareCache = new WarmTurnPrepareCache();
 export function isWarmTurnPrepareCacheEligible(input: {
   issueId: string | null;
   context: Record<string, unknown>;
+  hasStoredSkillVersions?: boolean;
   agentStatus: string;
   pinnedSkillTest: unknown;
   persistedNativeExecutionInput: unknown;
@@ -328,6 +350,7 @@ export function isWarmTurnPrepareCacheEligible(input: {
   if (input.agentStatus === "paused" || input.agentStatus === "terminated") return false;
   if (input.context.forceFreshSession === true) return false;
   if (input.context.refreshTools === true || input.context.paperclipRefreshTools === true) return false;
+  if (input.hasStoredSkillVersions === true || Object.prototype.hasOwnProperty.call(input.context, "skillVersions")) return false;
   if (input.pinnedSkillTest) return false;
   if (input.persistedNativeExecutionInput || input.adoptingLiveRunner) return false;
   if (input.acceptedPlanContinuationWake) return false;

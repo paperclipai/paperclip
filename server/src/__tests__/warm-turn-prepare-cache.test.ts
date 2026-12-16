@@ -20,6 +20,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
+import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as gitCredentials from "../services/git-credentials.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
@@ -110,6 +111,8 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     overrides?: {
       context?: Record<string, unknown>;
       agentOverride?: typeof agents.$inferSelect;
+      aiBinding?: { provider: "openai"; method: "api_key"; mode: "responsible_user" };
+      onFailureSecretsResolved?: (resolveSecrets: () => string[]) => void;
     },
   ) {
     const [agent] = overrides?.agentOverride
@@ -140,7 +143,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       },
       config: {
         sourceWorkspaceConfig: agent!.adapterConfig as Record<string, unknown>,
-        aiBinding: undefined,
+        aiBinding: overrides?.aiBinding,
       },
       policy: {
         trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
@@ -161,7 +164,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
         finalizeAiConnectionBusyDeferral: vi.fn(async () => ({}) as never),
         warmPrepareCache,
       },
-      onFailureSecretsResolved: vi.fn(),
+      onFailureSecretsResolved: overrides?.onFailureSecretsResolved ?? vi.fn(),
       onManagedAiRuntimeAcquired: vi.fn(),
       onIdentityRedactorPrepared: vi.fn(),
     });
@@ -355,5 +358,79 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(cache.size).toBe(1);
     await runPrepare(f2, cache);
     expect(connectorSpy).not.toHaveBeenCalled();
+  });
+
+  it("never caches Turn 1 AI credentials and redacts Turn 2 live AI secrets on warm hit", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    let aiCallCount = 0;
+    const seenInputConfigs: Array<Record<string, unknown>> = [];
+    vi.spyOn(aiConnectionRuntime, "prepareManagedAiRuntime").mockImplementation(async (_db, params) => {
+      aiCallCount += 1;
+      seenInputConfigs.push(structuredClone(params.config));
+      const token = aiCallCount === 1 ? "sk-turn-1-secret-token" : "sk-turn-2-secret-token";
+      return {
+        config: {
+          ...params.config,
+          env: {
+            ...(typeof params.config.env === "object" && params.config.env !== null ? params.config.env : {}),
+            OPENAI_API_KEY: token,
+          },
+        },
+        attribution: {
+          connectionId: "conn-1",
+          provider: "openai",
+          method: "api_key",
+          billingType: "byok",
+        },
+        accountName: "Test OpenAI",
+        identity: { provider: "openai", subject: "acct-1" },
+        sessionIdentity: "openai:acct-1",
+        cleanup: async () => {},
+      } as unknown as Awaited<ReturnType<typeof aiConnectionRuntime.prepareManagedAiRuntime>>;
+    });
+
+    let resolveFailureSecrets: () => string[] = () => [];
+    const aiBinding = { provider: "openai" as const, method: "api_key" as const, mode: "responsible_user" as const };
+    const turn1 = await runPrepare(f, cache, {
+      aiBinding,
+      onFailureSecretsResolved: (fn) => { resolveFailureSecrets = fn; },
+    });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(resolveFailureSecrets()).toContain("sk-turn-1-secret-token");
+    connectorSpy.mockClear();
+
+    let resolveTurn2FailureSecrets: () => string[] = () => [];
+    const turn2 = await runPrepare(f, cache, {
+      aiBinding,
+      onFailureSecretsResolved: (fn) => { resolveTurn2FailureSecrets = fn; },
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(aiCallCount).toBe(2);
+    expect(JSON.stringify(seenInputConfigs[1])).not.toContain("sk-turn-1-secret-token");
+    expect(resolveTurn2FailureSecrets()).toContain("sk-turn-2-secret-token");
+    expect(resolveTurn2FailureSecrets()).not.toContain("sk-turn-1-secret-token");
+    if (turn2.prepared.prepared) {
+      expect((turn2.prepared.resolvedConfig.env as Record<string, unknown>).OPENAI_API_KEY).toBe("sk-turn-2-secret-token");
+      expect((turn2.prepared.runtimeConfig.env as Record<string, unknown>).OPENAI_API_KEY).toBe("sk-turn-2-secret-token");
+    }
+  });
+
+  it("bypasses and invalidates cache when retry run has pinned skillVersions in context", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+
+    await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+
+    await runPrepare(f, cache, { context: { skillVersions: {} } });
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(0);
   });
 });

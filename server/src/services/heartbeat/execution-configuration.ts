@@ -196,9 +196,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? { companyId: agent.companyId, agentId: agent.id, issueId, executionWorkspaceId }
     : null;
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
+  const hasStoredSkillVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
   const warmEligible = isWarmTurnPrepareCacheEligible({
     issueId,
     context,
+    hasStoredSkillVersions,
     agentStatus: agent.status,
     pinnedSkillTest,
     persistedNativeExecutionInput,
@@ -218,6 +220,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? computeWarmTurnPrepareInputDigest({
         responsibleUserId,
         selectedEnvironmentId,
+        selectedEnvironmentForConfig,
         aiBinding,
         sourceWorkspaceConfig,
         trustPresetKind: trustPreset.kind,
@@ -231,13 +234,19 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     warmCache.invalidate(warmCacheKey);
   }
   if (warmEligible && warmCacheKey && warmCache.has(warmCacheKey)) {
-    const cached = await warmCache.getValidated(db, warmCacheKey, warmInputDigest, wakeCommentIds);
+    const cached = await warmCache.getValidated(
+      db,
+      warmCacheKey,
+      warmInputDigest,
+      wakeCommentIds,
+      selectedEnvironmentId,
+    );
     if (cached) {
       const identityRedactor = createAgentIdentityRedactor();
       identityRedactor.values.push(...cached.identityRedactorValues);
       onIdentityRedactorPrepared(identityRedactor);
       const secretKeys = new Set<string>(cached.secretKeys);
-      onFailureSecretsResolved(() => [...cached.failureSecretValues]);
+      onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
       if (aiBinding) {
         try {
@@ -352,7 +361,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
     warmEligible && warmCacheKey
-      ? readWarmTurnPrepareRevisionFingerprint(db, { ...warmCacheKey, wakeCommentIds })
+      ? readWarmTurnPrepareRevisionFingerprint(db, { ...warmCacheKey, selectedEnvironmentId, wakeCommentIds })
       : Promise.resolve(null),
   ]);
   const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"
@@ -615,17 +624,20 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     throw error;
   }
   const aiRuntimeOutcome = preparedAiRuntime.value;
-  if (aiRuntimeOutcome?.kind === "managed") {
-    managedAiRuntime = aiRuntimeOutcome.runtime;
-    const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
-    if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
-      savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
-      managedAiRuntime.sessionIdentity,
-      managedAiRuntime.identity,
-    )) {
-      throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
-    }
-    Object.assign(resolvedConfig, managedAiRuntime.config);
+    const preAiResolvedConfig = warmEligible ? structuredClone(resolvedConfig) : null;
+    const preAiSecretKeys = warmEligible ? new Set(secretKeys) : null;
+    const preAiIdentityRedactorValues = warmEligible ? [...identityRedactor.values] : null;
+    if (aiRuntimeOutcome?.kind === "managed") {
+      managedAiRuntime = aiRuntimeOutcome.runtime;
+      const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);
+      if (persistedNativeExecutionInput && !managedAiSessionIdentityCompatible(
+        savedAiAccount.sessionIdentity ?? savedAiAccount.identity,
+        managedAiRuntime.sessionIdentity,
+        managedAiRuntime.identity,
+      )) {
+        throw new ConfigurationIncompleteFailure("The AI account changed while this native run was suspended. Start a new execution.", { configurationIncomplete: { reason: "ai_connection_changed", actionUrl: `/agents/${agent.id}/runtime` } });
+      }
+      Object.assign(resolvedConfig, managedAiRuntime.config);
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
@@ -770,29 +782,56 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   }
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
-  if (warmEligible && warmCacheKey && observabilitySnapshot.state !== "unavailable") {
+  if (
+    warmEligible &&
+    warmCacheKey &&
+    observabilitySnapshot.state === "disabled" &&
+    preAiResolvedConfig &&
+    preAiSecretKeys &&
+    preAiIdentityRedactorValues
+  ) {
     const fp = warmFingerprintResult.status === "fulfilled" ? warmFingerprintResult.value : null;
     if (fp && fp.wakeCommentSkillMentions === 0) {
+      let cachedRuntimeConfig = runtimeConfig;
+      if (managedAiRuntime) {
+        const sanitizedRuntimeConfig = structuredClone(runtimeConfig);
+        for (const key of Object.keys(managedAiRuntime.config)) {
+          if (key === "paperclipSkillSync") continue;
+          if (Object.prototype.hasOwnProperty.call(preAiResolvedConfig, key)) {
+            sanitizedRuntimeConfig[key] = structuredClone(preAiResolvedConfig[key]);
+          } else {
+            delete sanitizedRuntimeConfig[key];
+          }
+        }
+        const strippedEnv = stripAiAuthBindings(parseObject(sanitizedRuntimeConfig.env));
+        const preAiEnv = parseObject(preAiResolvedConfig.env);
+        sanitizedRuntimeConfig.env = { ...strippedEnv, ...preAiEnv };
+        cachedRuntimeConfig = sanitizedRuntimeConfig;
+      }
+      const cachedSecretKeys = [...preAiSecretKeys, ...(agentIdentity ? ["PAPERCLIP_AGENT_PRIVATE_KEY"] : [])];
+      const cachedRedactorValues = [
+        ...preAiIdentityRedactorValues,
+        ...createAgentIdentityRedactor(agentIdentity?.privateKeyPem).values,
+      ].sort((a, b) => b.length - a.length);
       warmCache.set(warmCacheKey, warmInputDigest, fp.fingerprint, {
         mergedConfig,
         configSnapshot,
         runScopedMentionedSkillKeys,
         githubSelection,
         useHostGitHub,
-        resolvedConfig,
+        resolvedConfig: preAiResolvedConfig,
         configuredTaskEnvironment,
-        secretKeys: [...secretKeys],
+        secretKeys: cachedSecretKeys,
         secretManifest,
         runtimeSkillEntries,
-        runtimeConfig,
+        runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
         observability,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
         skillSnapshotPatch: pendingSkillSnapshotPatch,
         shadowedSkills: resolvedShadowedSkills,
-        identityRedactorValues: [...identityRedactor.values],
-        failureSecretValues: collectRunFailureSecretValues(resolvedConfig.env, secretKeys),
+        identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
       });
     }
