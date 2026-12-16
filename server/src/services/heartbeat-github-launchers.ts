@@ -4,6 +4,14 @@ import { cleanupGitHubOperationLaunchers, prepareGitHubOperationLaunchers } from
 
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
 
+const ANONYMOUS_SANDBOX_LAUNCHER_CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHED_ANONYMOUS_SANDBOX_LAUNCHERS = 256;
+const anonymousSandboxLauncherCache = new Map<string, { delta: Record<string, string>; cachedAtMs: number }>();
+
+export function clearAnonymousSandboxGitHubLauncherCacheForTests(): void {
+  anonymousSandboxLauncherCache.clear();
+}
+
 export async function prepareHeartbeatGitHubLaunchers(
   input: LauncherInput & {
     native: boolean;
@@ -44,9 +52,33 @@ export async function prepareHeartbeatGitHubLaunchers(
     url: anonymous ? "" : input.brokerUrl,
     token: anonymous ? "" : input.createBrokerToken(),
   });
+  const anonymousCacheKey =
+    anonymous && input.target?.kind === "remote" && input.target.transport === "sandbox" && input.target.leaseId
+      ? `sandbox:${input.target.environmentId ?? ""}:${input.target.leaseId}:${input.cwd}:${location.runId}:${env.PATH ?? ""}`
+      : null;
+  if (anonymousCacheKey && prepareLaunchers === prepareGitHubOperationLaunchers) {
+    const cached = anonymousSandboxLauncherCache.get(anonymousCacheKey);
+    if (cached && Date.now() - cached.cachedAtMs < ANONYMOUS_SANDBOX_LAUNCHER_CACHE_TTL_MS) {
+      anonymousSandboxLauncherCache.delete(anonymousCacheKey);
+      anonymousSandboxLauncherCache.set(anonymousCacheKey, cached);
+      return { env: { ...env, ...cached.delta }, cleanupLocation: null };
+    }
+    if (cached) anonymousSandboxLauncherCache.delete(anonymousCacheKey);
+  }
   try {
+    const stagedEnv = await prepareLaunchers({ ...location, cwd: input.cwd, env, ...(anonymous ? { anonymous: true } : {}) });
+    if (anonymousCacheKey && prepareLaunchers === prepareGitHubOperationLaunchers) {
+      const delta: Record<string, string> = {};
+      for (const [key, value] of Object.entries(stagedEnv)) {
+        if (env[key] !== value) delta[key] = value;
+      }
+      while (anonymousSandboxLauncherCache.size >= MAX_CACHED_ANONYMOUS_SANDBOX_LAUNCHERS) {
+        anonymousSandboxLauncherCache.delete(anonymousSandboxLauncherCache.keys().next().value!);
+      }
+      anonymousSandboxLauncherCache.set(anonymousCacheKey, { delta, cachedAtMs: Date.now() });
+    }
     return {
-      env: await prepareLaunchers({ ...location, cwd: input.cwd, env, ...(anonymous ? { anonymous: true } : {}) }),
+      env: stagedEnv,
       cleanupLocation: anonymous ? null : location,
     };
   } catch (error) {
