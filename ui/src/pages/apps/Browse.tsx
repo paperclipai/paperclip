@@ -171,23 +171,17 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const AGGREGATOR_SYNC_FRESH_MS = 60_000;
+const AGGREGATOR_SYNC_INTERVAL_MS = 60_000;
 const aggregatorSyncRetry = retryTransientOnly(0);
 
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
-  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_SYNC_FRESH_MS;
+  return query.state.data?.sync?.status === "syncing" ? 1500 : AGGREGATOR_SYNC_INTERVAL_MS;
 }
 
-function shouldAutoSyncAggregatorApps(data: AggregatorAppsResponse | undefined, nowMs = Date.now()): boolean {
-  if (!data || data.discovery.availability !== "available") return false;
-  if (data.sync.status === "syncing") return false;
-  if (data.sync.lastCompletedAt) {
-    const completedAt = Date.parse(data.sync.lastCompletedAt);
-    if (Number.isFinite(completedAt) && nowMs - completedAt < AGGREGATOR_SYNC_FRESH_MS) {
-      return false;
-    }
-  }
-  return true;
+function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): number | undefined {
+  if (!data?.sync.lastCompletedAt) return undefined;
+  const parsed = Date.parse(data.sync.lastCompletedAt);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 /** Hand-picked for the "New and noteworthy" shelf; the catalog has no added-on date to sort by. */
@@ -575,32 +569,46 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     queryKey: queryKeys.tools.aggregatorApps(connection.id, viewingUserId),
     queryFn: ({ signal }: { signal: AbortSignal }) => toolsApi.listAggregatorApps(connection.id, { signal }),
     enabled: identitySettled,
-    staleTime: AGGREGATOR_SYNC_FRESH_MS,
+    staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
     refetchOnWindowFocus: true as const,
     refetchInterval: aggregatorAccountsRefetchInterval,
   })), [aggregatorGateways, viewingUserId, identitySettled]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorAccountQueryConfigs });
-  const aggregatorSyncEnabledFlags = useShallowStableItems(
-    aggregatorGateways.map((_, index) =>
-      identitySettled
-      && aggregatorAccountsQueries[index]?.isSuccess === true
-      && shouldAutoSyncAggregatorApps(aggregatorAccountsQueries[index].data),
-    ),
+  const aggregatorSyncReadyMeta = useShallowStableItems(
+    aggregatorGateways.map((_, index) => {
+      const accountQuery = aggregatorAccountsQueries[index];
+      const data = accountQuery?.data;
+      const enabled =
+        identitySettled
+        && accountQuery?.isSuccess === true
+        && data?.discovery.availability === "available"
+        && data.sync.status !== "syncing";
+      return enabled ? (aggregatorLastCompletedAtMs(data) ?? 0) : -1;
+    }),
   );
-  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) => ({
-    queryKey: [...queryKeys.tools.aggregatorApps(connection.id, viewingUserId), "sync"],
-    queryFn: async () => {
-      const result = await toolsApi.syncAggregatorApps(connection.id);
-      queryClient.setQueryData(queryKeys.tools.aggregatorApps(connection.id, viewingUserId), result);
-      return result;
-    },
-    enabled: aggregatorSyncEnabledFlags[index] ?? false,
-    staleTime: AGGREGATOR_SYNC_FRESH_MS,
-    refetchInterval: AGGREGATOR_SYNC_FRESH_MS,
-    refetchOnWindowFocus: false as const,
-    // Every attempt starts an upstream account sync; the 60s poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
-    retry: aggregatorSyncRetry,
-  })), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncEnabledFlags]);
+  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) => {
+    const completedAtMs = aggregatorSyncReadyMeta[index] ?? -1;
+    const enabled = completedAtMs >= 0;
+    const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
+    return {
+      queryKey: [...accountsKey, "sync"],
+      queryFn: async () => {
+        const result = await toolsApi.syncAggregatorApps(connection.id);
+        queryClient.setQueryData(accountsKey, result);
+        return result;
+      },
+      enabled,
+      initialData: completedAtMs > 0
+        ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
+        : undefined,
+      initialDataUpdatedAt: completedAtMs > 0 ? completedAtMs : undefined,
+      staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
+      refetchInterval: AGGREGATOR_SYNC_INTERVAL_MS,
+      refetchOnWindowFocus: false as const,
+      // Every attempt starts an upstream account sync; the 60s poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
+      retry: aggregatorSyncRetry,
+    };
+  }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
   const aggregatorSyncQueries = useQueries({ queries: aggregatorSyncQueryConfigs });
   // `useQueryView` cannot run inside a loop, so the per-gateway state comes from the pure
   // classifier. Only a real failure counts as a load error: a transient blip keeps the
@@ -1059,7 +1067,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     setInitialAggregatorProvider(undefined);
     if (isAppAggregator(source)) app = { ...app, routes: app.routes.filter(route => route.provider === source) };
     const onlyRoute = app.routes.length === 1 ? app.routes[0] : null;
-    if (onlyRoute && aggregatorConnections[onlyRoute.provider].length === 0) {
+    if (!connectionsQuery.isLoading && onlyRoute && aggregatorConnections[onlyRoute.provider].length === 0) {
       navigate(aggregatorAppConnectHref(onlyRoute));
       return;
     }
@@ -1108,12 +1116,14 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const connectActionFor = (row: ConnectorRowModel) => {
     if (row.networkConnections || !setupEnabledFor(row)) return null;
     const action = connectorAction(row, chatProviderVisible(row.slug, chatConnectorsEnabled), preselectedChatAgentId);
+    const waitingForAggregatorGateways = Boolean(row.aggregatorApp) && connectionsQuery.isLoading;
     return {
       label: action.label,
-      title: action.title,
-      disabled: !action.href && !row.aggregatorApp,
+      title: waitingForAggregatorGateways ? "Loading saved connections…" : action.title,
+      disabled: waitingForAggregatorGateways || (!action.href && !row.aggregatorApp),
       oneClickHref: !isInstalled(row) && !row.aggregatorApp && action.href?.startsWith("/apps/connect?source=") && isOneClickOAuthApp(row.entry) ? action.href : null,
       onSelect: () => {
+        if (waitingForAggregatorGateways) return;
         if (row.aggregatorApp && isInstalled(row)) setAggregatorToManage({ app: row.aggregatorApp, connectionId: row.upstreamApps?.find(app => app.accounts.length > 0)?.connectionId });
         else if (row.aggregatorApp) connectAggregator(row.aggregatorApp);
         else if (action.href) navigate(row.slug === "agentmail" ? `${action.href}&setupId=${crypto.randomUUID()}` : action.href);

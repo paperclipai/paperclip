@@ -97,6 +97,23 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+function activeArcadeGateway(): ToolConnection {
+  return {
+    id: "conn-arcade-1",
+    companyId: "company-1",
+    applicationId: "app-arcade-1",
+    name: "Work Arcade",
+    transport: "mcp_remote",
+    authKind: "oauth",
+    status: "active",
+    enabled: true,
+    healthStatus: "ok",
+    connectionPurpose: "tool",
+    credentialPolicy: "organization",
+    config: { sourceTemplateKey: "arcade" },
+  } as unknown as ToolConnection;
+}
+
 function activeComposioGateway(): ToolConnection {
   return {
     id: "conn-composio-1",
@@ -383,5 +400,44 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
 
     expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+  });
+
+  it("defers aggregator Connect actions until connectionsQuery resolves so saved Arcade gateways are not skipped", async () => {
+    const connectionsDeferred = deferred<{ connections: ToolConnection[] }>();
+    vi.mocked(toolsApi.listConnections).mockReturnValueOnce(connectionsDeferred.promise as never);
+
+    await renderBrowse("/APP/apps/plugin/aggregator%3Asalesforce");
+
+    await vi.waitFor(() => {
+      const connectButton = [...host.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === "Connect Salesforce" || button.textContent?.trim() === "Connect",
+      );
+      expect(connectButton).toBeDefined();
+      expect(connectButton?.disabled).toBe(true);
+    });
+
+    await act(async () => {
+      connectionsDeferred.resolve({ connections: [activeArcadeGateway()] });
+    });
+
+    await vi.waitFor(() => {
+      const connectButton = [...host.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === "Connect Salesforce" || button.textContent?.trim() === "Connect",
+      );
+      expect(connectButton?.disabled).toBe(false);
+    });
+
+    const connectButton = [...host.querySelectorAll("button")].find(
+      (button) => button.getAttribute("aria-label") === "Connect Salesforce" || button.textContent?.trim() === "Connect",
+    )!;
+    await act(async () => {
+      connectButton.click();
+    });
+
+    await vi.waitFor(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      expect(dialog?.textContent).toContain("Connect Salesforce");
+    });
+    expect(window.location.pathname).toBe("/APP/apps/plugin/aggregator%3Asalesforce");
   });
 });

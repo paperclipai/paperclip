@@ -540,6 +540,7 @@ export function createPaperclipCloudConnector(input: {
       // instance has. Falling back to "none" hid managed sign-in and offered
       // a pasted key instead, so keep the last confirmed list.
       if (isTransientPaperclipCloudConnectorError(error)) {
+        lastCapabilityErrorWasTransient.set(configKey, true);
         const relay = lastKnownMcpOAuthRelay.get(configKey) ?? null;
         cacheRelayConfig(relay, false, cacheGeneration);
         return {
@@ -550,6 +551,7 @@ export function createPaperclipCloudConnector(input: {
       }
       // A rejection (for example a removed registration) is an answer: a
       // later outage must not bring the old sign-ins back.
+      lastCapabilityErrorWasTransient.set(configKey, false);
       const relay = remember(lastKnownMcpOAuthRelay, null, generation);
       cacheRelayConfig(relay, false, cacheGeneration);
       return {
@@ -558,6 +560,7 @@ export function createPaperclipCloudConnector(input: {
         confirmed: false,
       };
     }
+    lastCapabilityErrorWasTransient.set(configKey, false);
     if (response.active !== true || response.status !== "active" || !Array.isArray(response.profiles)) {
       const relay = remember(lastKnownMcpOAuthRelay, null, generation);
       cacheRelayConfig(relay, true, cacheGeneration);
@@ -1079,6 +1082,7 @@ type CapabilityCacheEntry = CapabilityState & {
 
 const capabilityCache = new Map<string, CapabilityCacheEntry>();
 const capabilityInFlight = new Map<string, Promise<CapabilityState>>();
+const lastCapabilityErrorWasTransient = new Map<string, boolean>();
 let capabilityCacheGeneration = 0;
 const CONFIRMED_CAPABILITIES_TTL_MS = 60_000;
 const CONFIRMED_CAPABILITIES_MAX_STALE_MS = 10 * 60_000;
@@ -1089,6 +1093,7 @@ export function invalidatePaperclipCloudConnectorCapabilities(): void {
   capabilityCacheGeneration += 1;
   capabilityCache.clear();
   capabilityInFlight.clear();
+  lastCapabilityErrorWasTransient.clear();
   savedAnswerGeneration += 1;
   lastKnownCapabilities.clear();
   lastKnownMcpOAuthRelay.clear();
@@ -1110,15 +1115,23 @@ function refreshCapabilitiesForKey(
     const nowMs = Date.now();
     // An unanswered check keeps its fallback only briefly, so the next gallery
     // read soon asks Cloud again without sending one request per read to a
-    // broker that is already failing.
+    // broker that is already failing. If a confirmed entry is already within
+    // its stale-while-revalidate window, preserve that window across transient
+    // broker errors while backing off retries by UNCONFIRMED_CAPABILITIES_TTL_MS.
     if (generation === capabilityCacheGeneration) {
+      const previous = capabilityCache.get(key);
+      const transientFailure = !confirmed && lastCapabilityErrorWasTransient.get(key) === true;
+      const preserveConfirmedStaleWindow =
+        transientFailure && Boolean(previous?.confirmed) && previous!.staleUntil > nowMs;
       if (capabilityCache.has(key)) capabilityCache.delete(key);
       capabilityCache.set(key, {
         expiresAt: nowMs + (confirmed ? CONFIRMED_CAPABILITIES_TTL_MS : UNCONFIRMED_CAPABILITIES_TTL_MS),
         staleUntil: confirmed
           ? nowMs + CONFIRMED_CAPABILITIES_TTL_MS + CONFIRMED_CAPABILITIES_MAX_STALE_MS
-          : nowMs + UNCONFIRMED_CAPABILITIES_TTL_MS,
-        confirmed,
+          : preserveConfirmedStaleWindow
+            ? previous!.staleUntil
+            : nowMs + UNCONFIRMED_CAPABILITIES_TTL_MS,
+        confirmed: confirmed || preserveConfirmedStaleWindow,
         profiles,
         mcpOAuthRelay,
       });

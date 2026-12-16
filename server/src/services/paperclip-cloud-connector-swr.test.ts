@@ -117,4 +117,39 @@ describe("Paperclip Cloud connector capability stale-while-revalidate cache", ()
     resolveCold(active(["github.code"]));
     await expect(Promise.all([p1, p2])).resolves.toEqual([["github.code"], ["github.code"]]);
   });
+
+  it("preserves the confirmed stale window across transient background refresh failures, while dropping capabilities on rejection", async () => {
+    const env = managedEnv(config("inst_swr_transient"));
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 10, 23, 12, 0, 0) });
+
+    let resolveRetry!: (response: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(active(["github.code"]))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "RATE_LIMITED" }), { status: 429 }))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        resolveRetry = resolve;
+      }));
+
+    // Initial confirmed read
+    await expect(paperclipCloudConnectorCapabilitiesFromEnv(env)).resolves.toEqual(["github.code"]);
+
+    // Soft TTL expires -> serves stale immediately and triggers background refresh that hits 429
+    vi.advanceTimersByTime(61_000);
+    await expect(paperclipCloudConnectorCapabilitiesFromEnv(env)).resolves.toEqual(["github.code"]);
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // After the 5s backoff window, reads STILL serve stale immediately without blocking on the broker
+    vi.advanceTimersByTime(6_000);
+    await expect(paperclipCloudConnectorCapabilitiesFromEnv(env)).resolves.toEqual(["github.code"]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // An explicit 401 rejection clears the cached capabilities once the refresh completes
+    resolveRetry(new Response("removed", { status: 401 }));
+    await vi.waitFor(async () => {
+      await expect(paperclipCloudConnectorCapabilitiesFromEnv(env)).resolves.toEqual([]);
+    });
+  });
 });
