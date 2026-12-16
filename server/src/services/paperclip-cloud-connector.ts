@@ -657,7 +657,8 @@ export function createPaperclipCloudConnector(input: {
         remember(lastKnownMcpOAuthRelay, null, generation);
         savedAnswerGeneration += 1;
         capabilityCacheGeneration += 1;
-        if (capabilityCache?.key === configKey) capabilityCache = null;
+        capabilityCache.delete(configKey);
+        capabilityInFlight.delete(configKey);
       }
       return status;
     };
@@ -1066,30 +1067,80 @@ export function paperclipCloudConnectorConsentAllowed(profile: string): boolean 
   return !isGoogleWorkspaceConnectorProfileId(profile) || googleWorkspaceProfileWithinSubmittedScopes(profile);
 }
 
-let capabilityCache: {
-  key: string;
-  expiresAt: number;
+type CapabilityState = {
   profiles: PaperclipCloudConnectorProfileId[];
   mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
-} | null = null;
+};
+type CapabilityCacheEntry = CapabilityState & {
+  expiresAt: number;
+  staleUntil: number;
+  confirmed: boolean;
+};
+
+const capabilityCache = new Map<string, CapabilityCacheEntry>();
+const capabilityInFlight = new Map<string, Promise<CapabilityState>>();
 let capabilityCacheGeneration = 0;
+const CONFIRMED_CAPABILITIES_TTL_MS = 60_000;
+const CONFIRMED_CAPABILITIES_MAX_STALE_MS = 10 * 60_000;
 const UNCONFIRMED_CAPABILITIES_TTL_MS = 5_000;
+const CAPABILITY_CACHE_MAX_ENTRIES = 16;
 
 export function invalidatePaperclipCloudConnectorCapabilities(): void {
   capabilityCacheGeneration += 1;
-  capabilityCache = null;
+  capabilityCache.clear();
+  capabilityInFlight.clear();
   savedAnswerGeneration += 1;
   lastKnownCapabilities.clear();
   lastKnownMcpOAuthRelay.clear();
   lastKnownInstanceStatus.clear();
 }
 
+function refreshCapabilitiesForKey(
+  config: PaperclipCloudConnectorConfig,
+  key: string,
+): Promise<CapabilityState> {
+  const existing = capabilityInFlight.get(key);
+  if (existing) return existing;
+
+  const generation = capabilityCacheGeneration;
+  const promise = (async (): Promise<CapabilityState> => {
+    const connector = createPaperclipCloudConnector({ config });
+    const { profiles, confirmed } = await connector.readCapabilities();
+    const mcpOAuthRelay = lastKnownMcpOAuthRelay.get(key) ?? null;
+    const nowMs = Date.now();
+    // An unanswered check keeps its fallback only briefly, so the next gallery
+    // read soon asks Cloud again without sending one request per read to a
+    // broker that is already failing.
+    if (generation === capabilityCacheGeneration) {
+      if (capabilityCache.has(key)) capabilityCache.delete(key);
+      capabilityCache.set(key, {
+        expiresAt: nowMs + (confirmed ? CONFIRMED_CAPABILITIES_TTL_MS : UNCONFIRMED_CAPABILITIES_TTL_MS),
+        staleUntil: confirmed
+          ? nowMs + CONFIRMED_CAPABILITIES_TTL_MS + CONFIRMED_CAPABILITIES_MAX_STALE_MS
+          : nowMs + UNCONFIRMED_CAPABILITIES_TTL_MS,
+        confirmed,
+        profiles,
+        mcpOAuthRelay,
+      });
+      while (capabilityCache.size > CAPABILITY_CACHE_MAX_ENTRIES) {
+        const oldestKey = capabilityCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        capabilityCache.delete(oldestKey);
+      }
+    }
+    return { profiles, mcpOAuthRelay };
+  })().finally(() => {
+    if (capabilityInFlight.get(key) === promise) {
+      capabilityInFlight.delete(key);
+    }
+  });
+  capabilityInFlight.set(key, promise);
+  return promise;
+}
+
 async function paperclipCloudConnectorStateFromEnv(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{
-  profiles: PaperclipCloudConnectorProfileId[];
-  mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
-}> {
+): Promise<CapabilityState> {
   let config: PaperclipCloudConnectorConfig | null;
   try {
     config = paperclipCloudConnectorConfigFromEnv(env);
@@ -1103,28 +1154,22 @@ async function paperclipCloudConnectorStateFromEnv(
   }
   if (!config) return { profiles: [], mcpOAuthRelay: null };
   const key = connectorConfigKey(config);
-  if (capabilityCache?.key === key && capabilityCache.expiresAt > Date.now()) {
+  const cached = capabilityCache.get(key);
+  const nowMs = Date.now();
+  if (cached && cached.expiresAt > nowMs) {
     return {
-      profiles: capabilityCache.profiles,
-      mcpOAuthRelay: capabilityCache.mcpOAuthRelay,
+      profiles: cached.profiles,
+      mcpOAuthRelay: cached.mcpOAuthRelay,
     };
   }
-  const generation = capabilityCacheGeneration;
-  const connector = createPaperclipCloudConnector({ config });
-  const { profiles, confirmed } = await connector.readCapabilities();
-  const mcpOAuthRelay = lastKnownMcpOAuthRelay.get(key) ?? null;
-  // An unanswered check keeps its fallback only briefly, so the next gallery
-  // read soon asks Cloud again without sending one request per read to a
-  // broker that is already failing.
-  if (generation === capabilityCacheGeneration) {
-    capabilityCache = {
-      key,
-      expiresAt: Date.now() + (confirmed ? 60_000 : UNCONFIRMED_CAPABILITIES_TTL_MS),
-      profiles,
-      mcpOAuthRelay,
+  if (cached && cached.confirmed && cached.staleUntil > nowMs) {
+    void refreshCapabilitiesForKey(config, key).catch(() => {});
+    return {
+      profiles: cached.profiles,
+      mcpOAuthRelay: cached.mcpOAuthRelay,
     };
   }
-  return { profiles, mcpOAuthRelay };
+  return await refreshCapabilitiesForKey(config, key);
 }
 
 export async function paperclipCloudConnectorCapabilitiesFromEnv(
