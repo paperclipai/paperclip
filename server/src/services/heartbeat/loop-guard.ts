@@ -25,7 +25,11 @@ const LOOP_GUARD_ERROR_CODE_RE = /^[A-Za-z0-9_.:/@+-]{1,64}$/;
 function normalizeErrorCode(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  return trimmed.length > 0 && LOOP_GUARD_ERROR_CODE_RE.test(trimmed) ? trimmed : null;
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function noticeErrorCode(value: string | null): string | null {
+  return value !== null && LOOP_GUARD_ERROR_CODE_RE.test(value) ? value : null;
 }
 
 export function fingerprintHeartbeatRunForLoopGuard(run: LoopGuardRunOutcome): string {
@@ -74,7 +78,8 @@ const LOOP_GUARD_GENTLE_NOTICE =
   + "failed, change the approach or stop and report.";
 
 function describeLoopGuardOutcome(detection: LoopGuardDetection): string {
-  const error = detection.errorCode ? ` (error ${detection.errorCode})` : "";
+  const errorCode = noticeErrorCode(detection.errorCode);
+  const error = errorCode ? ` (error ${errorCode})` : "";
   return `${detection.repeatCount} consecutive runs ended with status "${detection.status}"${error}`;
 }
 
