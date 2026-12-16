@@ -248,6 +248,21 @@ export type CurrentBoardAccess = {
   keyId: string | null;
 };
 
+export function evaluateBoardAccessPermission(
+  access: CurrentBoardAccess | undefined,
+  companyId: string,
+  permissionKey: PermissionKey,
+): "granted" | "denied" | "unknown" {
+  if (!access) return "unknown";
+  if (access.source === "local_implicit" || access.isInstanceAdmin) return "granted";
+  if (!Array.isArray(access.memberships)) return "unknown";
+  const membership =
+    access.memberships.find((item) => item.companyId === companyId && item.status === "active") ?? null;
+  if (!membership) return "denied";
+  if (!Array.isArray(membership.permissionKeys)) return "unknown";
+  return membership.permissionKeys.includes(permissionKey) ? "granted" : "denied";
+}
+
 function buildInviteListQuery(options: {
   state?: "active" | "revoked" | "accepted" | "expired";
   limit?: number;

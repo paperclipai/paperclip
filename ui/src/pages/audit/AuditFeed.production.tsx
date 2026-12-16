@@ -22,7 +22,7 @@ import { formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
-import { accessApi } from "@/api/access";
+import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -282,22 +282,8 @@ export function AuditFeed({
     enabled: Boolean(companyId),
     staleTime: 60_000,
   });
-  const lacksAgentAuditPermission = useMemo(() => {
-    const access = boardAccess.data;
-    if (!access) return false;
-    if (access.source === "local_implicit" || access.isInstanceAdmin) return false;
-    if (!Array.isArray(access.memberships)) return false;
-    const membership =
-      access.memberships.find((m) => m.companyId === companyId && m.status === "active") ?? null;
-    if (!membership) return true;
-    if (!Array.isArray(membership.permissionKeys)) return false;
-    return !membership.permissionKeys.includes("audit:view_agent_actions");
-  }, [boardAccess.data, companyId]);
-
-  // The per-agent tab keeps the legacy privileged scope because it always
-  // carries an attribution filter and must not silently downgrade to the basic
-  // tier. Everywhere else the mode picks the scope, defaulting to all actors.
-  const resolvedMode: AuditFeedMode = lockedAgentId ? "agents" : mode ?? "all";
+  const lacksAgentAuditPermission =
+    evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
   const hasLockedScope = Boolean(lockedAgentId);
   const skipLockedDirectoryReads = Boolean(
     hasLockedScope && (boardAccess.isLoading || lacksAgentAuditPermission),
@@ -322,6 +308,11 @@ export function AuditFeed({
     () => buildCompanyUserProfileMap(userDirectory.data?.users),
     [userDirectory.data],
   );
+
+  // The per-agent tab keeps the legacy privileged scope because it always
+  // carries an attribution filter and must not silently downgrade to the basic
+  // tier. Everywhere else the mode picks the scope, defaulting to all actors.
+  const resolvedMode: AuditFeedMode = lockedAgentId ? "agents" : mode ?? "all";
 
   const filters: AuditActionFilters = {
     actorScope: resolvedMode,

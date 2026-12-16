@@ -283,6 +283,21 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       agentId: string,
       options?: { view?: "summary" | "full" },
     ): Promise<ToolProfileEffectiveSummary> => {
+      if (options?.view === "summary") {
+        return resolveEffectiveProfiles(
+          companyId,
+          agentId,
+          () => db
+            .select(profileEffectiveSummaryCatalogColumns)
+            .from(toolCatalogEntries)
+            .where(and(
+              eq(toolCatalogEntries.companyId, companyId),
+              eq(toolCatalogEntries.status, "active"),
+            ))
+            .orderBy(asc(toolCatalogEntries.toolName)),
+          toSummaryCatalogEntry,
+        );
+      }
       const resolved = await resolveEffectiveProfiles(
         companyId,
         agentId,
@@ -299,21 +314,6 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       const allowedIds = resolved.allowedTools;
       if (allowedIds.length === 0) {
         return { ...resolved, allowedTools: [] };
-      }
-      if (options?.view === "summary") {
-        const summaryRows = await db
-          .select(profileEffectiveSummaryCatalogColumns)
-          .from(toolCatalogEntries)
-          .where(and(
-            eq(toolCatalogEntries.companyId, companyId),
-            inArray(toolCatalogEntries.id, allowedIds),
-          ));
-        const rowsById = new Map(summaryRows.map((row) => [row.id, row]));
-        const allowedTools = allowedIds
-          .map((id) => rowsById.get(id))
-          .filter((row): row is NonNullable<typeof row> => row !== undefined)
-          .map(toSummaryCatalogEntry);
-        return { ...resolved, allowedTools };
       }
       const fullRows = await db
         .select()

@@ -147,13 +147,13 @@ describeDatabase("effective tool assignments", () => {
     const assignments = await service.getEffectiveToolAssignmentsForAgent(f.company.id, f.agent.id);
     expect(assignments.allowedTools.map(tool => tool.id)).toEqual(full.allowedTools.map(tool => tool.id));
     expect(summary.allowedTools.map(tool => tool.id)).toEqual(full.allowedTools.map(tool => tool.id));
-    // full: 1 narrow active-catalog scan + 1 allowed-ID full hydration; summary: 1 narrow + 1 scalar summary hydration; assignments: 1 narrow scan
-    expect(observed).toHaveLength(5);
+    expect(observed).toHaveLength(4);
     expect(observed[0].rows).toBe(2);
     expect(observed[0].bytes).toBeLessThan(observed[1].bytes / 100);
-    expect(observed[3].bytes).toBeLessThan(observed[1].bytes / 50);
-    expect(observed[4].rows).toBe(observed[0].rows);
-    expect(observed[4].bytes).toBeLessThan(observed[1].bytes / 100);
+    expect(observed[2].rows).toBe(2);
+    expect(observed[2].bytes).toBeLessThan(observed[1].bytes / 50);
+    expect(observed[3].rows).toBe(observed[0].rows);
+    expect(observed[3].bytes).toBeLessThan(observed[1].bytes / 100);
     expect(full.allowedTools[0].inputSchema).toEqual(f.read.inputSchema);
   });
 
@@ -177,7 +177,6 @@ describeDatabase("effective tool assignments", () => {
     );
     const service = toolAccessService(db);
 
-    // 0 allowed tools: only 1 narrow catalog query, 0 full-row fetches, <= 2 agent queries
     {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
@@ -202,7 +201,6 @@ describeDatabase("effective tool assignments", () => {
       expect(totalAgentCalls).toBeLessThanOrEqual(2);
     }
 
-    // 1 allowed tool out of 82 active tools: hydrates full schema only for the 1 allowed tool
     await db.insert(toolProfileEntries).values({
       companyId: f.company.id,
       profileId: f.profile.id,

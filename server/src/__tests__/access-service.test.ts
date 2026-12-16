@@ -1318,7 +1318,22 @@ describeEmbeddedPostgres("access service", () => {
       expect(membership!.permissionKeys).toEqual(expectedKeys);
     }
 
-    // Verify default owner/admin/viewer do NOT get tools:view_audit or audit:view_agent_actions, while operator does
+    const instanceAdminViewerId = `instance-admin-viewer-${randomUUID()}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: instanceAdminViewerId,
+      status: "active",
+      membershipRole: "viewer",
+    });
+    await db.insert(instanceUserRoles).values({
+      userId: instanceAdminViewerId,
+      role: "instance_admin",
+    });
+    const instanceAdminSnapshot = await boardAuth.resolveBoardAccess(instanceAdminViewerId);
+    expect(instanceAdminSnapshot.isInstanceAdmin).toBe(true);
+    expect(instanceAdminSnapshot.memberships[0]!.permissionKeys).toEqual([...PERMISSION_KEYS]);
+
     const ownerMembership = (await boardAuth.resolveBoardAccess(owner.principalId)).memberships[0]!;
     expect(ownerMembership.permissionKeys).not.toContain("tools:view_audit");
     expect(ownerMembership.permissionKeys).not.toContain("audit:view_agent_actions");
@@ -1327,7 +1342,6 @@ describeEmbeddedPostgres("access service", () => {
     expect(operatorMembership.permissionKeys).toContain("tools:view_audit");
     expect(operatorMembership.permissionKeys).toContain("audit:view_agent_actions");
 
-    // Verify GET /api/cli-auth/me includes permissionKeys and intersects restricted board_key scopes
     const [{ authUsers }, { default: express }, { default: request }, { actorMiddleware }, { accessRoutes }, { errorHandler }] =
       await Promise.all([
         import("@paperclipai/db"),
@@ -1338,13 +1352,22 @@ describeEmbeddedPostgres("access service", () => {
         import("../middleware/error-handler.js"),
       ]);
     const now = new Date();
-    await db.insert(authUsers).values({
-      id: operator.principalId,
-      name: "Operator User",
-      email: `operator-${randomUUID()}@example.invalid`,
-      createdAt: now,
-      updatedAt: now,
-    });
+    await db.insert(authUsers).values([
+      {
+        id: operator.principalId,
+        name: "Operator User",
+        email: `operator-${randomUUID()}@example.invalid`,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: instanceAdminViewerId,
+        name: "Stale Stored Admin",
+        email: `admin-${randomUUID()}@example.invalid`,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
 
     const app = express();
     app.use(express.json());
@@ -1360,6 +1383,19 @@ describeEmbeddedPostgres("access service", () => {
             : null,
       }),
     );
+    app.use((req, _res, next) => {
+      const cloudUser = req.header("X-Cloud-User");
+      if (cloudUser) {
+        req.actor = {
+          type: "board",
+          userId: cloudUser,
+          source: "cloud_tenant",
+          isInstanceAdmin: req.header("X-Cloud-Admin") === "true",
+          companyIds: [company.id],
+        };
+      }
+      next();
+    });
     app.use(
       "/api",
       accessRoutes(db, {
@@ -1374,6 +1410,14 @@ describeEmbeddedPostgres("access service", () => {
     const sessionMe = await request(app).get("/api/cli-auth/me").set("X-Test-User", operator.principalId).expect(200);
     expect(sessionMe.body.memberships[0].permissionKeys).toContain("tools:view_audit");
     expect(sessionMe.body.memberships[0].permissionKeys).toContain("audit:view_agent_actions");
+
+    const cloudNonAdminMe = await request(app)
+      .get("/api/cli-auth/me")
+      .set("X-Cloud-User", instanceAdminViewerId)
+      .set("X-Cloud-Admin", "false")
+      .expect(200);
+    expect(cloudNonAdminMe.body.isInstanceAdmin).toBe(false);
+    expect(cloudNonAdminMe.body.memberships[0].permissionKeys).toEqual([]);
 
     const scopedKey = await boardAuth.createNamedBoardApiKey({
       userId: operator.principalId,

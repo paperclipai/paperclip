@@ -191,7 +191,11 @@ function isUnscopedGrant(scope: Record<string, unknown> | null | undefined): boo
 function resolveCompanyMembershipPermissionKeys(
   membershipRole: string | null,
   companyGrants: ReadonlyMap<string, Record<string, unknown> | null> | undefined,
+  effectiveIsInstanceAdmin: boolean,
 ): PermissionKey[] {
+  if (effectiveIsInstanceAdmin) {
+    return [...PERMISSION_KEYS];
+  }
   const roleDefaults =
     membershipRole === "owner" || membershipRole === "admin"
       ? new Set<string>(
@@ -234,7 +238,11 @@ export function boardAuthService(db: Db) {
       .set({ lastUsedAt: new Date() })
       .where(eq(boardApiKeys.id, id)),
   );
-  async function resolveBoardAccess(userId: string, authorityDb: Pick<Db, "select"> = db) {
+  async function resolveBoardAccess(
+    userId: string,
+    authorityDb: Pick<Db, "select"> = db,
+    options?: { isInstanceAdmin?: boolean },
+  ) {
     const [user, memberships, isInstanceAdmin, grantRows] = await Promise.all([
       authorityDb
         .select({
@@ -307,11 +315,13 @@ export function boardAuthService(db: Db) {
       companyGrants.set(grant.permissionKey, grant.scope ?? null);
     }
 
+    const effectiveIsInstanceAdmin = options?.isInstanceAdmin ?? isInstanceAdmin;
     const membershipsWithPermissions = memberships.map((row) => ({
       ...row,
       permissionKeys: resolveCompanyMembershipPermissionKeys(
         row.membershipRole,
         grantsByCompany.get(row.companyId),
+        effectiveIsInstanceAdmin,
       ),
     }));
 

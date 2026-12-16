@@ -11,7 +11,7 @@ import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
-import { accessApi } from "../../api/access";
+import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
@@ -443,21 +443,17 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     enabled: Boolean(run.companyId && run.id),
     staleTime: 60_000,
   });
+  const decisionPermission = evaluateBoardAccessPermission(boardAccess.data, run.companyId, "tools:view_audit");
   const canReadToolDecisions = useMemo(() => {
     if (!run.companyId || !run.id) return false;
     if (boardAccess.isLoading) return false;
-    if (boardAccess.isError || !boardAccess.data) return true;
-    const access = boardAccess.data;
-    if (access.source === "local_implicit" || access.isInstanceAdmin) return true;
-    if (!Array.isArray(access.memberships)) return true;
+    if (decisionPermission === "granted") return true;
+    if (decisionPermission === "denied") return false;
+    if (boardAccess.isError || !boardAccess.data || !Array.isArray(boardAccess.data.memberships)) return true;
     const membership =
-      access.memberships.find((m) => m.companyId === run.companyId && m.status === "active") ?? null;
-    if (!membership) return false;
-    if (Array.isArray(membership.permissionKeys)) {
-      return membership.permissionKeys.includes("tools:view_audit");
-    }
-    return membership.membershipRole !== "viewer";
-  }, [boardAccess.data, boardAccess.isError, boardAccess.isLoading, run.companyId, run.id]);
+      boardAccess.data.memberships.find((m) => m.companyId === run.companyId && m.status === "active") ?? null;
+    return Boolean(membership && membership.membershipRole !== "viewer");
+  }, [boardAccess.data, boardAccess.isError, boardAccess.isLoading, decisionPermission, run.companyId, run.id]);
 
   const toolDecisionLookup = useQuery({
     queryKey: queryKeys.tools.runDecisions(run.companyId, run.id),

@@ -22,7 +22,7 @@ import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } 
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { agentsApi } from "@/api/agents";
-import { accessApi } from "@/api/access";
+import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -337,25 +337,11 @@ export function AuditFeed({
     enabled: Boolean(companyId),
     staleTime: 60_000,
   });
-  const lacksAgentAuditPermission = useMemo(() => {
-    const access = boardAccess.data;
-    if (!access) return false;
-    if (access.source === "local_implicit" || access.isInstanceAdmin) return false;
-    if (!Array.isArray(access.memberships)) return false;
-    const membership =
-      access.memberships.find((m) => m.companyId === companyId && m.status === "active") ?? null;
-    if (!membership) return true;
-    if (!Array.isArray(membership.permissionKeys)) return false;
-    return !membership.permissionKeys.includes("audit:view_agent_actions");
-  }, [boardAccess.data, companyId]);
-
-  // The per-agent tab keeps the legacy privileged scope because it always
-  // carries an attribution filter and must not silently downgrade to the basic
-  // tier. Everywhere else the mode picks the scope, defaulting to all actors.
-  const resolvedMode: AuditFeedMode = lockedAgentId || lockedRunId ? "agents" : mode ?? "all";
-  const hasLockedScope = Boolean(lockedAgentId || lockedRunId || lockedEntity);
+  const lacksAgentAuditPermission =
+    evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
+  const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
   const skipLockedDirectoryReads = Boolean(
-    hasLockedScope && resolvedMode === "agents" && (boardAccess.isLoading || lacksAgentAuditPermission),
+    lockedScopePresent && (boardAccess.isLoading || lacksAgentAuditPermission),
   );
 
   const agents = useQuery({
@@ -378,6 +364,12 @@ export function AuditFeed({
     [userDirectory.data],
   );
 
+  // The per-agent tab keeps the legacy privileged scope because it always
+  // carries an attribution filter and must not silently downgrade to the basic
+  // tier. Everywhere else the mode picks the scope, defaulting to all actors.
+  const resolvedMode: AuditFeedMode = lockedAgentId || lockedRunId ? "agents" : mode ?? "all";
+  const hasLockedScope = lockedScopePresent;
+
   const filters: AuditActionFilters = {
     actorScope: resolvedMode,
     agentId: lockedAgentId ?? (agent === ALL ? undefined : agent),
@@ -398,10 +390,18 @@ export function AuditFeed({
       || dateFrom
       || dateTo,
   );
-  const hasPrivilegedFilters = Boolean(
-    !hasLockedScope && (agent !== ALL || responsibleUser !== ALL),
+  const hasPrivilegedFilters = Boolean(!hasLockedScope && hasActiveFilters);
+  const hasServerAttributionFilters = Boolean(
+    filters.agentId !== undefined
+      || filters.runId !== undefined
+      || filters.responsibleUserId !== undefined
+      || filters.action !== undefined
+      || filters.entityType !== undefined
+      || filters.entityId !== undefined
+      || filters.from !== undefined
+      || filters.to !== undefined,
   );
-  const requiresPrivilegedPermission = resolvedMode === "agents" || hasPrivilegedFilters;
+  const requiresPrivilegedPermission = resolvedMode === "agents" || hasServerAttributionFilters;
   const boardAccessPendingForPrivileged = boardAccess.isLoading && requiresPrivilegedPermission;
   const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
 
@@ -447,8 +447,8 @@ export function AuditFeed({
     hasBasicPage || lacksAgentAuditPermission ? "basic" : feed.data?.pages[0]?.accessTier;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId || lockedRunId
-    ? true
-    : accessTier === "full";
+    ? !lacksAgentAuditPermission
+    : !lacksAgentAuditPermission && accessTier === "full";
   // The recovery refetch below gets one shot. If it does not clear the mixed
   // pages — it errored, or it somehow came back mixed again — the cache keeps
   // them, so `hasMixedAccessTiers` would stay true forever. Only call the feed
@@ -487,8 +487,29 @@ export function AuditFeed({
     if (!hasLockedScope && (accessTier === "basic" || recoveringFromAccessDowngrade)) {
       setAgent(ALL);
       setResponsibleUser(ALL);
+      setLocalActionDomain(ALL);
+      setLocalEntityType(ALL);
+      setDateFrom("");
+      setDateTo("");
+      if (controlledActionDomain && controlledActionDomain !== ALL) {
+        if (onClearFilters) onClearFilters();
+        else onActionDomainChange?.(ALL);
+      }
+      if (controlledEntityType && controlledEntityType !== ALL) {
+        if (onClearFilters) onClearFilters();
+        else onEntityTypeChange?.(ALL);
+      }
     }
-  }, [accessTier, hasLockedScope, recoveringFromAccessDowngrade]);
+  }, [
+    accessTier,
+    controlledActionDomain,
+    controlledEntityType,
+    hasLockedScope,
+    onActionDomainChange,
+    onClearFilters,
+    onEntityTypeChange,
+    recoveringFromAccessDowngrade,
+  ]);
 
   // Recover from a mid-pagination downgrade with exactly one refetch. `feed`
   // gets a new identity on every render, so an unguarded refetch here re-fires
@@ -602,7 +623,7 @@ export function AuditFeed({
         </div>
       ) : null}
 
-      <div data-canonical-toolbar="audit-activity" role="toolbar" aria-label="Audit filters" className="flex flex-wrap items-end gap-3 border-y border-border py-3">
+      {canUseAdvancedControls ? <div data-canonical-toolbar="audit-activity" role="toolbar" aria-label="Audit filters" className="flex flex-wrap items-end gap-3 border-y border-border py-3">
         {canUseAdvancedControls && !lockedAgentId && !lockedRunId ? (
           <label className="grid gap-1 text-(length:--text-micro) font-medium text-muted-foreground">
             <span>Agent</span>
@@ -711,7 +732,7 @@ export function AuditFeed({
             {exporting ? "Exporting…" : "Export CSV"}
           </Button>
         ) : null}
-      </div>
+      </div> : null}
 
       {recoveringFromAccessDowngrade || fallingBackToAllActivity ? (
         <Card>
