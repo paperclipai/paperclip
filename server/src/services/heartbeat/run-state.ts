@@ -132,6 +132,7 @@ function jsonbObjectNumberJsonField(
 }
 
 const HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS = 120;
+const HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS = 8192;
 
 const heartbeatRunSummaryUsageJsonColumn = sql<Record<string, unknown> | null>`case
   when ${heartbeatRuns.usageJson} is not null and jsonb_typeof(${heartbeatRuns.usageJson}) = 'object' then nullif(
@@ -247,7 +248,11 @@ const heartbeatRunSummaryResultColumns = {
         when ${heartbeatRuns.contextSnapshot} is not null
           and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
           and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
-          then ${heartbeatRuns.resultJson} ->> 'summary'
+          then case
+            when length(${heartbeatRuns.resultJson} ->> 'summary') <= ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS)}
+              then ${heartbeatRuns.resultJson} ->> 'summary'
+            else null
+          end
         else left(
           ${heartbeatRuns.resultJson} ->> 'summary',
           ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)}
@@ -263,7 +268,11 @@ const heartbeatRunSummaryResultColumns = {
         when ${heartbeatRuns.contextSnapshot} is not null
           and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
           and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
-          then ${heartbeatRuns.resultJson} ->> 'result'
+          then case
+            when length(${heartbeatRuns.resultJson} ->> 'result') <= ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_SECRET_PREVIEW_MAX_CHARS)}
+              then ${heartbeatRuns.resultJson} ->> 'result'
+            else null
+          end
         else left(
           ${heartbeatRuns.resultJson} ->> 'result',
           ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)}

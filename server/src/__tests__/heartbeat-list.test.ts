@@ -419,15 +419,27 @@ describeEmbeddedPostgres("heartbeat list", () => {
       permissions: {},
     });
 
-    const [run] = await db.insert(heartbeatRuns).values({
-      companyId,
-      agentId,
-      status: "succeeded",
-      resultJson: {
-        summary: `${"A".repeat(100)} ${longSecret} trailing text`,
+    const [run, oversizedSecretRun] = await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        resultJson: {
+          summary: `${"A".repeat(100)} ${longSecret} trailing text`,
+        },
       },
-    }).returning();
-    await createRunSecretRedactionRegistry(db).register(companyId, run.id, longSecret);
+      {
+        companyId,
+        agentId,
+        status: "succeeded",
+        resultJson: {
+          summary: `${"B".repeat(9000)} ${longSecret}`,
+        },
+      },
+    ]).returning();
+    const redactions = createRunSecretRedactionRegistry(db);
+    await redactions.register(companyId, run.id, longSecret);
+    await redactions.register(companyId, oversizedSecretRun.id, longSecret);
 
     const rows = await heartbeatService(db).list(companyId, agentId, 100, { summary: true });
     const summaryRow = rows.find((row) => row.id === run.id)!;
@@ -436,6 +448,11 @@ describeEmbeddedPostgres("heartbeat list", () => {
     expect(summaryText).toContain("***REDACTED***");
     expect(summaryText).not.toContain("sk-boundary-secret");
     expect(JSON.stringify(summaryRow)).not.toContain("sk-boundary-secret");
+
+    // Oversized (>8192 char) secret-bearing previews are omitted in SQL instead of transferred or cut mid-secret
+    const oversizedRow = rows.find((row) => row.id === oversizedSecretRun.id)!;
+    expect(oversizedRow.resultJson).toBeNull();
+    expect(JSON.stringify(oversizedRow)).not.toContain("sk-boundary-secret");
   });
 
   it("bounds oversized legacy result json payloads on getRun", async () => {
