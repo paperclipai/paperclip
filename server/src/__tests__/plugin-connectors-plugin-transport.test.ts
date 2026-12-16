@@ -67,6 +67,14 @@ const manifest = pluginManifestV1Schema.parse({
       settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
         required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
       tools: { kind: "dynamic" } }],
+  }, {
+    schemaVersion: 1, slug: "hinted-api", name: "Hinted API", description: "An API whose plugin suggests scopes", categories: ["developer"],
+    branding: { logoUrl: "/brands/apps/api-key-generic.svg" }, urlPatterns: [],
+    methods: [{ key: "oauth", transport: "plugin", auth: "oauth", ownershipModes: ["customer"], whenToUse: "Sign in.",
+      guidanceMd: "Enter your OAuth client.", riskTier: "S2", defaults: { scopesHint: ["read"] },
+      settingsSchema: { type: "object", properties: { authorizationUrl: { type: "string" }, tokenUrl: { type: "string" }, scopes: { type: "string" } },
+        required: ["authorizationUrl", "tokenUrl"], additionalProperties: false },
+      tools: { kind: "dynamic" } }],
   }],
 }) as PaperclipPluginManifestV1;
 
@@ -300,6 +308,21 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally {
       fetchMock.mockRestore();
     }
+  });
+
+  it("requests the scopes the person entered over the plugin's scope hint", async () => {
+    const f = await setup();
+    const redirectUri = "https://paperclip.example.com/api/tools/oauth/callback";
+    const requestedScope = async (settings: Record<string, string>) => {
+      const connected = await f.service.connectGalleryApp(f.company.id, { galleryKey: pluginAppSlug(PLUGIN_KEY, "hinted-api"), connectionMethodKey: "oauth",
+        settings: { authorizationUrl: "https://8.8.8.8/authorize", tokenUrl: "https://8.8.8.8/token", ...settings },
+        oauthClient: { clientId: "my-client", clientSecret: "my-secret" } }, actor);
+      const start = await f.service.startOAuth(f.company.id, connected.connectionId, { redirectUri, actor });
+      return new URL(start.authorizationUrl).searchParams.get("scope");
+    };
+    expect(await requestedScope({ scopes: "read write" })).toBe("read write");
+    // With nothing entered, the hint is what the sign-in asks for.
+    expect(await requestedScope({})).toBe("read");
   });
 
   it("requires a new review when a plugin connection's settings change after Ask first", async () => {
