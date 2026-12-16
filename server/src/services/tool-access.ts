@@ -5151,11 +5151,7 @@ export function toolAccessService(
       return toConnection(row);
     },
 
-    getConnection: async (
-      connectionId: string,
-      companyId?: string,
-      viewerUserId?: string,
-    ): Promise<ToolConnection> => {
+    getConnection: async (connectionId: string, companyId?: string, viewerUserId?: string): Promise<ToolConnection> => {
       const row = await getConnectionRow(connectionId, companyId);
       const connection = toConnection(row);
       const [installs] = await Promise.all([
@@ -5172,6 +5168,7 @@ export function toolAccessService(
       connection.installs = installs;
       return connection;
     },
+    getConnectionRow,
     ...connectionGrantsService,
     ...toolActivity,
 

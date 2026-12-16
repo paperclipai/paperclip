@@ -10,7 +10,7 @@ import { secretService } from "../services/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 const track = vi.fn();
 vi.mock("../telemetry.js", () => ({
@@ -24,10 +24,11 @@ const support = acceptanceDatabaseUrl ? { supported: true } : await getEmbeddedP
 if (!support.supported) console.warn(`Managed-account database tests unavailable: ${support.reason}`);
 (support.supported ? describe : describe.skip)("provider-neutral account sync", () => {
   let db: ReturnType<typeof createDb>;
+  let connectionString: string;
   let cleanup: (() => Promise<void>) | undefined;
   beforeAll(async () => {
-    if (acceptanceDatabaseUrl) { db = createDb(acceptanceDatabaseUrl); return; }
-    const database = await startEmbeddedPostgresTestDatabase("paperclip-aggregator-sync-"); db = createDb(database.connectionString); cleanup = database.cleanup;
+    if (acceptanceDatabaseUrl) { connectionString = acceptanceDatabaseUrl; db = createDb(acceptanceDatabaseUrl); return; }
+    const database = await startEmbeddedPostgresTestDatabase("paperclip-aggregator-sync-"); connectionString = database.connectionString; db = createDb(database.connectionString); cleanup = database.cleanup;
   }, 90_000);
   afterAll(async () => { await cleanup?.(); });
   async function fixture(provider: "arcade" | "executor" = "executor") {
@@ -232,6 +233,8 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     ]);
     await sync(f);
 
+    await db.execute(sql`analyze tool_catalog_entries`);
+
     const { result, queries } = await captureClientQueries(db, () =>
       f.access.listAggregatorApps(f.connection.id, f.actor),
     );
@@ -244,8 +247,67 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     expect(secretQueries).toHaveLength(1);
     expect(syncQueries).toHaveLength(1);
     expect(catalogQueries).toHaveLength(1);
-    expect(catalogQueries[0]!.query.toLowerCase()).toContain("distinct");
-    expect(catalogQueries[0]!.query.toLowerCase()).toContain("in (");
-    expect(catalogQueries[0]!.query.toLowerCase()).toContain("limit");
+    expect(catalogQueries[0]!.query.toLowerCase()).not.toContain("distinct");
+    expect(catalogQueries[0]!.query.toLowerCase()).toContain("exists");
+    expect(catalogQueries[0]!.query).not.toContain("COMPOSIO_MANAGE_CONNECTIONS");
+
+    const planDb = createDb(connectionString, { maxConnections: 1 });
+    try {
+      const catalogPlan = await explainGenericPlan(planDb, catalogQueries[0]!);
+      const catalogScanNodes = catalogPlan.filter((node) => node.relation === "tool_catalog_entries");
+      expect(catalogScanNodes.length).toBeGreaterThan(0);
+      expect(catalogScanNodes.every((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
+      expect(catalogPlan.some((node) => node.type === "Aggregate" || node.type === "Unique")).toBe(false);
+    } finally {
+      await planDb.$client.end();
+    }
+
+    // HTTP GET /aggregator/apps must not run svc.getConnection's 5 UI annotation queries (e.g. tool_connection_installs)
+    // or fetch tool_connections 3-4 times per request.
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: f.actor.actorId,
+        source: "session",
+        isInstanceAdmin: false,
+        companyIds: [f.company.id],
+      };
+      next();
+    });
+    app.use("/api", toolAccessRoutes(db));
+    app.use(errorHandler);
+
+    const routeCapture = await captureClientQueries(db, () =>
+      request(app).get(`/api/tool-connections/${f.connection.id}/aggregator/apps`).expect(200),
+    );
+    expect(routeCapture.result.body.discovery.availability).toBe("available");
+    const installQueries = routeCapture.queries.filter((q) => q.query.includes('"tool_connection_installs"'));
+    const connectionQueries = routeCapture.queries.filter((q) => q.query.includes('"tool_connections"'));
+    expect(installQueries).toHaveLength(0);
+    // managementGuard performs 2 authz lookups; composioAppManager + listAggregatorApps share 1 row lookup (down from 3 + 5 annotation queries).
+    expect(connectionQueries.length).toBeLessThanOrEqual(3);
+
+    // Even when the discovery tool is disabled/missing on a 200+ tool gateway, every catalog probe stays bounded on tool_catalog_entries_connection_name_uq.
+    await db
+      .update(toolCatalogEntries)
+      .set({ status: "disabled" })
+      .where(eq(toolCatalogEntries.connectionId, f.connection.id));
+    const missCapture = await captureClientQueries(db, () =>
+      f.access.listAggregatorApps(f.connection.id, f.actor),
+    );
+    expect(missCapture.result.discovery.availability).toBe("unsupported");
+    const missCatalogQuery = missCapture.queries.find((q) => q.query.includes('"tool_catalog_entries"'));
+    expect(missCatalogQuery).toBeDefined();
+    const missPlanDb = createDb(connectionString, { maxConnections: 1 });
+    try {
+      const missPlan = await explainGenericPlan(missPlanDb, missCatalogQuery!);
+      const missScans = missPlan.filter((node) => node.relation === "tool_catalog_entries");
+      expect(missScans.length).toBeGreaterThan(0);
+      expect(missScans.every((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
+    } finally {
+      await missPlanDb.$client.end();
+    }
   });
 });
