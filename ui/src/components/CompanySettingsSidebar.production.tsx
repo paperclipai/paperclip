@@ -59,11 +59,11 @@ export function CompanySettingsSidebar() {
   });
   const { data: badges } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.sidebarBadges(selectedCompanyId)
-      : ["sidebar-badges", "__disabled__"] as const,
+      ? ([...queryKeys.sidebarBadges(selectedCompanyId), "joins"] as const)
+      : (["sidebar-badges", "__disabled__", "joins"] as const),
     queryFn: async () => {
       try {
-        return await sidebarBadgesApi.get(selectedCompanyId!);
+        return await sidebarBadgesApi.get(selectedCompanyId!, { scope: "joins" });
       } catch (error) {
         if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
           return null;
