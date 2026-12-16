@@ -16,7 +16,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { beforeAll, afterAll, describe, it, expect, vi } from "vitest";
 import {
   applyPendingMigrations, approvals, issueApprovals, issueThreadInteractions, chatConversations, chatEndpoints, toolApplications, toolConnections,
@@ -2445,6 +2445,48 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(1);
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
   });
+  it("saves a user message instead of deadlocking with a coordinator-first writer of its source run", async () => {
+    const f = await seed();
+    const [filler] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    const lockWaits = () => db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+      where datname = current_database() and wait_event_type = 'Lock'
+        and query like '%from "native_run_finalizations"%for update%'`).then(rows => rows[0]?.waiting ?? 0);
+    let coordinatorHeld!: () => void, wakeSettled!: () => void;
+    const holding = new Promise<void>(resolve => { coordinatorHeld = resolve; });
+    const settled = new Promise<void>(resolve => { wakeSettled = resolve; });
+    const writer = db.transaction(async tx => {
+      await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.sourceRunId)).for("update");
+      coordinatorHeld();
+      let done = false;
+      void settled.then(() => { done = true; });
+      for (let i = 0; i < 100 && !done && await lockWaits() === 0; i += 1) await new Promise(r => setTimeout(r, 50));
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("no key update");
+    });
+    await holding;
+    const heartbeat = heartbeatService(db);
+    const wake = heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: "board",
+      payload: { issueId: f.issueId, commentId: f.commentId },
+      contextSnapshot: { issueId: f.issueId, wakeCommentId: f.commentId },
+    }).finally(wakeSettled);
+    const [admitted, written] = await Promise.allSettled([wake, writer]);
+    expect(written).toMatchObject({ status: "fulfilled" });
+    expect(admitted).toEqual({ status: "fulfilled", value: null });
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(receipt).toMatchObject({ status: "deferred_issue_execution", requestedByActorId: "board", runId: null,
+      payload: { executionWait: { reason: "controller_settling" } } });
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(0) })
+      .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    await heartbeat.resumeExecutionWaitComments();
+    const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      ne(heartbeatRuns.id, f.sourceRunId), ne(heartbeatRuns.id, filler.id)));
+    expect(successors).toHaveLength(1);
+    expect(successors[0].status).toBe("queued");
+    expect(successors[0].contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId,
+      explicitUserContinuation: { commentId: f.commentId, previousRunId: f.sourceRunId } });
+  });
   it("lets a new human message continue after exhausted recovery without certifying old actions", async () => {
     const f = await seed();
     expect(await admit(f)).toEqual({ previousRunId: f.sourceRunId, commentId: f.commentId });
@@ -3171,6 +3213,66 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     ));
     expect(action).toMatchObject({ status: "active", cause: "native_workspace_sync_out_retry_exhausted" });
   });
+  it.each(["replacement", "operator_stop", "already_received", "other_conversation", "blank_conversation"])(
+    "orders a deferred GitHub review wake across a stopped run (%s)", async scenario => {
+      const f = await seed();
+      const queueId = randomUUID();
+      const conversationId = scenario === "blank_conversation" ? " " : randomUUID();
+      const requestedAt = new Date("2026-09-11T09:45:00Z");
+      await db.update(issueComments).set({ createdAt: requestedAt }).where(eq(issueComments.id, f.commentId));
+      const operator = scenario === "operator_stop";
+      await db.update(heartbeatRuns).set({
+        status: "cancelled",
+        startedAt: new Date("2026-09-11T09:00:00Z"),
+        errorCode: operator ? "cancelled" : "github_review_superseded",
+        contextSnapshot: { issueId: f.issueId, source: "chat:github", chatConversationId: conversationId,
+          wakeCommentId: scenario === "already_received" ? f.commentId : randomUUID() },
+        resultJson: { cancellation: { source: operator ? "operator" : "control_plane", expected: true,
+          initiator: { type: operator ? "user" : "system" }, reason: "Stopped",
+          recordedAt: "2026-09-11T09:59:00Z" } },
+      }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      const request = createDurableChatWakeupRequest({
+        id: queueId, ...f, requestedByActorType: "user", requestedByActorId: f.actorId,
+        requestedAt, resumeDeferred: true, authorize: async () => {},
+      });
+      await db.insert(agentWakeupRequests).values({
+        id: queueId, companyId: f.companyId, agentId: f.agentId, source: "assignment",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: f.actorId,
+        idempotencyKey: request.idempotencyKey,
+        payload: { issueId: f.issueId, _paperclipWakeContext: { source: "chat:github",
+          chatConversationId: scenario === "other_conversation" ? randomUUID() : conversationId,
+          wakeCommentIds: [f.commentId] } },
+      });
+      const refusals: string[] = [];
+      const outcome = await db.transaction(tx => admitExplicitNativeContinuation({
+        ...f, db: tx as unknown as Db, durableChatRequest: request, dryRun: true, onBlocked: reason => refusals.push(reason),
+      }));
+      if (scenario === "replacement") {
+        expect({ outcome, refusals }).toMatchObject({ outcome: { previousRunId: f.sourceRunId, commentId: f.commentId }, refusals: [] });
+        // Exercise normal dispatch without starting a provider in this fixture.
+        await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+        const heartbeat = heartbeatService(db);
+        const resume = () => heartbeat.wakeup(f.agentId, {
+          source: "assignment", triggerDetail: "system", reason: "External chat message received",
+          requestedByActorType: "user", requestedByActorId: f.actorId,
+          payload: { issueId: f.issueId, wakeCommentId: f.commentId, mutation: "chat_message_received" },
+          contextSnapshot: { issueId: f.issueId, wakeCommentId: f.commentId, source: "chat:github", chatConversationId: conversationId },
+          durableChatRequest: request,
+        });
+        await resume();
+        await resume();
+        const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, queueId));
+        expect(runs).toHaveLength(1);
+        expect(runs[0]).toMatchObject({ status: "queued", contextSnapshot: {
+          issueId: f.issueId, forceFreshSession: true, previousRunId: f.sourceRunId, wakeCommentId: f.commentId,
+        } });
+        const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId));
+        expect(receipt.runId).toBe(runs[0].id);
+      } else {
+        expect({ outcome, refusals }).toEqual({ outcome: null, refusals: ["message_predates_stop"] });
+      }
+    });
+
   it.each(["linked", "revoked", "unlinked", "wrong_author"])(
     "admits a fresh Slack message after failure only with current linked-user authority (%s)", async scenario => {
       const f = await seed();

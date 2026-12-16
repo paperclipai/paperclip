@@ -252,6 +252,40 @@ settings and explicitly authorize the project. The binding stores the exact gran
 ID and consenting user, never a credential. Revocation records a project lifecycle
 event so subscribed providers can reconcile the change.
 
+The project form asks for an existing connection when a person selects a private
+repository for managed storage. Creating the project or saving its repository
+selection records the explicit `gitAuthorizationGrantId` in the same transaction,
+before background provisioning can observe the change. The account chooser uses
+`GET /api/companies/:companyId/project-git-authorizations`; it exposes only the
+viewer's eligible grants and repository IDs, with no credentials.
+
+Missing background consent during managed workspace preparation produces a human
+GitHub connection card on the task instead of retrying an unspecified storage
+failure. Accepting the card rechecks project read/write access and grant ownership,
+records consent and the interaction verdict in one transaction, and uses the
+normal durable interaction continuation to resume the task. Declining does not
+authorize the project or resume execution. A plain chat confirmation cannot grant
+this access. Approval preserves authenticated sources and scoped-key/OAuth
+restrictions. On Cloud, consent requests and approval recheck current owner
+authority and the managed elevation setting for every authentication path.
+Cached flags and saved local admin roles cannot confer Cloud owner access;
+ordinary project permissions still apply when elevation is unavailable.
+The remote authority lookup finishes before approval opens its task transaction.
+The transaction rechecks the snapshot's identity and freshness and the managed
+setting; it does not refresh remote authority while holding the task lock.
+Failure settlement checks the accepted card and current repository
+coverage under the task lock, so approval can arrive before or after preparation
+fails. An early approval keeps its durable continuation and does not create a
+new configuration block. Repository visibility uses one indexed catalog snapshot
+per project read, consent check, or preparation check.
+
+An agent can request the same card through `request_human_input` with
+`interactionKind: "project_git_authorization"` and `payload: {projectId}`. The
+server binds the request to the current task and enforces human consent. Existing
+API clients can create a `request_confirmation` interaction with
+`payload.projectGitAuthorization: {version: 1, projectId}`. The accepting human
+selects one eligible grant in `selectedOptionIds`; an agent cannot accept it.
+
 `GET /api/projects/:id/git-authorization` returns the current binding and only the
 viewer's eligible personal grants. `PUT` accepts `{ grantId }` or `{ grantId: null }`.
 Agents cannot create this standing consent. Project workspace writers can remove it.
@@ -288,6 +322,18 @@ bound to the provider's stored source project and repository. It repeats authori
 for the final proof before removal; a changed source or revoked grant retains storage.
 After archival, existing consent remains usable only for host-issued workspace
 inspection and removal. New provisioning and new consent remain blocked.
+
+A background refusal that only a person can clear carries a closed reason in the
+JSON-RPC error data: the project has no GitHub authorization, the selected
+authorization is gone, it does not include the repository, or its credential is
+unavailable. `readHostCallRefusalReason(error)` from `@paperclipai/plugin-sdk`
+returns `git_authorization_required` for these refusals and `null` for every
+other failure, including scope, trust-policy and transient errors. A credential
+lookup that fails temporarily, such as while another request refreshes the same
+OAuth grant, is a transient error and carries no reason. A storage
+provider can use it to report `credential_unavailable` instead of waiting for
+storage that cannot be provisioned until someone authorizes or reconnects GitHub.
+Core's message text stays in the RPC message; plugins must not parse it.
 
 The provider receives a transient GitHub token with its existing provider
 permissions. This is not a repository-scoped or read-only token minting API.

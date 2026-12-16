@@ -153,15 +153,17 @@ export function releasableRetainedOrphanCondition(now?: Date) {
 }
 
 function retainedOrphanCandidateCondition() {
-  return and(eq(environmentLeases.cleanupStatus, "success"), sql`${environmentLeases.heartbeatRunId} is not null`,
-    sql`${environmentLeases.provider} is not null`, sql`${environmentLeases.providerLeaseId} is not null`,
-    or(and(eq(environmentLeases.status, "released"), eq(environmentLeases.leasePolicy, "ephemeral"),
-      sql`${environmentLeases.metadata} ? ${ORPHANED_SANDBOX_RECOVERY_KEY}`,
-      sql`${environmentLeases.metadata} ? 'sandboxStopAndRetainReceipt'`),
-    and(eq(environmentLeases.leasePolicy, "reuse_by_environment"), inArray(environmentLeases.status, ["released", "failed"]),
-      sql`coalesce(${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped', false)`),
-    and(eq(environmentLeases.status, "retained"), eq(environmentLeases.leasePolicy, "reuse_by_environment"),
-      sql`${environmentLeases.executionWorkspaceId} is not null`)));
+  return sql`${environmentLeases.cleanupStatus} = 'success'
+    and ${environmentLeases.heartbeatRunId} is not null
+    and ${environmentLeases.provider} is not null
+    and ${environmentLeases.providerLeaseId} is not null
+    and ((${environmentLeases.status} = 'released' and ${environmentLeases.leasePolicy} = 'ephemeral'
+      and ${environmentLeases.metadata} ? 'orphanedRunLeaseRecovery'
+      and ${environmentLeases.metadata} ? 'sandboxStopAndRetainReceipt')
+    or (${environmentLeases.leasePolicy} = 'reuse_by_environment' and ${environmentLeases.status} in ('released', 'failed')
+      and ${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}' = 'stopped')
+    or (${environmentLeases.status} = 'retained' and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+      and ${environmentLeases.executionWorkspaceId} is not null))`;
 }
 
 function onlyForRetainedOrphans(condition: SQL, candidate: SQL | undefined = retainedOrphanSandboxCondition()) {

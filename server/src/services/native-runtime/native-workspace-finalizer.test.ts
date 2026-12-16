@@ -41,9 +41,12 @@ import {
   statusDecisions,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
+import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
+import { environmentService } from "../environments.js";
 
 describe("native workspace finalization recovery", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -171,6 +174,49 @@ describe("native workspace finalization recovery", () => {
     await temporary?.cleanup();
     await fs.rm(workspaceRoot, { recursive: true, force: true });
     vi.unstubAllEnvs();
+  });
+
+  async function seedDotRunWithoutControllerFiles() {
+    const executionWorkspaceId = randomUUID();
+    const { issueId, runId } = await seedRun({ executionWorkspaceId, title: "External run on a replaced controller" });
+    const [leaseRow] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+      provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "ephemeral" }).returning();
+    const lease = await environmentService(db).getLeaseById(leaseRow.id);
+    if (!lease?.providerLeaseId) throw new Error("Expected the original sandbox lease");
+    const remoteCwd = "/workspace";
+    const nativeWorkspaceSync = { schema: "paperclip.native-workspace-sync/v3", state: "prepared",
+      descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64), finalHostSha256: null,
+      workspaceId: executionWorkspaceId, leaseId: lease.id, providerLeaseId: lease.providerLeaseId, remoteCwd };
+    await db.update(heartbeatRuns).set({ driverKind: "openai_dot_mcp", runnerProfileJson: {
+      nativeWorkspaceSync,
+      nativeExecutionInput: { schema: "paperclip.native-execution-input.v6", provider: { kind: "openai_dot" },
+        workspace: { access: "none", cwd: null }, binding: { runId, companyId, issueId, agentId, executionWorkspaceId } },
+    } }).where(eq(heartbeatRuns.id, runId));
+    return { runId, lease, remoteCwd, executionWorkspaceId, nativeWorkspaceSync };
+  }
+
+  it("prepares a workspace-free Dot for recovery on the original sandbox without controller files", async () => {
+    const seed = await seedDotRunWithoutControllerFiles();
+    const { runId, lease, remoteCwd, executionWorkspaceId } = seed;
+    const input: Parameters<typeof prepareNativeWorkspaceSync>[0] = {
+      db, runId, companyId, lease, workspaceId: executionWorkspaceId, workspaceLocalDir: workspaceRoot,
+      target: { kind: "remote", transport: "sandbox", remoteCwd, reusableLeaseConfigured: false },
+      restartRecovery: { kind: "reattach_remote_runner", runId, leaseOwner: "new-controller", controllerGeneration: 2,
+        providerAttempt: 1, restartKind: "hard", recoveryRequestId: null,
+        remote: { providerLeaseId: lease.providerLeaseId!, remoteCwd } },
+    };
+    await expect(prepareNativeWorkspaceSync(input)).resolves.toBeNull();
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(saved.runnerProfileJson?.nativeWorkspaceSync).toEqual(seed.nativeWorkspaceSync);
+    await expect(prepareNativeWorkspaceSync({ ...input, lease: { ...lease, id: randomUUID() } }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch");
+    await db.update(heartbeatRuns).set({ driverKind: "codex_app_server" }).where(eq(heartbeatRuns.id, runId));
+    await expect(prepareNativeWorkspaceSync(input)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("finalizes a workspace-free Dot without requiring the old controller's copyback files", async () => {
+    const { runId } = await seedDotRunWithoutControllerFiles();
+    expect(await resumeNativeWorkspaceFinalization({ db, runId })).toMatchObject({ status: "succeeded", executionWorkspaceId: null });
   });
 
   async function seedAbandonedCopyback() {
@@ -839,6 +885,127 @@ describe("native workspace finalization recovery", () => {
       expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, ready.runId)))
         .toMatchObject([{ status: "succeeded" }]);
     } finally { inspect.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("finalizes a non-pinned plugin git worktree whose branch was renamed without mutating prepare branch identity", async () => {
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId, name: "Renamed plugin worktree", providerType: "plugin",
+      providerRef: "provider:renamed-worktree", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "initial-harness-branch",
+    }).returning();
+    const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Renamed plugin branch" });
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalize = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({
+      kind: "finalized", headSha: "b".repeat(40), branchName: "fix/renamed-descriptive-branch",
+    });
+    try {
+      await expect(resumeNativeWorkspaceFinalization({ db, runId: seeded.runId })).resolves.toMatchObject({
+        status: "succeeded",
+        metadata: { pluginWorkspace: { providerType: "plugin", inspection: { branchName: "fix/renamed-descriptive-branch" } } },
+      });
+      const [stored] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(stored?.branchName).toBe("initial-harness-branch");
+    } finally { finalize.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("keeps plugin branch mismatch out of export recovery and replaces bare mid-run errorCode on exhaustion", async () => {
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId, name: "Pinned plugin worktree", providerType: "plugin",
+      providerRef: "provider:pinned-worktree", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "pinned-branch",
+      metadata: { workspaceProviderBranchMode: "existing" },
+    }).returning();
+    const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Pinned plugin branch mismatch" });
+    // Simulate a non-fatal mid-run authorization denial that only stamped errorCode.
+    await db.update(heartbeatRuns)
+      .set({ errorCode: "RESPONSIBLE_USER_UNAUTHORIZED", error: null })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalize = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({
+      kind: "finalized", headSha: "c".repeat(40), branchName: "unexpected-branch",
+    });
+    try {
+      for (const attempt of [1, 2, 3]) {
+        if (attempt > 1) {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        }
+        await reconcileNativeFinalizations(db, [seeded.runId]);
+      }
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+      expect(coordinator).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_plugin_workspace_branch_mismatch",
+        failureDetail: {
+          originalFailureCode: "native_plugin_workspace_branch_mismatch",
+          workspaceFinalizeAttempt: 3,
+        },
+      });
+      const ops = await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, seeded.runId));
+      expect(ops).toHaveLength(3);
+      expect(ops[0]).toMatchObject({
+        status: "failed",
+        stderrExcerpt: "plugin_workspace_branch_mismatch\n",
+        metadata: {
+          pluginWorkspaceFailure: {
+            code: "plugin_workspace_branch_mismatch",
+            expectedBranchName: "pinned-branch",
+            actualBranchName: "unexpected-branch",
+            pinnedBranch: true,
+          },
+        },
+      });
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
+      expect(actions).toEqual([expect.objectContaining({
+        cause: "native_plugin_workspace_branch_mismatch",
+        ownerType: "board",
+      })]);
+      const exportEligible = await db.select({ id: issueRecoveryActions.id })
+        .from(issueRecoveryActions)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, seeded.runId))
+        .where(and(eq(issueRecoveryActions.sourceIssueId, seeded.issueId), workspaceRecoverySourceEligible()));
+      expect(exportEligible).toHaveLength(0);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        errorCode: "native_plugin_workspace_branch_mismatch",
+        error: expect.stringContaining("Verifying the plugin workspace branch failed"),
+        resultJson: expect.objectContaining({
+          failureCode: "native_plugin_workspace_branch_mismatch",
+          priorRunErrorCode: "RESPONSIBLE_USER_UNAUTHORIZED",
+        }),
+      });
+    } finally { finalize.mockRestore(); plan.mockRestore(); }
+  });
+
+  it("preserves an existing terminal error and errorCode pair when finalization exhausts", async () => {
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId, projectId, name: "Detached plugin worktree", providerType: "plugin",
+      providerRef: "provider:detached-worktree", mode: "isolated_workspace",
+      strategyType: "git_worktree", branchName: "task-branch",
+    }).returning();
+    const seeded = await seedRun({ executionWorkspaceId: workspace.id, title: "Existing root error preserved" });
+    await db.update(heartbeatRuns)
+      .set({ errorCode: "provider_quota_exceeded", error: "Provider quota exceeded before turn completion." })
+      .where(eq(heartbeatRuns.id, seeded.runId));
+    const plan = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockResolvedValue({ kind: "inspect" });
+    const finalize = vi.spyOn(pluginWorkspaces, "finalizePluginWorkspace").mockResolvedValue({
+      kind: "finalized", headSha: "d".repeat(40), branchName: null,
+    });
+    try {
+      for (const attempt of [1, 2, 3]) {
+        if (attempt > 1) {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+        }
+        await reconcileNativeFinalizations(db, [seeded.runId]);
+      }
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        errorCode: "provider_quota_exceeded",
+        error: "Provider quota exceeded before turn completion.",
+      });
+      expect((run?.resultJson as Record<string, unknown> | null)?.priorRunErrorCode).toBeUndefined();
+    } finally { finalize.mockRestore(); plan.mockRestore(); }
   });
 
   it("accounts for a removed workspace plugin without blocking other accepted runs", async () => {

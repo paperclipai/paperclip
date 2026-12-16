@@ -1,7 +1,7 @@
 import { Archive, FileText, Monitor, Music } from "lucide-react";
 import type { CompanyArtifact } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
-import { glyphOf, isPortrait, kindFor, labelOf, mediaKindOf, rowIconOf, subjectFromCompanyArtifact, treatmentOf } from "./kinds";
+import { displayNameOf, extForContentType, glyphOf, isPortrait, kindFor, labelOf, mediaKindOf, rowIconOf, subjectFromCompanyArtifact, treatmentOf } from "./kinds";
 import { testSubject } from "./test-subject";
 
 describe("treatmentOf", () => {
@@ -94,5 +94,29 @@ describe("subjectFromCompanyArtifact", () => {
     expect(subject).toMatchObject({ kind: "image", thumbnailUrl: "/api/files/contact-sheet.png", filename: "contact-sheet.png" });
     const video = subjectFromCompanyArtifact({ ...base, mediaKind: "video", contentType: "video/webm", contentPath: "/api/files/reel.webm" });
     expect(video).toMatchObject({ kind: "video", videoUrl: "/api/files/reel.webm", thumbnailUrl: null });
+  });
+});
+
+describe("displayNameOf", () => {
+  it("keeps a file name that already ends in its type", () => {
+    expect(displayNameOf(testSubject({ kind: "pdf", title: "Board deck", filename: "Q4-board-final-v3.pdf" }))).toBe("Q4-board-final-v3.pdf");
+  });
+
+  it("adds the type a content type implies to a title without one", () => {
+    expect(displayNameOf(testSubject({ kind: "image", title: "Delete dialog and affected settings", contentType: "image/png" }))).toBe("Delete dialog and affected settings.png");
+    expect(displayNameOf(testSubject({ kind: "image", title: "Hero", contentType: "image/jpeg" }))).toBe("Hero.jpg");
+  });
+
+  it("names a task document as Markdown and leaves a link without a type", () => {
+    expect(displayNameOf(testSubject({ kind: "document", title: "Launch plan", isTaskDocument: true, contentType: "text/markdown" }))).toBe("Launch plan.md");
+    expect(displayNameOf(testSubject({ kind: "document", title: "Launch plan" }))).toBe("Launch plan.md");
+    expect(displayNameOf(testSubject({ kind: "link", title: "Pull request #12" }))).toBe("Pull request #12");
+  });
+
+  it("reads only short plain subtypes from a content type", () => {
+    expect(extForContentType("video/mp4")).toBe("mp4");
+    expect(extForContentType("text/plain; charset=utf-8")).toBe("txt");
+    expect(extForContentType("application/octet-stream")).toBeUndefined();
+    expect(extForContentType(null)).toBeUndefined();
   });
 });

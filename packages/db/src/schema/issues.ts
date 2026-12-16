@@ -274,9 +274,23 @@ export const issues = pgTable(
       .on(table.companyId, table.executionRunId)
       .where(sql`${table.executionRunId} IS NOT NULL`)
       .concurrently(),
+    companyCheckoutRunIdx: index("issues_company_checkout_run_idx")
+      .on(table.companyId, table.checkoutRunId)
+      .where(sql`${table.checkoutRunId} IS NOT NULL`)
+      .concurrently(),
     companyHumanCreatorIdx: index("issues_company_human_creator_idx")
       .on(table.companyId, table.createdByUserId, table.id)
       .where(sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL`)
+      .concurrently(),
+    companyHumanOriginCreatorIdx: index("issues_company_human_origin_creator_idx")
+      .on(table.companyId, table.createdByUserId, table.id)
+      .where(
+        sql`${table.createdByAgentId} IS NULL AND ${table.createdByUserId} IS NOT NULL AND ${table.originKind} IN ('manual', 'onboarding_first_task')`,
+      )
+      .concurrently(),
+    companyAgentCreatorIdx: index("issues_company_agent_creator_idx")
+      .on(table.companyId, table.createdByAgentId, table.id)
+      .where(sql`${table.createdByAgentId} IS NOT NULL`)
       .concurrently(),
     companyProjectNonConvIdx: index("issues_company_project_non_conv_idx")
       .on(table.companyId, table.projectId)

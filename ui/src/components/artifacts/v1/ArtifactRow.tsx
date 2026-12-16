@@ -4,52 +4,50 @@ import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import panelPlay from "./assets/panel-play.svg";
 import { usePreviewFailure } from "./ArtifactPrint";
-import { ROW_PLAY } from "./geometry";
-import { previewSourceOf, rowIconOf, treatmentOf, type ArtifactSubject } from "./kinds";
+import { ROW_PLAY, ROW_PLAY_SMALL } from "./geometry";
+import { displayNameOf, previewSourceOf, rowIconOf, treatmentOf, type ArtifactSubject } from "./kinds";
+import { MiddleTruncate } from "./MiddleTruncate";
+export { splitName } from "./MiddleTruncate";
 import { panelDateLabel } from "./when";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 /**
  * One row, from the panel mock (node 2096:87691) and reused in the thread:
  * 8px padding, a 40px-wide icon slot, 8px, then the file name (14/20 medium,
- * truncating before its extension) over "size · date" (12/16 muted), 2px
+ * losing its middle, not its end, when it is too long) over "size · date" (12/16 muted), 2px
  * apart. The icon is the type's lucide icon in the muted ink. Pictures and
  * video show a 40px thumbnail instead, video with a 32px play disc; a
  * thumbnail that cannot be loaded gives way to the icon.
  */
 
-export function ArtifactRowIcon({ subject }: { subject: ArtifactSubject }) {
+export function ArtifactRowIcon({ subject, small = false }: { subject: ArtifactSubject; small?: boolean }) {
   const Icon = rowIconOf(subject);
   return (
     <span aria-hidden className="flex h-9 w-10 shrink-0 items-center justify-center text-muted-foreground">
-      <Icon className="size-8" strokeWidth={2} />
+      <Icon className={small ? "size-6" : "size-8"} strokeWidth={2} />
     </span>
   );
 }
 
-function Thumbnail({ subject }: { subject: ArtifactSubject }) {
+function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small?: boolean }) {
   const [failed, onError] = usePreviewFailure(previewSourceOf(subject));
-  if (failed) return <ArtifactRowIcon subject={subject} />;
-  return (
-    <span className="relative block size-10 shrink-0 overflow-hidden rounded-(--sz-4px)">
+  if (failed) return <ArtifactRowIcon subject={subject} small={small} />;
+  const play = small ? ROW_PLAY_SMALL : ROW_PLAY;
+  const thumbnail = (
+    <span className={cn("relative block shrink-0 overflow-hidden rounded-(--sz-4px)", small ? "size-8" : "size-10")}>
       {subject.kind === "video" && !subject.thumbnailUrl ? (
         <video src={subject.videoUrl ?? undefined} className="absolute inset-0 h-full w-full object-cover" muted playsInline preload="metadata" onError={onError} />
       ) : (
         <img src={subject.thumbnailUrl ?? undefined} alt="" className="absolute inset-0 h-full w-full object-cover" onError={onError} />
       )}
       {subject.kind === "video" ? (
-        <span aria-hidden className="absolute flex items-center justify-center rounded-full" style={{ left: ROW_PLAY.inset, top: ROW_PLAY.inset, width: ROW_PLAY.size, height: ROW_PLAY.size, background: "var(--artifact-play-scrim)" }}>
-          <img src={panelPlay} alt="" width={ROW_PLAY.icon} height={ROW_PLAY.icon} className="block" style={{ marginLeft: 1 }} />
+        <span aria-hidden className="absolute flex items-center justify-center rounded-full" style={{ left: play.inset, top: play.inset, width: play.size, height: play.size, background: "var(--artifact-play-scrim)" }}>
+          <img src={panelPlay} alt="" width={play.icon} height={play.icon} className="block" style={{ marginLeft: 1 }} />
         </span>
       ) : null}
     </span>
   );
-}
-
-/** Splits "name.ext" so the name can truncate while the extension stays. */
-export function splitName(name: string): [string, string] {
-  const match = name.match(/^(.*?)(\.[a-z0-9]+)$/i);
-  return match ? [match[1], match[2]] : [name, ""];
+  return small ? <span className="flex h-9 w-10 shrink-0 items-center justify-center">{thumbnail}</span> : thumbnail;
 }
 
 /** The row's fill, radius and padding; the inner control and the trailing controls sit inside it. */
@@ -76,6 +74,8 @@ export interface ArtifactRowProps {
   style?: CSSProperties;
   now?: Date;
   testId?: string;
+  smallIcon?: boolean;
+  controlProps?: { "aria-label"?: string } & { [key: `data-${string}`]: string | undefined };
 }
 
 /**
@@ -83,18 +83,14 @@ export interface ArtifactRowProps {
  * anchor or a button, as the caller needs); trailing controls stand beside
  * it, so nothing interactive nests.
  */
-export function ArtifactRow({ subject, to, href, external = false, onClick, expanded, trailing, className, style, now, testId = "artifact-v1-row" }: ArtifactRowProps) {
-  const name = subject.filename ?? subject.title;
-  const [stem, ext] = splitName(name);
+export function ArtifactRow({ subject, to, href, external = false, onClick, expanded, trailing, className, style, now, testId = "artifact-v1-row", smallIcon = false, controlProps }: ArtifactRowProps) {
+  const name = displayNameOf(subject);
   const facts = [subject.sizeLabel, subject.updatedAt ? panelDateLabel(subject.updatedAt, now) : null].filter((fact): fact is string => Boolean(fact));
   const content = (
     <>
-      {treatmentOf(subject) === "media" ? <Thumbnail subject={subject} /> : <ArtifactRowIcon subject={subject} />}
+      {treatmentOf(subject) === "media" ? <Thumbnail subject={subject} small={smallIcon} /> : <ArtifactRowIcon subject={subject} small={smallIcon} />}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="flex h-5 w-full text-sm font-medium leading-5 text-foreground" title={name}>
-          <span className="min-w-0 truncate">{stem}</span>
-          <span className="shrink-0">{ext}</span>
-        </span>
+        <MiddleTruncate text={name} className="h-5 w-full text-sm font-medium leading-5 text-foreground" />
         <span className="flex items-center gap-1 text-xs leading-4 text-muted-foreground">
           {facts.map((fact, i) => (
             <span key={fact} className="whitespace-nowrap">
@@ -109,7 +105,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
   const label = `Open ${name}`;
   const safeHref = safeNavigableUrl(href);
   const control = to ? (
-    <Link to={to} aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
+    <Link to={to} disableIssueQuicklook aria-label={label} data-testid={`${testId}-open`} className={CONTROL_CLASS} {...controlProps}>
       {content}
     </Link>
   ) : safeHref ? (
@@ -120,6 +116,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
       aria-label={label}
       data-testid={`${testId}-open`}
       className={CONTROL_CLASS}
+      {...controlProps}
       onClick={
         onClick
           ? (event) => {
@@ -133,7 +130,7 @@ export function ArtifactRow({ subject, to, href, external = false, onClick, expa
       {content}
     </a>
   ) : (
-    <button type="button" aria-label={label} aria-expanded={expanded} onClick={onClick} data-testid={`${testId}-open`} className={CONTROL_CLASS}>
+    <button type="button" aria-label={label} aria-expanded={expanded} onClick={onClick} data-testid={`${testId}-open`} className={CONTROL_CLASS} {...controlProps}>
       {content}
     </button>
   );

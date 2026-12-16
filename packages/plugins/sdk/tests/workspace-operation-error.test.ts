@@ -21,6 +21,7 @@ async function invoke(method: string, error: unknown) {
   const worker = startWorkerRpcHost({ stdin, stdout, plugin: definePlugin({
     async setup() {},
     async onWorkspaceOperation() { throw error; },
+    async onEnvironmentTask() { throw error; },
     async onEnvironmentProbe() { throw error; },
   }) });
   try {
@@ -30,7 +31,10 @@ async function invoke(method: string, error: unknown) {
         if (isJsonRpcResponse(message)) resolve(message);
       });
     });
-    stdin.write(serializeMessage(createRequest(method, params, "workspace-test")));
+    const requestParams = method === "environmentTask"
+      ? { taskId: "task-1", operation: { kind: "describe" } }
+      : params;
+    stdin.write(serializeMessage(createRequest(method, requestParams, "workspace-test")));
     return await response;
   } finally {
     worker.stop(); lines.close(); stdin.destroy(); stdout.destroy();
@@ -64,7 +68,14 @@ describe("workspace operation failure reasons", () => {
     }
   });
 
-  it("only attaches the envelope to workspaceOperation calls", async () => {
+  it("carries the closed reason across the real environmentTask RPC", async () => {
+    const response = await invoke("environmentTask", new PluginWorkspaceOperationError("storage_grant_unavailable", "Project mount grants unavailable"));
+    if (!("error" in response) || !response.error) throw new Error("Expected RPC error");
+    expect(response.error.data).toEqual({ schema: "paperclip/workspace-operation-error/v1", reason: "storage_grant_unavailable" });
+    expect(readWorkspaceOperationFailureReason(new JsonRpcCallError(response.error))).toBe("storage_grant_unavailable");
+  });
+
+  it("only attaches the envelope to workspaceOperation and environmentTask calls", async () => {
     const response = await invoke("environmentProbe", new PluginWorkspaceOperationError("binding_mismatch"));
     expect("error" in response && response.error).not.toHaveProperty("data");
   });

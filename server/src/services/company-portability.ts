@@ -4247,7 +4247,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
       const agentInstructionsById = new Map(
         await mapWithConcurrency(agentRows, EXPORT_READ_CONCURRENCY, async (agent) => (
-          [agent.id, await instructions.exportFiles(agent)] as const
+          // One agent with unmigrated files must not block the whole package.
+          [agent.id, await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })] as const
         )),
       );
       for (const agent of agentRows) {
@@ -6149,6 +6150,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               variables: null,
               triggers: [],
             };
+            // `requester: null` below is safe: the import routes refuse support sessions, and
+            // "agent_safe" mode, which a catalog team uses, allows nobody a webhook trigger.
             const createdRoutine = await routines.create(targetCompany.id, {
               projectId,
               goalId: null,
@@ -6200,6 +6203,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6217,6 +6221,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                   agentId: actorAgentId ?? null,
                   agentCompanyId: actorAgentCompanyId ?? undefined,
                   userId: actorUserId ?? null,
+                  requester: null,
                 });
                 continue;
               }
@@ -6228,6 +6233,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 agentId: actorAgentId ?? null,
                 agentCompanyId: actorAgentCompanyId ?? undefined,
                 userId: actorUserId ?? null,
+                requester: null,
               });
             }
             continue;

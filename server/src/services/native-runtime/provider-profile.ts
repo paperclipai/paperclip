@@ -3,6 +3,8 @@ import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/sha
 import { resolveClaudeEffort, resolveGrokEffort, resolveQualifiedAcpxProfile } from "../../vendor/paperclip-runner/index.js";
 import {
   isPaperclipRunnerProvider,
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
+  PAPERCLIP_RUNNER_DEFAULT_MODELS,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   PAPERCLIP_RUNNER_ACPX_PROFILES,
   resolvePaperclipRunnerPermissionMode,
@@ -36,8 +38,8 @@ export const DEFAULT_OPENCODE_RUNNER_MODEL =
 export const CLAUDE_MANAGED_BETA_VERSION = "managed-agents-2026-04-01" as const;
 
 export const DEFAULT_ACPX_RUNNER_MODELS = {
-  grok: "grok-4.7",
-  claude: "claude-opus-5-5",
+  grok: PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
+  claude: PAPERCLIP_RUNNER_DEFAULT_MODELS.acpx,
   // These profiles require explicit configuration. Admission belongs to the runner.
   codex: null,
   cursor: null,

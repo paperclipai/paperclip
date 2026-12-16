@@ -1,3 +1,4 @@
+import { type SupportSessionActor } from "../../cloud-support-session.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import type { EndpointRow, InternalSetupState } from "../runtime-types.js";
 
@@ -43,7 +44,7 @@ type GitHubSetupSecretOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   resolveCredentials: (endpoint: EndpointRow) => Promise<Record<string, string>>;
-  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId?: string | null, onCommitted?: (tx: Db) => Promise<void>) => Promise<ToolCredentialSecretRef[]>;
+  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId: string | null | undefined, requester: SupportSessionActor | null, onCommitted?: (tx: Db) => Promise<void>) => Promise<ToolCredentialSecretRef[]>;
   runtimeGeneration: (setup: ChatEndpointSetupState) => number;
   credentialFingerprint: (refs: ToolCredentialSecretRef[]) => string;
   invalidateRuntime: (endpointId: string) => Promise<boolean>;
@@ -245,6 +246,7 @@ export function createGitHubSetupSecret(db: Db, options: GitHubSetupSecretOption
             { ...existing, webhookSecret },
             credentialLease,
             actorUserId,
+            managementContext?.actor ?? null,
             async (tx) => {
               await tx.update(chatEndpoints).set({
                 setup: sql`${chatEndpoints.setup} || ${JSON.stringify({ credentialRotationId: rotationId, webhookVerifiedAt: null })}::jsonb`,

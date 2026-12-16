@@ -1,11 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
-import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { createNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { DurablePrpControlPlane, captureLegacyDurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
+import { PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TEST_DATABASE_URL");
 const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport()).supported;
@@ -41,6 +46,8 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
     await db.insert(issues).values({ id: issueId, companyId, title: "Resume task" });
   });
   afterEach(async () => {
+    await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.companyId, companyId));
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, companyId));
     await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, companyId));
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
   });
@@ -212,5 +219,180 @@ const supported = Boolean(externalUrl) || (await getEmbeddedPostgresTestSupport(
     expect(reads).toBe(1);
     expect(selected?.id).not.toBe(saved.id);
     expect(selected?.runnerProfileJson.sessionCheckpoint).toBe(0);
+  });
+
+  it("skips pre-turn failed follow-ups that never started execution or provider work", async () => {
+    const savedId = randomUUID();
+    const savedCheckpoint = {
+      sessionId: "provider-session",
+      cursor: 4,
+      activeTurnId: null,
+      terminal: null,
+      pendingRuntimeRequests: [],
+      identity: { companyId, issueId, runId: savedId, agentId, sessionId: normalizedSessionId },
+    };
+    const runnerInstanceId = randomUUID();
+    const savedRecovery = createNativeControllerRecovery(
+      savedCheckpoint as never,
+      { configDigest: `sha256:${"a".repeat(64)}`, processConfigDigest: null },
+      { runId: savedId, runnerInstanceId, normalizedSessionId },
+    );
+    const saved = run(0, {
+      id: savedId,
+      status: "succeeded",
+      runnerInstanceId,
+      processPid: 17,
+      processGroupId: 19,
+      processStartedAt: at(0),
+      runnerProfileJson: { ...profile, sessionCheckpoint: savedCheckpoint, nativeControllerRecovery: savedRecovery },
+    });
+    const followUpId = randomUUID();
+    const reboundCheckpoint = {
+      ...savedCheckpoint,
+      cursor: null,
+      identity: { ...savedCheckpoint.identity, runId: followUpId },
+    };
+    const followUp = run(10, {
+      id: followUpId,
+      status: "failed",
+      errorCode: "runner_revision_mismatch",
+      runnerInstanceId: null,
+      processPid: null,
+      processGroupId: null,
+      processStartedAt: null,
+      sessionIdAfter: null,
+      runnerProfileJson: { nativeExecutionInput, sessionCheckpoint: reboundCheckpoint },
+    });
+    const retryRun = run(20, { id: currentRunId, status: "running" });
+
+    await db.insert(heartbeatRuns).values([saved, followUp, retryRun]);
+    const stateDir = mkdtempSync(`${tmpdir()}/paperclip-resume-proj-`);
+    try {
+      const controller = new DurablePrpControlPlane({
+        stateDirectory: stateDir,
+        identity: {
+          runId: saved.id,
+          normalizedSessionId,
+          runnerInstanceId,
+          environmentLeaseId: "lease-1",
+          turnId: "turn-1",
+          itemId: "item-1",
+        },
+        expectedRunnerVersion: "0.0.0",
+        expectedRunnerDigest: `sha256:${"b".repeat(64)}`,
+      });
+      const durableCheckpoint = captureLegacyDurablePrpCheckpoint(
+        JSON.stringify(controller.store.state),
+        { runId: saved.id, runnerInstanceId, normalizedSessionId },
+        { version: "0.0.0", digest: `sha256:${"b".repeat(64)}` },
+      );
+      await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, {
+        companyId,
+        issueId,
+        runId: saved.id,
+      }, durableCheckpoint));
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+    await db.insert(nativeRunFinalizations).values([
+      {
+        companyId,
+        issueId,
+        runId: saved.id,
+        phase: "committed",
+        resultId: null,
+        leaseOwner: null,
+        controllerPid: 17,
+      },
+      {
+        companyId,
+        issueId,
+        runId: followUp.id,
+        phase: "terminal_failure",
+        failureCode: "runner_revision_mismatch",
+        resultId: null,
+        leaseOwner: null,
+        controllerPid: 4242,
+      },
+    ]);
+
+    expect((await select())?.id).toBe(saved.id);
+    const recovered = await resolveNativeControllerRecovery(db, {
+      companyId,
+      agentId,
+      issueId,
+      currentRunId,
+      normalizedSessionId,
+    });
+    expect(recovered.kind).toBe("recoverable");
+    if (recovered.kind === "recoverable") {
+      expect(recovered.checkpoint.runId).toBe(saved.id);
+    }
+
+    await db.update(heartbeatRuns)
+      .set({ errorCode: "native_pre_dispatch_failure" })
+      .where(eq(heartbeatRuns.id, followUp.id));
+    await db.update(nativeRunFinalizations)
+      .set({ failureCode: "native_pre_dispatch_failure" })
+      .where(eq(nativeRunFinalizations.runId, followUp.id));
+    expect((await select())?.id).toBe(saved.id);
+  });
+
+  it.each([
+    "process-start-event",
+    "controller-checkpoint",
+    "session-id-after",
+    "active-turn",
+    "provider-terminal-failure",
+  ] as const)("keeps failed follow-up as barrier when unstarted invariants do not hold: %s", async mode => {
+    const saved = run(0, { status: "succeeded", runnerProfileJson: profile });
+    const followUpId = randomUUID();
+    const followUp = run(10, {
+      id: followUpId,
+      status: "failed",
+      errorCode: mode === "provider-terminal-failure" ? "native_provider_terminal_failed" : "runner_revision_mismatch",
+      sessionIdAfter: mode === "session-id-after" ? "provider-session-after" : null,
+      runnerProfileJson: {
+        nativeExecutionInput,
+        sessionCheckpoint: {
+          sessionId: "provider-session",
+          cursor: null,
+          activeTurnId: mode === "active-turn" ? "turn-1" : null,
+          terminal: null,
+          pendingRuntimeRequests: [],
+          identity: { companyId, issueId, runId: followUpId, agentId, sessionId: normalizedSessionId },
+        },
+      },
+    });
+    await db.insert(heartbeatRuns).values([saved, followUp]);
+    await db.insert(nativeRunFinalizations).values({
+      companyId,
+      issueId,
+      runId: followUp.id,
+      phase: "terminal_failure",
+      failureCode: mode === "provider-terminal-failure" ? "native_provider_terminal_failed" : "runner_revision_mismatch",
+      resultId: null,
+      leaseOwner: null,
+      controllerPid: 4242,
+    });
+    if (mode === "process-start-event") {
+      await db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId: followUp.id,
+        agentId,
+        seq: 1,
+        eventType: PROCESS_START_REQUESTED,
+        stream: "system",
+      });
+    } else if (mode === "controller-checkpoint") {
+      await db.insert(nativeRunnerCheckpoints).values({
+        companyId,
+        issueId,
+        runId: followUp.id,
+        part: "header",
+        material: { sessionId: normalizedSessionId },
+      });
+    }
+    expect((await select())?.id).toBe(followUp.id);
   });
 });

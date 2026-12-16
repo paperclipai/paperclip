@@ -34,40 +34,40 @@ export function sidebarBadgeRoutes(db: Db) {
   router.get("/companies/:companyId/sidebar-badges", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    let canApproveJoins = false;
-    if (req.actor.type === "board") {
-      canApproveJoins =
-        req.actor.source === "local_implicit" ||
-        Boolean(req.actor.isInstanceAdmin) ||
-        (await access.canUser(companyId, req.actor.userId, "joins:approve"));
-    } else if (req.actor.type === "agent" && req.actor.agentId) {
-      canApproveJoins = await access.hasPermission(companyId, "agent", req.actor.agentId, "joins:approve");
-    }
 
-    const visibleJoinRequests = canApproveJoins
-      ? collapseDuplicatePendingHumanJoinRequests(
-        await db
-          .select({
-            id: joinRequests.id,
-            requestType: joinRequests.requestType,
-            status: joinRequests.status,
-            requestingUserId: joinRequests.requestingUserId,
-            requestEmailSnapshot: joinRequests.requestEmailSnapshot,
-            updatedAt: joinRequests.updatedAt,
-            createdAt: joinRequests.createdAt,
-          })
-          .from(joinRequests)
-          .where(and(eq(joinRequests.companyId, companyId), eq(joinRequests.status, "pending_approval")))
-      ).map(({ id, updatedAt, createdAt }) => ({
+    const canApproveJoinsPromise =
+      req.actor.type === "board"
+        ? req.actor.source === "local_implicit" || Boolean(req.actor.isInstanceAdmin)
+          ? Promise.resolve(true)
+          : access.canUser(companyId, req.actor.userId, "joins:approve")
+        : req.actor.type === "agent" && req.actor.agentId
+          ? access.hasPermission(companyId, "agent", req.actor.agentId, "joins:approve")
+          : Promise.resolve(false);
+
+    const visibleJoinRequestsPromise = canApproveJoinsPromise.then(async (canApproveJoins) => {
+      if (!canApproveJoins) return [];
+      const rows = await db
+        .select({
+          id: joinRequests.id,
+          requestType: joinRequests.requestType,
+          status: joinRequests.status,
+          requestingUserId: joinRequests.requestingUserId,
+          requestEmailSnapshot: joinRequests.requestEmailSnapshot,
+          updatedAt: joinRequests.updatedAt,
+          createdAt: joinRequests.createdAt,
+        })
+        .from(joinRequests)
+        .where(and(eq(joinRequests.companyId, companyId), eq(joinRequests.status, "pending_approval")));
+      return collapseDuplicatePendingHumanJoinRequests(rows).map(({ id, updatedAt, createdAt }) => ({
         id,
         updatedAt,
         createdAt,
-      }))
-      : [];
+      }));
+    });
 
-    const dismissedAtByKey =
+    const dismissedAtByKeyPromise =
       req.actor.type === "board" && req.actor.userId
-        ? await db
+        ? db
           .select({
             itemKey: inboxDismissals.itemKey,
             kind: inboxDismissals.kind,
@@ -77,25 +77,35 @@ export function sidebarBadgeRoutes(db: Db) {
           .from(inboxDismissals)
           .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, req.actor.userId)))
           .then(buildDismissedAtByKey)
-        : new Map<string, number>();
+        : Promise.resolve(new Map<string, number>());
 
-    // Company health alerts belong in All, not the personal inbox badge.
-    // These IDs reconcile optimistic archives in the board UI. An agent's
-    // responsible user does not grant it access to that user's task collection.
     const currentUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
-    const unreadIssueIds = currentUserId
-      ? await issues.unreadInboxIssueIds(companyId, currentUserId, await issueReadSqlCondition(db, req.actor))
-      : [];
-    const badges = await svc.get(companyId, {
-      currentUserId: req.actor.type === "board"
-        ? req.actor.userId ?? null
-        : req.actor.onBehalfOfUserId ?? null,
-      dismissals: dismissedAtByKey,
-      joinRequests: visibleJoinRequests,
-      unreadTouchedIssues: unreadIssueIds.length,
-      approvalReadCondition: await approvalReadSqlCondition(db, req.actor),
-      actor: req.actor,
-    });
+    const issueReadConditionPromise = issueReadSqlCondition(db, req.actor);
+    const unreadIssueIdsPromise = currentUserId
+      ? issueReadConditionPromise.then((readCondition) =>
+        issues.unreadInboxIssueIds(companyId, currentUserId, readCondition),
+      )
+      : Promise.resolve<string[]>([]);
+    const approvalReadConditionPromise = issueReadConditionPromise.then(() =>
+      approvalReadSqlCondition(db, req.actor),
+    );
+
+    const [badges, unreadIssueIds] = await Promise.all([
+      svc.get(companyId, {
+        currentUserId: req.actor.type === "board"
+          ? req.actor.userId ?? null
+          : req.actor.onBehalfOfUserId ?? null,
+        actor: req.actor,
+        verifiedCompanyScopeReadId: companyId,
+        promises: {
+          dismissals: dismissedAtByKeyPromise,
+          joinRequests: visibleJoinRequestsPromise,
+          unreadTouchedIssues: unreadIssueIdsPromise.then((ids) => ids.length),
+          approvalReadCondition: approvalReadConditionPromise,
+        },
+      }),
+      unreadIssueIdsPromise,
+    ]);
 
     res.json({ ...badges, unreadIssueIds });
   });

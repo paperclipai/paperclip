@@ -7,6 +7,7 @@ import type { NativeStatusReassessmentScope } from "../native-status-reassessmen
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { answeredConversationStatusCondition, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
+import { nativeWorkspaceFinalizationNotDeferredCondition } from "./native-workspace-finalization-state.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
 
@@ -51,6 +52,7 @@ export function nativeStatusReassessmentWork(db: Db) {
         eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.issueId, nativeRunFinalizations.issueId)))
       .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
         ne(nativeRunFinalizations.phase, "terminal_failure"), isNotNull(nativeRunFinalizations.resultId),
+        nativeWorkspaceFinalizationNotDeferredCondition(),
         or(isNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt)),
         sql`not coalesce(${nativeRunFinalizations.phase} = 'committed'
           and ${nativeRunFinalizations.decisionId} is not null and ${issues.lastStatusDecisionId} is not null
