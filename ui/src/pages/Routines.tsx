@@ -205,10 +205,18 @@ export function Routines() {
     setBreadcrumbs([{ label: "Routines" }]);
   }, [setBreadcrumbs]);
 
+  const trimmedQuery = query.trim();
   const routinesQuery = useQuery({
     queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
     queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
+  });
+  const searchRoutinesQuery = useQuery({
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", trimmedQuery],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: trimmedQuery }),
+    enabled: !!selectedCompanyId && trimmedQuery.length > 0,
+    staleTime: 15_000,
+    placeholderData: (previous) => previous,
   });
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
@@ -426,10 +434,28 @@ export function Routines() {
   );
   const userById = useMemo(() => buildCompanyUserProfileMap(companyMembers?.users), [companyMembers]);
   const filterOptions = useMemo(() => buildRoutineFilterOptions({ projects: projects ?? [], agents: agents ?? [], userById, routines: routines ?? [] }), [projects, agents, userById, routines]);
-  const { visibleRoutines, sortedRoutines, railFolderResult } = useMemo(
-    () => selectRoutineRows(routines ?? [], routineViewState, routineFolders, folderSelection),
-    [routines, routineViewState, routineFolders, folderSelection],
-  );
+  const { visibleRoutines, sortedRoutines, railFolderResult } = useMemo(() => {
+    const base = selectRoutineRows(routines ?? [], routineViewState, routineFolders, folderSelection);
+    const serverMatches = trimmedQuery.length > 0 ? searchRoutinesQuery.data : undefined;
+    if (!serverMatches?.length) return base;
+    const baseIds = new Set(base.sortedRoutines.map((routine) => routine.id));
+    const extraMatchedIds = new Set(
+      serverMatches.map((routine) => routine.id).filter((id) => !baseIds.has(id)),
+    );
+    if (extraMatchedIds.size === 0) return base;
+    const combinedMatchedIds = new Set([...baseIds, ...extraMatchedIds]);
+    const merged = selectRoutineRows(
+      (routines ?? []).filter((routine) => combinedMatchedIds.has(routine.id)),
+      { ...routineViewState, query: "" },
+      routineFolders,
+      folderSelection,
+    );
+    return {
+      visibleRoutines: base.visibleRoutines,
+      sortedRoutines: merged.sortedRoutines,
+      railFolderResult: base.railFolderResult,
+    };
+  }, [routines, routineViewState, routineFolders, folderSelection, trimmedQuery, searchRoutinesQuery.data]);
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, routineExecutionIssues),
     [liveRuns, routineExecutionIssues],

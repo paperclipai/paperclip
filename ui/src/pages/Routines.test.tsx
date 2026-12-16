@@ -347,4 +347,22 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
     });
     expect(routinesApi.list).toHaveBeenLastCalledWith("company-1", { view: "list" });
   });
+
+  it("preserves description-only search via server q= query while keeping view=list projection", async () => {
+    const slimRoutines = mockRoutines.map((routine) => ({ ...routine, description: null }));
+    vi.mocked(routinesApi.list).mockImplementation(async (_companyId, filters) => {
+      if (filters?.q === "runbook-secret") return [slimRoutines[0]!];
+      return slimRoutines;
+    });
+
+    await renderPage("/routines?q=runbook-secret");
+
+    await vi.waitFor(() => {
+      expect(routinesApi.list).toHaveBeenCalledWith("company-1", { view: "list", q: "runbook-secret" });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Daily check");
+    });
+    expect(container.textContent).not.toContain("Unfiled cleanup");
+  });
 });

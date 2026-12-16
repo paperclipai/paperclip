@@ -15,6 +15,7 @@ import { instanceSettingsApi } from "../api/instanceSettings";
 
 export const EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE = 500;
 const EXTERNAL_OBJECT_SUMMARY_STALE_MS = 60_000;
+export const EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES = 1_000;
 
 interface CachedExternalObjectSummaryEntry {
   summary: ExternalObjectSummary | null;
@@ -24,6 +25,7 @@ interface CachedExternalObjectSummaryEntry {
 interface CompanyExternalObjectSummaryCache {
   entries: Map<string, CachedExternalObjectSummaryEntry>;
   inFlight: Map<string, Promise<ExternalObjectSummary | null>>;
+  generation: number;
 }
 
 interface QueryClientExternalObjectSummaryCache {
@@ -35,6 +37,41 @@ const externalObjectSummaryCacheByClient = new WeakMap<
   QueryClient,
   QueryClientExternalObjectSummaryCache
 >();
+
+function pruneCompanySummaryCache(
+  companyCache: CompanyExternalObjectSummaryCache,
+  now: number,
+) {
+  for (const [issueId, entry] of companyCache.entries) {
+    if (now - entry.fetchedAt >= EXTERNAL_OBJECT_SUMMARY_STALE_MS) {
+      companyCache.entries.delete(issueId);
+    }
+  }
+  while (companyCache.entries.size > EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES) {
+    const oldestKey = companyCache.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    companyCache.entries.delete(oldestKey);
+  }
+}
+
+export function invalidateIssueExternalObjectSummaryCache(
+  queryClient: QueryClient,
+  companyId: string,
+  issueIds?: readonly string[],
+) {
+  const companyCache = externalObjectSummaryCacheByClient.get(queryClient)?.byCompany.get(companyId);
+  if (!companyCache) return;
+  companyCache.generation += 1;
+  if (!issueIds) {
+    companyCache.entries.clear();
+    companyCache.inFlight.clear();
+    return;
+  }
+  for (const issueId of issueIds) {
+    companyCache.entries.delete(issueId);
+    companyCache.inFlight.delete(issueId);
+  }
+}
 
 function getCompanySummaryCache(
   queryClient: QueryClient,
@@ -54,6 +91,12 @@ function getCompanySummaryCache(
       const targetCompanyId = key[2];
       if (typeof targetCompanyId !== "string") return;
       if (event.type === "updated" && event.action.type === "invalidate") {
+        const existing = cacheRef.byCompany.get(targetCompanyId);
+        if (existing) {
+          existing.generation += 1;
+          existing.entries.clear();
+          existing.inFlight.clear();
+        }
         cacheRef.byCompany.delete(targetCompanyId);
       } else if (
         event.type === "removed" &&
@@ -61,13 +104,19 @@ function getCompanySummaryCache(
           queryKey: ["external-objects", "issue-summaries", targetCompanyId],
         }).length === 0
       ) {
+        const existing = cacheRef.byCompany.get(targetCompanyId);
+        if (existing) {
+          existing.generation += 1;
+          existing.entries.clear();
+          existing.inFlight.clear();
+        }
         cacheRef.byCompany.delete(targetCompanyId);
       }
     });
   }
   let companyCache = clientCache.byCompany.get(companyId);
   if (!companyCache) {
-    companyCache = { entries: new Map(), inFlight: new Map() };
+    companyCache = { entries: new Map(), inFlight: new Map(), generation: 0 };
     clientCache.byCompany.set(companyId, companyCache);
   }
   return companyCache;
@@ -99,11 +148,14 @@ export async function fetchIssueExternalObjectSummariesWithCache(
 
   for (const issueId of issueIds) {
     const cached = companyCache.entries.get(issueId);
-    if (cached && now - cached.fetchedAt < EXTERNAL_OBJECT_SUMMARY_STALE_MS) {
-      if (cached.summary !== null) {
-        summaries[issueId] = cached.summary;
+    if (cached) {
+      if (now - cached.fetchedAt < EXTERNAL_OBJECT_SUMMARY_STALE_MS) {
+        if (cached.summary !== null) {
+          summaries[issueId] = cached.summary;
+        }
+        continue;
       }
-      continue;
+      companyCache.entries.delete(issueId);
     }
     const existingInFlight = companyCache.inFlight.get(issueId);
     if (existingInFlight) {
@@ -114,12 +166,16 @@ export async function fetchIssueExternalObjectSummariesWithCache(
   }
 
   if (missingIds.length > 0) {
+    const requestGeneration = companyCache.generation;
     const batchPromise = fetchIssueExternalObjectSummariesInBatches(companyId, missingIds);
     const itemPromises = new Map<string, Promise<ExternalObjectSummary | null>>();
     for (const issueId of missingIds) {
       const itemPromise = batchPromise.then((response) => {
         const summary = response.summaries[issueId] ?? null;
-        companyCache.entries.set(issueId, { summary, fetchedAt: Date.now() });
+        if (companyCache.generation === requestGeneration) {
+          companyCache.entries.delete(issueId);
+          companyCache.entries.set(issueId, { summary, fetchedAt: Date.now() });
+        }
         return summary;
       });
       itemPromises.set(issueId, itemPromise);
@@ -127,6 +183,11 @@ export async function fetchIssueExternalObjectSummariesWithCache(
       pending.push({ issueId, promise: itemPromise });
     }
     void batchPromise
+      .then(() => {
+        if (companyCache.generation === requestGeneration) {
+          pruneCompanySummaryCache(companyCache, Date.now());
+        }
+      })
       .finally(() => {
         for (const issueId of missingIds) {
           if (companyCache.inFlight.get(issueId) === itemPromises.get(issueId)) {
@@ -362,12 +423,7 @@ export function useIssueExternalObjectSummaries(
       return;
     }
     if (companyId) {
-      const companyCache = externalObjectSummaryCacheByClient.get(queryClient)?.byCompany.get(companyId);
-      if (companyCache) {
-        for (const issueId of normalizedIssueIds) {
-          companyCache.entries.delete(issueId);
-        }
-      }
+      invalidateIssueExternalObjectSummaryCache(queryClient, companyId, normalizedIssueIds);
     }
     view.retry();
   }, [companyId, externalObjectsFeature.view, normalizedIssueIds, queryClient, view]);

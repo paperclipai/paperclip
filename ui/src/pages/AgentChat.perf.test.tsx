@@ -1071,4 +1071,59 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(mocks.getChat).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe("draft");
   });
+
+  it("refetches fresh chat detail on remount after detail invalidation instead of reusing stale byRef cache", async () => {
+    const staleChat = {
+      id: CHAT_ID,
+      identifier: "ACME-99",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+      title: "Before update",
+    } as Issue;
+    const freshChat = {
+      ...staleChat,
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      title: "After live update",
+    } as Issue;
+
+    mocks.getChat.mockResolvedValueOnce(staleChat);
+
+    const renderAgentChat = () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentChat />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+    await act(async () => { renderAgentChat(); });
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mocks.getChat).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(CHAT_ID);
+
+    // Navigate away (unmount), receive live update invalidating canonical detail key, then return within 30s
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await client.invalidateQueries({
+      queryKey: queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id),
+    });
+
+    mocks.getChat.mockResolvedValueOnce(freshChat);
+    await act(async () => { renderAgentChat(); });
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    expect(mocks.getChat).toHaveBeenCalledTimes(2);
+    expect(mocks.getChat).toHaveBeenLastCalledWith(COMPANY_ID, AGENT.id);
+    expect(container.querySelector('[data-testid="chat-surface"]')?.textContent).toBe(freshChat.id);
+  });
 });

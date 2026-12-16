@@ -4,8 +4,10 @@ import type { ExternalObjectSummary } from "@paperclipai/shared";
 import { externalObjectsApi } from "../api/externalObjects";
 import {
   EXTERNAL_OBJECT_SUMMARY_BATCH_SIZE,
+  EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES,
   fetchIssueExternalObjectSummariesInBatches,
   fetchIssueExternalObjectSummariesWithCache,
+  invalidateIssueExternalObjectSummaryCache,
 } from "../hooks/useIssueExternalObjects";
 import { queryKeys } from "./queryKeys";
 import {
@@ -169,6 +171,48 @@ describe("fetchIssueExternalObjectSummariesWithCache", () => {
     await fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
     expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(5);
     expect(externalObjectsApi.getIssueSummaries).toHaveBeenLastCalledWith("company-1", ["issue-1"]);
+    client.clear();
+  });
+
+  it("ignores pre-invalidation in-flight results on explicit refetch and bounds cached entries", async () => {
+    const client = new QueryClient();
+    let resolveStale!: (value: { summaries: Record<string, ExternalObjectSummary> }) => void;
+    vi.mocked(externalObjectsApi.getIssueSummaries)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }))
+      .mockResolvedValueOnce({
+        summaries: { "issue-1": { ...emptySummary, total: 9 } },
+      });
+
+    const stalePromise = fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+    // Explicit refetch invalidates both entries and in-flight state
+    invalidateIssueExternalObjectSummaryCache(client, "company-1", ["issue-1"]);
+    const freshPromise = fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(2);
+
+    const freshResult = await freshPromise;
+    expect(freshResult.summaries["issue-1"]?.total).toBe(9);
+
+    // Late resolution of the pre-invalidation request must not overwrite the fresh cache entry
+    resolveStale({ summaries: { "issue-1": { ...emptySummary, total: 1 } } });
+    await stalePromise;
+
+    const afterStale = await fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["issue-1"]);
+    expect(externalObjectsApi.getIssueSummaries).toHaveBeenCalledTimes(2);
+    expect(afterStale.summaries["issue-1"]?.total).toBe(9);
+
+    // Cache bounds memory to EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES
+    vi.mocked(externalObjectsApi.getIssueSummaries).mockImplementation(async (_companyId, ids) => ({
+      summaries: Object.fromEntries(ids.map((id) => [id, { ...emptySummary, total: 1 }])),
+    }));
+    const overflowIds = Array.from(
+      { length: EXTERNAL_OBJECT_SUMMARY_CACHE_MAX_ENTRIES + 5 },
+      (_, index) => `overflow-${index}`,
+    );
+    await fetchIssueExternalObjectSummariesWithCache(client, "company-1", overflowIds);
+    const callsBeforeEvictedRead = vi.mocked(externalObjectsApi.getIssueSummaries).mock.calls.length;
+    await fetchIssueExternalObjectSummariesWithCache(client, "company-1", ["overflow-0"]);
+    expect(vi.mocked(externalObjectsApi.getIssueSummaries).mock.calls.length).toBe(callsBeforeEvictedRead + 1);
     client.clear();
   });
 });
