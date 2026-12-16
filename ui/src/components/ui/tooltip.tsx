@@ -68,6 +68,7 @@ function mergeRefs<T>(...refs: Array<React.Ref<T> | undefined>) {
 }
 
 type LazyTooltipTriggerProps = {
+  onPointerDown?: (event: React.PointerEvent<HTMLElement>) => void;
   onPointerEnter?: (event: React.PointerEvent<HTMLElement>) => void;
   onFocus?: (event: React.FocusEvent<HTMLElement>) => void;
   onBlur?: (event: React.FocusEvent<HTMLElement>) => void;
@@ -97,6 +98,7 @@ function LazyHoverTooltip({
   const triggerRef = React.useRef<HTMLElement | null>(null);
   const restoreFocusRef = React.useRef(false);
   const isFocusedRef = React.useRef(false);
+  const lastPointerTypeRef = React.useRef<string | null>(null);
 
   React.useLayoutEffect(() => {
     if (!activated || !restoreFocusRef.current) return;
@@ -116,13 +118,21 @@ function LazyHoverTooltip({
   if (!activated) {
     const childProps = children.props;
     return React.cloneElement(children, {
+      onPointerDown: (event: React.PointerEvent<HTMLElement>) => {
+        lastPointerTypeRef.current = event.pointerType;
+        childProps.onPointerDown?.(event);
+      },
       onPointerEnter: (event: React.PointerEvent<HTMLElement>) => {
+        lastPointerTypeRef.current = event.pointerType;
         childProps.onPointerEnter?.(event);
         if (event.pointerType === "touch") return;
         setActivated(true);
       },
       onFocus: (event: React.FocusEvent<HTMLElement>) => {
         childProps.onFocus?.(event);
+        const pointerType = lastPointerTypeRef.current;
+        lastPointerTypeRef.current = null;
+        if (pointerType === "touch") return;
         isFocusedRef.current = true;
         restoreFocusRef.current = true;
         setActivated(true);

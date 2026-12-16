@@ -158,9 +158,12 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
     );
     expect(wsButton).not.toBeUndefined();
 
-    // Touch pointerenter + click must NOT mount/open tooltip or swap DOM node mid-tap
+    // Touch tap sequence (pointerover -> pointerdown -> focus -> click) must NOT
+    // mount/open the tooltip or swap the DOM node mid-tap
     await act(async () => {
       wsButton!.dispatchEvent(createPointerEvent("pointerover", "touch"));
+      wsButton!.dispatchEvent(createPointerEvent("pointerdown", "touch"));
+      wsButton!.focus();
       wsButton!.click();
     });
 
@@ -169,8 +172,9 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
     expect(onFilterWorkspace).toHaveBeenCalledTimes(1);
     expect(onFilterWorkspace).toHaveBeenCalledWith("ws-1");
 
-    // Keyboard focus activates the workspace filter tooltip lazily
+    // Keyboard focus (without touch pointerdown) activates the workspace filter tooltip lazily
     await act(async () => {
+      wsButton!.blur();
       wsButton!.focus();
     });
 
