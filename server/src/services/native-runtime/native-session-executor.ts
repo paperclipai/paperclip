@@ -21823,7 +21823,7 @@ async function createRunnerdBackendWithinSessionClaim(
     remoteLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.leaseId ?? undefined) : undefined,
     remoteProviderLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined) : undefined,
     createRemoteCheckpoint: remoteTarget && remoteCommandRunner ? createRunCheckpointRemoteRunner : undefined,
-    hasCredentialsOrCursorCloud: Boolean(credentials || cursorCloudRuntime),
+    hasCredentialsOrCursorCloud: Boolean(credentials?.bindTurn || credentials?.liveWriteback || cursorCloudRuntime),
     remoteWorkspaceBindings,
     managedAiCredentialHome: input.managedAiCredentialHome,
     isNativeReview: Boolean(nativeReview),

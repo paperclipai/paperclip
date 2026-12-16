@@ -776,13 +776,12 @@ async function createMcpConnectionWithTools(
       runId: f.run.id,
     });
 
-    // Background connection health telemetry and guarded OAuth refresh / lease writes
-    // must NOT evict the warm digest catalog cache across runs.
+    // Background connection health telemetry (unchanged healthStatus omitted) and guarded
+    // OAuth refresh / lease writes must NOT evict the warm digest catalog cache across runs.
     const now = new Date();
     await db
       .update(toolConnections)
       .set({
-        healthStatus: "ok",
         healthMessage: null,
         healthCheckedAt: now,
         lastHealthAt: now,
@@ -792,6 +791,14 @@ async function createMcpConnectionWithTools(
       .where(eq(toolConnections.companyId, f.company.id));
 
     await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(toolConnections)
+        .set({
+          config: { refreshed: true },
+          transportConfig: { refreshed: true },
+          updatedAt: now,
+        })
+        .where(eq(toolConnections.companyId, f.company.id));
       await db
         .update(connectionGrants)
         .set({
@@ -842,6 +849,58 @@ async function createMcpConnectionWithTools(
     });
     expect(otherIssue.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
     otherIssue.close();
+
+    // Fail-closed: changing healthStatus (e.g. ok -> missing_secret or back) MUST invalidate
+    // because connectedMcpConnectionFilter excludes unhealthy shared connections.
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "missing_secret", updatedAt: new Date() })
+      .where(eq(toolConnections.companyId, f.company.id));
+    const afterHealthDrop = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterHealthDrop.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    afterHealthDrop.close();
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "ok", updatedAt: new Date() })
+      .where(eq(toolConnections.companyId, f.company.id));
+    const afterHealthRecover = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterHealthRecover.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    afterHealthRecover.close();
+
+    // Fail-closed: setting revokedAt != null inside the guard MUST still invalidate.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({ status: "active", revokedAt: new Date(), updatedAt: new Date() })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+    const afterGuardedRevokedAt = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterGuardedRevokedAt.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    afterGuardedRevokedAt.close();
 
     // Fail-closed: a grant transitioning to needs_reauthorization MUST invalidate the
     // digest cache even if called inside the background-refresh guard.

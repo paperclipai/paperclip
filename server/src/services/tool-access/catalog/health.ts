@@ -161,7 +161,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
       await notifyChatConnectionObservation(tx, connection.id, connection.transport);
       return tx.update(toolConnections)
       .set({
-        healthStatus: status,
+        ...(connection.healthStatus !== status ? { healthStatus: status } : {}),
         healthMessage: message,
         healthCheckedAt: now,
         lastHealthAt: now,

@@ -4871,7 +4871,7 @@ export function createToolGatewayService(
     await writeToolConnectionHealthChange(db, connection, tx => tx
       .update(toolConnections)
       .set({
-        healthStatus: status,
+        ...(connection.healthStatus !== status ? { healthStatus: status } : {}),
         healthMessage: message,
         healthCheckedAt: now,
         lastHealthAt: now,

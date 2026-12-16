@@ -92,7 +92,7 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
           502,
         );
       }
-      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+      const updateGrant = () =>
         db
           .update(connectionGrants)
           .set({
@@ -112,8 +112,14 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
               eq(connectionGrants.companyId, connection.companyId),
               eq(connectionGrants.connectionId, connection.id),
             ),
-          ),
-      );
+          );
+      // Only suppress assigned-MCP cache invalidation when keeping an already-active
+      // grant active; restoring a needs_reauthorization/revoked grant must invalidate.
+      if (grant.status === "active" && grant.revokedAt === null) {
+        await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
+      } else {
+        await updateGrant();
+      }
       return {
         [credential.headerName]: `${credential.headerPrefix ?? ""}${token.token}`,
       };

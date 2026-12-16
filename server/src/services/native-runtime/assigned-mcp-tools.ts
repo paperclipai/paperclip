@@ -106,10 +106,11 @@ const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
   toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
 ]);
 const TIMESTAMP_ONLY_UPDATE_COLUMNS = new Set(["lastUsedAt", "updatedAt"]);
-// Connection health telemetry writes never change tool definitions, grant
-// authorization status, or policies.
+// Connection health telemetry writes (when healthStatus itself does not change)
+// never alter tool definitions, grant authorization status, or policies.
+// `healthStatus` is intentionally excluded here because `connectedMcpConnectionFilter`
+// excludes unhealthy shared connections; transitions into/out of `"ok"` must invalidate.
 const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
-  "healthStatus",
   "healthMessage",
   "healthCheckedAt",
   "lastHealthAt",

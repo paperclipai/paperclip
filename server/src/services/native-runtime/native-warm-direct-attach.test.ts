@@ -387,65 +387,13 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     };
     expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(true);
     expect(explainFastPathWarmSessionAttach(directSandboxInput)).toBeNull();
-
-    // Missing checkpoint factory fails closed.
-    expect(
-      explainFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCheckpoint: false },
-      }),
-    ).toBe("remote_checkpoint_missing");
-
-    // Durable OpenCode artifact storage fails closed.
-    expect(
-      explainFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        requiresRemoteOpencodeArtifactStorage: true,
-      }),
-    ).toBe("remote_opencode_artifact_storage");
-
-    // Credentials writeback / cursor cloud runtime fails closed.
-    expect(
-      explainFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        warmAttachState: { ...directSandboxInput.warmAttachState, hasCredentialsOrCursorCloud: true },
-      }),
-    ).toBe("remote_credentials_or_cursor_cloud");
-
-    // Changed remoteCwd fails closed.
-    expect(
-      explainFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        currentRemoteCwd: "/other-workspace",
-      }),
-    ).toBe("remote_cwd_mismatch");
-
-    // Changed sandbox lease or provider lease fails closed.
-    expect(
-      explainFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        currentRemoteLeaseId: "lease-sandbox-2",
-      }),
-    ).toBe("remote_lease_mismatch");
-    expect(
-      explainFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        currentRemoteProviderLeaseId: "provider-sandbox-2",
-      }),
-    ).toBe("remote_lease_mismatch");
-
-    // Local target still works without remote checkpoint.
-    expect(
-      canFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        currentTargetKind: "local",
-        warmAttachState: {
-          ...directSandboxInput.warmAttachState,
-          targetKind: "local",
-          hasRemoteCheckpoint: false,
-        },
-      }),
-    ).toBe(true);
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCheckpoint: false } })).toBe("remote_checkpoint_missing");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, requiresRemoteOpencodeArtifactStorage: true })).toBe("remote_opencode_artifact_storage");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasCredentialsOrCursorCloud: true } })).toBe("remote_credentials_or_cursor_cloud");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteCwd: "/other-workspace" })).toBe("remote_cwd_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteLeaseId: "lease-sandbox-2" })).toBe("remote_lease_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderLeaseId: "provider-sandbox-2" })).toBe("remote_lease_mismatch");
+    expect(canFastPathWarmSessionAttach({ ...directSandboxInput, currentTargetKind: "local", warmAttachState: { ...directSandboxInput.warmAttachState, targetKind: "local", hasRemoteCheckpoint: false } })).toBe(true);
   });
 });
 
