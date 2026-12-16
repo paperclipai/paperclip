@@ -222,6 +222,12 @@ export async function askOnIssue(
 ): Promise<InteractionView> {
   enforceHeadlessScopes(actor, { action: "interactions.create" });
   const input = OneLineAskSchema.parse(rawInput ?? {});
+  if ((actor.principalType === "agent" || actor.agentId !== null) && input.humanOnly === true) {
+    throw unprocessable(
+      "Agents cannot set humanOnly on ask_user_questions; omit humanOnly.",
+      { code: "interaction_agent_human_only_disallowed" },
+    );
+  }
   const token = extractClaimToken(input.claimToken, headerToken);
 
   const committed = await db.transaction(async (tx) => {

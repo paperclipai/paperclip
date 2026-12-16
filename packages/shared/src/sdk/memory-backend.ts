@@ -2101,6 +2101,13 @@ export function createInMemoryPaperclipBackend(
         if (!parsed.success) {
           return errorResponse(400, "validation_error", parsed.error.message);
         }
+        if (actor.agentId !== null && parsed.data.humanOnly === true) {
+          return errorResponse(
+            422,
+            "interaction_agent_human_only_disallowed",
+            "Agents cannot set humanOnly on ask_user_questions; omit humanOnly.",
+          );
+        }
         const hadPoolLease = issue.claimToken !== null && issue.assigneeAgentId === null;
         if (hadPoolLease) {
           issue.claimEpoch += 1;
