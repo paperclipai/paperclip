@@ -9,6 +9,7 @@ import type { AggregatorAppsResponse } from "@paperclipai/shared/aggregator-apps
 import type { ChatEndpoint } from "@/api/chatEndpoints";
 import { toolsApi } from "@/api/tools";
 import { chatEndpointsApi } from "@/api/chatEndpoints";
+import { queryKeys } from "@/lib/queryKeys";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
 import { ToastProvider } from "@/context/ToastContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -400,6 +401,41 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
 
     expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips syncAggregatorApps when returning to Browse with an older sync cache entry but fresh accounts data", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const accountsKey = queryKeys.tools.aggregatorApps("conn-composio-1", "user-1");
+    const staleSyncTime = Date.now() - 5 * 60_000;
+    const freshTime = Date.now() - 2_000;
+    const freshResponse: AggregatorAppsResponse = {
+      provider: "composio",
+      apps: [],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(freshTime).toISOString(),
+        error: null,
+      },
+    };
+    // Simulate a pre-existing stale sync cache entry while another page already refreshed accounts
+    client.setQueryData([...accountsKey, "sync"], freshResponse, { updatedAt: staleSyncTime });
+    client.setQueryData(accountsKey, freshResponse, { updatedAt: freshTime });
+
+    await renderBrowse("/APP/apps", client);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
   });
 
   it("defers aggregator Connect actions until connectionsQuery resolves so saved Arcade gateways are not skipped", async () => {

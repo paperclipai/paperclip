@@ -565,14 +565,28 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const aggregatorGateways = useMemo(() => (connectionsQuery.data?.connections ?? []).filter(connection =>
     isAppAggregator(appConnectionSourceSlug(connection)) && connection.transport === "mcp_remote" &&
     connection.status !== "archived" && !isRetiredComposioConnection(connection)), [connectionsQuery.data]);
-  const aggregatorAccountQueryConfigs = useMemo(() => aggregatorGateways.map(connection => ({
-    queryKey: queryKeys.tools.aggregatorApps(connection.id, viewingUserId),
-    queryFn: ({ signal }: { signal: AbortSignal }) => toolsApi.listAggregatorApps(connection.id, { signal }),
-    enabled: identitySettled,
-    staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
-    refetchOnWindowFocus: true as const,
-    refetchInterval: aggregatorAccountsRefetchInterval,
-  })), [aggregatorGateways, viewingUserId, identitySettled]);
+  const aggregatorAccountQueryConfigs = useMemo(() => aggregatorGateways.map(connection => {
+    const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
+    const syncKey = [...accountsKey, "sync"] as const;
+    return {
+      queryKey: accountsKey,
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const data = await toolsApi.listAggregatorApps(connection.id, { signal });
+        const completedAtMs = aggregatorLastCompletedAtMs(data);
+        if (completedAtMs !== undefined && completedAtMs > 0) {
+          const existingSyncState = queryClient.getQueryState(syncKey);
+          if (!existingSyncState || existingSyncState.dataUpdatedAt < completedAtMs) {
+            queryClient.setQueryData(syncKey, data, { updatedAt: completedAtMs });
+          }
+        }
+        return data;
+      },
+      enabled: identitySettled,
+      staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
+      refetchOnWindowFocus: true as const,
+      refetchInterval: aggregatorAccountsRefetchInterval,
+    };
+  }), [aggregatorGateways, viewingUserId, identitySettled, queryClient]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorAccountQueryConfigs });
   const aggregatorSyncReadyMeta = useShallowStableItems(
     aggregatorGateways.map((_, index) => {
@@ -593,6 +607,15 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     return {
       queryKey: [...accountsKey, "sync"],
       queryFn: async () => {
+        const cachedAccounts = queryClient.getQueryData<AggregatorAppsResponse>(accountsKey);
+        const latestCompletedAtMs = aggregatorLastCompletedAtMs(cachedAccounts);
+        if (
+          cachedAccounts
+          && latestCompletedAtMs !== undefined
+          && Date.now() - latestCompletedAtMs < AGGREGATOR_SYNC_INTERVAL_MS
+        ) {
+          return cachedAccounts;
+        }
         const result = await toolsApi.syncAggregatorApps(connection.id);
         queryClient.setQueryData(accountsKey, result);
         return result;
