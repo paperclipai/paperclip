@@ -22,6 +22,7 @@ import {
   freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { installDrizzleTableSettlementHooks } from "../cache-invalidation-bus.js";
+import { isIgnoringAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
@@ -105,6 +106,35 @@ const ASSIGNED_MCP_TOOL_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
   toolMcpGateways, toolMcpGatewayTokens, toolPolicies,
 ]);
 const TIMESTAMP_ONLY_UPDATE_COLUMNS = new Set(["lastUsedAt", "updatedAt"]);
+// Connection health telemetry writes (when healthStatus itself does not change)
+// never alter tool definitions, grant authorization status, or policies.
+// `healthStatus` is intentionally excluded here because `connectedMcpConnectionFilter`
+// excludes unhealthy shared connections; transitions into/out of `"ok"` must invalidate.
+const TOOL_CONNECTION_HEALTH_ONLY_COLUMNS = new Set([
+  "healthMessage",
+  "healthCheckedAt",
+  "lastHealthAt",
+  "lastError",
+  "lastUsedAt",
+  "updatedAt",
+]);
+// Background OAuth refresh leases and active-grant token rotations only touch
+// credential/metadata columns while leaving tool assignments and policies intact.
+const TOOL_CONNECTION_BACKGROUND_REFRESH_COLUMNS = new Set([
+  "config",
+  "transportConfig",
+  "credentialRefs",
+  "credentialSecretRefs",
+  "updatedAt",
+]);
+const CONNECTION_GRANT_BACKGROUND_REFRESH_COLUMNS = new Set([
+  "providerTenant",
+  "credentialSecretRefs",
+  "externalCredential",
+  "status",
+  "revokedAt",
+  "updatedAt",
+]);
 // Heartbeat-run cleanup revokes the finished run's ephemeral token in `finally`.
 // Scoped via AsyncLocalStorage so only `revokeHeartbeatRunGatewayTokens` skips
 // catalog invalidation (and cross-peer broadcasts), while admin/explicit token
@@ -120,10 +150,28 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
   if (input.method === "insert" && input.table === toolMcpGatewayTokens) return true;
   if (input.method !== "update" || !input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
-  const keys = Object.keys(input.payload as Record<string, unknown>);
+  const payload = input.payload as Record<string, unknown>;
+  const keys = Object.keys(payload);
   if (keys.length === 0) return false;
   if (input.table === toolMcpGatewayTokens && ignoreHeartbeatRunTokenRevocation.getStore() === true) {
     return keys.every((key) => HEARTBEAT_RUN_TOKEN_REVOCATION_COLUMNS.has(key));
+  }
+  if (input.table === toolConnections) {
+    if (keys.every((key) => TOOL_CONNECTION_HEALTH_ONLY_COLUMNS.has(key))) {
+      return true;
+    }
+    if (isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+      return keys.every((key) => TOOL_CONNECTION_BACKGROUND_REFRESH_COLUMNS.has(key));
+    }
+  }
+  if (input.table === connectionGrants && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+    if (!keys.every((key) => CONNECTION_GRANT_BACKGROUND_REFRESH_COLUMNS.has(key))) {
+      return false;
+    }
+    // Fail closed if status is set to anything other than "active" or revokedAt is non-null.
+    if (Object.hasOwn(payload, "status") && payload.status !== "active") return false;
+    if (Object.hasOwn(payload, "revokedAt") && payload.revokedAt !== null) return false;
+    return true;
   }
   return keys.every((key) => TIMESTAMP_ONLY_UPDATE_COLUMNS.has(key));
 }

@@ -159,9 +159,16 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
     const now = new Date();
     const [updated] = await writeToolConnectionHealthChange(db, connection, async tx => {
       await notifyChatConnectionObservation(tx, connection.id, connection.transport);
+      const [current] = await tx
+        .select({ healthStatus: toolConnections.healthStatus })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .for("update")
+        .limit(1);
+      const healthStatusChanged = !current || current.healthStatus !== status;
       return tx.update(toolConnections)
       .set({
-        healthStatus: status,
+        ...(healthStatusChanged ? { healthStatus: status } : {}),
         healthMessage: message,
         healthCheckedAt: now,
         lastHealthAt: now,
