@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { prepareAndSelectHeartbeatRuntime, type HeartbeatRuntimeSelectionInput } from "./runtime-selection.js";
 import {
   drainRunPreparationPhases,
   measureRunPhase,
+  recordPreDispatchPhase,
   withRunExecutionTiming,
 } from "../execution-preparation-timing.js";
 
@@ -179,21 +181,38 @@ describe("execution preparation phase attribution", () => {
           measureRunPhase("execution.mcp_handoff", sleep60),
           measureRunPhase("execution.secret_store", sleep60),
         ]);
-        await measureRunPhase("execution.budget_reservation", sleep60);
-        await measureRunPhase("execution.dispatch_gate", sleep60);
-        return drainRunPreparationPhases(runId);
+        const admissionStartedAtMs = Date.now();
+        let drainedInCallback: ReturnType<typeof drainRunPreparationPhases> = [];
+        const providerDispatch = AsyncLocalStorage.bind(async () => {
+          recordPreDispatchPhase(runId, {
+            name: "execution.dispatch_admission",
+            startedAtMs: admissionStartedAtMs,
+            endedAtMs: Date.now(),
+            outcome: "ok",
+          });
+          drainedInCallback = drainRunPreparationPhases(runId);
+          return "dispatched";
+        });
+        await measureRunPhase("execution.dispatch_admission", async () => {
+          await measureRunPhase("execution.budget_reservation", sleep60);
+          await measureRunPhase("execution.dispatch_gate", sleep60);
+          return providerDispatch();
+        });
+        return { drainedInCallback, leftoverAfterReturn: drainRunPreparationPhases(runId) };
       });
-      await vi.advanceTimersByTimeAsync(200);
-      const drained = await pending;
+      await vi.advanceTimersByTimeAsync(250);
+      const { drainedInCallback, leftoverAfterReturn } = await pending;
 
-      expect(drained.map((phase) => phase.name)).toEqual(
+      expect(drainedInCallback.map((phase) => phase.name)).toEqual(
         expect.arrayContaining([
           "execution.mcp_handoff",
           "execution.secret_store",
           "execution.budget_reservation",
           "execution.dispatch_gate",
+          "execution.dispatch_admission",
         ]),
       );
+      expect(leftoverAfterReturn).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

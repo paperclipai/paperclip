@@ -18,7 +18,7 @@ import { writeExecutionControl } from "../execution-control-notifications.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "../native-runtime/native-plugin-workspace-finalization.js";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
@@ -294,7 +294,16 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       return { dispatched: false };
     }
-    const providerDispatch = AsyncLocalStorage.bind(dispatch);
+    const admissionStartedAtMs = Date.now();
+    const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
+      recordPreDispatchPhase(run.id, {
+        name: "execution.dispatch_admission",
+        startedAtMs: admissionStartedAtMs,
+        endedAtMs: Date.now(),
+        outcome: "ok",
+      });
+      return dispatch(markDispatchStarted);
+    });
     return measureRunPhase("execution.dispatch_admission", () => dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch));
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;

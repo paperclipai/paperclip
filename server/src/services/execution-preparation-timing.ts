@@ -203,11 +203,14 @@ const PRE_DISPATCH_EXECUTION_PHASES = new Set<ExecutionPhase>([
   "execution.secret_store",
   "execution.budget_reservation",
   "execution.dispatch_gate",
-  "execution.dispatch_admission",
 ]);
 
 function isPreparationPhaseName(name: string): boolean {
   return name.startsWith("heartbeat.prepare.");
+}
+
+export function recordPreDispatchPhase(runId: string, phase: RecordedPreparationPhase): void {
+  recordPreparationPhase(runId, phase);
 }
 
 function recordPreparationPhase(runId: string, phase: RecordedPreparationPhase) {
