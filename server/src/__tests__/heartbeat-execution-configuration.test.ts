@@ -415,6 +415,17 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
   });
 
+  it.each([true, false])("passes on a saved working folder outside managed storage only when the managed sandbox is not required (required=%s)", async required => {
+    const f = await seed();
+    const outside = await mkdtemp(path.join(tmpdir(), "paperclip-saved-folder-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try {
+      const prepared = await (await configuration(f, { model: "m", cwd: outside }, {}, "codex_local")).prepare();
+      const configs = [prepared.mergedConfig, prepared.resolvedConfig, prepared.runtimeConfig];
+      expect(configs.map((config) => config?.cwd)).toEqual(configs.map(() => required ? undefined : outside));
+    } finally { restore(); await rm(outside, { recursive: true, force: true }); }
+  });
+
   it("carries on with a warning when an outside instructions path has nothing to load", async () => {
     const f = await seed();
     const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));

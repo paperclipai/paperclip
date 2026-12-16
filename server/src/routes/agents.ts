@@ -1,4 +1,4 @@
-import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive } from "../services/managed-sandbox-host-floor.js";
+import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
@@ -2777,10 +2777,11 @@ export function agentRoutes(
     assertExternalInstructionsAdmin(req, proposed);
     if (!(await hostCommandsRestricted())) return;
     const before = asRecord(existing?.adapterConfig) ?? {}, after = asRecord(proposed.adapterConfig) ?? {};
+    const saved = new Map(instructionLocationPaths(before, adapterTypes).map((location) => [location.key, location.absolute]));
     for (const location of instructionLocationPaths(after, adapterTypes)) {
-      if (location.key === "instructionsFilePath" || location.key === "instructionsRootPath") continue;
-      if (asNonEmptyString(after[location.key]) === asNonEmptyString(before[location.key])) continue;
-      if (location.absolute === null || !(await permittedInstructionsRoot(proposed, location.absolute))) {
+      if (saved.get(location.key) === location.absolute && isDeepStrictEqual(after[location.key], before[location.key])) continue;
+      const bundleKey = location.key === "instructionsFilePath" || location.key === "instructionsRootPath";
+      if (location.absolute === null || (!bundleKey && !(await permittedInstructionsRoot(proposed, location.absolute)))) {
         throw unprocessable("This instance keeps agent instructions in managed storage.");
       }
     }
@@ -3742,6 +3743,7 @@ export function agentRoutes(
             effectiveAdapterConfig.apiKey = req.body.testCredentials.API_SERVER_KEY;
           }
         }
+        effectiveAdapterConfig = await permittedWorkingFolderConfig(effectiveAdapterConfig, { companyId, agentId: savedAgentId });
         const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding) }, async managed => {
           const managedAiCredentialHome = type === "paperclip_runner" && (asRecord(managed.config)?.provider === "codex"
             || (asRecord(managed.config)?.provider === "acpx" && asRecord(managed.config)?.acpxAgent === "antigravity")) && managed.home

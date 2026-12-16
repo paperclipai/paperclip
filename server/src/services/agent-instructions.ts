@@ -7,7 +7,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
-import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { expandHomePrefix, resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
 import { adapterInstructionsPathKey } from "../adapters/registry.js";
 
@@ -196,22 +196,23 @@ export function instructionLocationPaths(
     if (key && key !== ROOT_KEY) fileKeys.add(key);
   }
   const out: Array<{ key: string; absolute: string | null; isRoot: boolean }> = [];
+  const isSet = (raw: unknown) => raw !== undefined && raw !== null && !(typeof raw === "string" && !raw.trim());
   const resolveFile = (raw: unknown): string | null => {
-    if (typeof raw !== "string" || !raw.trim()) return null;
+    const value = asString(raw);
+    if (!value) return null;
     try {
-      return resolveLegacyInstructionsPath(raw, config);
+      return path.resolve(resolveLegacyInstructionsPath(expandHomePrefix(value), config));
     } catch {
       return null;
     }
   };
   for (const key of fileKeys) {
-    if (!(key in config) || config[key] === undefined) continue;
+    if (!isSet(config[key])) continue;
     out.push({ key, absolute: resolveFile(config[key]), isRoot: false });
   }
-  if (ROOT_KEY in config && config[ROOT_KEY] !== undefined) {
-    const rootValue = config[ROOT_KEY];
-    const absolute = typeof rootValue === "string" && rootValue.trim() ? resolveHomeAwarePath(rootValue) : null;
-    out.push({ key: ROOT_KEY, absolute, isRoot: true });
+  if (isSet(config[ROOT_KEY])) {
+    const rootValue = asString(config[ROOT_KEY]);
+    out.push({ key: ROOT_KEY, absolute: rootValue ? resolveHomeAwarePath(rootValue) : null, isRoot: true });
   }
   return out;
 }
@@ -322,7 +323,7 @@ async function readLegacyInstructions(agent: AgentLike, config: Record<string, u
     try {
       const resolvedPath = resolveLegacyInstructionsPath(instructionsFilePath, config);
       if (await permittedInstructionsRoot(agent, resolvedPath)) {
-        return await readInstructionFileNoFollow(resolvedPath);
+        return await hostCommandsRestricted() ? await readInstructionFileNoFollow(resolvedPath) : await fs.readFile(resolvedPath, "utf8");
       }
     } catch {
       // Fall back to promptTemplate below.

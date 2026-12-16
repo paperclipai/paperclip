@@ -281,6 +281,30 @@ describe("agent instructions service", () => {
     });
   });
 
+  it("still exports a linked instructions file when the instance is unrestricted", async () => {
+    const folder = await makeTempDir("paperclip-linked-entry-");
+    cleanupDirs.add(folder);
+    const source = await makeTempDir("paperclip-linked-source-");
+    cleanupDirs.add(source);
+    await fs.writeFile(path.join(source, "source.md"), "linked instructions", "utf8");
+    await fs.symlink(path.join(source, "source.md"), path.join(folder, "AGENTS.md"));
+    const exported = await agentInstructionsService().exportFiles(makeAgent({ instructionsFilePath: path.join(folder, "AGENTS.md") }));
+    expect(exported.files).toEqual({ "AGENTS.md": "linked instructions" });
+  });
+
+  it.each([true, false])("never writes a managed entry through a link to another file (target exists: %s)", async (exists) => {
+    const folder = await makeTempDir("paperclip-entry-target-");
+    cleanupDirs.add(folder);
+    const target = path.join(folder, "target.md");
+    if (exists) await fs.writeFile(target, "unchanged", "utf8");
+    const agent = makeAgent({ promptTemplate: "legacy instructions" });
+    const managedRoot = path.join(process.env.PAPERCLIP_HOME!, "instances", "instructions-service-test", "companies", "company-1", "agents", "agent-1", "instructions");
+    await fs.mkdir(managedRoot, { recursive: true });
+    await fs.symlink(target, path.join(managedRoot, "AGENTS.md"));
+    await expect(agentInstructionsService().writeFile(agent, "notes.md", "x")).rejects.toMatchObject({ status: 422 });
+    expect(await fs.readFile(target, "utf8").catch(() => null)).toBe(exists ? "unchanged" : null);
+  });
+
   it("leaves an outside root fully usable when the instance is unrestricted", async () => {
     const externalRoot = await makeTempDir("paperclip-outside-unrestricted-");
     cleanupDirs.add(externalRoot);

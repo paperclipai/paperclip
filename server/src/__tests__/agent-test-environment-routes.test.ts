@@ -689,6 +689,21 @@ describe("agent test-environment route", () => {
     expect(testEnvironmentSpy).toHaveBeenCalledWith(expect.objectContaining({ executionTarget: target }));
   });
 
+  it.each([true, false])("tests with a saved outside folder only when the managed sandbox is not required (required=%s)", async required => {
+    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableManagedSandboxOnly: required });
+    mockEnvironmentService.findManagedSandboxEnvironment.mockResolvedValue({ id: "11111111-1111-4111-8111-111111111111" });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValue({ kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona", runner: { execute: vi.fn() } });
+    const { setManagedSandboxFloorSettings } = await import("../services/managed-sandbox-host-floor.js");
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try {
+      const res = await request(await createApp())
+        .post("/api/companies/company-1/adapters/external_test/test-environment")
+        .send({ environmentId: "11111111-1111-4111-8111-111111111111", adapterConfig: { model: "m", cwd: "/srv/outside" } });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(testEnvironmentSpy.mock.calls[0]![0].config.cwd).toBe(required ? undefined : "/srv/outside");
+    } finally { restore(); }
+  });
+
   it.each([null, "33333333-3333-4333-8333-333333333333"])("verifies Copilot on forced Kubernetes before the host selection (%s)", async environmentId => {
     const kubernetesId = "11111111-1111-4111-8111-111111111111";
     mockInstanceSettingsService.getGeneral.mockResolvedValue({ censorUsernameInLogs: false, executionMode: "kubernetes" });

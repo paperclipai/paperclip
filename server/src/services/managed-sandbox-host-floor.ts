@@ -134,6 +134,19 @@ export async function permittedHostFolder(
   return null;
 }
 
+export async function permittedWorkingFolderConfig(
+  config: Record<string, unknown>,
+  owner: { companyId: string; agentId?: string | null },
+): Promise<Record<string, unknown>> {
+  const saved = config.cwd;
+  if (saved === undefined || saved === null || saved === "" || !(await hostCommandsRestricted())) return config;
+  const folder = typeof saved === "string" && path.isAbsolute(saved.trim()) ? path.resolve(saved.trim()) : null;
+  const permitted = await permittedHostFolder(folder, owner);
+  if (permitted === saved) return config;
+  const { cwd: _refused, ...rest } = config;
+  return permitted ? { ...rest, cwd: permitted } : rest;
+}
+
 const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
 
 export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {

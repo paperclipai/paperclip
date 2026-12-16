@@ -451,18 +451,62 @@ describe("agent instructions bundle routes", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("refuses a generic patch that changes adapterType and points agentsMdPath outside managed storage", async () => {
+  it.each([
+    ["an outside path", "/srv/outside/AGENTS.md"],
+    ["a relative path without a folder", "AGENTS.md"],
+    ["a value that is not text", 123],
+  ])("refuses a patch to an adapter whose own instruction key holds %s", async (_label, value) => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
     mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
-    vi.stubEnv("PAPERCLIP_HOME", "/tmp/pc-routes-managed-home");
+    const { findServerAdapter, registerServerAdapter, unregisterServerAdapter } = await import("../adapters/registry.js");
+    registerServerAdapter({ ...findServerAdapter("http")!, type: "example_custom_key", instructionsPathKey: "customPathKey" });
     const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
     try {
-      const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
+      const patch = async (adapterConfig: Record<string, unknown>) => requestApp(await createApp(), (baseUrl) => request(baseUrl)
         .patch("/api/agents/11111111-1111-4111-8111-111111111111?companyId=company-1")
-        .send({ adapterType: "claude_local", replaceAdapterConfig: true, adapterConfig: { model: "claude-sonnet-4", agentsMdPath: "/srv/outside/AGENTS.md" } }));
-      expect(res.status, JSON.stringify(res.body)).toBe(422);
+        .send({ adapterType: "example_custom_key", replaceAdapterConfig: true, adapterConfig }));
+      const refused = await patch({ customPathKey: value });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.error).toBe("This instance keeps agent instructions in managed storage.");
       expect(mockAgentService.update).not.toHaveBeenCalled();
-    } finally { restoreFloor(); vi.unstubAllEnvs(); }
+      const blank = await patch({ customPathKey: "" });
+      expect(blank.status, JSON.stringify(blank.body)).toBe(200);
+    } finally { restoreFloor(); unregisterServerAdapter("example_custom_key"); }
+  });
+
+  it.each([
+    ["instructionsFilePath", "AGENTS.md"],
+    ["instructionsFilePath", 123],
+    ["instructionsRootPath", { nested: true }],
+    ["agentsMdPath", { nested: true }],
+  ])("refuses an unusable %s on create, hire, patch and rollback, but not an edit that leaves it as saved", async (key, value) => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    const id = "11111111-1111-4111-8111-111111111111";
+    const db = { select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(async () => [{ id: "company-1", requireBoardApprovalForNewAgents: false }]) })) })) };
+    const send = async (method: "post" | "patch", url: string, body: object) =>
+      requestApp(await createApp(boardActor(), db), (baseUrl) => request(baseUrl)[method](url).send(body));
+    const unusable = { model: "gpt-5.4", [key]: value };
+    mockAgentService.getConfigRevision.mockResolvedValue({ afterConfig: { adapterType: "codex_local", adapterConfig: unusable } });
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+    try {
+      const body = { name: "Agent", adapterType: "codex_local", adapterConfig: unusable };
+      for (const [method, url, payload] of [
+        ["post", "/api/companies/company-1/agents", body],
+        ["post", "/api/companies/company-1/agent-hires", body],
+        ["patch", `/api/agents/${id}`, { adapterConfig: unusable }],
+        ["post", `/api/agents/${id}/config-revisions/44444444-4444-4444-8444-444444444444/rollback`, {}],
+      ] as const) {
+        const refused = await send(method, url, payload);
+        expect(refused.status, `${url} ${JSON.stringify(refused.body)}`).toBe(422);
+        expect(refused.body.error, url).toBe("This instance keeps agent instructions in managed storage.");
+      }
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: unusable });
+      const unrelated = await send("patch", `/api/agents/${id}`, { adapterConfig: { model: "gpt-5.5" } });
+      expect(unrelated.status, JSON.stringify(unrelated.body)).toBe(200);
+    } finally { restoreFloor(); }
   });
 
   it("refuses rolling back to a revision with an outside instruction root on a Cloud managed instance", async () => {

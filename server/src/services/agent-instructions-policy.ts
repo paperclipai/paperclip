@@ -25,13 +25,16 @@ export async function permittedInstructionsConfig(
   if (locations.length === 0) return { config, omitted: false, blocked: false };
   const permitted = async (absolute: string | null) => absolute !== null && (await permittedInstructionsRoot(agent, absolute));
   if ((await Promise.all(locations.map((location) => permitted(location.absolute)))).every(Boolean)) {
-    return { config, omitted: false, blocked: false };
+    const rewritten = locations.filter((location) => config[location.key] !== location.absolute);
+    if (rewritten.length === 0) return { config, omitted: false, blocked: false };
+    return { config: { ...config, ...Object.fromEntries(rewritten.map((location) => [location.key, location.absolute])) }, omitted: false, blocked: false };
   }
   const locationKeys = new Set(locations.map((location) => location.key));
   const root = resolveManagedInstructionsRoot(agent);
-  const state = deriveBundleState({ ...agent, adapterConfig: config });
+  const checked = { ...config, ...Object.fromEntries(locations.map((location) => [location.key, location.absolute])) };
+  const state = deriveBundleState({ ...agent, adapterConfig: checked });
   const entry = path.resolve(root, state.entryFile);
-  if (agentInstructionsBundleMode({ ...agent, adapterConfig: config }) === "managed" && await permitted(entry)) {
+  if (agentInstructionsBundleMode({ ...agent, adapterConfig: checked }) === "managed" && await permitted(entry)) {
     const managed = { ...config };
     for (const key of locationKeys) delete managed[key];
     managed[ROOT_KEY] = root;
@@ -40,7 +43,7 @@ export async function permittedInstructionsConfig(
   }
   const next = { ...config };
   for (const key of new Set([MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY, ...locationKeys])) delete next[key];
-  if (await externalInstructionsHaveContent(agent, config, adapterType)) return { config: next, omitted: false, blocked: true };
+  if (await externalInstructionsHaveContent(agent, checked, adapterType)) return { config: next, omitted: false, blocked: true };
   return { config: next, omitted: true, blocked: false };
 }
 
