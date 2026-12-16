@@ -1086,11 +1086,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     setAggregatorToConnect(null);
     navigate(href);
   }
+  const connectionsReady = connectionsQuery.data !== undefined;
   function connectAggregator(app: AggregatorAppCatalogEntry) {
     setInitialAggregatorProvider(undefined);
     if (isAppAggregator(source)) app = { ...app, routes: app.routes.filter(route => route.provider === source) };
     const onlyRoute = app.routes.length === 1 ? app.routes[0] : null;
-    if (!connectionsQuery.isLoading && onlyRoute && aggregatorConnections[onlyRoute.provider].length === 0) {
+    if (connectionsReady && onlyRoute && aggregatorConnections[onlyRoute.provider].length === 0) {
       navigate(aggregatorAppConnectHref(onlyRoute));
       return;
     }
@@ -1139,7 +1140,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const connectActionFor = (row: ConnectorRowModel) => {
     if (row.networkConnections || !setupEnabledFor(row)) return null;
     const action = connectorAction(row, chatProviderVisible(row.slug, chatConnectorsEnabled), preselectedChatAgentId);
-    const waitingForAggregatorGateways = Boolean(row.aggregatorApp) && connectionsQuery.isLoading;
+    const waitingForAggregatorGateways = Boolean(row.aggregatorApp) && !connectionsReady;
     return {
       label: action.label,
       title: waitingForAggregatorGateways ? "Loading saved connections…" : action.title,
@@ -1340,7 +1341,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         </div>
       </nav> : null}
 
-      {aggregatorToConnect && !loading && !connectionsQuery.isLoading && !loadFailed ? <AggregatorConnectDialog key={aggregatorToConnect.slug} app={aggregatorToConnect} initialProvider={initialAggregatorProvider} connections={aggregatorConnections} onClose={closeAggregatorSetup} onNavigate={navigateFromAggregatorSetup} /> : null}
+      {aggregatorToConnect && !loading && connectionsReady && !loadFailed ? <AggregatorConnectDialog key={aggregatorToConnect.slug} app={aggregatorToConnect} initialProvider={initialAggregatorProvider} connections={aggregatorConnections} onClose={closeAggregatorSetup} onNavigate={navigateFromAggregatorSetup} /> : null}
       {aggregatorToManage ? <AggregatorAppManager key={aggregatorToManage.app.slug} {...aggregatorToManage} initialConnectionId={aggregatorToManage.connectionId} connections={aggregatorGateways.filter(connection => aggregatorToManage.app.routes.some(route => route.provider === appConnectionSourceSlug(connection)))} onClose={() => setAggregatorToManage(null)} /> : null}
 
       {executorToConfigure ? <ExecutorManagementSetup connection={executorToConfigure} onClose={() => setExecutorToConfigure(null)} /> : null}

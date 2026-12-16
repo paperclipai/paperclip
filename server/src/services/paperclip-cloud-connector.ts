@@ -526,6 +526,7 @@ export function createPaperclipCloudConnector(input: {
     profiles: PaperclipCloudConnectorProfileId[];
     mcpOAuthRelay: PaperclipCloudMcpOAuthRelayConfig | null;
     confirmed: boolean;
+    transientFailure: boolean;
   }> {
     const generation = savedAnswerGeneration;
     const cacheGeneration = capabilityCacheGeneration;
@@ -540,27 +541,26 @@ export function createPaperclipCloudConnector(input: {
       // instance has. Falling back to "none" hid managed sign-in and offered
       // a pasted key instead, so keep the last confirmed list.
       if (isTransientPaperclipCloudConnectorError(error)) {
-        lastCapabilityErrorWasTransient.set(configKey, true);
         const relay = lastKnownMcpOAuthRelay.get(configKey) ?? null;
         cacheRelayConfig(relay, false, cacheGeneration);
         return {
           profiles: lastKnownCapabilities.get(configKey) ?? [],
           mcpOAuthRelay: relay,
           confirmed: false,
+          transientFailure: true,
         };
       }
       // A rejection (for example a removed registration) is an answer: a
       // later outage must not bring the old sign-ins back.
-      lastCapabilityErrorWasTransient.set(configKey, false);
       const relay = remember(lastKnownMcpOAuthRelay, null, generation);
       cacheRelayConfig(relay, false, cacheGeneration);
       return {
         profiles: remember(lastKnownCapabilities, [], generation),
         mcpOAuthRelay: relay,
         confirmed: false,
+        transientFailure: false,
       };
     }
-    lastCapabilityErrorWasTransient.set(configKey, false);
     if (response.active !== true || response.status !== "active" || !Array.isArray(response.profiles)) {
       const relay = remember(lastKnownMcpOAuthRelay, null, generation);
       cacheRelayConfig(relay, true, cacheGeneration);
@@ -568,6 +568,7 @@ export function createPaperclipCloudConnector(input: {
         profiles: remember(lastKnownCapabilities, [], generation),
         mcpOAuthRelay: relay,
         confirmed: true,
+        transientFailure: false,
       };
     }
     const relay = remember(
@@ -582,6 +583,7 @@ export function createPaperclipCloudConnector(input: {
       ))], generation),
       mcpOAuthRelay: relay,
       confirmed: true,
+      transientFailure: false,
     };
   }
 
@@ -685,7 +687,7 @@ export function createPaperclipCloudConnector(input: {
     throw new PaperclipCloudConnectorError("Paperclip Cloud connector returned an invalid instance status", "CONNECTOR_BAD_RESPONSE");
   }
 
-  return {
+  const connector = {
     instanceIdentity: () => Object.freeze({ instanceId: config.instanceId, environment: config.environment }),
     async syncMcpClientMirror(serialized: string): Promise<unknown> {
       const response = await call("mcp-client-mirror", {subject:"instance-client-metadata",companyId:"instance-client-metadata"}, {field:"binding",value:serialized});
@@ -999,6 +1001,8 @@ export function createPaperclipCloudConnector(input: {
       return acknowledged;
     },
   };
+  readStatusCapabilitiesByConnector.set(connector, readStatusCapabilities);
+  return connector;
 }
 
 function parseCloudHandoff(value: unknown): { kind: "paperclip_cloud"; session: string } | undefined {
@@ -1082,7 +1086,10 @@ type CapabilityCacheEntry = CapabilityState & {
 
 const capabilityCache = new Map<string, CapabilityCacheEntry>();
 const capabilityInFlight = new Map<string, Promise<CapabilityState>>();
-const lastCapabilityErrorWasTransient = new Map<string, boolean>();
+const readStatusCapabilitiesByConnector = new WeakMap<
+  object,
+  () => Promise<CapabilityState & { confirmed: boolean; transientFailure: boolean }>
+>();
 let capabilityCacheGeneration = 0;
 const CONFIRMED_CAPABILITIES_TTL_MS = 60_000;
 const CONFIRMED_CAPABILITIES_MAX_STALE_MS = 10 * 60_000;
@@ -1093,7 +1100,6 @@ export function invalidatePaperclipCloudConnectorCapabilities(): void {
   capabilityCacheGeneration += 1;
   capabilityCache.clear();
   capabilityInFlight.clear();
-  lastCapabilityErrorWasTransient.clear();
   savedAnswerGeneration += 1;
   lastKnownCapabilities.clear();
   lastKnownMcpOAuthRelay.clear();
@@ -1110,8 +1116,14 @@ function refreshCapabilitiesForKey(
   const generation = capabilityCacheGeneration;
   const promise = (async (): Promise<CapabilityState> => {
     const connector = createPaperclipCloudConnector({ config });
-    const { profiles, confirmed } = await connector.readCapabilities();
-    const mcpOAuthRelay = lastKnownMcpOAuthRelay.get(key) ?? null;
+    const readStatus = readStatusCapabilitiesByConnector.get(connector);
+    const { profiles, mcpOAuthRelay, confirmed, transientFailure } = readStatus
+      ? await readStatus()
+      : {
+          ...(await connector.readCapabilities()),
+          mcpOAuthRelay: lastKnownMcpOAuthRelay.get(key) ?? null,
+          transientFailure: false,
+        };
     const nowMs = Date.now();
     // An unanswered check keeps its fallback only briefly, so the next gallery
     // read soon asks Cloud again without sending one request per read to a
@@ -1120,9 +1132,8 @@ function refreshCapabilitiesForKey(
     // broker errors while backing off retries by UNCONFIRMED_CAPABILITIES_TTL_MS.
     if (generation === capabilityCacheGeneration) {
       const previous = capabilityCache.get(key);
-      const transientFailure = !confirmed && lastCapabilityErrorWasTransient.get(key) === true;
       const preserveConfirmedStaleWindow =
-        transientFailure && Boolean(previous?.confirmed) && previous!.staleUntil > nowMs;
+        !confirmed && transientFailure && Boolean(previous?.confirmed) && previous!.staleUntil > nowMs;
       if (capabilityCache.has(key)) capabilityCache.delete(key);
       capabilityCache.set(key, {
         expiresAt: nowMs + (confirmed ? CONFIRMED_CAPABILITIES_TTL_MS : UNCONFIRMED_CAPABILITIES_TTL_MS),

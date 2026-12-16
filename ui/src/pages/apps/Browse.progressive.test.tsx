@@ -476,4 +476,18 @@ describe("Browse progressive render and aggregator poll stability", () => {
     });
     expect(window.location.pathname).toBe("/APP/apps/plugin/aggregator%3Asalesforce");
   });
+
+  it("keeps aggregator Connect disabled when connectionsQuery fails without data", async () => {
+    vi.mocked(toolsApi.listConnections).mockRejectedValueOnce(new Error("connection list unavailable"));
+
+    await renderBrowse("/APP/apps/plugin/aggregator%3Asalesforce");
+
+    await vi.waitFor(() => {
+      const connectButton = [...host.querySelectorAll("button")].find(
+        (button) => button.getAttribute("aria-label") === "Connect Salesforce" || button.textContent?.trim() === "Connect",
+      );
+      expect(connectButton).toBeDefined();
+      expect(connectButton?.disabled).toBe(true);
+    });
+  });
 });
