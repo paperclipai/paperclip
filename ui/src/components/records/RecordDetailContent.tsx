@@ -43,6 +43,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { detailTitleClassName } from "@/lib/detailTypography";
 import { NativeSelect } from "@/components/ui/select";
 import {
   Sheet,
@@ -428,40 +429,43 @@ export function RecordDetailContent({
           <div className="min-w-0 flex-1">
             {!canUpdate ? (
               mode === "page" ? (
-                <h1 className="py-0.5 text-2xl font-normal leading-normal text-balance text-foreground">
+                <h1 className={cn("py-0.5", detailTitleClassName("page"))}>
                   {record.title}
                 </h1>
               ) : (
-                <h2 className="py-0.5 text-xl font-normal leading-normal text-balance text-foreground">
+                <h2 className={cn("py-0.5", detailTitleClassName("drawer"))}>
                   {record.title}
                 </h2>
               )
             ) : editingTitle ? (
-              <Input
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={commitTitle}
-                onKeyDown={handleTitleKeyDown}
-                aria-label="Edit record title"
-                autoFocus
-                className={cn(
-                  "font-normal text-foreground",
-                  mode === "page" ? "h-10 text-2xl" : "h-9 text-xl",
-                  "leading-normal",
-                )}
-              />
+              <div className="-mx-1.5">
+                <Input
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={commitTitle}
+                  onKeyDown={handleTitleKeyDown}
+                  aria-label="Edit record title"
+                  autoFocus
+                  className={cn(
+                    "px-1.5",
+                    mode === "page" ? "h-10" : "h-9",
+                    detailTitleClassName(mode, { input: true }),
+                  )}
+                />
+              </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setEditingTitle(true)}
-                className={cn(
-                  "-mx-1.5 w-full rounded-md px-1.5 py-0.5 text-left font-normal text-balance text-foreground transition-colors hover:bg-muted/40",
-                  mode === "page" ? "text-2xl" : "text-xl",
-                  "leading-normal",
-                )}
-              >
-                {record.title}
-              </button>
+              <div className="-mx-1.5">
+                <button
+                  type="button"
+                  onClick={() => setEditingTitle(true)}
+                  className={cn(
+                    "block w-full rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    detailTitleClassName(mode),
+                  )}
+                >
+                  {record.title}
+                </button>
+              </div>
             )}
           </div>
 
