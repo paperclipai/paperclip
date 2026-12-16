@@ -8,6 +8,7 @@ import {
   inArray,
   isNull,
   or,
+  sql,
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
@@ -36,6 +37,7 @@ import {
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict } from "../errors.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import {
   buildChannelViewsQuery,
   listChannelViewsQuery,
@@ -506,7 +508,7 @@ export async function listChannelThreads(
     .from(issues)
     .where(and(...issueConditions))
     .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
-    .limit(limit);
+    .limit(sqlPositiveIntLiteral(limit) as unknown as number);
 
   const pageViews = await loadHeadlessIssueViews(db, candidateRows);
   const pageIssueIds = pageViews.map((v) => v.id);
@@ -515,8 +517,21 @@ export async function listChannelThreads(
   const latestReplies = new Map<string, CommentView>();
 
   if (pageIssueIds.length > 0) {
-    const commentRows = await db
-      .select()
+    const latestCommentRows = await db
+      .selectDistinctOn([issueComments.issueId], {
+        replyCount: sql<number>`count(*) OVER (PARTITION BY ${issueComments.issueId})::int`,
+        id: issueComments.id,
+        issueId: issueComments.issueId,
+        body: issueComments.body,
+        authorType: issueComments.authorType,
+        authorUserId: issueComments.authorUserId,
+        authorAgentId: issueComments.authorAgentId,
+        actorProfile: issueComments.actorProfile,
+        kvLabels: issueComments.kvLabels,
+        schemaBlocks: issueComments.schemaBlocks,
+        noSync: issueComments.noSync,
+        createdAt: issueComments.createdAt,
+      })
       .from(issueComments)
       .where(
         and(
@@ -525,25 +540,27 @@ export async function listChannelThreads(
           isNull(issueComments.deletedAt),
         ),
       )
-      .orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+      .orderBy(
+        issueComments.issueId,
+        desc(issueComments.createdAt),
+        desc(issueComments.id),
+      );
 
     const identifierByIssueId = new Map(
       pageViews.map((v) => [v.id, v.identifier]),
     );
     const cursorByIssueId = new Map(pageViews.map((v) => [v.id, v.cursor]));
 
-    for (const c of commentRows) {
-      replyCounts.set(c.issueId, (replyCounts.get(c.issueId) ?? 0) + 1);
-      if (!latestReplies.has(c.issueId)) {
-        latestReplies.set(
-          c.issueId,
-          serializeCommentView(
-            c,
-            identifierByIssueId.get(c.issueId) ?? c.issueId,
-            cursorByIssueId.get(c.issueId) ?? "evt_0",
-          ),
-        );
-      }
+    for (const c of latestCommentRows) {
+      replyCounts.set(c.issueId, Number(c.replyCount ?? 0));
+      latestReplies.set(
+        c.issueId,
+        serializeCommentView(
+          c,
+          identifierByIssueId.get(c.issueId) ?? c.issueId,
+          cursorByIssueId.get(c.issueId) ?? "evt_0",
+        ),
+      );
     }
   }
 
