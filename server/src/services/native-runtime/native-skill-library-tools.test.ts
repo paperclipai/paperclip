@@ -223,6 +223,71 @@ describe("native-skill-library-tools", () => {
     ]);
   });
 
+  it("lists accessible skills for omitted, empty, and whitespace-only queries and rejects out-of-range cursors", async () => {
+    const cache = new SkillLibraryReadCache();
+    for (const args of [{}, { query: "" }, { query: "   " }]) {
+      const result = (await executeSkillLibraryTool({
+        db,
+        companyId,
+        tool: "search_skills",
+        arguments: args,
+        cache,
+        authorize: async () => actor,
+      })) as { skills: Array<{ key: string }>; nextCursor: string | null };
+      // Ordered by installCount DESC: unrelated-design (500), query-profiler (120), postgres-backup (100), fix-slow-queries (50), postgres (5)
+      expect(result.skills.map((skill) => skill.key)).toEqual([
+        "company/unrelated-design",
+        "company/query-profiler",
+        "company/postgres-backup",
+        "company/fix-slow-queries",
+        "company/postgres",
+      ]);
+      expect(result.nextCursor).toBeNull();
+    }
+
+    // Empty-query pagination via nextCursor
+    const page1 = (await executeSkillLibraryTool({
+      db,
+      companyId,
+      tool: "search_skills",
+      arguments: { limit: 2 },
+      cache,
+      authorize: async () => actor,
+    })) as { skills: Array<{ key: string }>; nextCursor: string | null };
+    expect(page1.skills.map((skill) => skill.key)).toEqual([
+      "company/unrelated-design",
+      "company/query-profiler",
+    ]);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2 = (await executeSkillLibraryTool({
+      db,
+      companyId,
+      tool: "search_skills",
+      arguments: { limit: 2, cursor: page1.nextCursor! },
+      cache,
+      authorize: async () => actor,
+    })) as { skills: Array<{ key: string }>; nextCursor: string | null };
+    expect(page2.skills.map((skill) => skill.key)).toEqual([
+      "company/postgres-backup",
+      "company/fix-slow-queries",
+    ]);
+
+    // Oversized numeric cursor (> PostgreSQL int4 max) must fail cleanly as invalid arguments
+    const oversized = await executeSkillLibraryTool({
+      db,
+      companyId,
+      tool: "search_skills",
+      arguments: { query: "postgres", cursor: `9999999999:0:${randomUUID()}` },
+      cache,
+      authorize: async () => actor,
+    });
+    expect(oversized).toMatchObject({
+      outcome: "failed",
+      code: "runner_skill_invalid_arguments",
+    });
+  });
+
   it("loads typical SKILL.md files up to 24,000 chars in a single load_skill round trip", async () => {
     const singlePageBody = `# Medium Skill\n\n${"A".repeat(15_000)}`;
     const multiPageBody = `# Large Skill\n\n${"B".repeat(30_000)}`;

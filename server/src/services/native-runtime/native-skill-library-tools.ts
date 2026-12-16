@@ -16,6 +16,7 @@ const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
 const LOAD_SKILL_PAGE_CHARS = 24_000;
 const SEARCH_DESCRIPTION_MAX_CHARS = 400;
 const MAX_SEARCH_TOKENS = 12;
+const MAX_PG_INT4 = 2_147_483_647;
 
 type SkillText = { text: string; sha256: string; byteSize: number };
 export class SkillLibraryReadCache {
@@ -114,14 +115,18 @@ function parseSearchCursor(raw: string): SearchCursor | null {
   const score = Number.parseInt(match[1]!, 10);
   const installCount = Number.parseInt(match[2]!, 10);
   const id = match[3]!;
-  if (!Number.isSafeInteger(score) || !Number.isSafeInteger(installCount) || !z.uuid().safeParse(id).success) {
+  if (
+    !Number.isSafeInteger(score) || score < 0 || score > MAX_PG_INT4
+    || !Number.isSafeInteger(installCount) || installCount < 0 || installCount > MAX_PG_INT4
+    || !z.uuid().safeParse(id).success
+  ) {
     return null;
   }
   return { score, installCount, id };
 }
 
 function buildRelevanceScoreSql(rawQuery: string, tokens: readonly string[]): SQL<number> {
-  if (tokens.length === 0) return sql<number>`0`;
+  if (tokens.length === 0) return sql<number>`0::int`;
   const qLower = rawQuery.toLowerCase();
   const qPrefix = `${escapeLike(rawQuery)}%`;
   const qContains = `%${escapeLike(rawQuery)}%`;
@@ -162,10 +167,14 @@ export async function executeSkillLibraryTool(input: {
     const searchableHaystack = sql`concat_ws(' ', ${companySkills.key}, ${companySkills.slug}, ${companySkills.name}, ${companySkills.tagline}, ${companySkills.description}, array_to_string(${companySkills.categories}, ' '))`;
     const tokenFilters = tokens.map(token => sql`${searchableHaystack} ILIKE ${`%${escapeLike(token)}%`} ESCAPE '\\'`);
     const relevanceScore = buildRelevanceScoreSql(args.query, tokens);
+    const hasTokens = tokens.length > 0;
     const cursorFilter = decodedCursor
-      ? sql`(${relevanceScore} < ${decodedCursor.score}
-          OR (${relevanceScore} = ${decodedCursor.score} AND ${companySkills.installCount} < ${decodedCursor.installCount})
-          OR (${relevanceScore} = ${decodedCursor.score} AND ${companySkills.installCount} = ${decodedCursor.installCount} AND ${companySkills.id} > ${decodedCursor.id}))`
+      ? (hasTokens
+        ? sql`(${relevanceScore} < ${decodedCursor.score}
+            OR (${relevanceScore} = ${decodedCursor.score} AND ${companySkills.installCount} < ${decodedCursor.installCount})
+            OR (${relevanceScore} = ${decodedCursor.score} AND ${companySkills.installCount} = ${decodedCursor.installCount} AND ${companySkills.id} > ${decodedCursor.id}))`
+        : sql`(${companySkills.installCount} < ${decodedCursor.installCount}
+            OR (${companySkills.installCount} = ${decodedCursor.installCount} AND ${companySkills.id} > ${decodedCursor.id}))`)
       : undefined;
 
     const rows = await input.db.select({
@@ -177,7 +186,11 @@ export async function executeSkillLibraryTool(input: {
       await access.condition(input.companyId),
       ...tokenFilters,
       cursorFilter,
-    )).orderBy(desc(relevanceScore), desc(companySkills.installCount), asc(companySkills.id)).limit(args.limit + 1);
+    )).orderBy(
+      ...(hasTokens ? [desc(relevanceScore)] : []),
+      desc(companySkills.installCount),
+      asc(companySkills.id),
+    ).limit(args.limit + 1);
 
     const currentAccess = skillAccessService(input.db, await input.authorize());
     const allowed = await input.db.select({ id: companySkills.id }).from(companySkills).where(and(
