@@ -49,7 +49,6 @@ describe("boardAuthService touchBoardApiKey", () => {
 });
 
 function connectTimeout() {
-  // Drizzle wraps the driver error; postgres.js sets the code on the cause.
   return new Error('Failed query: select "id", "name", "email" from "user" where "user"."id" = $1', {
     cause: Object.assign(new Error("write CONNECT_TIMEOUT db.example.invalid:5432"), { code: "CONNECT_TIMEOUT" }),
   });

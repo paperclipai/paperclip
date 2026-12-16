@@ -306,9 +306,6 @@ export function boardAuthService(db: Db) {
           ),
         ),
     ]);
-    // Every query here is read-only, so a dropped or timed-out pooled
-    // connection can safely replay the whole lookup. A transaction handle
-    // cannot recover its lost connection, so it fails on the first attempt.
     const [user, memberships, isInstanceAdmin, grantRows] = isDatabaseTransaction(authorityDb)
       ? await readAccessRows()
       : await retryIdempotentDatabaseOperation(readAccessRows);
