@@ -2,6 +2,7 @@ import { Play } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject, type SyntheticEvent } from "react";
 import { DEFAULT_ASPECT, MIN_PRINT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
 import type { ArtifactSubject } from "./kinds";
+import { withArtifactThumbnailSize } from "../thumbnail-url";
 
 /**
  * A photo print: the picture inside a white border with a 6px radius and a
@@ -122,7 +123,7 @@ export function ArtifactPrint({
         />
       ) : (
         <img
-          src={subject.thumbnailUrl ?? undefined}
+          src={withArtifactThumbnailSize(subject.thumbnailUrl, 512) ?? undefined}
           alt=""
           loading="lazy"
           decoding="async"

@@ -1,0 +1,359 @@
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import express from "express";
+import sharp from "sharp";
+import request from "supertest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { StorageService } from "../storage/types.js";
+
+const mockIssueService = vi.hoisted(() => ({
+  getById: vi.fn(),
+  getByIdentifier: vi.fn(),
+  createAttachment: vi.fn(),
+  getAttachmentById: vi.fn(),
+}));
+const mockCompanyService = vi.hoisted(() => ({
+  getById: vi.fn(),
+}));
+const mockWorkProductService = vi.hoisted(() => ({
+  createForIssue: vi.fn(),
+  getById: vi.fn(),
+  update: vi.fn(),
+}));
+const mockAccessService = vi.hoisted(() => ({
+  decide: vi.fn(async () => ({
+    allowed: true,
+    explanation: "Allowed by test mock",
+  })),
+  canUser: vi.fn(),
+  hasPermission: vi.fn(),
+}));
+
+const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
+
+function registerRouteMocks() {
+  vi.doMock("@paperclipai/shared/telemetry", () => ({
+    trackAgentTaskCompleted: vi.fn(),
+    trackErrorHandlerCrash: vi.fn(),
+  }));
+  vi.doMock("../telemetry.js", () => ({
+    getTelemetryClient: vi.fn(() => ({ track: vi.fn() })),
+  }));
+  vi.doMock("../services/issues.js", () => ({
+    issueService: () => mockIssueService,
+  }));
+  vi.doMock("../services/activity-log.js", () => ({
+    logActivity: mockLogActivity,
+  }));
+  vi.doMock("../services/index.js", () => ({
+    accessService: () => mockAccessService,
+    agentService: () => ({ getById: vi.fn() }),
+    companySkillService: () => ({}),
+    companyService: () => mockCompanyService,
+    documentAnnotationService: () => ({ remapOpenThreadsForDocument: async () => [] }),
+    documentService: () => ({}),
+    executionWorkspaceService: () => ({}),
+    feedbackService: () => ({
+      listIssueVotesForUser: vi.fn(async () => []),
+      saveIssueVote: vi.fn(async () => ({ vote: null, consentEnabledNow: false, sharingEnabled: false })),
+    }),
+    goalService: () => ({}),
+    heartbeatService: () => ({
+      wakeup: vi.fn(async () => undefined),
+      reportRunActivity: vi.fn(async () => undefined),
+      getRun: vi.fn(async () => null),
+      getActiveRunForAgent: vi.fn(async () => null),
+      getQueuedAssignmentRunForIssue: vi.fn(async () => null),
+      cancelRun: vi.fn(async () => null),
+    }),
+    instanceSettingsService: () => ({
+      get: vi.fn(async () => ({
+        id: "instance-settings-1",
+        general: { censorUsernameInLogs: false, feedbackDataSharingPreference: "prompt" },
+      })),
+      listCompanyIds: vi.fn(async () => ["company-1"]),
+    }),
+    issueApprovalService: () => ({}),
+    issueReferenceService: () => ({
+      deleteDocumentSource: async () => undefined,
+      diffIssueReferenceSummary: () => ({
+        addedReferencedIssues: [],
+        removedReferencedIssues: [],
+        currentReferencedIssues: [],
+      }),
+      emptySummary: () => ({ outbound: [], inbound: [] }),
+      listIssueReferenceSummary: async () => ({ outbound: [], inbound: [] }),
+      syncComment: async () => undefined,
+      syncDocument: async () => undefined,
+      syncIssue: async () => undefined,
+    }),
+    issueThreadInteractionService: () => ({
+      listForIssue: vi.fn(async () => []),
+      expireRequestConfirmationsSupersededByComment: vi.fn(async () => []),
+      expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
+    }),
+    issueRecoveryActionService: () => ({
+      getActiveForIssue: vi.fn(async () => null),
+      listActiveForIssues: vi.fn(async () => new Map()),
+    }),
+    issueService: () => mockIssueService,
+    logActivity: mockLogActivity,
+    projectService: () => ({}),
+    routineService: () => ({ syncRunStatusForIssue: vi.fn(async () => undefined) }),
+    workProductService: () => mockWorkProductService,
+  }));
+}
+
+function sha256Hex(input: Buffer): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+function createStorage(bodyByKey: Map<string, { body: Buffer; contentType: string }>): StorageService {
+  return {
+    provider: "s3",
+    putFile: vi.fn(),
+    getObject: vi.fn(async (_companyId, objectKey, options) => {
+      const entry = bodyByKey.get(objectKey);
+      if (!entry) throw new Error(`Missing object ${objectKey}`);
+      const range = options?.range;
+      const slice = range ? entry.body.subarray(range.start, range.end + 1) : entry.body;
+      return {
+        stream: Readable.from(slice),
+        contentType: entry.contentType,
+        contentLength: slice.byteLength,
+      };
+    }),
+    headObject: vi.fn(),
+    deleteObject: vi.fn(),
+  };
+}
+
+function makeAttachment(overrides: Record<string, unknown> = {}) {
+  const now = new Date("2026-01-01T00:00:00.000Z");
+  return {
+    id: "att-1",
+    companyId: "company-1",
+    issueId: "11111111-1111-4111-8111-111111111111",
+    issueCommentId: null,
+    assetId: "asset-1",
+    provider: "s3",
+    objectKey: "company-1/issues/issue-1/screenshot.png",
+    contentType: "image/png",
+    byteSize: 0,
+    sha256: "",
+    originalFilename: "screenshot.png",
+    createdByAgentId: null,
+    createdByUserId: "user-1",
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+async function createApp(storage: StorageService, options?: { companyIds?: string[] }) {
+  const [{ errorHandler }, { issueRoutes }] = await Promise.all([
+    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+    vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
+  ]);
+  const app = express();
+  app.use((req, _res, next) => {
+    (req as any).actor = {
+      type: "board",
+      userId: "user-1",
+      companyIds: options?.companyIds ?? ["company-1"],
+      source: "session",
+      isInstanceAdmin: false,
+    };
+    next();
+  });
+  app.use("/api", issueRoutes({} as any, storage));
+  app.use(errorHandler);
+  return app;
+}
+
+describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing and caching", () => {
+  beforeAll(async () => {
+    vi.resetModules();
+    registerRouteMocks();
+    await Promise.all([
+      vi.importActual("../middleware/index.js"),
+      vi.importActual("../routes/issues.js"),
+    ]);
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockAccessService.decide.mockResolvedValue({
+      allowed: true,
+      explanation: "Allowed by test mock",
+    });
+    mockIssueService.getById.mockResolvedValue({
+      id: "11111111-1111-4111-8111-111111111111",
+      companyId: "company-1",
+      projectId: null,
+      parentId: null,
+      status: "todo",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      identifier: "ACM-1",
+    });
+    mockCompanyService.getById.mockResolvedValue({ id: "company-1" });
+  });
+
+  it("resizes large raster attachments, snaps buckets, caches in LRU, serves pre-storage 304, and preserves raw/download URLs", async () => {
+    const width = 900;
+    const height = 600;
+    const raw = Buffer.allocUnsafe(width * height * 4);
+    let seed = 0x98765432;
+    for (let i = 0; i < raw.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      raw[i] = seed & 0xff;
+      raw[i + 1] = (seed >>> 8) & 0xff;
+      raw[i + 2] = (seed >>> 16) & 0xff;
+      raw[i + 3] = 255;
+    }
+    const largePng = await sharp(raw, { raw: { width, height, channels: 4 } })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    expect(largePng.byteLength).toBeGreaterThan(512 * 1024);
+
+    const sha = sha256Hex(largePng);
+    const attachment = makeAttachment({
+      id: "att-large-png",
+      objectKey: "company-1/issues/issue-1/large.png",
+      contentType: "image/png",
+      byteSize: largePng.byteLength,
+      sha256: sha,
+      originalFilename: "large.png",
+    });
+    mockIssueService.getAttachmentById.mockResolvedValue(attachment);
+
+    const storage = createStorage(
+      new Map([[attachment.objectKey, { body: largePng, contentType: "image/png" }]]),
+    );
+    const app = await createApp(storage);
+
+    // 1. ?size=200 snaps upward to 256, resizes, and returns size-qualified ETag + Accept-Ranges: none.
+    const first = await request(app).get("/api/attachments/att-large-png/content?size=200").expect(200);
+    expect(first.headers["etag"]).toBe(`"${sha}-s256"`);
+    expect(first.headers["accept-ranges"]).toBe("none");
+    expect(first.headers["content-type"]).toBe("image/png");
+    expect(first.headers["content-disposition"]).toBe('inline; filename="large.png"');
+    expect(first.headers["cache-control"]).toBe("private, max-age=60");
+    const firstBody = Buffer.from(first.body);
+    expect(firstBody.byteLength).toBeLessThan(largePng.byteLength / 4);
+    const meta = await sharp(firstBody).metadata();
+    expect(meta.width).toBeLessThanOrEqual(256);
+    expect(meta.height).toBeLessThanOrEqual(256);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 2. ?size=256 hits the same LRU cache entry -> 0 extra storage reads.
+    const cached = await request(app).get("/api/attachments/att-large-png/content?size=256").expect(200);
+    expect(cached.headers["etag"]).toBe(`"${sha}-s256"`);
+    expect(Buffer.from(cached.body)).toEqual(firstBody);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 3. Range header on a sized thumbnail is ignored (200 + Accept-Ranges: none).
+    const ranged = await request(app)
+      .get("/api/attachments/att-large-png/content?size=256")
+      .set("Range", "bytes=0-31")
+      .expect(200);
+    expect(ranged.headers["accept-ranges"]).toBe("none");
+    expect(Buffer.from(ranged.body)).toEqual(firstBody);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 4. Conditional If-None-Match with size-qualified ETag returns 304 before storage.
+    const notModified = await request(app)
+      .get("/api/attachments/att-large-png/content?size=256")
+      .set("If-None-Match", `"${sha}-s256"`)
+      .expect(304);
+    expect(notModified.headers["etag"]).toBe(`"${sha}-s256"`);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // Raw ETag must not falsely match sized thumbnail.
+    await request(app)
+      .get("/api/attachments/att-large-png/content?size=256")
+      .set("If-None-Match", `"${sha}"`)
+      .expect(200);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 5. ?download=1&size=256 bypasses resizing and serves full raw bytes as attachment.
+    const download = await request(app)
+      .get("/api/attachments/att-large-png/content?download=1&size=256")
+      .expect(200);
+    expect(download.headers["content-disposition"]).toBe('attachment; filename="large.png"');
+    expect(download.headers["etag"]).toBe(`"${sha}"`);
+    expect(download.headers["accept-ranges"]).toBe("bytes");
+    expect(Buffer.from(download.body).byteLength).toBe(largePng.byteLength);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // 6. Invalid ?size= returns 400 without touching storage.
+    await request(app).get("/api/attachments/att-large-png/content?size=abc").expect(400);
+    await request(app).get("/api/attachments/att-large-png/content?size=0").expect(400);
+    await request(app).get("/api/attachments/att-large-png/content?size=-12").expect(400);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // 7. Omitting ?size= returns full raw bytes.
+    const rawRes = await request(app).get("/api/attachments/att-large-png/content").expect(200);
+    expect(rawRes.headers["etag"]).toBe(`"${sha}"`);
+    expect(rawRes.headers["accept-ranges"]).toBe("bytes");
+    expect(Buffer.from(rawRes.body).byteLength).toBe(largePng.byteLength);
+    expect(storage.getObject).toHaveBeenCalledTimes(3);
+  });
+
+  it("enforces authz before ?size= validation, passes SVG through, and restores raw headers on corrupt raster fallback", async () => {
+    const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>");
+    const svgAtt = makeAttachment({
+      id: "att-svg",
+      objectKey: "company-1/issues/issue-1/icon.svg",
+      contentType: "image/svg+xml",
+      byteSize: svgBytes.byteLength,
+      sha256: sha256Hex(svgBytes),
+      originalFilename: "icon.svg",
+    });
+
+    const corruptBytes = Buffer.from("not-a-valid-png-file-at-all");
+    const corruptAtt = makeAttachment({
+      id: "att-corrupt",
+      objectKey: "company-1/issues/issue-1/corrupt.png",
+      contentType: "image/png",
+      byteSize: corruptBytes.byteLength,
+      sha256: sha256Hex(corruptBytes),
+      originalFilename: "corrupt.png",
+    });
+
+    const byId = new Map([
+      ["att-svg", svgAtt],
+      ["att-corrupt", corruptAtt],
+    ]);
+    mockIssueService.getAttachmentById.mockImplementation(async (id: string) => byId.get(id) ?? null);
+
+    const storage = createStorage(
+      new Map([
+        [svgAtt.objectKey, { body: svgBytes, contentType: "image/svg+xml" }],
+        [corruptAtt.objectKey, { body: corruptBytes, contentType: "image/png" }],
+      ]),
+    );
+    const app = await createApp(storage);
+
+    // SVG passes through untouched with sandbox CSP.
+    const svgRes = await request(app).get("/api/attachments/att-svg/content?size=256").expect(200);
+    expect(svgRes.headers["content-security-policy"]).toContain("sandbox");
+    expect(svgRes.headers["etag"]).toBe(`"${svgAtt.sha256}"`);
+    expect(Buffer.from(svgRes.body)).toEqual(svgBytes);
+
+    // Corrupt PNG falls back to raw bytes and restores Accept-Ranges: bytes + raw ETag.
+    const corruptRes = await request(app).get("/api/attachments/att-corrupt/content?size=256").expect(200);
+    expect(corruptRes.headers["accept-ranges"]).toBe("bytes");
+    expect(corruptRes.headers["etag"]).toBe(`"${corruptAtt.sha256}"`);
+    expect(Buffer.from(corruptRes.body)).toEqual(corruptBytes);
+
+    // Authz failure returns 404 even when ?size=invalid (no parameter-validation oracle).
+    mockAccessService.decide.mockResolvedValueOnce({ allowed: false, explanation: "Denied" });
+    await request(app).get("/api/attachments/att-corrupt/content?size=invalid").expect(404);
+
+    // Cross-company read returns 404 even when ?size=invalid.
+    const otherCompanyApp = await createApp(storage, { companyIds: ["company-2"] });
+    await request(otherCompanyApp).get("/api/attachments/att-corrupt/content?size=invalid").expect(404);
+  });
+});

@@ -1,5 +1,6 @@
 import { Archive, CodeXml, File, FileText, Film, Globe, Image, Monitor, Music, Presentation, Table2, type LucideIcon } from "lucide-react";
 import type { CompanyArtifact } from "@paperclipai/shared";
+import { withArtifactThumbnailSize } from "../thumbnail-url";
 
 /**
  * What the V1 artwork knows about an artifact. Each surface adapts its own
@@ -176,7 +177,7 @@ export function subjectFromCompanyArtifact(artifact: CompanyArtifact): ArtifactS
     ext,
     contentType: artifact.contentType,
     // A video has no poster of its own in this payload; the print plays its stream instead.
-    thumbnailUrl: kind === "image" ? artifact.contentPath : null,
+    thumbnailUrl: kind === "image" ? (withArtifactThumbnailSize(artifact.contentPath, 512) ?? null) : null,
     videoUrl: kind === "video" ? artifact.contentPath : null,
     hasText: Boolean(artifact.previewText?.trim()),
     isTaskDocument,

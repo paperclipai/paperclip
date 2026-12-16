@@ -134,6 +134,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(img).not.toBeNull();
       expect(img?.getAttribute("loading")).toBe("lazy");
       expect(img?.getAttribute("decoding")).toBe("async");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/img-1/content?size=512");
     });
 
     it("sets loading=lazy and decoding=async on ArtifactRow image thumbnails", () => {
@@ -152,6 +153,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(img).not.toBeNull();
       expect(img?.getAttribute("loading")).toBe("lazy");
       expect(img?.getAttribute("decoding")).toBe("async");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/img-2/content?size=96");
     });
 
     it("sets loading=lazy and decoding=async on ArtifactCard image previews", () => {
@@ -161,6 +163,8 @@ describe("Artifact media lazy loading and video viewport gating", () => {
         title: "diagram.png",
         contentType: "image/png",
         contentPath: "/api/attachments/img-3/content",
+        openPath: "/api/attachments/img-3/content",
+        downloadPath: "/api/attachments/img-3/content?download=1",
       });
 
       act(() => {
@@ -171,6 +175,11 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(img).not.toBeNull();
       expect(img?.getAttribute("loading")).toBe("lazy");
       expect(img?.getAttribute("decoding")).toBe("async");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/img-3/content?size=512");
+      const openLink = container.querySelector('a[title="Open file in new tab"]');
+      const downloadLink = container.querySelector('a[title="Download file"]');
+      expect(openLink?.getAttribute("href")).toBe("/api/attachments/img-3/content");
+      expect(downloadLink?.getAttribute("href")).toBe("/api/attachments/img-3/content?download=1");
     });
   });
 
