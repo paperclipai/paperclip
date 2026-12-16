@@ -8,6 +8,7 @@ import type { Agent, AgentSkillSnapshot, CompanySkillListItem } from "@paperclip
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError } from "@/api/client";
+import { agentOverviewSkillsSnapshotQueryOptions } from "../agent-detail/overview-queries";
 import { AgentSkillsTab } from "./AgentSkillsTab";
 
 const mockAgentsApi = vi.hoisted(() => ({
@@ -230,6 +231,42 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     await renderTab(makeAgent("paperclip_runner"), 12, 10);
 
     expect(container.textContent).not.toContain("Unpin all to library");
+  });
+
+  it("reuses the warmed overview agent skills snapshot cache without issuing a duplicate GET /agents/:id/skills", async () => {
+    const agent = makeAgent("paperclip_runner");
+    const library = makeLibrarySkills(3);
+    const desired = [library[0]!.key];
+    mockCompanySkillsApi.list.mockResolvedValue(library);
+    mockAgentsApi.skills.mockResolvedValue(makeSnapshot(desired));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    // Simulate AgentDetail Overview warming the canonical agent.id skills snapshot
+    await queryClient.ensureQueryData(
+      agentOverviewSkillsSnapshotQueryOptions({
+        companyId: "company-1",
+        agentId: agent.id,
+        enabled: true,
+      }),
+    );
+    expect(mockAgentsApi.skills).toHaveBeenCalledTimes(1);
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.skills).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("1 pinned");
   });
 
   it("surfaces HTTP 422 agent_skill_limit_exceeded errors cleanly", async () => {

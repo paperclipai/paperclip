@@ -124,24 +124,52 @@ export type ConnectorAssignment = {
   tools: Tool[];
 };
 
-export async function resolveConnectorAssignments(
+const inFlightConnectorAssignmentsByDb = new WeakMap<
+  object,
+  Map<string, Promise<ConnectorAssignment[]>>
+>();
+
+function getInFlightConnectorAssignmentsMap(db: Db) {
+  let map = inFlightConnectorAssignmentsByDb.get(db);
+  if (!map) {
+    map = new Map();
+    inFlightConnectorAssignmentsByDb.set(db, map);
+  }
+  return map;
+}
+
+export function resolveConnectorAssignments(
   db: Db,
   binding: AgentBinding,
 ): Promise<ConnectorAssignment[]> {
-  const results = await Promise.allSettled(connectors.map(async (connector) => {
-    const resources = await measureRunPhase(connector.resolvePhase, () => connector.resolve(db, binding));
-    return resources.length ? [{
-      key: connector.key,
-      label: connector.label,
-      skillKey: skillKey(connector),
-      resources,
-      tools: connector.tools,
-    }] : [];
-  }));
-  return results.flatMap(result => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
+  const inFlight = getInFlightConnectorAssignmentsMap(db);
+  const key = `${binding.companyId}\0${binding.agentId}\0${binding.issueId ?? ""}\0${binding.runId ?? ""}`;
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const results = await Promise.allSettled(connectors.map(async (connector) => {
+      const resources = await measureRunPhase(connector.resolvePhase, () => connector.resolve(db, binding));
+      return resources.length ? [{
+        key: connector.key,
+        label: connector.label,
+        skillKey: skillKey(connector),
+        resources,
+        tools: connector.tools,
+      }] : [];
+    }));
+    return results.flatMap(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+  })().finally(() => {
+    if (inFlight.get(key) === promise) {
+      inFlight.delete(key);
+    }
   });
+
+  inFlight.set(key, promise);
+  return promise;
 }
 
 export function connectorToolDefinitionsForSkills(skillKeys: ReadonlySet<string>): Pick<ConnectorAssignment, "tools">[] {

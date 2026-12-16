@@ -28,6 +28,7 @@ import { AgentSkillRow, type AgentSkillRowData } from "./AgentSkillRow";
 import { filterAgentSkills } from "./agent-skill-filter";
 import { buildAgentSkillSourceMeta } from "./agent-skill-source";
 import { AgentSkillReleasePicker, releaseShortLabel } from "./AgentSkillReleasePicker";
+import { agentOverviewSkillsSnapshotQueryOptions } from "../agent-detail/overview-queries";
 
 const MATERIALIZATION_NOTE =
   "Enabled skills are materialized into the stable Paperclip-managed prompt bundle on the agent's next run.";
@@ -89,16 +90,20 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   // payload on every `isPending` flip (that was an infinite 422 retry storm).
   const failedSkillDraftRef = useRef<string[] | null>(null);
 
-  const { data: skillSnapshot, isLoading } = useQuery({
-    queryKey: queryKeys.agents.skills(agent.id),
-    queryFn: () => agentsApi.skills(agent.id, companyId),
-    enabled: Boolean(companyId),
-  });
+  const { data: skillSnapshot, isLoading } = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId,
+      agentId: agent.id,
+      enabled: Boolean(companyId),
+    }),
+  );
 
   const { data: companySkills } = useQuery({
     queryKey: queryKeys.companySkills.list(companyId ?? ""),
     queryFn: () => companySkillsApi.list(companyId!),
     enabled: Boolean(companyId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Beta skills experimental flag — gates the per-agent release picker entirely.
