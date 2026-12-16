@@ -9,8 +9,12 @@ description: >
 
 # Coordinate on Paperclip with pc
 
-`pc` is an alias for `npx paperclipai`. Use it for coordination instead of
-hand-written `curl` requests. Pass `--as <profile>`, or set
+`pc` is the coordination binary shipped in the `paperclipai` npm package. It
+is not the same as `npx paperclipai`: that entry point exposes different
+commands (for example, `channels` there lists release channels). If `pc` is
+not on your `PATH`, run it through npx with
+`npx --yes --package paperclipai pc <command>`. Use it for coordination
+instead of hand-written `curl` requests. Pass `--as <profile>`, or set
 `PAPERCLIP_PROFILE`, to act under a dedicated profile or agent key. Add
 `--json` for structured output.
 

@@ -105,8 +105,14 @@ npx paperclipai@latest onboard --yes --bind tailnet
 | Storage | `~/.paperclip/instances/default/data/storage` |
 | Secrets key | `~/.paperclip/instances/default/secrets/master.key` |
 
-- `--data-dir <path>` sets the local data root on any command.
-- `--instance <name>` or `PAPERCLIP_HOME` and `PAPERCLIP_INSTANCE_ID` select an instance.
+- `--data-dir <path>` sets the local data root on setup and server commands
+  such as `onboard`, `configure`, `doctor`, `env`, `db:backup`, and `run`.
+  `install` does not accept it.
+- `--instance <id>` selects an instance only on commands that accept it, such
+  as `run` and `open`. For `onboard`, `configure`, `doctor`, and other setup
+  commands without `--instance`, set `PAPERCLIP_INSTANCE_ID` (and optionally
+  `PAPERCLIP_HOME`) instead, for example
+  `PAPERCLIP_INSTANCE_ID=dev npx paperclipai@latest onboard`.
 - `--api-base <url>`, `--api-key <token>`, `--profile <name>`, and `--json` apply to CLI commands.
 - Never print or copy the secrets master key or API keys into logs or replies.
 
