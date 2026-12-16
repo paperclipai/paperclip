@@ -1674,6 +1674,10 @@ interface PaperclipClaudeSettingsResult {
   preRunDirLink: string | null;
   /** The exact bytes this run wrote, when `wrote` is true. */
   writtenContents: string | null;
+  /** The allow rules this run added (not the merged list). */
+  paperclipAllow: string[];
+  /** The read roots this run added (not the merged list). */
+  paperclipAdditionalDirectories: string[];
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1774,6 +1778,8 @@ async function preparePaperclipClaudeSettings(input: {
     wrote: input.persist,
     preRunDirLink,
     writtenContents,
+    paperclipAllow,
+    paperclipAdditionalDirectories,
   };
 }
 
@@ -1815,31 +1821,84 @@ async function restorePaperclipClaudeSettings(
       return;
     }
     // A mid-run host or sandbox edit owns the file's current state; those are
-    // kept by design (the adapter tests pin this). Only restore when the file
-    // still holds exactly what this run wrote, so our rules never outlive the
-    // run yet never clobber someone else's change.
+    // kept by design (the adapter tests pin this). When the file still holds
+    // exactly what this run wrote, the pre-run contents come back whole.
+    // Otherwise — say the user added a theme key — strip just this run's
+    // rules from the current JSON and keep everything else.
     const currentContents = await fs.readFile(result.filePath, "utf8").catch(() => null);
-    if (currentContents !== result.writtenContents) {
-      await onLog?.(
-        "stderr",
-        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the file changed during the run.\n`,
-      ).catch(() => {});
+    if (currentContents === result.writtenContents) {
+      if (result.previousContents === null) {
+        await fs.rm(result.filePath, { force: true });
+      } else {
+        await writeFileAtomically({
+          target: result.filePath,
+          contents: result.previousContents,
+          mode: 0o600,
+        });
+      }
       return;
     }
-    if (result.previousContents === null) {
-      await fs.rm(result.filePath, { force: true });
-    } else {
+    const stripped = stripPaperclipClaudeRules(currentContents, result);
+    if (stripped !== null && stripped !== currentContents) {
       await writeFileAtomically({
         target: result.filePath,
-        contents: result.previousContents,
+        contents: stripped,
         mode: 0o600,
       });
+      return;
     }
+    await onLog?.(
+      "stderr",
+      `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the file changed during the run and no Paperclip rules could be stripped.\n`,
+    ).catch(() => {});
   } catch (err) {
     await onLog?.(
       "stderr",
       `[paperclip] Failed to restore the pre-run .claude/settings.local.json; the Paperclip-merged rules are still in place.\n`,
     ).catch(() => {});
+  }
+}
+
+// Removes exactly this run's allow rules, read roots and (when it overrode
+// one) `defaultMode` from a settings file that changed during the run,
+// leaving every other key the edit brought in. Returns null when the content
+// is not a JSON object this procedure can safely edit.
+function stripPaperclipClaudeRules(
+  currentContents: string | null,
+  result: PaperclipClaudeSettingsResult,
+): string | null {
+  if (currentContents === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(currentContents);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const next = { ...(parsed as Record<string, unknown>) };
+    const permsRaw = next.permissions;
+    if (!permsRaw || typeof permsRaw !== "object" || Array.isArray(permsRaw)) return null;
+    const perms = { ...(permsRaw as Record<string, unknown>) };
+
+    const ourAllow = new Set(result.paperclipAllow);
+    if (Array.isArray(perms.allow)) {
+      const kept = (perms.allow as unknown[]).filter(
+        (value) => !(typeof value === "string" && ourAllow.has(value)),
+      );
+      if (kept.length > 0) perms.allow = kept;
+      else delete perms.allow;
+    }
+    const ourDirs = new Set(result.paperclipAdditionalDirectories);
+    if (Array.isArray(perms.additionalDirectories)) {
+      const kept = (perms.additionalDirectories as unknown[]).filter(
+        (value) => !(typeof value === "string" && ourDirs.has(value)),
+      );
+      if (kept.length > 0) perms.additionalDirectories = kept;
+      else delete perms.additionalDirectories;
+    }
+    if (result.overrodeDontAsk && perms.defaultMode === result.defaultMode) {
+      perms.defaultMode = "dontAsk";
+    }
+    next.permissions = perms;
+    return `${JSON.stringify(next, null, 2)}\n`;
+  } catch {
+    return null;
   }
 }
 

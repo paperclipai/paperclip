@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -3199,6 +3199,56 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(
       await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
     ).toBe(userSettings);
+  });
+
+  it("strips only the Paperclip rules from a file the run edited alongside", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify(
+        {
+          statusLine: { type: "command", command: "preserve-me" },
+          permissions: { allow: ["Bash(npm test:*)"], defaultMode: "acceptEdits" },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // A mid-run edit that keeps the merged permissions but adds a key of its
+    // own: a full restore would clobber it, and skipping would leave the
+    // widened rules behind.
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        onStartTurn: () => {
+          const current = JSON.parse(readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8")) as {
+            theme?: unknown;
+          };
+          writeFileSync(
+            path.join(cwd, ".claude", "settings.local.json"),
+            `${JSON.stringify({ ...current, theme: "dark" }, null, 2)}\n`,
+            "utf8",
+          );
+        },
+      },
+    );
+
+    const after = JSON.parse(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ) as {
+      theme?: unknown;
+      permissions?: { allow?: string[]; defaultMode?: string };
+    };
+    expect(after.theme).toBe("dark");
+    expect(after.permissions?.allow).toEqual(["Bash(npm test:*)"]);
+    expect(after.permissions?.defaultMode).toBe("acceptEdits");
+    expect(JSON.stringify(after)).not.toContain("Bash(curl:*)");
   });
 
   it("removes the .claude/settings.local.json that Paperclip created once the run is done", async () => {
