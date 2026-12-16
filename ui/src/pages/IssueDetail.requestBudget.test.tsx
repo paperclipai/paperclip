@@ -888,4 +888,43 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(requests.filter(isMentionPoolCall)).toHaveLength(1);
     expect(abortedRequests.filter(isMentionPoolCall)).toEqual([]);
   });
+
+  it("fetches fresh live-runs when opening a task 10s after an empty preload if a run started while it was not visible", async () => {
+    liveState.connected = true;
+    liveState.issuesByRef.set(ISSUE_KEY, BASE_ISSUE);
+    liveState.issuesByRef.set(ISSUE_UUID, BASE_ISSUE);
+    seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now() - 10_000);
+    // While hidden, company live-runs reflected a newly started run for BASE_ISSUE.id.
+    client.setQueryData(queryKeys.liveRuns(COMPANY_ID), [
+      {
+        id: "run-started-while-hidden",
+        status: "running",
+        invocationSource: "assignment",
+        triggerDetail: null,
+        startedAt: "2026-08-01T10:05:00.000Z",
+        finishedAt: null,
+        createdAt: "2026-08-01T10:05:00.000Z",
+        agentId: AGENT.id,
+        agentName: AGENT.name,
+        adapterType: "claude_local",
+        issueId: BASE_ISSUE.id,
+      },
+    ]);
+    requests.length = 0;
+
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await settleUi(6);
+
+    expect(
+      requests.filter((r) => r.includes(`/issues/${ISSUE_KEY}/live-runs`) || r.includes(`/issues/${ISSUE_UUID}/live-runs`)),
+    ).toHaveLength(1);
+  });
 });

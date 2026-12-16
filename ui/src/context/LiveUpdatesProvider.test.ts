@@ -3218,4 +3218,52 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       vi.useRealTimers();
     }
   });
+
+  it("marks non-visible preloaded task run caches stale on heartbeat events without triggering background refetches", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData([...queryKeys.issues.detail("ACME-1"), "core"], {
+      id: "issue-1",
+      identifier: "ACME-1",
+      companyId,
+      assigneeAgentId: "agent-1",
+    });
+    client.setQueryData(queryKeys.issues.liveRuns("ACME-1"), []);
+    client.setQueryData([...queryKeys.issues.detail("ACME-2"), "core"], {
+      id: "issue-2",
+      identifier: "ACME-2",
+      companyId,
+      assigneeAgentId: "agent-2",
+    });
+    client.setQueryData(queryKeys.issues.liveRuns("issue-2"), []);
+    client.setQueryData(queryKeys.issues.liveRuns("ACME-2"), []);
+    client.setQueryData(queryKeys.issues.activeRun("ACME-2"), null);
+
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      companyId,
+      "/DEMO/issues/ACME-1",
+      {
+        id: 205,
+        companyId,
+        type: "heartbeat.run.status",
+        createdAt: "2026-11-09T00:00:05.000Z",
+        payload: {
+          runId: "run-2",
+          agentId: "agent-2",
+          issueId: "issue-2",
+          status: "running",
+          recentSubtaskParentIds: [],
+        },
+      } as never,
+      () => null,
+      gate(),
+      actor,
+    );
+
+    expect(client.getQueryState(queryKeys.issues.liveRuns("ACME-1"))?.isInvalidated).toBe(false);
+    expect(client.getQueryState(queryKeys.issues.liveRuns("issue-2"))?.isInvalidated).toBe(true);
+    expect(client.getQueryState(queryKeys.issues.liveRuns("ACME-2"))?.isInvalidated).toBe(true);
+    expect(client.getQueryState(queryKeys.issues.activeRun("ACME-2"))?.isInvalidated).toBe(true);
+    client.clear();
+  });
 });

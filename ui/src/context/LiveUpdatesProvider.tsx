@@ -222,10 +222,36 @@ export function useTaskRunLiveUpdates(scope: {
       hadConnectedForCompanyRef.current = scope.companyId;
     }
     if (connected && scope.issueId && scope.assigneeAgentId) {
+      const hasCompanyLiveRunMismatch = (issueDataUpdatedAt: number) => {
+        if (!scope.companyId) return false;
+        const companyRunsKey = queryKeys.liveRuns(scope.companyId);
+        const companyRunsState = queryClient.getQueryState(companyRunsKey);
+        if (!companyRunsState || companyRunsState.dataUpdatedAt <= issueDataUpdatedAt) {
+          return false;
+        }
+        const companyRuns = companyRunsState.data as LiveRunForIssue[] | undefined;
+        if (!Array.isArray(companyRuns)) return false;
+        const expectedIds = new Set(
+          companyRuns
+            .filter((run) => run.issueId === scope.issueId || run.issueId === scope.issueQueryRef)
+            .map((run) => run.id),
+        );
+        if (expectedIds.size === 0) return false;
+        const cachedIssueRuns = queryClient.getQueryData<LiveRunForIssue[]>(
+          queryKeys.issues.liveRuns(scope.issueQueryRef),
+        );
+        if (!Array.isArray(cachedIssueRuns)) return true;
+        const cachedIds = new Set(cachedIssueRuns.map((run) => run.id));
+        for (const id of expectedIds) {
+          if (!cachedIds.has(id)) return true;
+        }
+        return false;
+      };
       const hasFreshRunData = (queryKey: readonly unknown[]) => {
         const state = queryClient.getQueryState(queryKey);
         if (!state || state.data === undefined || state.isInvalidated) return false;
         if (isRestoredSavedRead(queryClient, queryKey)) return false;
+        if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
         return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
       };
       if (reconnectedAfterDisconnect) {
@@ -427,6 +453,36 @@ function resolveIssueQueryRefs(
   });
   if (listIssue?.id) refs.add(listIssue.id);
   if (listIssue?.identifier) refs.add(listIssue.identifier);
+
+  if (typeof queryClient.getQueriesData === "function") {
+    for (const [, chats] of queryClient.getQueriesData<Issue[]>({
+      queryKey: ["agent-chats", companyId],
+    })) {
+      const matched = Array.isArray(chats)
+        ? chats.find(
+            (chat) =>
+              chat.id === issueId ||
+              (chat.identifier && chat.identifier === issueId) ||
+              (detailsIdentifier && chat.identifier === detailsIdentifier),
+          )
+        : undefined;
+      if (matched?.id) refs.add(matched.id);
+      if (matched?.identifier) refs.add(matched.identifier);
+    }
+    for (const [, chat] of queryClient.getQueriesData<Issue | null>({
+      queryKey: ["agent-chat", companyId],
+    })) {
+      if (
+        chat &&
+        (chat.id === issueId ||
+          (chat.identifier && chat.identifier === issueId) ||
+          (detailsIdentifier && chat.identifier === detailsIdentifier))
+      ) {
+        if (chat.id) refs.add(chat.id);
+        if (chat.identifier) refs.add(chat.identifier);
+      }
+    }
+  }
 
   return Array.from(refs);
 }
@@ -751,6 +807,103 @@ function invalidateVisibleIssueRunQueries(
     }
   }
   return true;
+}
+
+function invalidateCachedQueriesOnly(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+) {
+  const existing = queryClient.getQueryCache?.()?.findAll?.({ queryKey }) ?? [];
+  for (const query of existing) {
+    query.invalidate?.();
+  }
+}
+
+function markNonVisibleIssueRunQueriesStale(
+  queryClient: QueryClient,
+  companyId: string,
+  payload: Record<string, unknown>,
+  excludedRefs?: ReadonlySet<string>,
+) {
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  const runId = readString(payload.runId);
+  const agentId = readString(payload.agentId);
+  const status = readString(payload.status);
+  const refs = new Set<string>();
+
+  if (issueId) {
+    for (const ref of resolveIssueQueryRefs(
+      queryClient,
+      companyId,
+      issueId,
+      readRecord(payload.details),
+    )) {
+      if (!excludedRefs?.has(ref)) refs.add(ref);
+    }
+  } else if (typeof queryClient.getQueriesData === "function") {
+    for (const [key, cached] of queryClient.getQueriesData<Issue>({
+      queryKey: ["issues", "detail"],
+    })) {
+      if (!cached) continue;
+      const matchesRun = Boolean(runId && cached.executionRunId === runId);
+      const matchesAgent = Boolean(
+        agentId &&
+          (cached.assigneeAgentId === agentId ||
+            cached.conversationAgentId === agentId),
+      );
+      if (matchesRun || matchesAgent) {
+        if (cached.id && !excludedRefs?.has(cached.id)) refs.add(cached.id);
+        if (cached.identifier && !excludedRefs?.has(cached.identifier)) refs.add(cached.identifier);
+        const keyRef = readString(key[2]);
+        if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+      }
+    }
+    if (agentId) {
+      for (const [, chats] of queryClient.getQueriesData<Issue[]>({
+        queryKey: ["agent-chats", companyId],
+      })) {
+        if (!Array.isArray(chats)) continue;
+        for (const chat of chats) {
+          if (chat.conversationAgentId === agentId) {
+            if (chat.id && !excludedRefs?.has(chat.id)) refs.add(chat.id);
+            if (chat.identifier && !excludedRefs?.has(chat.identifier)) refs.add(chat.identifier);
+          }
+        }
+      }
+    }
+    if (runId) {
+      for (const [key, liveRuns] of queryClient.getQueriesData<LiveRunForIssue[]>({
+        queryKey: ["issues", "live-runs"],
+      })) {
+        if (Array.isArray(liveRuns) && liveRuns.some((run) => run.id === runId)) {
+          const keyRef = readString(key[2]);
+          if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+        }
+      }
+      for (const [key, activeRun] of queryClient.getQueriesData<ActiveRunForIssue | null>({
+        queryKey: ["issues", "active-run"],
+      })) {
+        if (activeRun?.id === runId) {
+          const keyRef = readString(key[2]);
+          if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+        }
+      }
+    }
+  }
+
+  for (const issueRef of refs) {
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.detail(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.runs(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
+    if (status && TERMINAL_RUN_STATUSES.has(status)) {
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
+    }
+  }
 }
 
 interface RunLiveStatusPatch {
@@ -2448,7 +2601,11 @@ function handleLiveEvent(
         });
       }
     }
-    invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    const visibleRefs = visibleHandled
+      ? resolveVisibleIssueRouteContext(queryClient, pathname)?.issueRefs
+      : undefined;
+    markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
       if (!unchangedActiveStatus && ["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
@@ -2474,7 +2631,13 @@ function handleLiveEvent(
 
   if (event.type === "heartbeat.run.progress") {
     invalidateHeartbeatProgressQueries(queryClient, expectedCompanyId, payload);
-    if (!liveStatusPatched) invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    if (!liveStatusPatched) {
+      const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+      const visibleRefs = visibleHandled
+        ? resolveVisibleIssueRouteContext(queryClient, pathname)?.issueRefs
+        : undefined;
+      markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
+    }
     return;
   }
 
@@ -2640,6 +2803,7 @@ export const __liveUpdatesTestUtils = {
   invalidateHeartbeatQueries,
   invalidateHeartbeatProgressQueries,
   invalidateVisibleIssueRunQueries,
+  markNonVisibleIssueRunQueriesStale,
   readRunLiveStatusPatchFromPayload,
   resolveLiveCompanyId,
   canUseLiveSession,

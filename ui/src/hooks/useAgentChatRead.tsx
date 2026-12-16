@@ -46,6 +46,7 @@ export function AgentChatReadProvider({
       active: true,
       pending: null as Seen | null,
       seenIds: new Set<string>(),
+      mountedAt: Date.now(),
       initialReadAt: parsedInitialReadAt,
       initialFrameSettled: false,
       sentAt: parsedInitialReadAt,
@@ -178,11 +179,14 @@ export function AgentChatReadProvider({
   }, [scope, flush]);
   const seen = useCallback((message: Seen) => {
     if (!issueId || !scope.active || scope.seenIds.has(message.id) || message.at < scope.sentAt) return;
-    scheduleInitialSettle();
-    if (
+    const coveredByInitialReadState =
       message.at <= scope.initialReadAt ||
-      (!scope.initialFrameSettled && isUnreadRef.current === false)
-    ) {
+      (!scope.initialFrameSettled &&
+        isUnreadRef.current === false &&
+        scope.initialReadAt === -Infinity &&
+        message.at <= scope.mountedAt);
+    scheduleInitialSettle();
+    if (coveredByInitialReadState) {
       scope.seenIds.add(message.id);
       scope.sentAt = Math.max(scope.sentAt, message.at);
       return;

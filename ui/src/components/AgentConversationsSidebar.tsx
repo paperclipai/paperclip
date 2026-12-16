@@ -59,17 +59,33 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const { active, orderedAgents } = useMemo(() => {
     const byId = new Map(roster.map(agent => [agent.id, agent]));
     for (const result of historyAgents) if (result.data) byId.set(result.data.id, result.data);
-    const resolvedActive = [...byId.values()].find(agent => agent.id === activeRef || (agent.status !== "terminated" && encodeURIComponent(agentRouteRef(agent)) === activeRef));
+    let resolvedActive: Agent | undefined;
+    if (activeRef) {
+      resolvedActive = byId.get(activeRef);
+      if (!resolvedActive) {
+        for (const agent of byId.values()) {
+          if (agent.status !== "terminated" && encodeURIComponent(agentRouteRef(agent)) === activeRef) {
+            resolvedActive = agent;
+            break;
+          }
+        }
+      }
+    }
     const conversations = (chats.data ?? []).flatMap(chat => {
       const agent = chat.conversationAgentId ? byId.get(chat.conversationAgentId) : undefined;
       return agent ? [agent] : [];
     });
-    if (resolvedActive && !conversations.some(agent => agent.id === resolvedActive.id)) conversations.unshift(resolvedActive);
     const listedIds = new Set(conversations.map(agent => agent.id));
+    if (resolvedActive && !listedIds.has(resolvedActive.id)) {
+      conversations.unshift(resolvedActive);
+      listedIds.add(resolvedActive.id);
+    }
     const teammates = roster
       .filter(agent => !listedIds.has(agent.id) && agent.status !== "terminated"
         && (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left"))
-      .sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: "base" }));
+      .map(agent => ({ agent, sortKey: agent.name.toLocaleLowerCase() }))
+      .sort((left, right) => (left.sortKey < right.sortKey ? -1 : left.sortKey > right.sortKey ? 1 : left.agent.name.localeCompare(right.agent.name)))
+      .map(entry => entry.agent);
     return {
       active: resolvedActive,
       orderedAgents: [...conversations, ...teammates],
@@ -78,9 +94,9 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const activeId = active?.id;
   const existingChatAgentIds = useMemo(() => {
     const ids = (chats.data ?? []).flatMap(chat => chat.conversationAgentId ? [chat.conversationAgentId] : []);
-    if (activeId && !ids.includes(activeId)) ids.unshift(activeId);
+    if (activeId && !chatByAgentId.has(activeId)) ids.unshift(activeId);
     return ids;
-  }, [chats.data, activeId]);
+  }, [chats.data, chatByAgentId, activeId]);
   const unreadAgentIds = useMemo(() => (chats.data ?? [])
     .flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : []), [chats.data]);
   const previews = useMemo(() => Object.fromEntries((chats.data ?? []).filter(chat => chat.conversationState === "active")
@@ -91,27 +107,28 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   }, [companyId, agentChatPins.orderedKeys]);
   const preloadTargets = useMemo(() => {
     if (!chats.data?.length) return [];
-    const pinnedSet = new Set(pinnedAgentIds);
-    const orderedIds = [
-      ...pinnedAgentIds.filter((id) => chatByAgentId.has(id)),
-      ...orderedAgents.map((agent) => agent.id).filter((id) => !pinnedSet.has(id) && chatByAgentId.has(id)),
-    ];
-    const seenChatIds = new Set<string>();
-    const orderedChats: Issue[] = [];
-    for (const agentId of orderedIds) {
-      const chat = chatByAgentId.get(agentId);
-      if (chat && !seenChatIds.has(chat.id)) {
+    const chatsData: Issue[] = chats.data;
+    function* orderedConversationChats(): Iterable<Issue> {
+      const seenChatIds = new Set<string>();
+      const takeChat = (chat: Issue | undefined): Issue | null => {
+        if (!chat?.id || seenChatIds.has(chat.id)) return null;
         seenChatIds.add(chat.id);
-        orderedChats.push(chat);
+        return chat;
+      };
+      for (const agentId of pinnedAgentIds) {
+        const chat = takeChat(chatByAgentId.get(agentId));
+        if (chat) yield chat;
+      }
+      for (const agent of orderedAgents) {
+        const chat = takeChat(chatByAgentId.get(agent.id));
+        if (chat) yield chat;
+      }
+      for (const chat of chatsData) {
+        const taken = takeChat(chat);
+        if (taken) yield taken;
       }
     }
-    for (const chat of chats.data) {
-      if (!seenChatIds.has(chat.id)) {
-        seenChatIds.add(chat.id);
-        orderedChats.push(chat);
-      }
-    }
-    return topTaskTargets(orderedChats, (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
+    return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
   }, [chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
   usePreloadTaskChats(companyId, preloadTargets, Boolean(companyId && chats.isSuccess && preloadTargets.length > 0));
 
