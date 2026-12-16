@@ -6,14 +6,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import type { StorageService } from "../storage/types.js";
 
-const { getAssetByIdMock, canActorReadAssetContentMock } = vi.hoisted(() => ({
+const { createAssetMock, getAssetByIdMock, canActorReadAssetContentMock } = vi.hoisted(() => ({
+  createAssetMock: vi.fn(),
   getAssetByIdMock: vi.fn(),
   canActorReadAssetContentMock: vi.fn(),
 }));
 
 vi.mock("../services/index.js", () => ({
   assetService: vi.fn(() => ({
-    create: vi.fn(),
+    create: createAssetMock,
     getById: getAssetByIdMock,
   })),
   logActivity: vi.fn(),
@@ -729,6 +730,31 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
       .field("namespace", "profiles/user-1")
       .attach("file", Buffer.from("secret text"), { filename: "notes.txt", contentType: "text/plain" })
       .expect(422);
+
+    // Allowed non-logo image formats (e.g. image/heic from the attachment allowlist) still succeed for profile photos.
+    vi.mocked(storage.putFile).mockResolvedValueOnce({
+      provider: "s3",
+      objectKey: "company-1/assets/profiles/user-1/2026/12/15/photo.heic",
+      contentType: "image/heic",
+      byteSize: 10,
+      sha256: sha,
+      originalFilename: "photo.heic",
+    });
+    createAssetMock.mockResolvedValueOnce(
+      makeAsset({
+        id: "profile-heic",
+        objectKey: "company-1/assets/profiles/user-1/2026/12/15/photo.heic",
+        contentType: "image/heic",
+        byteSize: 10,
+        sha256: sha,
+        originalFilename: "photo.heic",
+      }),
+    );
+    await request(app)
+      .post("/api/companies/company-1/assets/images")
+      .field("namespace", "profiles/user-1")
+      .attach("file", Buffer.from("heic-photo"), { filename: "photo.heic", contentType: "image/heic" })
+      .expect(201);
   });
 
   it("streams an oversize >256 KiB body in a single storage read without double-fetching when persisted byteSize is stale", async () => {
