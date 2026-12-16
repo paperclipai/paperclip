@@ -120,6 +120,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       onFailureSecretsResolved?: (resolveSecrets: () => string[]) => void;
       existingExecutionWorkspace?: { id: string } | null;
       sourceWorkspaceConfig?: Record<string, unknown>;
+      appendRunEvent?: ReturnType<typeof vi.fn>;
     },
   ) {
     const [agent] = overrides?.agentOverride
@@ -168,7 +169,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       services: {
         secretsSvc: secretService(db),
         companySkills: companySkillService(db),
-        appendRunEvent: vi.fn(async () => {}),
+        appendRunEvent: (overrides?.appendRunEvent ?? vi.fn(async () => {})) as never,
         finalizeAiConnectionBusyDeferral: vi.fn(async () => ({}) as never),
         warmPrepareCache,
       },
@@ -425,30 +426,61 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
   it("hits cache when contextSnapshot skillVersions match resolved skills, and invalidates when they differ or are invalid", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
+    const skillsSvc = companySkillService(db);
+    const createdSkill = await skillsSvc.createLocalSkill(f.companyId, {
+      name: "Warm Cache Skill",
+      markdown: "# Warm Cache Skill\nVerify non-empty skillVersions matching.",
+    });
+    await db.update(agents).set({
+      adapterConfig: {
+        provider: "codex",
+        model: "agent-model",
+        paperclipSkillSync: { desiredSkills: [createdSkill.key] },
+      },
+    }).where(eq(agents.id, f.agentId));
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
 
     const turn1 = await runPrepare(f, cache);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
+    expect(turn1.prepared.prepared).toBe(true);
+    const resolvedSkillVersions = (turn1.context.skillVersions ?? {}) as Record<string, string | null>;
+    expect(Object.keys(resolvedSkillVersions)).toContain(createdSkill.key);
+    expect(typeof resolvedSkillVersions[createdSkill.key]).toBe("string");
     if (turn1.prepared.prepared) {
       const span = turn1.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
       expect(span?.attributes).toMatchObject({ outcome: "miss", reason: "no_entry" });
     }
     connectorSpy.mockClear();
 
-    // Matching skillVersions (empty map matching Turn 1's resolved skills) hits cache.
-    const turn2 = await runPrepare(f, cache, { context: { skillVersions: {} } });
+    // Non-empty matching skillVersions hits cache and preserves explicit disabled observability launch.
+    const turn2 = await runPrepare(f, cache, { context: { skillVersions: resolvedSkillVersions } });
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(cache.size).toBe(1);
-    if (turn2.prepared.prepared) {
+    if (turn1.prepared.prepared && turn2.prepared.prepared) {
       const span = turn2.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
       expect(span?.attributes).toMatchObject({ outcome: "hit", reason: "hit" });
+      expect(turn2.prepared.observability).toBeDefined();
+      expect(turn2.prepared.observability).toEqual(turn1.prepared.observability);
     }
 
-    // Different valid skillVersions misses with reason "skill_versions_changed" and invalidates.
-    const lookupDifferent = await cache.getValidatedDetailed(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId },
-      "ignored", { storedSkillVersions: { "company/other": randomUUID() } });
-    expect(lookupDifferent.hit).toBe(false);
+    // Mismatched valid skillVersions with the exact same inputDigest misses with "skill_versions_changed" and evicts.
+    const mismatchedVersions = { [createdSkill.key]: randomUUID() };
+    await expect(runPrepare(f, cache, { context: { skillVersions: mismatchedVersions } })).rejects.toThrow();
+    expect(cache.size).toBe(0);
+
+    // Also verify getValidatedDetailed directly with matching digest reports reason "skill_versions_changed".
+    await runPrepare(f, cache);
+    expect(cache.size).toBe(1);
+    const entryDigest = (cache as unknown as { entries: Map<string, { inputDigest: string }> }).entries.values().next().value!.inputDigest;
+    const lookupDifferent = await cache.getValidatedDetailed(
+      db,
+      { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId },
+      entryDigest,
+      { storedSkillVersions: { [createdSkill.key]: randomUUID() } },
+    );
+    expect(lookupDifferent).toEqual({ hit: false, reason: "skill_versions_changed" });
+    expect(cache.size).toBe(0);
 
     // Re-populate cache, then test invalid (non-UUID) skillVersions is ineligible, invalidates cache, and fails closed.
     await runPrepare(f, cache);
@@ -459,7 +491,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(cache.size).toBe(0);
   });
 
-  it("caches and hits when company observability is enabled, re-resolving observability live on hit", async () => {
+  it("caches and hits when company observability is enabled, re-resolving observability live and emitting unavailable diagnostics on hit", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
@@ -467,6 +499,14 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     vi.spyOn(agentObservability, "agentObservabilityService").mockReturnValue({
       resolve: async () => {
         obsCalls += 1;
+        if (obsCalls === 3) {
+          return {
+            state: "unavailable" as const,
+            companyId: f.companyId,
+            revision: 1,
+            reason: "credentials_unavailable" as const,
+          };
+        }
         return {
           state: "enabled" as const,
           companyId: f.companyId,
@@ -495,6 +535,20 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       const span = turn2.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
       expect(span?.attributes).toMatchObject({ outcome: "hit", reason: "hit" });
     }
+
+    // When live observability resolution returns "unavailable" on a warm hit, emit the diagnostic run event.
+    const appendRunEvent = vi.fn(async () => {});
+    const turn3 = await runPrepare(f, cache, { appendRunEvent });
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(obsCalls).toBe(3);
+    expect(appendRunEvent).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        eventType: "agent_observability.unavailable",
+        payload: expect.objectContaining({ reason: "credentials_unavailable" }),
+      }),
+    );
   });
 
   it("surfaces structured sql_error diagnostics instead of silently swallowing fingerprint SQL errors", async () => {

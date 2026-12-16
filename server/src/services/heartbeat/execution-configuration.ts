@@ -268,6 +268,19 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   if (!warmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
   }
+  const reportUnavailableObservability = async (snapshot: ResolvedAgentObservability) => {
+    if (snapshot.state !== "unavailable") return;
+    logger.warn({ runId: run.id, reason: snapshot.reason }, "Agent observability unavailable; execution continues without export");
+    const reason = snapshot.reason;
+    await appendRunEvent(run, { eventType: "agent_observability.unavailable", stream: "system", level: "warn",
+      message: reason === "unsupported_home_mode"
+        ? "Company observability was not applied: automatic configuration of caller-owned Codex homes is unsupported."
+        : reason === "unsupported_harness" ? "Company observability was not applied: this harness is not supported."
+          : "Company observability is unavailable. Execution continues without company export.",
+      payload: { reason, revision: snapshot.revision } }).catch(() => {
+        logger.warn({ runId: run.id }, "Could not record the agent observability availability diagnostic");
+      });
+  };
   const warmCacheSpans: NativeRunHistoricalSpan[] = [];
   if (!warmEligible) {
     const nowMs = Date.now();
@@ -401,9 +414,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       });
       const resolvedObsSnapshot = await observabilityPromise;
       const harness = agentHarnessType(agent.adapterType, cached.runtimeConfig);
-      const observability = resolvedObsSnapshot && unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
-        ? agentObservabilityLaunch(resolvedObsSnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id })
-        : undefined;
+      let observability = cached.observability;
+      if (cached.observabilityEnabled && resolvedObsSnapshot) {
+        observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
+          ? agentObservabilityLaunch(resolvedObsSnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id })
+          : undefined;
+        await reportUnavailableObservability(resolvedObsSnapshot);
+      }
       if (observability) {
         identityRedactor.values.push(...observabilitySecretValues(observability));
         identityRedactor.values.sort((a, b) => b.length - a.length);
@@ -853,18 +870,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;
   identityRedactor.values.push(...observabilitySecretValues(observability));
   identityRedactor.values.sort((a, b) => b.length - a.length);
-  if (observabilitySnapshot.state === "unavailable") {
-    logger.warn({ runId: run.id, reason: observabilitySnapshot.reason }, "Agent observability unavailable; execution continues without export");
-    const reason = observabilitySnapshot.reason;
-    await appendRunEvent(run, { eventType: "agent_observability.unavailable", stream: "system", level: "warn",
-      message: reason === "unsupported_home_mode"
-        ? "Company observability was not applied: automatic configuration of caller-owned Codex homes is unsupported."
-        : reason === "unsupported_harness" ? "Company observability was not applied: this harness is not supported."
-          : "Company observability is unavailable. Execution continues without company export.",
-      payload: { reason, revision: observabilitySnapshot.revision } }).catch(() => {
-        logger.warn({ runId: run.id }, "Could not record the agent observability availability diagnostic");
-      });
-  }
+  await reportUnavailableObservability(observabilitySnapshot);
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
   const observabilityCacheable = observabilitySnapshot.state === "disabled" || observabilitySnapshot.state === "enabled";
@@ -936,7 +942,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeSkillEntries,
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
-        observability: undefined,
+        observability: observabilitySnapshot.state === "disabled" ? observability : undefined,
         observabilityEnabled: observabilitySnapshot.state === "enabled",
         connectionInstructions: preparedInstructions.value,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
