@@ -42,6 +42,7 @@ import { decisionHistoryService } from "../services/decision-history.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { agentService } from "../services/agents.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 
 import {
   createAttentionServiceHarness,
@@ -938,7 +939,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     expect(otherFeed.items.some((item) => item.sourceKind === "mention")).toBe(false);
   });
 
-  it("bounds mention comments by lookback, deletion, issue visibility and the like prefilter", async () => {
+  it("bounds mention comments by lookback, deletion, issue visibility and the mention link prefilter", async () => {
     const { companyId, workerId } = await seedCompany("ATB");
     const visibleIssueId = await insertIssue({
       companyId,
@@ -981,5 +982,69 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       .map((row) => `mention:${row.id}`)
       .sort();
     expect(mentionKeys).toEqual(expected);
+  });
+
+  it("redacts registered run secrets out of mention excerpts", async () => {
+    const { companyId, workerId } = await seedCompany("ATD");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATD-1",
+      title: "Secret mention",
+      status: "todo",
+    });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: workerId,
+      status: "failed",
+      contextSnapshot: { issueId },
+    });
+    const secret = "sk-mention-secret-value-123";
+    await createRunSecretRedactionRegistry(db).register(companyId, runId, secret);
+    const [comment] = await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      authorAgentId: workerId,
+      body: `look [@b](user://board-user) token ${secret} leaked`,
+    }).returning({ id: issueComments.id });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const item = feed.items.find((entry) => entry.dedupKey === `mention:${comment.id}`);
+    const excerpt = (item?.detail as { commentExcerpt?: string } | undefined)?.commentExcerpt ?? "";
+
+    expect(excerpt).not.toContain(secret);
+    expect(excerpt).toContain("REDACTED");
+  });
+  it("does not let non-link user:// text crowd out real mention links", async () => {
+    const { companyId, workerId } = await seedCompany("ATX");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATX-1",
+      title: "Decoy mention target",
+      status: "todo",
+    });
+    const decoys = Array.from({ length: 201 }, (_, index) => ({
+      companyId,
+      issueId,
+      authorAgentId: workerId,
+      body: `user://board-user is just text ${index}`,
+      createdAt: new Date(Date.now() - (index + 1) * 1000),
+    }));
+    for (let index = 0; index < decoys.length; index += 100) {
+      await db.insert(issueComments).values(decoys.slice(index, index + 100));
+    }
+    const [real] = await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      authorAgentId: workerId,
+      body: "real [@b](user://board-user) mention",
+      createdAt: new Date(Date.now() - 60 * 60 * 1000),
+    }).returning({ id: issueComments.id });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const keys = feed.items.filter((item) => item.sourceKind === "mention").map((item) => item.dedupKey);
+
+    expect(keys).toContain(`mention:${real.id}`);
   });
 });
