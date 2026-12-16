@@ -36,6 +36,7 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 function sandboxTarget(options: {
   environmentId?: string;
   leaseId?: string;
+  providerLeaseId?: string;
   remoteCwd?: string;
   execute: ReturnType<typeof vi.fn>;
 }): AdapterExecutionTarget {
@@ -44,6 +45,9 @@ function sandboxTarget(options: {
     transport: "sandbox",
     environmentId: options.environmentId ?? "env-1",
     leaseId: options.leaseId,
+    ...(options.providerLeaseId
+      ? { sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: options.providerLeaseId } }
+      : {}),
     remoteCwd: options.remoteCwd ?? "/workspace",
     runner: { execute: options.execute },
   } as unknown as AdapterExecutionTarget;
@@ -71,14 +75,14 @@ describe("warm prepare_after_environment fast-path caches", () => {
       stderr: "",
       stdout: cmd.command === "sh" ? "/opt/paperclip-runner/bin/codex\n" : "codex-cli 0.160.0\n",
     }));
-    const turn1Target = sandboxTarget({ leaseId: "lease-codex-1", execute: turn1Execute });
+    const turn1Target = sandboxTarget({ leaseId: "lease-codex-1", providerLeaseId: "sbx-codex-1", execute: turn1Execute });
     await expect(readRemoteCodexModelCliVersion({ model: "gpt-6.1-sol", target: turn1Target })).resolves.toBe("0.160.0");
     expect(turn1Execute).toHaveBeenCalledTimes(2);
 
     const turn2Execute = vi.fn(async () => {
       throw new Error("should not execute on warm lease hit");
     });
-    const turn2Target = sandboxTarget({ leaseId: "lease-codex-1", execute: turn2Execute });
+    const turn2Target = sandboxTarget({ leaseId: "lease-codex-rotated-row", providerLeaseId: "sbx-codex-1", execute: turn2Execute });
     await expect(readRemoteCodexModelCliVersion({ model: "gpt-6.2-sol", target: turn2Target })).resolves.toBe("0.160.0");
     expect(turn2Execute).not.toHaveBeenCalled();
 
@@ -89,7 +93,7 @@ describe("warm prepare_after_environment fast-path caches", () => {
       stderr: "",
       stdout: cmd.command === "sh" ? "/opt/paperclip-runner/bin/codex\n" : "codex-cli 0.177.4\n",
     }));
-    const newLeaseTarget = sandboxTarget({ leaseId: "lease-codex-2", execute: newLeaseExecute });
+    const newLeaseTarget = sandboxTarget({ leaseId: "lease-codex-2", providerLeaseId: "sbx-codex-2", execute: newLeaseExecute });
     await expect(readRemoteCodexModelCliVersion({ model: "gpt-6.2-sol", target: newLeaseTarget })).resolves.toBe("0.177.4");
     expect(newLeaseExecute).toHaveBeenCalledTimes(2);
   });
@@ -108,7 +112,7 @@ describe("warm prepare_after_environment fast-path caches", () => {
       stdout: probeStdout,
     }));
     const env1 = await prepareGitHubExecutionEnvironment({
-      target: sandboxTarget({ leaseId: "lease-gh-1", execute: turn1Execute }),
+      target: sandboxTarget({ leaseId: "lease-gh-1", providerLeaseId: "sbx-gh-1", execute: turn1Execute }),
       cwd: "/local",
       env: { TURN_ID: "turn-1" },
       hostCredentials: false,
@@ -123,7 +127,7 @@ describe("warm prepare_after_environment fast-path caches", () => {
       throw new Error("should not re-probe managed sandbox on warm lease hit");
     });
     const env2 = await prepareGitHubExecutionEnvironment({
-      target: sandboxTarget({ leaseId: "lease-gh-1", execute: turn2Execute }),
+      target: sandboxTarget({ leaseId: "lease-gh-rotated-row", providerLeaseId: "sbx-gh-1", execute: turn2Execute }),
       cwd: "/local",
       env: { TURN_ID: "turn-2" },
       hostCredentials: false,
@@ -170,7 +174,7 @@ describe("warm prepare_after_environment fast-path caches", () => {
       githubConfigured: false,
       agentId: "agent-1",
       runId: "run-1",
-      target: sandboxTarget({ leaseId: "lease-launch-1", execute: turn1Execute }),
+      target: sandboxTarget({ leaseId: "lease-launch-1", providerLeaseId: "sbx-launch-1", execute: turn1Execute }),
       cwd: "/workspace",
       env: { PATH: "/usr/bin:/bin", TURN_MARKER: "t1" },
       brokerUrl: "",
@@ -189,7 +193,7 @@ describe("warm prepare_after_environment fast-path caches", () => {
       githubConfigured: false,
       agentId: "agent-1",
       runId: "run-2",
-      target: sandboxTarget({ leaseId: "lease-launch-1", execute: turn2Execute }),
+      target: sandboxTarget({ leaseId: "lease-launch-rotated-row", providerLeaseId: "sbx-launch-1", execute: turn2Execute }),
       cwd: "/workspace",
       env: { PATH: "/usr/bin:/bin", TURN_MARKER: "t2" },
       brokerUrl: "",

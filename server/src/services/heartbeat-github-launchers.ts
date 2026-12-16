@@ -52,9 +52,13 @@ export async function prepareHeartbeatGitHubLaunchers(
     url: anonymous ? "" : input.brokerUrl,
     token: anonymous ? "" : input.createBrokerToken(),
   });
+  const sandboxInstanceId =
+    anonymous && input.target?.kind === "remote" && input.target.transport === "sandbox"
+      ? input.target.sandboxLeaseAcquisition?.providerLeaseId || input.target.leaseId || null
+      : null;
   const anonymousCacheKey =
-    anonymous && input.target?.kind === "remote" && input.target.transport === "sandbox" && input.target.leaseId
-      ? `sandbox:${input.target.environmentId ?? ""}:${input.target.leaseId}:${input.cwd}:${location.runId}:${env.PATH ?? ""}`
+    sandboxInstanceId && input.target?.kind === "remote" && input.target.transport === "sandbox"
+      ? `sandbox:${input.target.environmentId ?? ""}:${sandboxInstanceId}:${input.cwd}:${location.runId}:${env.PATH ?? ""}`
       : null;
   if (anonymousCacheKey && prepareLaunchers === prepareGitHubOperationLaunchers) {
     const cached = anonymousSandboxLauncherCache.get(anonymousCacheKey);

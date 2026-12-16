@@ -79,13 +79,18 @@ export function clearRemoteCodexCliVersionCacheForTests(): void {
   remoteCodexCliVersionCache.clear();
 }
 
+function sandboxCodexCacheInstanceId(target: Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>): string | null {
+  return target.sandboxLeaseAcquisition?.providerLeaseId || target.leaseId || null;
+}
+
 function readCachedRemoteCodexVersion(
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>,
   runner: CommandManagedRuntimeRunner,
   nowMs: number,
 ): string | null {
   if (target.transport !== "sandbox") return null;
-  if (!target.leaseId) {
+  const instanceId = sandboxCodexCacheInstanceId(target);
+  if (!instanceId) {
     const map = sandboxRunnerCodexCliVersionCache.get(runner);
     const entry = map?.get(target.remoteCwd);
     if (!entry) return null;
@@ -95,7 +100,7 @@ function readCachedRemoteCodexVersion(
     }
     return entry.version;
   }
-  const key = `sandbox:${target.environmentId ?? ""}:${target.leaseId}:${target.remoteCwd}`;
+  const key = `sandbox:${target.environmentId ?? ""}:${instanceId}:${target.remoteCwd}`;
   const entry = remoteCodexCliVersionCache.get(key);
   if (!entry) return null;
   if (nowMs - entry.cachedAtMs >= REMOTE_CODEX_CLI_VERSION_CACHE_TTL_MS) {
@@ -114,7 +119,8 @@ function rememberRemoteCodexVersion(
   nowMs: number,
 ): void {
   if (target.transport !== "sandbox") return;
-  if (!target.leaseId) {
+  const instanceId = sandboxCodexCacheInstanceId(target);
+  if (!instanceId) {
     let map = sandboxRunnerCodexCliVersionCache.get(runner);
     if (!map) {
       map = new Map();
@@ -123,7 +129,7 @@ function rememberRemoteCodexVersion(
     map.set(target.remoteCwd, { version, cachedAtMs: nowMs });
     return;
   }
-  const key = `sandbox:${target.environmentId ?? ""}:${target.leaseId}:${target.remoteCwd}`;
+  const key = `sandbox:${target.environmentId ?? ""}:${instanceId}:${target.remoteCwd}`;
   remoteCodexCliVersionCache.delete(key);
   while (remoteCodexCliVersionCache.size >= MAX_CACHED_REMOTE_CODEX_CLI_VERSIONS) {
     remoteCodexCliVersionCache.delete(remoteCodexCliVersionCache.keys().next().value!);

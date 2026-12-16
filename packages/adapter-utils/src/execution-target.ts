@@ -1802,9 +1802,13 @@ process.stdout.write("\0" + JSON.stringify(env) + "\0");
   const args = ["-e", script, input.hostCredentials ? "host" : "managed"];
   const remote = input.target?.kind === "remote" ? input.target : null;
   let discovered: Record<string, string>;
+  const sandboxInstanceId =
+    remote?.transport === "sandbox" && !remote.runnerTask
+      ? remote.sandboxLeaseAcquisition?.providerLeaseId || remote.leaseId || null
+      : null;
   const sandboxCacheKey =
-    remote?.transport === "sandbox" && !remote.runnerTask && remote.leaseId && !input.hostCredentials
-      ? `sandbox:${remote.environmentId ?? ""}:${remote.leaseId}:${remote.remoteCwd}`
+    remote?.transport === "sandbox" && sandboxInstanceId && !input.hostCredentials
+      ? `sandbox:${remote.environmentId ?? ""}:${sandboxInstanceId}:${remote.remoteCwd}`
       : null;
   const cachedSandbox = sandboxCacheKey ? sandboxGitHubEnvCache.get(sandboxCacheKey) : undefined;
   if (remote?.transport === "sandbox" && remote.runnerTask) {
