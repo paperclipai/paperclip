@@ -1,5 +1,26 @@
 import { expect, it } from "vitest";
-import { codexShellEnvironmentKeys } from "./codex-shell-environment.js";
+import { codexShellEnvironmentKeys, codexWindowsPlatformEnvironment } from "./codex-shell-environment.js";
+
+it("forwards only missing Windows platform paths for local Codex shells", () => {
+  const inherited = { SystemRoot: "C:\\Windows", WINDIR: "C:\\Windows", HOMEDRIVE: "C:", HOMEPATH: "\\Users\\test", HOST_TOKEN: "secret" };
+  const explicit = { SYSTEMROOT: "D:\\Windows" };
+  const platform = codexWindowsPlatformEnvironment(explicit, inherited, "win32", false);
+  expect(platform).toEqual({ WINDIR: "C:\\Windows", HOMEDRIVE: "C:", HOMEPATH: "\\Users\\test" });
+  expect(codexShellEnvironmentKeys({ ...explicit, ...platform }, {}, false)).toEqual(expect.arrayContaining(["SYSTEMROOT", "WINDIR", "HOMEDRIVE", "HOMEPATH"]));
+  expect(codexWindowsPlatformEnvironment({}, inherited, "win32", true)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, inherited, "linux", false)).toEqual({});
+});
+
+it("keeps the Windows sandbox profile path local and honors explicit overrides", () => {
+  const host = { LOCALAPPDATA: "D:\\Users\\Renée\\AppData\\Local", APPDATA: "unrelated", SERVICE_SECRET: "private" };
+  const local = codexWindowsPlatformEnvironment({}, host, "win32", false);
+  expect(local).toEqual({ LOCALAPPDATA: host.LOCALAPPDATA });
+  expect(codexShellEnvironmentKeys(local, {}, false)).toContain("LOCALAPPDATA");
+  expect(codexWindowsPlatformEnvironment({ LocalAppData: "override" }, host, "win32", false)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, { LOCALAPPDATA: "  " }, "win32", false)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, host, "win32", true)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, host, "linux", false)).toEqual({});
+});
 
 it("admits assigned service secrets by name while retaining unassigned secret exclusions", () => {
   const assigned = { SLACK_BOT_TOKEN: "slack-canary", SERVICE_API_KEY: "key-canary", APP_SECRET: "secret-canary" };

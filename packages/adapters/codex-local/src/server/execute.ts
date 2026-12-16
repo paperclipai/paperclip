@@ -120,7 +120,7 @@ import {
   createCodexAcpExecutor,
   resolveCodexExecutionEngineForRun,
 } from "./acp.js";
-import { codexShellEnvironmentKeys } from "@paperclipai/adapter-utils/codex-shell-environment";
+import { codexShellEnvironmentKeys, codexWindowsPlatformEnvironment } from "@paperclipai/adapter-utils/codex-shell-environment";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeCodexAcp = createCodexAcpExecutor();
@@ -1105,6 +1105,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           Object.assign(env, paperclipBridge.env);
         }
       }
+      Object.assign(env, codexWindowsPlatformEnvironment(env, process.env, process.platform, executionTargetIsRemote));
       const effectiveEnv = Object.fromEntries(
         Object.entries({ ...process.env, ...env }).filter(
           (entry): entry is [string, string] => typeof entry[1] === "string",
