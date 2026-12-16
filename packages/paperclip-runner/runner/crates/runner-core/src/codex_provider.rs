@@ -23,17 +23,75 @@ use crate::provider_events::normalized_codex_terminal_event_type;
 use crate::qualified_launch::verify_launch_artifact;
 use crate::question_response::validate_question_response;
 
+pub(crate) const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
+
+pub(crate) fn validate_codex_launch_arg_bytes(args: &[String]) -> Result<(), LocalRunnerError> {
+    if args.iter().any(|argument| {
+        argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
+            || argument.chars().any(|character| character == '\0')
+    }) {
+        return Err(LocalRunnerError::invalid(
+            "Codex arguments exceed the bounded launch contract",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn merge_codex_filesystem_grants(
+    args: &mut [String],
+    profile: &str,
+    grants: &[(&str, &str)],
+) -> bool {
+    let prefix = format!("permissions.{profile}.filesystem=");
+    let Some(index) = args.iter().rposition(|arg| arg.starts_with(&prefix)) else {
+        return false;
+    };
+    let value = &args[index][prefix.len()..];
+    let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
+        return false;
+    };
+    for &(path, mode) in grants {
+        let mut toml_value: toml_edit::Value = mode.into();
+        toml_value.decor_mut().set_prefix("");
+        toml_value.decor_mut().set_suffix("");
+        filesystem.insert(path, toml_value);
+    }
+    // Keep the serialized inline table compact (`"k"="v"`) so merging post-prepare
+    // grants never inflates a large skill-list arg with unnecessary whitespace.
+    // Note: in `toml_edit`, `clear()` resets decor to `None` (default spaces),
+    // whereas setting explicit empty strings suppresses spaces around `=` and `,`.
+    filesystem.decor_mut().set_prefix("");
+    filesystem.decor_mut().set_suffix("");
+    filesystem.set_preamble("");
+    for (mut key, value) in filesystem.iter_mut() {
+        key.leaf_decor_mut().set_prefix("");
+        key.leaf_decor_mut().set_suffix("");
+        key.dotted_decor_mut().set_prefix("");
+        key.dotted_decor_mut().set_suffix("");
+        value.decor_mut().set_prefix("");
+        value.decor_mut().set_suffix("");
+    }
+    args[index] = format!("{prefix}{filesystem}");
+    true
+}
+
 #[cfg(unix)]
-pub(crate) fn runtime_notification_codex_args(
-    args: &[String],
+pub(crate) fn merge_runtime_notification_codex_args(
+    args: &mut Vec<String>,
     profile: &str,
     paths: &[PathBuf; 4],
-) -> Vec<String> {
-    let prefix = "shell_environment_policy.include_only=";
-    let mut extra = Vec::new();
-    if let Some(keys) = args.iter().rev().find_map(|arg| arg.strip_prefix(prefix)) {
-        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(keys) else {
-            return vec![];
+) {
+    let include_only_prefix = "shell_environment_policy.include_only=";
+    if let Some(index) = args
+        .iter()
+        .rposition(|arg| arg.starts_with(include_only_prefix))
+    {
+        let raw = &args[index][include_only_prefix.len()..];
+        let Ok(mut keys) = serde_json::from_str::<Vec<String>>(raw) else {
+            return;
         };
         for key in [
             crate::runtime_notifications::CONTEXT_ENV,
@@ -43,35 +101,43 @@ pub(crate) fn runtime_notification_codex_args(
                 keys.push(key.into());
             }
         }
-        extra.extend([
-            "-c".into(),
-            format!("{prefix}{}", serde_json::to_string(&keys).unwrap()),
-            "-c".into(),
-            "shell_environment_policy.inherit=\"all\"".into(),
-        ]);
-    }
-    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
-        let prefix = format!("permissions.{profile}.filesystem=");
-        let Some(value) = args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let Ok(mut config) = format!("filesystem={value}").parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let Some(filesystem) = config["filesystem"].as_inline_table_mut() else {
-            continue;
-        };
-        let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some())
-        else {
-            continue;
-        };
-        filesystem.insert(channel_directory.to_string_lossy().as_ref(), "write".into());
-        for path in &paths[..3] {
-            filesystem.insert(path.to_string_lossy().as_ref(), "read".into());
+        args[index] = format!(
+            "{include_only_prefix}{}",
+            serde_json::to_string(&keys).unwrap()
+        );
+        let inherit_prefix = "shell_environment_policy.inherit=";
+        if let Some(inherit_index) = args.iter().rposition(|arg| arg.starts_with(inherit_prefix)) {
+            args[inherit_index] = "shell_environment_policy.inherit=\"all\"".into();
+        } else {
+            let position = args
+                .iter()
+                .position(|arg| arg == "app-server")
+                .unwrap_or(args.len());
+            args.splice(
+                position..position,
+                [
+                    "-c".into(),
+                    "shell_environment_policy.inherit=\"all\"".into(),
+                ],
+            );
         }
-        extra.extend(["-c".into(), format!("{prefix}{filesystem}")]);
     }
-    extra
+    let Some(channel_directory) = paths[3].parent().filter(|path| path.parent().is_some()) else {
+        return;
+    };
+    let channel = channel_directory.to_string_lossy();
+    let path0 = paths[0].to_string_lossy();
+    let path1 = paths[1].to_string_lossy();
+    let path2 = paths[2].to_string_lossy();
+    let grants = [
+        (channel.as_ref(), "write"),
+        (path0.as_ref(), "read"),
+        (path1.as_ref(), "read"),
+        (path2.as_ref(), "read"),
+    ];
+    for profile in BTreeSet::from([profile, "paperclip-runner-workspace-read-only"]) {
+        merge_codex_filesystem_grants(args, profile, &grants);
+    }
 }
 
 pub const CODEX_APP_SERVER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -640,17 +706,12 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
-        const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
-        if self.args.len() > 64
-            || self.args.iter().any(|argument| {
-                argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
-                    || argument.chars().any(|character| character == '\0')
-            })
-        {
+        if self.args.len() > 64 {
             return Err(LocalRunnerError::invalid(
                 "Codex arguments exceed the bounded launch contract",
             ));
         }
+        validate_codex_launch_arg_bytes(&self.args)?;
         if self
             .model
             .as_ref()
@@ -1198,14 +1259,15 @@ impl CodexProvider {
         #[cfg(unix)]
         if config.provider == "codex" {
             if let Some(paths) = crate::runtime_notifications::access_paths() {
-                let extra =
-                    runtime_notification_codex_args(&launch_args, &permission_profile, &paths);
-                let position = launch_args
-                    .iter()
-                    .position(|arg| arg == "app-server")
-                    .unwrap_or(launch_args.len());
-                launch_args.splice(position..position, extra);
+                merge_runtime_notification_codex_args(
+                    &mut launch_args,
+                    &permission_profile,
+                    &paths,
+                );
             }
+        }
+        if config.provider == "codex" {
+            validate_codex_launch_arg_bytes(&launch_args)?;
         }
         let spawn = (|| {
             if config.provider == "cursor_cloud" {
@@ -5352,7 +5414,7 @@ done
     #[cfg(unix)]
     fn runtime_notification_grants_file_access_without_an_environment_allowlist() {
         let profile = "paperclip-runner-workspace-read-only";
-        let args = vec![
+        let mut args = vec![
             "shell_environment_policy.inherit=\"all\"".to_string(),
             "shell_environment_policy.exclude=[\"OPENAI_API_KEY\"]".to_string(),
             format!("permissions.{profile}.filesystem={{\":root\"=\"none\"}}"),
@@ -5363,16 +5425,17 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra = runtime_notification_codex_args(&args, profile, &paths);
-        assert!(!extra
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+        assert!(!args
             .iter()
             .any(|arg| arg.starts_with("shell_environment_policy.include_only=")));
         let prefix = format!("permissions.{profile}.filesystem=");
-        let value = extra
+        let matching: Vec<&str> = args
             .iter()
-            .find_map(|arg| arg.strip_prefix(&prefix))
-            .unwrap();
-        let config = format!("filesystem={value}")
+            .filter_map(|arg| arg.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let config = format!("filesystem={}", matching[0])
             .parse::<toml_edit::DocumentMut>()
             .unwrap();
         let filesystem = config["filesystem"].as_inline_table().unwrap();
@@ -5388,6 +5451,103 @@ done
                 .and_then(toml_edit::Value::as_str),
             Some("read")
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn post_prepare_codex_filesystem_args_do_not_duplicate_or_overflow_launch_budget() {
+        let profile = "paperclip-runner-workspace-only";
+        let prefix = format!("permissions.{profile}.filesystem=");
+        let mut entries = vec![
+            "\":root\"=\"none\"".to_owned(),
+            "\":minimal\"=\"read\"".to_owned(),
+            "\":tmpdir\"=\"none\"".to_owned(),
+            "\"/state/private\"=\"none\"".to_owned(),
+        ];
+        let mut index = 0usize;
+        while format!("{prefix}{{{}}}", entries.join(",")).len() < 64_500 {
+            entries.push(format!(
+                "\"/var/lib/paperclip/runtime-assets/bundles/{index:064x}\"=\"read\""
+            ));
+            index += 1;
+        }
+        let initial_fs_arg = format!("{prefix}{{{}}}", entries.join(","));
+        let initial_len = initial_fs_arg.len();
+        assert!(
+            initial_len <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "initial filesystem arg should fit launch budget: {initial_len}"
+        );
+        let mut args = vec![
+            "-c".to_owned(),
+            initial_fs_arg,
+            "app-server".to_owned(),
+            "--stdio".to_owned(),
+        ];
+        let state_dir = Path::new("/tmp/paperclip-state");
+        crate::attachment_download::merge_codex_attachment_read_args(&mut args, state_dir);
+
+        let paths = [
+            PathBuf::from("/runtime/runnerd"),
+            PathBuf::from("/state/private/runtime-notifications.json"),
+            PathBuf::from("/tmp/prn-channel/activity.lock"),
+            PathBuf::from("/tmp/prn-channel/activity.fifo"),
+        ];
+        merge_runtime_notification_codex_args(&mut args, profile, &paths);
+
+        let fs_args: Vec<&String> = args.iter().filter(|arg| arg.starts_with(&prefix)).collect();
+        assert_eq!(
+            fs_args.len(),
+            1,
+            "post-prepare Codex args must merge filesystem grants in-place instead of duplicating them"
+        );
+        assert!(
+            fs_args[0].len() <= MAX_CODEX_LAUNCH_ARG_BYTES,
+            "merged filesystem arg must stay within {MAX_CODEX_LAUNCH_ARG_BYTES} bytes, got {}",
+            fs_args[0].len()
+        );
+        assert!(
+            !fs_args[0].contains(" = ") && !fs_args[0].contains(", "),
+            "merged filesystem arg should preserve compact TOML inline-table formatting"
+        );
+        assert!(
+            fs_args[0].len() - initial_len < 300,
+            "merging 5 paths should only grow the filesystem arg by the added paths, grew by {} bytes",
+            fs_args[0].len() - initial_len
+        );
+        validate_codex_launch_arg_bytes(&args).unwrap();
+
+        let config = format!("filesystem={}", fs_args[0].strip_prefix(&prefix).unwrap())
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        let filesystem = config["filesystem"].as_inline_table().unwrap();
+        for (path, mode) in [
+            (":root", "none"),
+            ("/state/private", "none"),
+            ("/tmp/paperclip-state/attachment-downloads", "read"),
+            ("/runtime/runnerd", "read"),
+            ("/state/private/runtime-notifications.json", "read"),
+            ("/tmp/prn-channel/activity.lock", "read"),
+            ("/tmp/prn-channel", "write"),
+        ] {
+            assert_eq!(
+                filesystem.get(path).and_then(toml_edit::Value::as_str),
+                Some(mode)
+            );
+        }
+
+        // When a merged filesystem arg genuinely exceeds MAX_CODEX_LAUNCH_ARG_BYTES,
+        // post-expansion validation rejects it cleanly.
+        let mut overflowing = vec![
+            "-c".to_owned(),
+            format!(
+                "{prefix}{{\":root\"=\"none\",\"/{}\"=\"read\"}}",
+                "a".repeat(MAX_CODEX_LAUNCH_ARG_BYTES - prefix.len() - 40)
+            ),
+            "app-server".to_owned(),
+        ];
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_ok());
+        merge_runtime_notification_codex_args(&mut overflowing, profile, &paths);
+        assert!(validate_codex_launch_arg_bytes(&overflowing).is_err());
     }
 
     #[test]
@@ -5411,11 +5571,10 @@ done
             PathBuf::from("/tmp/prn-channel/activity.lock"),
             PathBuf::from("/tmp/prn-channel/activity.fifo"),
         ];
-        let extra =
-            runtime_notification_codex_args(&args, "paperclip-runner-workspace-only", &paths);
+        merge_runtime_notification_codex_args(&mut args, "paperclip-runner-workspace-only", &paths);
         let keys: Vec<String> = serde_json::from_str(
-            extra[1]
-                .strip_prefix("shell_environment_policy.include_only=")
+            args.iter()
+                .find_map(|arg| arg.strip_prefix("shell_environment_policy.include_only="))
                 .unwrap(),
         )
         .unwrap();
@@ -5429,13 +5588,13 @@ done
                 crate::runtime_notifications::HELPER_ENV
             ]
         );
-        let serialized = extra.join("\n");
+        let serialized = args.join("\n");
         for profile in [
             "paperclip-runner-workspace-only",
             "paperclip-runner-workspace-read-only",
         ] {
             let prefix = format!("permissions.{profile}.filesystem=");
-            let value = extra
+            let value = args
                 .iter()
                 .find_map(|arg| arg.strip_prefix(&prefix))
                 .unwrap();

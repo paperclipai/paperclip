@@ -28,10 +28,15 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
       eq(issueThreadInteractions.companyId, binding.companyId), eq(issueThreadInteractions.issueId, binding.issueId),
       inArray(issueThreadInteractions.id, interactionIds), eq(issueThreadInteractions.createdByAgentId, binding.agentId),
       eq(issueThreadInteractions.status, "pending"), isNull(issueThreadInteractions.dismissedAt),
-      eq(issueThreadInteractions.effectiveResolverPolicy, "human_only"),
+      or(
+        eq(issueThreadInteractions.kind, "ask_user_questions"),
+        and(
+          inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view"]),
+          eq(issueThreadInteractions.effectiveResolverPolicy, "human_only"),
+        ),
+      ),
       eq(issueThreadInteractions.continuationPolicy, "wake_assignee"), isNull(issueThreadInteractions.addresseeAgentId),
       ownerUserId ? or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, ownerUserId)) : undefined,
-      inArray(issueThreadInteractions.kind, ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view"]),
       activeIssueInteractionCondition({ runId: binding.runId, conversationMode: binding.conversationMode }),
     )).limit(1);
     if (request) return;
@@ -55,5 +60,5 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
     )).limit(1);
     if (request) return;
   }
-  throw new Error("A human-owned blocker requires a saved, answerable request. Call request_human_input with the exact question or choices, resolverPolicy:human_only, continuationPolicy:wake_assignee, and a stable idempotencyKey. Cite interaction:<id> from its saved receipt in evidence, then report the wait. Reuse an existing active request instead of creating a duplicate. A linked pending approval:<id> or open decision:<id> with automatic continuation also qualifies. A blocker description or attentionRequests entry alone does not ask the user. If the request was answered or dismissed, read that outcome and reassess; do not repeat the request.");
+  throw new Error("A human-owned blocker requires a saved, answerable request. Call request_human_input with the exact question or choices, continuationPolicy:wake_assignee, and a stable idempotencyKey (omit resolverPolicy for questions; use resolverPolicy:human_only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence, then report the wait. Reuse an existing active request instead of creating a duplicate. A linked pending approval:<id> or open decision:<id> with automatic continuation also qualifies. A blocker description or attentionRequests entry alone does not ask the user. If the request was answered or dismissed, read that outcome and reassess; do not repeat the request.");
 }
