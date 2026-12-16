@@ -37,7 +37,7 @@ interface UsedFolder { repoUrl: string | null; projectId: string | null }
 /** What replaces the saved folder, in plain words. Neither folder is named. */
 export function unusedFolderText(unused: UnusedSavedFolder, used: UsedFolder): string {
   const replacement = used.repoUrl ? "a copy of the project's repository"
-    : used.projectId ? "a separate folder for the project" : "its own folder";
+    : used.projectId ? "a separate folder" : "its own folder";
   return `${SUBJECT[unused.savedOn]} isn't used on ${here()}. This task works in ${replacement} instead.`;
 }
 

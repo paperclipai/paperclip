@@ -50,7 +50,7 @@ import {
 import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { permittedHostFolder } from "../managed-sandbox-host-floor.js";
-import { ensureManagedLocalRepository } from "../managed-repository-checkout.js";
+import { ensureTaskFolderRepository } from "../managed-repository-checkout.js";
 import { unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -738,6 +738,15 @@ async function prepareHeartbeatWorkspaceLocked(
   if (unusedTaskFolder) {
     resolvedWorkspace.unusedSavedFolder = { savedOn: "task", folder: unusedTaskFolder, ...resolvedWorkspace.unusedSavedFolder, taskFolder: unusedTaskFolder };
   }
+  // Without its saved folder this project has no repository to make a worktree
+  // from. The task gets a folder of its own instead, so it still shares no files.
+  const replacesOwnWorktree = Boolean(resolvedWorkspace.unusedSavedFolder?.savedOn === "project" && !resolvedWorkspace.repoUrl && issueId
+    && !fresh && !controllerOnly && !remoteAuthority && !pluginTaskWorkspace
+    && resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, mergedConfig) === "git_worktree");
+  if (replacesOwnWorktree) {
+    resolvedWorkspace.cwd = await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId: issueId! });
+    await ensureTaskFolderRepository(resolvedWorkspace.cwd);
+  }
   // The record of what this run's sandbox received is written once, when the run
   // starts, and only for a folder that was permitted then.
   const admittedSync = nativeRecoveryExecutionWorkspaceId
@@ -988,7 +997,7 @@ async function prepareHeartbeatWorkspaceLocked(
           repoUrl: resolvedWorkspace.repoUrl, baseRef: resolvedWorkspace.repoRef } }) : null;
   const freshTaskReservation = freshTaskReservationId ? await executionWorkspacesSvc.getStoredById(agent.companyId, freshTaskReservationId) : null;
   const rawHostExecutionWorkspaceConfig = controllerOnly ? {} :
-    (fresh || useIsolatedTaskDirectory) && !remoteAuthority
+    (fresh || useIsolatedTaskDirectory || replacesOwnWorktree) && !remoteAuthority
       ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } }
       : mergedConfig;
   const executionWorkspaceBase = {
@@ -1006,11 +1015,6 @@ async function prepareHeartbeatWorkspaceLocked(
       { reason: "plugin_workspace_strategy_unsupported" });
   }
   let copyOnlyProvisioning = true;
-  if (resolvedWorkspace.unusedSavedFolder && !resolvedWorkspace.repoUrl && latestWorkspaceStrategyType === "git_worktree" && !pluginTaskWorkspace && !pluginPrepared && !remoteAuthority) {
-    const strategy = parseObject(rawHostExecutionWorkspaceConfig.workspaceStrategy);
-    await ensureManagedLocalRepository(resolvedWorkspace.cwd,
-      [readNonEmptyString(strategy.baseRef), resolvedWorkspace.repoRef, readNonEmptyString(strategy.existingBranch)]);
-  }
   if (!pluginPrepared && !remoteAuthority) {
     const [provisionPolicyResult, baseValidationResult] = await Promise.allSettled([
       timeWorkspace("workspace_provision_policy", () => workspaceRequiresCopyOnlyProvisioning(db, {

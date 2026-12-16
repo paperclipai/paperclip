@@ -21,9 +21,9 @@ describe("messages about saved settings that are not used", () => {
 
   it.each([
     ["project", { repoUrl: "https://example.test/a.git", projectId: "p" }, "The folder saved for this project", "a copy of the project's repository"],
-    ["project", project, "The folder saved for this project", "a separate folder for the project"],
+    ["project", project, "The folder saved for this project", "a separate folder"],
     ["agent", { repoUrl: null, projectId: null }, "The working folder saved for this agent", "its own folder"],
-    ["task", project, "The folder this task used before", "a separate folder for the project"],
+    ["task", project, "The folder this task used before", "a separate folder"],
   ] as const)("says what replaces the %s folder without naming it", async (savedOn, used, subject, replacement) => {
     await writeFile(path.join(folder, "notes.txt"), "work");
     const notice = (await unusedFolderNotice({ savedOn, folder }, used))!;
