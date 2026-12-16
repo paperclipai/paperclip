@@ -104,4 +104,18 @@ it("reads defaultEnvironmentId from the cached company agents roster without cal
   expect(agentsApi.get).toHaveBeenCalledTimes(1);
   expect(agentsApi.get).toHaveBeenCalledWith("retired-agent", "company");
   expect(result.slots).toEqual([view, ordinary]);
+
+  // Refreshed roster must take precedence over an older invalidated detail cache entry
+  agentId = "agent";
+  client.setQueryData([...queryKeys.agents.detail("agent"), "company"], {
+    id: "agent",
+    companyId: "company",
+    defaultEnvironmentId: "local",
+  });
+  await client.invalidateQueries({ queryKey: queryKeys.agents.detail("agent") });
+  client.setQueryData(queryKeys.agents.list("company"), [
+    { id: "agent", companyId: "company", defaultEnvironmentId: "computer" },
+  ]);
+  await render();
+  expect(result.slots).toEqual([view, ordinary]);
 });

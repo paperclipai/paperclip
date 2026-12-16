@@ -14,7 +14,10 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   const required = slots.some(slot => slot.agentEnvironmentDriver);
   const enabled = required && Boolean(agentId && companyId);
   const detailKey = [...queryKeys.agents.detail(agentId ?? "pending"), companyId ?? null] as const;
-  const hasCachedDetail = enabled && queryClient.getQueryData<Agent>(detailKey) !== undefined;
+  const detailState = enabled ? queryClient.getQueryState<Agent>(detailKey) : undefined;
+  const hasUsableCachedDetail = Boolean(
+    detailState && detailState.data !== undefined && !detailState.isInvalidated,
+  );
   const roster = useQuery<Agent[]>({
     queryKey: queryKeys.agents.list(companyId ?? "pending"),
     queryFn: () => agentsApi.list(companyId!),
@@ -23,7 +26,7 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   const rosterAgent = enabled && queryViewKind(roster) !== "error" && Array.isArray(roster.data)
     ? roster.data.find(item => item.id === agentId && item.companyId === companyId)
     : undefined;
-  const waitingForInFlightRoster = enabled && !hasCachedDetail && !rosterAgent && roster.fetchStatus === "fetching";
+  const waitingForInFlightRoster = enabled && !hasUsableCachedDetail && !rosterAgent && roster.fetchStatus === "fetching";
   const needAgentDetail = enabled && !rosterAgent && !waitingForInFlightRoster;
   const agent = useQuery({
     queryKey: detailKey,
@@ -34,7 +37,11 @@ export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: s
   const detailConfig = enabled && agent.data?.companyId === companyId && queryViewKind(agent) !== "error"
     ? agent.data
     : undefined;
-  const config = detailConfig ?? rosterAgent;
+  const preferDetailOverRoster = Boolean(
+    detailConfig
+    && (!rosterAgent || (!detailState?.isInvalidated && agent.dataUpdatedAt > roster.dataUpdatedAt)),
+  );
+  const config = preferDetailOverRoster ? detailConfig : (rosterAgent ?? detailConfig);
   const agentPending = !config && (
     waitingForInFlightRoster ||
     (needAgentDetail && agent.isPending)

@@ -731,42 +731,17 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     expect(container.querySelector('[data-testid="goal-avail"]')?.textContent).toBe("unsupported");
   });
 
-  it("fires 0 live-runs when preloaded 12s earlier, 0 GET /api/agents/:id when agent is in roster, and 1 clean un-aborted plugin-chat-embeds across task switch + initial socket settlement", async () => {
-    liveState.connected = false;
-    liveState.pluginSlots = [
-      {
-        ...liveState.pluginSlots[0],
-        agentEnvironmentDriver: "computer-vm",
-      },
-    ];
-    liveState.pluginEmbeds = [
-      {
-        runId: RUN_ID,
-        agentId: AGENT.id,
-        pluginKey: "acme.panel",
-        slotId: "slot-1",
-        lastSeq: 1,
-        recordedAt: "2026-08-01T10:00:05.000Z",
-      },
-    ];
-
-    const firstIssue: Issue = {
-      ...BASE_ISSUE,
-      id: "99999999-9999-4999-8999-999999999999",
-      identifier: "ACME-1",
-      issueNumber: 1,
-    };
-    liveState.issuesByRef.set("ACME-1", firstIssue);
-    liveState.issuesByRef.set(firstIssue.id, firstIssue);
-    liveState.issuesByRef.set(ISSUE_KEY, BASE_ISSUE);
-    liveState.issuesByRef.set(ISSUE_UUID, BASE_ISSUE);
-
-    // Seed first issue and render it so contentPaintedAt is populated before switching to ISSUE_KEY
+  const seedEmptyBootstrap = (
+    ref: string,
+    issue: Issue,
+    requestedAt = Date.now(),
+    extra: Partial<Parameters<typeof seedIssueChatBootstrap>[1]> = {},
+  ) =>
     seedIssueChatBootstrap(
       client,
       {
-        ref: "ACME-1",
-        issue: firstIssue,
+        ref,
+        issue,
         recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
         commentInputFacts: [],
         recentActivity: [],
@@ -775,9 +750,22 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         attachments: [],
         liveRuns: [],
         activeRun: null,
+        ...extra,
       },
-      { companyId: COMPANY_ID, requestedAt: Date.now() },
+      { companyId: COMPANY_ID, requestedAt },
     );
+
+  it("fires 0 live-runs when preloaded 12s earlier, 0 GET /api/agents/:id when agent is in roster, and 1 clean un-aborted plugin-chat-embeds across task switch + initial socket settlement", async () => {
+    liveState.connected = false;
+    liveState.pluginSlots = [{ ...liveState.pluginSlots[0], agentEnvironmentDriver: "computer-vm" }];
+    liveState.pluginEmbeds = [
+      { runId: RUN_ID, agentId: AGENT.id, pluginKey: "acme.panel", slotId: "slot-1", lastSeq: 1, recordedAt: "2026-08-01T10:00:05.000Z" },
+    ];
+    const firstIssue: Issue = { ...BASE_ISSUE, id: "99999999-9999-4999-8999-999999999999", identifier: "ACME-1", issueNumber: 1 };
+    for (const [k, v] of [["ACME-1", firstIssue], [firstIssue.id, firstIssue], [ISSUE_KEY, BASE_ISSUE], [ISSUE_UUID, BASE_ISSUE]] as const) {
+      liveState.issuesByRef.set(k, v);
+    }
+    seedEmptyBootstrap("ACME-1", firstIssue);
 
     let navigateTo!: (path: string) => void;
     function NavController() {
@@ -786,181 +774,79 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       return null;
     }
 
-    await act(async () => {
-      root.render(
-        <Providers client={client} initialEntry="/ACME/issues/ACME-1">
-          <NavController />
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
-    });
+    const renderIssueRoutes = () => (
+      <Providers client={client} initialEntry="/ACME/issues/ACME-1">
+        <NavController />
+        <Routes>
+          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+        </Routes>
+      </Providers>
+    );
+
+    await act(async () => { root.render(renderIssueRoutes()); });
     await settleUi(6);
 
     // Preload ISSUE_KEY 12s ago (inside 30s bootstrap window, outside old 5s window)
-    const preloadedAt = Date.now() - 12_000;
-    seedIssueChatBootstrap(
-      client,
-      {
-        ref: ISSUE_KEY,
-        issue: BASE_ISSUE,
-        recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
-        commentInputFacts: [],
-        recentActivity: [],
-        recentRuns: [],
-        interactions: [],
-        attachments: [],
-        liveRuns: [],
-        activeRun: null,
-      },
-      { companyId: COMPANY_ID, requestedAt: preloadedAt },
-    );
+    seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now() - 12_000);
     await prefetchIssueChatHistory(client, ISSUE_KEY, { issue: BASE_ISSUE, staleTime: 30_000 });
-
     requests.length = 0;
     abortedRequests.length = 0;
 
-    // In-place SPA route switch to ISSUE_KEY while socket is still connecting, then settle socket connection
-    await act(async () => {
-      navigateTo(`/ACME/issues/${ISSUE_KEY}`);
-    });
+    await act(async () => { navigateTo(`/ACME/issues/${ISSUE_KEY}`); });
     await settleUi(3);
-
     liveState.connected = true;
-    await act(async () => {
-      root.render(
-        <Providers client={client} initialEntry="/ACME/issues/ACME-1">
-          <NavController />
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Providers>,
-      );
-    });
+    await act(async () => { root.render(renderIssueRoutes()); });
     await settleUi(6);
 
-    const taskLiveRunsCalls = requests.filter(
-      (r) => r.includes(`/issues/${ISSUE_KEY}/live-runs`) || r.includes(`/issues/${ISSUE_UUID}/live-runs`),
-    );
-    const agentDetailCalls = requests.filter((r) => /^GET \/api\/agents\/[^/]+/.test(r));
-    const embedCalls = requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`));
-    const abortedEmbedCalls = abortedRequests.filter((r) => r.includes("/plugin-chat-embeds"));
-
-    expect(taskLiveRunsCalls).toEqual([]);
-    expect(agentDetailCalls).toEqual([]);
-    expect(embedCalls).toHaveLength(1);
-    expect(abortedEmbedCalls).toEqual([]);
+    expect(requests.filter((r) => r.includes(`/issues/${ISSUE_KEY}/live-runs`) || r.includes(`/issues/${ISSUE_UUID}/live-runs`))).toEqual([]);
+    expect(requests.filter((r) => /^GET \/api\/agents\/[^/]+/.test(r))).toEqual([]);
+    expect(requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`))).toHaveLength(1);
+    expect(abortedRequests.filter((r) => r.includes("/plugin-chat-embeds"))).toEqual([]);
   });
 
   it("fires 0 createdFromIssueId requests on /chats, shares 1 un-aborted mention-pool index fetch across thread switches, and reveals preloaded chats on frame 0 with 0 skeleton flash", async () => {
     const secondAgent: Agent = { ...AGENT, id: "agent-2", name: "Advisor", urlKey: "advisor" };
     const firstChat: Issue = {
-      ...BASE_ISSUE,
-      id: "aaaa1111-1111-4111-8111-111111111111",
-      identifier: "ACME-101",
-      conversationAgentId: AGENT.id,
-      conversationUserId: "user-1",
-      assigneeAgentId: AGENT.id,
+      ...BASE_ISSUE, id: "aaaa1111-1111-4111-8111-111111111111", identifier: "ACME-101",
+      conversationAgentId: AGENT.id, conversationUserId: "user-1", assigneeAgentId: AGENT.id,
     };
     const secondChat: Issue = {
-      ...BASE_ISSUE,
-      id: "bbbb2222-2222-4222-8222-222222222222",
-      identifier: "ACME-102",
-      title: "Chat with Advisor",
-      conversationAgentId: secondAgent.id,
-      conversationUserId: "user-1",
-      assigneeAgentId: secondAgent.id,
+      ...BASE_ISSUE, id: "bbbb2222-2222-4222-8222-222222222222", identifier: "ACME-102", title: "Chat with Advisor",
+      conversationAgentId: secondAgent.id, conversationUserId: "user-1", assigneeAgentId: secondAgent.id,
     };
     const olderRunId = "44444444-4444-4444-8444-444444444444";
     const latestRunId = "55555555-5555-4555-8555-555555555555";
-    liveState.issuesByRef.set(firstChat.id, firstChat);
-    liveState.issuesByRef.set(firstChat.identifier!, firstChat);
-    liveState.issuesByRef.set(secondChat.id, secondChat);
-    liveState.issuesByRef.set(secondChat.identifier!, secondChat);
-
+    for (const chat of [firstChat, secondChat]) {
+      liveState.issuesByRef.set(chat.id, chat);
+      liveState.issuesByRef.set(chat.identifier!, chat);
+    }
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT, secondAgent]);
+    seedEmptyBootstrap(firstChat.id, firstChat);
 
-    seedIssueChatBootstrap(
-      client,
-      {
-        ref: firstChat.id,
-        issue: firstChat,
-        recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
-        commentInputFacts: [],
-        recentActivity: [],
-        recentRuns: [],
-        interactions: [],
-        attachments: [],
-        liveRuns: [],
-        activeRun: null,
-      },
-      { companyId: COMPANY_ID, requestedAt: Date.now() },
-    );
-
-    seedIssueChatBootstrap(
-      client,
-      {
-        ref: secondChat.id,
-        issue: secondChat,
-        recentComments: {
-          comments: [
-            {
-              id: "c1111111-1111-4111-8111-111111111111",
-              companyId: COMPANY_ID,
-              issueId: secondChat.id,
-              authorAgentId: secondAgent.id,
-              authorUserId: null,
-              authorType: "agent",
-              origin: "comment",
-              body: "Earlier preloaded reply",
-              createdByRunId: olderRunId,
-              createdAt: new Date("2026-08-01T10:01:00.000Z"),
-              updatedAt: new Date("2026-08-01T10:01:00.000Z"),
-            },
-            {
-              id: "c2222222-2222-4222-8222-222222222222",
-              companyId: COMPANY_ID,
-              issueId: secondChat.id,
-              authorAgentId: secondAgent.id,
-              authorUserId: null,
-              authorType: "agent",
-              origin: "comment",
-              body: "Instant preloaded reply",
-              createdByRunId: latestRunId,
-              createdAt: new Date("2026-08-01T10:02:00.000Z"),
-              updatedAt: new Date("2026-08-01T10:02:00.000Z"),
-            },
-          ] as never,
-          hasMore: false,
-          oldestCommentId: "c1111111-1111-4111-8111-111111111111",
-          latestCommentId: "c2222222-2222-4222-8222-222222222222",
-        },
-        commentInputFacts: [],
-        recentActivity: [],
-        recentRuns: [
-          {
-            runId: latestRunId,
-            status: "succeeded",
-            agentId: secondAgent.id,
-            adapterType: "claude_local",
-            runtimeMode: "legacy",
-            createdAt: "2026-08-01T10:01:30.000Z",
-            startedAt: "2026-08-01T10:01:31.000Z",
-            finishedAt: "2026-08-01T10:02:00.000Z",
-            hasStoredOutput: false,
-            logBytes: 0,
-          },
+    const makeReply = (id: string, body: string, runId: string, createdAt: string) => ({
+      id, companyId: COMPANY_ID, issueId: secondChat.id, authorAgentId: secondAgent.id, authorUserId: null,
+      authorType: "agent", origin: "comment", body, createdByRunId: runId,
+      createdAt: new Date(createdAt), updatedAt: new Date(createdAt),
+    });
+    seedEmptyBootstrap(secondChat.id, secondChat, Date.now(), {
+      recentComments: {
+        comments: [
+          makeReply("c1111111-1111-4111-8111-111111111111", "Earlier preloaded reply", olderRunId, "2026-08-01T10:01:00.000Z"),
+          makeReply("c2222222-2222-4222-8222-222222222222", "Instant preloaded reply", latestRunId, "2026-08-01T10:02:00.000Z"),
         ] as never,
-        interactions: [],
-        attachments: [],
-        liveRuns: [],
-        activeRun: null,
+        hasMore: false,
+        oldestCommentId: "c1111111-1111-4111-8111-111111111111",
+        latestCommentId: "c2222222-2222-4222-8222-222222222222",
       },
-      { companyId: COMPANY_ID, requestedAt: Date.now() },
-    );
+      recentRuns: [
+        {
+          runId: latestRunId, status: "succeeded", agentId: secondAgent.id, adapterType: "claude_local", runtimeMode: "legacy",
+          createdAt: "2026-08-01T10:01:30.000Z", startedAt: "2026-08-01T10:01:31.000Z", finishedAt: "2026-08-01T10:02:00.000Z",
+          hasStoredOutput: false, logBytes: 0,
+        },
+      ] as never,
+    });
 
-    // Keep firstChat fast so mentionPool starts on firstChat, then turn on slowCoordinatorOverlays right before switching to secondChat!
     liveState.slowMentionPoolResolve = () => {};
     requests.length = 0;
     abortedRequests.length = 0;
@@ -977,70 +863,29 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         <Providers client={client} initialEntry={{ pathname: "/ACME/chats/builder", key: "nav-1" } as never}>
           <ChatNavController />
           <Routes>
-            <Route
-              path="/:companyPrefix/chats/builder"
-              element={
-                <TaskDetailSurface
-                  key="builder:user-1"
-                  conversation={{
-                    agent: AGENT,
-                    issue: firstChat,
-                    ensureIssue: async () => firstChat,
-                  }}
-                />
-              }
-            />
-            <Route
-              path="/:companyPrefix/chats/advisor"
-              element={
-                <TaskDetailSurface
-                  key="advisor:user-1"
-                  conversation={{
-                    agent: secondAgent,
-                    issue: secondChat,
-                    ensureIssue: async () => secondChat,
-                  }}
-                />
-              }
-            />
+            <Route path="/:companyPrefix/chats/builder" element={<TaskDetailSurface key="builder:user-1" conversation={{ agent: AGENT, issue: firstChat, ensureIssue: async () => firstChat }} />} />
+            <Route path="/:companyPrefix/chats/advisor" element={<TaskDetailSurface key="advisor:user-1" conversation={{ agent: secondAgent, issue: secondChat, ensureIssue: async () => secondChat }} />} />
           </Routes>
         </Providers>,
       );
     });
     await settleUi(22);
 
-    // Mention pool should now be in flight on first chat when we switch to second chat
-    const mentionPoolCallsBeforeSwitch = requests.filter(
-      (r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"),
-    );
-    expect(mentionPoolCallsBeforeSwitch).toHaveLength(1);
+    const isMentionPoolCall = (r: string) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100");
+    expect(requests.filter(isMentionPoolCall)).toHaveLength(1);
     liveState.slowCoordinatorOverlays = true;
 
-    // Synchronously switch to secondChat with non-default router location key (SPA navigation)
-    act(() => {
-      navigateChat("/ACME/chats/advisor");
-    });
-
-    // Frame 0 assertion: 0 skeleton flash while coordinator overlays and older comment-window runs load!
+    act(() => { navigateChat("/ACME/chats/advisor"); });
     expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
     expect(container.textContent).toContain("Instant preloaded reply");
 
-    // Release slow mention pool fetch and settle second chat
     liveState.slowMentionPoolResolve?.();
     liveState.slowMentionPoolResolve = null;
     await settleUi(6);
 
-    const createdFromCalls = requests.filter((r) => r.includes("createdFromIssueId="));
-    const mentionPoolCalls = requests.filter(
-      (r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"),
-    );
-    const abortedMentionPoolCalls = abortedRequests.filter(
-      (r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"),
-    );
-
-    expect(createdFromCalls).toEqual([]);
-    expect(mentionPoolCalls).toHaveLength(1);
-    expect(abortedMentionPoolCalls).toEqual([]);
+    expect(requests.filter((r) => r.includes("createdFromIssueId="))).toEqual([]);
+    expect(requests.filter(isMentionPoolCall)).toHaveLength(1);
+    expect(abortedRequests.filter(isMentionPoolCall)).toEqual([]);
   });
 });

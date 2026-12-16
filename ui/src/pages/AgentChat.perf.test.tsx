@@ -772,6 +772,42 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(mocks.markRead).not.toHaveBeenCalled();
   });
 
+  it("marks a short unread conversation read as soon as its [inert] reveal wrapper becomes visible without requiring a scroll event", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider
+            issueId={CHAT_ID}
+            companyId={COMPANY_ID}
+            userId={USER_ID}
+            isUnreadForMe={true}
+          >
+            <div data-testid="concealed-shell" inert>
+              <div className="task-chat-scroll-viewport">
+                <ChatBubble id={MSG_1} createdAt="2026-10-30T12:01:00.000Z" />
+              </div>
+            </div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    // While inert, initial frame check skips marking read
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).not.toHaveBeenCalled();
+
+    // Removing inert (short conversation fits viewport, so no scroll event fires) schedules read check automatically
+    const shell = container.querySelector('[data-testid="concealed-shell"]')!;
+    await act(async () => {
+      shell.removeAttribute("inert");
+      await Promise.resolve();
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+
+    expect(mocks.markRead).toHaveBeenCalledTimes(1);
+    expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_1);
+  });
+
   it("coalesces staggered observer/scroll callbacks across microtasks within the same animation frame into 1 POST /issues/:id/read", async () => {
     let secondVisible = false;
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {

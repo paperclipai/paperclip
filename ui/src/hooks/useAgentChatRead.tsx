@@ -10,6 +10,7 @@ type ChatReadController = {
   seen: (message: Seen) => void;
   scheduleFrameCheck: (check: () => void) => () => void;
   observeIntersection: (viewport: Element | null, element: Element, check: () => void) => () => void;
+  observeInertReveal: (inertElement: Element, check: () => void) => () => void;
 };
 const READ_RETRY_DELAYS = [500, 1_500];
 const ChatReadContext = createContext<ChatReadController | null>(null);
@@ -58,6 +59,7 @@ export function AgentChatReadProvider({
       settleFrameId: null as number | null,
       frameChecks: new Set<() => void>(),
       observers: new WeakMap<Element, { observer: IntersectionObserver; targets: Map<Element, () => void> }>(),
+      inertObservers: new Map<Element, { observer: MutationObserver; checks: Set<() => void> }>(),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [issueId, companyId, userId],
@@ -149,6 +151,11 @@ export function AgentChatReadProvider({
       if (scope.flushFrameId !== null) { cancelAnimationFrame(scope.flushFrameId); scope.flushFrameId = null; }
       if (scope.settleFrameId !== null) { cancelAnimationFrame(scope.settleFrameId); scope.settleFrameId = null; }
       scope.frameChecks.clear();
+      for (const entry of scope.inertObservers.values()) {
+        entry.observer.disconnect();
+        entry.checks.clear();
+      }
+      scope.inertObservers.clear();
     };
   }, [scope, scheduleFlush]);
   useEffect(() => {
@@ -227,9 +234,38 @@ export function AgentChatReadProvider({
       }
     };
   }, [scope]);
+  const observeInertReveal = useCallback((inertElement: Element, check: () => void) => {
+    if (typeof MutationObserver === "undefined") return () => {};
+    let entry = scope.inertObservers.get(inertElement);
+    if (!entry) {
+      const checks = new Set<() => void>();
+      const observer = new MutationObserver(() => {
+        if (inertElement.hasAttribute("inert")) return;
+        const current = scope.inertObservers.get(inertElement);
+        if (!current) return;
+        current.observer.disconnect();
+        scope.inertObservers.delete(inertElement);
+        for (const fn of current.checks) scheduleFrameCheck(fn);
+        current.checks.clear();
+      });
+      observer.observe(inertElement, { attributes: true, attributeFilter: ["inert"] });
+      entry = { observer, checks };
+      scope.inertObservers.set(inertElement, entry);
+    }
+    entry.checks.add(check);
+    return () => {
+      const current = scope.inertObservers.get(inertElement);
+      if (!current) return;
+      current.checks.delete(check);
+      if (current.checks.size === 0) {
+        current.observer.disconnect();
+        scope.inertObservers.delete(inertElement);
+      }
+    };
+  }, [scope, scheduleFrameCheck]);
   const controller = useMemo<ChatReadController | null>(
-    () => (issueId ? { seen, scheduleFrameCheck, observeIntersection } : null),
-    [issueId, seen, scheduleFrameCheck, observeIntersection],
+    () => (issueId ? { seen, scheduleFrameCheck, observeIntersection, observeInertReveal } : null),
+    [issueId, seen, scheduleFrameCheck, observeIntersection, observeInertReveal],
   );
   return <ChatReadContext.Provider value={controller}>
     {error && <p role="alert" className="text-sm text-destructive">Couldn’t mark this chat read.</p>}
@@ -246,9 +282,19 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     const at = new Date(createdAt).getTime();
     if (!Number.isFinite(at)) return;
     const viewport = element.closest<HTMLElement>(".task-chat-scroll-viewport");
+    let unobserveInert: (() => void) | null = null;
     const check = () => {
       if (document.visibilityState !== "visible" || !document.hasFocus() || !viewport) return;
-      if (viewport.closest("[inert]")) return;
+      const inertAncestor = viewport.closest("[inert]");
+      if (inertAncestor) {
+        unobserveInert?.();
+        unobserveInert = controller.observeInertReveal(inertAncestor, check);
+        return;
+      }
+      if (unobserveInert) {
+        unobserveInert();
+        unobserveInert = null;
+      }
       if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) return;
       const message = element.getBoundingClientRect(), bounds = viewport.getBoundingClientRect();
       if (message.height > 0 && message.bottom <= bounds.bottom + 1 && message.bottom > bounds.top) controller.seen({ id, at });
@@ -259,7 +305,7 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     window.addEventListener("focus", check);
     const cancelFrame = controller.scheduleFrameCheck(check);
     return () => {
-      cancelFrame(); unobserve();
+      cancelFrame(); unobserve(); unobserveInert?.();
       viewport?.removeEventListener("scroll", check);
       document.removeEventListener("visibilitychange", check); window.removeEventListener("focus", check);
     };

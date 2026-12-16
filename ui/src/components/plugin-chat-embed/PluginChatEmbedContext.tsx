@@ -247,9 +247,15 @@ export function PluginChatEmbedProvider({
   // Fallback poll while runs are active and the live stream is unhealthy so cards
   // still appear during a WebSocket outage.
   const needsDisconnectedFallbackPoll = slotsReady && activeRunIds.length > 0 && (!connected || !stream.healthy);
+  const coveredHealthyRunIdsRef = useRef<Set<string>>(new Set());
   const { data: embeds = [] } = useQuery({
     queryKey: embedsQueryKey,
-    queryFn: ({ signal }) => pluginChatEmbedsApi.list(issueId!, { signal }),
+    queryFn: ({ signal }) => {
+      if (connected && streamEnabled && stream.healthy) {
+        for (const id of activeRunIds) coveredHealthyRunIdsRef.current.add(id);
+      }
+      return pluginChatEmbedsApi.list(issueId!, { signal });
+    },
     enabled: slotsReady,
     staleTime: 15_000,
     refetchInterval: needsDisconnectedFallbackPoll ? 5_000 : false,
@@ -260,7 +266,7 @@ export function PluginChatEmbedProvider({
 
   // Recover missed embeds on stream reconnection (even if runs finished during an
   // outage) and whenever a previously running run completes, without self-invalidating
-  // an in-flight or freshly fetched initial mount read when the socket first settles.
+  // an idle initial mount read while still covering the active-run pre-subscription gap.
   const prevConnectedRef = useRef<boolean | null>(null);
   const wasEverConnectedRef = useRef(false);
   const prevStreamHealthyRef = useRef<boolean | null>(null);
@@ -268,6 +274,7 @@ export function PluginChatEmbedProvider({
   const prevStreamEpochRef = useRef<number | null>(null);
   const prevActiveRunIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    coveredHealthyRunIdsRef.current = new Set();
     prevConnectedRef.current = null;
     wasEverConnectedRef.current = false;
     prevStreamHealthyRef.current = null;
@@ -290,16 +297,25 @@ export function PluginChatEmbedProvider({
     for (const id of prevActive) {
       if (!currentActive.has(id)) {
         anyRunCompleted = true;
-        break;
+        coveredHealthyRunIdsRef.current.delete(id);
       }
+    }
+    if (!connected || (streamEnabled && !stream.healthy)) {
+      coveredHealthyRunIdsRef.current.clear();
     }
     const genuineOutageReconnect =
       (hadConnectedBefore && prevConnected === false && connected)
       || (streamEnabled && hadStreamHealthyBefore && prevHealthy === false && stream.healthy)
       || (streamEnabled && prevEpoch !== null && prevEpoch !== stream.epoch && stream.healthy);
-    const initialSettlement =
-      (!hadConnectedBefore && prevConnected === false && connected)
-      || (streamEnabled && !hadStreamHealthyBefore && stream.healthy);
+    if (genuineOutageReconnect) {
+      coveredHealthyRunIdsRef.current.clear();
+    }
+    const activeStreamUncovered =
+      streamEnabled
+      && stream.healthy
+      && activeRunIds.some((id) => !coveredHealthyRunIdsRef.current.has(id));
+    const initialIdleSocketSettled =
+      !streamEnabled && !hadConnectedBefore && prevConnected === false && connected;
 
     prevConnectedRef.current = connected;
     if (connected) wasEverConnectedRef.current = true;
@@ -310,11 +326,12 @@ export function PluginChatEmbedProvider({
     } else {
       prevStreamHealthyRef.current = null;
       prevStreamEpochRef.current = null;
+      wasEverStreamHealthyRef.current = false;
     }
     prevActiveRunIdsRef.current = currentActive;
 
-    if (!genuineOutageReconnect && !anyRunCompleted) {
-      if (!initialSettlement) return;
+    if (!genuineOutageReconnect && !anyRunCompleted && !activeStreamUncovered) {
+      if (!initialIdleSocketSettled) return;
       const embedsState = queryClient.getQueryState(embedsQueryKey);
       const initialFetchFreshOrInFlight =
         embedsState?.fetchStatus === "fetching"
@@ -348,19 +365,23 @@ export function PluginChatEmbedProvider({
     queryFn: () => agentsApi.list(companyId!),
     enabled: false,
   });
+  const rosterData = queryViewKind(rosterQuery) !== "error" ? rosterQuery.data : undefined;
   const rosterAgentsById = useMemo(() => {
     const map = new Map<string, Agent>();
-    if (!companyId || queryViewKind(rosterQuery) === "error" || !Array.isArray(rosterQuery.data)) return map;
-    for (const agent of rosterQuery.data) {
+    if (!companyId || !Array.isArray(rosterData)) return map;
+    for (const agent of rosterData) {
       if (agent.companyId === companyId) map.set(agent.id, agent);
     }
     return map;
-  }, [companyId, rosterQuery]);
+  }, [companyId, rosterData]);
   const rosterInFlight = rosterQuery.fetchStatus === "fetching";
   const agentQueries = useQueries({
     queries: uniqueAgentIds.map((agentId) => {
       const detailKey = [...queryKeys.agents.detail(agentId), companyId] as const;
-      const hasCachedDetail = queryClient.getQueryData<Agent>(detailKey) !== undefined;
+      const detailState = queryClient.getQueryState<Agent>(detailKey);
+      const hasUsableCachedDetail = Boolean(
+        detailState && detailState.data !== undefined && !detailState.isInvalidated,
+      );
       return {
         queryKey: detailKey,
         queryFn: () => agentsApi.get(agentId, companyId!),
@@ -369,7 +390,7 @@ export function PluginChatEmbedProvider({
           && companyId
           && agentId
           && !rosterAgentsById.has(agentId)
-          && (hasCachedDetail || !rosterInFlight),
+          && (hasUsableCachedDetail || !rosterInFlight),
         ),
         staleTime: 60_000,
       };
@@ -381,11 +402,18 @@ export function PluginChatEmbedProvider({
     for (let index = 0; index < uniqueAgentIds.length; index += 1) {
       const agentId = uniqueAgentIds[index]!;
       const query = agentQueries[index];
+      const detailKey = [...queryKeys.agents.detail(agentId), companyId] as const;
+      const detailState = queryClient.getQueryState<Agent>(detailKey);
       const detailAgent =
         query && queryViewKind(query) !== "error" && query.data?.companyId === companyId
           ? query.data
           : undefined;
-      const resolvedAgent = detailAgent ?? rosterAgentsById.get(agentId);
+      const rosterAgent = rosterAgentsById.get(agentId);
+      const preferDetail = Boolean(
+        detailAgent
+        && (!rosterAgent || (!detailState?.isInvalidated && (query?.dataUpdatedAt ?? 0) > rosterQuery.dataUpdatedAt)),
+      );
+      const resolvedAgent = preferDetail ? detailAgent : (rosterAgent ?? detailAgent);
       if (!resolvedAgent) {
         agentEnvEntries.push(`${agentId}\t?`);
       } else if (resolvedAgent.defaultEnvironmentId == null) {
