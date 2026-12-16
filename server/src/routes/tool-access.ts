@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
@@ -999,32 +999,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     return publicApp;
   }
 
-  function computeWeakJsonEtag(serializedJson: string): string {
-    return `W/"${createHash("sha256").update(serializedJson).digest("base64url")}"`;
-  }
-
-  function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
-    if (!header) return false;
-    const target = etag.replace(/^W\//i, "");
-    return header.split(",").some((candidate) => {
-      const trimmed = candidate.trim();
-      return trimmed === "*" || trimmed.replace(/^W\//i, "") === target;
-    });
-  }
-
-  function sendCachedJson(req: Request, res: Response, payload: unknown, cacheControl: string): void {
-    const serialized = JSON.stringify(payload);
-    const etag = computeWeakJsonEtag(serialized);
-    res.setHeader("Cache-Control", cacheControl);
-    res.setHeader("ETag", etag);
-    if (matchesIfNoneMatch(req.header("if-none-match"), etag)) {
-      res.status(304).end();
-      return;
-    }
-    res.type("application/json").send(serialized);
-  }
-
-  router.get("/companies/:companyId/tools/gallery", managementGuard("connections:read", "GET /companies/:companyId/tools/gallery", { personal: true }), async (req, res) => {
+  router.get("/companies/:companyId/tools/gallery", privateJsonEtag({ cacheControl: "private, no-cache", weak: true }), managementGuard("connections:read", "GET /companies/:companyId/tools/gallery", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -1064,7 +1039,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const vercelConnect = vercelConnectIntegrationStatus();
     const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
     const cloudHosted = paperclipGoogleSignInAvailable();
-    sendCachedJson(req, res, {
+    res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
       ...(mcpOAuthRelay ? { mcpOAuthCallbackUrl: mcpOAuthRelay.callbackUrl } : {}),
       // Full definitions of plugin-provided connectors. Like the built-in
@@ -1091,7 +1066,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       ), ...pluginCatalog.definitions.map((app) =>
         omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
       ), ...aiRouterCatalog.map(omitGalleryServerOnlyFields)],
-    }, "private, no-cache");
+    });
   });
 
   router.get("/companies/:companyId/tools/apps/:galleryKey/preflight", managementGuard("connections:read", "GET /companies/:companyId/tools/apps/:galleryKey/preflight", { personal: true }), async (req, res) => {
@@ -3046,7 +3021,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   // Provider tool icons for the task chat's tool rows. Same gate and
   // visibility as the connection list: only icons of connections this viewer
   // can see.
-  router.get("/companies/:companyId/tool-icons", managementGuard("connections:read", "GET /companies/:companyId/tool-icons", { personal: true }), async (req, res) => {
+  router.get("/companies/:companyId/tool-icons", privateJsonEtag({ cacheControl: "private, max-age=300", weak: true }), managementGuard("connections:read", "GET /companies/:companyId/tool-icons", { personal: true }), async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -3065,7 +3040,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const icons = visibleIds.length > 0
       ? await listCompanyProviderToolIcons(db, companyId, visibleIds)
       : [];
-    sendCachedJson(req, res, { icons }, "private, max-age=300");
+    res.json({ icons });
   });
 
   router.get("/tool-connections/:connectionId/activity", managementGuard("connections:audit", "GET /tool-connections/:connectionId/activity", { personal: true }), async (req, res) => {

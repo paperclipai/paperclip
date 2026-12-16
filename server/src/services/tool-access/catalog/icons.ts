@@ -25,7 +25,72 @@ type DbIconCache = {
   totalBytes: number;
 };
 
-const iconCacheByDb = new WeakMap<Db, DbIconCache>();
+export interface ProviderToolIconsCacheLimits {
+  ttlMs?: number;
+  maxEntries?: number;
+  maxBytes?: number;
+  maxEntryBytes?: number;
+}
+
+export function createProviderToolIconsCache(limits: ProviderToolIconsCacheLimits = {}) {
+  const ttlMs = limits.ttlMs ?? ICON_CACHE_TTL_MS;
+  const maxEntries = limits.maxEntries ?? MAX_ICON_CACHE_ENTRIES;
+  const maxBytes = limits.maxBytes ?? MAX_ICON_CACHE_BYTES;
+  const maxEntryBytes = limits.maxEntryBytes ?? MAX_ICON_CACHE_ENTRY_BYTES;
+  const state: DbIconCache = { entries: new Map(), totalBytes: 0 };
+
+  return {
+    get(key: string, now = Date.now()): ProviderToolIconEntry[] | undefined {
+      const cached = state.entries.get(key);
+      if (!cached) return undefined;
+      if (cached.expiresAt > now) {
+        // Refresh insertion order for LRU eviction.
+        state.entries.delete(key);
+        state.entries.set(key, cached);
+        return cached.entries;
+      }
+      deleteCacheKey(state, key);
+      return undefined;
+    },
+    set(key: string, entries: ProviderToolIconEntry[], now = Date.now()): boolean {
+      pruneExpiredCacheEntries(state, now);
+      const entryBytes = estimateIconEntriesBytes(entries);
+      if (entryBytes > maxEntryBytes) return false;
+      deleteCacheKey(state, key);
+      while (
+        state.entries.size >= maxEntries
+        || (state.entries.size > 0 && state.totalBytes + entryBytes > maxBytes)
+      ) {
+        const oldestKey = state.entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        deleteCacheKey(state, oldestKey);
+      }
+      state.entries.set(key, { expiresAt: now + ttlMs, bytes: entryBytes, entries });
+      state.totalBytes += entryBytes;
+      return true;
+    },
+    clear(companyPrefix?: string): void {
+      if (!companyPrefix) {
+        state.entries.clear();
+        state.totalBytes = 0;
+        return;
+      }
+      for (const key of [...state.entries.keys()]) {
+        if (key.startsWith(companyPrefix)) deleteCacheKey(state, key);
+      }
+    },
+    get size(): number {
+      return state.entries.size;
+    },
+    get totalBytes(): number {
+      return state.totalBytes;
+    },
+  };
+}
+
+type ProviderToolIconsCache = ReturnType<typeof createProviderToolIconsCache>;
+
+const iconCacheByDb = new WeakMap<Db, ProviderToolIconsCache>();
 
 function iconCacheKey(companyId: string, sortedConnectionIds: readonly string[]): string {
   return `${companyId}\0${sortedConnectionIds.join(",")}`;
@@ -45,10 +110,10 @@ function estimateIconEntriesBytes(entries: readonly ProviderToolIconEntry[]): nu
   return bytes;
 }
 
-function getDbIconCache(db: Db): DbIconCache {
+function getDbIconCache(db: Db): ProviderToolIconsCache {
   let cache = iconCacheByDb.get(db);
   if (!cache) {
-    cache = { entries: new Map(), totalBytes: 0 };
+    cache = createProviderToolIconsCache();
     iconCacheByDb.set(db, cache);
   }
   return cache;
@@ -73,15 +138,7 @@ function pruneExpiredCacheEntries(cache: DbIconCache, now: number): void {
 export function clearCompanyProviderToolIconsCache(db: Db, companyId?: string): void {
   const cache = iconCacheByDb.get(db);
   if (!cache) return;
-  if (!companyId) {
-    cache.entries.clear();
-    cache.totalBytes = 0;
-    return;
-  }
-  const prefix = `${companyId}\0`;
-  for (const key of [...cache.entries.keys()]) {
-    if (key.startsWith(prefix)) deleteCacheKey(cache, key);
-  }
+  cache.clear(companyId ? `${companyId}\0` : undefined);
 }
 
 /**
@@ -95,17 +152,8 @@ export async function listCompanyProviderToolIcons(db: Db, companyId: string, co
   const sortedIds = [...new Set(connectionIds)].sort();
   const cache = getDbIconCache(db);
   const key = iconCacheKey(companyId, sortedIds);
-  const now = Date.now();
-  const cached = cache.entries.get(key);
-  if (cached) {
-    if (cached.expiresAt > now) {
-      // Refresh insertion order for LRU eviction.
-      cache.entries.delete(key);
-      cache.entries.set(key, cached);
-      return cached.entries;
-    }
-    deleteCacheKey(cache, key);
-  }
+  const cached = cache.get(key);
+  if (cached) return cached;
   const rows = await db.select({
     toolName: toolCatalogEntries.toolName,
     icons: toolCatalogEntries.icons,
@@ -138,21 +186,6 @@ export async function listCompanyProviderToolIcons(db: Db, companyId: string, co
     const gatewayToolName = `${namespace}:${slugSegment(row.toolName, "tool")}`;
     return [{ gatewayToolName, nativeToolName: assignedToolName(gatewayToolName), icons }];
   });
-  const storedAt = Date.now();
-  pruneExpiredCacheEntries(cache, storedAt);
-  const entryBytes = estimateIconEntriesBytes(entries);
-  if (entryBytes <= MAX_ICON_CACHE_ENTRY_BYTES) {
-    deleteCacheKey(cache, key);
-    while (
-      cache.entries.size >= MAX_ICON_CACHE_ENTRIES
-      || (cache.entries.size > 0 && cache.totalBytes + entryBytes > MAX_ICON_CACHE_BYTES)
-    ) {
-      const oldestKey = cache.entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      deleteCacheKey(cache, oldestKey);
-    }
-    cache.entries.set(key, { expiresAt: storedAt + ICON_CACHE_TTL_MS, bytes: entryBytes, entries });
-    cache.totalBytes += entryBytes;
-  }
+  cache.set(key, entries);
   return entries;
 }
