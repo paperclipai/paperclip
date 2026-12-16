@@ -139,6 +139,7 @@ import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenial
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
 import { HoneycombRunLink } from "../components/HoneycombRunLink";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
   runRequestedProviderTrace,
@@ -3382,6 +3383,14 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
   });
   const paperclipDeveloperMode =
     experimentalSettings?.enablePaperclipDeveloperMode === true;
+  const runToolbarSlotsResult = usePluginSlots({
+    slotTypes: ["toolbarButton"],
+    entityType: "run",
+    companyId: run.companyId,
+    enabled: Boolean(run.companyId),
+  });
+  const runToolbarSlots = runToolbarSlotsResult?.slots ?? [];
+  const hasPluginRunToolbar = !runToolbarSlotsResult?.errorMessage && runToolbarSlots.length > 0;
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
@@ -3633,10 +3642,27 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, 
                 <Eye className="h-3.5 w-3.5 mr-1" />
                 Inspect run
               </Button>
-              <HoneycombRunLink
-                runId={run.id}
-                enabled={paperclipDeveloperMode && canUseProviderTrace}
-              />
+              {hasPluginRunToolbar ? (
+                paperclipDeveloperMode && canUseProviderTrace
+                  ? runToolbarSlots.map((slot) => (
+                    <PluginSlotMount
+                      key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                      slot={slot}
+                      context={{
+                        companyId: run.companyId,
+                        entityType: "run",
+                        entityId: run.id,
+                      }}
+                      fallback={null}
+                    />
+                  ))
+                  : null
+              ) : (
+                <HoneycombRunLink
+                  runId={run.id}
+                  enabled={paperclipDeveloperMode && canUseProviderTrace}
+                />
+              )}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"
