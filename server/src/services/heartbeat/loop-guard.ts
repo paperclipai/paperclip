@@ -20,10 +20,12 @@ export interface LoopGuardDetection {
   errorCode: string | null;
 }
 
+const LOOP_GUARD_ERROR_CODE_RE = /^[A-Za-z0-9_.:/@+-]{1,64}$/;
+
 function normalizeErrorCode(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  return trimmed.length > 0 && LOOP_GUARD_ERROR_CODE_RE.test(trimmed) ? trimmed : null;
 }
 
 export function fingerprintHeartbeatRunForLoopGuard(run: LoopGuardRunOutcome): string {
