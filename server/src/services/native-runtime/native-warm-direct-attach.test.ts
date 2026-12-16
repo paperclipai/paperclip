@@ -19,6 +19,7 @@ import {
   computeWarmPluginCredentialKey,
   createTransferableAssignedMcpHandle,
   executePaperclipNativeSession,
+  explainFastPathWarmSessionAttach,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
 
@@ -181,10 +182,21 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     });
   }
 
-  it("fails closed when refreshTools or toolRefreshOnResume is requested", () => {
+  it("fails closed on explicit refreshTools or assignment mismatch, while admitting harnesses with toolRefreshOnResume capability", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[0]);
     expect(canFastPathWarmSessionAttach({ ...fixture.input, refreshTools: true })).toBe(false);
-    expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(false);
+    expect(explainFastPathWarmSessionAttach({ ...fixture.input, refreshTools: true })).toBe("refresh_tools");
+    // `toolRefreshOnResume` is a harness capability flag (true for Codex/Claude), not a per-run refresh request.
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(true);
+    expect(explainFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBeNull();
+    // Any actual MCP/assignment change still fails closed on assigned_mcp_key_mismatch.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        toolRefreshOnResume: true,
+        currentAssignedMcpKey: "different-assignment-key",
+      }),
+    ).toBe("assigned_mcp_key_mismatch");
   });
 
   it("allows per-run MCP token rotation via rebind while failing closed when gateway URL, workMode, pinnedMcpDigest, or skills change", () => {
@@ -638,6 +650,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       useRunnerd: true,
       runnerIngressAuthorized: true,
       managedGitHub: true,
+      toolRefreshOnResume: true,
       managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
       managedAiCredentialIdentity: "grant-google:user-1:gen-1",
     };
@@ -851,6 +864,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       useRunnerd: true,
       runnerIngressAuthorized: true,
       managedGitHub: true,
+      toolRefreshOnResume: true,
       managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
       managedAiCredentialIdentity: "grant-google:user-1:gen-1",
     };

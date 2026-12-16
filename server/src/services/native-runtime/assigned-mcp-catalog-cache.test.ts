@@ -1,6 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ToolGatewayHttpError, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
-import { createAssignedMcpTools, invalidateAssignedMcpToolsCache } from "./assigned-mcp-tools.js";
+import {
+  ASSIGNED_CATALOG_RETAIN_TTL_MS,
+  createAssignedMcpTools,
+  invalidateAssignedMcpToolsCache,
+} from "./assigned-mcp-tools.js";
 
 function descriptor(name: string): ToolGatewayDescriptor {
   return {
@@ -187,5 +191,85 @@ describe("assigned-MCP digest-indexed catalog cache", () => {
     expect(run5.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
     run5.close();
     run2.close();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("aligns digest-index expiry to post-close retention so long turns (>60s) still hit on Turn 2, and fences rebindForRun on invalidation", async () => {
+    vi.useFakeTimers();
+    const company = `company-long-turn-${Date.now()}`;
+    const issue = "issue-long-turn";
+    const digest = "sha256:long-turn-digest";
+    const f = fixture([descriptor("github:list_issues")]);
+    const validateNamedGatewayToken = vi.fn(async () => true);
+    const gateway = { ...f.gateway, validateNamedGatewayToken } as unknown as ToolGatewayService;
+
+    // Turn 1 starts at t=0 and runs longer than ASSIGNED_CATALOG_RETAIN_TTL_MS (70s).
+    const turn1 = await createAssignedMcpTools({
+      ...f,
+      gateway,
+      companyId: company,
+      agentId: "agent-1",
+      issueId: issue,
+      bearerToken: "tok-1",
+      expectedAssignmentDigest: digest,
+    });
+    expect(turn1.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+
+    // Rebind on a live warm session succeeds with cacheHit: true while generation is unchanged.
+    const reboundOk = await turn1.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-rebind-1",
+      expectedAssignmentDigest: digest,
+    });
+    expect(reboundOk).not.toBeNull();
+    expect(reboundOk?.cacheMeta).toEqual({ cacheHit: true });
+
+    // Advance 70s (> 60s retain TTL) while Turn 1 is still active, then close Turn 1.
+    vi.advanceTimersByTime(ASSIGNED_CATALOG_RETAIN_TTL_MS + 10_000);
+    turn1.close();
+
+    // Turn 2 arrives 10s after Turn 1 closed — still within the 60s post-close retention window -> HIT!
+    vi.advanceTimersByTime(10_000);
+    const turn2 = await createAssignedMcpTools({
+      ...f,
+      gateway,
+      companyId: company,
+      agentId: "agent-1",
+      issueId: issue,
+      bearerToken: "tok-2",
+      expectedAssignmentDigest: digest,
+    });
+    expect(turn2.cacheMeta).toEqual({ cacheHit: true });
+    expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+
+    // Invalidation occurring *while* validateNamedGatewayToken is in flight must also fail closed (null).
+    let resolveInFlightValidation!: (valid: boolean) => void;
+    validateNamedGatewayToken.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => {
+        resolveInFlightValidation = resolve;
+      }),
+    );
+    const inFlightRebind = turn2.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-rebind-in-flight",
+      expectedAssignmentDigest: digest,
+    });
+    invalidateAssignedMcpToolsCache({ companyId: company });
+    resolveInFlightValidation(true);
+    expect(await inFlightRebind).toBeNull();
+
+    // Subsequent rebind after invalidation also fails closed before calling validateNamedGatewayToken.
+    const callsBeforePostInvalidation = validateNamedGatewayToken.mock.calls.length;
+    const reboundAfterInvalidation = await turn2.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-rebind-2",
+      expectedAssignmentDigest: digest,
+    });
+    expect(reboundAfterInvalidation).toBeNull();
+    expect(validateNamedGatewayToken).toHaveBeenCalledTimes(callsBeforePostInvalidation);
+    turn2.close();
   });
 });
