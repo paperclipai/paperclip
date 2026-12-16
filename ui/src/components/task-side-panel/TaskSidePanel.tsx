@@ -1052,7 +1052,7 @@ function TaskSidePanelForScope({
             <TaskDocumentEditorEntry intent={editIntent} companyId={issue.companyId} issueId={issue.id}
               documentKey={documentTab.documentKey} surfaces={surfaces}
               reader={<TaskDocumentPanel companyId={issue.companyId} issueId={issue.id} documentKey={documentTab.documentKey}
-                initialDocument={documentByKey.get(documentTab.documentKey)} />} />
+                initialDocument={fullDocumentByKey.get(documentTab.documentKey)} />} />
           ) : activeTab?.payload.kind === "attachment" ? (
             <TaskAttachmentAuthoring key={activeTab.payload.attachmentId} issueId={issue.id}
               companyId={issue.companyId} attachmentId={activeTab.payload.attachmentId}
