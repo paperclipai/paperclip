@@ -9,8 +9,8 @@ import {
   accessService,
   heartbeatService,
   issueService,
-  redactUnauthorizedRecordActivityRows,
 } from "../services/index.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";

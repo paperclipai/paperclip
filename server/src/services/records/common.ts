@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Request } from "express";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import {
   agents,
   companyMemberships,
-  companyRecords,
   recordDatabasePermissions,
   recordDatabases,
   type Db,
@@ -58,7 +57,7 @@ export interface RecordServiceActor {
 
 const RECORD_RUN_ID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function sanitizeAuthorizationActorForRecords(authActor: AuthorizationActor): AuthorizationActor {
+export function sanitizeAuthorizationActorForRecords(authActor: AuthorizationActor): AuthorizationActor {
   if (authActor.type === "agent" && authActor.runId && !RECORD_RUN_ID_UUID_RE.test(authActor.runId)) {
     return { ...authActor, runId: undefined };
   }
@@ -879,148 +878,6 @@ export async function assertDatabasePermission(
     );
   }
   return effective;
-}
-
-function redactRecordActivityDetails(
-  details: Record<string, unknown> | null,
-): Record<string, unknown> {
-  const sourceIssueId =
-    details && typeof details.sourceIssueId === "string"
-      ? details.sourceIssueId
-      : undefined;
-  return sourceIssueId
-    ? { sourceIssueId, redacted: true }
-    : { redacted: true };
-}
-
-/**
- * Redacts restricted record metadata from `entityType === "record"` activity rows
- * whenever the requesting actor lacks `company_scope:read` or `"read"` permission
- * on the record's database. Preserves only `sourceIssueId` and `redacted: true`.
- */
-export async function redactUnauthorizedRecordActivityRows<
-  T extends {
-    entityType: string;
-    entityId: string;
-    details: Record<string, unknown> | null;
-  },
->(
-  db: Db,
-  actor: Request["actor"],
-  companyId: string,
-  rows: T[],
-): Promise<T[]> {
-  const recordRows = rows.filter((row) => row.entityType === "record");
-  if (recordRows.length === 0) return rows;
-
-  const isRestrictedKeyScope =
-    actor.type === "agent" &&
-    Boolean(actor.keyScope) &&
-    actor.keyScope?.kind !== "standard";
-
-  let recordActor: RecordServiceActor | null = null;
-  if (!isRestrictedKeyScope) {
-    const [resolved, scopeDecision] = await Promise.all([
-      resolveRecordServiceActorFromAuthorizationActor(db, actor, companyId),
-      authorizationService(db).decide({
-        actor: sanitizeAuthorizationActorForRecords(actor),
-        action: "company_scope:read",
-        resource: { type: "company", companyId },
-      }),
-    ]);
-    if (scopeDecision.allowed) {
-      recordActor = resolved;
-    }
-  }
-
-  if (!recordActor) {
-    return rows.map((row) =>
-      row.entityType === "record"
-        ? { ...row, details: redactRecordActivityDetails(row.details) }
-        : row,
-    );
-  }
-
-  const dbIdByRow = new Map<T, string>();
-  const missingRecordIds = new Set<string>();
-  for (const row of recordRows) {
-    const rawDbId = row.details?.databaseId;
-    if (typeof rawDbId === "string" && isUuid(rawDbId)) {
-      dbIdByRow.set(row, rawDbId);
-    } else if (isUuid(row.entityId)) {
-      missingRecordIds.add(row.entityId);
-    }
-  }
-
-  if (missingRecordIds.size > 0) {
-    const lookedUp = await db
-      .select({ id: companyRecords.id, databaseId: companyRecords.databaseId })
-      .from(companyRecords)
-      .where(
-        and(
-          eq(companyRecords.companyId, companyId),
-          inArray(companyRecords.id, Array.from(missingRecordIds)),
-        ),
-      );
-    const dbByRecordId = new Map(lookedUp.map((r) => [r.id, r.databaseId]));
-    for (const row of recordRows) {
-      if (!dbIdByRow.has(row)) {
-        const foundDbId = dbByRecordId.get(row.entityId);
-        if (foundDbId) dbIdByRow.set(row, foundDbId);
-      }
-    }
-  }
-
-  const databaseIds = Array.from(new Set(dbIdByRow.values()));
-  const canReadByDbId = new Map<string, boolean>();
-  if (databaseIds.length > 0) {
-    const [dbRows, permRows] = await Promise.all([
-      db
-        .select()
-        .from(recordDatabases)
-        .where(
-          and(
-            eq(recordDatabases.companyId, companyId),
-            inArray(recordDatabases.id, databaseIds),
-          ),
-        ),
-      db
-        .select()
-        .from(recordDatabasePermissions)
-        .where(
-          and(
-            eq(recordDatabasePermissions.companyId, companyId),
-            inArray(recordDatabasePermissions.databaseId, databaseIds),
-          ),
-        ),
-    ]);
-    const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
-    for (const perm of permRows) {
-      const list = permsByDbId.get(perm.databaseId);
-      if (list) list.push(perm);
-      else permsByDbId.set(perm.databaseId, [perm]);
-    }
-    for (const dbRow of dbRows) {
-      const effective = evaluateEffectivePermissions(
-        recordActor,
-        dbRow,
-        permsByDbId.get(dbRow.id) ?? [],
-      );
-      canReadByDbId.set(dbRow.id, effective.read);
-    }
-  }
-
-  let changed = false;
-  const result = rows.map((row) => {
-    if (row.entityType !== "record") return row;
-    const dbId = dbIdByRow.get(row);
-    if (dbId && canReadByDbId.get(dbId) === true) {
-      return row;
-    }
-    changed = true;
-    return { ...row, details: redactRecordActivityDetails(row.details) };
-  });
-  return changed ? result : rows;
 }
 
 export async function getPermissionsForDatabase(

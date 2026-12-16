@@ -38,11 +38,15 @@ export function useRecordActivityItems(
     const recSet = new Set<string>();
     const dbSet = new Set<string>();
     const redactedSet = new Set<string>();
-    // Keep the most recent records if a thread ever touches > MAX_HYDRATED_RECORDS.
-    for (let i = receipts.length - 1; i >= 0; i -= 1) {
-      const r = receipts[i]!;
+    for (const r of receipts) {
       if (r.redacted) {
         redactedSet.add(r.recordId);
+      }
+    }
+    // Keep the most recent non-redacted unique records if a thread ever touches > MAX_HYDRATED_RECORDS.
+    for (let i = receipts.length - 1; i >= 0; i -= 1) {
+      const r = receipts[i]!;
+      if (r.redacted || redactedSet.has(r.recordId)) {
         continue;
       }
       if (recSet.size < MAX_HYDRATED_RECORDS) {
@@ -72,10 +76,12 @@ export function useRecordActivityItems(
       results.forEach((result, idx) => {
         const id = recordIds[idx];
         if (!id) return;
-        if (result.data) {
-          records.set(id, result.data);
-        } else if (result.error && isRedactedError(result.error)) {
+        // Redaction must take precedence over stale cached data if a background
+        // refresh returns 403/404 after access is revoked or the record is removed.
+        if (result.error && isRedactedError(result.error)) {
           redacted.add(id);
+        } else if (result.data) {
+          records.set(id, result.data);
         }
       });
       return { records, redacted };

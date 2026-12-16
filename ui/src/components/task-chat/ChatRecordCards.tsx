@@ -254,7 +254,7 @@ export function CreatedRecordsTableCard({
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
         <span className="font-mono">
           Showing {visibleRows.length} of {totalCreated}
-          {totalCreated > rows.length ? ` (preview of latest ${rows.length})` : ""}
+          {totalCreated > rows.length ? ` · Limited preview (latest ${rows.length})` : ""}
         </span>
         {rows.length > initialVisible ? (
           <Button
@@ -511,7 +511,14 @@ export function BulkMutationSummaryCard({
               showMutationBadge
             />
             <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
-              <ChatRecordDatabaseBreadcrumb database={group.database} />
+              <div className="flex flex-wrap items-center gap-2">
+                <ChatRecordDatabaseBreadcrumb database={group.database} />
+                {group.totalCount > group.rows.length ? (
+                  <span className="font-mono">
+                    · Limited preview (latest {group.rows.length} of {group.totalCount})
+                  </span>
+                ) : null}
+              </div>
               <Link
                 to={group.database.href}
                 className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground hover:underline underline-offset-4"

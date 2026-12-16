@@ -221,6 +221,7 @@ describe("ChatRecordCards", () => {
     });
     expect(tabs[1]?.getAttribute("aria-selected")).toBe("true");
     expect(activePanel()?.textContent).toContain("Hero Banner");
+    expect(activePanel()?.textContent).toContain("Limited preview (latest 1 of 2)");
 
     await act(async () => {
       tabs[1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
@@ -272,6 +273,20 @@ describe("ChatRecordCards", () => {
     expect(el.querySelector('[role="alert"]')).not.toBeNull();
     // Button stays "Restore" when the request fails
     expect(button!.textContent).toContain("Restore");
+  });
+
+  it("labels CreatedRecordsTableCard as a limited preview when totalCreated exceeds hydrated rows", () => {
+    const el = mount(
+      <CreatedRecordsTableCard
+        database={DB}
+        columns={COLUMNS}
+        rows={ROWS}
+        totalCreated={45}
+        initialVisible={3}
+      />,
+    );
+    expect(el.textContent).toContain("Showing 3 of 45");
+    expect(el.textContent).toContain("Limited preview (latest 5)");
   });
 
   it("renders redacted RecordEdgeNoticeCard", () => {

@@ -21,6 +21,7 @@ import {
   projectSkillSources,
   projects,
   recordDatabases,
+  records,
 } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import {
@@ -33,7 +34,7 @@ import { activityService } from "../services/activity.ts";
 import { issueReadSqlCondition } from "../services/authorization.ts";
 import { issueService } from "../services/issues.ts";
 import { documentService } from "../services/documents.ts";
-import { redactUnauthorizedRecordActivityRows } from "../services/records.ts";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.ts";
 import { withSkillActor } from "../services/skill-access.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -83,6 +84,7 @@ describeEmbeddedPostgres("activity service", () => {
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(records);
     await db.delete(recordDatabases);
     await db.delete(companyMemberships);
     await db.delete(agents);
@@ -1474,6 +1476,7 @@ describeEmbeddedPostgres("activity service", () => {
     const openDbId = randomUUID();
     const restrictedRecordId = randomUUID();
     const openRecordId = randomUUID();
+    const fallbackOpenRecordId = randomUUID();
     const memberUserId = `member-${randomUUID()}`;
     const ownerUserId = `owner-${randomUUID()}`;
 
@@ -1518,6 +1521,13 @@ describeEmbeddedPostgres("activity service", () => {
         createdByUserId: ownerUserId,
       },
     ]);
+    await db.insert(records).values({
+      id: fallbackOpenRecordId,
+      companyId,
+      databaseId: openDbId,
+      title: "Fallback Lookup Record",
+      createdByUserId: ownerUserId,
+    });
     await db.insert(activityLog).values([
       {
         companyId,
@@ -1549,10 +1559,22 @@ describeEmbeddedPostgres("activity service", () => {
           recordKey: "launch-thread",
         },
       },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: randomUUID(),
+        action: "record.updated",
+        entityType: "record",
+        entityId: fallbackOpenRecordId,
+        details: {
+          sourceIssueId: issueId,
+          recordKey: "fallback-lookup",
+        },
+      },
     ]);
 
     const rawRows = await activityService(db).forIssue(issueId, 50, companyId);
-    expect(rawRows).toHaveLength(2);
+    expect(rawRows).toHaveLength(3);
 
     // 1. Issue-scoped agent token without standard company_scope:read gets all record rows redacted
     const scopedAgentActor = {
@@ -1587,11 +1609,16 @@ describeEmbeddedPostgres("activity service", () => {
     );
     const restrictedForMember = memberResult.find((r) => r.entityId === restrictedRecordId);
     const openForMember = memberResult.find((r) => r.entityId === openRecordId);
+    const fallbackOpenForMember = memberResult.find((r) => r.entityId === fallbackOpenRecordId);
     expect(restrictedForMember?.details).toEqual({ sourceIssueId: issueId, redacted: true });
     expect(openForMember?.details).toMatchObject({
       sourceIssueId: issueId,
       databasePath: "marketing/deliverables",
       recordKey: "launch-thread",
+    });
+    expect(fallbackOpenForMember?.details).toMatchObject({
+      sourceIssueId: issueId,
+      recordKey: "fallback-lookup",
     });
 
     // 3. Company owner retains full metadata on both restricted and open databases

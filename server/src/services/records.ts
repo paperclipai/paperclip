@@ -46,11 +46,11 @@ import {
   putPermissionsForDatabase,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
-  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   type DbOrTx,
   type RecordServiceActor,
 } from "./records/common.js";
+import { redactUnauthorizedRecordActivityRows } from "./records/activity-redaction.js";
 import {
   createViewForDatabase,
   deleteViewForDatabase,
