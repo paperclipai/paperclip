@@ -1466,6 +1466,9 @@ export async function buildSshSpawnTarget(input: {
     .map(([key, value]) => `${key}=${shellQuote(value)}`);
   const remoteCommandParts = [shellQuote(input.command), ...input.args.map((arg) => shellQuote(arg))].join(" ");
   const pidFile = `"\${TMPDIR:-/tmp}/paperclip-run-${randomUUID()}.pgid"`;
+  const stops: Promise<boolean>[] = [];
+  let stopRan = false;
+  let closed = false;
   // Source the login profiles first, then run `env KEY=VAL cmd` so
   // user-supplied identity overrides win over anything a profile re-exports.
   // The SSH target is an operator-configured host, not a Paperclip sandbox
@@ -1497,18 +1500,27 @@ export async function buildSshSpawnTarget(input: {
     command: "ssh",
     args: sshArgs,
     stdinPrefix: Buffer.from(remoteScript).toString("base64") + "\n",
-    cleanup: auth.cleanup,
+    cleanup: async () => {
+      closed = true;
+      await auth.cleanup();
+      if (!stopRan) return;
+      await Promise.all(stops);
+      await runSshCommand(input.spec, buildSshStopMarkerCleanupScript(pidFile)).catch(() => undefined);
+    },
     remoteStop: async (signal, graceMs) => {
-      try {
-        await runSshCommand(input.spec, buildSshRemoteStopScript(pidFile, signal, graceMs), {
-          timeoutMs: graceMs + 15_000,
-        });
-        return true;
-      } catch {
-        return false;
-      }
+      if (closed) return true;
+      stopRan = true;
+      const stop = runSshCommand(input.spec, buildSshRemoteStopScript(pidFile, signal, graceMs), {
+        timeoutMs: graceMs + 15_000,
+      }).then(() => true, () => false);
+      stops.push(stop);
+      return await stop;
     },
   };
+}
+
+export function buildSshStopMarkerCleanupScript(pidFile: string): string {
+  return `f=${pidFile}; if [ "$(cat "$f" 2>/dev/null)" = stopped ]; then rm -f "$f"; fi`;
 }
 
 export function buildSshProcessGroupLauncher(pidFile: string, command: string): string {
