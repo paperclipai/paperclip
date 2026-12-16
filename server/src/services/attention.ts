@@ -63,7 +63,19 @@ import {
 } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { authorizationService, canActorReadApproval, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import {
+  authorizationService,
+  canActorReadApproval,
+  issuePrivacyMode,
+  issueReadSqlCondition,
+  type AuthorizationActor,
+} from "./authorization.js";
+import { cacheInvalidationBus } from "./cache-invalidation-bus.js";
+import {
+  subscribeAllCompanyLiveEvents,
+  subscribeCompanyResyncSignals,
+  subscribeGlobalLiveEvents,
+} from "./live-events.js";
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
@@ -148,6 +160,491 @@ const OPEN_DECISION_MAX_LIMIT = 1_000;
 const ATTENTION_PAGE_DEFAULT_LIMIT = 50;
 const ATTENTION_PAGE_MAX_LIMIT = 100;
 const ATTENTION_GRAPH_QUERY_CHUNK_SIZE = 500;
+
+const DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS = 5_000;
+const MAX_ATTENTION_SUMMARY_CACHE_TTL_MS = 30_000;
+const MAX_SUMMARY_COMPANY_BUCKETS = 256;
+const MAX_SUMMARY_ACTORS_PER_COMPANY = 128;
+const SUMMARY_DB_PRUNE_INTERVAL = 64;
+
+const NON_SUMMARY_MUTATION_TABLES: ReadonlySet<unknown> = new Set([
+  decisionQueues,
+  decisionQueueItems,
+  decisionTrainingExamples,
+]);
+
+const KNOWN_SUMMARY_ACTOR_KEYS: ReadonlySet<string> = new Set([
+  "type",
+  "userId",
+  "sessionId",
+  "companyIds",
+  "memberships",
+  "onBehalfOfMemberships",
+  "isInstanceAdmin",
+  "ignoreInstanceAdmin",
+  "agentId",
+  "companyId",
+  "keyId",
+  "keyScope",
+  "runId",
+  "onBehalfOfUserId",
+  "supportSession",
+  "authorizingUserId",
+  "source",
+]);
+
+type CachedSummaryEntry = {
+  value: AttentionSummary;
+  cachedAt: number;
+  expiresAt: number;
+  nextSnoozeAtMs: number | null;
+};
+
+type InFlightSummaryEntry = {
+  globalGeneration: number;
+  companyGeneration: number;
+  promise: Promise<AttentionSummary>;
+};
+
+type CompanySummaryCacheBucket = {
+  generation: number;
+  entries: Map<string, CachedSummaryEntry>;
+  inFlight: Map<string, InFlightSummaryEntry>;
+};
+
+type AttentionSummaryCacheStore = {
+  hooked: boolean;
+  globalGeneration: number;
+  byCompanyId: Map<string, CompanySummaryCacheBucket>;
+};
+
+type SummaryMutationHooksTarget = {
+  insert?: (table: unknown, ...rest: unknown[]) => unknown;
+  update?: (table: unknown, ...rest: unknown[]) => unknown;
+  delete?: (table: unknown, ...rest: unknown[]) => unknown;
+  transaction?: (callback: (tx: unknown) => unknown, ...rest: unknown[]) => unknown;
+};
+
+const summaryCacheStores = new WeakMap<object, AttentionSummaryCacheStore>();
+const summaryLiveDbRefs = new Set<WeakRef<object>>();
+const summaryCollectedDbRefs = new FinalizationRegistry<WeakRef<object>>((ref) => {
+  summaryLiveDbRefs.delete(ref);
+});
+let summaryDbInsertsSincePrune = 0;
+
+function pruneDeadSummaryDbRefs(): void {
+  for (const ref of summaryLiveDbRefs) {
+    if (ref.deref() === undefined) summaryLiveDbRefs.delete(ref);
+  }
+}
+
+function isDatabaseTransactionHandle(candidate: unknown): boolean {
+  return Boolean(candidate && typeof (candidate as { rollback?: unknown }).rollback === "function");
+}
+
+function attentionSummaryCacheTtlMs(): number {
+  const raw = process.env.PAPERCLIP_ATTENTION_SUMMARY_CACHE_TTL_MS?.trim();
+  const configured = !raw
+    ? DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS
+    : (() => {
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) ? parsed : DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS;
+      })();
+  if (configured <= 0) return 0;
+  return Math.min(configured, MAX_ATTENTION_SUMMARY_CACHE_TTL_MS);
+}
+
+function invalidateStoreForCompany(store: AttentionSummaryCacheStore, companyId?: string): void {
+  if (!companyId) {
+    store.globalGeneration += 1;
+    for (const bucket of store.byCompanyId.values()) {
+      bucket.generation += 1;
+      bucket.entries.clear();
+      bucket.inFlight.clear();
+    }
+    store.byCompanyId.clear();
+    return;
+  }
+  const bucket = store.byCompanyId.get(companyId);
+  if (!bucket) return;
+  bucket.generation += 1;
+  bucket.entries.clear();
+  bucket.inFlight.clear();
+}
+
+export function invalidateAttentionSummaryCache(targetDb?: Db | object, companyId?: string): void {
+  if (targetDb && typeof targetDb === "object") {
+    const store = summaryCacheStores.get(targetDb);
+    if (store) invalidateStoreForCompany(store, companyId);
+  }
+  for (const ref of summaryLiveDbRefs) {
+    const dbRef = ref.deref();
+    if (!dbRef) {
+      summaryLiveDbRefs.delete(ref);
+      continue;
+    }
+    if (dbRef === targetDb) continue;
+    const store = summaryCacheStores.get(dbRef);
+    if (store) invalidateStoreForCompany(store, companyId);
+  }
+}
+
+function extractMutationCompanyIds(payload: unknown): string[] | null {
+  if (!payload || typeof payload !== "object") return null;
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) return [];
+    const ids = new Set<string>();
+    for (const row of payload) {
+      if (!row || typeof row !== "object") return null;
+      const cid = (row as Record<string, unknown>).companyId;
+      if (typeof cid !== "string" || !cid) return null;
+      ids.add(cid);
+    }
+    return [...ids];
+  }
+  const cid = (payload as Record<string, unknown>).companyId;
+  return typeof cid === "string" && cid.length > 0 ? [cid] : null;
+}
+
+function hookSummaryThenable(builder: unknown, onSettled: () => void): void {
+  if (!builder || typeof builder !== "object") return;
+  const target = builder as { then?: (...args: unknown[]) => unknown };
+  if (typeof target.then !== "function") return;
+  const origThen = target.then;
+  Object.defineProperty(target, "then", {
+    configurable: true,
+    writable: true,
+    value(this: unknown, onFulfilled?: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) {
+      return origThen.call(
+        this,
+        (value: unknown) => {
+          onSettled();
+          return onFulfilled ? onFulfilled(value) : value;
+        },
+        (err: unknown) => {
+          onSettled();
+          if (onRejected) return onRejected(err);
+          throw err;
+        },
+      );
+    },
+  });
+}
+
+function hookSummaryMutationBuilder(
+  db: object,
+  method: "insert" | "update" | "delete",
+  builder: unknown,
+): unknown {
+  if (!builder || typeof builder !== "object") return builder;
+  if (method === "delete") {
+    invalidateAttentionSummaryCache(db);
+    hookSummaryThenable(builder, () => invalidateAttentionSummaryCache(db));
+    return builder;
+  }
+  const chainMethod = method === "insert" ? "values" : "set";
+  const target = builder as Record<string, ((...args: unknown[]) => unknown) | undefined>;
+  const origChain = target[chainMethod];
+  if (typeof origChain === "function") {
+    Object.defineProperty(target, chainMethod, {
+      configurable: true,
+      writable: true,
+      value(this: unknown, ...args: unknown[]) {
+        const companyIds = extractMutationCompanyIds(args[0]);
+        const flush = () => {
+          if (companyIds === null) {
+            invalidateAttentionSummaryCache(db);
+          } else {
+            for (const cid of companyIds) invalidateAttentionSummaryCache(db, cid);
+          }
+        };
+        flush();
+        const next = origChain.apply(this, args);
+        hookSummaryThenable(next, flush);
+        return next;
+      },
+    });
+  } else {
+    invalidateAttentionSummaryCache(db);
+    hookSummaryThenable(builder, () => invalidateAttentionSummaryCache(db));
+  }
+  return builder;
+}
+
+function installAttentionSummaryMutationHooks(db: object, store: AttentionSummaryCacheStore): void {
+  if (store.hooked || !Object.isExtensible(db)) return;
+  store.hooked = true;
+  const target = db as SummaryMutationHooksTarget;
+
+  for (const method of ["insert", "update", "delete"] as const) {
+    const orig = target[method];
+    if (typeof orig !== "function") continue;
+    const bound = orig.bind(db);
+    try {
+      Object.defineProperty(target, method, {
+        configurable: true,
+        writable: true,
+        value(table: unknown, ...rest: unknown[]) {
+          const builder = bound(table, ...rest);
+          if (NON_SUMMARY_MUTATION_TABLES.has(table)) return builder;
+          return hookSummaryMutationBuilder(db, method, builder);
+        },
+      });
+    } catch {
+      return;
+    }
+  }
+
+  const origTransaction = target.transaction;
+  if (typeof origTransaction === "function") {
+    const boundTransaction = origTransaction.bind(db);
+    try {
+      Object.defineProperty(target, "transaction", {
+        configurable: true,
+        writable: true,
+        value(callback: (tx: unknown) => unknown, ...rest: unknown[]) {
+          let touchedSummaryTable = false;
+          const wrapTx = (tx: unknown): unknown => {
+            if (!tx || typeof tx !== "object" || !Object.isExtensible(tx)) return tx;
+            const txTarget = tx as SummaryMutationHooksTarget;
+            for (const method of ["insert", "update", "delete"] as const) {
+              const origTxMethod = txTarget[method];
+              if (typeof origTxMethod !== "function") continue;
+              const boundTxMethod = origTxMethod.bind(tx);
+              try {
+                Object.defineProperty(txTarget, method, {
+                  configurable: true,
+                  writable: true,
+                  value(table: unknown, ...args: unknown[]) {
+                    if (!NON_SUMMARY_MUTATION_TABLES.has(table)) {
+                      touchedSummaryTable = true;
+                      invalidateAttentionSummaryCache(db);
+                    }
+                    return boundTxMethod(table, ...args);
+                  },
+                });
+              } catch {
+                break;
+              }
+            }
+            const origNestedTx = txTarget.transaction;
+            if (typeof origNestedTx === "function") {
+              const boundNestedTx = origNestedTx.bind(tx);
+              try {
+                Object.defineProperty(txTarget, "transaction", {
+                  configurable: true,
+                  writable: true,
+                  value(nestedCallback: (nestedTx: unknown) => unknown, ...nestedRest: unknown[]) {
+                    return boundNestedTx((nestedTx) => nestedCallback(wrapTx(nestedTx)), ...nestedRest);
+                  },
+                });
+              } catch {
+                return tx;
+              }
+            }
+            return tx;
+          };
+
+          const result = boundTransaction((tx) => callback(wrapTx(tx)), ...rest);
+          return Promise.resolve(result).then(
+            (resolved) => {
+              if (touchedSummaryTable) invalidateAttentionSummaryCache(db);
+              return resolved;
+            },
+            (error) => {
+              if (touchedSummaryTable) invalidateAttentionSummaryCache(db);
+              throw error;
+            },
+          );
+        },
+      });
+    } catch {
+      return;
+    }
+  }
+}
+
+function getAttentionSummaryCacheStore(db: object): AttentionSummaryCacheStore {
+  let store = summaryCacheStores.get(db);
+  if (!store) {
+    store = {
+      hooked: false,
+      globalGeneration: 0,
+      byCompanyId: new Map(),
+    };
+    summaryCacheStores.set(db, store);
+    const ref = new WeakRef(db);
+    summaryLiveDbRefs.add(ref);
+    summaryCollectedDbRefs.register(db, ref);
+    summaryDbInsertsSincePrune += 1;
+    if (summaryDbInsertsSincePrune >= SUMMARY_DB_PRUNE_INTERVAL) {
+      summaryDbInsertsSincePrune = 0;
+      pruneDeadSummaryDbRefs();
+    }
+    installAttentionSummaryMutationHooks(db, store);
+  }
+  return store;
+}
+
+function getOrCreateCompanySummaryBucket(
+  store: AttentionSummaryCacheStore,
+  companyId: string,
+): CompanySummaryCacheBucket {
+  let bucket = store.byCompanyId.get(companyId);
+  if (bucket) return bucket;
+  if (store.byCompanyId.size >= MAX_SUMMARY_COMPANY_BUCKETS) {
+    for (const [existingCompanyId, existingBucket] of store.byCompanyId) {
+      if (existingBucket.inFlight.size === 0) {
+        store.byCompanyId.delete(existingCompanyId);
+        if (store.byCompanyId.size < MAX_SUMMARY_COMPANY_BUCKETS) break;
+      }
+    }
+  }
+  bucket = {
+    generation: 0,
+    entries: new Map(),
+    inFlight: new Map(),
+  };
+  store.byCompanyId.set(companyId, bucket);
+  return bucket;
+}
+
+function canonicalizeCacheKeyValue(value: unknown, depth = 0): unknown {
+  if (depth > 8) throw new Error("Summary actor scope depth exceeded");
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new Error("Non-finite number in actor scope");
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => canonicalizeCacheKeyValue(entry, depth + 1));
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error("Non-plain object in actor scope");
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new Error("Symbol property in actor scope");
+    }
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = canonicalizeCacheKeyValue(record[key], depth + 1);
+    }
+    return sorted;
+  }
+  throw new Error(`Unsupported value type ${typeof value} in actor scope`);
+}
+
+function canonicalizeCompanyMemberships(
+  memberships: AuthorizationActor["memberships"],
+  companyId: string,
+) {
+  if (!Array.isArray(memberships)) return null;
+  return memberships
+    .filter((entry) => entry?.companyId === companyId)
+    .map((entry) => ({
+      membershipRole: entry.membershipRole ?? null,
+      status: entry.status ?? null,
+    }))
+    .sort((a, b) =>
+      `${a.status}:${a.membershipRole}`.localeCompare(`${b.status}:${b.membershipRole}`),
+    );
+}
+
+function buildAttentionSummaryCacheKey(
+  companyId: string,
+  options: Pick<AttentionListOptions, "userId" | "actor">,
+): string | null {
+  try {
+    const actor = options.actor;
+    let canonicalActor: Record<string, unknown> | null = null;
+    if (actor !== undefined) {
+      if (!actor || typeof actor !== "object" || Array.isArray(actor)) return null;
+      if (Object.getOwnPropertySymbols(actor).length > 0) return null;
+      for (const key of Object.keys(actor)) {
+        if (!KNOWN_SUMMARY_ACTOR_KEYS.has(key)) return null;
+      }
+      canonicalActor = {
+        type: actor.type,
+        source: actor.source ?? null,
+        userId: actor.userId ?? null,
+        agentId: actor.agentId ?? null,
+        companyId: actor.companyId ?? null,
+        isInstanceAdmin: Boolean(actor.isInstanceAdmin),
+        ignoreInstanceAdmin: Boolean(actor.ignoreInstanceAdmin),
+        supportSession: Boolean(actor.supportSession),
+        onBehalfOfUserId: actor.onBehalfOfUserId ?? null,
+        authorizingUserId: actor.authorizingUserId ?? null,
+        keyId: actor.keyId ?? null,
+        keyScope: canonicalizeCacheKeyValue(actor.keyScope ?? null),
+        runId: actor.runId ?? null,
+        hasCompanyAccess: Array.isArray(actor.companyIds)
+          ? actor.companyIds.includes(companyId)
+          : null,
+        memberships: canonicalizeCompanyMemberships(actor.memberships, companyId),
+        onBehalfOfMemberships: canonicalizeCompanyMemberships(
+          actor.onBehalfOfMemberships,
+          companyId,
+        ),
+      };
+    }
+    return JSON.stringify({
+      companyId,
+      privacyMode: issuePrivacyMode(),
+      userId: options.userId ?? null,
+      actor: canonicalActor,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function pruneCompanySummaryBucket(bucket: CompanySummaryCacheBucket, nowMs: number): void {
+  if (bucket.entries.size < MAX_SUMMARY_ACTORS_PER_COMPANY) return;
+  for (const [key, entry] of bucket.entries) {
+    if (entry.expiresAt <= nowMs || nowMs < entry.cachedAt) bucket.entries.delete(key);
+  }
+  while (bucket.entries.size >= MAX_SUMMARY_ACTORS_PER_COMPANY) {
+    const oldestKey = bucket.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    bucket.entries.delete(oldestKey);
+  }
+}
+
+subscribeAllCompanyLiveEvents((event) => {
+  invalidateAttentionSummaryCache(undefined, event.companyId);
+});
+subscribeGlobalLiveEvents(() => {
+  invalidateAttentionSummaryCache();
+});
+subscribeCompanyResyncSignals("*", (signal) => {
+  if (signal.companyId === "*") {
+    invalidateAttentionSummaryCache();
+  } else {
+    invalidateAttentionSummaryCache(undefined, signal.companyId);
+  }
+});
+for (const scope of [
+  "company_memberships",
+  "principal_permission_grants",
+  "instance_user_roles",
+  "auth_users",
+] as const) {
+  cacheInvalidationBus.subscribe(
+    scope,
+    (event) => {
+      if (event.companyId) {
+        invalidateAttentionSummaryCache(undefined, event.companyId);
+      } else {
+        invalidateAttentionSummaryCache();
+      }
+    },
+    { includeLocal: true },
+  );
+}
 
 function chunkValues<T>(values: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -1508,6 +2005,7 @@ async function lockAttentionRoutingSource(db: Db, companyId: string, sourceId: s
 }
 
 export function attentionService(db: Db, serviceOptions: AttentionServiceOptions = {}) {
+  const rootDb = db;
   const openDecisionLimit = Math.min(
     Math.max(Math.trunc(serviceOptions.openDecisionLimit ?? OPEN_DECISION_DEFAULT_LIMIT), 1),
     OPEN_DECISION_MAX_LIMIT,
@@ -2829,10 +3327,100 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       return feed.items;
     },
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
-      const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
-        ...options, all: true, allowUnscopedAll: true, countsOnly: true,
-      });
-      return summary;
+      const loadColdSummary = async (): Promise<AttentionSummary> => {
+        const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
+          ...options, all: true, allowUnscopedAll: true, countsOnly: true,
+        });
+        return summary;
+      };
+      const ttlMs = attentionSummaryCacheTtlMs();
+      const actorCacheKey = ttlMs > 0 && !isDatabaseTransactionHandle(rootDb)
+        ? buildAttentionSummaryCacheKey(companyId, options)
+        : null;
+      if (!actorCacheKey) {
+        return loadColdSummary();
+      }
+      const timing = options.timing;
+      const runWithCache = async (): Promise<AttentionSummary> => {
+        const store = getAttentionSummaryCacheStore(rootDb);
+        const bucket = getOrCreateCompanySummaryBucket(store, companyId);
+        const nowMs = serviceOptions.now?.() ?? Date.now();
+        const cached = bucket.entries.get(actorCacheKey);
+        if (cached) {
+          const snoozeValid = cached.nextSnoozeAtMs === null || nowMs < cached.nextSnoozeAtMs;
+          if (nowMs >= cached.cachedAt && nowMs < cached.expiresAt && snoozeValid) {
+            return structuredClone(cached.value);
+          }
+          bucket.entries.delete(actorCacheKey);
+        }
+        const pending = bucket.inFlight.get(actorCacheKey);
+        if (
+          pending &&
+          pending.globalGeneration === store.globalGeneration &&
+          pending.companyGeneration === bucket.generation
+        ) {
+          return pending.promise.then((value) => structuredClone(value));
+        }
+        const startGlobalGeneration = store.globalGeneration;
+        const startCompanyGeneration = bucket.generation;
+        const promise = loadColdSummary().then(
+          (value) => {
+            if (bucket.inFlight.get(actorCacheKey)?.promise === promise) {
+              bucket.inFlight.delete(actorCacheKey);
+            }
+            if (
+              store.byCompanyId.get(companyId) === bucket &&
+              store.globalGeneration === startGlobalGeneration &&
+              bucket.generation === startCompanyGeneration
+            ) {
+              const writeNowMs = serviceOptions.now?.() ?? Date.now();
+              const expiresAt = nowMs + ttlMs;
+              const nextSnoozeAtMs = value.nextSnoozeAt ? Date.parse(value.nextSnoozeAt) : NaN;
+              if (expiresAt > writeNowMs) {
+                pruneCompanySummaryBucket(bucket, writeNowMs);
+                bucket.entries.set(actorCacheKey, {
+                  value: structuredClone(value),
+                  cachedAt: nowMs,
+                  expiresAt,
+                  nextSnoozeAtMs: Number.isFinite(nextSnoozeAtMs) ? nextSnoozeAtMs : null,
+                });
+              }
+            }
+            return value;
+          },
+          (error) => {
+            if (bucket.inFlight.get(actorCacheKey)?.promise === promise) {
+              bucket.inFlight.delete(actorCacheKey);
+            }
+            throw error;
+          },
+        );
+        bucket.inFlight.set(actorCacheKey, {
+          globalGeneration: startGlobalGeneration,
+          companyGeneration: startCompanyGeneration,
+          promise,
+        });
+        return promise.then((value) => structuredClone(value));
+      };
+      if (!timing) {
+        return runWithCache();
+      }
+      return timing.run(
+        {
+          "attention.read.mode": "summary",
+          "attention.read.view": "all",
+          "attention.read.all": true,
+          "attention.read.include_queues": false,
+        },
+        async (setRootAttrs) => {
+          const summary = await runWithCache();
+          setRootAttrs({
+            "attention.read.total_count": summary.totalCount,
+            "attention.read.item_count": summary.totalCount,
+          });
+          return summary;
+        },
+      );
     },
     taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionTaskIndex> => {
       const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
@@ -2917,6 +3505,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           throw closed ?? conflict("Someone else claimed this card first");
         }
         return { ...result, alreadyClaimed: false, previousAddresseeAgentId: row.addresseeAgentId };
+      }).then((claimResult) => {
+        invalidateAttentionSummaryCache(rootDb, companyId);
+        return claimResult;
       });
     },
 
@@ -2965,6 +3556,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const dismissal = input.mode === "snooze"
         ? await dismissals.snooze(companyId, input.userId, item.dismissalKey, new Date(input.until!), new Date(), fingerprint)
         : await dismissals.dismiss(companyId, input.userId, item.dismissalKey, new Date(), fingerprint);
+      invalidateAttentionSummaryCache(rootDb, companyId);
       return {
         issueId: attentionItemIssueId(item),
         itemKey: dismissal.itemKey,
@@ -3106,6 +3698,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           throw closed ?? conflict("Someone else routed this card first");
         }
         return { ...result, alreadyTransferred: false, previousAddresseeAgentId: row.addresseeAgentId };
+      }).then((transferResult) => {
+        invalidateAttentionSummaryCache(rootDb, companyId);
+        return transferResult;
       });
     },
   };
