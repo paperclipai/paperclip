@@ -1077,6 +1077,35 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(earlyReturnWithStopCheck.result).toBe("early-done-stop-check");
       expect(detachedWithStopCheckSettled).toBe(true);
 
+      // 2c. Early return keeps the deadline active while draining an admitted call.
+      let earlyTimeoutAborted = false;
+      const earlyTimeoutErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            void paperclip.upsert_record({ recordKey: "slow-detached" });
+            return "early-should-timeout";
+          `,
+          timeoutMs: 100,
+        },
+        checkNotStopped: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        },
+        dispatchToolCall: async ({ signal }) => {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 400);
+            signal.addEventListener("abort", () => {
+              earlyTimeoutAborted = true;
+              clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          });
+          return { ok: true };
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(earlyTimeoutErr?.message).toContain("paperclip_runner_script_timeout");
+      expect(earlyTimeoutAborted).toBe(true);
+
       // 3. Timeout kills the child, aborts queued calls, and waits for already-started dispatches to settle.
       let startedWrites = 0;
       let settledWrites = 0;

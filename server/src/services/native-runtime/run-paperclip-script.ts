@@ -498,7 +498,7 @@ export async function executePaperclipScript(
     const onExternalAbort = () => {
       fail(forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled."));
     };
-    const cleanup = (killChild: boolean, abortInFlight: boolean) => {
+    const clearTimers = () => {
       clearTimeout(timeoutTimer);
       if (rssMonitor) {
         clearInterval(rssMonitor);
@@ -508,7 +508,14 @@ export async function executePaperclipScript(
         clearInterval(stopPollTimer);
         stopPollTimer = null;
       }
+    };
+    const cleanup = (killChild: boolean, abortInFlight: boolean) => {
+      if (rssMonitor) {
+        clearInterval(rssMonitor);
+        rssMonitor = null;
+      }
       if (abortInFlight) {
+        clearTimers();
         context.signal?.removeEventListener("abort", onExternalAbort);
       }
       if (!queueAbortController.signal.aborted) {
@@ -551,6 +558,7 @@ export async function executePaperclipScript(
       cleanup(true, false);
       awaitDispatchesThen(() => {
         if (settled || failing) return;
+        clearTimers();
         context.signal?.removeEventListener("abort", onExternalAbort);
         settled = true;
         resolve(envelope);
@@ -577,7 +585,7 @@ export async function executePaperclipScript(
       let checkingStop = false;
       const pollMs = Math.max(25, context.stopPollIntervalMs ?? SCRIPT_STOP_POLL_INTERVAL_MS);
       stopPollTimer = setInterval(() => {
-        if (checkingStop || terminating || settled) return;
+        if (checkingStop || failing || settled) return;
         checkingStop = true;
         void context
           .checkNotStopped?.()
