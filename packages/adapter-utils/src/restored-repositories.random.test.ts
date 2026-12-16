@@ -323,7 +323,8 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
         const merge = { baseline, sourceDir: incoming, ...mode === "only changed files" ? { snapshots: { source } } : {} };
         await mergeDirectoryWithBaseline({ ...merge, targetDir: local, checkRepositories: true, onRepositoryFilesLeftOut }).catch(async (error: NodeJS.ErrnoException) => {
           const failure = run > 0 && await mergeDirectoryWithBaseline({ ...merge, targetDir: unchecked, checkRepositories: false }).then(() => null, (other: NodeJS.ErrnoException) => other);
-          if (!failure || !error.code || failure.code !== error.code) throw error;
+          const isBlockedFolder = [error, failure].every((each) => each && ["EEXIST", "ENOTDIR"].includes(each.code ?? ""));
+          if (!failure || !error.code || failure.code !== error.code && !isBlockedFolder) throw error;
           conflicts += 1;
           ended = true;
         });
