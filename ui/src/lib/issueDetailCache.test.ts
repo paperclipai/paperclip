@@ -251,9 +251,9 @@ describe("task navigation prefetch", () => {
         expect(client.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({ runs: [run("run-2", "failed")], hasEarlierRuns: true, earlierRun: { runId: "run-1", status: "succeeded" } });
         expect(client.getQueryData(queryKeys.issues.liveRuns(ref))).toEqual([]);
         expect(client.getQueryData([...queryKeys.issues.comments(ref), "recent"])).toEqual(recentComments);
-        // The recent-comments read shares the bootstrap; the header keeps its own read.
+        // Both the core header read and recent-comments share the in-flight bootstrap.
         expect(issuesApi.recentComments).not.toHaveBeenCalled();
-        expect(issuesApi.getCore).toHaveBeenCalledOnce();
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
         for (const read of [activityApi.recentForIssue, activityApi.recentRunsForIssue, issuesApi.listInteractions, heartbeatsApi.liveRunsForIssue]) {
           expect(read).not.toHaveBeenCalled();
         }
