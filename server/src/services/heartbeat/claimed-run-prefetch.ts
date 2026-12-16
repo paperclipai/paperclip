@@ -141,9 +141,10 @@ export async function loadInitialRunAttempt(params: {
     const hintedContext = parseObject(prefetched.run.contextSnapshot);
     const hintedIssueId = readNonEmptyString(hintedContext.issueId);
     const hintedHasChatFailedRunRetryKey = Object.hasOwn(hintedContext, "chatFailedRunRetry");
-    const [suppressionRes, conversationIdentityRes, failedRetryRes] = await params.timeInitialWave(() =>
+    const [suppressionRes, runRes, conversationIdentityRes, failedRetryRes] = await params.timeInitialWave(() =>
       Promise.allSettled([
         params.getSchedulingSuppression(),
+        params.getRun(params.runId),
         hintedIssueId
           ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
           : Promise.resolve(null),
@@ -157,14 +158,25 @@ export async function loadInitialRunAttempt(params: {
       await params.releaseSuppressedRun(params.runId);
       return { status: "suppressed" };
     }
+    if (runRes.status === "rejected") throw runRes.reason;
+    if (!runRes.value) return { status: "missing" };
+    const freshRun = runRes.value;
+    const freshContext = parseObject(freshRun.contextSnapshot);
+    const freshIssueId = readNonEmptyString(freshContext.issueId);
+    const matchesHintedIssue = freshIssueId === hintedIssueId;
+    const matchesHintedWakeup = freshRun.wakeupRequestId === prefetched.run.wakeupRequestId;
     return {
       status: "ready",
-      run: prefetched.run,
-      prefetchedAgent: prefetched.agent,
+      run: freshRun,
+      prefetchedAgent: freshRun.agentId === prefetched.agent.id ? prefetched.agent : null,
       conversationIdentity:
-        conversationIdentityRes.status === "fulfilled" ? conversationIdentityRes.value : undefined,
+        matchesHintedIssue && conversationIdentityRes.status === "fulfilled"
+          ? conversationIdentityRes.value
+          : undefined,
       wakeupActionIsFailedRunRetry:
-        failedRetryRes.status === "fulfilled" ? failedRetryRes.value : undefined,
+        matchesHintedWakeup && failedRetryRes.status === "fulfilled"
+          ? failedRetryRes.value
+          : undefined,
     };
   }
 
