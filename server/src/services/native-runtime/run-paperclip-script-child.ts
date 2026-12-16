@@ -542,14 +542,18 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     }
   };
 
+  let logsStopped = false;
   const logWith = (level, items) => {
+    if (logsStopped) return;
     const parts = [];
     for (let i = 0; i < items.length; i++) {
       _ReflectApply(_arrayPush, parts, [safeString(items[i])]);
     }
     let text = _ReflectApply(_arrayJoin, parts, [" "]);
     if (text.length > 32768) text = text.slice(0, 32768);
-    rawBridge("log", _JSONStringify({ level, text }));
+    if (rawBridge("log", _JSONStringify({ level, text })) === "truncated") {
+      logsStopped = true;
+    }
   };
 
   const sandboxConsole = _freeze({
@@ -740,7 +744,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   let maxToolCalls = DEFAULT_MAX_TOOL_CALLS;
   let totalCallsAttempted = 0;
   let nextCallId = 1;
-  let logsBytes = 0;
+  let logsBytes = 2; // Account for JSON array wrapper "[]".
   let logsTruncated = false;
   const logs = [];
   const pendingCalls = new Map();
@@ -793,24 +797,34 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   memWatchdog.unref();
 
   const appendLog = (level, text) => {
+    if (logsTruncated) return;
     const line = level === "log" ? text : "[" + level + "] " + text;
-    if (logsBytes >= MAX_LOG_BYTES) {
+    const commaBytes = logs.length > 0 ? 1 : 0;
+    const budget = MAX_LOG_BYTES - logsBytes - commaBytes;
+    if (budget < 2) {
       logsTruncated = true;
       return;
     }
-    const lineBytes = Buffer.byteLength(line, "utf8");
-    const remaining = MAX_LOG_BYTES - logsBytes;
-    if (lineBytes <= remaining) {
+    const fullJsonBytes = Buffer.byteLength(JSON.stringify(line), "utf8");
+    if (fullJsonBytes <= budget) {
       logs.push(line);
-      logsBytes += lineBytes;
+      logsBytes += commaBytes + fullJsonBytes;
       return;
     }
     const raw = Buffer.from(line, "utf8");
-    let end = remaining;
-    while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
-    if (end > 0) {
-      logs.push(raw.subarray(0, end).toString("utf8"));
-      logsBytes += end;
+    let end = Math.min(raw.length, Math.max(0, budget - 2));
+    while (end > 0) {
+      while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
+      if (end <= 0) break;
+      const slice = raw.subarray(0, end).toString("utf8");
+      const sliceJsonBytes = Buffer.byteLength(JSON.stringify(slice), "utf8");
+      if (sliceJsonBytes <= budget) {
+        logs.push(slice);
+        logsBytes += commaBytes + sliceJsonBytes;
+        break;
+      }
+      // Shrink proportionally when JSON escaping (quotes/control chars) expands encoded length.
+      end = Math.min(end - 1, Math.floor((end * budget) / sliceJsonBytes));
     }
     logsTruncated = true;
   };
@@ -837,7 +851,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       } catch {
         logsTruncated = true;
       }
-      return true;
+      return logsTruncated ? "truncated" : true;
     }
     if (op === "call") {
       totalCallsAttempted += 1;

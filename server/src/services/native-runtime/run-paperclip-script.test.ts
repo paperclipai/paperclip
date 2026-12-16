@@ -165,7 +165,52 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(envelope.logs[2]).toBe("[error] err-line");
       const totalBytes = envelope.logs.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8"), 0);
       expect(totalBytes).toBeLessThanOrEqual(SCRIPT_MAX_LOG_BYTES);
+      expect(Buffer.byteLength(JSON.stringify(envelope.logs), "utf8")).toBeLessThanOrEqual(
+        SCRIPT_MAX_LOG_BYTES,
+      );
       for (const line of envelope.logs) {
+        expect(line).not.toContain("\uFFFD");
+      }
+
+      // Empty log floods and JSON-escaped control/quote floods stay strictly within the 16 KiB serialized cap.
+      const emptyLogFlood = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            for (let i = 0; i < 200_000; i += 1) {
+              console.log("");
+            }
+            return { ok: true };
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(emptyLogFlood.result).toEqual({ ok: true });
+      expect(emptyLogFlood.logsTruncated).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(emptyLogFlood.logs), "utf8")).toBeLessThanOrEqual(
+        SCRIPT_MAX_LOG_BYTES,
+      );
+
+      const escapedLogFlood = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            for (let i = 0; i < 5_000; i += 1) {
+              console.log('\\x00"');
+            }
+            return { ok: true };
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(escapedLogFlood.result).toEqual({ ok: true });
+      expect(escapedLogFlood.logsTruncated).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(escapedLogFlood.logs), "utf8")).toBeLessThanOrEqual(
+        SCRIPT_MAX_LOG_BYTES,
+      );
+      for (const line of escapedLogFlood.logs) {
         expect(line).not.toContain("\uFFFD");
       }
     },
