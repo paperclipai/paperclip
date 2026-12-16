@@ -437,4 +437,97 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
     const available = await availablePluginNames(db, { pluginWorkerManager: workerManager });
     expect(available.get(slug)).toBe("Managed AI");
   });
+
+  it("refreshes stored plugin routing models and harnesses on reconnect", async () => {
+    const app = createTestApp();
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/ai-connections`)
+      .send({
+        provider: "openai",
+        method: "api_key",
+        name: "Reconnectable Managed AI",
+        ownership: "shared",
+        allAgents: true,
+        routing: {
+          kind: "plugin",
+          pluginKey,
+          protocol: "chat",
+          auth: "bearer",
+        },
+      });
+    expect(createRes.status).toBe(201);
+    const { connectionId } = createRes.body as { connectionId: string };
+
+    // Provider updates its catalog with a new model list; reconnecting must persist it.
+    catalogHandler.mockResolvedValueOnce({
+      available: true,
+      defaultModel: "v2",
+      models: [{ id: "v2", label: "Model V2" }],
+    });
+    const reconnectRes = await request(app)
+      .post(`/api/companies/${companyId}/ai-connections`)
+      .send({
+        provider: "openai",
+        method: "api_key",
+        name: "Reconnectable Managed AI",
+        connectionId,
+        ownership: "shared",
+        allAgents: true,
+        routing: {
+          kind: "plugin",
+          pluginKey,
+          protocol: "chat",
+          auth: "bearer",
+        },
+      });
+    expect(reconnectRes.status).toBe(201);
+
+    const [updated] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect((updated?.config.ai as { routing?: unknown })?.routing).toEqual({
+      kind: "plugin",
+      pluginKey,
+      protocol: "chat",
+      auth: "bearer",
+      harnesses: ["opencode_local"],
+      models: [{ id: "v2", label: "Model V2" }],
+    });
+  });
+
+  it("revokes late-arriving leases when prepareRuntime times out", async () => {
+    let resolveLate!: (result: AiProviderRuntimeResult) => void;
+    prepareHandler.mockImplementationOnce(
+      () => new Promise<AiProviderRuntimeResult>((resolve) => {
+        resolveLate = resolve;
+      }),
+    );
+
+    const svc = aiProviderPluginService(db, workerManager, { prepareTimeoutMs: 25 });
+    await expect(
+      svc.prepareRuntime(pluginKey, {
+        companyId,
+        connectionId: "conn-timeout",
+        grantId: "grant-timeout",
+        agentId,
+        protocol: "chat",
+        isProbe: false,
+      }),
+    ).rejects.toThrow(/Timed out preparing/);
+
+    // Worker resolves after the timeout deadline; service must revoke the orphaned lease.
+    resolveLate({
+      baseUrl: "https://gateway.example.test/v1/tenant/managed-ai/v1",
+      apiKey: "late-lease-token",
+      model: "default",
+      leaseId: "lease-late-123",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId: "conn-timeout",
+      grantId: "grant-timeout",
+      agentId,
+      leaseId: "lease-late-123",
+    });
+  });
 });

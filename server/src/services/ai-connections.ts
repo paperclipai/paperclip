@@ -921,11 +921,14 @@ export function aiConnectionService(db: Db) {
             healthMessage: null,
             config: {
               ...reconnect.connection.config,
-              ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+              ...(routing?.kind === "plugin" || (isGoogleSubscription && effectiveUsePaidCredits !== undefined)
                 ? {
                     ai: {
                       ...(reconnect.connection.config.ai as AiConnectionMetadata),
-                      usePaidCredits: effectiveUsePaidCredits,
+                      ...(routing?.kind === "plugin" ? { routing } : {}),
+                      ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
+                        ? { usePaidCredits: effectiveUsePaidCredits }
+                        : {}),
                     },
                   }
                 : {}),

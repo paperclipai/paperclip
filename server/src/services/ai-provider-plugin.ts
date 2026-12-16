@@ -63,7 +63,12 @@ function parseManifestDescriptor(manifest: {
   return parsed.success ? parsed.data : null;
 }
 
-export function aiProviderPluginService(db: Db, workerManager?: PluginWorkerManager) {
+export function aiProviderPluginService(
+  db: Db,
+  workerManager?: PluginWorkerManager,
+  options?: { prepareTimeoutMs?: number },
+) {
+  const prepareTimeoutMs = options?.prepareTimeoutMs ?? PREPARE_RPC_TIMEOUT_MS;
   async function requireReadyPlugin(pluginKey: string) {
     const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
     const descriptor = parseManifestDescriptor(plugin?.manifestJson);
@@ -216,14 +221,35 @@ export function aiProviderPluginService(db: Db, workerManager?: PluginWorkerMana
 
   async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
+    let abandoned = false;
+    const pendingCall = workerManager!.call(plugin.id, "prepareAiProviderRuntime", request);
+    void pendingCall.then(
+      (lateRaw) => {
+        if (!abandoned) return;
+        const lateParsed = aiProviderRuntimeResultSchema.safeParse(lateRaw);
+        const lateLeaseId = lateParsed.success ? lateParsed.data.leaseId : undefined;
+        if (!lateLeaseId) return;
+        void revoke(pluginKey, {
+          companyId: request.companyId,
+          connectionId: request.connectionId,
+          grantId: request.grantId,
+          agentId: request.agentId,
+          leaseId: lateLeaseId,
+        });
+      },
+      () => {
+        // Ignore late rejections after the caller has already timed out.
+      },
+    );
     let raw: unknown;
     try {
       raw = await withTimeout(
-        workerManager!.call(plugin.id, "prepareAiProviderRuntime", request),
-        PREPARE_RPC_TIMEOUT_MS,
+        pendingCall,
+        prepareTimeoutMs,
         `Timed out preparing ${descriptor.name} runtime credentials`,
       );
     } catch (error) {
+      abandoned = true;
       const message = error instanceof Error && error.message ? error.message : `${descriptor.name} could not prepare runtime credentials.`;
       throw unprocessable(message);
     }
@@ -231,8 +257,22 @@ export function aiProviderPluginService(db: Db, workerManager?: PluginWorkerMana
     if (!parsed.success) {
       throw unprocessable(`${descriptor.name} returned an invalid runtime credential payload.`);
     }
-    const baseUrl = validatePluginAiBaseUrl(parsed.data.baseUrl);
     const leaseId = parsed.data.leaseId;
+    let baseUrl: string;
+    try {
+      baseUrl = validatePluginAiBaseUrl(parsed.data.baseUrl);
+    } catch (error) {
+      if (leaseId) {
+        void revoke(pluginKey, {
+          companyId: request.companyId,
+          connectionId: request.connectionId,
+          grantId: request.grantId,
+          agentId: request.agentId,
+          leaseId,
+        });
+      }
+      throw error;
+    }
     let released = false;
     const release = () => {
       if (released || !leaseId) return;
