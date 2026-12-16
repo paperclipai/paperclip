@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createActionsReader, GitHubActionsRateLimitError } from "./github-actions-reader.mjs";
+import { createActionsReader, GitHubActionsRateLimitError, listAttemptJobs } from "./github-actions-reader.mjs";
 import { dockerMasterAdmitJob, isWorkflowJob } from "./cloud-release-admission.mjs";
 
 const repository = "paperclipai/paperclip";
@@ -40,22 +40,15 @@ function isFatalReadError(error) {
 }
 
 async function fetchRunJobs(run, api) {
-  const jobs = [];
-  let total;
-  for (let page = 1; page <= 10; page += 1) {
-    const batch = await api(`/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch?.jobs) || !Number.isSafeInteger(batch.total_count) || batch.total_count < 0) {
-      throw new Error(`Invalid job list for docker.yml run ${run.id}.`);
-    }
-    if ((total !== undefined && total !== batch.total_count) ||
-        batch.jobs.length !== Math.min(100, Math.max(0, batch.total_count - (page - 1) * 100))) {
-      throw new Error(`Incomplete job list for docker.yml run ${run.id}.`);
-    }
-    total = batch.total_count;
-    jobs.push(...batch.jobs);
-    if (page * 100 >= total) return jobs;
-  }
-  throw new Error(`Incomplete job list for docker.yml run ${run.id}.`);
+  return listAttemptJobs({
+    api,
+    repository,
+    runId: run.id,
+    attempt: run.run_attempt,
+    requireTotal: true,
+    malformedMessage: `Invalid job list for docker.yml run ${run.id}.`,
+    incompleteMessage: `Incomplete job list for docker.yml run ${run.id}.`,
+  });
 }
 
 export function isAdmittedMasterRun(run, jobs) {
