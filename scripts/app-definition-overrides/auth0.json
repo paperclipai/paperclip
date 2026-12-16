@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "slug": "auth0",
+  "name": "Auth0",
+  "description": "Search users, audit tenant logs, inspect applications and RBAC roles, and manage user status and roles via the Auth0 Management API v2.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/auth0.png"
+  },
+  "urlPatterns": [
+    "https://manage.auth0.com/*",
+    "https://*.auth0.com/*"
+  ],
+  "docsUrl": "https://auth0.com/docs/api/management/v2",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://auth0.com/docs/api/management/v2",
+    "read": [
+      "auth0_list_users",
+      "auth0_get_user",
+      "auth0_list_roles",
+      "auth0_list_clients",
+      "auth0_list_logs"
+    ],
+    "write": [
+      "auth0_update_user",
+      "auth0_create_role"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "auth0-default-v1",
+    "version": 1,
+    "text": "Prefer read-only Auth0 Management API lookups for inspecting users, applications, RBAC roles, and tenant audit logs, and invoke write actions only when explicitly asked to update a user or create a role. Always verify the target user_id before mutating a user, keep list queries narrow with pagination, never expose client secrets or tokens, and if a write fails with an uncertain outcome or rate limit, inspect current tenant state before retrying."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Auth0",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect an Auth0 tenant using an authorized Machine-to-Machine Management API v2 application URL (`https://<client_id>:<client_secret>@<tenant_domain>`).",
+      "defaults": {
+        "serverUrl": "https://auth0.com/api/v2"
+      },
+      "guidanceMd": "In the Auth0 Dashboard (https://manage.auth0.com/), create or open a Machine-to-Machine application authorized for the Auth0 Management API, then format its credentials as `https://<client_id>:<client_secret>@<tenant>.auth0.com`. Paperclip stores this URL in its encrypted vault and exchanges short-lived Management API tokens via `client_credentials`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Auth0 M2M Management URL",
+          "type": "password",
+          "required": true,
+          "placeholder": "https://<client_id>:<client_secret>@<tenant>.us.auth0.com",
+          "secret": true,
+          "helperMd": "Combine your Auth0 M2M Client ID, Client Secret, and Tenant Domain as https://<client_id>:<client_secret>@<tenant>.us.auth0.com."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://manage.auth0.com/",
+        "docs": "https://auth0.com/docs/api/management/v2"
+      }
+    }
+  ]
+}

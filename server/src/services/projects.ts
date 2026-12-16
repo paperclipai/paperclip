@@ -288,7 +288,14 @@ function deriveRepoNameFromRepoUrl(repoUrl: string | null): string | null {
   }
 }
 
-function deriveProjectCodebase(input: {
+export function toProjectWorkspace(
+  row: ProjectWorkspaceRow,
+  runtimeServices: WorkspaceRuntimeService[] = [],
+): ProjectWorkspace {
+  return toWorkspace(row, runtimeServices);
+}
+
+export function deriveProjectCodebase(input: {
   companyId: string;
   projectId: string;
   primaryWorkspace: ProjectWorkspace | null;
@@ -747,19 +754,41 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     id: string,
     options: { workspaceProvider?: boolean } = {},
   ): Promise<ProjectWithGoals | null> => {
+    if (!isUuidLike(id)) return null;
     const row = await db
       .select()
       .from(projects)
       .where(eq(projects.id, id))
       .then((rows) => rows[0] ?? null);
     if (!row) return null;
-    const [withGoals] = await attachGoals(db, [row]);
-    if (!withGoals) return null;
-    const [enriched] = await attachWorkspaces(db, [withGoals], options);
-    return enriched ?? null;
+    const executionWorkspacePolicy = parseProjectExecutionWorkspacePolicy(row.executionWorkspacePolicy);
+    const [[withGoals], [workspaceAttachments]] = await Promise.all([
+      attachGoals(db, [row]),
+      loadProjectWorkspaceAttachments(
+        db,
+        [{ id: row.id, companyId: row.companyId, executionWorkspacePolicy }],
+        options,
+      ),
+    ]);
+    if (!withGoals || !workspaceAttachments) return null;
+    return {
+      ...withGoals,
+      ...workspaceAttachments,
+    };
   };
 
   return {
+    listUrlKeyCandidates: async (
+      companyId: string,
+      urlKey: string,
+    ): Promise<Array<{ id: string; companyId: string; name: string }>> => {
+      const rows = await db
+        .select({ id: projects.id, companyId: projects.companyId, name: projects.name })
+        .from(projects)
+        .where(eq(projects.companyId, companyId));
+      return rows.filter((row) => deriveProjectUrlKey(row.name, row.id) === urlKey);
+    },
+
     // Project discovery never reads workspace JSON, goals, metrics, or full descriptions.
     listSummaries: async (companyId: string, opts: { limit: number; cursor?: string; includeArchived: boolean; candidateIds: string[] | null }): Promise<ProjectDiscoverySummary[]> => {
       return db.select({

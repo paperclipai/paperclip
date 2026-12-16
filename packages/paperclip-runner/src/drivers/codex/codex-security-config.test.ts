@@ -624,6 +624,28 @@ describe("Codex security configuration", () => {
     expect(planningArgs({ PAPERCLIP_RUNNER_NETWORK_ACCESS: "enabled" }).network)
       .toBe("permissions.paperclip-runner-workspace-read-only.network.enabled=true");
   });
+
+  it("omits the unused workspace-only profile in an external sandbox so many skills stay within launch arg bounds", () => {
+    const skillRoots = Array.from(
+      { length: 40 },
+      (_, index) =>
+        `/home/daytona/.paperclip/runner/sessions/019f6b9d-e844-4900-a154-b5cdc5da7489/filesystem/context/skills/${index}-${String(index).padStart(12, "a")}`,
+    );
+    const args = createIsolatedCodexAppServerArgs(
+      {
+        PAPERCLIP_RUNNER_EXTERNAL_SANDBOX: "1",
+        PAPERCLIP_RUNNER_NETWORK_ACCESS: "enabled",
+        HOME: "/home/daytona/.paperclip/codex-home",
+        CODEX_HOME: "/home/daytona/.paperclip/codex-home",
+      },
+      skillRoots,
+    );
+    expect(args.some((arg) => arg.startsWith("permissions.paperclip-runner-workspace-only."))).toBe(false);
+    expect(args).toContain('default_permissions="paperclip-runner-external-sandbox"');
+    expect(args).toContain('permissions.paperclip-runner-external-sandbox.filesystem={":root"="write"}');
+    expect(args).toContain('permissions.paperclip-runner-workspace-read-only.filesystem={":root"="read"}');
+    expect(Math.max(...args.map((arg) => arg.length))).toBeLessThanOrEqual(4096);
+  });
 });
 
 it("keeps certificate-trust names in the shell allowlist before sandbox injection", () => {

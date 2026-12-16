@@ -39,6 +39,7 @@ import { attentionService } from "../services/attention.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { decisionHistoryService } from "../services/decision-history.js";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
+import { scheduledProviderWaits } from "../services/attention-provider-limits.js";
 import { agentService } from "../services/agents.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 
@@ -107,6 +108,96 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
     });
     expect(JSON.stringify(plans.fresh)).toContain("heartbeat_run_events_retry_exhausted_idx");
     expect(JSON.stringify(plans.generic)).toContain("heartbeat_run_events_retry_exhausted_idx");
+
+    // Compact summary reads must omit `heartbeat_run_events.message` from the
+    // `latest_exhaustion` projection so Postgres can use an Index-Only Scan, and
+    // must keep status/scope predicates as SQL literals rather than bound params.
+    const compactSql = listAttentionExhaustedRuns(db, companyId, {
+      excludeClosedIssues: true,
+      compact: true,
+    }).toSQL();
+    expect(compactSql.sql).not.toMatch(/select distinct on \([^)]+\)[^]*?"heartbeat_run_events"\."message"\s+from/i);
+    expect(compactSql.params).not.toContain("failed");
+    expect(compactSql.params).not.toContain("timed_out");
+    expect(compactSql.params).not.toContain("terminated");
+    expect(compactSql.params).not.toContain("done");
+    expect(compactSql.params).not.toContain("cancelled");
+    expect(compactSql.params).not.toContain("chat");
+
+    // `scheduledProviderWaits` must use literal retry status predicates so
+    // `force_generic_plan` probes `heartbeat_runs_company_live_ctx_issue_idx`
+    // instead of scanning all historical company runs.
+    const noiseRuns = Array.from({ length: 120 }, (_, i) => ({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      status: "succeeded",
+      createdAt: new Date(older.getTime() + i * 1000),
+      updatedAt: new Date(older.getTime() + i * 1000),
+    }));
+    await db.insert(heartbeatRuns).values(noiseRuns);
+    const issueId = await insertIssue({ companyId, identifier: "IDX-W1", title: "Provider wait", status: "in_progress" });
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: sourceRunId,
+      companyId,
+      agentId: workerId,
+      scopeKind: "issue",
+      issueId,
+      status: "failed",
+      errorCode: "provider_limit_wait",
+      contextSnapshot: { issueId },
+      createdAt: tied,
+      updatedAt: tied,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      scopeKind: "issue",
+      issueId,
+      retryOfRunId: sourceRunId,
+      status: "scheduled_retry",
+      scheduledRetryAt: new Date("2099-01-01T00:00:00.000Z"),
+      contextSnapshot: { issueId },
+      createdAt: tied,
+      updatedAt: tied,
+    });
+    await db.$client.unsafe("VACUUM ANALYZE heartbeat_runs");
+
+    let waitSql = "";
+    let waitParams: unknown[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string" && args[0].includes("scheduled_provider_retry")) {
+        waitSql = args[0];
+        waitParams = Array.isArray(args[1]) ? args[1] : [];
+      }
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const waits = await scheduledProviderWaits(db, companyId);
+      expect(waits).toHaveLength(1);
+      expect(waits[0]?.id).toBe(sourceRunId);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    expect(waitParams).not.toContain("scheduled_retry");
+    expect(waitParams).not.toContain("queued");
+    const waitGenericPlan = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE scheduled_provider_waits_plan AS ${waitSql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE scheduled_provider_waits_plan(${waitParams.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE scheduled_provider_waits_plan");
+      return JSON.stringify(plan);
+    });
+    expect(waitGenericPlan).toMatch(
+      /heartbeat_runs_company_status_process_started_idx|heartbeat_runs_company_live_ctx_issue_idx/,
+    );
+    expect(waitGenericPlan).toContain("id = scheduled_provider_retry.retry_of_run_id");
   });
 
   it("keeps SQL statement text saved by older failed runs out of the attention inbox", async () => {

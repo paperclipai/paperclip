@@ -602,7 +602,7 @@ export function RecordDetail() {
 
   if (recordQuery.isLoading || recordView.kind === "reconnecting") {
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="mx-auto w-full max-w-(--page-shell-max-w) space-y-4">
         <Skeleton className="h-5 w-48" />
         <Skeleton className="h-9 w-2/3" />
         <Skeleton className="h-40 w-full" />
@@ -627,7 +627,7 @@ export function RecordDetail() {
   const database = databaseQuery.data ?? null;
 
   return (
-    <div className="mx-auto max-w-3xl space-y-5 pb-20 md:pb-10">
+    <div className="pb-20 md:pb-10">
       <RecordDetailContent
         mode="page"
         companyId={selectedCompanyId!}

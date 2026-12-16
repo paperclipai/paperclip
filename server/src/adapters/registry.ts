@@ -63,6 +63,7 @@ import {
   execute as cursorCloudExecute,
   getConfigSchema as getCursorCloudConfigSchema,
   sessionCodec as cursorCloudSessionCodec,
+  startsNoHostProcess as cursorCloudStartsNoHostProcess,
   testEnvironment as cursorCloudTestEnvironment,
 } from "@paperclipai/adapter-cursor-cloud/server";
 import { agentConfigurationDoc as cursorCloudAgentConfigurationDoc } from "@paperclipai/adapter-cursor-cloud";
@@ -120,12 +121,14 @@ import {
 } from "@paperclipai/adapter-opencode-local";
 import {
   execute as openclawGatewayExecute,
+  startsNoHostProcess as openclawGatewayStartsNoHostProcess,
   testEnvironment as openclawGatewayTestEnvironment,
 } from "@paperclipai/adapter-openclaw-gateway/server";
 import {
   agentConfigurationDoc as openclawGatewayAgentConfigurationDoc,
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
+import { gatewayAdapterNetwork } from "./gateway-network.js";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
@@ -854,6 +857,7 @@ const cursorLocalAdapter: ServerAdapterModule = {
 
 const cursorCloudAdapter: ServerAdapterModule = {
   type: "cursor_cloud",
+  startsNoHostProcess: cursorCloudStartsNoHostProcess,
   runtimeToolDelivery: "invocation_context",
   execute: cursorCloudExecute,
   testEnvironment: cursorCloudTestEnvironment,
@@ -950,7 +954,8 @@ const kimiLocalAdapter: ServerAdapterModule = {
 };
 
 const hermesGatewayAdapter: ServerAdapterModule = {
-  ...createHermesGatewayServerAdapter(),
+  ...createHermesGatewayServerAdapter({ network: gatewayAdapterNetwork }),
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
 };
 
@@ -961,9 +966,11 @@ const hermesLocalAdapter: ServerAdapterModule = {
 
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
+  startsNoHostProcess: openclawGatewayStartsNoHostProcess,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
-  execute: openclawGatewayExecute,
-  testEnvironment: openclawGatewayTestEnvironment,
+  execute: (ctx) => openclawGatewayExecute(ctx, gatewayAdapterNetwork()),
+  testEnvironment: (ctx) => openclawGatewayTestEnvironment(ctx, gatewayAdapterNetwork()),
   models: openclawGatewayModels,
   supportsLocalAgentJwt: false,
   supportsInstructionsBundle: false,
@@ -1014,6 +1021,8 @@ const piLocalAdapter: ServerAdapterModule = {
 
 const headlessAdapter: ServerAdapterModule = {
   type: "headless",
+  startsNoHostProcess: true,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
   execute: async (ctx) => {
     ctx.onDispatch?.();
@@ -1036,6 +1045,8 @@ Pull-only headless identity. Headless agents pull tasks and subscribe to board e
 };
 
 const adaptersByType = new Map<string, ServerAdapterModule>();
+
+const shippedAdapters = new WeakSet<ServerAdapterModule>();
 
 // For builtin types that are overridden by an external adapter, we keep the
 // original builtin so it can be restored when the override is deactivated.
@@ -1067,10 +1078,45 @@ function registerBuiltInAdapters() {
     headlessAdapter,
   ]) {
     adaptersByType.set(adapter.type, adapter);
+    shippedAdapters.add(adapter);
   }
 }
 
 registerBuiltInAdapters();
+
+export function adapterStartsNoHostProcess(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
+}
+
+export function adapterNeedsNoManagedSandbox(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.needsNoManagedSandbox === true;
+}
+
+const DEFAULT_INSTRUCTIONS_PATH_KEYS: Record<string, string> = {
+  claude_local: "instructionsFilePath",
+  codex_local: "instructionsFilePath",
+  droid_local: "instructionsFilePath",
+  gemini_local: "instructionsFilePath",
+  kimi_local: "instructionsFilePath",
+  opencode_local: "instructionsFilePath",
+  cursor: "instructionsFilePath",
+  pi_local: "instructionsFilePath",
+};
+
+export const DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES: ReadonlySet<string> = new Set(
+  Object.keys(DEFAULT_INSTRUCTIONS_PATH_KEYS),
+);
+
+export function adapterInstructionsPathKey(adapterType: string | null | undefined): string | null {
+  if (!adapterType) return null;
+  const adapter = findActiveServerAdapter(adapterType);
+  if (adapter?.instructionsPathKey) return adapter.instructionsPathKey;
+  if (adapter?.supportsInstructionsBundle === true) return "instructionsFilePath";
+  if (adapter?.supportsInstructionsBundle === false) return null;
+  return DEFAULT_INSTRUCTIONS_PATH_KEYS[adapterType] ?? null;
+}
 
 // ---------------------------------------------------------------------------
 // Load external adapter plugins (e.g. droid_local)

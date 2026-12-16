@@ -44,18 +44,27 @@ credentials, query strings, fragments, and wildcards are ignored. Matching is
 by exact normalized origin, so allowing one port does not allow another.
 Link-local destinations remain denied even when explicitly listed.
 
+On a Cloud managed instance, the OpenClaw and Hermes gateway adapters follow the
+same rules and use the same list. For a WebSocket gateway, list the `http` or
+`https` form of its origin: `http://host:port` allows `ws://host:port`. On a
+self-hosted instance these two adapters can connect to any address, because the
+gateway often runs on the same machine or network.
+
 ## Company Deletion Toggle
 
-Company deletion is intended as a dev/debug capability and can be disabled at runtime:
+Permanent company deletion needs the company `owner` role, an instance admin or
+the local board. An operator can also turn it off for everyone:
 
 ```sh
 PAPERCLIP_ENABLE_COMPANY_DELETION=false
 ```
 
-Default behavior:
+With an explicit `false`, the server refuses every deletion request with a 403.
+When the variable is unset, the server accepts deletion from the people above.
 
-- `local_trusted`: enabled
-- `authenticated`: disabled
+`/api/health` reports the toggle as `features.companyDeletionEnabled`. When it
+is unset, that value is `true` for `local_trusted` and `false` for
+`authenticated`. An unset `false` is informational: it does not block an owner.
 
 ## Cloud startup configuration
 

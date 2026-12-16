@@ -148,12 +148,15 @@ export function AuditHub({ section }: { section: AuditSection }) {
         />
       ) : section === "runs" ? (
         <AuditRuns companyId={selectedCompanyId} routineId={routineId} />
-      ) : section === "budgets" ? (
-        <Costs embedded initialTab="budgets" lockTab />
       ) : section === "timeline" ? (
         <Timeline embedded />
       ) : (
-        <Costs embedded initialTab="overview" hideBudgetsTab />
+        <Costs
+          embedded
+          initialTab={section === "budgets" ? "budgets" : "overview"}
+          lockTab={section === "budgets"}
+          hideBudgetsTab={section !== "budgets"}
+        />
       )}
     </div>
   );
