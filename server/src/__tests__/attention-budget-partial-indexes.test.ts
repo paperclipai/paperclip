@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gt, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -20,11 +20,13 @@ import {
 } from "@paperclipai/db";
 import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
 import { scheduledProviderWaits } from "../services/attention-provider-limits.js";
+import { listAttentionRetentionCandidates } from "../services/attention-retention.js";
 import { budgetService } from "../services/budgets.js";
+import { pendingUserRequestInteractionCondition } from "../services/issue-participation.js";
 import { issueService } from "../services/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries, type CapturedQuery, type GenericPlanNode } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, type GenericPlanNode } from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATTENTION_BUDGET_INDEX_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -43,56 +45,19 @@ const INDEX_SCAN_NODE_TYPES = new Set([
   "Bitmap Index Scan",
 ]);
 
-function flattenPlanJson(node: Record<string, unknown>, out: GenericPlanNode[] = []): GenericPlanNode[] {
-  out.push({
-    type: String(node["Node Type"] ?? ""),
-    index: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
-    relation: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
-    sortKey: Array.isArray(node["Sort Key"]) ? node["Sort Key"].map(String) : undefined,
-    loops: typeof node["Actual Loops"] === "number" ? node["Actual Loops"] : undefined,
-    removed: Number(node["Rows Removed by Filter"] ?? 0),
-  });
-  if (Array.isArray(node.Plans)) {
-    for (const child of node.Plans) flattenPlanJson(child as Record<string, unknown>, out);
-  }
-  return out;
-}
-
-async function explainPreparedGenericPlanNoSeqScan(
-  planDb: ReturnType<typeof createDb>,
-  captured: CapturedQuery,
-): Promise<GenericPlanNode[]> {
-  const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-  return planDb.$client.begin(async (tx) => {
-    await tx.unsafe("SET LOCAL enable_seqscan = off");
-    await tx.unsafe("SET LOCAL plan_cache_mode = 'force_generic_plan'");
-    await tx.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
-    try {
-      const [meta] = await tx`
-        select parameter_types::text[] as parameter_types
-        from pg_prepared_statements
-        where name = ${stmtName}
-      `;
-      const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
-      const argsSql = captured.params
-        .map((val, idx) => {
-          const typ = paramTypes[idx] ?? "text";
-          if (val === null || val === undefined) return `NULL::${typ}`;
-          if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
-          if (Array.isArray(val)) {
-            return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
-          }
-          return `'${String(val).replace(/'/g, "''")}'::${typ}`;
-        })
-        .join(", ");
-      const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
-      const [explained] = await tx.unsafe(`EXPLAIN (FORMAT JSON) ${execSql}`);
-      const rootPlan = (explained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
-      return flattenPlanJson(rootPlan);
-    } finally {
-      await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
-    }
-  });
+function expectIndexedGenericPlanWithoutSeqScan(
+  plan: GenericPlanNode[],
+  expectedIndex: (typeof EXPECTED_PARTIAL_INDEXES)[number],
+  targetRelation: string,
+) {
+  expect(
+    plan.some((node) => node.index === expectedIndex && INDEX_SCAN_NODE_TYPES.has(node.type)),
+    `expected ${expectedIndex} in generic plan: ${JSON.stringify(plan)}`,
+  ).toBe(true);
+  expect(
+    plan.some((node) => node.type === "Seq Scan" && node.relation === targetRelation),
+    `unexpected Seq Scan on ${targetRelation} in generic plan: ${JSON.stringify(plan)}`,
+  ).toBe(false);
 }
 
 describe.skipIf(!support.supported)("attention and budget concurrent partial indexes", () => {
@@ -104,7 +69,7 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
     database = externalDatabaseUrl
       ? { connectionString: externalDatabaseUrl, cleanup: async () => {} }
       : await startEmbeddedPostgresTestDatabase("attention-budget-partial-indexes-");
-    db = createDb(database.connectionString);
+    db = createDb(database.connectionString, { maxConnections: 1 });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -112,7 +77,22 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
     await database?.cleanup();
   });
 
-  it("creates all five partial indexes valid and ready and re-applies idempotently", async () => {
+  it("creates all five partial indexes valid and ready and re-executes top-level DDL idempotently", async () => {
+    const journalTables = await db.$client<{ schema_name: string }[]>`
+      SELECT n.nspname AS schema_name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relname = '__drizzle_migrations' AND c.relkind = 'r'
+    `;
+    expect(journalTables.length).toBeGreaterThan(0);
+    const schemaName = journalTables[0]!.schema_name === "public" ? "public" : "drizzle";
+    const deleted = await db.$client.unsafe<{ id: number }[]>(
+      `DELETE FROM "${schemaName}"."__drizzle_migrations"
+       WHERE id = (SELECT id FROM "${schemaName}"."__drizzle_migrations" ORDER BY id DESC LIMIT 1)
+       RETURNING id`,
+    );
+    expect(deleted).toHaveLength(1);
+
     await applyPendingMigrations(database.connectionString);
 
     const rows = await db.$client<{ relname: string; indisvalid: boolean; indisready: boolean }[]>`
@@ -319,6 +299,15 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
       assignedAgentId: agentId,
     });
     await db.$client`
+      WITH historical_chat_issues AS (
+        INSERT INTO issues (company_id, title, status, assignee_agent_id)
+        SELECT ${companyId}, 'Historical chat task ' || g, 'done', ${agentId}
+        FROM generate_series(1, 250) g
+        RETURNING id
+      ),
+      numbered AS (
+        SELECT id, row_number() OVER () AS rn FROM historical_chat_issues
+      )
       INSERT INTO chat_conversations (
         company_id, endpoint_id, issue_id, external_conversation_id,
         external_thread_id, session_generation, external_label, state
@@ -326,13 +315,13 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
       SELECT
         ${companyId},
         ${endpointId},
-        ${interactionIssue!.id},
-        'C-HIST-' || g,
-        'T-HIST-' || g,
+        h.id,
+        'C-HIST-' || h.rn,
+        'T-HIST-' || h.rn,
         1,
-        'Completed thread ' || g,
-        CASE WHEN g % 3 = 0 THEN 'active' ELSE 'completed' END
-      FROM generate_series(1, 250) g
+        'Completed thread ' || h.rn,
+        CASE WHEN h.rn % 3 = 0 THEN 'active' ELSE 'completed' END
+      FROM numbered h
     `;
     await db.insert(chatConversations).values({
       companyId,
@@ -344,58 +333,74 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
       state: "waiting",
     });
 
-    // 5. Historical resolved interactions + pending interaction for issue_thread_interactions_company_pending_created_idx
+    // 5. Historical resolved interactions across distinct issues + pending board & user interactions for
+    //    listAttentionRetentionCandidates and pendingUserRequestInteractionCondition
+    const targetUserId = `user-${randomUUID()}`;
     await db.$client`
+      WITH historical_issues AS (
+        SELECT id, row_number() OVER () AS rn
+        FROM issues
+        WHERE company_id = ${companyId} AND status = 'done'
+      )
       INSERT INTO issue_thread_interactions (
-        company_id, issue_id, kind, status, payload, resolved_at, created_at, updated_at
+        company_id, issue_id, kind, status, addressee_user_id, payload, resolved_at, created_at, updated_at
       )
       SELECT
         ${companyId},
-        ${interactionIssue!.id},
+        h.id,
         'ask_user_questions',
         'answered',
-        '{"questions":[]}'::jsonb,
-        now() - ((300 - g) * interval '1 minute'),
-        now() - ((300 - g) * interval '1 minute'),
-        now() - ((300 - g) * interval '1 minute')
-      FROM generate_series(1, 250) g
+        CASE WHEN h.rn % 2 = 0 THEN ${targetUserId} ELSE NULL END,
+        jsonb_build_object('questions', jsonb_build_array(jsonb_build_object('prompt', repeat('detail ', 100)))),
+        now() - ((300 - h.rn) * interval '1 minute'),
+        now() - ((300 - h.rn) * interval '1 minute'),
+        now() - ((300 - h.rn) * interval '1 minute')
+      FROM historical_issues h
     `;
-    await db.insert(issueThreadInteractions).values({
-      companyId,
-      issueId: interactionIssue!.id,
-      kind: "ask_user_questions",
-      status: "pending",
-      payload: { questions: [] } as unknown as (typeof issueThreadInteractions.$inferInsert)["payload"],
-    });
+    const [pendingBoardInteraction, pendingUserInteraction] = await db
+      .insert(issueThreadInteractions)
+      .values([
+        {
+          companyId,
+          issueId: interactionIssue!.id,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: null,
+          payload: { questions: [] } as unknown as (typeof issueThreadInteractions.$inferInsert)["payload"],
+        },
+        {
+          companyId,
+          issueId: interactionIssue!.id,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: targetUserId,
+          payload: { questions: [] } as unknown as (typeof issueThreadInteractions.$inferInsert)["payload"],
+        },
+      ])
+      .returning();
 
     await db.$client.unsafe(
-      "ANALYZE heartbeat_runs, budget_policies, issue_relations, issue_recovery_actions, chat_endpoints, chat_conversations, issue_thread_interactions, issues, agents",
+      "ANALYZE heartbeat_runs, budget_policies, issue_relations, issue_recovery_actions, chat_endpoints, chat_conversations, issue_thread_interactions, issues, agents, companies",
     );
 
     // Query 1: budgetService(db).overview pending cost accounting branch
     const budgetCapture = await captureClientQueries(db, () => budgetService(db).overview(companyId));
     const budgetQuery = budgetCapture.queries.find((q) => q.query.includes("cost_accounting_pending = true"));
     expect(budgetQuery, "expected budget overview query with cost_accounting_pending = true").toBeDefined();
-    const budgetPlan = await explainPreparedGenericPlanNoSeqScan(db, budgetQuery!);
-    expect(
-      budgetPlan.some(
-        (node) => node.index === "heartbeat_runs_company_cost_pending_idx" && INDEX_SCAN_NODE_TYPES.has(node.type),
-      ),
-      `expected heartbeat_runs_company_cost_pending_idx in plan: ${JSON.stringify(budgetPlan)}`,
-    ).toBe(true);
+    const budgetPlan = await explainGenericPlan(db, budgetQuery!);
+    expectIndexedGenericPlanWithoutSeqScan(budgetPlan, "heartbeat_runs_company_cost_pending_idx", "heartbeat_runs");
 
     // Query 2: scheduledProviderWaits active retry probe
     const providerWaitCapture = await captureClientQueries(db, () => scheduledProviderWaits(db, companyId));
     expect(providerWaitCapture.result).toHaveLength(1);
     const providerWaitQuery = providerWaitCapture.queries.find((q) => q.query.includes("scheduled_provider_retry"));
     expect(providerWaitQuery, "expected scheduledProviderWaits query").toBeDefined();
-    const providerWaitPlan = await explainPreparedGenericPlanNoSeqScan(db, providerWaitQuery!);
-    expect(
-      providerWaitPlan.some(
-        (node) => node.index === "heartbeat_runs_company_retry_of_active_idx" && INDEX_SCAN_NODE_TYPES.has(node.type),
-      ),
-      `expected heartbeat_runs_company_retry_of_active_idx in plan: ${JSON.stringify(providerWaitPlan)}`,
-    ).toBe(true);
+    const providerWaitPlan = await explainGenericPlan(db, providerWaitQuery!);
+    expectIndexedGenericPlanWithoutSeqScan(
+      providerWaitPlan,
+      "heartbeat_runs_company_retry_of_active_idx",
+      "heartbeat_runs",
+    );
 
     // Query 3: readIssueBlockerAttentionBatch live recoveryActionId probe on heartbeat_runs
     const blockedRoots = await issueService(db).listBlockerAttentionRoots(companyId, { status: "blocked" });
@@ -407,60 +412,51 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
       (q) => q.query.includes("from \"heartbeat_runs\"") && q.query.includes("recoveryActionId"),
     );
     expect(liveRecoveryRunQuery, "expected heartbeat_runs recoveryActionId query").toBeDefined();
-    const liveRecoveryPlan = await explainPreparedGenericPlanNoSeqScan(db, liveRecoveryRunQuery!);
-    expect(
-      liveRecoveryPlan.some(
-        (node) =>
-          node.index === "heartbeat_runs_company_live_recovery_action_idx" && INDEX_SCAN_NODE_TYPES.has(node.type),
-      ),
-      `expected heartbeat_runs_company_live_recovery_action_idx in plan: ${JSON.stringify(liveRecoveryPlan)}`,
-    ).toBe(true);
+    const liveRecoveryPlan = await explainGenericPlan(db, liveRecoveryRunQuery!);
+    expectIndexedGenericPlanWithoutSeqScan(
+      liveRecoveryPlan,
+      "heartbeat_runs_company_live_recovery_action_idx",
+      "heartbeat_runs",
+    );
 
     // Query 4: loadIdleExternalChatIssueIds waiting conversation probe
     const idleChatCapture = await captureClientQueries(db, () => loadIdleExternalChatIssueIds(db, companyId));
     expect(idleChatCapture.result).toEqual([waitingChatIssue!.id]);
     expect(idleChatCapture.queries).toHaveLength(1);
-    const idleChatPlan = await explainPreparedGenericPlanNoSeqScan(db, idleChatCapture.queries[0]!);
-    expect(
-      idleChatPlan.some(
-        (node) =>
-          node.index === "chat_conversations_company_waiting_endpoint_issue_idx" &&
-          INDEX_SCAN_NODE_TYPES.has(node.type),
-      ),
-      `expected chat_conversations_company_waiting_endpoint_issue_idx in plan: ${JSON.stringify(idleChatPlan)}`,
-    ).toBe(true);
+    const idleChatPlan = await explainGenericPlan(db, idleChatCapture.queries[0]!);
+    expectIndexedGenericPlanWithoutSeqScan(
+      idleChatPlan,
+      "chat_conversations_company_waiting_endpoint_issue_idx",
+      "chat_conversations",
+    );
 
-    // Query 5: company-scoped pending issue_thread_interactions ordered/filtered by created_at
+    // Query 5a: listAttentionRetentionCandidates company-wide pending interaction scan
+    const retentionCapture = await captureClientQueries(db, () =>
+      listAttentionRetentionCandidates(db, { companyId, sourceKind: "issue_thread_interaction" }),
+    );
+    expect(retentionCapture.result.map((row) => row.sourceId)).toEqual([pendingBoardInteraction!.id]);
+    expect(retentionCapture.queries).toHaveLength(1);
+    const retentionPlan = await explainGenericPlan(db, retentionCapture.queries[0]!);
+    expectIndexedGenericPlanWithoutSeqScan(
+      retentionPlan,
+      "issue_thread_interactions_company_pending_created_idx",
+      "issue_thread_interactions",
+    );
+
+    // Query 5b: pendingUserRequestInteractionCondition unread/participation cutoff probe on (company_id, created_at) WHERE status = 'pending'
     const cutoff = new Date(Date.now() - 60_000);
-    const pendingInteractionsCapture = await captureClientQueries(db, () =>
+    const pendingRequestCapture = await captureClientQueries(db, () =>
       db
-        .select({
-          id: issueThreadInteractions.id,
-          issueId: issueThreadInteractions.issueId,
-          createdAt: issueThreadInteractions.createdAt,
-        })
+        .select({ id: issueThreadInteractions.id })
         .from(issueThreadInteractions)
-        .where(
-          and(
-            eq(issueThreadInteractions.companyId, companyId),
-            sql`${issueThreadInteractions.status} = 'pending'`,
-            gt(issueThreadInteractions.createdAt, cutoff),
-          ),
-        )
-        .orderBy(desc(issueThreadInteractions.createdAt)),
+        .where(pendingUserRequestInteractionCondition(companyId, targetUserId, sql`${cutoff.toISOString()}::timestamptz`)),
     );
-    expect(pendingInteractionsCapture.result).toHaveLength(1);
-    const pendingInteractionsPlan = await explainPreparedGenericPlanNoSeqScan(
-      db,
-      pendingInteractionsCapture.queries[0]!,
+    expect(pendingRequestCapture.result).toEqual([{ id: pendingUserInteraction!.id }]);
+    const pendingRequestPlan = await explainGenericPlan(db, pendingRequestCapture.queries[0]!);
+    expectIndexedGenericPlanWithoutSeqScan(
+      pendingRequestPlan,
+      "issue_thread_interactions_company_pending_created_idx",
+      "issue_thread_interactions",
     );
-    expect(
-      pendingInteractionsPlan.some(
-        (node) =>
-          node.index === "issue_thread_interactions_company_pending_created_idx" &&
-          INDEX_SCAN_NODE_TYPES.has(node.type),
-      ),
-      `expected issue_thread_interactions_company_pending_created_idx in plan: ${JSON.stringify(pendingInteractionsPlan)}`,
-    ).toBe(true);
   });
 });
