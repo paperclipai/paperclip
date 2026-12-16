@@ -6,8 +6,45 @@ import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const OVERVIEW_RECENT_TASKS_LIMIT = 5;
+export const OVERVIEW_ACTIVITY_LIMIT = 200;
+const OVERVIEW_ACTIVITY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const OVERVIEW_ACTIVITY_BUCKET_MS = 5 * 60 * 1000;
 const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
 const OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS = 60_000;
+
+export function agentOverviewActivitySinceIso(nowMs = Date.now()): string {
+  const bucketedNow = Math.floor(nowMs / OVERVIEW_ACTIVITY_BUCKET_MS) * OVERVIEW_ACTIVITY_BUCKET_MS;
+  return new Date(bucketedNow - OVERVIEW_ACTIVITY_WINDOW_MS).toISOString();
+}
+
+export function agentOverviewActivitySummaryQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  enabled: boolean;
+  nowMs?: number;
+  cap?: number;
+  getActivitySummary?: typeof agentsApi.activitySummary;
+}) {
+  const getActivitySummary = input.getActivitySummary ?? agentsApi.activitySummary;
+  const cap = input.cap ?? OVERVIEW_ACTIVITY_LIMIT;
+  return {
+    queryKey: [
+      ...queryKeys.activity(input.companyId ?? "__none__"),
+      "agent-overview-summary",
+      input.agentId ?? "__none__",
+      cap,
+    ] as const,
+    queryFn: () =>
+      getActivitySummary(
+        input.agentId!,
+        { since: agentOverviewActivitySinceIso(input.nowMs), cap },
+        input.companyId ?? undefined,
+      ),
+    enabled: Boolean(input.companyId && input.agentId && input.enabled),
+    staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
 
 export function selectAgentOverviewRecentIssues<T>(issues: readonly T[] | undefined): T[] {
   // The server ranks participant issues by canonical activity (latest of
