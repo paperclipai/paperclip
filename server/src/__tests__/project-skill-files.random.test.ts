@@ -180,13 +180,14 @@ describe("skills in random layouts of projects, nested projects and links", () =
     const seen: string[] = [];
     let folder: SkillFolder | null = null;
     let outcome = "";
+    let isListRefused = false;
     try {
       folder = await skillFolderInProject(shown(directory), roots.map(shown), { links: linkMode, mustBeKnown });
       if (folder.project) {
         if (action === "read") seen.push((await readSkillFolderFile(folder, "SKILL.md")).bytes.toString());
         if (action === "list") {
           const files: string[] = [];
-          await listSkillFolder(folder, null);
+          await listSkillFolder(folder, null, [], true).catch((error) => { isListRefused = true; seen.push(String(error)); });
           await walkSkillFolder(folder, "", files, []);
           for (const file of files) seen.push((await readSkillFolderFile(folder, file)).bytes.toString());
         }
@@ -207,6 +208,7 @@ describe("skills in random layouts of projects, nested projects and links", () =
     for (const root of roots) followedRoots.push(await realOrNull(root) ?? root);
 
     const story = JSON.stringify({ seed, isTopLevel, directory, roots, owner, changeFrom, swapped, target, isMidway, swapStep, action, linkMode, mustBeKnown, outcome }, null, 1);
+    expect(isListRefused, `a list stopped\n${story}`).toBe(false);
     if (action === "save" && await real.lstat(backup).then(() => true, () => false)) {
       for (const value of (await snapshot(backup)).values()) if (value.startsWith("file ")) seen.push(value.slice(value.indexOf("text of ")));
     }

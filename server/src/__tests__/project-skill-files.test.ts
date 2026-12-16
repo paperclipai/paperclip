@@ -6,7 +6,7 @@ import path from "node:path";
 import express from "express";
 import { eq } from "drizzle-orm";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { agents, companies, companyMemberships, companySkills, createDb, projects, projectWorkspaces } from "@paperclipai/db";
@@ -240,6 +240,93 @@ describe.skipIf(!support.supported)("project skill files", () => {
     } else expect(files).toEqual(["SKILL.md", "scripts", "scripts/image.png", "scripts/run.sh"]);
     expect((await fs.readFile(path.join(source, "scripts/image.png"))).equals(image)).toBe(true);
     expect((await fs.stat(path.join(source, "scripts/run.sh"))).mode & 0o100).toBe(0o100);
+  });
+
+  describe("when the skill changes while Paperclip reads it", () => {
+    const OUTSIDE_REASON = "it points outside the project";
+    const CHANGED_REASON = "it changed while Paperclip read the skill";
+    const remove = (target: string) => fs.rm(target, { recursive: true });
+    const CHANGES: Array<{ what: string; after: string; change: () => Promise<void>; kept: string[]; message: string }> = [
+      { what: "a link replaces a folder", after: "references", change: () => replace(path.join(skillDir, "references"), outside),
+        kept: ["SKILL.md"], message: `references (${OUTSIDE_REASON})` },
+      { what: "a link replaces a deeper folder", after: "note.md", change: () => replace(path.join(skillDir, "references/deep"), outside),
+        kept: ["SKILL.md", "references/note.md"], message: `references/deep (${OUTSIDE_REASON})` },
+      { what: "a link replaces a file", after: "more.md", change: () => replace(path.join(skillDir, "references/note.md"), path.join(outside, "note.md")),
+        kept: ["SKILL.md", "references/deep/more.md"], message: `references/note.md (${OUTSIDE_REASON})` },
+      { what: "a link replaces SKILL.md", after: "more.md", change: () => replace(path.join(skillDir, "SKILL.md"), path.join(outside, "SKILL.md")),
+        kept: ["SKILL.md", "references/deep/more.md", "references/note.md"], message: `SKILL.md (${OUTSIDE_REASON})` },
+      { what: "a link replaces the skill folder", after: "more.md", change: () => replace(skillDir, outside),
+        kept: ["SKILL.md"], message: `SKILL.md (${OUTSIDE_REASON})` },
+      { what: "a folder disappears", after: "references", change: () => remove(path.join(skillDir, "references")),
+        kept: ["SKILL.md"], message: `references (${CHANGED_REASON})` },
+      { what: "a file disappears", after: "more.md", change: () => remove(path.join(skillDir, "references/note.md")),
+        kept: ["SKILL.md", "references/deep/more.md"], message: `references/note.md (${CHANGED_REASON})` },
+      { what: "a folder replaces a file", after: "more.md", change: async () => {
+        await remove(path.join(skillDir, "references/note.md"));
+        await fs.mkdir(path.join(skillDir, "references/note.md"));
+      }, kept: ["SKILL.md", "references/deep/more.md"], message: `references/note.md (${CHANGED_REASON})` },
+      { what: "SKILL.md disappears", after: "references", change: () => remove(path.join(skillDir, "SKILL.md")),
+        kept: ["SKILL.md", "references/deep/more.md", "references/note.md"], message: `SKILL.md (${CHANGED_REASON})` },
+      { what: "the skill folder disappears", after: "more.md", change: () => remove(skillDir),
+        kept: ["SKILL.md"], message: `SKILL.md (${CHANGED_REASON})` },
+    ];
+    let isChanged: boolean;
+    const changeAfterListing = (name: string, change: () => Promise<void>, moment = 1) => {
+      isChanged = false;
+      let listings = 0;
+      const readdir = fs.readdir.bind(fs);
+      vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof readdir>) => {
+        const location = await fs.realpath(String(args[0])).catch(() => "");
+        const entries = await readdir(...args);
+        if ((location === skillDir || location.startsWith(`${skillDir}/`)) && entries.some((entry: unknown) => (entry as { name?: string }).name === name) && (listings += 1) === moment) {
+          isChanged = true;
+          await change();
+        }
+        return entries;
+      }) as never);
+    };
+    beforeEach(async () => {
+      await fs.mkdir(path.join(skillDir, "references/deep"), { recursive: true });
+      await fs.writeFile(path.join(skillDir, "references/deep/more.md"), "inside more\n");
+      await fs.writeFile(path.join(outside, "more.md"), `${OUTSIDE}\n`);
+    });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it.each(CHANGES.flatMap((entry) => [{ ...entry, snapshotLatest: true }, { ...entry, snapshotLatest: false }]))(
+      "a run goes on with the other files and says so: $what (saves a version: $snapshotLatest)", async ({ after, change, kept, message, snapshotLatest }) => {
+        const original = path.join(path.dirname(workspace), "original");
+        await fs.cp(skillDir, original, { recursive: true });
+        const reports: string[][] = [];
+        for (let moment = 1; ; moment += 1) {
+          await fs.rm(skillDir, { recursive: true, force: true });
+          await fs.cp(original, skillDir, { recursive: true });
+          const messages: string[] = [];
+          changeAfterListing(after, change, moment);
+          const entries = await companySkillService(db)
+            .listRuntimeSkillEntries(companyId, { snapshotLatest, onFilesLeftOut: async (text) => { messages.push(text); } });
+          vi.restoreAllMocks();
+          if (!isChanged) break;
+          const entry = entries.find(({ key }) => key.includes("example"))!;
+          const files = (await fs.readdir(entry.source, { recursive: true }).catch(() => [])).filter((name) => name.endsWith(".md")).sort();
+          for (const file of files) expect(await fs.readFile(path.join(entry.source, file), "utf8")).toContain("inside");
+          if (messages.join().includes(message)) {
+            expect(entry.sourceStatus).toBe("available");
+            expect(files).toEqual(kept);
+          }
+          reports.push(messages);
+        }
+        expect(reports.flat().join()).toContain(message);
+      }, 30_000);
+
+    it.each(CHANGES.slice(0, 2))("an import is refused: $what", async ({ after, change }) => {
+      await db.delete(companySkills).where(eq(companySkills.id, skillId));
+      actor = admin();
+      changeAfterListing(after, change);
+      const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source: skillDir });
+      expect(isChanged).toBe(true);
+      expect(response.status).toBe(422);
+      expect((await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).filter(({ name }) => name === "Example")).toEqual([]);
+    });
   });
 
   it("keeps one saved version when nothing changes", async () => {

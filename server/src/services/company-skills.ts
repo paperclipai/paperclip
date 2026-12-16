@@ -15,7 +15,7 @@ import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-
 import { isOutsideFolderError } from "@paperclipai/adapter-utils/folder-files";
 import {
   assertSkillFileChangeable, assertSkillPathInside, copySkillFolderEntry, describeLeftOutSkillFiles, describeLeftOutSkillFolder,
-  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, isWrittenInProject, listSkillFolder, listSkillFolderEntries, readSkillFolderFile, removeFromSkillFolder,
+  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, isWrittenInProject, leaveOutSkillFile, listSkillFolder, listSkillFolderEntries, readSkillFolderFile, removeFromSkillFolder,
   skillFolderInProject, skillLinksError, walkSkillFolder, skillFileLinkError, writeSkillFolderFile,
   type LeftOutSkillFile, type SkillFolder,
 } from "./project-skill-files.js";
@@ -1515,8 +1515,9 @@ async function collectLocalSkillInventory(
   folder: SkillFolder,
   mode: LocalSkillInventoryMode = "full",
   leftOut?: LeftOutSkillFile[],
+  isRun = false,
 ): Promise<CompanySkillFileInventoryEntry[]> {
-  const files = await listSkillFolder(folder, mode === "full" ? null : PROJECT_ROOT_SKILL_SUBDIRECTORIES, leftOut);
+  const files = await listSkillFolder(folder, mode === "full" ? null : PROJECT_ROOT_SKILL_SUBDIRECTORIES, leftOut, isRun);
   if (!files) throw unprocessable(`No SKILL.md file was found in ${folder.directory}.`);
   return files
     .map((relativePath) => ({
@@ -1860,7 +1861,7 @@ async function readLocalSkillImports(
   for (const skillPath of skillPaths) {
     const skillDir = path.posix.dirname(skillPath);
     const skillLinks = links.filter((entry) => skillDir === "." ? isProjectRootSkillPath(entry) : entry.startsWith(`${skillDir}/`));
-    if (rootFolder.project && skillLinks.length > 0) throw skillLinksError(path.join(root, skillDir), skillLinks.map((entry) => ({ path: entry, isOutside: false })));
+    if (rootFolder.project && skillLinks.length > 0) throw skillLinksError(path.join(root, skillDir), skillLinks.map((entry) => ({ path: entry, reason: "link" as const })));
     const inventory = allFiles
       .filter((entry) => entry === skillPath || entry.startsWith(`${skillDir}/`))
       .map((entry) => {
@@ -3518,15 +3519,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function readSkillInventory(
-    folder: SkillFolder, inventory: CompanySkillFileInventoryEntry[], savedMarkdown: string | null, leftOut: LeftOutSkillFile[] = [],
+    folder: SkillFolder, inventory: CompanySkillFileInventoryEntry[], savedMarkdown: string | null, leftOut?: LeftOutSkillFile[],
   ): Promise<CompanySkillVersionFileInventoryEntry[]> {
     const files = await Promise.all(inventory.map(async (entry) => {
       try {
         const { bytes, mode } = await readSkillFolderFile(folder, entry.path);
         return snapshotFile(entry.path, entry.kind, bytes, Boolean(mode & 0o111));
       } catch (error) {
-        if (!isOutsideFolderError(error)) throw error;
-        if (!leftOut.some((file) => file.path === entry.path)) leftOut.push({ path: entry.path, isOutside: true });
+        if (leftOut) leaveOutSkillFile(leftOut, entry.path, error);
+        else if (!isOutsideFolderError(error)) throw error;
         return entry.path === "SKILL.md" && savedMarkdown !== null
           ? snapshotFile(entry.path, entry.kind, Buffer.from(savedMarkdown, "utf8"), false) : null;
       }
@@ -3535,9 +3536,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function collectVersionFileInventoryFromDirectory(
-    folder: SkillFolder, savedMarkdown: string | null = null, leftOut: LeftOutSkillFile[] = [],
+    folder: SkillFolder, savedMarkdown: string | null = null, leftOut?: LeftOutSkillFile[],
   ): Promise<CompanySkillVersionFileInventoryEntry[]> {
-    return readSkillInventory(folder, await collectLocalSkillInventory(folder, "full", leftOut), savedMarkdown, leftOut);
+    return readSkillInventory(folder, await collectLocalSkillInventory(folder, "full", leftOut, leftOut !== undefined), savedMarkdown, leftOut);
   }
 
   async function ensureBundledSkillReleases(
@@ -6828,7 +6829,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (!folder.project) return { status: "available", source: folder.directory };
       const leftOut: LeftOutSkillFile[] = [];
       const files = await readSkillInventory(folder,
-        await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill), leftOut), skill.markdown, leftOut);
+        await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill), leftOut, true), skill.markdown, leftOut);
       if (leftOut.length > 0) await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, leftOut));
       try {
         return { status: "available", source: await cacheProjectSkillFiles(companyId, skill, files) };
