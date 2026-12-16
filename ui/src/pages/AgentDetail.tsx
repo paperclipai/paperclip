@@ -2943,7 +2943,7 @@ export function PromptsTab({
             <div role="alert" className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
               <p className="text-sm text-destructive">
                 {saveFile.error
-                  ? `${saveFile.error.message} ${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`
+                  ? `${describeError(saveFile.error, { action: "save this file" }).body} ${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`
                   : `${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`}
               </p>
               <div className="flex flex-wrap items-center gap-2">
