@@ -17,7 +17,7 @@ export function codexWindowsPlatformEnvironment(
   isRemote: boolean,
 ): Record<string, string> {
   if (platform !== "win32" || isRemote) return {};
-  const allowed = new Set(["SYSTEMROOT", "WINDIR", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA"]);
+  const allowed = new Set(["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA"]);
   const present = new Set(Object.keys(environment).map((key) => key.toUpperCase()));
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(inherited)) {

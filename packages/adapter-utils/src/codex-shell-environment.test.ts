@@ -22,6 +22,16 @@ it("keeps the Windows sandbox profile path local and honors explicit overrides",
   expect(codexWindowsPlatformEnvironment({}, host, "linux", false)).toEqual({});
 });
 
+it("keeps the Windows system drive separate from the user home drive for local Codex shells", () => {
+  const host = { SystemDrive: "C:", HOMEDRIVE: "D:", ProgramData: "C:\\ProgramData" };
+  const local = codexWindowsPlatformEnvironment({}, host, "win32", false);
+  expect(local).toEqual({ SystemDrive: "C:", HOMEDRIVE: "D:" });
+  expect(codexShellEnvironmentKeys(local, {}, false)).toContain("SystemDrive");
+  expect(codexWindowsPlatformEnvironment({ SYSTEMDRIVE: "E:" }, host, "win32", false)).toEqual({ HOMEDRIVE: "D:" });
+  expect(codexWindowsPlatformEnvironment({}, host, "win32", true)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, host, "linux", false)).toEqual({});
+});
+
 it("keeps a single usable Windows profile key without putting the profile value in shell policy", () => {
   const profile = "C:\\Users\\Renée Test\\AppData\\Local";
   const host = { LocalAppData: " ", localappdata: profile, LOCALAPPDATA: "D:\\other" };
