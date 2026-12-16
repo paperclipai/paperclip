@@ -172,13 +172,6 @@ export const queryKeys = {
         filters.to ?? "",
       ] as const,
   },
-  smokeLab: {
-    services: (companyId: string) =>
-      ["smoke-lab", companyId, "services"] as const,
-    runs: (companyId: string) => ["smoke-lab", companyId, "runs"] as const,
-    run: (companyId: string, runId: string) =>
-      ["smoke-lab", companyId, "runs", runId] as const,
-  },
   mcpSkills: {
     list: (companyId: string) => ["mcp-skills", companyId] as const,
     content: (companyId: string, skillId: string, manifestDigest: string) => ["mcp-skills", companyId, skillId, "content", manifestDigest] as const,
