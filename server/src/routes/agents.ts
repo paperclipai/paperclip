@@ -4,7 +4,8 @@ import { resolveLoginEnvironmentTarget } from "../services/login-environment.js"
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
-import { validateAgentSkillLimits } from "../services/agent-skill-limits.js";
+import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
+import { resolveAssignedConnectionInstructionsForRun } from "../services/native-runtime/assigned-mcp-tools.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
@@ -4174,11 +4175,25 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const effectiveRuntimeSkillEntries = limitCheckConfig
         ? (limitCheckConfig.paperclipRuntimeSkills as typeof runtimeSkillEntries)
         : runtimeSkillEntries;
+      let connectionInstructionsText: string | null = null;
+      if (desiredSkills.length > 0 && providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
+        try {
+          const snapshot = await resolveAssignedConnectionInstructionsForRun(db, {
+            companyId: agent.companyId,
+            agentId: agent.id,
+            runId: "skill-sync-limit-check",
+          });
+          connectionInstructionsText = snapshot?.text ?? null;
+        } catch {
+          connectionInstructionsText = null;
+        }
+      }
       const limitCheck = await validateAgentSkillLimits({
         adapterType: agent.adapterType,
         adapterConfig: nextAdapterConfig,
         desiredSkills: effectiveDesiredSkills,
         runtimeSkillEntries: effectiveRuntimeSkillEntries,
+        connectionInstructionsText,
       });
       if (!limitCheck.ok) {
         res.status(422).json({

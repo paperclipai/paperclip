@@ -174,6 +174,21 @@ describe("agent-skill-limits", () => {
       provider: "claude_managed",
       limit: 32 * 1024 * 1024,
     });
+
+    // Connection instructions also count toward the combined cursor_cloud 1 MiB budget.
+    const connCombinedExceeded = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud" },
+      desiredSkills: ["org/skill"],
+      runtimeSkillEntries: [{ key: "org/skill", runtimeName: "skill", source: skillDir }],
+      connectionInstructionsText: "c".repeat(600 * 1024),
+    });
+    expect(connCombinedExceeded).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "cursor_cloud",
+      limit: 1024 * 1024,
+    });
   });
 
   it("ignores .git, node_modules, and Python caches in both instructionsRootPath and skill directories, and allows clearing all skills", async () => {

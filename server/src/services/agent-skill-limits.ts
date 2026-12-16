@@ -50,7 +50,21 @@ export interface ValidateAgentSkillLimitsInput {
   adapterConfig: Record<string, unknown>;
   desiredSkills: string[];
   runtimeSkillEntries: Array<{ key: string; runtimeName?: string | null; source?: string | null }>;
+  connectionInstructionsText?: string | null;
   instructionSources?: string[];
+}
+
+export function providerNeedsAssetInspection(
+  adapterType: string,
+  adapterConfig: Record<string, unknown>,
+): boolean {
+  const policy = getProviderSkillLimits(resolveNativeRunnerProvider(adapterType, adapterConfig));
+  if (!policy) return false;
+  return (
+    policy.maxTotalFiles !== undefined ||
+    policy.maxTotalBytes !== undefined ||
+    policy.requireUtf8Text === true
+  );
 }
 
 const IGNORED_INSTRUCTION_FILE_NAMES = new Set([".DS_Store", "Thumbs.db", "Desktop.ini"]);
@@ -307,6 +321,38 @@ export async function validateAgentSkillLimits(
     totalBytes: 0,
     renderedBytes: policy.requireUtf8Text ? CURSOR_CLOUD_INLINE_ENVELOPE_OVERHEAD_BYTES : 0,
   };
+
+  // Account for generated connection instructions (e.g. authorized app/MCP connection guidance)
+  // that runtime delivery appends alongside agent instructions and skills.
+  const connectionInstructionsFromConfig =
+    input.adapterConfig.paperclipConnectionInstructions &&
+    typeof input.adapterConfig.paperclipConnectionInstructions === "object" &&
+    !Array.isArray(input.adapterConfig.paperclipConnectionInstructions) &&
+    typeof (input.adapterConfig.paperclipConnectionInstructions as { text?: unknown }).text === "string"
+      ? (input.adapterConfig.paperclipConnectionInstructions as { text: string }).text
+      : null;
+  const connectionInstructionsText =
+    typeof input.connectionInstructionsText === "string" && input.connectionInstructionsText.length > 0
+      ? input.connectionInstructionsText
+      : connectionInstructionsFromConfig;
+  if (connectionInstructionsText) {
+    const connBytes = Buffer.byteLength(connectionInstructionsText, "utf8");
+    state.totalBytes += connBytes;
+    if (policy.requireUtf8Text) {
+      state.renderedBytes += connBytes + 2;
+    }
+    const effectiveBytes = Math.max(state.totalBytes, state.renderedBytes);
+    if (policy.maxTotalBytes !== undefined && effectiveBytes > policy.maxTotalBytes) {
+      return {
+        ok: false,
+        code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
+        provider,
+        limit: policy.maxTotalBytes,
+        current: effectiveBytes,
+        error: `Agent instructions, connection instructions, and pinned skills exceed ${policy.label}'s size limit (${formatMiB(effectiveBytes)}; maximum is ${formatMiB(policy.maxTotalBytes)}). Unpin large skills so they stay in the on-demand library.`,
+      };
+    }
+  }
 
   // Providers share file/byte/UTF-8 budgets across agent instructions and pinned skills.
   const instructionPaths = resolveInstructionPaths(input.adapterConfig, input.instructionSources);
