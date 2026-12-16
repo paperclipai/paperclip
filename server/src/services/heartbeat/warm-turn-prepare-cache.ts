@@ -511,6 +511,65 @@ export function getWarmTurnPrepareCacheIneligibilityReason(input: {
   return null;
 }
 
+export function recordWarmPrepareCacheLookupTelemetry(params: {
+  runId: string;
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  startedAtMs: number;
+  endedAtMs: number;
+  outcome: "hit" | "miss";
+  reason: string;
+  changedFields?: string[];
+  detail?: string;
+}): {
+  name: string;
+  parentName: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  attributes: Record<string, string>;
+} {
+  logger.info(
+    {
+      runId: params.runId,
+      companyId: params.companyId,
+      agentId: params.agentId,
+      issueId: params.issueId,
+      outcome: params.outcome,
+      reason: params.reason,
+      ...(params.changedFields?.length ? { changedFields: params.changedFields } : {}),
+      ...(params.detail ? { detail: params.detail } : {}),
+      elapsedMs: params.endedAtMs - params.startedAtMs,
+    },
+    params.outcome === "hit" ? "WarmTurnPrepareCache hit" : "WarmTurnPrepareCache miss",
+  );
+  return {
+    name: "warm_prepare_cache",
+    parentName: "task.prepare",
+    startedAtMs: params.startedAtMs,
+    endedAtMs: params.endedAtMs,
+    attributes: {
+      outcome: params.outcome,
+      reason: params.reason,
+      ...(params.changedFields?.length ? { changedFields: params.changedFields.join(",") } : {}),
+      ...(params.detail ? { detail: params.detail } : {}),
+    },
+  };
+}
+
+export function resolveWarmPrepareCacheStoreSkipReason(
+  beforeFp: WarmTurnFingerprintReadResult | null,
+  afterFp: WarmTurnFingerprintReadResult | null,
+): string {
+  if (!beforeFp) return "before_fp_missing";
+  if (!beforeFp.ok) return `before_fp_failed:${beforeFp.reason}`;
+  if (beforeFp.wakeCommentSkillMentions > 0) return "wake_comment_skill_mentions";
+  if (!afterFp) return "after_fp_missing";
+  if (!afterFp.ok) return `after_fp_failed:${afterFp.reason}`;
+  if (afterFp.wakeCommentSkillMentions > 0) return "wake_comment_skill_mentions";
+  return "before_after_fingerprint_changed";
+}
+
 export function isWarmTurnPrepareCacheEligible(input: {
   issueId: string | null;
   context: Record<string, unknown>;

@@ -60,6 +60,8 @@ import {
   fingerprintsEqual,
   getWarmTurnPrepareCacheIneligibilityReason,
   readWarmTurnPrepareRevisionFingerprintDetailed,
+  recordWarmPrepareCacheLookupTelemetry,
+  resolveWarmPrepareCacheStoreSkipReason,
   type WarmTurnPrepareCache,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
@@ -284,17 +286,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const warmCacheSpans: NativeRunHistoricalSpan[] = [];
   if (!warmEligible) {
     const nowMs = Date.now();
-    warmCacheSpans.push({
-      name: "warm_prepare_cache",
-      parentName: "task.prepare",
-      startedAtMs: nowMs,
-      endedAtMs: nowMs,
-      attributes: { outcome: "miss", reason: `ineligible:${warmIneligibilityReason}` },
-    });
-    logger.info(
-      { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}` },
-      "WarmTurnPrepareCache lookup skipped (ineligible)",
-    );
+    warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
+      runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+      startedAtMs: nowMs, endedAtMs: nowMs, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}`,
+    }));
   } else if (warmCacheKey) {
     const lookupStartedAtMs = Date.now();
     const lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
@@ -304,33 +299,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       savedShadowedSkills,
     });
     const lookupEndedAtMs = Date.now();
-    warmCacheSpans.push({
-      name: "warm_prepare_cache",
-      parentName: "task.prepare",
-      startedAtMs: lookupStartedAtMs,
-      endedAtMs: lookupEndedAtMs,
-      attributes: lookup.hit
-        ? { outcome: "hit", reason: "hit" }
-        : {
-            outcome: "miss",
-            reason: lookup.reason,
-            ...(lookup.changedFields?.length ? { changedFields: lookup.changedFields.join(",") } : {}),
-            ...(lookup.detail ? { detail: lookup.detail } : {}),
-          },
-    });
-    logger.info(
-      {
-        runId: run.id,
-        companyId: agent.companyId,
-        agentId: agent.id,
-        issueId,
-        outcome: lookup.hit ? "hit" : "miss",
-        reason: lookup.hit ? "hit" : lookup.reason,
-        ...(lookup.hit ? {} : { changedFields: lookup.changedFields, detail: lookup.detail }),
-        elapsedMs: lookupEndedAtMs - lookupStartedAtMs,
-      },
-      lookup.hit ? "WarmTurnPrepareCache hit" : "WarmTurnPrepareCache miss",
-    );
+    warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
+      runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+      startedAtMs: lookupStartedAtMs, endedAtMs: lookupEndedAtMs,
+      outcome: lookup.hit ? "hit" : "miss",
+      reason: lookup.hit ? "hit" : lookup.reason,
+      changedFields: lookup.hit ? undefined : lookup.changedFields,
+      detail: lookup.hit ? undefined : lookup.detail,
+    }));
     if (lookup.hit) {
       const cached = lookup.snapshot;
       const identityRedactor = createAgentIdentityRedactor();
@@ -961,33 +937,19 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         "WarmTurnPrepareCache stored",
       );
     } else {
-      const storeSkipReason = !beforeFp
-        ? "before_fp_missing"
-        : !beforeFp.ok
-          ? `before_fp_failed:${beforeFp.reason}`
-          : beforeFp.wakeCommentSkillMentions > 0
-            ? "wake_comment_skill_mentions"
-            : !afterFp
-              ? "after_fp_missing"
-              : !afterFp.ok
-                ? `after_fp_failed:${afterFp.reason}`
-                : afterFp.wakeCommentSkillMentions > 0
-                  ? "wake_comment_skill_mentions"
-                  : "before_after_fingerprint_changed";
       logger.info(
-        { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "skipped", reason: storeSkipReason, changedFields },
+        {
+          runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+          outcome: "skipped", reason: resolveWarmPrepareCacheStoreSkipReason(beforeFp, afterFp), changedFields,
+        },
         "WarmTurnPrepareCache store skipped",
       );
     }
   } else if (warmEligible && warmCacheKey) {
     logger.info(
       {
-        runId: run.id,
-        companyId: agent.companyId,
-        agentId: agent.id,
-        issueId,
-        outcome: "skipped",
-        reason: !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : "missing_pre_ai_snapshot",
+        runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
+        outcome: "skipped", reason: !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : hasStoredVersions ? "stored_skill_versions" : "missing_pre_ai_snapshot",
       },
       "WarmTurnPrepareCache store skipped",
     );
