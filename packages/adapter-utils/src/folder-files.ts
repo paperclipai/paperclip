@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -211,6 +212,25 @@ export async function writeFileWithinFolder(
   });
 }
 
+export async function replaceFileWithinFolder(root: FolderRoot, relative: string, bytes: Uint8Array, mode: number): Promise<void> {
+  await inParentFolder(root, relative, { create: true }, async (parent, name, linked) => {
+    const temporary = `${name}.tmp-${process.pid}-${randomUUID()}`;
+    const handle = await openFile(parent, temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, linked);
+    try {
+      await handle.writeFile(bytes);
+      await handle.chmod(mode);
+      await assertUnmoved(parent, relative);
+      await fs.rename(entryPath(parent, temporary), entryPath(parent, name));
+    } catch (error) {
+      await assertUnmoved(parent, relative);
+      await fs.rm(entryPath(parent, temporary), { force: true });
+      throw error;
+    } finally {
+      await handle.close();
+    }
+  });
+}
+
 async function removeEntry(parent: OpenFolder, name: string, linked: () => Promise<OutsideFolderError>): Promise<void> {
   const target = entryPath(parent, name);
   if (!(await fs.lstat(target)).isDirectory()) {
@@ -237,4 +257,82 @@ export async function removeWithinFolder(root: FolderRoot, relative: string, opt
     if (stat?.isDirectory() && !options.recursive) throw Object.assign(new Error(`${relative} is a folder.`), { code: "EISDIR" });
     if (stat) await removeEntry(parent, name, linked);
   });
+}
+
+export async function copyFolderWithinFolder(source: string, root: FolderRoot, relative: string): Promise<void> {
+  const from = await fs.realpath(source);
+  const target = path.join(await fs.realpath(rootPath(root)), ...partsOf(relative));
+  if (isWithin(from, target) || isWithin(target, from)) throw new Error(`${relative} can't be a copy of ${source}, because that would copy a folder into itself.`);
+  const copy = async (current: string): Promise<void> => {
+    await createFolderWithinFolder(root, path.posix.join(relative, current));
+    for (const { name, kind } of await listWithinFolder(source, current)) {
+      const entry = path.posix.join(current, name);
+      if (kind === "folder") await copy(entry);
+      if (kind !== "file") continue;
+      const { bytes, mode } = await readFileWithinFolder(source, entry);
+      await writeFileWithinFolder(root, path.posix.join(relative, entry), bytes, mode & 0o777);
+    }
+  };
+  await copy("");
+}
+
+const MAX_LINKS = 40;
+
+const LANDED = "\0";
+
+export type PathStep = { kind: "entry" | "link" | "missing" | "landed" | "end"; location: string; index: number };
+
+export const pathSegments = (value: string) => value.split(process.platform === "win32" ? /[\\/]/ : "/").filter((part) => part !== "" && part !== ".");
+const isSameName = (left: string, right: string) => left.normalize("NFC").toLowerCase() === right.normalize("NFC").toLowerCase();
+
+export async function* followPath(directory: string): AsyncGenerator<PathStep> {
+  let current = path.parse(directory).root;
+  let links = 0;
+  for (const [index, part] of pathSegments(directory.slice(current.length)).entries()) {
+    const pending = [part];
+    for (let name = pending.shift(); name !== undefined; name = pending.shift()) {
+      if (name === LANDED) {
+        yield { kind: "landed", location: current, index };
+        continue;
+      }
+      if (name === "..") {
+        current = path.dirname(current);
+        continue;
+      }
+      const location = path.join(current, name);
+      const stat = await fs.lstat(location).catch(() => null);
+      const target = stat?.isSymbolicLink() && links++ < MAX_LINKS ? await fs.readlink(location).catch(() => null) : null;
+      if (target !== null) {
+        yield { kind: "link", location, index };
+        const targetRoot = path.isAbsolute(target) ? path.parse(target).root : "";
+        if (targetRoot) current = path.resolve(targetRoot);
+        pending.unshift(...pathSegments(target.slice(targetRoot.length)), LANDED);
+        continue;
+      }
+      const real = stat ? await fs.realpath(location).catch(() => location) : location;
+      current = isSameName(real, location) ? real : location;
+      yield { kind: stat && !stat.isSymbolicLink() ? "entry" : "missing", location: current, index };
+    }
+    yield { kind: "end", location: current, index };
+  }
+}
+
+export async function readInstructionsFile(
+  run: { context: Record<string, unknown>; config: Record<string, unknown> }, filePath: string,
+): Promise<string> {
+  const workspace = run.context.paperclipWorkspace as { cwd?: unknown } | null | undefined;
+  const folders: string[] = [];
+  for (const folder of [workspace?.cwd, run.config.cwd]) {
+    if (typeof folder === "string" && path.isAbsolute(folder)) folders.push(await fs.realpath(folder).catch(() => path.resolve(folder)));
+  }
+  let root: string | undefined;
+  let current = path.resolve(filePath);
+  for await (const { kind, location } of followPath(current)) {
+    if (kind === "link") continue;
+    current = location;
+    root ??= folders.find((folder) => isWithin(folder, location));
+    if (root && (kind === "landed" || kind === "end") && !isWithin(root, location)) throw new OutsideFolderError(filePath);
+  }
+  if (!root) return fs.readFile(filePath, "utf8");
+  return (await readFileWithinFolder(root, path.relative(root, current).split(path.sep).join("/"))).bytes.toString("utf8");
 }

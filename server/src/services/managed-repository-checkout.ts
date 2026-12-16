@@ -5,12 +5,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
+import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, replaceFileWithinFolder } from "@paperclipai/adapter-utils/folder-files";
 import { PROJECT_REPOSITORIES_DIR, readGitWorkspaceSnapshot, disposeGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { describeGitAuthFailure, scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { classifyGitCloneFailure, GitConnectionFailureError, readGitConnectionFailure } from "./git-connection-failure.js";
 import { isWorkspaceGitScanError, WorkspaceGitScanError } from "./workspace-git-operation-scheduler.js";
+import { logger } from "../middleware/logger.js";
 import { measureRunPhase, recordRepositoryObjectCacheDetail } from "./execution-preparation-timing.js";
 import { resolveRepositoryObjectCache, readRepositoryObjectCache, publishRepositoryObjectCache } from "./repository-object-cache.js";
 
@@ -293,9 +295,23 @@ export async function ensureManagedRepositoriesIgnored(cwd: string, options: { p
         !process.env.GIT_DIR && !process.env.GIT_WORK_TREE && !process.env.GIT_COMMON_DIR) return;
     throw error;
   }
-  const exclude = await fs.readFile(excludePath, "utf8").catch(() => "");
-  if (!exclude.split(/\r?\n/).includes(`/${PROJECT_REPOSITORIES_DIR}/`)) {
-    await fs.mkdir(path.dirname(excludePath), { recursive: true });
-    await fs.appendFile(excludePath, `\n/${PROJECT_REPOSITORIES_DIR}/\n`);
+  const rule = `/${PROJECT_REPOSITORIES_DIR}/`;
+  const gitDirectory = path.dirname(path.dirname(excludePath));
+  const relative = path.relative(gitDirectory, excludePath).split(path.sep).join("/");
+  const isMissing = (error: NodeJS.ErrnoException) => error.code === "ENOENT";
+  try {
+    const target = await findWithinFolder(gitDirectory, relative, "inside").then((found) => found.relative, (error) => {
+      if (isMissing(error)) return relative;
+      throw error;
+    });
+    const exclude = await readFileWithinFolder(gitDirectory, target).catch((error) => {
+      if (isMissing(error)) return { bytes: Buffer.alloc(0), mode: 0o644 };
+      throw error;
+    });
+    if (exclude.bytes.toString("utf8").split(/\r?\n/).includes(rule)) return;
+    await replaceFileWithinFolder(gitDirectory, target, Buffer.concat([exclude.bytes, Buffer.from(`\n${rule}\n`)]), exclude.mode & 0o777);
+  } catch (error) {
+    if (!isOutsideFolderError(error)) throw error;
+    logger.warn({ workspace: cwd }, "The Git exclude file points outside its repository, so Paperclip did not change it");
   }
 }
