@@ -1803,6 +1803,7 @@ export type {
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
   RoutineListItem,
+  RoutineAutocompleteItem,
   JsonSchema,
   PluginJobDeclaration,
   PluginWebhookDeclaration,

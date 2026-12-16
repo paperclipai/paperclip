@@ -46,6 +46,7 @@ import type {
   CreateRoutine,
   CreateRoutineTrigger,
   Routine,
+  RoutineAutocompleteItem,
   RoutineDetail,
   RoutineDescriptionDocument,
   RoutineListItem,
@@ -2019,40 +2020,63 @@ export function routineService(
   }
 
 
+  type RoutineListFilters = {
+    projectId?: string | null;
+    query?: string;
+    status?: string;
+    assigneeAgentId?: string;
+    responsibleUserId?: string;
+    responsibilityId?: string;
+    ownerUserId?: string;
+    unfiled?: boolean;
+  };
+
+  function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
+    const conditions: SQL[] = [eq(routines.companyId, companyId)];
+    if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.query) {
+      const pattern = `%${filters.query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+      conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
+    }
+    if (filters?.status) conditions.push(eq(routines.status, filters.status));
+    if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
+    if (filters?.responsibleUserId) conditions.push(eq(routines.responsibleUserId, filters.responsibleUserId));
+    const filedUnder = (responsibility: SQL) => sql`exists (
+      select 1 from ${responsibilityLinks} fl
+      join ${responsibilities} fr on fr.id = fl.responsibility_id
+      where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
+        and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
+    if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
+    if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+    return conditions;
+  }
+
   return {
     evaluateActivityGate,
     get: getRoutineById,
     getTrigger: getTriggerById,
 
+    listAutocomplete: async (
+      companyId: string,
+      filters?: RoutineListFilters,
+    ): Promise<RoutineAutocompleteItem[]> => {
+      const conditions = buildRoutineListConditions(companyId, filters);
+      return db
+        .select({
+          id: routines.id,
+          title: routines.title,
+          status: routines.status,
+        })
+        .from(routines)
+        .where(and(...conditions))
+        .orderBy(desc(routines.updatedAt), asc(routines.title));
+    },
+
     list: async (
       companyId: string,
-      filters?: {
-        projectId?: string | null;
-        query?: string;
-        status?: string;
-        assigneeAgentId?: string;
-        responsibleUserId?: string;
-        responsibilityId?: string;
-        ownerUserId?: string;
-        unfiled?: boolean;
-      },
+      filters?: RoutineListFilters,
     ): Promise<RoutineListItem[]> => {
-      const conditions = [eq(routines.companyId, companyId)];
-      if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
-      if (filters?.query) {
-        const pattern = `%${filters.query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-        conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
-      }
-      if (filters?.status) conditions.push(eq(routines.status, filters.status));
-      if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
-      if (filters?.responsibleUserId) conditions.push(eq(routines.responsibleUserId, filters.responsibleUserId));
-      const filedUnder = (responsibility: SQL) => sql`exists (
-        select 1 from ${responsibilityLinks} fl
-        join ${responsibilities} fr on fr.id = fl.responsibility_id
-        where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
-          and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
-      if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
-      if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+      const conditions = buildRoutineListConditions(companyId, filters);
 
       type RawTriggerJson = {
         id: string;
