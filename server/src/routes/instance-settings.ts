@@ -244,10 +244,11 @@ export function instanceSettingsRoutes(
       const publications: ActivityPublication[] = [];
       const action = "instance.settings.general_updated";
       const updated = await db.transaction(async (tx) => {
-        const settings = await instanceSettingsService(tx, { registration }).updateGeneral(req.body);
+        const transaction = tx as unknown as Db;
+        const settings = await instanceSettingsService(transaction, { registration }).updateGeneral(req.body);
         await Promise.all(
           companyIds.map((companyId) =>
-            logActivity(tx, {
+            logActivity(transaction, {
               companyId,
               actorType: actor.actorType,
               actorId: actor.actorId,
