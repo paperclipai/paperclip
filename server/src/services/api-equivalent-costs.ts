@@ -5,7 +5,7 @@ import type { CostDateRange } from "./cost-date-range.js";
 import { priceAtListPrice } from "./model-list-prices.js";
 
 type Row = {
-  agent_id: string | null;
+  group_key: string | null;
   model: string;
   source: "reported" | "table" | "ledger" | "covered";
   cost_cents: string | number;
@@ -55,13 +55,47 @@ function add(target: ApiEquivalent, row: Row) {
   target.listPriceCents += cents;
 }
 
-export async function apiEquivalentByAgent(db: Db, companyId: string, range?: CostDateRange): Promise<Map<string | null, ApiEquivalent>> {
+type Grouping = { key: SQL; joins?: SQL; where?: SQL };
+
+export function apiEquivalentByAgent(db: Db, companyId: string, range?: CostDateRange): Promise<Map<string | null, ApiEquivalent>> {
+  return apiEquivalentGrouped(db, companyId, range, { key: sql`e.agent_id` });
+}
+
+/**
+ * Groups by the same project byProject uses: the event's project, or, for an
+ * event without a receipt hash, the one project its run touched.
+ */
+export function apiEquivalentByProject(db: Db, companyId: string, range?: CostDateRange): Promise<Map<string | null, ApiEquivalent>> {
+  return apiEquivalentGrouped(db, companyId, range, {
+    key: sql`coalesce(e.project_id, case when e.receipt_hash is null then rpl.project_id end)`,
+    joins: sql`left join (
+        select a.run_id, min(i.project_id::text)::uuid as project_id
+        from activity_log a
+        join issues i on a.entity_type = 'issue' and a.entity_id = i.id::text
+        where a.company_id = ${companyId} and i.company_id = ${companyId}
+          and a.run_id is not null and i.project_id is not null
+        group by a.run_id
+        having count(distinct i.project_id) = 1
+      ) rpl on rpl.run_id = e.heartbeat_run_id`,
+  });
+}
+
+/** Totals the events whose task is one of `issueIds` (a subquery of issue ids). */
+export async function apiEquivalentForIssues(db: Db, companyId: string, issueIds: SQL): Promise<ApiEquivalent> {
+  const grouped = await apiEquivalentGrouped(db, companyId, undefined, {
+    key: sql`null::text`,
+    where: sql`and e.issue_id in (${issueIds})`,
+  });
+  return sumApiEquivalents(grouped.values());
+}
+
+async function apiEquivalentGrouped(db: Db, companyId: string, range: CostDateRange | undefined, grouping: Grouping): Promise<Map<string | null, ApiEquivalent>> {
   const from = range?.from ? sql`and e.occurred_at >= ${range.from.toISOString()}::timestamptz` : sql``;
   const to = range?.to ? sql`and e.occurred_at <= ${range.to.toISOString()}::timestamptz` : sql``;
   const usd = (value: SQL) => sql`case when length(trim(${value})) <= 40 and trim(${value}) ~ ${DECIMAL_PATTERN} then trim(${value})::numeric end`;
   const rows = await db.execute<Row>(sql`
     with ev as (
-      select e.agent_id, e.model, e.billing_type, e.cost_status, e.cost_cents, e.heartbeat_run_id,
+      select ${grouping.key} as group_key, e.model, e.billing_type, e.cost_status, e.cost_cents, e.heartbeat_run_id,
         e.idempotency_key = ('heartbeat:' || e.heartbeat_run_id::text || ':final') as final_receipt,
         e.idempotency_key like ('heartbeat:' || e.heartbeat_run_id::text || ':model:%') as model_receipt,
         e.idempotency_key like ('heartbeat:' || e.heartbeat_run_id::text || ':late:%') as late_receipt,
@@ -69,7 +103,8 @@ export async function apiEquivalentByAgent(db: Db, companyId: string, range?: Co
           then greatest(0, e.input_tokens - e.cached_input_tokens) else e.input_tokens end as input_tokens,
         e.cached_input_tokens, e.output_tokens
       from cost_events e
-      where e.company_id = ${companyId} ${from} ${to}
+      ${grouping.joins ?? sql``}
+      where e.company_id = ${companyId} ${from} ${to} ${grouping.where ?? sql``}
     ),
     priced as (
       select ev.*,
@@ -97,7 +132,7 @@ export async function apiEquivalentByAgent(db: Db, companyId: string, range?: Co
         case when final_receipt then run_amount when model_receipt then part_amount end as reported_amount
       from priced
     )
-    select agent_id, model, source,
+    select group_key, model, source,
       coalesce(sum(cost_cents), 0)::text as cost_cents,
       coalesce(sum(case when source = 'reported' then reported_amount * 100 else 0 end), 0)::text as reported_cents,
       coalesce(sum(input_tokens), 0)::text as input_tokens,
@@ -106,12 +141,12 @@ export async function apiEquivalentByAgent(db: Db, companyId: string, range?: Co
       coalesce(sum(output_tokens), 0)::text as output_tokens,
       count(*) filter (where unknown_usage and input_tokens + cached_input_tokens + output_tokens = 0)::int as unknown_events
     from sourced
-    group by agent_id, model, source`);
+    group by group_key, model, source`);
   const result = new Map<string | null, ApiEquivalent>();
   for (const row of rows as unknown as Row[]) {
-    const entry = result.get(row.agent_id) ?? emptyApiEquivalent();
+    const entry = result.get(row.group_key) ?? emptyApiEquivalent();
     add(entry, row);
-    result.set(row.agent_id, entry);
+    result.set(row.group_key, entry);
   }
   return result;
 }

@@ -745,6 +745,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       outputTokens: 12,
       runCount: 0,
       runtimeMs: 0,
+      apiEquivalent: expect.objectContaining({ cents: 600 }),
     });
   });
 

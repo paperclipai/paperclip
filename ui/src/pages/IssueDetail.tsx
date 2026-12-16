@@ -2,6 +2,7 @@ import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
+import { ApiEquivalentAmount, hasApiEquivalent } from "../components/ApiEquivalentAmount";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
 import { useConversationHistoryPages, type ConversationHistoryPage } from "@/hooks/useConversationHistoryPages";
@@ -3120,6 +3121,11 @@ function IssueDetailActivityTab({
                       ? ` (in ${formatTokens(issueTreeCostSummary.inputTokens)}, out ${formatTokens(issueTreeCostSummary.outputTokens)}, cached ${formatTokens(issueTreeCostSummary.cachedInputTokens)})`
                       : ` (in ${formatTokens(issueTreeCostSummary.inputTokens)}, out ${formatTokens(issueTreeCostSummary.outputTokens)})`}
                   </span>
+                  {hasApiEquivalent(issueTreeCostSummary.apiEquivalent) ? (
+                    <span>
+                      At API prices <ApiEquivalentAmount value={issueTreeCostSummary.apiEquivalent} />
+                    </span>
+                  ) : null}
                   {issueTreeCostSummary.runCount > 0 ? (
                     <span>
                       Runtime {formatDurationMs(issueTreeCostSummary.runtimeMs)}

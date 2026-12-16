@@ -11,6 +11,11 @@ export function formatApiEquivalent(value?: Pick<ApiEquivalent, "cents" | "unpri
   return formatCents(value.cents);
 }
 
+/** True when there is a figure or an unpriced note worth showing. */
+export function hasApiEquivalent(value?: ApiEquivalent): value is ApiEquivalent {
+  return !!value && value.cents + value.unpricedTokens + value.unpricedEvents > 0;
+}
+
 export function unpricedTokensNote(unpricedTokens?: number, unpricedEvents?: number): string {
   const parts = [
     unpricedTokens ? `${formatTokens(unpricedTokens)} tokens not priced` : "",

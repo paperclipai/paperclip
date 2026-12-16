@@ -93,6 +93,8 @@ export interface IssueCostSummary {
   /** sum of wall-clock duration of each run in the tree (ms);
    * still-running runs contribute (now - startedAt) so this ticks up live */
   runtimeMs: number;
+  /** Cost of the tree's usage at API prices, worked out at read time (see CostSummary). */
+  apiEquivalent?: ApiEquivalent;
 }
 
 export interface CostByUser {
@@ -234,4 +236,5 @@ export interface CostByProject {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  apiEquivalent?: ApiEquivalent;
 }

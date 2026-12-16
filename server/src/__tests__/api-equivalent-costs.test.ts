@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { activityLog, agents, companies, costEvents, createDb, heartbeatRuns } from "@paperclipai/db";
+import { activityLog, agents, companies, costEvents, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { apiEquivalentByAgent } from "../services/api-equivalent-costs.ts";
 import { costService } from "../services/costs.ts";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -22,6 +22,8 @@ describeEmbeddedPostgres("API-equivalent cost", () => {
     await db.delete(costEvents);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
+    await db.delete(issues);
+    await db.delete(projects);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -176,5 +178,47 @@ describeEmbeddedPostgres("API-equivalent cost", () => {
     const summary = await costs.summary(companyId);
     expect(summary.apiEquivalent?.cents).toBe(250);
     expect(summary.spendCents).toBe(0);
+  });
+
+  it("adds the figure to byProject rows, including runs linked to a project only through their task", async () => {
+    const { companyId, agentId } = await seed();
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Fork" });
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Task", status: "todo", priority: "medium",
+      issueNumber: 1, identifier: "T-1" });
+    const direct = await run(companyId, agentId, { costUsd: 1 });
+    const linked = await run(companyId, agentId, { costUsd: 2 });
+    await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, action: "issue.updated",
+      entityType: "issue", entityId: issueId, runId: linked, details: {} });
+    await db.insert(costEvents).values([
+      event(companyId, agentId, { heartbeatRunId: direct, projectId }),
+      event(companyId, agentId, { heartbeatRunId: linked }),
+      event(companyId, agentId, { outputTokens: MTOK }),
+    ]);
+    const rows = await costService(db).byProject(companyId);
+    expect(rows.find(row => row.projectId === projectId)?.apiEquivalent).toMatchObject({ cents: 300, reportedCents: 300 });
+    expect(rows.find(row => row.projectId === null)?.apiEquivalent).toMatchObject({ cents: 2000, listPriceCents: 2000 });
+  });
+
+  it("adds the figure to a task's cost summary, including its sub-tasks", async () => {
+    const { companyId, agentId } = await seed();
+    const parentId = randomUUID();
+    const childId = randomUUID();
+    const otherId = randomUUID();
+    await db.insert(issues).values([
+      { id: parentId, companyId, title: "Parent", status: "todo", priority: "medium", issueNumber: 1, identifier: "T-1" },
+      { id: childId, companyId, parentId, title: "Child", status: "todo", priority: "medium", issueNumber: 2, identifier: "T-2" },
+      { id: otherId, companyId, title: "Other", status: "todo", priority: "medium", issueNumber: 3, identifier: "T-3" },
+    ]);
+    const parentRun = await run(companyId, agentId, { costUsd: 1 });
+    await db.insert(costEvents).values([
+      event(companyId, agentId, { heartbeatRunId: parentRun, issueId: parentId }),
+      event(companyId, agentId, { issueId: childId, outputTokens: MTOK }),
+      event(companyId, agentId, { issueId: otherId, outputTokens: MTOK }),
+    ]);
+    const costs = costService(db);
+    expect((await costs.issueTreeSummary(companyId, parentId)).apiEquivalent).toMatchObject({ cents: 2100, reportedCents: 100, listPriceCents: 2000 });
+    expect((await costs.issueTreeSummary(companyId, parentId, { excludeRoot: true })).apiEquivalent).toMatchObject({ cents: 2000 });
   });
 });
