@@ -2311,6 +2311,38 @@ describe("task subtree notification context", () => {
   it("suppresses the run shown on its own run detail page", () => {
     expect(__liveUpdatesTestUtils.shouldSuppressRunStatusToastForVisibleIssue(queryClient as never, "/PAP/agents/alex/runs/child-run", { runId: "child-run" }, { isForegrounded: true })).toBe(true);
   });
+  it("does not invalidate visible task run queries when the assignee emits run events on another task", () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData([...queryKeys.issues.detail("ACME-42"), "core"], {
+      id: "issue-42",
+      companyId: "company-1",
+      identifier: "ACME-42",
+      assigneeAgentId: "agent-1",
+    });
+    const liveRunsKey = queryKeys.issues.liveRuns("ACME-42");
+    client.setQueryData(liveRunsKey, []);
+
+    expect(
+      __liveUpdatesTestUtils.invalidateVisibleIssueRunQueries(
+        client,
+        "/ACME/issues/ACME-42",
+        { issueId: "unrelated-issue", agentId: "agent-1", runId: "other-run", status: "running" },
+        { isForegrounded: true },
+      ),
+    ).toBe(false);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(false);
+
+    expect(
+      __liveUpdatesTestUtils.invalidateVisibleIssueRunQueries(
+        client,
+        "/ACME/issues/ACME-42",
+        { issueId: "issue-42", agentId: "agent-2", runId: "run-42", status: "running" },
+        { isForegrounded: true },
+      ),
+    ).toBe(true);
+    expect(client.getQueryState(liveRunsKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
 });
 
 describe("activity toast attribution", () => {
@@ -2641,6 +2673,8 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       queryKeys.tools.gateways(companyId),
       queryKeys.issues.liveRuns("task-1"),
       queryKeys.issues.activeRun("task-1"),
+      [...queryKeys.agents.detail("agent-1"), companyId] as const,
+      queryKeys.pluginChatEmbeds.list("task-1"),
       [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"] as const,
       [...queryKeys.attention(companyId), "history", "recent", "mine"] as const,
     ]) {

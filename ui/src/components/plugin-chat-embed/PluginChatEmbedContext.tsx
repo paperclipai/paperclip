@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
+import type { Agent, Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { ApiError } from "@/api/client";
 import { environmentsApi } from "@/api/environments";
@@ -172,10 +172,11 @@ export function PluginChatEmbedProvider({
     [liveRuns],
   );
   const activeRunIdKey = activeRunIds.join(",");
+  const streamEnabled = slotsReady && activeRunIds.length > 0;
 
   const stream = useTranscriptLiveStream(
     slotsReady ? activeRunIds : [],
-    { companyId: companyId ?? undefined, enabled: slotsReady && activeRunIds.length > 0 },
+    { companyId: companyId ?? undefined, enabled: streamEnabled },
     (event) => {
       if (
         !slotsReady
@@ -258,14 +259,19 @@ export function PluginChatEmbedProvider({
   });
 
   // Recover missed embeds on stream reconnection (even if runs finished during an
-  // outage) and whenever a previously running run completes.
+  // outage) and whenever a previously running run completes, without self-invalidating
+  // an in-flight or freshly fetched initial mount read when the socket first settles.
   const prevConnectedRef = useRef<boolean | null>(null);
+  const wasEverConnectedRef = useRef(false);
   const prevStreamHealthyRef = useRef<boolean | null>(null);
+  const wasEverStreamHealthyRef = useRef(false);
   const prevStreamEpochRef = useRef<number | null>(null);
   const prevActiveRunIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     prevConnectedRef.current = null;
+    wasEverConnectedRef.current = false;
     prevStreamHealthyRef.current = null;
+    wasEverStreamHealthyRef.current = false;
     prevStreamEpochRef.current = null;
     prevActiveRunIdsRef.current = new Set();
   }, [issueId]);
@@ -273,7 +279,9 @@ export function PluginChatEmbedProvider({
   useEffect(() => {
     if (!slotsReady || !issueId) return;
     const prevConnected = prevConnectedRef.current;
+    const hadConnectedBefore = wasEverConnectedRef.current;
     const prevHealthy = prevStreamHealthyRef.current;
+    const hadStreamHealthyBefore = wasEverStreamHealthyRef.current;
     const prevEpoch = prevStreamEpochRef.current;
     const prevActive = prevActiveRunIdsRef.current;
 
@@ -285,18 +293,34 @@ export function PluginChatEmbedProvider({
         break;
       }
     }
-    const reconnected =
-      (prevConnected === false && connected)
-      || (prevHealthy === false && stream.healthy)
-      || (prevEpoch !== null && prevEpoch !== stream.epoch && stream.healthy);
-    const activeStreamHealthy = stream.healthy && activeRunIds.length > 0;
+    const genuineOutageReconnect =
+      (hadConnectedBefore && prevConnected === false && connected)
+      || (streamEnabled && hadStreamHealthyBefore && prevHealthy === false && stream.healthy)
+      || (streamEnabled && prevEpoch !== null && prevEpoch !== stream.epoch && stream.healthy);
+    const initialSettlement =
+      (!hadConnectedBefore && prevConnected === false && connected)
+      || (streamEnabled && !hadStreamHealthyBefore && stream.healthy);
 
     prevConnectedRef.current = connected;
-    prevStreamHealthyRef.current = stream.healthy;
-    prevStreamEpochRef.current = stream.epoch;
+    if (connected) wasEverConnectedRef.current = true;
+    if (streamEnabled) {
+      prevStreamHealthyRef.current = stream.healthy;
+      prevStreamEpochRef.current = stream.epoch;
+      if (stream.healthy) wasEverStreamHealthyRef.current = true;
+    } else {
+      prevStreamHealthyRef.current = null;
+      prevStreamEpochRef.current = null;
+    }
     prevActiveRunIdsRef.current = currentActive;
 
-    if (!reconnected && !anyRunCompleted && !activeStreamHealthy) return;
+    if (!genuineOutageReconnect && !anyRunCompleted) {
+      if (!initialSettlement) return;
+      const embedsState = queryClient.getQueryState(embedsQueryKey);
+      const initialFetchFreshOrInFlight =
+        embedsState?.fetchStatus === "fetching"
+        || (embedsState?.data !== undefined && Date.now() - embedsState.dataUpdatedAt < 10_000);
+      if (initialFetchFreshOrInFlight) return;
+    }
     let current = true;
     createLiveQueryRecovery(queryClient, () => current, {
       queryKey: embedsQueryKey,
@@ -305,11 +329,12 @@ export function PluginChatEmbedProvider({
     return () => {
       current = false;
     };
-  }, [slotsReady, issueId, connected, activeRunIdKey, stream.healthy, stream.epoch, queryClient, embedsQueryKey]);
+  }, [slotsReady, issueId, connected, activeRunIdKey, streamEnabled, stream.healthy, stream.epoch, queryClient, embedsQueryKey]);
 
   // Resolve environment drivers per distinct agent present in embeds so slot
   // filtering honors `agentEnvironmentDriver` without O(embeds * agents * envs)
-  // rescans or unstable `useQueries` array dependencies.
+  // rescans, unstable `useQueries` array dependencies, or redundant GET /agents/:id
+  // fetches for agents already present in the cached company roster.
   const needsDriverCheck = useMemo(
     () => embedSlots.some((slot) => Boolean(slot.agentEnvironmentDriver)),
     [embedSlots],
@@ -318,12 +343,37 @@ export function PluginChatEmbedProvider({
     () => (needsDriverCheck ? [...new Set(embeds.map((item) => item.agentId))].sort() : []),
     [needsDriverCheck, embeds],
   );
+  const rosterQuery = useQuery<Agent[]>({
+    queryKey: queryKeys.agents.list(companyId ?? "pending"),
+    queryFn: () => agentsApi.list(companyId!),
+    enabled: false,
+  });
+  const rosterAgentsById = useMemo(() => {
+    const map = new Map<string, Agent>();
+    if (!companyId || queryViewKind(rosterQuery) === "error" || !Array.isArray(rosterQuery.data)) return map;
+    for (const agent of rosterQuery.data) {
+      if (agent.companyId === companyId) map.set(agent.id, agent);
+    }
+    return map;
+  }, [companyId, rosterQuery]);
+  const rosterInFlight = rosterQuery.fetchStatus === "fetching";
   const agentQueries = useQueries({
-    queries: uniqueAgentIds.map((agentId) => ({
-      queryKey: [...queryKeys.agents.detail(agentId), companyId],
-      queryFn: () => agentsApi.get(agentId, companyId!),
-      enabled: Boolean(slotsReady && companyId && agentId),
-    })),
+    queries: uniqueAgentIds.map((agentId) => {
+      const detailKey = [...queryKeys.agents.detail(agentId), companyId] as const;
+      const hasCachedDetail = queryClient.getQueryData<Agent>(detailKey) !== undefined;
+      return {
+        queryKey: detailKey,
+        queryFn: () => agentsApi.get(agentId, companyId!),
+        enabled: Boolean(
+          slotsReady
+          && companyId
+          && agentId
+          && !rosterAgentsById.has(agentId)
+          && (hasCachedDetail || !rosterInFlight),
+        ),
+        staleTime: 60_000,
+      };
+    }),
   });
   let anyAgentInherits = false;
   const agentEnvEntries: string[] = [];
@@ -331,14 +381,18 @@ export function PluginChatEmbedProvider({
     for (let index = 0; index < uniqueAgentIds.length; index += 1) {
       const agentId = uniqueAgentIds[index]!;
       const query = agentQueries[index];
-      const valid = Boolean(query && queryViewKind(query) !== "error" && query.data?.companyId === companyId);
-      if (!valid) {
+      const detailAgent =
+        query && queryViewKind(query) !== "error" && query.data?.companyId === companyId
+          ? query.data
+          : undefined;
+      const resolvedAgent = detailAgent ?? rosterAgentsById.get(agentId);
+      if (!resolvedAgent) {
         agentEnvEntries.push(`${agentId}\t?`);
-      } else if (query!.data!.defaultEnvironmentId == null) {
+      } else if (resolvedAgent.defaultEnvironmentId == null) {
         anyAgentInherits = true;
         agentEnvEntries.push(`${agentId}\t__inherit__`);
       } else {
-        agentEnvEntries.push(`${agentId}\t${query!.data!.defaultEnvironmentId}`);
+        agentEnvEntries.push(`${agentId}\t${resolvedAgent.defaultEnvironmentId}`);
       }
     }
   }

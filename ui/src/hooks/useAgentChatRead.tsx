@@ -51,8 +51,11 @@ export function AgentChatReadProvider({
       busy: false,
       failures: 0,
       exhausted: false,
+      retryableExhausted: false,
       retryTimer: null as ReturnType<typeof setTimeout> | null,
       frameId: null as number | null,
+      flushFrameId: null as number | null,
+      settleFrameId: null as number | null,
       frameChecks: new Set<() => void>(),
       observers: new WeakMap<Element, { observer: IntersectionObserver; targets: Map<Element, () => void> }>(),
     }),
@@ -82,6 +85,7 @@ export function AgentChatReadProvider({
               Math.max(delay, cause instanceof ApiError ? cause.retryAfterMs ?? 0 : 0));
           } else {
             scope.exhausted = true;
+            scope.retryableExhausted = retryable;
             setError(true);
           }
           return;
@@ -116,25 +120,42 @@ export function AgentChatReadProvider({
       }
     } finally { scope.busy = false; }
   }, [issueId, companyId, userId, client, scope]);
+  const scheduleFlush = useCallback(() => {
+    if (scope.busy || scope.retryTimer !== null || scope.flushFrameId !== null) return;
+    scope.flushFrameId = requestAnimationFrame(() => {
+      scope.flushFrameId = null;
+      void flush();
+    });
+  }, [scope, flush]);
+  const scheduleInitialSettle = useCallback(() => {
+    if (scope.initialFrameSettled || scope.settleFrameId !== null) return;
+    scope.settleFrameId = requestAnimationFrame(() => {
+      scope.settleFrameId = null;
+      scope.initialFrameSettled = true;
+    });
+  }, [scope]);
   useEffect(() => {
     scope.active = true;
     setError(false);
     if (scope.pending) {
       scope.exhausted = false;
       scope.failures = 0;
-      queueMicrotask(() => { void flush(); });
+      scheduleFlush();
     }
     return () => {
       scope.active = false;
       if (scope.retryTimer !== null) { clearTimeout(scope.retryTimer); scope.retryTimer = null; }
       if (scope.frameId !== null) { cancelAnimationFrame(scope.frameId); scope.frameId = null; }
+      if (scope.flushFrameId !== null) { cancelAnimationFrame(scope.flushFrameId); scope.flushFrameId = null; }
+      if (scope.settleFrameId !== null) { cancelAnimationFrame(scope.settleFrameId); scope.settleFrameId = null; }
       scope.frameChecks.clear();
     };
-  }, [scope, flush]);
+  }, [scope, scheduleFlush]);
   useEffect(() => {
     const retry = () => {
-      if (document.visibilityState !== "visible" || !scope.active || !scope.exhausted || !scope.pending) return;
+      if (document.visibilityState !== "visible" || !scope.active || !scope.exhausted || !scope.retryableExhausted || !scope.pending) return;
       scope.exhausted = false;
+      scope.retryableExhausted = false;
       scope.failures = 0;
       setError(false);
       void flush();
@@ -150,9 +171,10 @@ export function AgentChatReadProvider({
   }, [scope, flush]);
   const seen = useCallback((message: Seen) => {
     if (!issueId || !scope.active || scope.seenIds.has(message.id) || message.at < scope.sentAt) return;
+    scheduleInitialSettle();
     if (
       message.at <= scope.initialReadAt ||
-      (!scope.initialFrameSettled && isUnreadRef.current === false && scope.initialReadAt === -Infinity)
+      (!scope.initialFrameSettled && isUnreadRef.current === false)
     ) {
       scope.seenIds.add(message.id);
       scope.sentAt = Math.max(scope.sentAt, message.at);
@@ -160,9 +182,9 @@ export function AgentChatReadProvider({
     }
     scope.seenIds.add(message.id);
     if (!scope.pending || message.at >= scope.pending.at) scope.pending = message;
-    if (scope.exhausted) { scope.exhausted = false; scope.failures = 0; setError(false); }
-    if (!scope.busy && scope.retryTimer === null) queueMicrotask(() => { void flush(); });
-  }, [issueId, scope, flush]);
+    if (scope.exhausted) { scope.exhausted = false; scope.retryableExhausted = false; scope.failures = 0; setError(false); }
+    scheduleFlush();
+  }, [issueId, scope, scheduleFlush, scheduleInitialSettle]);
   const scheduleFrameCheck = useCallback((check: () => void) => {
     scope.frameChecks.add(check);
     if (scope.frameId === null) {
@@ -171,7 +193,6 @@ export function AgentChatReadProvider({
         const batch = [...scope.frameChecks];
         scope.frameChecks.clear();
         for (const fn of batch) fn();
-        scope.initialFrameSettled = true;
       });
     }
     return () => {
@@ -227,6 +248,7 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     const viewport = element.closest<HTMLElement>(".task-chat-scroll-viewport");
     const check = () => {
       if (document.visibilityState !== "visible" || !document.hasFocus() || !viewport) return;
+      if (viewport.closest("[inert]")) return;
       if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) return;
       const message = element.getBoundingClientRect(), bounds = viewport.getBoundingClientRect();
       if (message.height > 0 && message.bottom <= bounds.bottom + 1 && message.bottom > bounds.top) controller.seen({ id, at });

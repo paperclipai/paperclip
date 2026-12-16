@@ -2,7 +2,7 @@
 import { act, forwardRef, useImperativeHandle, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
@@ -13,12 +13,14 @@ import { DialogProvider } from "../context/DialogContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
+import { seedIssueChatBootstrap } from "@/lib/issueChatBootstrapCache";
+import { prefetchIssueChatHistory } from "@/lib/issue-chat-history-queries";
 import { useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
 import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
 import { useIssueChatBinding } from "@/components/chat/ExternallyConnectedTaskBanner";
 import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
 import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
-import { IssueDetail } from "./IssueDetail";
+import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
 
 const { CompanyLiveConnectionContext } = __liveUpdatesTestUtils;
 
@@ -43,6 +45,7 @@ const AGENT: Agent = {
   adapterType: "claude_local",
   adapterConfig: {},
   runtimeConfig: {},
+  defaultEnvironmentId: "env-1",
   budgetMonthlyCents: 0,
   spentMonthlyCents: 0,
   pauseReason: null,
@@ -112,9 +115,13 @@ const BASE_ISSUE: Issue = {
 const liveState = vi.hoisted(() => ({
   connected: true,
   issue: null as Issue | null,
+  issuesByRef: new Map<string, Issue>(),
   liveRuns: [] as Array<Record<string, unknown>>,
   recentRuns: [] as Array<Record<string, unknown>>,
   pluginSlots: [] as Array<Record<string, unknown>>,
+  pluginEmbeds: [] as Array<Record<string, unknown>>,
+  slowCoordinatorOverlays: false,
+  slowMentionPoolResolve: null as (() => void) | null,
 }));
 
 vi.mock("../components/MarkdownEditor", () => {
@@ -228,6 +235,7 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
   let root: Root;
   let client: QueryClient;
   let requests: string[];
+  let abortedRequests: string[];
   let originalFetch: typeof globalThis.fetch;
 
   beforeEach(() => {
@@ -235,9 +243,14 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     window.localStorage.clear();
     window.sessionStorage.clear();
     requests = [];
+    abortedRequests = [];
     liveState.connected = true;
     liveState.issue = { ...BASE_ISSUE };
+    liveState.issuesByRef = new Map();
     liveState.liveRuns = [];
+    liveState.pluginEmbeds = [];
+    liveState.slowCoordinatorOverlays = false;
+    liveState.slowMentionPoolResolve = null;
     liveState.recentRuns = [
       {
         runId: RUN_ID,
@@ -291,7 +304,11 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       const pathname = url.pathname;
       const fullPath = `${pathname}${url.search}`;
       const method = (init?.method ?? "GET").toUpperCase();
-      requests.push(`${method} ${fullPath}`);
+      const label = `${method} ${fullPath}`;
+      requests.push(label);
+      init?.signal?.addEventListener("abort", () => {
+        abortedRequests.push(label);
+      });
       const json = (data: unknown, status = 200) =>
         new Response(JSON.stringify(data), {
           status,
@@ -333,8 +350,9 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
           ],
         });
       }
-      if (pathname === `/api/issues/${ISSUE_KEY}` || pathname === `/api/issues/${ISSUE_UUID}`) {
-        return json(liveState.issue ?? BASE_ISSUE);
+      if (/^\/api\/issues\/[^/]+$/.test(pathname)) {
+        const ref = decodeURIComponent(pathname.slice("/api/issues/".length));
+        return json(liveState.issuesByRef.get(ref) ?? liveState.issue ?? BASE_ISSUE);
       }
       if (/^\/api\/heartbeat-runs\/[^/]+\/log$/.test(pathname)) {
         return json({
@@ -350,7 +368,31 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
         return json({ comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null });
       }
       if (/^\/api\/issues\/[^/]+\/(chat-handoffs|decision-receipts)$/.test(pathname)) {
+        if (liveState.slowCoordinatorOverlays) {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+        }
         return json({ items: [], nextCursor: null });
+      }
+      if (/^\/api\/issues\/[^/]+\/plugin-chat-embeds$/.test(pathname)) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return json(liveState.pluginEmbeds);
+      }
+      if (pathname === `/api/companies/${COMPANY_ID}/environments`) {
+        return json([
+          {
+            id: "env-1",
+            companyId: COMPANY_ID,
+            name: "Computer VM",
+            driver: "plugin",
+            pluginDriver: { pluginKey: "acme.panel", driverKey: "computer-vm" },
+          },
+        ]);
+      }
+      if (pathname === `/api/companies/${COMPANY_ID}/issues` && url.searchParams.get("limit") === "100" && liveState.slowMentionPoolResolve !== null) {
+        await new Promise<void>((resolve) => {
+          liveState.slowMentionPoolResolve = resolve;
+        });
+        return json([]);
       }
       if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
         return json({ queues: [], items: [], entries: [], revision: "rev-1" });
@@ -687,5 +729,318 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       );
     });
     expect(container.querySelector('[data-testid="goal-avail"]')?.textContent).toBe("unsupported");
+  });
+
+  it("fires 0 live-runs when preloaded 12s earlier, 0 GET /api/agents/:id when agent is in roster, and 1 clean un-aborted plugin-chat-embeds across task switch + initial socket settlement", async () => {
+    liveState.connected = false;
+    liveState.pluginSlots = [
+      {
+        ...liveState.pluginSlots[0],
+        agentEnvironmentDriver: "computer-vm",
+      },
+    ];
+    liveState.pluginEmbeds = [
+      {
+        runId: RUN_ID,
+        agentId: AGENT.id,
+        pluginKey: "acme.panel",
+        slotId: "slot-1",
+        lastSeq: 1,
+        recordedAt: "2026-08-01T10:00:05.000Z",
+      },
+    ];
+
+    const firstIssue: Issue = {
+      ...BASE_ISSUE,
+      id: "99999999-9999-4999-8999-999999999999",
+      identifier: "ACME-1",
+      issueNumber: 1,
+    };
+    liveState.issuesByRef.set("ACME-1", firstIssue);
+    liveState.issuesByRef.set(firstIssue.id, firstIssue);
+    liveState.issuesByRef.set(ISSUE_KEY, BASE_ISSUE);
+    liveState.issuesByRef.set(ISSUE_UUID, BASE_ISSUE);
+
+    // Seed first issue and render it so contentPaintedAt is populated before switching to ISSUE_KEY
+    seedIssueChatBootstrap(
+      client,
+      {
+        ref: "ACME-1",
+        issue: firstIssue,
+        recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
+        commentInputFacts: [],
+        recentActivity: [],
+        recentRuns: [],
+        interactions: [],
+        attachments: [],
+        liveRuns: [],
+        activeRun: null,
+      },
+      { companyId: COMPANY_ID, requestedAt: Date.now() },
+    );
+
+    let navigateTo!: (path: string) => void;
+    function NavController() {
+      const nav = useNavigate();
+      navigateTo = (path: string) => nav(path);
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry="/ACME/issues/ACME-1">
+          <NavController />
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await settleUi(6);
+
+    // Preload ISSUE_KEY 12s ago (inside 30s bootstrap window, outside old 5s window)
+    const preloadedAt = Date.now() - 12_000;
+    seedIssueChatBootstrap(
+      client,
+      {
+        ref: ISSUE_KEY,
+        issue: BASE_ISSUE,
+        recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
+        commentInputFacts: [],
+        recentActivity: [],
+        recentRuns: [],
+        interactions: [],
+        attachments: [],
+        liveRuns: [],
+        activeRun: null,
+      },
+      { companyId: COMPANY_ID, requestedAt: preloadedAt },
+    );
+    await prefetchIssueChatHistory(client, ISSUE_KEY, { issue: BASE_ISSUE, staleTime: 30_000 });
+
+    requests.length = 0;
+    abortedRequests.length = 0;
+
+    // In-place SPA route switch to ISSUE_KEY while socket is still connecting, then settle socket connection
+    await act(async () => {
+      navigateTo(`/ACME/issues/${ISSUE_KEY}`);
+    });
+    await settleUi(3);
+
+    liveState.connected = true;
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry="/ACME/issues/ACME-1">
+          <NavController />
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await settleUi(6);
+
+    const taskLiveRunsCalls = requests.filter(
+      (r) => r.includes(`/issues/${ISSUE_KEY}/live-runs`) || r.includes(`/issues/${ISSUE_UUID}/live-runs`),
+    );
+    const agentDetailCalls = requests.filter((r) => /^GET \/api\/agents\/[^/]+/.test(r));
+    const embedCalls = requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`));
+    const abortedEmbedCalls = abortedRequests.filter((r) => r.includes("/plugin-chat-embeds"));
+
+    expect(taskLiveRunsCalls).toEqual([]);
+    expect(agentDetailCalls).toEqual([]);
+    expect(embedCalls).toHaveLength(1);
+    expect(abortedEmbedCalls).toEqual([]);
+  });
+
+  it("fires 0 createdFromIssueId requests on /chats, shares 1 un-aborted mention-pool index fetch across thread switches, and reveals preloaded chats on frame 0 with 0 skeleton flash", async () => {
+    const secondAgent: Agent = { ...AGENT, id: "agent-2", name: "Advisor", urlKey: "advisor" };
+    const firstChat: Issue = {
+      ...BASE_ISSUE,
+      id: "aaaa1111-1111-4111-8111-111111111111",
+      identifier: "ACME-101",
+      conversationAgentId: AGENT.id,
+      conversationUserId: "user-1",
+      assigneeAgentId: AGENT.id,
+    };
+    const secondChat: Issue = {
+      ...BASE_ISSUE,
+      id: "bbbb2222-2222-4222-8222-222222222222",
+      identifier: "ACME-102",
+      title: "Chat with Advisor",
+      conversationAgentId: secondAgent.id,
+      conversationUserId: "user-1",
+      assigneeAgentId: secondAgent.id,
+    };
+    const olderRunId = "44444444-4444-4444-8444-444444444444";
+    const latestRunId = "55555555-5555-4555-8555-555555555555";
+    liveState.issuesByRef.set(firstChat.id, firstChat);
+    liveState.issuesByRef.set(firstChat.identifier!, firstChat);
+    liveState.issuesByRef.set(secondChat.id, secondChat);
+    liveState.issuesByRef.set(secondChat.identifier!, secondChat);
+
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT, secondAgent]);
+
+    seedIssueChatBootstrap(
+      client,
+      {
+        ref: firstChat.id,
+        issue: firstChat,
+        recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
+        commentInputFacts: [],
+        recentActivity: [],
+        recentRuns: [],
+        interactions: [],
+        attachments: [],
+        liveRuns: [],
+        activeRun: null,
+      },
+      { companyId: COMPANY_ID, requestedAt: Date.now() },
+    );
+
+    seedIssueChatBootstrap(
+      client,
+      {
+        ref: secondChat.id,
+        issue: secondChat,
+        recentComments: {
+          comments: [
+            {
+              id: "c1111111-1111-4111-8111-111111111111",
+              companyId: COMPANY_ID,
+              issueId: secondChat.id,
+              authorAgentId: secondAgent.id,
+              authorUserId: null,
+              authorType: "agent",
+              origin: "comment",
+              body: "Earlier preloaded reply",
+              createdByRunId: olderRunId,
+              createdAt: new Date("2026-08-01T10:01:00.000Z"),
+              updatedAt: new Date("2026-08-01T10:01:00.000Z"),
+            },
+            {
+              id: "c2222222-2222-4222-8222-222222222222",
+              companyId: COMPANY_ID,
+              issueId: secondChat.id,
+              authorAgentId: secondAgent.id,
+              authorUserId: null,
+              authorType: "agent",
+              origin: "comment",
+              body: "Instant preloaded reply",
+              createdByRunId: latestRunId,
+              createdAt: new Date("2026-08-01T10:02:00.000Z"),
+              updatedAt: new Date("2026-08-01T10:02:00.000Z"),
+            },
+          ] as never,
+          hasMore: false,
+          oldestCommentId: "c1111111-1111-4111-8111-111111111111",
+          latestCommentId: "c2222222-2222-4222-8222-222222222222",
+        },
+        commentInputFacts: [],
+        recentActivity: [],
+        recentRuns: [
+          {
+            runId: latestRunId,
+            status: "succeeded",
+            agentId: secondAgent.id,
+            adapterType: "claude_local",
+            runtimeMode: "legacy",
+            createdAt: "2026-08-01T10:01:30.000Z",
+            startedAt: "2026-08-01T10:01:31.000Z",
+            finishedAt: "2026-08-01T10:02:00.000Z",
+            hasStoredOutput: false,
+            logBytes: 0,
+          },
+        ] as never,
+        interactions: [],
+        attachments: [],
+        liveRuns: [],
+        activeRun: null,
+      },
+      { companyId: COMPANY_ID, requestedAt: Date.now() },
+    );
+
+    // Keep firstChat fast so mentionPool starts on firstChat, then turn on slowCoordinatorOverlays right before switching to secondChat!
+    liveState.slowMentionPoolResolve = () => {};
+    requests.length = 0;
+    abortedRequests.length = 0;
+
+    let navigateChat!: (path: string) => void;
+    function ChatNavController() {
+      const nav = useNavigate();
+      navigateChat = (path: string) => nav(path);
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={{ pathname: "/ACME/chats/builder", key: "nav-1" } as never}>
+          <ChatNavController />
+          <Routes>
+            <Route
+              path="/:companyPrefix/chats/builder"
+              element={
+                <TaskDetailSurface
+                  key="builder:user-1"
+                  conversation={{
+                    agent: AGENT,
+                    issue: firstChat,
+                    ensureIssue: async () => firstChat,
+                  }}
+                />
+              }
+            />
+            <Route
+              path="/:companyPrefix/chats/advisor"
+              element={
+                <TaskDetailSurface
+                  key="advisor:user-1"
+                  conversation={{
+                    agent: secondAgent,
+                    issue: secondChat,
+                    ensureIssue: async () => secondChat,
+                  }}
+                />
+              }
+            />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await settleUi(22);
+
+    // Mention pool should now be in flight on first chat when we switch to second chat
+    const mentionPoolCallsBeforeSwitch = requests.filter(
+      (r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"),
+    );
+    expect(mentionPoolCallsBeforeSwitch).toHaveLength(1);
+    liveState.slowCoordinatorOverlays = true;
+
+    // Synchronously switch to secondChat with non-default router location key (SPA navigation)
+    act(() => {
+      navigateChat("/ACME/chats/advisor");
+    });
+
+    // Frame 0 assertion: 0 skeleton flash while coordinator overlays and older comment-window runs load!
+    expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
+    expect(container.textContent).toContain("Instant preloaded reply");
+
+    // Release slow mention pool fetch and settle second chat
+    liveState.slowMentionPoolResolve?.();
+    liveState.slowMentionPoolResolve = null;
+    await settleUi(6);
+
+    const createdFromCalls = requests.filter((r) => r.includes("createdFromIssueId="));
+    const mentionPoolCalls = requests.filter(
+      (r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"),
+    );
+    const abortedMentionPoolCalls = abortedRequests.filter(
+      (r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"),
+    );
+
+    expect(createdFromCalls).toEqual([]);
+    expect(mentionPoolCalls).toHaveLength(1);
+    expect(abortedMentionPoolCalls).toEqual([]);
   });
 });

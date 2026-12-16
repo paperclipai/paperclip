@@ -1,12 +1,14 @@
-import { useMemo } from "react";
-import type { Agent } from "@paperclipai/shared";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
+import { topTaskTargets, usePreloadTaskChats } from "@/hooks/usePreloadTaskChats";
+import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useLocation, useNavigate } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentRouteRef } from "@/lib/utils";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { agentsApi } from "@/api/agents";
 import { queryKeys } from "@/lib/queryKeys";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
@@ -14,11 +16,22 @@ import { useDialogActions } from "@/context/DialogContext";
 import { AgentChatPin, agentChatPinKey, useAgentChatPins } from "./AgentChatPin";
 
 const EMPTY_AGENTS: Agent[] = [];
+const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
 
 /** Account- and company-scoped data for the secondary chat navigation. */
 export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
+  const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const agentChatPins = useAgentChatPins();
+  const chatByAgentId = useMemo(
+    () =>
+      new Map(
+        (chats.data ?? []).flatMap((chat) =>
+          chat.conversationAgentId ? [[chat.conversationAgentId, chat] as const] : [],
+        ),
+      ),
+    [chats.data],
+  );
   const unreadMessageCounts = useMemo(() => new Map((chats.data ?? [])
     .flatMap(chat => chat.conversationAgentId && chat.unreadMessageCount
       ? [[chat.conversationAgentId, chat.unreadMessageCount] as const] : [])), [chats.data]);
@@ -38,6 +51,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   }, [agents.isSuccess, chats.data, roster]);
   const historyAgents = useQueries({ queries: missingIds.map(id => ({
     queryKey: queryKeys.agents.detail(id), queryFn: () => agentsApi.get(id, companyId!),
+    staleTime: 60_000,
   })) });
   const historyAgentsSignature = historyAgents
     .map(result => `${result.data?.id ?? ""}:${String(result.data?.updatedAt ?? "")}`)
@@ -75,7 +89,80 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     const prefix = `agent-chat:${companyId}:`;
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
   }, [companyId, agentChatPins.orderedKeys]);
-  return <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
+  const preloadTargets = useMemo(() => {
+    if (!chats.data?.length) return [];
+    const pinnedSet = new Set(pinnedAgentIds);
+    const orderedIds = [
+      ...pinnedAgentIds.filter((id) => chatByAgentId.has(id)),
+      ...orderedAgents.map((agent) => agent.id).filter((id) => !pinnedSet.has(id) && chatByAgentId.has(id)),
+    ];
+    const seenChatIds = new Set<string>();
+    const orderedChats: Issue[] = [];
+    for (const agentId of orderedIds) {
+      const chat = chatByAgentId.get(agentId);
+      if (chat && !seenChatIds.has(chat.id)) {
+        seenChatIds.add(chat.id);
+        orderedChats.push(chat);
+      }
+    }
+    for (const chat of chats.data) {
+      if (!seenChatIds.has(chat.id)) {
+        seenChatIds.add(chat.id);
+        orderedChats.push(chat);
+      }
+    }
+    return topTaskTargets(orderedChats, (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
+  }, [chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
+  usePreloadTaskChats(companyId, preloadTargets, Boolean(companyId && chats.isSuccess && preloadTargets.length > 0));
+
+  const agentByEncodedRef = useMemo(
+    () =>
+      new Map(
+        orderedAgents.map((agent) => [
+          encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent)),
+          agent,
+        ] as const),
+      ),
+    [orderedAgents],
+  );
+  const warmConversation = useCallback(
+    (agent: Agent | undefined) => {
+      if (!agent || !companyId) return;
+      const existing = chatByAgentId.get(agent.id);
+      if (existing?.id) {
+        void startIssueChatBootstrap(queryClient, companyId, existing.id, [existing.id, existing.identifier]);
+      }
+    },
+    [chatByAgentId, companyId, queryClient],
+  );
+  const hoverStateRef = useRef<{ timer: number | null; link: HTMLAnchorElement | null }>({
+    timer: null,
+    link: null,
+  });
+  const clearHoverTimer = useCallback(() => {
+    if (hoverStateRef.current.timer !== null) {
+      window.clearTimeout(hoverStateRef.current.timer);
+      hoverStateRef.current.timer = null;
+    }
+    hoverStateRef.current.link = null;
+  }, []);
+  useEffect(() => clearHoverTimer, [clearHoverTimer]);
+
+  const resolveLinkAgent = useCallback(
+    (target: EventTarget | null): { link: HTMLAnchorElement; agent: Agent } | null => {
+      if (!(target instanceof Element)) return null;
+      const link = target.closest<HTMLAnchorElement>('a[href*="/chats/"]');
+      if (!link) return null;
+      const rawHref = link.getAttribute("href") ?? "";
+      const encodedRef = rawHref.split("/chats/")[1]?.split(/[/?#]/)[0];
+      if (!encodedRef) return null;
+      const agent = agentByEncodedRef.get(encodedRef);
+      return agent ? { link, agent } : null;
+    },
+    [agentByEncodedRef],
+  );
+
+  const sidebar = <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
     compact={compact}
     mobileSwitcher={mobileSwitcher}
     existingChatAgentIds={existingChatAgentIds}
@@ -100,7 +187,41 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     onRetryHistory={() => { historyAgents.filter(result => result.isError).forEach(result => { void result.refetch(); }); }}
     onAddChat={compact || mobileSwitcher ? undefined : openChat}
     onSelect={agent => {
+      clearHoverTimer();
+      warmConversation(agent);
       navigate(`/chats/${encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent))}`);
       if (isMobile) setSidebarOpen(false);
     }} />;
+
+  if (compact || mobileSwitcher) return sidebar;
+  return (
+    <div
+      className="contents"
+      onMouseOver={(event) => {
+        const match = resolveLinkAgent(event.target);
+        if (!match) return;
+        if (hoverStateRef.current.link === match.link) return;
+        clearHoverTimer();
+        hoverStateRef.current.link = match.link;
+        hoverStateRef.current.timer = window.setTimeout(() => {
+          hoverStateRef.current.timer = null;
+          warmConversation(match.agent);
+        }, CONVERSATION_HOVER_PREFETCH_DWELL_MS);
+      }}
+      onMouseOut={(event) => {
+        const activeLink = hoverStateRef.current.link;
+        if (!activeLink) return;
+        if (event.relatedTarget instanceof Node && activeLink.contains(event.relatedTarget)) return;
+        clearHoverTimer();
+      }}
+      onPointerDown={(event) => {
+        const match = resolveLinkAgent(event.target);
+        if (!match) return;
+        clearHoverTimer();
+        warmConversation(match.agent);
+      }}
+    >
+      {sidebar}
+    </div>
+  );
 }

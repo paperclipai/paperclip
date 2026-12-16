@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, CompactIssue, Issue } from "@paperclipai/shared";
 import { AgentChatReadProvider, useAgentChatRead } from "@/hooks/useAgentChatRead";
 import { useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
+import { AgentConversationsSidebar } from "@/components/AgentConversationsSidebar";
 import { AgentTasksPanel, filterCompactAgentTasks } from "@/components/chat/AgentWorkPanels";
+import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
 import { defaultIssueFilterState } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
@@ -98,6 +100,23 @@ vi.mock("@/context/CompanyContext", () => ({
   }),
 }));
 
+vi.mock("@/context/DialogContext", () => ({
+  useDialogActions: () => ({
+    openNewAgent: vi.fn(),
+  }),
+}));
+
+vi.mock("@/hooks/usePinnedNavigation", () => ({
+  usePinnedNavigation: () => ({
+    pins: [],
+    keys: new Set<string>(),
+    canPin: true,
+    error: null,
+    toggle: vi.fn(),
+    reorder: vi.fn(),
+  }),
+}));
+
 const AGENT: Agent = {
   id: "agent-1",
   companyId: COMPANY_ID,
@@ -135,12 +154,20 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
   let rafQueue: FrameRequestCallback[];
 
   beforeEach(() => {
+    resetIssueChatBootstrapsForTest();
     rafQueue = [];
+    const cancelledRafIds = new Set<number>();
+    let nextRafId = 0;
     vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
-      rafQueue.push(cb);
-      return rafQueue.length;
+      const id = ++nextRafId;
+      rafQueue.push((ts) => {
+        if (!cancelledRafIds.has(id)) cb(ts);
+      });
+      return id;
     }));
-    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    vi.stubGlobal("cancelAnimationFrame", vi.fn((id: number) => {
+      cancelledRafIds.add(id);
+    }));
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(100);
@@ -179,13 +206,15 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
   });
 
   async function flushAnimationFrameWithPerCallbackMicrotasks() {
-    const callbacks = [...rafQueue];
-    rafQueue.length = 0;
-    for (const cb of callbacks) {
-      await act(async () => {
-        cb(16);
-        await Promise.resolve();
-      });
+    while (rafQueue.length > 0) {
+      const callbacks = [...rafQueue];
+      rafQueue.length = 0;
+      for (const cb of callbacks) {
+        await act(async () => {
+          cb(16);
+          await Promise.resolve();
+        });
+      }
     }
   }
 
@@ -703,5 +732,201 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     ]);
     expect(workUnits).toBeGreaterThan(0);
     expect(workUnits).toBeLessThanOrEqual(MAX_WORK_UNITS);
+  });
+
+  it("sends 0 POST /issues/:id/read when an already-read chat mounts unscrolled/concealed on frame 1 and reveals at bottom on a later frame", async () => {
+    let atBottom = false;
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => (atBottom ? 100 : 300));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider
+            issueId={CHAT_ID}
+            companyId={COMPANY_ID}
+            userId={USER_ID}
+            isUnreadForMe={false}
+            initialLastReadAt="2026-10-30T12:00:00.000Z"
+          >
+            <div className="task-chat-scroll-viewport">
+              <ChatBubble id={MSG_1} createdAt="2026-10-30T12:00:00.000Z" />
+              <ChatBubble id={MSG_2} createdAt="2026-10-30T12:01:00.000Z" />
+            </div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Frame 1: viewport is still unscrolled (scrollHeight 300 > clientHeight 100)
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.markRead).not.toHaveBeenCalled();
+
+    // Later reveal frame: viewport scrolls to bottom and dispatches scroll
+    atBottom = true;
+    const viewport = container.querySelector(".task-chat-scroll-viewport")!;
+    await act(async () => {
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+
+    expect(mocks.markRead).not.toHaveBeenCalled();
+  });
+
+  it("coalesces staggered observer/scroll callbacks across microtasks within the same animation frame into 1 POST /issues/:id/read", async () => {
+    let secondVisible = false;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.textContent === MSG_2 && !secondVisible) {
+        return { top: 200, bottom: 250, height: 50, left: 0, right: 100, width: 100, x: 0, y: 200, toJSON() {} };
+      }
+      return { top: 0, bottom: 100, height: 100, left: 0, right: 100, width: 100, x: 0, y: 0, toJSON() {} };
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <AgentChatReadProvider
+            issueId={CHAT_ID}
+            companyId={COMPANY_ID}
+            userId={USER_ID}
+            isUnreadForMe={true}
+          >
+            <div className="task-chat-scroll-viewport">
+              <ChatBubble id={MSG_1} createdAt="2026-10-30T12:01:00.000Z" />
+              <ChatBubble id={MSG_2} createdAt="2026-10-30T12:02:00.000Z" />
+            </div>
+          </AgentChatReadProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Tick 1 in frame: MSG_1 is visible, MSG_2 is still below fold; microtasks run before next rAF
+    const viewport = container.querySelector(".task-chat-scroll-viewport")!;
+    await act(async () => {
+      viewport.dispatchEvent(new Event("scroll"));
+      await Promise.resolve();
+    });
+
+    // Tick 2 in same frame (before next rAF): layout settles so MSG_2 enters bottom viewport
+    secondVisible = true;
+    await act(async () => {
+      viewport.dispatchEvent(new Event("scroll"));
+      await Promise.resolve();
+    });
+
+    // Now the animation frame flushes once for MSG_2
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+
+    expect(mocks.markRead).toHaveBeenCalledTimes(1);
+    expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_2);
+  });
+
+  it("preloads top visible existing conversations in AgentConversationsSidebar and warms on 120ms hover dwell or pointerdown while ignoring brief hover sweeps", async () => {
+    vi.useFakeTimers();
+    const secondAgent: Agent = { ...AGENT, id: "agent-2", name: "Builder", urlKey: "builder" };
+    const thirdAgent: Agent = { ...AGENT, id: "agent-3", name: "Reviewer", urlKey: "reviewer" };
+    const firstChat = {
+      id: CHAT_ID,
+      identifier: "ACME-1",
+      companyId: COMPANY_ID,
+      conversationAgentId: AGENT.id,
+      conversationUserId: USER_ID,
+      updatedAt: new Date("2026-10-30T12:05:00.000Z"),
+    } as Issue;
+    const secondChat = {
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      identifier: "ACME-2",
+      companyId: COMPANY_ID,
+      conversationAgentId: secondAgent.id,
+      conversationUserId: USER_ID,
+      updatedAt: new Date("2026-10-30T12:04:00.000Z"),
+    } as Issue;
+    const thirdChat = {
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      identifier: "ACME-3",
+      companyId: COMPANY_ID,
+      conversationAgentId: thirdAgent.id,
+      conversationUserId: USER_ID,
+      updatedAt: new Date("2026-10-30T12:03:00.000Z"),
+    } as Issue;
+
+    client.setQueryData(queryKeys.auth.session, {
+      session: { id: "s1", userId: USER_ID },
+      user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
+      sentryDsn: null,
+    });
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT, secondAgent, thirdAgent]);
+    client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [firstChat, secondChat, thirdChat]);
+    client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), []);
+    mocks.listAgents.mockResolvedValue([AGENT, secondAgent, thirdAgent]);
+    mocks.listChats.mockResolvedValue([firstChat, secondChat, thirdChat]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/chats/mayer"]}>
+            <Routes>
+              <Route path="/:companyPrefix/chats/:agentRef" element={<AgentConversationsSidebar />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    // Background warmup runs after page settles + rAF
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    await flushAnimationFrameWithPerCallbackMicrotasks();
+
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.arrayContaining([firstChat.id, secondChat.id, thirdChat.id]),
+    );
+
+    // Reset bootstrap tracking so we can verify hover sweep (<120ms) vs hover dwell (>=120ms) and pointerdown
+    resetIssueChatBootstrapsForTest();
+    mocks.chatBootstrap.mockClear();
+
+    const builderLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Builder"]')!;
+    const reviewerLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Reviewer"]')!;
+    expect(builderLink).toBeTruthy();
+    expect(reviewerLink).toBeTruthy();
+
+    // Brief 50ms hover sweep across Builder -> 0 requests
+    act(() => {
+      builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    act(() => {
+      builderLink.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(mocks.chatBootstrap).not.toHaveBeenCalled();
+
+    // 120ms hover dwell on Builder -> warms Builder's chat bootstrap
+    act(() => {
+      builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(130);
+    });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, [secondChat.id]);
+
+    // Pointerdown on Reviewer -> warms Reviewer's chat bootstrap immediately without waiting 120ms
+    mocks.chatBootstrap.mockClear();
+    act(() => {
+      reviewerLink.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, [thirdChat.id]);
   });
 });
