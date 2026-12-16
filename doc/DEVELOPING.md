@@ -326,8 +326,6 @@ Every local install keeps runtime state directly under the selected instance roo
 
 `PAPERCLIP_HOME` and `PAPERCLIP_INSTANCE_ID` override the home root and instance id respectively. `paperclipai onboard` echoes the resolved values in its banner (`Local home: <home> | instance: <id> | config: <path>`) so you can confirm where state will land before continuing.
 
-On Windows, new repository recovery attempts use `wa/<company>/<issue>/<base36-run-id>` under the instance root. Paperclip keeps the full run ID in the seed receipt. It reuses existing standard paths and stops if both layouts exist for one attempt. Managed checkout commands enable long paths for Git for Windows without changing the repository configuration. Other tools can still impose their own path limits.
-
 Config updates preserve unrecognized top-level and nested keys so provider or
 plugin extensions survive `configure` and worktree port repair. Likely
 misspellings of known keys produce a warning but are not removed. If an

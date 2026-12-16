@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +6,10 @@ import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isolatedTaskSourceIdentity } from "./workspace-source-lock.js";
 import { workspaceGitOptions } from "./git-workspace-paths.js";
+import { materializeFreshWorkspaceSeed } from "./fresh-workspace-seed.js";
+
+vi.mock("./fresh-workspace-continuation.js", () => ({}));
+vi.mock("./workspace-git-operation-scheduler.js", () => ({}));
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const identity = {
@@ -52,6 +56,36 @@ describe("repository seed directories", () => {
   it("keeps standard paths for new attempts on other platforms", async () => {
     Object.defineProperty(process, "platform", { ...platform, value: "linux" });
     expect(await materializeIsolatedTaskDirectory({ ...identity, repositorySeed: true })).toContain("isolated-workspace-attempts");
+  });
+
+  it("reopens a seeded attempt only with a matching full receipt", async () => {
+    const root = await materializeIsolatedTaskDirectory({ ...identity, repositorySeed: true });
+    const destination = path.join(root, "workspace");
+    await mkdir(destination);
+    const input = { companyId: identity.companyId, issueId: identity.issueId, runId: identity.attemptId, sourceCwd: home };
+    const receipt = path.join(root, "seed.json");
+    await writeFile(receipt, JSON.stringify(input));
+    const beforeCopy = vi.fn();
+    expect(await materializeFreshWorkspaceSeed({ ...input, beforeCopy })).toBe(destination);
+    expect(beforeCopy).not.toHaveBeenCalled();
+    await writeFile(receipt, JSON.stringify({ ...input, runId: identity.issueId }));
+    await expect(materializeFreshWorkspaceSeed(input)).rejects.toThrow("receipt changed");
+  });
+
+  it("rejects a compact namespace redirected outside the instance", async () => {
+    const instance = resolvePaperclipInstanceRoot();
+    await mkdir(instance, { recursive: true });
+    const outside = path.join(home, "other");
+    await mkdir(outside);
+    await symlink(outside, path.join(instance, "wa"), "junction");
+    await expect(materializeIsolatedTaskDirectory({ ...identity, repositorySeed: true })).rejects.toThrow("private directory");
+  });
+
+  it("keeps the existing compact attempt when the host platform changes", async () => {
+    const seed = { ...identity, repositorySeed: true };
+    const root = await materializeIsolatedTaskDirectory(seed);
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    expect(await materializeIsolatedTaskDirectory(seed)).toBe(root);
   });
 
   it("enables long paths at Git startup and for later checkout commands only on Windows", () => {
