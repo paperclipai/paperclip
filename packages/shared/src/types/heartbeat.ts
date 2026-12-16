@@ -300,10 +300,6 @@ export interface HeartbeatRunOutputSilence {
 }
 
 export interface AgentWakeupSkipped {
-  observed?: number;
-  limit?: number;
-  resetsAt?: string;
-  automaticRetry?: false;
   status: "skipped";
   reason: string;
   message: string | null;

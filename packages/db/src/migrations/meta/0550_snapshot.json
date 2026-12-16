@@ -1,6 +1,6 @@
 {
-  "id": "88cad7ef-b0bb-475b-ad5c-a38e062cb09b",
-  "prevId": "a265750b-7f0f-4e3a-ab2a-aa4a0328d2c6",
+  "id": "1b1391fb-81c4-4e9a-9049-c5240094dd97",
+  "prevId": "b90e0ce0-17e0-4e46-a57b-26eec18f2de0",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1649,6 +1649,34 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_attention_transferred_idx": {
+          "name": "activity_log_company_attention_transferred_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "entity_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" = 'attention.transferred'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -7625,6 +7653,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "browser_use_runs_company_budget_unknown_idx": {
+          "name": "browser_use_runs_company_budget_unknown_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "session_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(coalesce(jsonb_typeof(\"browser_use_runs\".\"result\"->'paperclipBudgetHold') = 'object', false) AND (\"browser_use_runs\".\"result\"->'paperclipBudgetHold'->>'state') = 'held') OR (\"browser_use_runs\".\"events_drained\" = 0 AND (\"browser_use_runs\".\"provider_run_id\" IS NOT NULL OR \"browser_use_runs\".\"status\" IN ('creating', 'unknown', 'queued', 'dispatching', 'running')))",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -12078,6 +12128,34 @@
           ],
           "isUnique": false,
           "where": "\"chat_conversations\".\"state\" IN ('active', 'waiting')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "chat_conversations_company_waiting_endpoint_issue_idx": {
+          "name": "chat_conversations_company_waiting_endpoint_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "endpoint_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"chat_conversations\".\"state\" = 'waiting'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -24160,6 +24238,24 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
+        },
+        "internal_url": {
+          "name": "internal_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "process_role": {
+          "name": "process_role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cohort_id": {
+          "name": "cohort_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -24195,6 +24291,2175 @@
         }
       },
       "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.coordination_dependency_edges": {
+      "name": "coordination_dependency_edges",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "dependent_record_requirement_id": {
+          "name": "dependent_record_requirement_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "watch_kind": {
+          "name": "watch_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "watch_record_id": {
+          "name": "watch_record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_relation_column_key": {
+          "name": "watch_relation_column_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_database_id": {
+          "name": "watch_database_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_issue_id": {
+          "name": "watch_issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "watch_record_requirement_id": {
+          "name": "watch_record_requirement_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "coordination_dependency_edges_dependent_idx": {
+          "name": "coordination_dependency_edges_dependent_idx",
+          "columns": [
+            {
+              "expression": "dependent_record_requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "coordination_dependency_edges_watch_record_idx": {
+          "name": "coordination_dependency_edges_watch_record_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "watch_record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"coordination_dependency_edges\".\"watch_record_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "coordination_dependency_edges_watch_database_idx": {
+          "name": "coordination_dependency_edges_watch_database_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "watch_database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"coordination_dependency_edges\".\"watch_database_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "coordination_dependency_edges_watch_issue_idx": {
+          "name": "coordination_dependency_edges_watch_issue_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "watch_issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"coordination_dependency_edges\".\"watch_issue_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "coordination_dependency_edges_watch_req_idx": {
+          "name": "coordination_dependency_edges_watch_req_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "watch_record_requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"coordination_dependency_edges\".\"watch_record_requirement_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "coordination_dependency_edges_company_id_companies_id_fk": {
+          "name": "coordination_dependency_edges_company_id_companies_id_fk",
+          "tableFrom": "coordination_dependency_edges",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "coordination_dependency_edges_dependent_record_requirement_id_record_requirements_id_fk": {
+          "name": "coordination_dependency_edges_dependent_record_requirement_id_record_requirements_id_fk",
+          "tableFrom": "coordination_dependency_edges",
+          "tableTo": "record_requirements",
+          "columnsFrom": [
+            "dependent_record_requirement_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "coordination_dependency_edges_watch_record_id_records_id_fk": {
+          "name": "coordination_dependency_edges_watch_record_id_records_id_fk",
+          "tableFrom": "coordination_dependency_edges",
+          "tableTo": "records",
+          "columnsFrom": [
+            "watch_record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "coordination_dependency_edges_watch_database_id_record_databases_id_fk": {
+          "name": "coordination_dependency_edges_watch_database_id_record_databases_id_fk",
+          "tableFrom": "coordination_dependency_edges",
+          "tableTo": "record_databases",
+          "columnsFrom": [
+            "watch_database_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "coordination_dependency_edges_watch_issue_id_issues_id_fk": {
+          "name": "coordination_dependency_edges_watch_issue_id_issues_id_fk",
+          "tableFrom": "coordination_dependency_edges",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "watch_issue_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "coordination_dependency_edges_watch_record_requirement_id_record_requirements_id_fk": {
+          "name": "coordination_dependency_edges_watch_record_requirement_id_record_requirements_id_fk",
+          "tableFrom": "coordination_dependency_edges",
+          "tableTo": "record_requirements",
+          "columnsFrom": [
+            "watch_record_requirement_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "coordination_dependency_edges_watch_kind_check": {
+          "name": "coordination_dependency_edges_watch_kind_check",
+          "value": "\"coordination_dependency_edges\".\"watch_kind\" in ('record', 'relation', 'database', 'issue', 'record_requirement')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.database_requirement_rules": {
+      "name": "database_requirement_rules",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "database_id": {
+          "name": "database_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "responsibility_id": {
+          "name": "responsibility_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "requirement_id": {
+          "name": "requirement_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "applies_when_cel": {
+          "name": "applies_when_cel",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'true'"
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "database_requirement_rules_database_requirement_uq": {
+          "name": "database_requirement_rules_database_requirement_uq",
+          "columns": [
+            {
+              "expression": "database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "database_requirement_rules_database_enabled_pos_idx": {
+          "name": "database_requirement_rules_database_enabled_pos_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "enabled",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "database_requirement_rules_company_id_companies_id_fk": {
+          "name": "database_requirement_rules_company_id_companies_id_fk",
+          "tableFrom": "database_requirement_rules",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "database_requirement_rules_database_id_record_databases_id_fk": {
+          "name": "database_requirement_rules_database_id_record_databases_id_fk",
+          "tableFrom": "database_requirement_rules",
+          "tableTo": "record_databases",
+          "columnsFrom": [
+            "database_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "database_requirement_rules_responsibility_id_responsibilities_id_fk": {
+          "name": "database_requirement_rules_responsibility_id_responsibilities_id_fk",
+          "tableFrom": "database_requirement_rules",
+          "tableTo": "responsibilities",
+          "columnsFrom": [
+            "responsibility_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "database_requirement_rules_requirement_id_requirements_id_fk": {
+          "name": "database_requirement_rules_requirement_id_requirements_id_fk",
+          "tableFrom": "database_requirement_rules",
+          "tableTo": "requirements",
+          "columnsFrom": [
+            "requirement_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.issue_requirement_links": {
+      "name": "issue_requirement_links",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issue_id": {
+          "name": "issue_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record_requirement_id": {
+          "name": "record_requirement_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "role": {
+          "name": "role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_by_agent_id": {
+          "name": "created_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "issue_requirement_links_issue_req_role_uq": {
+          "name": "issue_requirement_links_issue_req_role_uq",
+          "columns": [
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "record_requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "role",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_requirement_links_issue_role_idx": {
+          "name": "issue_requirement_links_issue_role_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "role",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_requirement_links_req_role_idx": {
+          "name": "issue_requirement_links_req_role_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "record_requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "role",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "issue_requirement_links_company_id_companies_id_fk": {
+          "name": "issue_requirement_links_company_id_companies_id_fk",
+          "tableFrom": "issue_requirement_links",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "issue_requirement_links_issue_id_issues_id_fk": {
+          "name": "issue_requirement_links_issue_id_issues_id_fk",
+          "tableFrom": "issue_requirement_links",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "issue_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "issue_requirement_links_record_requirement_id_record_requirements_id_fk": {
+          "name": "issue_requirement_links_record_requirement_id_record_requirements_id_fk",
+          "tableFrom": "issue_requirement_links",
+          "tableTo": "record_requirements",
+          "columnsFrom": [
+            "record_requirement_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "issue_requirement_links_created_by_agent_id_agents_id_fk": {
+          "name": "issue_requirement_links_created_by_agent_id_agents_id_fk",
+          "tableFrom": "issue_requirement_links",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "created_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "issue_requirement_links_role_check": {
+          "name": "issue_requirement_links_role_check",
+          "value": "\"issue_requirement_links\".\"role\" in ('blocked_by', 'fulfills')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.record_requirements": {
+      "name": "record_requirements",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "requirement_id": {
+          "name": "requirement_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_rule_id": {
+          "name": "source_rule_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "scope_finalized": {
+          "name": "scope_finalized",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "override_outcome": {
+          "name": "override_outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolution_reason": {
+          "name": "resolution_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolved_by_user_id": {
+          "name": "resolved_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolved_by_agent_id": {
+          "name": "resolved_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "resolved_at": {
+          "name": "resolved_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_phase": {
+          "name": "review_phase",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_requested_at": {
+          "name": "review_requested_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_requested_by_user_id": {
+          "name": "review_requested_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "review_requested_by_agent_id": {
+          "name": "review_requested_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "approved_snapshot": {
+          "name": "approved_snapshot",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false,
+          "default": "'null'::jsonb"
+        },
+        "approval_id": {
+          "name": "approval_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_review_note": {
+          "name": "last_review_note",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_reviewed_by_user_id": {
+          "name": "last_reviewed_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_reviewed_by_agent_id": {
+          "name": "last_reviewed_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_reviewed_at": {
+          "name": "last_reviewed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cached_outcome": {
+          "name": "cached_outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'unmet'"
+        },
+        "cached_reason": {
+          "name": "cached_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cached_progress_label": {
+          "name": "cached_progress_label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cached_is_stale_review": {
+          "name": "cached_is_stale_review",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "next_eval_at": {
+          "name": "next_eval_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_evaluated_at": {
+          "name": "last_evaluated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "record_requirements_record_requirement_uq": {
+          "name": "record_requirements_record_requirement_uq",
+          "columns": [
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "record_requirements_record_position_idx": {
+          "name": "record_requirements_record_position_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "record_requirements_requirement_outcome_idx": {
+          "name": "record_requirements_requirement_outcome_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "requirement_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "cached_outcome",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "record_requirements_pending_reviews_idx": {
+          "name": "record_requirements_pending_reviews_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "review_phase",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"record_requirements\".\"review_phase\" = 'pending_review'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "record_requirements_approval_idx": {
+          "name": "record_requirements_approval_idx",
+          "columns": [
+            {
+              "expression": "approval_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"record_requirements\".\"approval_id\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "record_requirements_next_eval_idx": {
+          "name": "record_requirements_next_eval_idx",
+          "columns": [
+            {
+              "expression": "next_eval_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"record_requirements\".\"next_eval_at\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "record_requirements_company_id_companies_id_fk": {
+          "name": "record_requirements_company_id_companies_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_requirements_record_id_records_id_fk": {
+          "name": "record_requirements_record_id_records_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_requirements_requirement_id_requirements_id_fk": {
+          "name": "record_requirements_requirement_id_requirements_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "requirements",
+          "columnsFrom": [
+            "requirement_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "record_requirements_source_rule_id_database_requirement_rules_id_fk": {
+          "name": "record_requirements_source_rule_id_database_requirement_rules_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "database_requirement_rules",
+          "columnsFrom": [
+            "source_rule_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "record_requirements_resolved_by_agent_id_agents_id_fk": {
+          "name": "record_requirements_resolved_by_agent_id_agents_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "resolved_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "record_requirements_review_requested_by_agent_id_agents_id_fk": {
+          "name": "record_requirements_review_requested_by_agent_id_agents_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "review_requested_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "record_requirements_approval_id_approvals_id_fk": {
+          "name": "record_requirements_approval_id_approvals_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "approvals",
+          "columnsFrom": [
+            "approval_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "record_requirements_last_reviewed_by_agent_id_agents_id_fk": {
+          "name": "record_requirements_last_reviewed_by_agent_id_agents_id_fk",
+          "tableFrom": "record_requirements",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "last_reviewed_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "record_requirements_override_check": {
+          "name": "record_requirements_override_check",
+          "value": "\"record_requirements\".\"override_outcome\" is null or \"record_requirements\".\"override_outcome\" in ('waived', 'not_applicable')"
+        },
+        "record_requirements_review_phase_check": {
+          "name": "record_requirements_review_phase_check",
+          "value": "\"record_requirements\".\"review_phase\" is null or \"record_requirements\".\"review_phase\" in ('not_requested', 'pending_review', 'changes_requested', 'approved')"
+        },
+        "record_requirements_cached_outcome_check": {
+          "name": "record_requirements_cached_outcome_check",
+          "value": "\"record_requirements\".\"cached_outcome\" in ('unmet', 'met', 'waived', 'not_applicable')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.requirements": {
+      "name": "requirements",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "scope": {
+          "name": "scope",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'reusable'"
+        },
+        "owner_responsibility_id": {
+          "name": "owner_responsibility_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "owner_database_id": {
+          "name": "owner_database_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "local_record_id": {
+          "name": "local_record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "key": {
+          "name": "key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "strength": {
+          "name": "strength",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'required'"
+        },
+        "blocks_when_cel": {
+          "name": "blocks_when_cel",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "predicate": {
+          "name": "predicate",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false,
+          "default": "'null'::jsonb"
+        },
+        "review_config": {
+          "name": "review_config",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false,
+          "default": "'null'::jsonb"
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_by_agent_id": {
+          "name": "created_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "archived_at": {
+          "name": "archived_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "requirements_company_reusable_key_active_uq": {
+          "name": "requirements_company_reusable_key_active_uq",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"requirements\".\"scope\" = 'reusable' AND \"requirements\".\"archived_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "requirements_local_record_key_active_uq": {
+          "name": "requirements_local_record_key_active_uq",
+          "columns": [
+            {
+              "expression": "local_record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "key",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"requirements\".\"scope\" = 'record_local' AND \"requirements\".\"archived_at\" IS NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "requirements_company_scope_idx": {
+          "name": "requirements_company_scope_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "scope",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "archived_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "requirements_company_responsibility_idx": {
+          "name": "requirements_company_responsibility_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_responsibility_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "requirements_company_database_idx": {
+          "name": "requirements_company_database_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "owner_database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "requirements_company_id_companies_id_fk": {
+          "name": "requirements_company_id_companies_id_fk",
+          "tableFrom": "requirements",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "requirements_owner_responsibility_id_responsibilities_id_fk": {
+          "name": "requirements_owner_responsibility_id_responsibilities_id_fk",
+          "tableFrom": "requirements",
+          "tableTo": "responsibilities",
+          "columnsFrom": [
+            "owner_responsibility_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "requirements_owner_database_id_record_databases_id_fk": {
+          "name": "requirements_owner_database_id_record_databases_id_fk",
+          "tableFrom": "requirements",
+          "tableTo": "record_databases",
+          "columnsFrom": [
+            "owner_database_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "requirements_local_record_id_records_id_fk": {
+          "name": "requirements_local_record_id_records_id_fk",
+          "tableFrom": "requirements",
+          "tableTo": "records",
+          "columnsFrom": [
+            "local_record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "requirements_created_by_agent_id_agents_id_fk": {
+          "name": "requirements_created_by_agent_id_agents_id_fk",
+          "tableFrom": "requirements",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "created_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "requirements_scope_check": {
+          "name": "requirements_scope_check",
+          "value": "\"requirements\".\"scope\" in ('reusable', 'record_local')"
+        },
+        "requirements_kind_check": {
+          "name": "requirements_kind_check",
+          "value": "\"requirements\".\"kind\" in ('existence', 'state', 'quantity', 'quality', 'temporal')"
+        },
+        "requirements_strength_check": {
+          "name": "requirements_strength_check",
+          "value": "\"requirements\".\"strength\" in ('required', 'expected', 'optional')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.responsibility_database_links": {
+      "name": "responsibility_database_links",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "responsibility_id": {
+          "name": "responsibility_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "database_id": {
+          "name": "database_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "position": {
+          "name": "position",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_by_agent_id": {
+          "name": "created_by_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "responsibility_database_links_responsibility_database_uq": {
+          "name": "responsibility_database_links_responsibility_database_uq",
+          "columns": [
+            {
+              "expression": "responsibility_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "responsibility_database_links_responsibility_idx": {
+          "name": "responsibility_database_links_responsibility_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "responsibility_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "position",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "responsibility_database_links_database_idx": {
+          "name": "responsibility_database_links_database_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "responsibility_database_links_company_id_companies_id_fk": {
+          "name": "responsibility_database_links_company_id_companies_id_fk",
+          "tableFrom": "responsibility_database_links",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "responsibility_database_links_responsibility_id_responsibilities_id_fk": {
+          "name": "responsibility_database_links_responsibility_id_responsibilities_id_fk",
+          "tableFrom": "responsibility_database_links",
+          "tableTo": "responsibilities",
+          "columnsFrom": [
+            "responsibility_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "responsibility_database_links_database_id_record_databases_id_fk": {
+          "name": "responsibility_database_links_database_id_record_databases_id_fk",
+          "tableFrom": "responsibility_database_links",
+          "tableTo": "record_databases",
+          "columnsFrom": [
+            "database_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "responsibility_database_links_created_by_agent_id_agents_id_fk": {
+          "name": "responsibility_database_links_created_by_agent_id_agents_id_fk",
+          "tableFrom": "responsibility_database_links",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "created_by_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.responsibility_permissions": {
+      "name": "responsibility_permissions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "responsibility_id": {
+          "name": "responsibility_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "principal_type": {
+          "name": "principal_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "principal_id": {
+          "name": "principal_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "can_read": {
+          "name": "can_read",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "can_edit": {
+          "name": "can_edit",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "can_manage": {
+          "name": "can_manage",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "responsibility_permissions_principal_uq": {
+          "name": "responsibility_permissions_principal_uq",
+          "columns": [
+            {
+              "expression": "responsibility_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "principal_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "principal_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "responsibility_permissions_company_principal_idx": {
+          "name": "responsibility_permissions_company_principal_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "principal_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "principal_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "responsibility_permissions_company_id_companies_id_fk": {
+          "name": "responsibility_permissions_company_id_companies_id_fk",
+          "tableFrom": "responsibility_permissions",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "responsibility_permissions_responsibility_id_responsibilities_id_fk": {
+          "name": "responsibility_permissions_responsibility_id_responsibilities_id_fk",
+          "tableFrom": "responsibility_permissions",
+          "tableTo": "responsibilities",
+          "columnsFrom": [
+            "responsibility_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "responsibility_permissions_principal_type_check": {
+          "name": "responsibility_permissions_principal_type_check",
+          "value": "\"responsibility_permissions\".\"principal_type\" in ('user', 'agent', 'member_role')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.routine_event_triggers": {
+      "name": "routine_event_triggers",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "routine_id": {
+          "name": "routine_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "label": {
+          "name": "label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "watch_database_id": {
+          "name": "watch_database_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "watch_requirement_id": {
+          "name": "watch_requirement_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "event_types": {
+          "name": "event_types",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        },
+        "entered_cel": {
+          "name": "entered_cel",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "filter_cel": {
+          "name": "filter_cel",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "batch_window_seconds": {
+          "name": "batch_window_seconds",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 15
+        },
+        "max_batch_size": {
+          "name": "max_batch_size",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 50
+        },
+        "next_flush_at": {
+          "name": "next_flush_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_fired_at": {
+          "name": "last_fired_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "routine_event_triggers_watch_database_enabled_idx": {
+          "name": "routine_event_triggers_watch_database_enabled_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "watch_database_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "enabled",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "routine_event_triggers_routine_idx": {
+          "name": "routine_event_triggers_routine_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "routine_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "routine_event_triggers_next_flush_idx": {
+          "name": "routine_event_triggers_next_flush_idx",
+          "columns": [
+            {
+              "expression": "next_flush_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"routine_event_triggers\".\"next_flush_at\" IS NOT NULL",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "routine_event_triggers_company_id_companies_id_fk": {
+          "name": "routine_event_triggers_company_id_companies_id_fk",
+          "tableFrom": "routine_event_triggers",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routine_event_triggers_routine_id_routines_id_fk": {
+          "name": "routine_event_triggers_routine_id_routines_id_fk",
+          "tableFrom": "routine_event_triggers",
+          "tableTo": "routines",
+          "columnsFrom": [
+            "routine_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routine_event_triggers_watch_database_id_record_databases_id_fk": {
+          "name": "routine_event_triggers_watch_database_id_record_databases_id_fk",
+          "tableFrom": "routine_event_triggers",
+          "tableTo": "record_databases",
+          "columnsFrom": [
+            "watch_database_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routine_event_triggers_watch_requirement_id_requirements_id_fk": {
+          "name": "routine_event_triggers_watch_requirement_id_requirements_id_fk",
+          "tableFrom": "routine_event_triggers",
+          "tableTo": "requirements",
+          "columnsFrom": [
+            "watch_requirement_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "routine_event_triggers_kind_check": {
+          "name": "routine_event_triggers_kind_check",
+          "value": "\"routine_event_triggers\".\"kind\" in ('record_event', 'review_event')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.routine_trigger_event_buffer": {
+      "name": "routine_trigger_event_buffer",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "trigger_id": {
+          "name": "trigger_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "record_id": {
+          "name": "record_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "event_type": {
+          "name": "event_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "payload": {
+          "name": "payload",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "buffered_at": {
+          "name": "buffered_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "routine_trigger_event_buffer_trigger_record_uq": {
+          "name": "routine_trigger_event_buffer_trigger_record_uq",
+          "columns": [
+            {
+              "expression": "trigger_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "record_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "routine_trigger_event_buffer_trigger_buffered_idx": {
+          "name": "routine_trigger_event_buffer_trigger_buffered_idx",
+          "columns": [
+            {
+              "expression": "trigger_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "buffered_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "routine_trigger_event_buffer_company_id_companies_id_fk": {
+          "name": "routine_trigger_event_buffer_company_id_companies_id_fk",
+          "tableFrom": "routine_trigger_event_buffer",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routine_trigger_event_buffer_trigger_id_routine_event_triggers_id_fk": {
+          "name": "routine_trigger_event_buffer_trigger_id_routine_event_triggers_id_fk",
+          "tableFrom": "routine_trigger_event_buffer",
+          "tableTo": "routine_event_triggers",
+          "columnsFrom": [
+            "trigger_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routine_trigger_event_buffer_record_id_records_id_fk": {
+          "name": "routine_trigger_event_buffer_record_id_records_id_fk",
+          "tableFrom": "routine_trigger_event_buffer",
+          "tableTo": "records",
+          "columnsFrom": [
+            "record_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -39404,6 +41669,139 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
+        },
+        "heartbeat_runs_company_cost_pending_idx": {
+          "name": "heartbeat_runs_company_cost_pending_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"cost_accounting_pending\" = true",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_retry_of_active_idx": {
+          "name": "heartbeat_runs_company_retry_of_active_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "retry_of_run_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" IN ('scheduled_retry', 'queued') AND \"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_live_recovery_action_idx": {
+          "name": "heartbeat_runs_company_live_recovery_action_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"context_snapshot\" ->> 'recoveryActionId')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running') AND (\"heartbeat_runs\".\"context_snapshot\" ->> 'recoveryActionId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_active_status_created_idx": {
+          "name": "heartbeat_runs_company_active_status_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(CASE WHEN \"status\" = 'running' THEN 0 ELSE 1 END)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running')",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_agent_created_id_idx": {
+          "name": "heartbeat_runs_company_agent_created_id_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -45469,6 +47867,28 @@
           ],
           "isUnique": false,
           "where": "\"issue_thread_interactions\".\"status\" <> 'pending' AND \"issue_thread_interactions\".\"resolved_at\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_thread_interactions_company_pending_created_idx": {
+          "name": "issue_thread_interactions_company_pending_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_thread_interactions\".\"status\" = 'pending'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -58504,6 +60924,19 @@
           "primaryKey": false,
           "notNull": false
         },
+        "access_mode": {
+          "name": "access_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'company_open'"
+        },
+        "standards_document_id": {
+          "name": "standards_document_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -58517,19 +60950,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "access_mode": {
-          "name": "access_mode",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'company_open'"
-        },
-        "standards_document_id": {
-          "name": "standards_document_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -58629,6 +61049,19 @@
           "onDelete": "set null",
           "onUpdate": "no action"
         },
+        "responsibilities_standards_document_id_documents_id_fk": {
+          "name": "responsibilities_standards_document_id_documents_id_fk",
+          "tableFrom": "responsibilities",
+          "tableTo": "documents",
+          "columnsFrom": [
+            "standards_document_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
         "responsibilities_owned_area_fk": {
           "name": "responsibilities_owned_area_fk",
           "tableFrom": "responsibilities",
@@ -58644,19 +61077,6 @@
             "id"
           ],
           "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "responsibilities_standards_document_id_documents_id_fk": {
-          "name": "responsibilities_standards_document_id_documents_id_fk",
-          "tableFrom": "responsibilities",
-          "tableTo": "documents",
-          "columnsFrom": [
-            "standards_document_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
@@ -66069,6 +68489,34 @@
           "method": "btree",
           "with": {}
         },
+        "tool_catalog_entries_company_active_tool_name_idx": {
+          "name": "tool_catalog_entries_company_active_tool_name_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "tool_name",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "connection_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"tool_catalog_entries\".\"status\" = 'active'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "tool_catalog_entries_connection_name_uq": {
           "name": "tool_catalog_entries_connection_name_uq",
           "columns": [
@@ -66973,6 +69421,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'[]'::jsonb"
+        },
+        "credential_destinations": {
+          "name": "credential_destinations",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "health_status": {
           "name": "health_status",
@@ -78438,2175 +80892,6 @@
             "id"
           ],
           "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.coordination_dependency_edges": {
-      "name": "coordination_dependency_edges",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "dependent_record_requirement_id": {
-          "name": "dependent_record_requirement_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "watch_kind": {
-          "name": "watch_kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "watch_record_id": {
-          "name": "watch_record_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_relation_column_key": {
-          "name": "watch_relation_column_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_database_id": {
-          "name": "watch_database_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_issue_id": {
-          "name": "watch_issue_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "watch_record_requirement_id": {
-          "name": "watch_record_requirement_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "coordination_dependency_edges_dependent_idx": {
-          "name": "coordination_dependency_edges_dependent_idx",
-          "columns": [
-            {
-              "expression": "dependent_record_requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "coordination_dependency_edges_watch_record_idx": {
-          "name": "coordination_dependency_edges_watch_record_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "watch_record_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"coordination_dependency_edges\".\"watch_record_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "coordination_dependency_edges_watch_database_idx": {
-          "name": "coordination_dependency_edges_watch_database_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "watch_database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"coordination_dependency_edges\".\"watch_database_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "coordination_dependency_edges_watch_issue_idx": {
-          "name": "coordination_dependency_edges_watch_issue_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "watch_issue_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"coordination_dependency_edges\".\"watch_issue_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "coordination_dependency_edges_watch_req_idx": {
-          "name": "coordination_dependency_edges_watch_req_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "watch_record_requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"coordination_dependency_edges\".\"watch_record_requirement_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "coordination_dependency_edges_company_id_companies_id_fk": {
-          "name": "coordination_dependency_edges_company_id_companies_id_fk",
-          "tableFrom": "coordination_dependency_edges",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "coordination_dependency_edges_dependent_record_requirement_id_record_requirements_id_fk": {
-          "name": "coordination_dependency_edges_dependent_record_requirement_id_record_requirements_id_fk",
-          "tableFrom": "coordination_dependency_edges",
-          "tableTo": "record_requirements",
-          "columnsFrom": [
-            "dependent_record_requirement_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "coordination_dependency_edges_watch_record_id_records_id_fk": {
-          "name": "coordination_dependency_edges_watch_record_id_records_id_fk",
-          "tableFrom": "coordination_dependency_edges",
-          "tableTo": "records",
-          "columnsFrom": [
-            "watch_record_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "coordination_dependency_edges_watch_database_id_record_databases_id_fk": {
-          "name": "coordination_dependency_edges_watch_database_id_record_databases_id_fk",
-          "tableFrom": "coordination_dependency_edges",
-          "tableTo": "record_databases",
-          "columnsFrom": [
-            "watch_database_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "coordination_dependency_edges_watch_issue_id_issues_id_fk": {
-          "name": "coordination_dependency_edges_watch_issue_id_issues_id_fk",
-          "tableFrom": "coordination_dependency_edges",
-          "tableTo": "issues",
-          "columnsFrom": [
-            "watch_issue_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "coordination_dependency_edges_watch_record_requirement_id_record_requirements_id_fk": {
-          "name": "coordination_dependency_edges_watch_record_requirement_id_record_requirements_id_fk",
-          "tableFrom": "coordination_dependency_edges",
-          "tableTo": "record_requirements",
-          "columnsFrom": [
-            "watch_record_requirement_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "coordination_dependency_edges_watch_kind_check": {
-          "name": "coordination_dependency_edges_watch_kind_check",
-          "value": "\"coordination_dependency_edges\".\"watch_kind\" in ('record', 'relation', 'database', 'issue', 'record_requirement')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.database_requirement_rules": {
-      "name": "database_requirement_rules",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "database_id": {
-          "name": "database_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "responsibility_id": {
-          "name": "responsibility_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "requirement_id": {
-          "name": "requirement_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "applies_when_cel": {
-          "name": "applies_when_cel",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'true'"
-        },
-        "position": {
-          "name": "position",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "enabled": {
-          "name": "enabled",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "database_requirement_rules_database_requirement_uq": {
-          "name": "database_requirement_rules_database_requirement_uq",
-          "columns": [
-            {
-              "expression": "database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "database_requirement_rules_database_enabled_pos_idx": {
-          "name": "database_requirement_rules_database_enabled_pos_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "enabled",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "position",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "database_requirement_rules_company_id_companies_id_fk": {
-          "name": "database_requirement_rules_company_id_companies_id_fk",
-          "tableFrom": "database_requirement_rules",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "database_requirement_rules_database_id_record_databases_id_fk": {
-          "name": "database_requirement_rules_database_id_record_databases_id_fk",
-          "tableFrom": "database_requirement_rules",
-          "tableTo": "record_databases",
-          "columnsFrom": [
-            "database_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "database_requirement_rules_responsibility_id_responsibilities_id_fk": {
-          "name": "database_requirement_rules_responsibility_id_responsibilities_id_fk",
-          "tableFrom": "database_requirement_rules",
-          "tableTo": "responsibilities",
-          "columnsFrom": [
-            "responsibility_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "database_requirement_rules_requirement_id_requirements_id_fk": {
-          "name": "database_requirement_rules_requirement_id_requirements_id_fk",
-          "tableFrom": "database_requirement_rules",
-          "tableTo": "requirements",
-          "columnsFrom": [
-            "requirement_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.issue_requirement_links": {
-      "name": "issue_requirement_links",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "issue_id": {
-          "name": "issue_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "record_requirement_id": {
-          "name": "record_requirement_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "role": {
-          "name": "role",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "created_by_user_id": {
-          "name": "created_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_by_agent_id": {
-          "name": "created_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "issue_requirement_links_issue_req_role_uq": {
-          "name": "issue_requirement_links_issue_req_role_uq",
-          "columns": [
-            {
-              "expression": "issue_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "record_requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "role",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_requirement_links_issue_role_idx": {
-          "name": "issue_requirement_links_issue_role_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "issue_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "role",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "issue_requirement_links_req_role_idx": {
-          "name": "issue_requirement_links_req_role_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "record_requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "role",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "issue_requirement_links_company_id_companies_id_fk": {
-          "name": "issue_requirement_links_company_id_companies_id_fk",
-          "tableFrom": "issue_requirement_links",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "issue_requirement_links_issue_id_issues_id_fk": {
-          "name": "issue_requirement_links_issue_id_issues_id_fk",
-          "tableFrom": "issue_requirement_links",
-          "tableTo": "issues",
-          "columnsFrom": [
-            "issue_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "issue_requirement_links_record_requirement_id_record_requirements_id_fk": {
-          "name": "issue_requirement_links_record_requirement_id_record_requirements_id_fk",
-          "tableFrom": "issue_requirement_links",
-          "tableTo": "record_requirements",
-          "columnsFrom": [
-            "record_requirement_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "issue_requirement_links_created_by_agent_id_agents_id_fk": {
-          "name": "issue_requirement_links_created_by_agent_id_agents_id_fk",
-          "tableFrom": "issue_requirement_links",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "created_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "issue_requirement_links_role_check": {
-          "name": "issue_requirement_links_role_check",
-          "value": "\"issue_requirement_links\".\"role\" in ('blocked_by', 'fulfills')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.record_requirements": {
-      "name": "record_requirements",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "record_id": {
-          "name": "record_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "requirement_id": {
-          "name": "requirement_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "source_rule_id": {
-          "name": "source_rule_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "position": {
-          "name": "position",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "scope_finalized": {
-          "name": "scope_finalized",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "override_outcome": {
-          "name": "override_outcome",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolution_reason": {
-          "name": "resolution_reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolved_by_user_id": {
-          "name": "resolved_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolved_by_agent_id": {
-          "name": "resolved_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolved_at": {
-          "name": "resolved_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_phase": {
-          "name": "review_phase",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_requested_at": {
-          "name": "review_requested_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_requested_by_user_id": {
-          "name": "review_requested_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "review_requested_by_agent_id": {
-          "name": "review_requested_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "approved_snapshot": {
-          "name": "approved_snapshot",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false,
-          "default": "'null'::jsonb"
-        },
-        "approval_id": {
-          "name": "approval_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_review_note": {
-          "name": "last_review_note",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_reviewed_by_user_id": {
-          "name": "last_reviewed_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_reviewed_by_agent_id": {
-          "name": "last_reviewed_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_reviewed_at": {
-          "name": "last_reviewed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cached_outcome": {
-          "name": "cached_outcome",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'unmet'"
-        },
-        "cached_reason": {
-          "name": "cached_reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cached_progress_label": {
-          "name": "cached_progress_label",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cached_is_stale_review": {
-          "name": "cached_is_stale_review",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "next_eval_at": {
-          "name": "next_eval_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_evaluated_at": {
-          "name": "last_evaluated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "record_requirements_record_requirement_uq": {
-          "name": "record_requirements_record_requirement_uq",
-          "columns": [
-            {
-              "expression": "record_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "record_requirements_record_position_idx": {
-          "name": "record_requirements_record_position_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "record_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "position",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "record_requirements_requirement_outcome_idx": {
-          "name": "record_requirements_requirement_outcome_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "requirement_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "cached_outcome",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "record_requirements_pending_reviews_idx": {
-          "name": "record_requirements_pending_reviews_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "review_phase",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"record_requirements\".\"review_phase\" = 'pending_review'",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "record_requirements_approval_idx": {
-          "name": "record_requirements_approval_idx",
-          "columns": [
-            {
-              "expression": "approval_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"record_requirements\".\"approval_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "record_requirements_next_eval_idx": {
-          "name": "record_requirements_next_eval_idx",
-          "columns": [
-            {
-              "expression": "next_eval_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"record_requirements\".\"next_eval_at\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "record_requirements_company_id_companies_id_fk": {
-          "name": "record_requirements_company_id_companies_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "record_requirements_record_id_records_id_fk": {
-          "name": "record_requirements_record_id_records_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "records",
-          "columnsFrom": [
-            "record_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "record_requirements_requirement_id_requirements_id_fk": {
-          "name": "record_requirements_requirement_id_requirements_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "requirements",
-          "columnsFrom": [
-            "requirement_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "record_requirements_source_rule_id_database_requirement_rules_id_fk": {
-          "name": "record_requirements_source_rule_id_database_requirement_rules_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "database_requirement_rules",
-          "columnsFrom": [
-            "source_rule_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "record_requirements_resolved_by_agent_id_agents_id_fk": {
-          "name": "record_requirements_resolved_by_agent_id_agents_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "resolved_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "record_requirements_review_requested_by_agent_id_agents_id_fk": {
-          "name": "record_requirements_review_requested_by_agent_id_agents_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "review_requested_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "record_requirements_approval_id_approvals_id_fk": {
-          "name": "record_requirements_approval_id_approvals_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "approvals",
-          "columnsFrom": [
-            "approval_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "record_requirements_last_reviewed_by_agent_id_agents_id_fk": {
-          "name": "record_requirements_last_reviewed_by_agent_id_agents_id_fk",
-          "tableFrom": "record_requirements",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "last_reviewed_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "record_requirements_override_check": {
-          "name": "record_requirements_override_check",
-          "value": "\"record_requirements\".\"override_outcome\" is null or \"record_requirements\".\"override_outcome\" in ('waived', 'not_applicable')"
-        },
-        "record_requirements_review_phase_check": {
-          "name": "record_requirements_review_phase_check",
-          "value": "\"record_requirements\".\"review_phase\" is null or \"record_requirements\".\"review_phase\" in ('not_requested', 'pending_review', 'changes_requested', 'approved')"
-        },
-        "record_requirements_cached_outcome_check": {
-          "name": "record_requirements_cached_outcome_check",
-          "value": "\"record_requirements\".\"cached_outcome\" in ('unmet', 'met', 'waived', 'not_applicable')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.requirements": {
-      "name": "requirements",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "scope": {
-          "name": "scope",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'reusable'"
-        },
-        "owner_responsibility_id": {
-          "name": "owner_responsibility_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "owner_database_id": {
-          "name": "owner_database_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "local_record_id": {
-          "name": "local_record_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "key": {
-          "name": "key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "title": {
-          "name": "title",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "description": {
-          "name": "description",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "strength": {
-          "name": "strength",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'required'"
-        },
-        "blocks_when_cel": {
-          "name": "blocks_when_cel",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "predicate": {
-          "name": "predicate",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false,
-          "default": "'null'::jsonb"
-        },
-        "review_config": {
-          "name": "review_config",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false,
-          "default": "'null'::jsonb"
-        },
-        "created_by_user_id": {
-          "name": "created_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_by_agent_id": {
-          "name": "created_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "archived_at": {
-          "name": "archived_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "requirements_company_reusable_key_active_uq": {
-          "name": "requirements_company_reusable_key_active_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"requirements\".\"scope\" = 'reusable' AND \"requirements\".\"archived_at\" IS NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "requirements_local_record_key_active_uq": {
-          "name": "requirements_local_record_key_active_uq",
-          "columns": [
-            {
-              "expression": "local_record_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"requirements\".\"scope\" = 'record_local' AND \"requirements\".\"archived_at\" IS NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "requirements_company_scope_idx": {
-          "name": "requirements_company_scope_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "scope",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "archived_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "requirements_company_responsibility_idx": {
-          "name": "requirements_company_responsibility_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "owner_responsibility_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "requirements_company_database_idx": {
-          "name": "requirements_company_database_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "owner_database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "requirements_company_id_companies_id_fk": {
-          "name": "requirements_company_id_companies_id_fk",
-          "tableFrom": "requirements",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "requirements_owner_responsibility_id_responsibilities_id_fk": {
-          "name": "requirements_owner_responsibility_id_responsibilities_id_fk",
-          "tableFrom": "requirements",
-          "tableTo": "responsibilities",
-          "columnsFrom": [
-            "owner_responsibility_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "requirements_owner_database_id_record_databases_id_fk": {
-          "name": "requirements_owner_database_id_record_databases_id_fk",
-          "tableFrom": "requirements",
-          "tableTo": "record_databases",
-          "columnsFrom": [
-            "owner_database_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "requirements_local_record_id_records_id_fk": {
-          "name": "requirements_local_record_id_records_id_fk",
-          "tableFrom": "requirements",
-          "tableTo": "records",
-          "columnsFrom": [
-            "local_record_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "requirements_created_by_agent_id_agents_id_fk": {
-          "name": "requirements_created_by_agent_id_agents_id_fk",
-          "tableFrom": "requirements",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "created_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "requirements_scope_check": {
-          "name": "requirements_scope_check",
-          "value": "\"requirements\".\"scope\" in ('reusable', 'record_local')"
-        },
-        "requirements_kind_check": {
-          "name": "requirements_kind_check",
-          "value": "\"requirements\".\"kind\" in ('existence', 'state', 'quantity', 'quality', 'temporal')"
-        },
-        "requirements_strength_check": {
-          "name": "requirements_strength_check",
-          "value": "\"requirements\".\"strength\" in ('required', 'expected', 'optional')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.responsibility_database_links": {
-      "name": "responsibility_database_links",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "responsibility_id": {
-          "name": "responsibility_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "database_id": {
-          "name": "database_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "position": {
-          "name": "position",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "created_by_user_id": {
-          "name": "created_by_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_by_agent_id": {
-          "name": "created_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "responsibility_database_links_responsibility_database_uq": {
-          "name": "responsibility_database_links_responsibility_database_uq",
-          "columns": [
-            {
-              "expression": "responsibility_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "responsibility_database_links_responsibility_idx": {
-          "name": "responsibility_database_links_responsibility_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "responsibility_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "position",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "responsibility_database_links_database_idx": {
-          "name": "responsibility_database_links_database_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "responsibility_database_links_company_id_companies_id_fk": {
-          "name": "responsibility_database_links_company_id_companies_id_fk",
-          "tableFrom": "responsibility_database_links",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "responsibility_database_links_responsibility_id_responsibilities_id_fk": {
-          "name": "responsibility_database_links_responsibility_id_responsibilities_id_fk",
-          "tableFrom": "responsibility_database_links",
-          "tableTo": "responsibilities",
-          "columnsFrom": [
-            "responsibility_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "responsibility_database_links_database_id_record_databases_id_fk": {
-          "name": "responsibility_database_links_database_id_record_databases_id_fk",
-          "tableFrom": "responsibility_database_links",
-          "tableTo": "record_databases",
-          "columnsFrom": [
-            "database_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "responsibility_database_links_created_by_agent_id_agents_id_fk": {
-          "name": "responsibility_database_links_created_by_agent_id_agents_id_fk",
-          "tableFrom": "responsibility_database_links",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "created_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.responsibility_permissions": {
-      "name": "responsibility_permissions",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "responsibility_id": {
-          "name": "responsibility_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "principal_type": {
-          "name": "principal_type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "principal_id": {
-          "name": "principal_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "can_read": {
-          "name": "can_read",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "can_edit": {
-          "name": "can_edit",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "can_manage": {
-          "name": "can_manage",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "responsibility_permissions_principal_uq": {
-          "name": "responsibility_permissions_principal_uq",
-          "columns": [
-            {
-              "expression": "responsibility_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "principal_type",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "principal_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "responsibility_permissions_company_principal_idx": {
-          "name": "responsibility_permissions_company_principal_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "principal_type",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "principal_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "responsibility_permissions_company_id_companies_id_fk": {
-          "name": "responsibility_permissions_company_id_companies_id_fk",
-          "tableFrom": "responsibility_permissions",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "responsibility_permissions_responsibility_id_responsibilities_id_fk": {
-          "name": "responsibility_permissions_responsibility_id_responsibilities_id_fk",
-          "tableFrom": "responsibility_permissions",
-          "tableTo": "responsibilities",
-          "columnsFrom": [
-            "responsibility_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "responsibility_permissions_principal_type_check": {
-          "name": "responsibility_permissions_principal_type_check",
-          "value": "\"responsibility_permissions\".\"principal_type\" in ('user', 'agent', 'member_role')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.routine_event_triggers": {
-      "name": "routine_event_triggers",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "routine_id": {
-          "name": "routine_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "kind": {
-          "name": "kind",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "label": {
-          "name": "label",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "enabled": {
-          "name": "enabled",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "watch_database_id": {
-          "name": "watch_database_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "watch_requirement_id": {
-          "name": "watch_requirement_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "event_types": {
-          "name": "event_types",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'[]'::jsonb"
-        },
-        "entered_cel": {
-          "name": "entered_cel",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "filter_cel": {
-          "name": "filter_cel",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "batch_window_seconds": {
-          "name": "batch_window_seconds",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 15
-        },
-        "max_batch_size": {
-          "name": "max_batch_size",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 50
-        },
-        "next_flush_at": {
-          "name": "next_flush_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_fired_at": {
-          "name": "last_fired_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "routine_event_triggers_watch_database_enabled_idx": {
-          "name": "routine_event_triggers_watch_database_enabled_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "watch_database_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "enabled",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "routine_event_triggers_routine_idx": {
-          "name": "routine_event_triggers_routine_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "routine_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "routine_event_triggers_next_flush_idx": {
-          "name": "routine_event_triggers_next_flush_idx",
-          "columns": [
-            {
-              "expression": "next_flush_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"routine_event_triggers\".\"next_flush_at\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "routine_event_triggers_company_id_companies_id_fk": {
-          "name": "routine_event_triggers_company_id_companies_id_fk",
-          "tableFrom": "routine_event_triggers",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "routine_event_triggers_routine_id_routines_id_fk": {
-          "name": "routine_event_triggers_routine_id_routines_id_fk",
-          "tableFrom": "routine_event_triggers",
-          "tableTo": "routines",
-          "columnsFrom": [
-            "routine_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "routine_event_triggers_watch_database_id_record_databases_id_fk": {
-          "name": "routine_event_triggers_watch_database_id_record_databases_id_fk",
-          "tableFrom": "routine_event_triggers",
-          "tableTo": "record_databases",
-          "columnsFrom": [
-            "watch_database_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "routine_event_triggers_watch_requirement_id_requirements_id_fk": {
-          "name": "routine_event_triggers_watch_requirement_id_requirements_id_fk",
-          "tableFrom": "routine_event_triggers",
-          "tableTo": "requirements",
-          "columnsFrom": [
-            "watch_requirement_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "routine_event_triggers_kind_check": {
-          "name": "routine_event_triggers_kind_check",
-          "value": "\"routine_event_triggers\".\"kind\" in ('record_event', 'review_event')"
-        }
-      },
-      "isRLSEnabled": false
-    },
-    "public.routine_trigger_event_buffer": {
-      "name": "routine_trigger_event_buffer",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "trigger_id": {
-          "name": "trigger_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "record_id": {
-          "name": "record_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "event_type": {
-          "name": "event_type",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "payload": {
-          "name": "payload",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'{}'::jsonb"
-        },
-        "buffered_at": {
-          "name": "buffered_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "routine_trigger_event_buffer_trigger_record_uq": {
-          "name": "routine_trigger_event_buffer_trigger_record_uq",
-          "columns": [
-            {
-              "expression": "trigger_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "record_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "routine_trigger_event_buffer_trigger_buffered_idx": {
-          "name": "routine_trigger_event_buffer_trigger_buffered_idx",
-          "columns": [
-            {
-              "expression": "trigger_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "buffered_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "routine_trigger_event_buffer_company_id_companies_id_fk": {
-          "name": "routine_trigger_event_buffer_company_id_companies_id_fk",
-          "tableFrom": "routine_trigger_event_buffer",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "routine_trigger_event_buffer_trigger_id_routine_event_triggers_id_fk": {
-          "name": "routine_trigger_event_buffer_trigger_id_routine_event_triggers_id_fk",
-          "tableFrom": "routine_trigger_event_buffer",
-          "tableTo": "routine_event_triggers",
-          "columnsFrom": [
-            "trigger_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "routine_trigger_event_buffer_record_id_records_id_fk": {
-          "name": "routine_trigger_event_buffer_record_id_records_id_fk",
-          "tableFrom": "routine_trigger_event_buffer",
-          "tableTo": "records",
-          "columnsFrom": [
-            "record_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

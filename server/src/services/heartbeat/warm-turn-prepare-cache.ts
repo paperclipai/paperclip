@@ -23,7 +23,6 @@ export interface WarmTurnPrepareCacheKey {
   companyId: string;
   agentId: string;
   issueId: string;
-  executionWorkspaceId: string | null;
 }
 
 export interface WarmTurnPrepareRevisionFingerprint {
@@ -44,7 +43,6 @@ export interface WarmTurnPrepareRevisionFingerprint {
   chatEndpointsRev: string;
   instructionHeadRev: string;
   instanceSettingsRev: string;
-  workspaceRev: string;
   issueConfigRev: string;
   observabilityRev: string;
   mcpAppViewsRev: string;
@@ -84,7 +82,7 @@ interface CacheEntry {
 }
 
 export function formatWarmTurnPrepareCacheKey(key: WarmTurnPrepareCacheKey): string {
-  return `${key.companyId}:${key.agentId}:${key.issueId}:${key.executionWorkspaceId ?? "none"}`;
+  return `${key.companyId}:${key.agentId}:${key.issueId}`;
 }
 
 export function computeWarmTurnPrepareInputDigest(input: {
@@ -128,7 +126,6 @@ export function fingerprintsEqual(
     a.chatEndpointsRev === b.chatEndpointsRev &&
     a.instructionHeadRev === b.instructionHeadRev &&
     a.instanceSettingsRev === b.instanceSettingsRev &&
-    a.workspaceRev === b.workspaceRev &&
     a.issueConfigRev === b.issueConfigRev &&
     a.observabilityRev === b.observabilityRev &&
     a.mcpAppViewsRev === b.mcpAppViewsRev &&
@@ -143,7 +140,6 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     companyId: string;
     agentId: string;
     issueId: string;
-    executionWorkspaceId: string | null;
     selectedEnvironmentId?: string | null;
     wakeCommentIds?: readonly string[];
   },
@@ -155,9 +151,6 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     const wakeMentionsExpr = wakeCommentIds.length > 0
       ? sql`(SELECT count(*)::int FROM issue_comments WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid AND id IN (${sql.join(wakeCommentIds.map((id) => sql`${id}::uuid`), sql`, `)}) AND body LIKE '%skill://%')`
       : sql`0::int`;
-    const workspaceExpr = params.executionWorkspaceId
-      ? sql`(SELECT coalesce(updated_at::text, '') || ':' || coalesce(status, '') FROM execution_workspaces WHERE id = ${params.executionWorkspaceId}::uuid AND company_id = ${params.companyId}::uuid)`
-      : sql`''::text`;
     const environmentExpr = params.selectedEnvironmentId && /^[0-9a-f-]{36}$/i.test(params.selectedEnvironmentId)
       ? sql`(SELECT coalesce(status, '') || ':' || coalesce(updated_at::text, '') FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
       : sql`''::text`;
@@ -182,8 +175,7 @@ export async function readWarmTurnPrepareRevisionFingerprint(
         (SELECT coalesce(md5(string_agg(id::text || ':' || connection_id::text || ':' || provider || ':' || status || ':' || assigned_agent_id::text || ':' || coalesce(sponsor_user_id, '') || ':' || publication_mode || ':' || external_execution_policy || ':' || communication_instructions || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid) AS chat_endpoints_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
-        ${workspaceExpr} AS workspace_rev,
-        (SELECT coalesce(project_id::text, '') || ':' || coalesce(execution_workspace_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
+        (SELECT coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
         (SELECT coalesce(revision::text, '') || ':' || coalesce(enabled::text, '') || ':' || coalesce(updated_at::text, '') FROM company_observability WHERE company_id = ${params.companyId}::uuid) AS observability_rev,
         (SELECT count(*)::text || ':' || coalesce(max(model_context_updated_at)::text, '') FROM tool_mcp_app_views WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid) AS mcp_app_views_rev,
         ${environmentExpr} AS environment_rev,
@@ -213,7 +205,6 @@ export async function readWarmTurnPrepareRevisionFingerprint(
       chatEndpointsRev: asString(row.chat_endpoints_rev),
       instructionHeadRev: asString(row.instruction_head_rev),
       instanceSettingsRev: asString(row.instance_settings_rev),
-      workspaceRev: asString(row.workspace_rev),
       issueConfigRev: asString(row.issue_config_rev),
       observabilityRev: asString(row.observability_rev),
       mcpAppViewsRev: asString(row.mcp_app_views_rev),

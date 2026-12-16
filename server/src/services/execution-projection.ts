@@ -344,7 +344,10 @@ export async function executionProjectionsForRuns(
               and hr.company_id = ${companyId}::uuid
               and hr.native_issue_id = parsed.native_issue_uuid
               and hr.native_issue_id is not null
-              and hr.agent_id = t.agent_id
+              -- Intentional planner fence: keep agent_id non-sargable so PostgreSQL probes
+              -- heartbeat_runs_company_native_issue_created_idx per issue rather than scanning
+              -- an entire busy agent's run history via heartbeat_runs_company_agent_created_id_idx.
+              and coalesce(hr.agent_id, hr.agent_id) = t.agent_id
               and hr.status in ('succeeded', 'failed', 'cancelled', 'timed_out')
             order by hr.created_at desc, hr.id desc
             limit 1
@@ -355,7 +358,10 @@ export async function executionProjectionsForRuns(
             where hr.company_id = ${companyId}::uuid
               and hr.native_issue_id is null
               and (hr.context_snapshot ->> 'issueId') = t.issue_id
-              and hr.agent_id = t.agent_id
+              -- Intentional planner fence: keep agent_id non-sargable so PostgreSQL probes
+              -- heartbeat_runs_company_ctx_issue_created_idx per issue rather than scanning
+              -- an entire busy agent's run history via heartbeat_runs_company_agent_created_id_idx.
+              and coalesce(hr.agent_id, hr.agent_id) = t.agent_id
               and hr.status in ('succeeded', 'failed', 'cancelled', 'timed_out')
             order by hr.created_at desc, hr.id desc
             limit 1

@@ -122,8 +122,7 @@ function currentUtcDayWindow(now = new Date()) {
 
 type TimerAgent = typeof agents.$inferSelect;
 type TimerPolicy = ReturnType<typeof parseHeartbeatPolicy>;
-type DailyCap = { reason: "heartbeat.daily_run_limit" | "heartbeat.daily_cost_limit"; observed: number; limit: number } | null;
-export type DailyCapWakeupSkip = NonNullable<DailyCap> & { resetsAt: string; automaticRetry: false };
+type DailyCap = { reason: string; observed: number; limit: number } | null;
 const timerKey = (companyId: string, agentId: string) => JSON.stringify([companyId, agentId]);
 function dailyRunConditions(scope: SQL, now: Date) {
   const { start, end } = currentUtcDayWindow(now);
@@ -161,21 +160,19 @@ export function projectTimerHeartbeatSchedule(agent: TimerAgent, now: Date,
 export function createHeartbeatTimerPolicy(db: Pick<Db, "select">) {
   async function getHeartbeatDailyCapBlock(agent: TimerAgent, policy: TimerPolicy,
     options: { checkRunCap?: boolean; checkCostCap?: boolean; excludeRunId?: string | null; now?: Date } = {},
-    client: Pick<Db, "select"> = db): Promise<DailyCapWakeupSkip | null> {
+    client: Pick<Db, "select"> = db): Promise<DailyCap> {
     const now = options.now ?? new Date();
-    const resetsAt = currentUtcDayWindow(now).end.toISOString();
     if (options.checkRunCap !== false && policy.maxDailyRuns !== null) {
       const [row] = await client.select({ total: sql<number>`count(*)::integer` }).from(heartbeatRuns)
         .where(dailyRunConditions(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
           options.excludeRunId ? sql`${heartbeatRuns.id} <> ${options.excludeRunId}` : undefined)!, now));
       const cap = heartbeatDailyCapFromTotals(policy, { runs: Number(row?.total ?? 0) }, { checkCostCap: false });
-      if (cap) return { ...cap, resetsAt, automaticRetry: false };
+      if (cap) return cap;
     }
     if (options.checkCostCap !== false && policy.maxDailyCostCents !== null) {
       const [row] = await client.select({ total: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text` }).from(costEvents)
         .where(dailyCostConditions(and(eq(costEvents.companyId, agent.companyId), eq(costEvents.agentId, agent.id))!, now));
-      const cap = heartbeatDailyCapFromTotals(policy, { cost: String(row?.total ?? 0) }, { checkRunCap: false });
-      if (cap) return { ...cap, resetsAt, automaticRetry: false };
+      return heartbeatDailyCapFromTotals(policy, { cost: String(row?.total ?? 0) }, { checkRunCap: false });
     }
     return null;
   }

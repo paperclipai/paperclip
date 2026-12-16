@@ -13,6 +13,7 @@ import {
   issueComments,
   issueTreeHolds,
   issues,
+  projects,
 } from "@paperclipai/db";
 import { and, eq, inArray } from "drizzle-orm";
 import { deliverConversationComments } from "../services/agent-conversations.js";
@@ -51,6 +52,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
       await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
       await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
+      await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
       await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
       await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
     }
@@ -474,5 +476,218 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
     expect(cancelled).toEqual({ status: "cancelled", errorCode: "heartbeat.daily_run_limit" });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("folds chat-control recovery admission into a single heartbeat_runs UPDATE and overlaps recordRunAttempt with Batch 2 on automation reopen wakes", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const projectId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const commentId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Automation Reopen Perf Co",
+      issuePrefix: `ARP${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Automation Reopen Project",
+      status: "in_progress",
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Automation Reopen Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex" },
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      projectId,
+      title: "Reopened task",
+      status: "todo",
+      assigneeAgentId: agentId,
+      createdByUserId: userId,
+      responsibleUserId: userId,
+    });
+    await db.insert(issueComments).values({
+      id: commentId,
+      companyId,
+      issueId,
+      authorUserId: userId,
+      authorType: "user",
+      origin: "comment",
+      body: "follow-up turn 2",
+    });
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    let getAgentCalls = 0;
+    let inClaimPhase = false;
+    deps.getAgent.mockImplementation(async () => {
+      getAgentCalls += 1;
+      if (getAgentCalls >= 2) inClaimPhase = true;
+      return agent!;
+    });
+    const events: string[] = [];
+    let releaseAttempt!: () => void;
+    let releaseReadiness!: () => void;
+    const attemptGate = new Promise<void>((resolve) => { releaseAttempt = resolve; });
+    const readinessGate = new Promise<void>((resolve) => { releaseReadiness = resolve; });
+
+    deps.budgets.recordRunAttempt = vi.fn(async () => {
+      events.push("recordRunAttempt:start");
+      if (events.includes("listDependencyReadiness:start")) {
+        releaseAttempt();
+        releaseReadiness();
+      }
+      await attemptGate;
+      return { allowed: true as const, block: null };
+    });
+    deps.issuesSvc.listDependencyReadiness.mockImplementation(async () => {
+      if (inClaimPhase) {
+        events.push("listDependencyReadiness:start");
+        if (events.includes("recordRunAttempt:start")) {
+          releaseAttempt();
+          releaseReadiness();
+        }
+        await readinessGate;
+      }
+      return new Map([[issueId, {
+        issueId,
+        isDependencyReady: true,
+        blockerIssueIds: [],
+        unresolvedBlockerCount: 0,
+        unresolvedBlockerIssueIds: [],
+        pendingFinalizeBlockerIssueIds: [],
+        allBlockersDone: true,
+      }]]);
+    });
+
+    const queue = createHeartbeatQueue(db, deps);
+    let maxHeartbeatRunsUpdatesPerTx = 0;
+    const originalTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((fn: unknown, ...rest: unknown[]) =>
+      (originalTransaction as unknown as (cb: (tx: typeof db) => Promise<unknown>, ...args: unknown[]) => Promise<unknown>)(
+        async (tx) => {
+          let txHeartbeatRunsUpdates = 0;
+          const origUpdate = tx.update.bind(tx);
+          tx.update = ((table: unknown) => {
+            if (table === heartbeatRuns) txHeartbeatRunsUpdates += 1;
+            return origUpdate(table as never);
+          }) as typeof tx.update;
+          try {
+            return await (fn as (t: typeof db) => Promise<unknown>)(tx);
+          } finally {
+            maxHeartbeatRunsUpdatesPerTx = Math.max(maxHeartbeatRunsUpdatesPerTx, txHeartbeatRunsUpdates);
+          }
+        },
+        ...rest,
+      )) as typeof db.transaction);
+
+    let enqueuedRun: typeof heartbeatRuns.$inferSelect | null;
+    let queries: Array<{ query: string }>;
+    try {
+      const captured = await captureClientQueries(db, () =>
+        queue.enqueueWakeup(agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_reopened_via_comment",
+          requestedByActorType: "user",
+          requestedByActorId: userId,
+          payload: { issueId, commentId, reopenedFrom: "done", mutation: "comment" },
+          contextSnapshot: {
+            issueId,
+            projectId,
+            taskId: issueId,
+            commentId,
+            wakeCommentId: commentId,
+            source: "issue.comment.reopen",
+            wakeReason: "issue_reopened_via_comment",
+            reopenedFrom: "done",
+          },
+        }),
+      );
+      enqueuedRun = captured.result;
+      queries = captured.queries;
+    } finally {
+      txSpy.mockRestore();
+    }
+
+    expect(enqueuedRun).toBeTruthy();
+    expect(deps.executeRun).toHaveBeenCalledWith(enqueuedRun!.id);
+    expect(events).toContain("recordRunAttempt:start");
+    expect(events).toContain("listDependencyReadiness:start");
+    expect(maxHeartbeatRunsUpdatesPerTx).toBe(1);
+    expect(
+      queries.some((q) => /select\s+"id",\s*"project_id",\s*"created_at"\s+from\s+"issues"/i.test(q.query)),
+    ).toBe(false);
+
+    const [claimedRun] = await db
+      .select({ status: heartbeatRuns.status, runnerProfileJson: heartbeatRuns.runnerProfileJson })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, enqueuedRun!.id), eq(heartbeatRuns.companyId, companyId)));
+    expect(claimedRun?.status).toBe("running");
+    expect(claimedRun?.runnerProfileJson).toMatchObject({
+      adapterDispatch: { adapterType: "paperclip_runner" },
+      chatControlRecoveryAdmission: expect.objectContaining({ phase: "required" }),
+    });
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("honors scheduling suppression on hinted dispatch without claiming or executing work", async () => {
+    const { companyId, agentId, issueId, userId, agent } = await seedConversationFixture();
+    const runId = randomUUID();
+    const wakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId,
+      agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      status: "queued",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      runId,
+    });
+    const [queuedRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        id: runId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId,
+        invocationSource: "on_demand",
+        triggerDetail: "manual",
+        status: "queued",
+        responsibleUserId: userId,
+        wakeupRequestId: wakeId,
+        contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_commented" },
+      })
+      .returning();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent);
+    deps.getSchedulingSuppression.mockResolvedValue({ suppressed: true, reason: "task_drain" });
+    const queue = createHeartbeatQueue(db, deps);
+
+    const claimed = await queue.startNextQueuedRunForAgent(agentId, false, false, {
+      run: queuedRun!,
+      agent,
+    });
+    expect(claimed).toEqual([]);
+    expect(deps.executeRun).not.toHaveBeenCalled();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

@@ -1,3 +1,4 @@
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { managedSandboxRequired, permittedWorkingFolderConfig } from "./managed-sandbox-host-floor.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
@@ -239,7 +240,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };
           return tests.testManagedEnvironment(agent.adapterType, { ...input, config: managed.config }, binding!, managed, agent.id);
         })
-        : await requireServerAdapter(agent.adapterType).testEnvironment(input);
+        : await withRemoteCommandAdapter(agent.adapterType, () => requireServerAdapter(agent.adapterType).testEnvironment(input));
       assertHarnessTestPassed(result);
       status = "released";
       // A passing subscription probe can save the credential it refreshed, which
