@@ -470,7 +470,14 @@ export function IssueRunLedger({
   });
   const { data: liveRuns } = useQuery({
     queryKey: queryKeys.issues.liveRuns(issueId),
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKeys.issues.liveRuns(issueId), issueId, (item) => item.liveRuns, () => heartbeatsApi.liveRunsForIssue(issueId)),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.liveRuns(issueId),
+        issueId,
+        (item) => item.liveRuns,
+        () => heartbeatsApi.liveRunsForIssue(issueId, { signal }),
+      ),
     enabled: hasLiveRuns,
     refetchInterval: 3000,
     placeholderData:
@@ -478,7 +485,14 @@ export function IssueRunLedger({
   });
   const { data: activeRun = null } = useQuery({
     queryKey: queryKeys.issues.activeRun(issueId),
-    queryFn: () => heartbeatsApi.activeRunForIssue(issueId),
+    queryFn: ({ signal }) =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKeys.issues.activeRun(issueId),
+        issueId,
+        (item) => item.activeRun,
+        () => heartbeatsApi.activeRunForIssue(issueId, { signal }),
+      ),
     enabled: hasLiveRuns || issueStatus === "in_progress",
     refetchInterval: hasLiveRuns ? false : 3000,
     placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
@@ -493,7 +507,7 @@ export function IssueRunLedger({
     boardAccess?.source === "local_implicit" || boardAccess?.isInstanceAdmin === true;
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(companyId, traceRunIds),
-    queryFn: () => heartbeatsApi.providerTraceMetadata(companyId, traceRunIds),
+    queryFn: ({ signal }) => heartbeatsApi.providerTraceMetadata(companyId, traceRunIds, { signal }),
     enabled: canInspectProviderTrace && traceRunIds.length > 0,
   });
   const providerTraceMetadata = useMemo(

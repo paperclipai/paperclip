@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useIsFetching, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Issue, IssueDocument, IssueDocumentSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
@@ -7,6 +7,39 @@ import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
+
+function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
+  const refs = new Set<string>([issueId]);
+  const detailQueries = queryClient.getQueryCache().findAll({ queryKey: ["issues", "detail"] });
+  for (const query of detailQueries) {
+    const key = query.queryKey;
+    if (key.length !== 3 && !(key.length === 4 && key[3] === "core")) continue;
+    const keyRef = typeof key[2] === "string" ? key[2] : null;
+    const data = query.state.data as Pick<Issue, "id" | "identifier"> | undefined;
+    const matches =
+      keyRef === issueId ||
+      data?.id === issueId ||
+      (typeof data?.identifier === "string" && data.identifier === issueId);
+    if (!matches) continue;
+    if (keyRef) refs.add(keyRef);
+    if (typeof data?.id === "string" && data.id) refs.add(data.id);
+    if (typeof data?.identifier === "string" && data.identifier) refs.add(data.identifier);
+  }
+  return refs;
+}
+
+function isIssueMetadataQuery(queryKey: readonly unknown[], refs: ReadonlySet<string>): boolean {
+  if (queryKey[0] !== "issues" || typeof queryKey[2] !== "string" || !refs.has(queryKey[2])) {
+    return false;
+  }
+  if (queryKey[1] === "detail") {
+    return queryKey.length === 3 || (queryKey.length === 4 && queryKey[3] === "core");
+  }
+  if (queryKey[1] === "documents") {
+    return queryKey.length === 3 || (queryKey.length === 4 && queryKey[3] === "list");
+  }
+  return false;
+}
 
 /**
  * True when a fresh, non-invalidated live query for this issue already proves
@@ -36,27 +69,30 @@ function hasLiveKnownMissingPlan(
   };
 
   let sawFreshAbsence = false;
+  const refs = collectIssueRefs(queryClient, issueId);
 
-  for (const docsKey of [
-    queryKeys.issues.documents(issueId),
-    [...queryKeys.issues.documents(issueId), "list"],
-  ]) {
-    if (!isFreshLiveRead(docsKey)) continue;
-    const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
-    if (!Array.isArray(docs)) continue;
-    if (docs.some((doc) => doc.key === "plan")) return false;
-    sawFreshAbsence = true;
-  }
+  for (const ref of refs) {
+    for (const docsKey of [
+      queryKeys.issues.documents(ref),
+      [...queryKeys.issues.documents(ref), "list"],
+    ]) {
+      if (!isFreshLiveRead(docsKey)) continue;
+      const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
+      if (!Array.isArray(docs)) continue;
+      if (docs.some((doc) => doc.key === "plan")) return false;
+      sawFreshAbsence = true;
+    }
 
-  for (const detailKey of [
-    queryKeys.issues.detail(issueId),
-    [...queryKeys.issues.detail(issueId), "core"],
-  ]) {
-    if (!isFreshLiveRead(detailKey)) continue;
-    const cached = queryClient.getQueryData<Pick<Issue, "documentSummaries">>(detailKey);
-    if (!Array.isArray(cached?.documentSummaries)) continue;
-    if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
-    sawFreshAbsence = true;
+    for (const detailKey of [
+      queryKeys.issues.detail(ref),
+      [...queryKeys.issues.detail(ref), "core"],
+    ]) {
+      if (!isFreshLiveRead(detailKey)) continue;
+      const cached = queryClient.getQueryData<Pick<Issue, "documentSummaries">>(detailKey);
+      if (!Array.isArray(cached?.documentSummaries)) continue;
+      if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
+      sawFreshAbsence = true;
+    }
   }
 
   return sawFreshAbsence;
@@ -73,18 +109,52 @@ function hasLiveKnownMissingPlan(
 export function useIssuePlanDocument(issueId: string | null | undefined) {
   const queryClient = useQueryClient();
   const queryKey = [...queryKeys.issues.documents(issueId ?? ""), "plan"];
+  const baseEnabled = Boolean(issueId) && !issueId?.startsWith("chat:");
+  const planState = baseEnabled ? queryClient.getQueryState(queryKey) : undefined;
+  const shouldDeferWhileMetadataFetching =
+    baseEnabled &&
+    !planState?.isInvalidated &&
+    (planState?.data === undefined || isRestoredSavedRead(queryClient, queryKey));
+
+  const fetchingMetadataCount = useIsFetching({
+    predicate: (query) => {
+      if (!shouldDeferWhileMetadataFetching || !issueId) return false;
+      const key = query.queryKey;
+      if (key[0] !== "issues" || (key[1] !== "detail" && key[1] !== "documents")) {
+        return false;
+      }
+      return isIssueMetadataQuery(key, collectIssueRefs(queryClient, issueId));
+    },
+  });
+
   return useQuery<IssueDocument | null>({
     queryKey,
-    enabled: Boolean(issueId) && !issueId?.startsWith("chat:"),
+    enabled: baseEnabled && fetchingMetadataCount === 0,
     staleTime: PLAN_DOCUMENT_STALE_TIME_MS,
-    queryFn: () => readFromIssueChatBootstrap(queryClient, queryKey, issueId!, (item) => item.issue.planDocument, async () => {
-      if (hasLiveKnownMissingPlan(queryClient, issueId!, queryKey)) return null;
-      try {
-        return await issuesApi.getDocument(issueId!, "plan");
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) return null;
-        throw error;
-      }
-    }),
+    queryFn: () =>
+      readFromIssueChatBootstrap(
+        queryClient,
+        queryKey,
+        issueId!,
+        (item) => {
+          if (item.issue.planDocument !== undefined) return item.issue.planDocument;
+          if (
+            Array.isArray(item.issue.documentSummaries) &&
+            !item.issue.documentSummaries.some((doc) => doc.key === "plan")
+          ) {
+            return null;
+          }
+          return undefined;
+        },
+        async () => {
+          if (hasLiveKnownMissingPlan(queryClient, issueId!, queryKey)) return null;
+          try {
+            return await issuesApi.getDocument(issueId!, "plan");
+          } catch (error) {
+            if (error instanceof ApiError && error.status === 404) return null;
+            throw error;
+          }
+        },
+      ),
   });
 }
