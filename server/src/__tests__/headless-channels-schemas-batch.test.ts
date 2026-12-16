@@ -2274,4 +2274,37 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
       bug: "",
     });
   });
+
+  const headlessStatusRoutes = [
+    ["channel threads", "channels/threads", {}],
+    ["headless issue list", "issues", { headless: "1" }],
+  ] as const;
+
+  it.each(headlessStatusRoutes)("returns 400 for an unknown status on %s", async (_name, path, baseQuery) => {
+    const res = await request(createLocalApp())
+      .get(`/api/companies/${companyId}/${path}`)
+      .query({ ...baseQuery, status: "todo,bogus" });
+    expect(res.status).toBe(400);
+  });
+
+  it.each(headlessStatusRoutes)("names the unknown status on %s", async (_name, path, baseQuery) => {
+    const res = await request(createLocalApp())
+      .get(`/api/companies/${companyId}/${path}`)
+      .query({ ...baseQuery, status: "todo,bogus" });
+    expect(res.body.error).toBe("Unknown issue status: bogus");
+  });
+
+  it.each(headlessStatusRoutes)("returns 400 for monitoring on %s", async (_name, path, baseQuery) => {
+    const res = await request(createLocalApp())
+      .get(`/api/companies/${companyId}/${path}`)
+      .query({ ...baseQuery, status: "monitoring" });
+    expect(res.status).toBe(400);
+  });
+
+  it.each(headlessStatusRoutes)("returns 200 for known statuses on %s", async (_name, path, baseQuery) => {
+    const res = await request(createLocalApp())
+      .get(`/api/companies/${companyId}/${path}`)
+      .query({ ...baseQuery, status: ["todo", "backlog,blocked"] });
+    expect(res.status).toBe(200);
+  });
 });
