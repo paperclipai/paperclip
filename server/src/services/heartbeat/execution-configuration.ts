@@ -56,9 +56,10 @@ import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation
 import {
   computeWarmTurnPrepareInputDigest,
   defaultWarmTurnPrepareCache,
+  diffFingerprints,
   fingerprintsEqual,
-  isWarmTurnPrepareCacheEligible,
-  readWarmTurnPrepareRevisionFingerprint,
+  getWarmTurnPrepareCacheIneligibilityReason,
+  readWarmTurnPrepareRevisionFingerprintDetailed,
   type WarmTurnPrepareCache,
   type WarmTurnPrepareCacheKey,
 } from "./warm-turn-prepare-cache.js";
@@ -209,11 +210,30 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
     : null;
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
-  const hasStoredSkillVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
-  const warmEligible = isWarmTurnPrepareCacheEligible({
+  const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
+  const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
+  const storedVersionsInvalid = hasStoredVersions && (!run.contextSnapshot?.skillVersions
+    || typeof run.contextSnapshot.skillVersions !== "object"
+    || Array.isArray(run.contextSnapshot.skillVersions)
+    || Object.values(storedVersions).some(value =>
+      typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)));
+  const normalizedStoredSkillVersions: Record<string, string | null> | null =
+    hasStoredVersions && !storedVersionsInvalid
+      ? Object.fromEntries(
+          Object.entries(storedVersions).filter((entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === "string"),
+        )
+      : null;
+  const savedShadowedSkills = Array.isArray(run.contextSnapshot?.shadowedSkills)
+    ? run.contextSnapshot.shadowedSkills.flatMap(value => {
+      const saved = parseObject(value);
+      return typeof saved.key === "string" && typeof saved.shadowedBy === "string" && Object.hasOwn(storedVersions, saved.shadowedBy)
+        ? [{ key: saved.key, shadowedBy: saved.shadowedBy }] : [];
+    }) : [];
+  const warmIneligibilityReason = getWarmTurnPrepareCacheIneligibilityReason({
     issueId,
     context,
-    hasStoredSkillVersions,
+    hasStoredSkillVersions: hasStoredVersions,
+    storedSkillVersionsInvalid: storedVersionsInvalid,
     agentStatus: agent.status,
     trustPresetKind: trustPreset.kind,
     pinnedSkillTest,
@@ -223,6 +243,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     routineId: routineEnvContext.routineId,
     usesCloudTrialInference: isCloudTrial,
   });
+  const warmEligible = warmIneligibilityReason === null;
   const derivedWakeCommentId = deriveCommentId(context);
   const wakeCommentIds = [
     ...new Set([
@@ -247,21 +268,68 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   if (!warmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
   }
-  if (warmEligible && warmCacheKey && warmCache.has(warmCacheKey)) {
-    const cached = await warmCache.getValidated(
-      db,
-      warmCacheKey,
-      warmInputDigest,
+  const warmCacheSpans: NativeRunHistoricalSpan[] = [];
+  if (!warmEligible) {
+    const nowMs = Date.now();
+    warmCacheSpans.push({
+      name: "warm_prepare_cache",
+      parentName: "task.prepare",
+      startedAtMs: nowMs,
+      endedAtMs: nowMs,
+      attributes: { outcome: "miss", reason: `ineligible:${warmIneligibilityReason}` },
+    });
+    logger.info(
+      { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "miss", reason: `ineligible:${warmIneligibilityReason}` },
+      "WarmTurnPrepareCache lookup skipped (ineligible)",
+    );
+  } else if (warmCacheKey) {
+    const lookupStartedAtMs = Date.now();
+    const lookup = await warmCache.getValidatedDetailed(db, warmCacheKey, warmInputDigest, {
       wakeCommentIds,
       selectedEnvironmentId,
+      storedSkillVersions: normalizedStoredSkillVersions,
+      savedShadowedSkills,
+    });
+    const lookupEndedAtMs = Date.now();
+    warmCacheSpans.push({
+      name: "warm_prepare_cache",
+      parentName: "task.prepare",
+      startedAtMs: lookupStartedAtMs,
+      endedAtMs: lookupEndedAtMs,
+      attributes: lookup.hit
+        ? { outcome: "hit", reason: "hit" }
+        : {
+            outcome: "miss",
+            reason: lookup.reason,
+            ...(lookup.changedFields?.length ? { changedFields: lookup.changedFields.join(",") } : {}),
+            ...(lookup.detail ? { detail: lookup.detail } : {}),
+          },
+    });
+    logger.info(
+      {
+        runId: run.id,
+        companyId: agent.companyId,
+        agentId: agent.id,
+        issueId,
+        outcome: lookup.hit ? "hit" : "miss",
+        reason: lookup.hit ? "hit" : lookup.reason,
+        ...(lookup.hit ? {} : { changedFields: lookup.changedFields, detail: lookup.detail }),
+        elapsedMs: lookupEndedAtMs - lookupStartedAtMs,
+      },
+      lookup.hit ? "WarmTurnPrepareCache hit" : "WarmTurnPrepareCache miss",
     );
-    if (cached) {
+    if (lookup.hit) {
+      const cached = lookup.snapshot;
       const identityRedactor = createAgentIdentityRedactor();
       identityRedactor.values.push(...cached.identityRedactorValues);
       onIdentityRedactorPrepared(identityRedactor);
       const secretKeys = new Set<string>(cached.secretKeys);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
+      const observabilityPromise = cached.observabilityEnabled
+        ? agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
+            .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"))
+        : Promise.resolve(null);
       if (aiBinding) {
         try {
           managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
@@ -331,15 +399,25 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         config: cached.runtimeConfig,
         native: agent.adapterType === "paperclip_runner",
       });
-      if (cached.skillSnapshotPatch) {
-        Object.assign(context, cached.skillSnapshotPatch);
+      const resolvedObsSnapshot = await observabilityPromise;
+      const harness = agentHarnessType(agent.adapterType, cached.runtimeConfig);
+      const observability = resolvedObsSnapshot && unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
+        ? agentObservabilityLaunch(resolvedObsSnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id })
+        : undefined;
+      if (observability) {
+        identityRedactor.values.push(...observabilitySecretValues(observability));
+        identityRedactor.values.sort((a, b) => b.length - a.length);
+      }
+      const skillSnapshotPatchToApply = hasStoredVersions ? null : cached.skillSnapshotPatch;
+      if (skillSnapshotPatchToApply) {
+        Object.assign(context, skillSnapshotPatchToApply);
       }
       if (cached.shadowedSkills.length > 0) {
         context.shadowedSkills = cached.shadowedSkills;
       }
       const mergedContextSnapshotPatch = {
         ...(aiConnectionSnapshotPatch ?? {}),
-        ...(cached.skillSnapshotPatch ?? {}),
+        ...(skillSnapshotPatchToApply ?? {}),
       };
       if (Object.keys(mergedContextSnapshotPatch).length > 0) {
         await db.update(heartbeatRuns).set({
@@ -358,10 +436,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         secretKeys,
         secretManifest: cached.secretManifest,
         runtimeSkillEntries: cached.runtimeSkillEntries,
-        nativeRunnerPreparationSpans: [] as NativeRunHistoricalSpan[],
+        nativeRunnerPreparationSpans: warmCacheSpans,
         runtimeConfig: cached.runtimeConfig,
         agentIdentity: cached.agentIdentity,
-        observability: cached.observability,
+        observability,
       };
     }
   }
@@ -381,7 +459,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
     warmEligible && warmCacheKey
-      ? readWarmTurnPrepareRevisionFingerprint(db, { ...warmCacheKey, selectedEnvironmentId, wakeCommentIds })
+      ? readWarmTurnPrepareRevisionFingerprintDetailed(db, { ...warmCacheKey, selectedEnvironmentId, wakeCommentIds })
       : Promise.resolve(null),
   ]);
   const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"
@@ -451,23 +529,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   } else {
     delete context.paperclipSecrets;
   }
-  const storedVersions = parseObject(run.contextSnapshot?.skillVersions);
-  const hasStoredVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
-  const storedVersionsInvalid = hasStoredVersions && (!run.contextSnapshot?.skillVersions
-    || typeof run.contextSnapshot.skillVersions !== "object"
-    || Array.isArray(run.contextSnapshot.skillVersions)
-    || Object.values(storedVersions).some(value =>
-      typeof value !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)));
-  const savedShadowedSkills = Array.isArray(run.contextSnapshot?.shadowedSkills)
-    ? run.contextSnapshot.shadowedSkills.flatMap(value => {
-      const saved = parseObject(value);
-      return typeof saved.key === "string" && typeof saved.shadowedBy === "string" && Object.hasOwn(storedVersions, saved.shadowedBy)
-        ? [{ key: saved.key, shadowedBy: saved.shadowedBy }] : [];
-    }) : [];
   const baseSkillConfig = pinnedSkillTest
     ? writePaperclipSkillSyncPreference({ ...resolvedConfig }, [pinnedSkillTest])
     : applyRunScopedMentionedSkillKeys({ ...resolvedConfig }, runScopedSkillKeys);
-  const nativeRunnerPreparationSpans: NativeRunHistoricalSpan[] = [];
+  const nativeRunnerPreparationSpans: NativeRunHistoricalSpan[] = [...warmCacheSpans];
   let skillsPrepareStartedAtMs = Date.now();
   let skillsPrepareEndedAtMs = skillsPrepareStartedAtMs;
   let skillDeliveryConfig: Record<string, unknown> = baseSkillConfig;
@@ -802,25 +867,30 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   }
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
+  const observabilityCacheable = observabilitySnapshot.state === "disabled" || observabilitySnapshot.state === "enabled";
   if (
     warmEligible &&
+    !hasStoredVersions &&
     warmCacheKey &&
-    observabilitySnapshot.state === "disabled" &&
+    observabilityCacheable &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
     preAiIdentityRedactorValues
   ) {
     const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
-    const afterFp = beforeFp && beforeFp.wakeCommentSkillMentions === 0
-      ? await readWarmTurnPrepareRevisionFingerprint(db, {
+    const afterFp = beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
+      ? await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
           ...warmCacheKey,
           selectedEnvironmentId,
           wakeCommentIds,
         })
       : null;
+    const changedFields = beforeFp?.ok && afterFp?.ok
+      ? diffFingerprints(beforeFp.fingerprint, afterFp.fingerprint)
+      : undefined;
     if (
-      beforeFp &&
-      afterFp &&
+      beforeFp?.ok &&
+      afterFp?.ok &&
       afterFp.wakeCommentSkillMentions === 0 &&
       fingerprintsEqual(beforeFp.fingerprint, afterFp.fingerprint)
     ) {
@@ -846,6 +916,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         ...preAiIdentityRedactorValues,
         ...createAgentIdentityRedactor(agentIdentity?.privateKeyPem).values,
       ].sort((a, b) => b.length - a.length);
+      const skillPatchRecord = pendingSkillSnapshotPatch as Record<string, unknown> | null;
+      const patchSkillVersions = skillPatchRecord && typeof skillPatchRecord.skillVersions === "object" && skillPatchRecord.skillVersions !== null
+        ? skillPatchRecord.skillVersions as Record<string, string | null>
+        : null;
+      const resolvedSkillVersions = patchSkillVersions ?? normalizedStoredSkillVersions ?? Object.fromEntries(
+        runtimeSkillEntries.map(entry => [entry.key, entry.versionId ?? entry.currentVersionId ?? null]),
+      );
       warmCache.set(warmCacheKey, warmInputDigest, fp.fingerprint, {
         mergedConfig,
         configSnapshot,
@@ -859,16 +936,52 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeSkillEntries,
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
-        observability,
+        observability: undefined,
+        observabilityEnabled: observabilitySnapshot.state === "enabled",
         connectionInstructions: preparedInstructions.value,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
         skillSnapshotPatch: pendingSkillSnapshotPatch,
+        resolvedSkillVersions,
         shadowedSkills: resolvedShadowedSkills,
         identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
       });
+      logger.info(
+        { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "stored", observabilityEnabled: observabilitySnapshot.state === "enabled" },
+        "WarmTurnPrepareCache stored",
+      );
+    } else {
+      const storeSkipReason = !beforeFp
+        ? "before_fp_missing"
+        : !beforeFp.ok
+          ? `before_fp_failed:${beforeFp.reason}`
+          : beforeFp.wakeCommentSkillMentions > 0
+            ? "wake_comment_skill_mentions"
+            : !afterFp
+              ? "after_fp_missing"
+              : !afterFp.ok
+                ? `after_fp_failed:${afterFp.reason}`
+                : afterFp.wakeCommentSkillMentions > 0
+                  ? "wake_comment_skill_mentions"
+                  : "before_after_fingerprint_changed";
+      logger.info(
+        { runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId, outcome: "skipped", reason: storeSkipReason, changedFields },
+        "WarmTurnPrepareCache store skipped",
+      );
     }
+  } else if (warmEligible && warmCacheKey) {
+    logger.info(
+      {
+        runId: run.id,
+        companyId: agent.companyId,
+        agentId: agent.id,
+        issueId,
+        outcome: "skipped",
+        reason: !observabilityCacheable ? `observability_state:${observabilitySnapshot.state}` : "missing_pre_ai_snapshot",
+      },
+      "WarmTurnPrepareCache store skipped",
+    );
   }
   return {
     prepared: true as const,

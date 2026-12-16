@@ -14,6 +14,7 @@ import {
   companyMemberships,
   companySecrets,
   createDb,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
   issueComments,
@@ -27,7 +28,8 @@ import * as connectorRuntime from "../services/connector-runtime.js";
 import * as gitCredentials from "../services/git-credentials.js";
 import * as assignedMcpTools from "../services/native-runtime/assigned-mcp-tools.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
-import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import { WarmTurnPrepareCache, readWarmTurnPrepareRevisionFingerprintDetailed } from "../services/heartbeat/warm-turn-prepare-cache.js";
+import * as agentObservability from "../services/agent-observability.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { secretService } from "../services/secrets.js";
 import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
@@ -420,18 +422,127 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     }
   });
 
-  it("bypasses and invalidates cache when retry run has pinned skillVersions in context", async () => {
+  it("hits cache when contextSnapshot skillVersions match resolved skills, and invalidates when they differ or are invalid", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
 
+    const turn1 = await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+    if (turn1.prepared.prepared) {
+      const span = turn1.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(span?.attributes).toMatchObject({ outcome: "miss", reason: "no_entry" });
+    }
+    connectorSpy.mockClear();
+
+    // Matching skillVersions (empty map matching Turn 1's resolved skills) hits cache.
+    const turn2 = await runPrepare(f, cache, { context: { skillVersions: {} } });
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(cache.size).toBe(1);
+    if (turn2.prepared.prepared) {
+      const span = turn2.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(span?.attributes).toMatchObject({ outcome: "hit", reason: "hit" });
+    }
+
+    // Different valid skillVersions misses with reason "skill_versions_changed" and invalidates.
+    const lookupDifferent = await cache.getValidatedDetailed(db, { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId },
+      "ignored", { storedSkillVersions: { "company/other": randomUUID() } });
+    expect(lookupDifferent.hit).toBe(false);
+
+    // Re-populate cache, then test invalid (non-UUID) skillVersions is ineligible, invalidates cache, and fails closed.
     await runPrepare(f, cache);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+    await expect(runPrepare(f, cache, { context: { skillVersions: { "company/bad": "not-a-uuid" } } }))
+      .rejects.toThrow(/saved skill selection is incomplete/i);
+    expect(cache.size).toBe(0);
+  });
+
+  it("caches and hits when company observability is enabled, re-resolving observability live on hit", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    let obsCalls = 0;
+    vi.spyOn(agentObservability, "agentObservabilityService").mockReturnValue({
+      resolve: async () => {
+        obsCalls += 1;
+        return {
+          state: "enabled" as const,
+          companyId: f.companyId,
+          revision: 1,
+          provider: "honeycomb" as const,
+          logsEndpoint: "https://api.honeycomb.io/v1/logs",
+          tracesEndpoint: "https://api.honeycomb.io/v1/traces",
+          headers: { "x-honeycomb-team": obsCalls === 1 ? "hc-turn-1-secret" : "hc-turn-2-secret" },
+          capture: { userPrompts: false, agentResponses: false, toolResults: false, toolResultMaxBytes: 0 },
+          attributes: {},
+        };
+      },
+    } as unknown as ReturnType<typeof agentObservability.agentObservabilityService>);
+
+    const turn1 = await runPrepare(f, cache);
+    expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
     connectorSpy.mockClear();
 
-    await runPrepare(f, cache, { context: { skillVersions: {} } });
-    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    const turn2 = await runPrepare(f, cache);
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(obsCalls).toBe(2);
+    if (turn2.prepared.prepared) {
+      const span = turn2.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(span?.attributes).toMatchObject({ outcome: "hit", reason: "hit" });
+    }
+  });
+
+  it("surfaces structured sql_error diagnostics instead of silently swallowing fingerprint SQL errors", async () => {
+    const f = await seedFixture();
+    const err = Object.assign(new Error("column foo does not exist"), { code: "42703" });
+    vi.spyOn(db, "execute").mockRejectedValueOnce(err);
+    const result = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+    expect(result).toEqual({
+      ok: false,
+      reason: "sql_error",
+      errorCode: "42703",
+      errorMessage: "column foo does not exist",
+    });
+  });
+
+  it("stays warm across environment updatedAt-only touches and invalidates when environment envVars change", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const [envRow] = await db.insert(environments).values({
+      name: `warm-env-${f.companyId.slice(0, 8)}`,
+      driver: "ssh",
+      status: "active",
+      config: {},
+      envVars: { FOO: "bar" },
+    }).returning();
+    const key = { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId };
+    const fp1 = await readWarmTurnPrepareRevisionFingerprintDetailed(db, { ...key, selectedEnvironmentId: envRow!.id });
+    expect(fp1.ok).toBe(true);
+
+    // Timestamp-only update must NOT change environmentRev.
+    await db.update(environments).set({ updatedAt: new Date(Date.now() + 60_000) }).where(eq(environments.id, envRow!.id));
+    const fp2 = await readWarmTurnPrepareRevisionFingerprintDetailed(db, { ...key, selectedEnvironmentId: envRow!.id });
+    expect(fp2.ok).toBe(true);
+    if (fp1.ok && fp2.ok) {
+      expect(fp2.fingerprint.environmentRev).toBe(fp1.fingerprint.environmentRev);
+    }
+
+    // Actual envVars change MUST change environmentRev.
+    await db.update(environments).set({ envVars: { FOO: "baz" } }).where(eq(environments.id, envRow!.id));
+    const fp3 = await readWarmTurnPrepareRevisionFingerprintDetailed(db, { ...key, selectedEnvironmentId: envRow!.id });
+    expect(fp3.ok).toBe(true);
+    if (fp1.ok && fp3.ok) {
+      expect(fp3.fingerprint.environmentRev).not.toBe(fp1.fingerprint.environmentRev);
+    }
     expect(cache.size).toBe(0);
   });
 

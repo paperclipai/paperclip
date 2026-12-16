@@ -2812,27 +2812,37 @@ export function heartbeatService(
           parsedIssueExecutionWorkspaceSettings,
           runtimeWorkspaceSelectionEnabled,
         );
-      const retainedTrust = await timePreparation("trust_preset", () => resolveAndRetainRunTrustPreset(db, {
-        companyId: agent.companyId,
-        agentId: agent.id,
-        runId: run.id,
-        agent: {
+      const [retainedTrust, taskSession] = await Promise.all([
+        timePreparation("trust_preset", () => resolveAndRetainRunTrustPreset(db, {
           companyId: agent.companyId,
-          permissions: agent.permissions,
-        },
-        project: taskProjectContext
-          ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
-          : null,
-        workspaceSourceProject: workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
-          ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
-          : null,
-        issue: issueContext
-          ? {
-              companyId: agent.companyId,
-              executionPolicy: issueContext.executionPolicy,
-            }
-          : null,
-      }));
+          agentId: agent.id,
+          runId: run.id,
+          agent: {
+            companyId: agent.companyId,
+            permissions: agent.permissions,
+          },
+          project: taskProjectContext
+            ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
+            : null,
+          workspaceSourceProject: workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
+            ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
+            : null,
+          issue: issueContext
+            ? {
+                companyId: agent.companyId,
+                executionPolicy: issueContext.executionPolicy,
+              }
+            : null,
+        })),
+        taskKey
+          ? getTaskSession(
+              agent.companyId,
+              agent.id,
+              agent.adapterType,
+              taskKey,
+            )
+          : Promise.resolve(null),
+      ]);
       const trustPreset = retainedTrust.trustPreset;
       if (retainedTrust.executionPolicy !== undefined) {
         // Later launch-context writes must preserve the boundary already made
@@ -2840,14 +2850,6 @@ export function heartbeatService(
         context.executionPolicy = retainedTrust.executionPolicy;
       }
       let config = parseObject(agent.adapterConfig);
-      const taskSession = taskKey
-        ? await getTaskSession(
-            agent.companyId,
-            agent.id,
-            agent.adapterType,
-            taskKey,
-          )
-        : null;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
       if (agent.adapterType === "paperclip_runner") {
@@ -2985,20 +2987,29 @@ export function heartbeatService(
       };
       let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
       const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
-      const runLedgerScope = Object.keys(storedLedgerScope).length > 0
-        ? storedLedgerScope
-        : await resolveLedgerScopeForRun(db, agent.companyId, run);
-      await db.update(heartbeatRuns).set({
-        usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: runLedgerScope })}::jsonb`,
-      }).where(eq(heartbeatRuns.id, run.id));
-      const {
-        continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-      } = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-        run, agent,
-        task: { issueRef, issueContext, context, taskSession },
-        policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-        services: { issuesSvc, getPinnedSkillTestContext },
-      }));
+      const persistLedgerScope = async () => {
+        const scope = Object.keys(storedLedgerScope).length > 0
+          ? storedLedgerScope
+          : await resolveLedgerScopeForRun(db, agent.companyId, run);
+        await db.update(heartbeatRuns).set({
+          usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: scope })}::jsonb`,
+        }).where(eq(heartbeatRuns.id, run.id));
+        return scope;
+      };
+      const [
+        {
+          continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+        },
+        runLedgerScope,
+      ] = await Promise.all([
+        timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+          run, agent,
+          task: { issueRef, issueContext, context, taskSession },
+          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+          services: { issuesSvc, getPinnedSkillTestContext },
+        })),
+        persistLedgerScope(),
+      ]);
       const selectWorkspace = async () => {
         const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
           agentConfig: config,
