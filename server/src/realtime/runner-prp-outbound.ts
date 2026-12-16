@@ -304,10 +304,36 @@ function socketClosed(wire: WsJsonWireConnection): Promise<void> {
 
 async function waitForPrpReady(input: {
   isAuthenticated: () => boolean;
+  whenAuthenticated?: Promise<void>;
   wire: WsJsonWireConnection;
   deadline: number;
   signal: AbortSignal;
 }): Promise<boolean> {
+  if (input.whenAuthenticated) {
+    if (input.signal.aborted || input.wire.socket.readyState !== WebSocket.OPEN) return false;
+    if (input.isAuthenticated()) return true;
+    const remaining = input.deadline - Date.now();
+    if (remaining <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort) input.signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      };
+      timer = setTimeout(() => done(false), remaining);
+      onAbort = () => done(false);
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      void input.whenAuthenticated!.then(() =>
+        done(!input.signal.aborted && input.wire.socket.readyState === WebSocket.OPEN && input.isAuthenticated()),
+      );
+      void socketClosed(input.wire).then(() => done(false));
+    });
+  }
   while (
     !input.signal.aborted &&
     input.wire.socket.readyState === WebSocket.OPEN &&
@@ -397,6 +423,7 @@ export function connectRunnerPrpIngress(input: {
         const attachment = input.authority.attachWireConnection(opened.wire);
         const authenticated = await waitForPrpReady({
           isAuthenticated: attachment.isAuthenticated,
+          whenAuthenticated: attachment.whenAuthenticated,
           wire: opened.wire,
           deadline: recoveryDeadline,
           signal: abort.signal,

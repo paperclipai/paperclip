@@ -513,8 +513,9 @@ export function createPluginRunnerTaskOwner(input: {
           prefetchedEndpoint = null;
           const ingress = await (pendingEndpoint ? pendingEndpoint.catch(() => endpoint()) : endpoint());
           if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
-          await activeOutbound?.close();
-          if (registrationReleased || signal?.aborted) throw new Error("Plugin Runner startup cancelled");
+          const previousOutbound = activeOutbound;
+          previousOutbound?.quiesce?.();
+          const previousClose = previousOutbound ? previousOutbound.close() : null;
           let authenticatedOnce = false;
           let reconnectStatusCheckInFlight = false;
           const canRecord = () => !released && !registrationReleased && !detached && generation === registrationGeneration;
@@ -534,7 +535,12 @@ export function createPluginRunnerTaskOwner(input: {
           });
           activeOutbound = outbound;
           void outbound.failure?.catch(rejectFailure);
-          await outbound.ready;
+          try {
+            await outbound.ready;
+          } finally {
+            await previousClose?.catch(() => undefined);
+          }
+          await previousClose;
         })();
         void activation.catch(() => undefined);
       },

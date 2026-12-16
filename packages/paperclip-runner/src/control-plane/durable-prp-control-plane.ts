@@ -108,6 +108,13 @@ function answersAheadOfEvents(command: DurableRecoveryCoreCommand | undefined, r
   return status === "completed" || status === "rejected";
 }
 
+function isDeferredQuiesceSnapshotResult(command: DurableRecoveryCoreCommand | undefined): boolean {
+  return command !== undefined
+    && command.type === "session.snapshot"
+    && command.payload.quiesceForWarmAttach === true
+    && (command.status === "completed" || command.status === "rejected");
+}
+
 /** The Runner journaled this command before its effect, then died. It sends
  * that `indeterminate` entry as `failed` with `execution_indeterminate`, never
  * executes it again, and still treats a lifecycle command as terminal. */
@@ -2709,6 +2716,7 @@ export interface PrpWireConnection {
 /** Read-only authentication state for an attached PRP peer. */
 export interface PrpWireAttachment {
   isAuthenticated(): boolean;
+  whenAuthenticated?: Promise<void>;
 }
 
 /** Read surface retained for live transports that project durable PRP state. */
@@ -2868,6 +2876,8 @@ class AuthorityConnection {
   unacknowledgedEvents = 0;
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
+  readonly whenAuthenticated: Promise<void>;
+  #resolveAuthenticated!: () => void;
   #closed = false;
   #onClose: () => void;
   #onJson: (value: unknown) => void;
@@ -2878,8 +2888,15 @@ class AuthorityConnection {
     onClose: () => void;
   }) {
     this.wire = input.wire;
+    this.whenAuthenticated = new Promise<void>(resolve => {
+      this.#resolveAuthenticated = resolve;
+    });
     this.#onClose = input.onClose;
     this.#onJson = input.onJson;
+  }
+
+  markAuthenticated(): void {
+    this.#resolveAuthenticated();
   }
 
   start(): void {
@@ -3379,7 +3396,24 @@ export class DurablePrpControlPlane {
     if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
+    let commands = published.commands;
+    if (barrier < 0 && this.#persistedRevision !== this.#store.revision && working.warmTransition === undefined) {
+      let workingById: Map<string, DurableRecoveryCoreCommand> | null = null;
+      for (let i = 0; i < published.commands.length; i += 1) {
+        const entry = published.commands[i]!;
+        if (entry.status !== "pending" || entry.type !== "session.snapshot" || entry.payload.quiesceForWarmAttach !== true) continue;
+        if (workingById === null) {
+          workingById = new Map(working.commands.map(command => [command.commandId, command]));
+        }
+        const current = workingById.get(entry.commandId);
+        if (current && current.controllerSeq === entry.controllerSeq && isDeferredQuiesceSnapshotResult(current)) {
+          if (commands === published.commands) commands = [...published.commands];
+          commands[i] = current;
+        }
+      }
+    }
     const state = { ...published,
+      commands,
       committedEvents: barrier < 0 ? working.committedEvents : working.committedEvents.slice(0, barrier),
       ackedSourceSeq: barrier < 0 ? working.ackedSourceSeq : Math.min(working.ackedSourceSeq, working.committedEvents[barrier].sourceSeq - 1),
     };
@@ -4438,6 +4472,7 @@ export class DurablePrpControlPlane {
     connection.start();
     return {
       isAuthenticated: () => connection.secureChannel !== null,
+      whenAuthenticated: connection.whenAuthenticated,
     };
   }
 
@@ -4624,7 +4659,20 @@ export class DurablePrpControlPlane {
         this.#store.state.warmTransition.phase !== "activated"
       )
         connection.replayOnly = true;
+      const resultPayload = envelope.payload;
+      const commandId = isRecord(resultPayload) && typeof resultPayload.commandId === "string"
+        ? resultPayload.commandId : null;
+      const wasPending = commandId !== null && this.#getCommand(commandId)?.status === "pending";
       this.#commandResult(connection, envelope);
+      const settled = wasPending && commandId !== null ? this.#getCommand(commandId) : undefined;
+      if (
+        !connection.replayOnly &&
+        this.#store.state.warmTransition === undefined &&
+        isDeferredQuiesceSnapshotResult(settled)
+      ) {
+        this.#readableStateChanged();
+        return;
+      }
       await this.flushCheckpoint();
       return;
     }
@@ -5239,6 +5287,7 @@ export class DurablePrpControlPlane {
       pending.serverProof,
       clientProof,
     );
+    connection.markAuthenticated();
     this.#runnerDisconnectedAt = null;
     this.#eventOwner = connection;
     for (const active of this.#connections) {
