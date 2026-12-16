@@ -252,11 +252,16 @@ function ProjectIssuesList({ projectId, companyId, issuesQuery }: { projectId: s
   const updateIssue = useUpdateIssueMutation({
     companyId, invalidateKeys: [queryKeys.issues.listByProject(companyId, projectId), queryKeys.issues.list(companyId)],
   });
+  // Derive board columns and search from the loaded project task list while it
+  // is loading or complete (< PROJECT_ISSUES_PAGE_LIMIT), avoiding an 8x
+  // concurrent displayStatus burst (and HTTP 429) on Board toggle.
+  const searchWithinLoadedIssues = issues === undefined || issues.length < PROJECT_ISSUES_PAGE_LIMIT;
   if (issuesView.kind === "error") return <QueryErrorState error={issuesView.error} action="load project tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
   return (
     <IssuesList
       issues={issues ?? []} isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
       agents={agents} projects={projects} liveIssueIds={liveIssueIds} projectId={projectId}
+      searchWithinLoadedIssues={searchWithinLoadedIssues}
       enableAgentCreatedVisibilityFilter toolbarPresentation="collection" viewStateKey="paperclip:project-issues-view"
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
@@ -280,11 +285,13 @@ function ProjectPluginOperationsList({
       queryKeys.issues.listByProject(companyId, projectId), queryKeys.issues.list(companyId),
     ],
   });
+  const searchWithinLoadedIssues = issues === undefined || issues.length < PROJECT_ISSUES_PAGE_LIMIT;
   if (issuesView.kind === "error") return <QueryErrorState error={issuesView.error} action="load project tasks" onRetry={issuesView.retry} retrying={issuesView.isFetching} />;
   return (
     <IssuesList
       issues={issues ?? []} isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
       agents={agents} projects={projects} liveIssueIds={liveIssueIds} projectId={projectId}
+      searchWithinLoadedIssues={searchWithinLoadedIssues}
       toolbarPresentation="collection" viewStateKey={`paperclip:project-plugin-operations-view:${pluginKey}`}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
@@ -294,6 +301,7 @@ function ProjectPluginOperationsList({
 /* ── Main project page ── */
 
 const PROJECT_ISSUES_STALE_TIME_MS = 30_000;
+const PROJECT_ISSUES_PAGE_LIMIT = 500;
 
 function projectIssuesQueryOptions(
   companyId: string | null | undefined,
