@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
+import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
 import { runMetrics } from "./AgentDetail";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
@@ -111,53 +112,67 @@ describe("AgentDetail overview query bounds", () => {
     expect(hydratedRun.sessionIdAfter).toBe("sess-1");
   });
 
-  it("computes runMetrics from top-level summary scalars when usageJson/resultJson are null", () => {
-    const numericSummaryRun = {
-      id: "run-summary-num",
-      usageJson: null,
-      resultJson: null,
-      inputTokens: 1500,
-      outputTokens: 500,
-      cachedInputTokens: 250,
-      totalTokens: 2250,
-      costUsd: 0.0425,
+  it("keeps runMetrics, summary excerpt, and fold badge identical between summary=true and hydrated run payloads", () => {
+    const summaryAnthropicRun = {
+      id: "run-anthropic-1",
+      usageJson: {
+        inputTokens: 1200,
+        outputTokens: 350,
+        cachedInputTokens: 400,
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        accountingReceiptId: "rcpt-123",
+        cacheAdjustedCostUsd: 0.0412,
+        costUsdExact: "0.04125",
+        costUsd: 0.05,
+      },
+      resultJson: {
+        summary: "Resolved task and opened PR",
+        costUsd: 0.09,
+        sourceResolvedWatchdogFold: {
+          sourceIssueId: "issue-1",
+          sourceIssueStatus: "done",
+          sameRunEvidenceKind: "issue_comment",
+          sameRunEvidenceId: "comment-1",
+          sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+        },
+      },
+      costUsd: 0.09,
     } as unknown as HeartbeatRun;
 
-    expect(runMetrics(numericSummaryRun)).toEqual({
-      usageUnavailable: false,
-      input: 1500,
-      output: 500,
-      cached: 250,
-      cost: 0.0425,
-      totalTokens: 2250,
-      provider: null,
-      model: null,
-    });
-
-    // Postgres ::numeric columns serialize as strings over JSON, and totalTokens may be null
-    const stringSummaryRun = {
-      id: "run-summary-str",
-      usageJson: null,
-      resultJson: null,
-      inputTokens: "1200",
-      outputTokens: "300",
-      cachedInputTokens: "400",
-      totalTokens: null,
-      costUsd: "0.0175",
+    const hydratedAnthropicRun = {
+      ...summaryAnthropicRun,
+      usageJson: {
+        ...(summaryAnthropicRun.usageJson as Record<string, unknown>),
+        rawProviderBlob: "extra-hydrated-detail",
+      },
+      resultJson: {
+        ...(summaryAnthropicRun.resultJson as Record<string, unknown>),
+        stdout: "full-stdout-detail",
+      },
+      sessionIdBefore: "sess-1",
+      sessionIdAfter: "sess-1",
+      logRef: "log-1",
     } as unknown as HeartbeatRun;
 
-    expect(runMetrics(stringSummaryRun)).toEqual({
+    // Exact parity before and after hydration: cached tokens included, usageJson cacheAdjustedCostUsd wins over resultJson.costUsd
+    const summaryMetrics = runMetrics(summaryAnthropicRun);
+    const hydratedMetrics = runMetrics(hydratedAnthropicRun);
+    expect(summaryMetrics).toEqual(hydratedMetrics);
+    expect(summaryMetrics).toEqual({
       usageUnavailable: false,
       input: 1200,
-      output: 300,
+      output: 350,
       cached: 400,
-      cost: 0.0175,
-      totalTokens: 1500,
-      provider: null,
-      model: null,
+      cost: 0.0412,
+      totalTokens: 1950,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
     });
+    expect(readSourceResolvedWatchdogFold(summaryAnthropicRun.resultJson)).not.toBeNull();
+    expect(readSourceResolvedWatchdogFold(hydratedAnthropicRun.resultJson)).not.toBeNull();
 
-    // Hydrated run with usageJson/resultJson preserves subscription_included and unavailable accounting
+    // Subscription-included summary row preserves $0 cost (does not leak nominal resultJson.costUsd)
     const subscriptionRun = {
       id: "run-sub",
       usageJson: {
@@ -183,6 +198,7 @@ describe("AgentDetail overview query bounds", () => {
       model: "claude-sonnet-4-6",
     });
 
+    // Externally billed summary row preserves unavailable accounting state
     const unavailableRun = {
       id: "run-unavail",
       usageJson: null,
@@ -204,6 +220,29 @@ describe("AgentDetail overview query bounds", () => {
       cached: null,
       cost: null,
       totalTokens: null,
+      provider: null,
+      model: null,
+    });
+
+    // Legacy summary fallback when usageJson and resultJson are both null (numeric and Postgres ::numeric strings)
+    const legacyScalarRun = {
+      id: "run-legacy-summary-str",
+      usageJson: null,
+      resultJson: null,
+      inputTokens: "1200",
+      outputTokens: "300",
+      cachedInputTokens: "400",
+      totalTokens: null,
+      costUsd: "0.0175",
+    } as unknown as HeartbeatRun;
+
+    expect(runMetrics(legacyScalarRun)).toEqual({
+      usageUnavailable: false,
+      input: 1200,
+      output: 300,
+      cached: 400,
+      cost: 0.0175,
+      totalTokens: 1500,
       provider: null,
       model: null,
     });

@@ -488,6 +488,122 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(assignmentRow?.contextSnapshot).not.toHaveProperty("source");
   });
 
+  it("projects compact accounting, bounded result excerpt, and fold metadata on summary=true while omitting large blobs", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const longSummary = "S".repeat(300);
+    const [pricedRun, subRun, unavailableRun, fallbackResultRun] = await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId: agent.id,
+        issueId: issue.id,
+        status: "succeeded",
+        usageJson: {
+          inputTokens: 1200,
+          outputTokens: 350,
+          cachedInputTokens: 400,
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          accountingReceiptId: "rcpt-123",
+          cacheAdjustedCostUsd: 0.0412,
+          costUsdExact: "0.04125",
+          costUsd: 0.05,
+          rawProviderBlob: randomBytes(16 * 1024).toString("hex"),
+        },
+        resultJson: {
+          summary: longSummary,
+          stdout: randomBytes(16 * 1024).toString("hex"),
+          costUsd: 0.09,
+          sourceResolvedWatchdogFold: {
+            sourceIssueId: issue.id,
+            sourceIssueStatus: "done",
+            sameRunEvidenceKind: "issue_comment",
+            sameRunEvidenceId: "comment-1",
+            sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+            cleanup: { attempted: true, outcome: "terminated", error: "huge-unused-detail" },
+          },
+        },
+      },
+      {
+        companyId,
+        agentId: agent.id,
+        issueId: issue.id,
+        status: "succeeded",
+        usageJson: {
+          inputTokens: 800,
+          outputTokens: 200,
+          billingType: "subscription_included",
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+        },
+        resultJson: { costUsd: 0.09 },
+      },
+      {
+        companyId,
+        agentId: agent.id,
+        issueId: issue.id,
+        status: "succeeded",
+        usageJson: null,
+        resultJson: {
+          providerAccounting: {
+            externallyBilled: true,
+            usage: null,
+            cost: null,
+          },
+        },
+      },
+      {
+        companyId,
+        agentId: agent.id,
+        issueId: issue.id,
+        status: "succeeded",
+        usageJson: null,
+        resultJson: {
+          result: "Completed without summary field",
+        },
+      },
+    ]).returning();
+
+    const rows = await state.listRuns(companyId, agent.id, 100, { summary: true });
+
+    const priced = rows.find(row => row.id === pricedRun.id)!;
+    expect(priced.usageJson).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cachedInputTokens: 400,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      accountingReceiptId: "rcpt-123",
+      cacheAdjustedCostUsd: 0.0412,
+      costUsdExact: "0.04125",
+      costUsd: 0.05,
+    });
+    expect(priced.usageJson).not.toHaveProperty("rawProviderBlob");
+    expect(priced.resultJson).toEqual({
+      summary: "S".repeat(120),
+      costUsd: 0.09,
+      sourceResolvedWatchdogFold: {
+        sourceIssueId: issue.id,
+        sourceIssueStatus: "done",
+        sameRunEvidenceKind: "issue_comment",
+        sameRunEvidenceId: "comment-1",
+        sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+      },
+    });
+    expect(priced.resultJson).not.toHaveProperty("stdout");
+
+    const sub = rows.find(row => row.id === subRun.id)!;
+    expect(sub.usageJson).toMatchObject({ billingType: "subscription_included", inputTokens: 800, outputTokens: 200 });
+    expect(sub.resultJson).toEqual({ costUsd: 0.09 });
+
+    const unavailable = rows.find(row => row.id === unavailableRun.id)!;
+    expect(unavailable.resultJson).toEqual({
+      providerAccounting: { externallyBilled: true, usage: null, cost: null },
+    });
+
+    const fallbackResult = rows.find(row => row.id === fallbackResultRun.id)!;
+    expect(fallbackResult.resultJson).toEqual({ result: "Completed without summary field" });
+  });
+
   it("preserves controller lease cancellation when a large result is bounded", async () => {
     const { companyId, agent, state } = await fixture();
     const cancellation = {

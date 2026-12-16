@@ -120,6 +120,48 @@ function jsonbObjectBoundedTextField(
   return sql<string | null>`case when ${column} is not null and jsonb_typeof(${column}) = 'object' then left(${column} ->> ${escapedKey}, ${maxCharsSql}) else null end`;
 }
 
+function jsonbObjectNumberJsonField(
+  column: typeof heartbeatRuns.usageJson | typeof heartbeatRuns.resultJson,
+  key: string,
+) {
+  const escapedKey = sql.raw(`'${key.replaceAll("'", "''")}'`);
+  return sql`case when jsonb_typeof(${column} -> ${escapedKey}) = 'number' then ${column} -> ${escapedKey} else null end`;
+}
+
+const HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS = 120;
+
+const heartbeatRunSummaryUsageJsonColumn = sql<Record<string, unknown> | null>`case
+  when ${heartbeatRuns.usageJson} is not null and jsonb_typeof(${heartbeatRuns.usageJson}) = 'object' then nullif(
+    jsonb_strip_nulls(
+      jsonb_build_object(
+        'inputTokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "inputTokens")},
+        'input_tokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "input_tokens")},
+        'outputTokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "outputTokens")},
+        'output_tokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "output_tokens")},
+        'cachedInputTokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "cachedInputTokens")},
+        'cached_input_tokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "cached_input_tokens")},
+        'cache_read_input_tokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "cache_read_input_tokens")},
+        'totalTokens', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "totalTokens")},
+        'provider', left(${heartbeatRuns.usageJson} ->> 'provider', 64),
+        'model', left(${heartbeatRuns.usageJson} ->> 'model', 128),
+        'billingType', left(${heartbeatRuns.usageJson} ->> 'billingType', 32),
+        'accountingReceiptId', left(${heartbeatRuns.usageJson} ->> 'accountingReceiptId', 128),
+        'cacheAdjustedCostUsd', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "cacheAdjustedCostUsd")},
+        'costUsdExact', case
+          when jsonb_typeof(${heartbeatRuns.usageJson} -> 'costUsdExact') = 'number' then ${heartbeatRuns.usageJson} -> 'costUsdExact'
+          when jsonb_typeof(${heartbeatRuns.usageJson} -> 'costUsdExact') = 'string' then to_jsonb(left(${heartbeatRuns.usageJson} ->> 'costUsdExact', 64))
+          else null
+        end,
+        'costUsd', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "costUsd")},
+        'cost_usd', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "cost_usd")},
+        'total_cost_usd', ${jsonbObjectNumberJsonField(heartbeatRuns.usageJson, "total_cost_usd")}
+      )
+    ),
+    '{}'::jsonb
+  )
+  else null
+end`.as("usageJson");
+
 const heartbeatRunListColumns = {
   id: heartbeatRuns.id,
   responsibleUserId: heartbeatRuns.responsibleUserId,
@@ -183,7 +225,7 @@ const heartbeatRunListColumns = {
 
 const heartbeatRunSummaryListColumns = {
   ...heartbeatRunListColumns,
-  usageJson: sql<Record<string, unknown> | null>`NULL`.as("usageJson"),
+  usageJson: heartbeatRunSummaryUsageJsonColumn,
   sessionIdBefore: sql<string | null>`NULL`.as("sessionIdBefore"),
   sessionIdAfter: sql<string | null>`NULL`.as("sessionIdAfter"),
   logStore: sql<string | null>`NULL`.as("logStore"),
@@ -193,6 +235,73 @@ const heartbeatRunSummaryListColumns = {
   processPid: sql<number | null>`NULL`.as("processPid"),
   processGroupId: sql<number | null>`NULL`.as("processGroupId"),
   resultJson: sql<Record<string, unknown> | null>`NULL`.as("resultJson"),
+} as const;
+
+const heartbeatRunSummaryResultColumns = {
+  summaryResultSummary: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "summary",
+    HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS,
+  ).as("summaryResultSummary"),
+  summaryResultText: sql<string | null>`case
+    when ${heartbeatRuns.resultJson} is not null
+      and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
+      and nullif(btrim(${heartbeatRuns.resultJson} ->> 'summary'), '') is null
+      then left(${heartbeatRuns.resultJson} ->> 'result', ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)})
+    else null
+  end`.as("summaryResultText"),
+  summaryResultBillingType: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "billingType",
+    32,
+  ).as("summaryResultBillingType"),
+  summaryResultCacheAdjustedCostUsd: jsonbObjectTextField(
+    heartbeatRuns.resultJson,
+    "cacheAdjustedCostUsd",
+  ).as("summaryResultCacheAdjustedCostUsd"),
+  summaryResultCostUsdExact: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "costUsdExact",
+    64,
+  ).as("summaryResultCostUsdExact"),
+  summaryResultCostUsd: jsonbObjectTextField(
+    heartbeatRuns.resultJson,
+    "costUsd",
+  ).as("summaryResultCostUsd"),
+  summaryResultCostUsdSnake: jsonbObjectTextField(
+    heartbeatRuns.resultJson,
+    "cost_usd",
+  ).as("summaryResultCostUsdSnake"),
+  summaryResultTotalCostUsd: jsonbObjectTextField(
+    heartbeatRuns.resultJson,
+    "total_cost_usd",
+  ).as("summaryResultTotalCostUsd"),
+  summaryProviderAccountingUnavailable: sql<boolean | null>`case
+    when ${heartbeatRuns.resultJson} is not null
+      and jsonb_typeof(${heartbeatRuns.resultJson} -> 'providerAccounting') = 'object'
+      and (${heartbeatRuns.resultJson} #>> '{providerAccounting,externallyBilled}') = 'true'
+      and jsonb_typeof(${heartbeatRuns.resultJson} #> '{providerAccounting,usage}') = 'null'
+      and jsonb_typeof(${heartbeatRuns.resultJson} #> '{providerAccounting,cost}') = 'null'
+      then true
+    else null
+  end`.as("summaryProviderAccountingUnavailable"),
+  summarySourceResolvedWatchdogFold: sql<Record<string, unknown> | null>`case
+    when ${heartbeatRuns.resultJson} is not null
+      and jsonb_typeof(${heartbeatRuns.resultJson} -> 'sourceResolvedWatchdogFold') = 'object'
+      then nullif(
+        jsonb_strip_nulls(
+          jsonb_build_object(
+            'sourceIssueId', left(${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,sourceIssueId}', 128),
+            'sourceIssueStatus', left(${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,sourceIssueStatus}', 64),
+            'sameRunEvidenceKind', left(${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,sameRunEvidenceKind}', 64),
+            'sameRunEvidenceId', left(${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,sameRunEvidenceId}', 128),
+            'sameRunEvidenceAt', left(${heartbeatRuns.resultJson} #>> '{sourceResolvedWatchdogFold,sameRunEvidenceAt}', 64)
+          )
+        ),
+        '{}'::jsonb
+      )
+    else null
+  end`.as("summarySourceResolvedWatchdogFold"),
 } as const;
 
 const heartbeatRunListRedactionColumn = {
@@ -544,6 +653,60 @@ export function summarizeHeartbeatRunListResultJson(input: {
   }
 
   return Object.keys(summary).length > 0 ? summary : null;
+}
+
+export function summarizeHeartbeatRunSummaryResultJson(input: {
+  summary?: string | null;
+  result?: string | null;
+  billingType?: string | null;
+  cacheAdjustedCostUsd?: string | null;
+  costUsdExact?: string | null;
+  costUsd?: string | null;
+  costUsdSnake?: string | null;
+  totalCostUsd?: string | null;
+  providerAccountingUnavailable?: boolean | null;
+  sourceResolvedWatchdogFold?: Record<string, unknown> | null;
+}): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  const summaryText = readNonEmptyString(input.summary);
+  if (summaryText) {
+    out.summary = summaryText;
+  } else {
+    const resultText = readNonEmptyString(input.result);
+    if (resultText) out.result = resultText;
+  }
+  const billingType = readNonEmptyString(input.billingType);
+  if (billingType) out.billingType = billingType;
+  const costUsdExact = readNonEmptyString(input.costUsdExact);
+  if (costUsdExact && /^\d+(?:\.\d+)?$/.test(costUsdExact) && Number.isFinite(Number(costUsdExact))) {
+    out.costUsdExact = costUsdExact;
+  }
+  for (const [key, value] of [
+    ["cacheAdjustedCostUsd", input.cacheAdjustedCostUsd],
+    ["costUsd", input.costUsd],
+    ["cost_usd", input.costUsdSnake],
+    ["total_cost_usd", input.totalCostUsd],
+  ] as const) {
+    const normalized = readNonEmptyString(value);
+    if (!normalized) continue;
+    const parsed = Number(normalized);
+    if (Number.isFinite(parsed) && parsed >= 0) out[key] = parsed;
+  }
+  if (input.providerAccountingUnavailable === true) {
+    out.providerAccounting = {
+      externallyBilled: true,
+      usage: null,
+      cost: null,
+    };
+  }
+  if (
+    input.sourceResolvedWatchdogFold &&
+    typeof input.sourceResolvedWatchdogFold === "object" &&
+    Object.keys(input.sourceResolvedWatchdogFold).length > 0
+  ) {
+    out.sourceResolvedWatchdogFold = input.sourceResolvedWatchdogFold;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 export function normalizeLedgerBillingType(value: unknown): BillingType {
@@ -1890,6 +2053,7 @@ export function createHeartbeatRunState(db: Db) {
         ? {
             ...heartbeatRunSummaryListColumns,
             ...heartbeatRunListContextColumns,
+            ...(safeForLegacyEncoding ? {} : heartbeatRunSummaryResultColumns),
             ...(safeForLegacyEncoding ? {} : heartbeatRunListRedactionColumn),
           }
         : safeForLegacyEncoding
@@ -2002,6 +2166,16 @@ export function createHeartbeatRunState(db: Db) {
           resultTotalCostUsd,
           resultCostUsd,
           resultCostUsdCamel,
+          summaryResultSummary,
+          summaryResultText,
+          summaryResultBillingType,
+          summaryResultCacheAdjustedCostUsd,
+          summaryResultCostUsdExact,
+          summaryResultCostUsd,
+          summaryResultCostUsdSnake,
+          summaryResultTotalCostUsd,
+          summaryProviderAccountingUnavailable,
+          summarySourceResolvedWatchdogFold,
           ...rest
         } = row as typeof row & {
           contextSecretRedactions?: unknown;
@@ -2012,6 +2186,16 @@ export function createHeartbeatRunState(db: Db) {
           resultTotalCostUsd?: string | null;
           resultCostUsd?: string | null;
           resultCostUsdCamel?: string | null;
+          summaryResultSummary?: string | null;
+          summaryResultText?: string | null;
+          summaryResultBillingType?: string | null;
+          summaryResultCacheAdjustedCostUsd?: string | null;
+          summaryResultCostUsdExact?: string | null;
+          summaryResultCostUsd?: string | null;
+          summaryResultCostUsdSnake?: string | null;
+          summaryResultTotalCostUsd?: string | null;
+          summaryProviderAccountingUnavailable?: boolean | null;
+          summarySourceResolvedWatchdogFold?: Record<string, unknown> | null;
         };
 
         const mapped = {
@@ -2029,9 +2213,21 @@ export function createHeartbeatRunState(db: Db) {
             wakeSource: contextWakeSource,
             wakeTriggerDetail: contextWakeTriggerDetail,
           }),
-          resultJson:
-            safeForLegacyEncoding || summary
-              ? null
+          resultJson: safeForLegacyEncoding
+            ? null
+            : summary
+              ? summarizeHeartbeatRunSummaryResultJson({
+                  summary: summaryResultSummary,
+                  result: summaryResultText,
+                  billingType: summaryResultBillingType,
+                  cacheAdjustedCostUsd: summaryResultCacheAdjustedCostUsd,
+                  costUsdExact: summaryResultCostUsdExact,
+                  costUsd: summaryResultCostUsd,
+                  costUsdSnake: summaryResultCostUsdSnake,
+                  totalCostUsd: summaryResultTotalCostUsd,
+                  providerAccountingUnavailable: summaryProviderAccountingUnavailable,
+                  sourceResolvedWatchdogFold: summarySourceResolvedWatchdogFold,
+                })
               : summarizeHeartbeatRunListResultJson({
                   summary: resultSummary,
                   result: resultResult,
