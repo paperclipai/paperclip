@@ -1,5 +1,6 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { PAPERCLIP_EXECUTION_PROMPT } from "../vendor/paperclip-runner/index.js";
 
 export const RECOMMENDED_MAX_PINNED_SKILLS = 10;
 export const AGENT_SKILL_LIMIT_EXCEEDED_CODE = "agent_skill_limit_exceeded" as const;
@@ -66,8 +67,9 @@ const IGNORED_INSTRUCTION_DIRECTORY_NAMES = new Set([
 ]);
 // Matches company-skills.ts local skill inventory exclusions.
 const IGNORED_SKILL_DIRECTORY_NAMES = new Set([".git", "node_modules"]);
-// Approximate fixed wrapper overhead in cursorCloudInlineInstructions().
-const CURSOR_CLOUD_INLINE_ENVELOPE_OVERHEAD_BYTES = 512;
+// Fixed wrapper + execution prompt overhead in cursorCloudInlineInstructions().
+const CURSOR_CLOUD_INLINE_ENVELOPE_OVERHEAD_BYTES =
+  512 + Buffer.byteLength(PAPERCLIP_EXECUTION_PROMPT, "utf8");
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
