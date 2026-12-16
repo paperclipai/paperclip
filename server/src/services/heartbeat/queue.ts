@@ -4506,7 +4506,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (
               scheduledRun.status !== "scheduled_retry" ||
               (scheduledRun.agentId === issue.assigneeAgentId &&
-                !issueCancelled)
+                !issueCancelled) ||
+              (!issueCancelled && issue.status !== "done" &&
+                await pendingInteractionWake(tx, { companyId: issue.companyId, issueId: issue.id,
+                  agentId: scheduledRun.agentId, context: scheduledRun.contextSnapshot }) === "verified")
             ) {
               return false;
             }

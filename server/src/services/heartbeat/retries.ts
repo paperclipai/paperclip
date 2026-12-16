@@ -1,4 +1,5 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { pendingInteractionWake } from "../pending-interaction-wake.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -1180,9 +1181,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ) {
           // The issue row is locked above. Recheck after the preflight gate so
           // cancellation or recovery cannot leave a successor without its lock.
-          const [lockedIssue] = await tx.select({ executionRunId: issues.executionRunId })
+          const [lockedIssue] = await tx.select({ executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId })
             .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)));
-          if (lockedIssue?.executionRunId !== run.id) {
+          const recipient = lockedIssue && lockedIssue.assigneeAgentId !== run.agentId &&
+            await pendingInteractionWake(tx, { companyId: run.companyId, issueId, agentId: run.agentId, context: contextSnapshot }) === "verified";
+          if (lockedIssue?.executionRunId !== run.id && !recipient) {
             return {
               outcome: "not_scheduled", issueId, errorCode: "issue_execution_lock_changed",
               reason: "Subscription retry suppressed because the task execution lock changed",

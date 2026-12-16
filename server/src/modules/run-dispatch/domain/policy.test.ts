@@ -291,9 +291,13 @@ describe("addressed pending interactions", () => {
 
   it("keeps a provider wait scoped to the current card and preserves pause and approval gates", () => {
     const retry = { ...baseGateFacts(), ...recipient, retryReasonKind: "ai_connection_wait" as const,
-      isNonAssigneeWorkspaceBusyRetry: true, enforceIssueExecutionLock: true,
+      isNonAssigneeWorkspaceBusyRetry: false, enforceIssueExecutionLock: true,
       dependenciesBlocked: { unresolvedBlockerIssueIds: ["blocker"], unresolvedBlockerCount: 1 } };
     expect(decideScheduledRetryGate(retry, NOW)).toEqual({ allowed: true });
+    expect(decideQueuedRunStaleness({ ...baseStalenessFacts(), ...recipient, retryReasonKind: "ai_connection_wait" }, NOW))
+      .toEqual({ stale: false });
+    expect(decideScheduledRetryGate({ ...retry, issueAssigneeAgentId: retry.runAgentId }, NOW))
+      .toMatchObject({ errorCode: "issue_execution_lock_changed" });
     expect(decideScheduledRetryGate({ ...retry, activePauseHold: { holdId: "hold", rootIssueId: "root" } }, NOW))
       .toMatchObject({ errorCode: "issue_paused" });
     expect(decideScheduledRetryGate({ ...retry, pendingResponse: "approval" }, NOW))

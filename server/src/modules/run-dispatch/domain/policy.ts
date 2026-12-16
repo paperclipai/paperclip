@@ -236,6 +236,13 @@ type ExecutionLockFacts = {
 
 type ExecutionLockOutcome = "ok" | "lock_changed";
 
+function requiresProviderWaitLock(facts: ScheduledRetryFacts | QueuedRunFacts): boolean {
+  // A pre-provider quota wait has no workspace-busy marker. A verified recipient
+  // never acquired the owner's lock, even on the first attempt.
+  return facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry &&
+    !(facts.pendingInteraction === "verified" && facts.issueAssigneeAgentId !== facts.runAgentId);
+}
+
 /** Decides whether the issue's execution lock still belongs to this run. */
 function decideExecutionLock(facts: ExecutionLockFacts): ExecutionLockOutcome {
   if (facts.requiresExecutionLock && facts.issueExecutionRunId !== facts.runId) {
@@ -427,8 +434,7 @@ export function decideScheduledRetryGate(
 
   const lockOutcome = decideExecutionLock({
     requiresExecutionLock:
-      (requiresInProgress ||
-        (facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry)) &&
+      (requiresInProgress || requiresProviderWaitLock(facts)) &&
       facts.enforceIssueExecutionLock,
     runId: facts.runId,
     issueExecutionRunId: facts.issueExecutionRunId,
@@ -685,8 +691,7 @@ export function decideQueuedRunStaleness(
 
   const lockOutcome = decideExecutionLock({
     // A server-recorded non-assignee wake never held the task execution lock.
-    requiresExecutionLock: requiresInProgress ||
-      (facts.retryReasonKind === "ai_connection_wait" && !facts.isNonAssigneeWorkspaceBusyRetry),
+    requiresExecutionLock: requiresInProgress || requiresProviderWaitLock(facts),
     runId: facts.runId,
     issueExecutionRunId: facts.issueExecutionRunId,
   });
