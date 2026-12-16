@@ -8,6 +8,7 @@ import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isolatedTaskSourceIdentity } from "./workspace-source-lock.js";
 import { managedClonePrefix, workspaceGitOptions } from "./git-workspace-paths.js";
 import { materializeFreshWorkspaceSeed } from "./fresh-workspace-seed.js";
+import { findNativeChatWorkspaceScope, nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.js";
 
 vi.mock("./fresh-workspace-continuation.js", () => ({}));
 vi.mock("./workspace-git-operation-scheduler.js", () => ({}));
@@ -87,6 +88,31 @@ describe("repository seed directories", () => {
     const root = await materializeIsolatedTaskDirectory(seed);
     Object.defineProperty(process, "platform", { ...platform, value: "linux" });
     expect(await materializeIsolatedTaskDirectory(seed)).toBe(root);
+  });
+
+  it("binds a native project chat to its exact compact seed before and after a platform change", async () => {
+    const root = await materializeIsolatedTaskDirectory({ ...identity, repositorySeed: true });
+    const cwd = path.join(root, "workspace");
+    const issue = { id: identity.issueId, originKind: "chat_channel", configuredProjectId: "project",
+      boundSourceIssueId: identity.issueId, boundCwd: cwd };
+    const query = { select: () => query, from: () => query, leftJoin: () => query, where: () => query, limit: async () => [issue] };
+    const db = query as unknown as Parameters<typeof findNativeChatWorkspaceScope>[0];
+    const input = { ...identity, instanceRoot: resolvePaperclipInstanceRoot(), adapterType: "paperclip_runner",
+      environmentDriver: "local", agentId: "agent" };
+    const fresh = (await findNativeChatWorkspaceScope(db, { ...input, freshAttemptId: identity.attemptId }))!;
+    expect(nativeChatWorkspaceCwd(fresh, null, false)).toBe(cwd);
+    expect(nativeChatWorkspaceCwd({ ...fresh, freshAttemptId: identity.issueId }, null, false)).toBeNull();
+    Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+    const scope = (await findNativeChatWorkspaceScope(db, input))!;
+    const workspace = { companyId: identity.companyId, projectId: "project", sourceIssueId: identity.issueId,
+      mode: "isolated_workspace", strategyType: "project_primary", status: "active", cwd, providerRef: cwd };
+    expect(nativeChatWorkspaceCwd(scope, workspace, true)).toBe(cwd);
+    expect((await findNativeChatWorkspaceScope(db, { ...input, freshAttemptId: identity.attemptId }))!.taskRoot).toBe(cwd);
+    for (const taskRoot of [root, path.join(cwd, "nested"), cwd.replace(identity.companyId, "other"),
+      cwd.replace(identity.issueId, "other"), cwd.replace(path.basename(root), "z".repeat(25)), cwd.replace(path.basename(root), "1")]) {
+      expect(nativeChatWorkspaceCwd({ ...scope, taskRoot }, { ...workspace, cwd: taskRoot, providerRef: taskRoot }, true)).toBeNull();
+    }
+    expect(nativeChatWorkspaceCwd({ ...scope, projectId: null }, null, false)).toBeNull();
   });
 
   it("enables long paths at Git startup and for later checkout commands only on Windows", () => {

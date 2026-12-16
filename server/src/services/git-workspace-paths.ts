@@ -20,9 +20,14 @@ async function exists(target: string) {
 
 /** Retain the company and issue keys used by source locks. Base 36 preserves
  * all 128 bits of the attempt UUID on case-insensitive file systems. */
-export async function compactSeedAttempt(root: string, company: string, issue: string, attempt: string) {
+export function compactSeedKey(attempt: string) {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(attempt)) return null;
-  const key = BigInt("0x" + attempt.replaceAll("-", "")).toString(36).padStart(25, "0");
+  return BigInt("0x" + attempt.replaceAll("-", "")).toString(36).padStart(25, "0");
+}
+
+export async function compactSeedAttempt(root: string, company: string, issue: string, attempt: string) {
+  const key = compactSeedKey(attempt);
+  if (!key) return null;
   const compact = path.join(root, COMPACT_SEED_DIRECTORY, company, issue, key);
   const standard = path.join(root, "isolated-workspace-attempts", company, issue, attempt);
   const [hasCompact, hasStandard] = await Promise.all([exists(compact), exists(standard)]);
