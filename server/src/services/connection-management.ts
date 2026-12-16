@@ -454,8 +454,6 @@ export function connectionManagementService(db: Db) {
       return describeRemaining(1);
     }
 
-    // All target IDs are already canonical lowercase UUIDs when `eligible` is
-    // true, so batch-verify company membership once inside an active check scope.
     const targets = [...new Set([...prepared.expandedTargets, ...candidates])];
     const companyTargets = authorizationCheckScopeActive() && targets.length
       ? new Set((await db.select({ id: agents.id }).from(agents)

@@ -394,7 +394,6 @@ describe("connection management with production default agents", () => {
       for (const table of ["agents", "company_memberships", "principal_permission_grants"]) {
         expect(statements.filter(entry => entry.sql.includes(`from "${table}"`)).length, table).toBeLessThan(15);
       }
-      // Revoking permissions must take effect on the next request (no cross-request caching).
       await server.db.delete(principalPermissionGrants).where(and(
         eq(principalPermissionGrants.companyId, f.companyId),
         eq(principalPermissionGrants.principalId, userId),
