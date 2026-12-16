@@ -19,6 +19,7 @@ const AUDIO_EXTENSIONS = new Set([".mp3", ".wav", ".ogg"]);
 const PDF_EXTENSIONS = new Set([".pdf"]);
 
 export type InstructionFileViewKind = "markdown" | "text" | "image" | "video" | "audio" | "pdf" | "binary";
+export type InstructionViewMode = "raw" | "edit" | "source";
 
 function fileExtension(pathValue: string): string {
   const filename = pathValue.split("/").at(-1) ?? pathValue;
@@ -68,7 +69,7 @@ function isInteractiveClickTarget(target: EventTarget | null, container: EventTa
 export interface AgentInstructionFileViewProps {
   filePath: string;
   kind: InstructionFileViewKind;
-  mode: "raw" | "edit";
+  mode: InstructionViewMode;
   value: string;
   size?: number;
   rawUrl: string;
@@ -260,7 +261,7 @@ export function AgentInstructionFileView({
     );
   }
 
-  if (kind === "markdown") {
+  if (kind === "markdown" && mode !== "source") {
     if (mode === "edit") {
       return (
         <div
@@ -325,8 +326,7 @@ export function AgentInstructionFileView({
     );
   }
 
-  // Plain text files (non-.md text/code/config files, plus .svg when explicitly edited)
-  if (mode === "edit") {
+  if (mode !== "raw") {
     return (
       <textarea
         aria-label="Instruction file editor"

@@ -269,4 +269,70 @@ const support = await getEmbeddedPostgresTestSupport();
       f.write(f.checkpoint(new Map([["cmd:snap3", "{}"]]), false)),
     ).rejects.toThrow("native_runner_checkpoint_owner_lost");
   });
+
+  it("saves a fresh active-owner reset with predecessor in 4 statements and fails closed on missing predecessor or retired header", async () => {
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const predecessorRunId = randomUUID();
+    const sessionId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: predecessorRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "succeeded",
+      runtimeMode: "native",
+      nativeIssueId: f.issueId,
+      nativeSessionId: sessionId,
+      issueId: f.issueId,
+    });
+    const withPredecessor = (changed: Map<string, string>, pred: { runId: string; normalizedSessionId: string }) => ({
+      ...f.checkpoint(changed, true),
+      predecessor: pred,
+    });
+
+    const wakes = recoveryWakes();
+    const wakesBefore = wakes.events.length;
+    let statements: string[];
+    try {
+      statements = await sentStatements(() =>
+        f.write(withPredecessor(
+          new Map([["header", "{\"v\":1}"], ["cursor", "{\"ackedSourceSeq\":0}"]]),
+          { runId: predecessorRunId, normalizedSessionId: sessionId },
+        )),
+      );
+    } finally { wakes.unsubscribe(); }
+    expect(statements).toHaveLength(4);
+    expect(statements[0]).toMatch(/^begin/i);
+    expect(statements[1]).toMatch(/pg_current_xact_id\(\)/);
+    expect(statements[2]).toMatch(/^insert into "native_runner_checkpoints"/i);
+    expect(statements[3]).toMatch(/^commit/i);
+    expect(wakes.events.slice(wakesBefore)).toEqual(["intent", "settled"]);
+    expect(await parts(f.runId)).toEqual(["cursor", "header"]);
+
+    const missingPredFixture = await fixture(new Date(Date.now() + 3_600_000));
+    await expect(
+      missingPredFixture.write({
+        ...missingPredFixture.checkpoint(new Map([["header", "{}"]]), true),
+        predecessor: { runId: randomUUID(), normalizedSessionId: sessionId },
+      }),
+    ).rejects.toThrow("native_runner_checkpoint_binding_mismatch");
+    expect(await parts(missingPredFixture.runId)).toEqual([]);
+
+    const retiredFixture = await fixture(new Date(Date.now() + 3_600_000));
+    const retirement = nativeCheckpointRetirement({
+      companyId: retiredFixture.companyId,
+      agentId: retiredFixture.agentId,
+      sessionId,
+      runIds: [retiredFixture.runId],
+    });
+    await db.insert(nativeRunnerCheckpoints).values({
+      companyId: retiredFixture.companyId,
+      issueId: retiredFixture.issueId,
+      runId: retiredFixture.runId,
+      part: "header",
+      material: retirement,
+    });
+    await expect(
+      retiredFixture.write(retiredFixture.checkpoint(new Map([["header", "{\"v\":2}"]]), true)),
+    ).rejects.toThrow("native_runner_checkpoint_retired");
+  });
 });

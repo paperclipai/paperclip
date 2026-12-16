@@ -250,10 +250,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
       const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
         && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
       if (!activeOwner) leaseExpiredOrSettled = true;
+      let notifiedRecovery = false;
+      const notifyRecoveryOnce = async () => {
+        if (notifiedRecovery) return;
+        notifiedRecovery = true;
+        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+      };
       const canUsePostLockFastSave = changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
         && !checkpoint.predecessor && owner.runId === owner.authorityRunId;
       if (canUsePostLockFastSave && activeOwner) {
-        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+        await notifyRecoveryOnce();
         const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
         const written = await tx.execute<{ written: number }>(sql`
           insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
@@ -271,8 +277,33 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         if (header && readNativeCheckpointRetirement(header.material, owner)) throw new Error("native_runner_checkpoint_retired");
         throw new Error("native_runner_checkpoint_retired");
       }
+      if (activeOwner && checkpoint.reset && changed.length > 0 && owner.runId === owner.authorityRunId) {
+        await notifyRecoveryOnce();
+        const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
+        const predecessorGuard = checkpoint.predecessor
+          ? sql`and exists (
+              select 1 from heartbeat_runs prior
+              where prior.id = ${checkpoint.predecessor.runId}::uuid
+                and prior.company_id = ${owner.companyId}::uuid
+                and prior.native_issue_id = ${owner.issueId}::uuid
+                and prior.native_session_id = ${checkpoint.predecessor.normalizedSessionId}::uuid
+            )`
+          : sql``;
+        const written = await tx.execute<{ written: number }>(sql`
+          insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
+          select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
+            part.value ->> 'part', part.value -> 'material'
+          from jsonb_array_elements(${payload}::jsonb) as part(value)
+          where not exists (
+            select 1 from "native_runner_checkpoints" existing
+            where existing.company_id = ${owner.companyId}::uuid and existing.run_id = ${owner.runId}::uuid
+          )
+          ${predecessorGuard}
+          returning 1 as written`);
+        if (written.length === changed.length) return;
+      }
       if (canUsePostLockFastSave && !activeOwner && !hasNewWork && locked.resultId !== null) {
-        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+        await notifyRecoveryOnce();
         const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
         const [saved] = await tx.execute<{ admitted: number; written: number }>(sql`
           with admitted as (
@@ -330,7 +361,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
           eq(heartbeatRuns.nativeSessionId, checkpoint.predecessor.normalizedSessionId)));
         if (!prior) throw new Error("native_runner_checkpoint_binding_mismatch");
       }
-      await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
+      await notifyRecoveryOnce();
       if (checkpoint.reset) await tx.delete(nativeRunnerCheckpoints).where(and(
         eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId)));
       else if (checkpoint.removedRecords.length) await tx.delete(nativeRunnerCheckpoints).where(and(

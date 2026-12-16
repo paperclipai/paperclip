@@ -864,6 +864,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         ...warmCacheKey,
         selectedEnvironmentId,
         wakeCommentIds,
+        prior: beforeFp?.ok ? { fingerprint: beforeFp.fingerprint, watermarks: beforeFp.watermarks } : undefined,
       })
     : Promise.resolve(null);
   afterFpPromise.catch(() => null);
@@ -961,7 +962,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         shadowedSkills: resolvedShadowedSkills,
         identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
-      });
+      }, fp.watermarks);
       nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
         runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
         startedAtMs: storeStartedAtMs, endedAtMs: Date.now(),
