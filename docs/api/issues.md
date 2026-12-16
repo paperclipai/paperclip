@@ -455,6 +455,8 @@ The server snapshots immutable canonical `requestedResolverPolicy` and `effectiv
 
 `addresseeAgentId` optionally targets a same-company agent. The addressee is woken with `interaction_pending`, and only that agent or a user may resolve the card; the creator cannot address itself, tool-action confirmations with an addressee return `400`, and all low-trust, issue-access, and governance restrictions remain. Addressed pending cards are excluded from the company attention feed but remain available in the issue thread.
 
+The recipient can answer a pending card while another agent owns the task, including during review or a dependency wait. This wake leaves the task assignment, checkout, review and dependencies in place. Paperclip checks the card and its audience again before starting a queued attempt or retry. A resolved, dismissed or expired card cannot start another answer attempt.
+
 For `request_confirmation`, `continuationPolicy: "wake_assignee"` wakes the assignee only after acceptance. Rejection records the reason and leaves follow-up to a normal comment unless the user chooses to add one.
 
 ### Resolve Interaction

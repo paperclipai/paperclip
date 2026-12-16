@@ -49,6 +49,7 @@ export type ReviewParticipantFacts = {
 };
 
 export type ScheduledRetryGateErrorCode =
+  | "interaction_not_actionable"
   | "agent_not_invokable"
   | "heartbeat_wake_on_demand_disabled"
   | "budget_blocked"
@@ -76,6 +77,7 @@ export type GateDecision =
     };
 
 export type ScheduledRetryFacts = {
+  pendingInteraction?: "verified" | "stale" | null;
   runId: string;
   runAgentId: string;
   issueId: string | null;
@@ -109,6 +111,7 @@ export type ScheduledRetryFacts = {
 };
 
 export type QueuedRunStalenessErrorCode =
+  | "interaction_not_actionable"
   | "issue_waiting_for_response"
   | "execution_reconciliation_required"
   | "issue_dependencies_blocked"
@@ -132,6 +135,7 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  pendingInteraction?: "verified" | "stale" | null;
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
@@ -322,6 +326,11 @@ export function decideScheduledRetryGate(
     };
   }
 
+  if (facts.pendingInteraction === "stale") {
+    return { allowed: false, errorCode: "interaction_not_actionable", issueId: facts.issueId,
+      reason: "The agent can no longer answer this pending interaction", details: { issueId: facts.issueId } };
+  }
+
   if (facts.retryReasonKind === "disposition_repair" && facts.dispositionRepair) {
     const repair = facts.dispositionRepair;
     const superseded =
@@ -351,6 +360,7 @@ export function decideScheduledRetryGate(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
+    isInteractionWake: facts.pendingInteraction === "verified",
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.hasParticipant &&
@@ -441,6 +451,7 @@ export function decideScheduledRetryGate(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
+    bypass: facts.pendingInteraction === "verified",
   });
   if (participantOutcome === "participant_changed") {
     return {
@@ -472,7 +483,7 @@ export function decideScheduledRetryGate(
     };
   }
 
-  if (facts.dependenciesBlocked) {
+  if (facts.dependenciesBlocked && facts.pendingInteraction !== "verified") {
     return {
       allowed: false,
       reason: "Scheduled retry suppressed because issue dependencies are still blocked",
@@ -515,6 +526,12 @@ export function decideQueuedRunStaleness(
       reason: "Cancelled because the target issue no longer exists",
       details: { issueId: facts.issueId },
     };
+  }
+
+  // A stale card cannot fall through as an assignment, review or resource-wait retry.
+  if (facts.pendingInteraction === "stale") {
+    return { stale: true, errorCode: "interaction_not_actionable",
+      reason: "The agent can no longer answer this pending interaction", details: { issueId: facts.issueId } };
   }
 
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
@@ -585,7 +602,7 @@ export function decideQueuedRunStaleness(
     runAgentId: facts.runAgentId,
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
-    isInteractionWake: facts.isInteractionWake,
+    isInteractionWake: facts.isInteractionWake || facts.pendingInteraction === "verified",
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.participantIsAgent &&
@@ -640,10 +657,10 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
+    terminalBypass: !facts.pendingInteraction && (facts.resumeIntent || facts.wakeCommentIdPresent || (
       facts.isCompletedOnboardingHandoffWake === true &&
       facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
-    ),
+    )),
   });
   if (statusOutcome === "terminal") {
     return {
@@ -690,7 +707,7 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    bypass: facts.wakeCommentIdPresent || facts.pendingInteraction === "verified",
   });
   if (participantOutcome === "participant_changed") {
     return {

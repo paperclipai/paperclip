@@ -25,6 +25,7 @@ import {
   issueRelations,
   issueRecoveryActions,
   issueTreeHolds,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   projects,
@@ -181,6 +182,73 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
     });
     return runId;
   }
+
+  describe("pending interaction dispatch", () => {
+    async function addressedQuestion() {
+      const { companyId, agentId: owner } = await seedCompanyAndAgent();
+      const recipient = randomUUID();
+      const issueId = randomUUID();
+      await seedAgent({ id: recipient, companyId, name: "Recipient" });
+      await seedIssue({ companyId, issueId, status: "in_review", assigneeAgentId: owner });
+      const interactionId = randomUUID();
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId, companyId, issueId, kind: "ask_user_questions", status: "pending",
+        createdByAgentId: owner, addresseeAgentId: recipient, continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "q", prompt: "Which label?", selectionMode: "single",
+          options: [{ id: "a", label: "Blue" }] }] },
+      });
+      const contextSnapshot = { issueId, interactionId, interactionKind: "ask_user_questions",
+        source: "issue.interaction.created", wakeReason: "interaction_pending" };
+      return { companyId, owner, recipient, issueId, interactionId, contextSnapshot };
+    }
+
+    it("rechecks the recipient after a provider change and before a queued retry starts", async () => {
+      const f = await addressedQuestion();
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const runId = await seedRun({ companyId: f.companyId, agentId: f.recipient,
+        contextSnapshot: { ...f.contextSnapshot, aiConnectionBusyDeferredWhileAssignee: false },
+        scheduledRetryReason: "ai_connection_busy" });
+      const key = { companyId: f.companyId, runId, now: new Date() };
+      await db.update(heartbeatRuns).set({ resultJson: { conversationContinuation: "continue_conversation_v1" } })
+        .where(eq(heartbeatRuns.id, runId));
+      await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, f.recipient));
+      expect(await adapter.evaluateScheduledRetryGate({ ...key, retryReasonOverride: "ai_connection_busy" }))
+        .toMatchObject({ allowed: true });
+      expect(await adapter.cancelStaleQueuedRun({ ...key, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
+      await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+        .where(eq(issueThreadInteractions.id, f.interactionId));
+      expect(await adapter.cancelStaleQueuedRun({ ...key, expectedStatus: "queued" }))
+        .toMatchObject({ outcome: "cancelled", errorCode: "interaction_not_actionable" });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(issue).toMatchObject({ assigneeAgentId: f.owner, status: "in_review", executionRunId: null, checkoutRunId: null });
+    });
+
+    it.each(["recipient", "company", "issue", "kind", "id", "source", "policy", "dismissed", "expired"])(
+      "refuses an invalid pending card (%s) even when a retry flag is set", async (change) => {
+        const f = await addressedQuestion();
+        const context = { ...f.contextSnapshot, interactionId: String(f.interactionId), aiConnectionBusyDeferredWhileAssignee: false };
+        if (change === "id") context.interactionId = "not-a-uuid";
+        if (change === "kind") context.interactionKind = "request_confirmation";
+        if (change === "source") context.source = "issue.comment.created";
+        if (change === "issue") {
+          context.issueId = randomUUID();
+          await seedIssue({ companyId: f.companyId, issueId: context.issueId, assigneeAgentId: f.owner, status: "in_progress" });
+        }
+        if (change === "company" || change === "recipient" || change === "policy" || change === "dismissed" || change === "expired") {
+          await db.update(issueThreadInteractions).set(
+            change === "company" ? { companyId: (await seedCompanyAndAgent()).companyId } :
+            change === "recipient" ? { addresseeAgentId: f.owner } :
+            change === "policy" ? { effectiveResolverPolicy: "human_only" } :
+            change === "dismissed" ? { dismissedAt: new Date() } : { status: "expired" },
+          ).where(eq(issueThreadInteractions.id, f.interactionId));
+        }
+        const runId = await seedRun({ companyId: f.companyId, agentId: f.recipient, contextSnapshot: context,
+          scheduledRetryReason: "ai_connection_busy" });
+        expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+          companyId: f.companyId, runId, now: new Date(), expectedStatus: "queued",
+        })).toMatchObject({ outcome: "cancelled", errorCode: "interaction_not_actionable" });
+      });
+  });
 
   async function seedCleanupRetry(status: "scheduled_retry" | "queued" = "scheduled_retry") {
     const { companyId, agentId } = await seedCompanyAndAgent();

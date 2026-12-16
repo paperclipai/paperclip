@@ -197,6 +197,50 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
   });
 
 
+  it("delivers an addressed question without starting blocked work or taking the owner's lock", async () => {
+    const companyId = randomUUID();
+    const owner = randomUUID();
+    const recipient = randomUUID();
+    const issueId = randomUUID();
+    const blockerId = randomUUID();
+    const interactionId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Questions", issuePrefix: "QST", defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user",
+      status: "active", membershipRole: "member" });
+    for (const id of [owner, recipient]) {
+      await db.insert(agents).values({ id, companyId, name: id, role: "engineer", status: "active",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true } }, permissions: {} });
+    }
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Not ready", status: "todo", responsibleUserId: "responsible-user" },
+      { id: issueId, companyId, title: "Waiting", status: "blocked", assigneeAgentId: owner, responsibleUserId: "responsible-user" },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId, companyId, issueId, kind: "ask_user_questions", status: "pending",
+      createdByAgentId: owner, addresseeAgentId: recipient, continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which label?", selectionMode: "single",
+        options: [{ id: "blue", label: "Blue" }] }] },
+    });
+    const card = { issueId, interactionId, interactionKind: "ask_user_questions" };
+    const wake = await heartbeat.wakeup(recipient, {
+      source: "automation", triggerDetail: "system", reason: "interaction_pending",
+      requestedByActorType: "agent", requestedByActorId: owner,
+      payload: { ...card, mutation: "interaction" },
+      contextSnapshot: { ...card, taskId: issueId, wakeReason: "interaction_pending", source: "issue.interaction.created" },
+    });
+    expect(wake).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+    expect(run).toMatchObject({ status: "succeeded", agentId: recipient, contextSnapshot: {
+      interactionId, dependencyBlockedInteraction: true, unresolvedBlockerIssueIds: [blockerId],
+    } });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task).toMatchObject({ status: "blocked", assigneeAgentId: owner, executionRunId: null, checkoutRunId: null });
+  });
+
   it("keeps blocked descendants idle until their blockers resolve", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
