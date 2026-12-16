@@ -512,7 +512,7 @@ describe("sandbox adapter execution targets", () => {
       command: "sh",
       args: expect.arrayContaining(["paperclip-agent-env", "agent-cli", "--json"]),
       cwd: "/workspace",
-      env: { TOKEN: "token" },
+      env: { TOKEN: "token", BASH_ENV: "", ENV: "" },
       stdin: "prompt",
       timeoutMs: 5000,
     }));
@@ -2304,6 +2304,8 @@ describe("sandbox adapter execution targets", () => {
     expect(runner.execute).toHaveBeenCalledWith(expect.objectContaining({
       env: {
         SAFE_VALUE: "visible",
+        BASH_ENV: "",
+        ENV: "",
       },
     }));
   });
@@ -2347,6 +2349,8 @@ describe("sandbox adapter execution targets", () => {
         PATH: "/custom/remote/bin:/usr/bin",
         HOME: "/home/sandbox",
         SAFE_VALUE: "visible",
+        BASH_ENV: "",
+        ENV: "",
       },
     }));
   });

@@ -412,7 +412,7 @@ describe("ensureAdapterExecutionTargetRuntimeCommandInstalled", () => {
         "npm install -g @google/gemini-cli",
       ]),
       cwd: "/remote/workspace",
-      env: { PATH: "/usr/bin" },
+      env: { PATH: "/usr/bin", BASH_ENV: "", ENV: "" },
       timeoutMs: 30_000,
     }));
   });
