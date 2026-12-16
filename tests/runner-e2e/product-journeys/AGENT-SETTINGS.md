@@ -14,10 +14,10 @@ does not edit the shared source agent, provider, model, accounts, or feature fla
 
 1. Read the original managed instruction entry, exact bytes, content hash, and
    content revision token. Require an empty work-run history.
-   Empty or whitespace-only files use the ordinary editor value because the
-   read-only page shows an empty-state message. Preserve those exact bytes too.
-2. Open Instructions, select **Edit** for the entry, change the **Instruction
-   file editor**, and use **Save changes**. The new procedure contains a fresh
+2. Open Instructions and use **Edit Markdown source** for Markdown entries.
+   Use **Edit** for plain text entries and older boards that show raw source.
+   Change the **Instruction file editor** and use **Save changes**.
+   The new procedure contains a fresh
    synthetic reference that does not occur in the task request.
    Select the configured entry through the file tree on every open or reload,
    expanding its parent folders. An existing `AGENTS.md` must not divert the edit
@@ -25,7 +25,10 @@ does not edit the shared source agent, provider, model, accounts, or feature fla
    Confirm persisted bytes and the new save audit before navigating away. The
    same confirmation applies when restoring the original instructions.
 3. Reload Instructions. Wait for the document and the instruction controls.
-   Require the exact saved bytes in both the browser and the normal read API. Verify a new `agent.files_updated` audit event with the
+   Require the exact saved bytes in both the browser and the normal read API.
+   Read Markdown from the source editor because the preview renders formatting.
+   Empty and whitespace-only files also use the editor for exact readback.
+   Verify a new `agent.files_updated` audit event with the
    signed-in user, exact owned agent, entry path, and content hash.
    Activity reads use both entity filters before the API limit. Unrelated company
    history cannot consume that page. A full owned page or foreign entity fails
