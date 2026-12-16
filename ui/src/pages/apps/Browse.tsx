@@ -271,7 +271,7 @@ function chatConnectHref(
 
 function connectHrefFor(entry: AppGalleryDisplayEntry): string | null {
   const slug = appDefinitionSlug(entry);
-  if (entry.aiConnectionRouter) return appSourceConnectHref(slug);
+  if (entry.aiConnectionRouter || entry.aiProvider) return appSourceConnectHref(slug);
   const definition = getAppStoreDefinition(slug);
   return appSupportsToolCatalogSetup(definition)
     ? appSourceConnectHref(slug)
@@ -417,7 +417,10 @@ function connectorAction(
     if (row.entry && applicationId) {
       return {
         label: "Add account",
-        href: additionalConnectionHref(row.entry, applicationId),
+        href: row.entry.availability?.available === false ? null : additionalConnectionHref(row.entry, applicationId),
+        ...(row.entry.availability?.available === false && row.entry.availability.reason
+          ? { title: row.entry.availability.reason }
+          : {}),
       };
     }
     return {

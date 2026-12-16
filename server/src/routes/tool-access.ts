@@ -6,6 +6,8 @@ import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } fro
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
+import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
@@ -354,12 +356,14 @@ export function toolAccessRoutes(
     vercelConnectClient?: VercelConnectClient | null;
     paperclipCloudConnector?: PaperclipCloudConnector | null;
     connectionIntentHeartbeat?: Pick<Heartbeat, "wakeup">;
+    pluginWorkerManager?: PluginWorkerManager;
   } = {},
 ) {
   const router = Router();
   const svc = toolAccessService(db, options);
   const policySvc = toolAccessPolicyService(db);
   const connectionIntents = connectionIntentService(db);
+  const aiProviderPlugins = aiProviderPluginService(db, options.pluginWorkerManager);
 
   async function isConnectionIntent(interactionId: string | null | undefined) {
     if (!interactionId) return false;
@@ -1024,6 +1028,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       pluginCatalog,
       capabilities,
       aiRouterCatalog,
+      aiProviderCatalog,
     ] = await Promise.all([
       options.paperclipCloudConnector === undefined
         ? paperclipCloudConnectorCapabilitiesFromEnv()
@@ -1035,6 +1040,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       loadPluginAppCatalog(db),
       describeConnectionCreateCapabilities(req, companyId),
       aiConnectionRouterService(db).catalog(),
+      aiProviderPlugins.catalog(),
     ]);
     const vercelConnect = vercelConnectIntegrationStatus();
     const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
@@ -1065,7 +1071,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
       ), ...pluginCatalog.definitions.map((app) =>
         omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
-      ), ...aiRouterCatalog.map(omitGalleryServerOnlyFields)],
+      ), ...aiRouterCatalog.map(omitGalleryServerOnlyFields), ...aiProviderCatalog.map(omitGalleryServerOnlyFields)],
     });
   });
 
@@ -2408,6 +2414,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     );
     if (!canRevokeOwnGrant) await assertToolConnectionConfigureAccess(req, connection);
     const grant = await svc.revokeConnectionGrant(connection.id, req.params.grantId as string, connectionRequestActor(req));
+    await aiProviderPlugins.revokeForConnection(connection.companyId, connection.id, { grantId: grant.id });
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
@@ -2560,6 +2567,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
         await assertAgentConnectionInstallAccess(db, req.actor, connection.companyId, changedAgentIds);
       }
       const snapshot = await svc.putConnectionInstalls(connection.id, req.body, connectionRequestActor(req));
+      const hadCompanyInstall = existingInstalls.some((install) => install.targetType === "company");
+      const hasCompanyInstall = requestedInstalls.some((install) => install.targetType === "company");
+      if (hadCompanyInstall && !hasCompanyInstall) {
+        await aiProviderPlugins.revokeForConnection(connection.companyId, connection.id);
+      } else {
+        const removedAgents = existingInstalls
+          .filter((install) => install.targetType === "agent" && !requestedKeys.has(`agent:${install.targetId}`))
+          .map((install) => install.targetId);
+        for (const removedAgentId of removedAgents) {
+          await aiProviderPlugins.revokeForConnection(connection.companyId, connection.id, { agentId: removedAgentId });
+        }
+      }
       await logActivity(db, {
         companyId: connection.companyId,
         ...connectionRequestActor(req),
@@ -2798,6 +2817,11 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await assertToolConnectionConfigureAccess(req, existing);
     if (aiConnectionRouterPluginKey(existing)) throw badRequest("Update this connection pool through its pool settings.");
     const connection = await svc.updateConnection(existing.id, req.body, connectionRequestContext(req));
+    const wasUsable = existing.enabled && existing.status === "active";
+    const nowUsable = connection.enabled && connection.status === "active";
+    if (wasUsable && !nowUsable) {
+      await aiProviderPlugins.revokeForConnection(connection.companyId, connection.id);
+    }
     const lifecycleChanges = classifyConnectionUpdate(
       { enabled: existing.enabled, config: existing.config },
       { enabled: connection.enabled, config: connection.config },
@@ -2846,11 +2870,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const applicationBefore = await svc.getApplication(existing.applicationId);
     const deleteStoredContent = req.query.deleteStoredContent === "true";
     if (deleteStoredContent) assertBoard(req);
+    const pluginKeyBeforeArchive = await aiProviderPlugins.readConnectionPluginKey(existing.companyId, existing.id);
     const { connection, removal } = await svc.archiveConnection(
       existing.id,
       existing.companyId,
       connectionRequestActor(req),
     );
+    if (pluginKeyBeforeArchive) {
+      await aiProviderPlugins.revoke(pluginKeyBeforeArchive, {
+        companyId: existing.companyId,
+        connectionId: existing.id,
+      });
+    }
     const applicationAfter = await svc.getApplication(existing.applicationId);
     // The receipt is counts and outcomes only. Removal is a revocation boundary
     // (PAP-17119) and operators need to see what it tore down, but this row is
