@@ -2342,13 +2342,13 @@ describe("company skill mutation permissions", () => {
       const app = await createApp(boardActor());
 
       mockCompanySkillService.starSkill.mockResolvedValueOnce({ starred: true, starCount: 1 });
-      mockCompanySkillService.getById.mockResolvedValueOnce({
+      mockCompanySkillService.getById.mockResolvedValue({
         id: "skill-1",
         key: "paperclipai/bundled/docs/doc-maintenance",
         sourceType: "catalog",
         metadata: { catalogId: "paperclipai:bundled:docs:doc-maintenance" },
       });
-      mockCatalogService.resolveCatalogSkillReference.mockReturnValueOnce({
+      mockCatalogService.resolveCatalogSkillReference.mockReturnValue({
         skill: { slug: "doc-maintenance" },
         ambiguous: false,
       });
@@ -2369,11 +2369,15 @@ describe("company skill mutation permissions", () => {
         originHash: "h1",
         scanVersion: 1,
       });
-      mockCompanySkillService.getById.mockResolvedValueOnce({
+      mockCompanySkillService.getById.mockResolvedValue({
         id: "skill-2",
         key: "acme/private-playbook",
         sourceType: "managed",
         metadata: {},
+      });
+      mockCatalogService.resolveCatalogSkillReference.mockReturnValue({
+        skill: null,
+        ambiguous: false,
       });
       const auditRes = await request(app).post("/api/companies/company-1/skills/skill-2/audit");
       expect(auditRes.status).toBe(200);
