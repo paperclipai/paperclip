@@ -14,7 +14,7 @@ import {
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
-  adapterExecutionTargetCommandEnv,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
@@ -171,7 +171,7 @@ export async function testEnvironment(
     if (typeof value === "string") env[key] = value;
   }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
-  const commandEnv = adapterExecutionTargetCommandEnv(target, env, runtimeEnv);
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
@@ -182,7 +182,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, commandEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "kimi_command_resolvable",
       level: "info",

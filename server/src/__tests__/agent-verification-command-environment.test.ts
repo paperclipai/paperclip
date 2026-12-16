@@ -40,7 +40,9 @@ describePostgres("verification on a remote target uses only the agent's own envi
   });
   afterEach(async () => {
     vi.restoreAllMocks();
+    const unexpected = await fixture.unexpectedPrograms();
     await fixture.cleanup();
+    expect(unexpected, "A command used a program that has no stand-in").toEqual([]);
   });
 
   async function createAgent(adapterType: string, provider: Record<string, unknown>, managed: boolean) {

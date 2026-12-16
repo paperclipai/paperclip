@@ -1,6 +1,6 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { assertHostProcessAllowed } from "./host-process-policy.js";
-import { ownRemoteCommandEnvironment } from "./remote-command-environment.js";
+import { ownRemoteCommandEnvironment, remoteSetupEnvironment } from "./remote-command-environment.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -747,12 +747,12 @@ function adapterExecutionTargetTimeoutMs(
   return target.transport === "sandbox" ? target.timeoutMs : undefined;
 }
 
-export function adapterExecutionTargetCommandEnv<Own extends NodeJS.ProcessEnv, Local extends NodeJS.ProcessEnv>(
+export async function adapterExecutionTargetSetupEnv<Local extends NodeJS.ProcessEnv>(
   target: AdapterExecutionTarget | null | undefined,
-  ownEnv: Own,
+  ownEnv: Record<string, string>,
   localEnv: Local,
-): Own | Local {
-  return target?.kind === "remote" ? ownEnv : localEnv;
+): Promise<Record<string, string> | Local> {
+  return target?.kind === "remote" ? await remoteSetupEnvironment(ownEnv) : localEnv;
 }
 
 export async function ensureAdapterExecutionTargetCommandResolvable(

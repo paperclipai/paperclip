@@ -19,7 +19,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
-  adapterExecutionTargetCommandEnv,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -333,19 +333,19 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
-  const commandEnv = adapterExecutionTargetCommandEnv(executionTarget, env, runtimeEnv);
+  const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: runtimeCommandSpec?.installCommand,
     detectCommand: runtimeCommandSpec?.detectCommand,
     cwd,
-    env: commandEnv,
+    env: setupEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });

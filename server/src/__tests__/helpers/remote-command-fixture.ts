@@ -1,5 +1,7 @@
 import { markServerEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
+import { defaultPathForPlatform } from "@paperclipai/adapter-utils/server-utils";
 import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +12,17 @@ const CLI_NAMES = [
   "claude", "claude-agent-acp", "codex", "codex-acp", "agent", "cursor-agent",
   "gemini", "grok", "kimi", "opencode", "pi",
 ];
+
+const SYSTEM_TOOLS = [
+  "awk", "basename", "cat", "chmod", "cksum", "cmp", "cp", "cut", "date", "dd", "diff", "dirname", "env", "expr", "false",
+  "find", "git", "grep", "gunzip", "gzip", "head", "install", "kill", "ln", "ls", "mkdir", "mkfifo", "mktemp", "mv", "nohup", "od", "perl", "ps",
+  "readlink", "realpath", "rm", "rmdir", "sed", "seq", "setsid", "sha256sum", "shasum", "sleep", "sort", "stat", "stty", "tail", "tar",
+  "tee", "test", "timeout", "touch", "tr", "true", "tty", "uname", "uniq", "wc", "xargs",
+];
+const SYSTEM_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const BLOCKED_TOOLS = ["bun", "bunx", "brew", "corepack", "npx", "pip", "pip3", "pnpm", "ssh", "uv", "wget", "yarn"];
+
+const MISSING_PROGRAM = /(command not found|: not found)$/m;
 
 const STUB_AGENT = `
 import fs from "node:fs";
@@ -25,6 +38,8 @@ const files = [["XDG_CONFIG_HOME", "opencode/opencode.json"], ["PI_CODING_AGENT_
 fs.appendFileSync(STUB_RECORD, JSON.stringify({ source: version ? "version" : acp ? "acp" : "cli", name, args, env: process.env, files }) + "\\n");
 if (version) {
   console.log(name === "codex" ? "codex-cli 0.177.4" : "99.0.0");
+} else if (args.includes("--list-models")) {
+  console.log("provider  model\\nopenai  example");
 } else if (args[0] === "models") {
   console.log("openai/example");
 } else if (acp) {
@@ -82,14 +97,17 @@ export async function createRemoteCommandFixture() {
   const serverBin = await dir("server-bin");
   const serverHome = await dir("server-home");
   const sandboxBin = await dir("sandbox-bin");
+  const toolBin = await dir("tool-bin");
   const sandboxHome = await dir("sandbox-home");
   const store = await dir("store");
   const workspace = await dir("workspace");
   const remoteCwd = await dir("remote");
   const recordPath = path.join(root, "record.jsonl");
   const sshPath = path.join(root, "ssh.log");
+  const blockedPath = path.join(root, "blocked.log");
   await fs.writeFile(recordPath, "");
   await fs.writeFile(sshPath, "");
+  await fs.writeFile(blockedPath, "");
   await fs.writeFile(path.join(store, "package.json"), "{\"type\":\"module\"}");
   await fs.writeFile(path.join(sandboxBin, "package.json"), "{\"type\":\"module\"}");
   const stub = `#!${process.execPath}\n${STUB_AGENT.replace("STUB_RECORD", JSON.stringify(recordPath))}`;
@@ -105,17 +123,46 @@ export async function createRemoteCommandFixture() {
     `cp ${store}/* ${sandboxHome}/.local/bin/`,
     `echo '${install}'`,
   ].join("\n"));
+  for (const tool of SYSTEM_TOOLS) {
+    for (const directory of SYSTEM_DIRS) {
+      if (await fs.access(path.join(directory, tool)).then(() => true, () => false)) {
+        await fs.symlink(path.join(directory, tool), path.join(toolBin, tool));
+        break;
+      }
+    }
+  }
+  for (const tool of BLOCKED_TOOLS) await script(path.join(toolBin, tool), `echo ${tool} >> ${blockedPath}\nexit 97`);
+  await script(path.join(toolBin, "sudo"), `while [ "\${1#-}" != "$1" ]; do shift; done\nexec "$@"`);
+  await script(path.join(toolBin, "id"), `[ "$1" = "-u" ] && echo 1000 || exec /usr/bin/id "$@"`);
+  for (const shell of ["sh", "bash"]) {
+    await script(path.join(toolBin, shell), `[ "$1" = "-lc" ] && shift && set -- -c "$@"\nexec /bin/${shell} "$@"`);
+  }
   await fs.symlink(process.execPath, path.join(sandboxBin, "node"));
   await fs.symlink(process.execPath, path.join(serverBin, "node"));
-  const cleanEnv = { PATH: `${sandboxBin}:/usr/bin:/bin`, HOME: sandboxHome };
+  const cleanEnv = { PATH: `${sandboxBin}:${toolBin}`, HOME: sandboxHome };
+  await fs.writeFile(path.join(sandboxHome, ".profile"), `export PATH='${cleanEnv.PATH}'\n`);
+  const standardPath = defaultPathForPlatform();
+  const contained = (text: string) => text.split(standardPath).join(cleanEnv.PATH);
+  const contain = `/usr/bin/perl -pe 'BEGIN { $| = 1 } s#${standardPath}#${cleanEnv.PATH}#g'`;
+  await script(path.join(toolBin, "base64"), `case "$1" in -d|-D|--decode) /usr/bin/base64 "$@" | ${contain};; *) exec /usr/bin/base64 "$@";; esac`);
+  const containedPath = (value: string) => [
+    ...value.split(path.delimiter).filter((entry) => entry === root || entry.startsWith(`${root}/`)), sandboxBin, toolBin,
+  ].join(path.delimiter);
   await script(path.join(serverBin, "ssh"), [
     `for last in "$@"; do :; done`,
-    `tee -a ${sshPath} | env -i PATH='${cleanEnv.PATH}' HOME='${cleanEnv.HOME}' sh -c "$last"`,
+    `case " $* " in *" -N "*) exit 97;; esac`,
+    `last=$(printf '%s' "$last" | ${contain})`,
+    `case "$last" in *PATH=*/usr/local/bin*|*PATH=*/opt/homebrew/bin*) echo "ssh path" >> ${blockedPath}; exit 97;; esac`,
+    `${contain} | tee -a ${sshPath} | env -i PATH='${cleanEnv.PATH}' HOME='${cleanEnv.HOME}' sh -c "$last" 2> ${root}/ssh-error.$$`,
+    `status=$?`,
+    `cat ${root}/ssh-error.$$ >&2`,
+    `grep -E '${MISSING_PROGRAM.source}' ${root}/ssh-error.$$ >> ${blockedPath}`,
+    `exit $status`,
   ].join("\n"));
   for (const name of ["npm", "npx", "curl", ...CLI_NAMES]) await script(path.join(serverBin, name), "exit 97");
   for (const key of Object.keys(process.env)) delete process.env[key];
   Object.assign(process.env, {
-    PATH: `${serverBin}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: serverHome, PAPERCLIP_HOME: path.join(serverHome, "paperclip"),
+    PATH: `${serverBin}:${toolBin}`, HOME: serverHome, PAPERCLIP_HOME: path.join(serverHome, "paperclip"),
     TMPDIR: await dir("server-tmp"), GIT_CONFIG_NOSYSTEM: "1", NODE_ENV: "test", EXAMPLE_SERVER_ONLY: SERVER_VALUE,
   });
   markServerEnvironment();
@@ -127,8 +174,9 @@ export async function createRemoteCommandFixture() {
     }) => new Promise<unknown>((resolve) => {
       calls.push({ source: "sandbox call", text: JSON.stringify([input.env ?? {}, input.command, input.args ?? [], input.stdin ?? ""]) });
       const startedAt = new Date().toISOString();
-      const child = spawn(input.command, input.args ?? [], {
-        cwd: input.cwd ?? remoteCwd, env: { ...cleanEnv, ...input.env }, stdio: ["pipe", "pipe", "pipe"],
+      const env = { ...cleanEnv, ...input.env };
+      const child = spawn(contained(input.command), (input.args ?? []).map(contained), {
+        cwd: input.cwd ?? remoteCwd, env: { ...env, PATH: containedPath(env.PATH) }, stdio: ["pipe", "pipe", "pipe"],
       });
       let stdout = "";
       let stderr = "";
@@ -138,8 +186,12 @@ export async function createRemoteCommandFixture() {
       child.stderr.on("data", (data) => { stderr += data; void input.onLog?.("stderr", String(data)); });
       child.stdin.on("error", () => {});
       child.on("error", (error) => { clearTimeout(timer); resolve({ exitCode: 127, signal: null, timedOut: false, stdout, stderr: String(error), pid: null, startedAt }); });
-      child.on("close", (exitCode, signal) => { clearTimeout(timer); resolve({ exitCode, signal, timedOut, stdout, stderr, pid: null, startedAt }); });
-      child.stdin.end(input.stdin ?? "");
+      child.on("close", (exitCode, signal) => {
+        clearTimeout(timer);
+        for (const line of stderr.split("\n").filter((text) => MISSING_PROGRAM.test(text))) appendFileSync(blockedPath, `${line}\n`);
+        resolve({ exitCode, signal, timedOut, stdout, stderr, pid: null, startedAt });
+      });
+      child.stdin.end(contained(input.stdin ?? ""));
     }),
   };
   return {
@@ -159,6 +211,7 @@ export async function createRemoteCommandFixture() {
     preinstall: async () => {
       for (const name of [...CLI_NAMES]) await fs.copyFile(path.join(store, name), path.join(sandboxBin, name));
     },
+    unexpectedPrograms: async () => (await fs.readFile(blockedPath, "utf8")).split("\n").filter(Boolean),
     recorded: async (): Promise<RecordedCall[]> => {
       const decode = (text: string) => text.replace(/[A-Za-z0-9+/=]{80,}/g, (part) => `${part} ${Buffer.from(part, "base64").toString("utf8")}`);
       const stubs = (await fs.readFile(recordPath, "utf8")).split("\n").filter(Boolean)

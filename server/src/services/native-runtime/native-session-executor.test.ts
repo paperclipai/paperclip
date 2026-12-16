@@ -7184,16 +7184,26 @@ describe("native provider bootstrap environment", () => {
       GEMINI_API_KEY: "ambient-google", GOOGLE_API_KEY: "ambient-other-google", GEMINI_HOME: "/ambient-google-home",
       GOOGLE_APPLICATION_CREDENTIALS: "/ambient-google-credential.json", PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "ambient-google-subscription",
       PAPERCLIP_ACPX_CREDENTIAL_BINDING: "ambient-forged-binding" };
-    expect(resolveNativeProviderEnvironment(provider, undefined, host)).toEqual({ PATH: "/host/bin", HOME: "/host/home" });
+    expect(resolveNativeProviderEnvironment(provider, undefined, null, host)).toEqual({ PATH: "/host/bin", HOME: "/host/home" });
     const explicit = { COPILOT_GITHUB_TOKEN: "explicit-company-binding" };
-    expect(resolveNativeProviderEnvironment(provider, explicit, host)).toBe(explicit);
+    expect(resolveNativeProviderEnvironment(provider, explicit, null, host)).toBe(explicit);
   });
 
   it("preserves existing qualified and legacy missing-environment behavior", () => {
     const host = { OPENAI_API_KEY: "existing-host-key", OPENROUTER_API_KEY: "existing-opencode-key" };
     for (const provider of [{ kind: "codex" }, { kind: "opencode" }, { kind: "acpx", agent: "codex" }, { kind: "acpx", agent: "claude" }]) {
-      expect(resolveNativeProviderEnvironment(provider as NativeExecutionInput["provider"], undefined, host)).toBe(host);
+      expect(resolveNativeProviderEnvironment(provider as NativeExecutionInput["provider"], undefined, null, host)).toBe(host);
     }
+  });
+
+  it.each([
+    { kind: "codex" }, { kind: "opencode" }, { kind: "cursor_cloud" },
+    ...["codex", "claude", "pi", "cursor", "copilot", "kimi", "antigravity", "grok"].map(agent => ({ kind: "acpx", agent })),
+  ])("gives a remote $kind $agent session without an environment an empty one", provider => {
+    const host = { PATH: "/host/bin", HOME: "/host/home", CODEX_HOME: "/host/codex", EXAMPLE: "host" };
+    const explicit = { EXAMPLE: "run" };
+    expect(resolveNativeProviderEnvironment(provider as NativeExecutionInput["provider"], undefined, { kind: "remote" }, host)).toEqual({});
+    expect(resolveNativeProviderEnvironment(provider as NativeExecutionInput["provider"], explicit, { kind: "remote" }, host)).toBe(explicit);
   });
 
   it("inherits the host executable and credential-home context", () => {
@@ -19323,7 +19333,7 @@ describe("runnerd provider runtime wiring", () => {
     } });
     expect(JSON.stringify(config)).not.toContain("selected-company-cursor-key");
     expect((await cloudRelayProbe(current, projected)).status).toBe(401);
-    expect(resolveNativeProviderEnvironment(current.provider, undefined, { CURSOR_API_KEY: "ambient-key" })).toEqual({});
+    expect(resolveNativeProviderEnvironment(current.provider, undefined, null, { CURSOR_API_KEY: "ambient-key" })).toEqual({});
   });
 
   it.each(["settled", "active", "foreign", "unacknowledged", "live-owner"] as const)("archives the settled Cloud checkpoint before a real fresh-session replacement: %s", async mode => {

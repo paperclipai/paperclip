@@ -15,7 +15,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
-  adapterExecutionTargetCommandEnv,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -352,19 +352,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     );
     const timeoutSec = adapterExecutionTimeout.timeoutSec;
     const graceSec = asNumber(config.graceSec, 20);
-    const commandEnv = adapterExecutionTargetCommandEnv(executionTarget, preparedRuntimeConfig.env, runtimeEnv);
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, preparedRuntimeConfig.env, runtimeEnv);
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: commandEnv,
+      env: setupEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandEnv, {
+    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
       installCommand: SANDBOX_INSTALL_COMMAND,
       timeoutSec,
     });
