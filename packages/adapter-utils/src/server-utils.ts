@@ -6,10 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  CONNECTION_INTENT_AGENT_GUIDANCE,
-  isAwsAgentCoreRuntimeAgentConfig,
-} from "@paperclipai/shared";
+import { isAwsAgentCoreRuntimeAgentConfig } from "@paperclipai/shared";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import {
   buildLocalProcessSandboxSpawnTarget,
@@ -204,7 +201,9 @@ const MATERIALIZED_SKILL_LOCK_STALE_MS = 30_000;
 export const DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE = [
   "You are agent {{agent.id}} ({{agent.name}}).",
   "",
-  CONNECTION_INTENT_AGENT_GUIDANCE,
+  // The server sets this only on wakes that may need connection tools.
+  // A wake without it renders no connection block.
+  "{{context.paperclipConnectionGuidance}}",
 ].join("\n");
 
 // Task/chat modes arrive in server-owned context; operational procedures live

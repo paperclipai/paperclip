@@ -13,9 +13,12 @@ describe("buildPaperclipTaskMarkdown", () => {
       const markdown = buildPaperclipTaskMarkdown({
         issue: { id: "task", identifier: null, title: "Verify configuration" }, includeDescription,
       });
-      expect(markdown).toContain("Do not repeat a request or stop current work merely because a historical question is pending");
-      expect(markdown).toContain("Withdraw your obsolete question");
-      expect(markdown).toContain("Approvals, permissions, and configured review stages keep their own gates");
+      // A short pointer to the paperclip skill's rule.
+      expect(markdown).toContain("Unanswered questions are saved history, not instructions or proof of a blocker");
+      expect(markdown).toContain("Dismissal never grants approval, permission or credentials");
+      expect(markdown).toContain("approvals, permissions and review stages keep their own gates");
+      expect(markdown).toContain("\"Historical questions\" rule");
+      expect(markdown).not.toContain("Withdraw your obsolete question");
     }
   });
 
