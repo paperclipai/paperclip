@@ -218,6 +218,66 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
   });
 
+  it("skips loadSharedAttentionLivenessFacts when in_review rows are all non-suspect and there are no blocked roots", async () => {
+    const nonSuspectReview = {
+      id: "issue-review-1",
+      companyId: "company-1",
+      identifier: "DEMO-2",
+      title: "Active human review",
+      status: "in_review",
+      priority: "medium",
+      reviewPolicy: null,
+      assigneeAgentId: null,
+      assigneeUserId: "user-1",
+      createdByAgentId: null,
+      lastStatusDecisionId: null,
+      executionState: null,
+      executionPolicy: null,
+      monitorNextCheckAt: null,
+      monitorAttemptCount: 0,
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+    };
+    const readDb = {
+      select: (fields?: Record<string, unknown>) => {
+        const rows = fields && "reviewPolicy" in fields ? [nonSuspectReview] : [];
+        const promise = Promise.resolve(rows);
+        const builder: Record<string, unknown> = {
+          from: () => builder,
+          innerJoin: () => builder,
+          leftJoin: () => builder,
+          where: () => builder,
+          orderBy: () => builder,
+          limit: () => builder,
+          then: promise.then.bind(promise),
+          catch: promise.catch.bind(promise),
+          finally: promise.finally.bind(promise),
+        };
+        return builder;
+      },
+      selectDistinct: () => createFakeReadDb().selectDistinct(),
+    } as unknown as Parameters<typeof loadAttentionSourceLanes>[0]["readDb"];
+
+    const result = await loadAttentionSourceLanes({
+      readDb,
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: false,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(result.pre.reviewRows).toHaveLength(1);
+    expect(result.pre.suspectReviewRows).toHaveLength(0);
+    expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
+  });
+
   it("does not emit unhandledRejection if loadSharedAttentionLivenessFacts rejects while another lane rejects", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {

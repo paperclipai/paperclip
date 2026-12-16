@@ -812,8 +812,10 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
           };
           const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
           const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
-          reviewsPromise.then((rows) => rows.length > 0 ? start(rows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null)) : doneEmpty(), fail);
           fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true) : doneEmpty(), fail);
+          reviewAndInteractionPrePromise.then((pre) => pre.suspectReviewRows.length > 0
+            ? start(pre.suspectReviewRows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null))
+            : doneEmpty(), fail);
         })
       : Promise.resolve(null);
     // Avoid unhandled rejections when another lane fails or no consumer needs the bundle.
