@@ -404,7 +404,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
 
   const libraryEmpty = libraryRows.length === 0;
   const syncLimitExceeded =
-    syncSkills.isError && errorCodes(syncSkills.error).includes("agent_skill_limit_exceeded");
+    Boolean(syncSkills.error) && errorCodes(syncSkills.error).includes("agent_skill_limit_exceeded");
 
   return (
     <div className="max-w-4xl space-y-4">
