@@ -51,7 +51,7 @@ Users authenticate via Better Auth sessions (cookie-based) or bearer `board_api_
 
 - **User API key management (`GET /api/board-api-keys`, `DELETE /api/board-api-keys/{keyId}`)**: Requires a user session, `cloud_tenant`, `local_implicit`, or an unrestricted `board_key`. Restricted `board_key` credentials (`companyId`, `lockedProfile`, or `scopes`) are rejected with `403 Forbidden` (`code: "scope_denied"`). Calling `POST /api/cli-auth/revoke-current` to revoke the calling key itself remains allowed.
 - **CLI auth approval (`POST /api/cli-auth/challenges/{id}/approve`)**: Requires an interactive sign-in (`session`, `cloud_tenant`, or `local_implicit`). Any `board_api_key` (`board_key`) receives `canApprove: false` from `GET /api/cli-auth/challenges/{id}` and `403 Forbidden` (`code: "forbidden"`) on `POST .../approve`.
-- **Current caller summary (`GET /api/cli-auth/me`)**: Restricted `board_key` callers receive `isInstanceAdmin: false` with `companyIds` and `memberships` filtered to the key's bound company.
+- **Current caller summary (`GET /api/cli-auth/me`)**: Returns the signed-in user, `companyIds`, active `memberships` (each including `permissionKeys`, the effective company-wide permission keys for that membership), and `isInstanceAdmin`. Instance administrators receive all company permission keys on their active memberships (matching `cloud_tenant` effective owner-admin status when `source` is `"cloud_tenant"`). Restricted `board_key` callers receive `isInstanceAdmin: false` with `companyIds` and `memberships` filtered to the key's bound company, and each membership's `permissionKeys` reduced to `[]` when `scopes.channels` is set or intersected with `scopes.actions` when action scopes are set.
 
 ## Company Scoping
 

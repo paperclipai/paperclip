@@ -1,6 +1,6 @@
 import { verify } from "node:crypto";
 import { cloudRuntimePublicKeyForKid } from "../cloud-runtime-identity.js";
-import { getCloudStackContext } from "../cloud-instance.js";
+import { cloudTenantServerCallHeaders, getCloudStackContext } from "../cloud-instance.js";
 
 /** Deployment identity covers the controller and every orphaned tar/Git child. */
 export type WorkspaceWorker = {
@@ -64,7 +64,7 @@ export type WorkspaceWorkerStopCheck =
 
 export function workspaceWorkerStopProofSupported(worker: WorkspaceWorker | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   const context = getCloudStackContext(env);
-  if (!context?.stackId || !context.cloudOrigin || !env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim() || !validWorker(worker)) return false;
+  if (!context?.stackId || !context.cloudOrigin || !cloudTenantServerCallHeaders(env) || !validWorker(worker)) return false;
   try {
     const origin = new URL(context.cloudOrigin);
     return origin.protocol === "https:" && !origin.username && !origin.password;
@@ -77,14 +77,14 @@ export async function requestWorkspaceWorkerStopProof(binding: WorkspaceStopBind
 } = {}): Promise<WorkspaceWorkerStopCheck> {
   const env = options.env ?? process.env;
   const context = getCloudStackContext(env);
-  const token = env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-  if (!workspaceWorkerStopProofSupported(binding.worker, env) || !context?.stackId || !context.cloudOrigin || !token) return { status: "unsupported" };
+  const callHeaders = cloudTenantServerCallHeaders(env);
+  if (!workspaceWorkerStopProofSupported(binding.worker, env) || !context?.stackId || !context.cloudOrigin || !callHeaders) return { status: "unsupported" };
   let origin: URL;
   try { origin = new URL(context.cloudOrigin); } catch { return { status: "unsupported" }; }
   if (origin.protocol !== "https:" || origin.username || origin.password) return { status: "unsupported" };
   try {
     const response = await (options.fetchImpl ?? fetch)(`${origin.origin}/v1/tenant/workspace-worker-stop`, {
-      method: "POST", redirect: "error", headers: { authorization: `Bearer ${token}`, "x-paperclip-cloud-stack-id": context.stackId, "content-type": "application/json" },
+      method: "POST", redirect: "error", headers: { ...callHeaders, "x-paperclip-cloud-stack-id": context.stackId, "content-type": "application/json" },
       body: JSON.stringify(binding), signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) return { status: "pending" };

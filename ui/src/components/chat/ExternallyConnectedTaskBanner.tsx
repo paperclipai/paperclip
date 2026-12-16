@@ -1,7 +1,7 @@
 import { TaskVoiceLauncher } from "@/components/voice/TaskVoiceLauncher";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, Paperclip } from "lucide-react";
+import { ExternalLink, Paperclip, Settings } from "lucide-react";
 import type {
   ChatPublicationState,
   ChatFileTransferPhase,
@@ -122,9 +122,9 @@ const filePhaseLabels: Record<ChatFileTransferPhase, string> = {
   conflict: "File delivery needs review",
 };
 
-export function useIssueChatBinding(companyId: string, issueId: string) {
+export function useIssueChatBinding(companyId: string, issueId: string, skipExternalBinding = false) {
   const { enabled } = useChatConnectorsEnabled();
-  const queryEnabled = Boolean(companyId && issueId) && !issueId.startsWith("chat:");
+  const queryEnabled = !skipExternalBinding && Boolean(companyId && issueId) && !issueId.startsWith("chat:");
   const query = useQuery({
     queryKey: ["issue-chat-binding", companyId, issueId],
     queryFn: () => chatEndpointsApi.getIssueBinding(issueId),
@@ -136,6 +136,13 @@ export function useIssueChatBinding(companyId: string, issueId: string) {
   };
 }
 
+export type ExternalComposerDraft = {
+  storageKey: string;
+  composing: boolean;
+  body: string;
+  selectedAttachmentIds: string[];
+};
+
 type ConnectedTaskProps = {
   className?: string;
   attachments?: IssueAttachment[];
@@ -143,10 +150,12 @@ type ConnectedTaskProps = {
   issueId: string;
   issueCacheRefs?: string[];
   assigneeAgentId?: string | null;
+  composerDraftRef?: { current: ExternalComposerDraft | null };
+  skipExternalBinding?: boolean;
 };
 
 export function ExternallyConnectedTaskBanner(props: ConnectedTaskProps) {
-  const { binding } = useIssueChatBinding(props.companyId, props.issueId);
+  const { binding } = useIssueChatBinding(props.companyId, props.issueId, props.skipExternalBinding);
   const draftOwner = useDraftOwner();
   return <>
     {draftOwner !== undefined && binding && binding.provider !== "speko" && binding.provider !== "agentmail" && <ConnectedTaskComposer
@@ -165,6 +174,7 @@ function ConnectedTaskComposer({
   companyId,
   issueId,
   issueCacheRefs,
+  composerDraftRef,
   binding,
   draftOwner,
 }: ConnectedTaskProps & { binding: ExternalChannelBindingSummary; draftOwner: string }) {
@@ -173,20 +183,14 @@ function ConnectedTaskComposer({
   const queryClient = useQueryClient();
   const [composing, setComposing] = useState(false);
   const [body, setBody] = useState("");
-  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>(
-    [],
-  );
-  const [publication, setPublication] = useState<ChatPublicationSummary | null>(
-    null,
-  );
+  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>([]);
+  const [publication, setPublication] = useState<ChatPublicationSummary | null>(null);
   const idempotencyKey = useRef<string | null>(null);
   const retainedSend = useRef<RetainedBoardSend | null>(null);
   const retainedScopeKey = useRef<string | null>(null);
   const [unconfirmedRequest, setUnconfirmedRequest] = useState(false);
   const [rejection, setRejection] = useState<BoardSendRejection | null>(null);
-  const [excludedAttachmentIds, setExcludedAttachmentIds] = useState<string[]>(
-    [],
-  );
+  const [excludedAttachmentIds, setExcludedAttachmentIds] = useState<string[]>([]);
   const [selectionNotice, setSelectionNotice] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [unownedRequest, setUnownedRequest] = useState(false);
@@ -195,9 +199,7 @@ function ConnectedTaskComposer({
   const mounted = useRef(true);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadedAttachments, setUploadedAttachments] = useState<
-    IssueAttachment[]
-  >([]);
+  const [uploadedAttachments, setUploadedAttachments] = useState<IssueAttachment[]>([]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -205,13 +207,7 @@ function ConnectedTaskComposer({
     };
   }, []);
   const storageKey = binding
-    ? boardSendDraftKey(
-        companyId,
-        issueId,
-        binding.endpointId,
-        binding.conversationId,
-        draftOwner,
-      )
+    ? boardSendDraftKey(companyId, issueId, binding.endpointId, binding.conversationId, draftOwner)
     : null;
   const legacyStorageKey = boardSendDraftKey(companyId, issueId, binding.endpointId, binding.conversationId);
   const loadedStorageKey = useRef<string | null>(null);
@@ -226,17 +222,16 @@ function ConnectedTaskComposer({
         return;
       }
       const saved = readBoardSendDraft(storageKey);
+      const unsent = !saved && composerDraftRef?.current?.storageKey === storageKey ? composerDraftRef.current : null;
       retainedScopeKey.current = storageKey;
       retainedSend.current = saved;
       idempotencyKey.current = saved?.idempotencyKey ?? null;
-      setBody(saved?.body ?? "");
-      setSelectedAttachmentIds(saved?.attachmentIds ?? []);
+      setBody(saved?.body ?? unsent?.body ?? "");
+      setSelectedAttachmentIds(saved?.attachmentIds ?? unsent?.selectedAttachmentIds ?? []);
       setPublication(saved?.publication ?? null);
-      setUnconfirmedRequest(
-        Boolean(saved && !saved.publication && !saved.rejection),
-      );
+      setUnconfirmedRequest(Boolean(saved && !saved.publication && !saved.rejection));
       setRejection(saved?.rejection ?? null);
-      setComposing(Boolean(saved));
+      setComposing(Boolean(saved || unsent?.composing));
       setStorageError(null);
     } catch {
       setStorageError(
@@ -244,12 +239,18 @@ function ConnectedTaskComposer({
       );
       setComposing(true);
     }
-  }, [legacyStorageKey, storageKey, unownedRequest]);
+  }, [composerDraftRef, legacyStorageKey, storageKey, unownedRequest]);
   const deliveryScopeReady = Boolean(
-    storageKey &&
-    loadedStorageKey.current === storageKey &&
-    retainedScopeKey.current === storageKey,
+    storageKey && loadedStorageKey.current === storageKey && retainedScopeKey.current === storageKey,
   );
+  useEffect(() => {
+    if (!composerDraftRef || !deliveryScopeReady || !storageKey) return;
+    if (retainedSend.current || (!composing && !body && selectedAttachmentIds.length === 0)) {
+      if (composerDraftRef.current?.storageKey === storageKey) composerDraftRef.current = null;
+      return;
+    }
+    composerDraftRef.current = { storageKey, composing, body, selectedAttachmentIds };
+  }, [body, composerDraftRef, composing, deliveryScopeReady, selectedAttachmentIds, storageKey]);
   const invalidateTask = useCallback(() => {
     for (const ref of new Set([issueId, ...(issueCacheRefs ?? [])])) {
       for (const queryKey of [
@@ -553,8 +554,8 @@ function ConnectedTaskComposer({
       aria-label="External conversation"
       className={cn("task-context-notice space-y-3", className)}
     >
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="flex min-w-0 flex-1 basis-64 items-center gap-3">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2.5 md:gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3 md:basis-64">
           <AppLogo
             name={providerNames[binding.provider]}
             brandKey={binding.provider}
@@ -573,9 +574,9 @@ function ConnectedTaskComposer({
             </p>
           </div>
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="order-1 flex w-full min-w-0 flex-wrap items-center gap-2 md:order-none md:w-auto">
           {binding.externalUrl && (
-            <Button asChild size="sm" variant="outline">
+            <Button asChild size="sm" variant="outline" className="flex-1 md:flex-initial">
               <a href={binding.externalUrl} target="_blank" rel="noreferrer">
                 Open {providerNames[binding.provider]} <ExternalLink />
               </a>
@@ -584,16 +585,17 @@ function ConnectedTaskComposer({
           <Button
             size="sm"
             variant="outline"
+            className="flex-1 md:flex-initial"
             onClick={() => setComposing((value) => !value)}
           >
             Send to channel
           </Button>
-          <Button asChild size="sm" variant="ghost">
-            <Link to={`/apps/chat/${binding.endpointId}/conversations`}>
-              Connection
-            </Link>
-          </Button>
         </div>
+        <Button asChild size="icon-sm" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground">
+          <Link to={`/apps/chat/${binding.endpointId}/conversations`} aria-label="Connection settings" title="Connection settings">
+            <Settings className="size-4" aria-hidden="true" />
+          </Link>
+        </Button>
       </div>
       {composing && (
         <div className="space-y-2 border-t border-border pt-3">

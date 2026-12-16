@@ -589,11 +589,6 @@ Load `references/workflows.md` when the task matches one of these:
 - CEO-safe company imports/exports (preview/apply).
 - App-level self-test playbook.
 
-## Cases
-
-Load `references/cases.md` when creating, upserting, documenting, attaching to,
-or linking cases through the agent-facing cases API.
-
 ## Company Skills Workflow
 
 Authorized managers can install company skills independently of hiring, then assign or remove those skills on agents.
@@ -864,3 +859,9 @@ provider, and keep the agent assigned with `continuationPolicy: "wake_assignee"`
 so the answer resumes verification. A handoff comment asking the user to comment
 back or reassign the task is not a confirmation card. The card records the user's
 answer; verify the provider's gate and publish result before continuing.
+
+**Record Databases (structured company state).**
+
+Tasks (`issues`) are execution verbs; **Record Databases** (`record-databases`) and **Records** (`records`) store persistent company nouns (competitors, search queries, blog posts, candidates, leads, backlinks) inside lazy slash-path folders (`aeo/competitors`, `hiring/candidates`) — never confuse them with PostgreSQL infrastructure (`pnpm db:*`). Every record combines live-evolving typed columns (`text`, `number`, `boolean`, `select`, `multi_select`, `status`, `date`, `url`, `email`, `user`, `agent`, `relation` with automatic two-way paired columns, `files` backed by `assets`, `json`), idempotent `upsert` (`recordKey`, `externalRef`, or `naturalKeyColumns`), `expectedGeneration` Compare-And-Swap (`409 record_generation_conflict`), linked tasks, and a lazy-allocated revisioned Markdown page body ("Row = Page").
+
+Record Databases REST routes (`/api/companies/{companyId}/record-databases*`, `/api/companies/{companyId}/records*`, `GET /api/issues/{issueId}/records`), Native Runner `search_api` / `call_api`, and `npx paperclipai records` (`pc records`) CLI commands are **always available to agents** even when the `enableRecords` experimental Web UI toggle is off (`enableRecords` only gates the browser `/<prefix>/records/*` views). In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` for nested folder paths; see **Record Databases** in `references/api-reference.md` for the full route table and payloads.

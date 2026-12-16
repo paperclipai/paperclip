@@ -125,10 +125,14 @@ historical preparation sentence as a fallback. Authored progress text stays visi
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**
 reference. Cards have 20px padding, 12px spacing, a 16px medium ask, an inset
 context panel, and 32px actions, expressed through the existing tokens. The
-header puts the imperative at the left and the requester, time, and menu at the
-right. Prefix another assignee's name before the imperative; omit the viewer's
-own name. Keep the task status icon and link at the footer's left and the primary
-action at its far right. Keep 20px above, below, and to the right of the primary
+header groups the action and requester on the left, and the recipient, time, and
+menu on the right. Use the same header type style for the recipient: “For you,”
+“For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
+Keep the task status icon and link at the footer's left and the primary action at
+its far right. Keep 20px above, below, and to the right of the primary
 action, including on cards with nested forms. Decisions stay neutral; problem
 context uses the shared error icon and semantic destructive color. Opening an
 artifact highlights its
@@ -212,7 +216,9 @@ Completing or cancelling a task hides its old execution notices. A newer attempt
 the same agent or an explicit successor supersedes earlier run notices; an
 unresolved execution hold remains visible. Historical turns keep their responses,
 files, questions and inspectable activity without a Worked/Stopped status label.
-Run history retains the full diagnostic record. Session reset boundaries remain
+Run history retains the full diagnostic record; intermediate failed attempts that
+later succeeded on an automatic retry fold behind a calm disclosure under the
+succeeding run so diagnostics stay one click away. Session reset boundaries remain
 in the conversation. Time passing or a new human comment alone does not resolve
 an error. Stored notices need run or recovery provenance before they can be hidden;
 child-task relays and other unrelated system updates stay visible.
@@ -240,7 +246,7 @@ results in place; keep failures actionable inline. Notifications for other work
 remain useful. Repeated delivery of the same run outcome must refresh cached state
 without repeating its toast, including after reconnecting. A terminal outcome
 delivered more than five minutes after the run finished is historical and should
-refresh state silently. Expected cancellation is neutral gray, not an error. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
+refresh state silently. Expected cancellation is neutral gray, not an error. Failed runs with an active automatic retry keep the agent idle and suppress failure toasts until automatic retries are exhausted or user action is required. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
 paused.” and “Resume this task to send a message.” with a “Resume task” action.
 Subtrees use “Subtree is paused.” and “Resume subtree.” The takeover cannot be
 dismissed, retains drafts, and hides message inputs until the pause is released.

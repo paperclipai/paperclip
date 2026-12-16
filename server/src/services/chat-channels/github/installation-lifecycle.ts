@@ -1,4 +1,9 @@
+import { type SupportSessionActor } from "../../cloud-support-session.js";
 import { notifyGitHubWebhookRecovery } from "./webhook-recovery-notifications.js";
+import {
+  emitChatChannelConnectedAfterCommit,
+  emitChatChannelDisconnectedAfterCommit,
+} from "../telemetry.js";
 import type { VerifiedProviderIdentity } from "../runtime-types.js";
 
 import type { EndpointRow, DbTransaction, LifecycleRuntimeFence, InternalSetupState } from "../runtime-types.js";
@@ -54,7 +59,7 @@ type GitHubInstallationLifecycleOptions = {
   nativeBotIdentityMatches: (provider: ChatProvider, current: VerifiedProviderIdentity, incoming: VerifiedProviderIdentity) => boolean;
   assertNativeBotIdentityAvailable: (endpoint: EndpointRow, identity: VerifiedProviderIdentity) => Promise<void>;
   prepareProviderInventory: (endpoint: EndpointRow, credentials: Record<string, string>) => Promise<PreparedProviderInventory>;
-  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId?: string | null) => Promise<ToolCredentialSecretRef[]>;
+  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId: string | null | undefined, requester: SupportSessionActor | null) => Promise<ToolCredentialSecretRef[]>;
   reconcileProviderResourceRows: ReturnType<typeof createChatResourceReconciliation>["reconcileProviderResourceRows"];
   redactError: (error: unknown) => string;
   normalizedLifecycleWithRuntimeFence: (delivery: typeof chatDeliveries.$inferSelect, fence: LifecycleRuntimeFence) => Record<string, unknown>;
@@ -164,6 +169,13 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
               updatedAt: revokedAt,
             })
             .where(eq(chatEndpoints.id, current.id));
+          if (current.status !== "revoked" && current.status !== "archived") {
+            emitChatChannelDisconnectedAfterCommit({
+              endpoint: current,
+              reason: "revoked",
+              previousStatus: current.status,
+            });
+          }
           await tx
             .update(toolConnections)
             .set({
@@ -277,6 +289,8 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
           currentEndpoint,
           prepared.credentials,
           credentialLease,
+          null,
+          null,
         );
         refreshRuntimeAfterLifecycle = true;
       }
@@ -361,6 +375,12 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
             .where(
               eq(toolConnections.id, canonical.endpoint.connectionId),
             );
+          if (status === "active" && canonical.endpoint.status !== "active") {
+            emitChatChannelConnectedAfterCommit({
+              endpoint: canonical.endpoint,
+              transition: "resumed",
+            });
+          }
         }
         await notifyChatDeliveryWork(tx);
         await tx

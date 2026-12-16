@@ -8,6 +8,7 @@ const repositoryId = 1170821064;
 const workflows = new Set(["docker.yml", "release.yml", "cloud-readiness.yml", "cloud-migrator-artifacts.yml"]);
 export const sourceAdmissionJob = "Cloud candidate admission v1";
 export const migratorAdmissionJob = "Cloud image candidate admission v1";
+export const dockerMasterAdmitJob = "Admit master image build";
 
 function assertSha(sha) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("Admission requires a full source SHA.");
@@ -21,11 +22,29 @@ function trusted(run, sha, workflow) {
     Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
 }
 
+const workflowCache = new WeakMap();
+
+async function resolveWorkflow(file, api) {
+  let byFile = workflowCache.get(api);
+  let workflow = byFile?.get(file);
+  if (!workflow) {
+    workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
+    if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) {
+      throw new Error("Release workflow identity mismatch.");
+    }
+    if (!byFile) {
+      byFile = new Map();
+      workflowCache.set(api, byFile);
+    }
+    byFile.set(file, workflow);
+  }
+  return workflow;
+}
+
 async function producer(file, sha, api, { status, listingAttempts = 1, sleep = delay } = {}) {
   assertSha(sha);
   if (!workflows.has(file)) throw new Error("Unknown release workflow.");
-  const workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
-  if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) throw new Error("Release workflow identity mismatch.");
+  const workflow = await resolveWorkflow(file, api);
   for (let attempt = 1; ; attempt++) {
     const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&head_sha=${sha}&per_page=100${status ? `&status=${status}` : ""}`);
     if (!Array.isArray(list.workflow_runs) || !Number.isSafeInteger(list.total_count) || list.total_count < 0 ||
@@ -51,17 +70,51 @@ export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, i
     const { workflow, run } = await producer(file, sha, api, { status: "in_progress", listingAttempts: 3, sleep });
     if (!run) continue;
     const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
-    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") return true;
+    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") {
+      if (file === "docker.yml") {
+        const jobs = await producerJobs(current, api);
+        const currentJobs = jobs.filter(job =>
+          job.run_id === current.id &&
+          job.run_attempt === current.run_attempt &&
+          job.head_sha === sha,
+        );
+        const admitJobs = currentJobs.filter(job => job.name === dockerMasterAdmitJob);
+        if (admitJobs.length > 0) {
+          if (!admitJobs.every(job => job.status === "completed" && job.conclusion === "success")) {
+            continue;
+          }
+        } else if (!currentJobs.some(job => ["in_progress", "completed"].includes(job.status) && job.conclusion !== "skipped")) {
+          // Require positive evidence of legacy build work when no admit job is
+          // present; an empty or queued-only job list fails closed.
+          continue;
+        }
+      }
+      return true;
+    }
   }
   return false;
 }
 
+// GitHub can attach external Check Runs (such as the observational
+// "Core source verification" check) to a workflow's Check Suite. They appear in
+// the jobs API with `/runs/<id>` instead of `/actions/runs/<runId>/job/<jobId>`
+// and must not be treated as workflow jobs by admission or source-proof gates.
+export function isWorkflowJob(job, run) {
+  if (!job || typeof job !== "object") return false;
+  if (job.name === "Core source verification") return false;
+  if (typeof job.html_url === "string") {
+    return job.html_url === `https://github.com/${repository}/actions/runs/${run.id}/job/${job.id}`;
+  }
+  return true;
+}
+
 export function deferredProducer(jobs, run, admissionJob) {
-  const admission = jobs.filter(job => job.name === admissionJob);
-  const remaining = jobs.filter(job => job.name !== admissionJob);
+  const workflowJobs = jobs.filter(job => isWorkflowJob(job, run));
+  const admission = workflowJobs.filter(job => job.name === admissionJob);
+  const remaining = workflowJobs.filter(job => job.name !== admissionJob);
   return run.status === "completed" && run.conclusion === "success" && admission.length === 1 && admission[0].status === "completed" && admission[0].conclusion === "success" && remaining.length > 0 &&
     remaining.every(job => job.status === "completed" && job.conclusion === "skipped") &&
-    jobs.every(job => job.run_id === run.id && job.run_attempt === run.run_attempt && job.head_sha === run.head_sha);
+    workflowJobs.every(job => job.run_id === run.id && job.run_attempt === run.run_attempt && job.head_sha === run.head_sha);
 }
 
 async function producerJobs(run, api) {
@@ -74,7 +127,7 @@ async function producerJobs(run, api) {
         batch.jobs.length !== Math.min(100, Math.max(0, batch.total_count - (page - 1) * 100))) throw new Error("Incomplete release producer job list.");
     total = batch.total_count;
     jobs.push(...batch.jobs);
-    if (page * 100 >= total) return jobs;
+    if (page * 100 >= total) return jobs.filter(job => isWorkflowJob(job, run));
   }
   throw new Error("Incomplete release producer job list.");
 }
@@ -146,7 +199,7 @@ export function createReleaseRerunner(token, fetchImpl = fetch) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.env.GITHUB_REPOSITORY !== repository || process.env.GITHUB_REF !== "refs/heads/master" || !process.env.GITHUB_TOKEN) throw new Error("Canonical master admission context required.");
-  const admitted = await releaseAdmitted(process.env.GITHUB_SHA, { api: createActionsReader({ token: process.env.GITHUB_TOKEN }),
+  const admitted = await releaseAdmitted(process.env.GITHUB_SHA, { api: createActionsReader({ token: process.env.GITHUB_TOKEN, tokenSource: process.env.GITHUB_TOKEN_SOURCE }),
     event: process.env.GITHUB_EVENT_NAME, attempt: Number(process.env.GITHUB_RUN_ATTEMPT), imageOnly: process.argv[2] === "image-only" });
   console.log(admitted ? "Release candidate admitted." : "Full build deferred until a release consumer admits this source.");
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `admitted=${admitted}\n`);

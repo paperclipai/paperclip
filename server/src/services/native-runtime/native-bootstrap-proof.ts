@@ -39,16 +39,104 @@ export function runnerdStateIsUnconnectedBootstrap(state: Record<string, unknown
       RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)));
 }
 
-/** Events a runner commits while opening a provider session, before any turn. */
-const SESSION_OPEN_EVENT_TYPES = new Set([
-  "harness.ready",
+const SHARED_PRE_TURN_EVENT_TYPES = [
+  "session.starting",
   "session.started",
-  "session.resumed",
-  "session.updated",
   "session.capabilities.updated",
   "session.goal.snapshot",
+  "harness.starting",
+  "harness.ready",
   "harness.diagnostic",
+  "runner.connected",
+  "runner.disconnected",
+  "runner.reconnected",
+  "runner.diagnostic",
+  "runner.backpressure",
+  "runner.drain",
+  "runner.draining",
+  "runner.suspending",
+  "runner.suspended",
+  "runner.shutdown",
+  "runner.stopped",
+  "auth.credentials.updated",
+  "provider.notice.recorded",
+] as const;
+
+/** Events a runner commits while opening a provider session, before any turn. */
+const SESSION_OPEN_EVENT_TYPES = new Set<string>([
+  ...SHARED_PRE_TURN_EVENT_TYPES,
+  "session.resumed",
+  "session.updated",
 ]);
+
+function nonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function noticePayloadBelongsToTurn(payload: Record<string, unknown>): boolean {
+  return payload.scope === "turn"
+    || nonEmptyString(payload.providerTurnId)
+    || nonEmptyString(payload.turnId)
+    || nonEmptyString(record(payload.provenance).turnId);
+}
+
+function preTurnEventIsSafe(event: Record<string, unknown>, allowedTypes: ReadonlySet<string>): boolean {
+  const eventType = prpEventType(event);
+  if (!allowedTypes.has(eventType)) return false;
+  if (eventType === "provider.notice.recorded") {
+    const inner = record(record(record(event.envelope).payload).payload);
+    const direct = record(event.payload);
+    if (noticePayloadBelongsToTurn(inner) || noticePayloadBelongsToTurn(direct)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const UNCONNECTED_AUTHORITY_CHECK_REFUSALS = [
+  "compacted", "schema", "connection_count_invalid", "warm_transition", "adopted", "journal_shape",
+  "turn_command", "acked_seq_invalid", "event_not_pre_turn",
+  "connected", "acked_events", "committed_events", "leases", "ticket_used",
+] as const;
+
+export type UnconnectedAuthorityRefusal =
+  | typeof UNCONNECTED_AUTHORITY_CHECK_REFUSALS[number]
+  | `identity_mismatch:${typeof UNCONNECTED_AUTHORITY_IDENTITY_FIELDS[number]}`;
+
+function controlPlanePreTurnShapeRefusal(
+  state: Record<string, unknown>,
+  options: {
+    commandAllowed: (command: Record<string, unknown>) => boolean;
+    allowedEventTypes: ReadonlySet<string>;
+  },
+): UnconnectedAuthorityRefusal | null {
+  if (state.compactedThroughControllerSeq != null) return "compacted";
+  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return "schema";
+  if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
+      state.connectionCount < 0) return "connection_count_invalid";
+  if (state.warmTransition != null || state.completedWarmTransition != null ||
+      state.stagedRunAttachment != null) return "warm_transition";
+  if (record(state.bootstrapHistory).adopted === true) return "adopted";
+  if (!Array.isArray(state.commands) || !Array.isArray(state.committedEvents)) return "journal_shape";
+  const commands = state.commands.map(record);
+  if (!commands.every(options.commandAllowed)) return "turn_command";
+  const events = state.committedEvents.map(record);
+  // Every event since the first must still be here, in order, so none is hidden.
+  if (typeof state.ackedSourceSeq !== "number" || !Number.isSafeInteger(state.ackedSourceSeq) ||
+      state.ackedSourceSeq < 0 || state.ackedSourceSeq > events.length) return "acked_seq_invalid";
+  return events.every((event, index) => event.sourceSeq === index + 1 &&
+    preTurnEventIsSafe(event, options.allowedEventTypes)) ? null : "event_not_pre_turn";
+}
+
+function controlPlaneMatchesPreTurnShape(
+  state: Record<string, unknown>,
+  options: {
+    commandAllowed: (command: Record<string, unknown>) => boolean;
+    allowedEventTypes: ReadonlySet<string>;
+  },
+): boolean {
+  return controlPlanePreTurnShapeRefusal(state, options) === null;
+}
 
 /**
  * A remote controller record whose runner opened its provider session but was
@@ -62,23 +150,12 @@ const SESSION_OPEN_EVENT_TYPES = new Set([
 export function runnerdStateHasNoProviderTurn(state: Record<string, unknown>): boolean {
   if (state.compactedThroughControllerSeq != null) return false;
   if (runnerdStateIsIncompleteBootstrap(state)) return true;
-  if (!RUNNERD_CONTROL_PLANE_STATE_SCHEMAS.has(String(state.schema))) return false;
-  if (typeof state.connectionCount !== "number" || !Number.isSafeInteger(state.connectionCount) ||
-      state.connectionCount < 0) return false;
-  if (state.warmTransition != null || state.completedWarmTransition != null ||
-      state.stagedRunAttachment != null) return false;
-  if (record(state.bootstrapHistory).adopted === true) return false;
-  if (!Array.isArray(state.commands) || !Array.isArray(state.committedEvents)) return false;
-  const commands = state.commands.map(record);
-  if (!commands.every(command => RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.type)) ||
+  return controlPlaneMatchesPreTurnShape(state, {
+    commandAllowed: command => RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.type)) ||
       (RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.type)) &&
-        (command.status === "pending" || command.status === "completed")))) return false;
-  const events = state.committedEvents.map(record);
-  // Every event since the first must still be here, in order, so none is hidden.
-  if (typeof state.ackedSourceSeq !== "number" || !Number.isSafeInteger(state.ackedSourceSeq) ||
-      state.ackedSourceSeq < 0 || state.ackedSourceSeq > events.length) return false;
-  return events.every((event, index) => event.sourceSeq === index + 1 &&
-    SESSION_OPEN_EVENT_TYPES.has(String(event.eventType)));
+        (command.status === "pending" || command.status === "completed")),
+    allowedEventTypes: SESSION_OPEN_EVENT_TYPES,
+  });
 }
 
 /**
@@ -138,13 +215,105 @@ const RUNNER_MAINTENANCE_COMMAND_TYPES = new Set([
   "runner.drain", "runner.suspend", "runner.shutdown", "session.snapshot", "session.goal.get",
 ]);
 
-/** Events a runner emits while opening a fresh session or managing its own process, before any turn. */
-const PRE_TURN_EVENT_TYPES = new Set([
-  "session.starting", "session.started", "session.capabilities.updated", "session.goal.snapshot",
-  "harness.starting", "harness.ready", "harness.diagnostic",
-  "runner.connected", "runner.disconnected", "runner.reconnected", "runner.diagnostic", "runner.backpressure",
-  "runner.drain", "runner.draining", "runner.suspending", "runner.suspended", "runner.shutdown", "runner.stopped",
+/** Commands that open or rebind a runner session without issuing a provider turn. */
+const PRE_TURN_COMMAND_TYPES = new Set([
+  "run.prepare", "run.attach", "session.open", ...RUNNER_MAINTENANCE_COMMAND_TYPES,
 ]);
+
+/** Events a runner emits while opening a fresh session or managing its own process, before any turn. */
+const PRE_TURN_EVENT_TYPES = new Set<string>(SHARED_PRE_TURN_EVENT_TYPES);
+
+const NO_TURN_COMMAND_EVENT_TYPES = new Set([
+  ...SESSION_OPEN_EVENT_TYPES,
+  ...PRE_TURN_EVENT_TYPES,
+  "run.attached",
+]);
+
+const UNCONNECTED_AUTHORITY_IDENTITY_FIELDS = [
+  "runId",
+  "normalizedSessionId",
+  "runnerInstanceId",
+  "environmentLeaseId",
+  "turnId",
+  "itemId",
+] as const;
+
+export const UNCONNECTED_AUTHORITY_REFUSALS: readonly UnconnectedAuthorityRefusal[] = [
+  ...UNCONNECTED_AUTHORITY_CHECK_REFUSALS,
+  ...UNCONNECTED_AUTHORITY_IDENTITY_FIELDS.map(field => `identity_mismatch:${field}` as const),
+];
+
+const UNCONNECTED_AUTHORITY_TARGET_REFUSALS = [
+  "plugin_task", "target_not_remote_sandbox", "replacement_lease", "provider_lease_mismatch", "remote_cwd_mismatch",
+  "control_plane_root_missing", "control_plane_unreadable",
+] as const;
+
+export type UnconnectedAuthorityRelaunchRefusal =
+  | UnconnectedAuthorityRefusal
+  | typeof UNCONNECTED_AUTHORITY_TARGET_REFUSALS[number];
+
+export const UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS: readonly UnconnectedAuthorityRelaunchRefusal[] = [
+  ...UNCONNECTED_AUTHORITY_TARGET_REFUSALS,
+  ...UNCONNECTED_AUTHORITY_REFUSALS,
+];
+
+export type UnconnectedAuthorityIdentity = {
+  runId: string;
+  normalizedSessionId: string;
+  runnerInstanceId: string;
+  environmentLeaseId: string;
+  turnId: string;
+  itemId: string;
+};
+
+/**
+ * Complete controller journal proof that no provider turn command (`turn.start`,
+ * `turn.steer`) or turn event was ever issued, including `run.attach` continuations.
+ * Stays fail-closed on adopted journals and never authorizes quarantining a saved session root.
+ */
+export function runnerdStateHasNoTurnCommand(state: Record<string, unknown>): boolean {
+  return controlPlaneMatchesPreTurnShape(state, NO_TURN_COMMAND_SHAPE);
+}
+
+const NO_TURN_COMMAND_SHAPE = {
+  commandAllowed: (command: Record<string, unknown>) => PRE_TURN_COMMAND_TYPES.has(String(command.type)),
+  allowedEventTypes: NO_TURN_COMMAND_EVENT_TYPES,
+};
+
+/**
+ * Proves this controller authority record belongs to the exact expected run/lease/turn
+ * identity and never authenticated any runner process (including a rotated `run.attach`
+ * authority before `runner.launch.prepare` completes).
+ */
+export function runnerdStateIsUnconnectedAuthority(
+  state: Record<string, unknown>,
+  expected: UnconnectedAuthorityIdentity,
+): boolean {
+  return unconnectedAuthorityRefusals(state, expected).length === 0;
+}
+
+export function unconnectedAuthorityRefusals(
+  state: Record<string, unknown>,
+  expected: UnconnectedAuthorityIdentity,
+): UnconnectedAuthorityRefusal[] {
+  const shape = controlPlanePreTurnShapeRefusal(state, NO_TURN_COMMAND_SHAPE);
+  if (shape) return [shape];
+  const refusals: UnconnectedAuthorityRefusal[] = [];
+  const identity = record(state.identity);
+  for (const field of UNCONNECTED_AUTHORITY_IDENTITY_FIELDS) {
+    if (typeof expected[field] !== "string" || !expected[field] || identity[field] !== expected[field]) {
+      refusals.push(`identity_mismatch:${field}`);
+    }
+  }
+  const events = state.committedEvents as unknown[];
+  const tickets = Object.values(record(state.tickets)).map(record);
+  if (state.connectionCount !== 0) refusals.push("connected");
+  if (state.ackedSourceSeq !== 0) refusals.push("acked_events");
+  if (events.length !== 0) refusals.push("committed_events");
+  if (Object.keys(record(state.leases)).length !== 0) refusals.push("leases");
+  if (!tickets.every(ticket => ticket.usedAt === null)) refusals.push("ticket_used");
+  return refusals;
+}
 
 /** Collects every recorded process and process-group id so each can be proven gone. */
 function collectRecordedProcessIds(value: unknown, into: Array<{ id: unknown; group: boolean }>, depth = 0): boolean {
@@ -216,7 +385,7 @@ export function runnerdStateIsOpenedSessionBeforeTurn(
       !committed.every((event, index) => event.sourceSeq === index + 1)) return false;
   if (!Array.isArray(runnerJournal.outbox)) return false;
   const outbox = runnerJournal.outbox.map(record);
-  if (![...committed, ...outbox].every(event => PRE_TURN_EVENT_TYPES.has(prpEventType(event)))) return false;
+  if (![...committed, ...outbox].every(event => preTurnEventIsSafe(event, PRE_TURN_EVENT_TYPES))) return false;
   const processed = Object.values(record(runnerJournal.processedCommands)).map(record);
   if (!processed.every(command => RUNNERD_BOOTSTRAP_COMMAND_TYPES.has(String(command.commandType)) ||
       RUNNER_MAINTENANCE_COMMAND_TYPES.has(String(command.commandType)))) return false;

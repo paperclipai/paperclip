@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "slug": "rebrandly",
+  "name": "Rebrandly",
+  "description": "Create, update, and inspect branded short links, custom domains, click counts, and workspaces via Rebrandly's REST API.",
+  "categories": [
+    "content",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/rebrandly.png"
+  },
+  "urlPatterns": [
+    "https://rebrandly.com/*",
+    "https://app.rebrandly.com/*",
+    "https://api.rebrandly.com/*"
+  ],
+  "docsUrl": "https://developers.rebrandly.com/docs",
+  "agentInstructions": {
+    "id": "rebrandly-default-v1",
+    "version": 1,
+    "text": "Use Rebrandly to inspect workspaces, branded domains, and short links, and to create or update branded URLs:\n- Inspect available domains and existing links before creating a new slashtag so you reuse the right domain and avoid collisions.\n- Confirm destination URLs and custom slashtags before updating live links that may already be shared externally."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://api.rebrandly.com/v1",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "rebrandly_get_account",
+      "rebrandly_list_links",
+      "rebrandly_get_link",
+      "rebrandly_count_links",
+      "rebrandly_list_domains",
+      "rebrandly_list_workspaces"
+    ],
+    "write": [
+      "rebrandly_create_link",
+      "rebrandly_update_link"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Rebrandly",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Rebrandly's branded link management REST API using a Rebrandly API key.",
+      "defaults": {
+        "serverUrl": "https://api.rebrandly.com/v1"
+      },
+      "guidanceMd": "Create an API key in Rebrandly Account -> API Keys. Paperclip stores the key in its encrypted vault and sends it in the apikey header to https://api.rebrandly.com/v1.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Rebrandly API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Rebrandly API key",
+          "secret": true,
+          "helperMd": "Create an API key in Rebrandly Account -> API Keys. Paperclip stores the key in its encrypted vault and sends it in the apikey header to https://api.rebrandly.com/v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.rebrandly.com/account/api-keys",
+        "docs": "https://developers.rebrandly.com/docs"
+      }
+    }
+  ]
+}

@@ -104,8 +104,6 @@ describe("per-turn-only harnesses on a warm environment", () => {
   const sandboxWarmReusable = { driver: "sandbox" as const, config: { provider: "daytona", runnerLifecycleMode: "warm", reuseLease: true } };
 
   const perTurnHarnesses = [
-    ["Google Antigravity", antigravity],
-    ["Google Antigravity with the agent set to warm", { ...antigravity, lifecycleMode: "warm" }],
     ["Dot", dot],
     ["Grok Bot", grokBot],
     ["Muse", muse],
@@ -152,13 +150,32 @@ describe("per-turn-only harnesses on a warm environment", () => {
         .toBeUndefined();
     });
 
-  it("still lets other harnesses use the environment's warm setting and admitted warm recovery", () => {
+  it("still lets other harnesses and Google Antigravity use warm plugin tasks and reusable sandboxes", () => {
     expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { provider: "codex" }, undefined, "account:generation"))
       .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
     expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { provider: "codex" }, "warm"))
       .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
     expect(resolveRunnerEnvironmentForRun(sandboxWarm, "paperclip_runner", { provider: "codex" }).config).toMatchObject({ reuseLease: true });
     expect(resolveRunnerEnvironmentForRun(sandboxWarmReusable, "paperclip_runner", { provider: "codex" }, "warm").config).toMatchObject({ reuseLease: true });
+
+    // Google Antigravity retains warm plugin tasks and reusable sandboxes (including managed Google accounts).
+    expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { ...antigravity, lifecycleMode: "warm" }, undefined, "account:generation"))
+      .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
+    expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", antigravity, "warm"))
+      .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
+    expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { ...antigravity, lifecycleMode: "per_turn" }, undefined, "account:generation"))
+      .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
+    expect(resolveRunnerEnvironmentForRun({ ...pluginWarm, config: { ...pluginWarm.config, runnerLifecycleMode: undefined } },
+      "paperclip_runner", { ...antigravity, lifecycleMode: "per_turn" }, undefined, "account:generation"))
+      .toMatchObject({ config: { runnerLifecycleMode: "per_turn" } });
+    expect(resolveRunnerEnvironmentForRun(sandboxWarm, "paperclip_runner", antigravity, undefined, "account:generation", { reusableLeaseSupported: true }).config)
+      .toMatchObject({ reuseLease: true });
+    expect(resolveRunnerEnvironmentForRun(sandboxWarmReusable, "paperclip_runner", antigravity, "warm", "account:generation", { reusableLeaseSupported: true }).config)
+      .toMatchObject({ reuseLease: true });
+    expect(resolveWarmRunnerIdleTimeoutMsForRun(sandboxWarmReusable, "paperclip_runner", { ...antigravity, lifecycleMode: "warm" }))
+      .toBe(300_000);
+    expect(runnerLifecycleDefaultNeedsLeaseProbe({ driver: "sandbox", config: { provider: "daytona" } }, "paperclip_runner", antigravity, undefined, "account:generation"))
+      .toBe(true);
   });
 });
 

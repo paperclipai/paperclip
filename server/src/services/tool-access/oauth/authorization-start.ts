@@ -1,3 +1,4 @@
+import { assertCredentialDestination, assertSignInServer, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { credentialScope, managedConnectorIssuer, managedConnectorProfile } from "./client-settings.js";
@@ -8,7 +9,7 @@ import { createOAuthDiscovery } from "./discovery.js";
 import { asRecord, isSmokeLabOAuthFixture, oauthConfig, normalizeOauthScopes, originOf } from "./metadata.js";
 import { encodeRelayedOAuthCodeVerifier } from "./relay-state.js";
 import { connectionMethodForConnection } from "../connection-methods.js";
-import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant } from "@paperclipai/shared";
+import { GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, googleWorkspaceDraftRequestedScopes, googleWorkspaceSelectedScopes, type GoogleWorkspaceServiceSelection, isGoogleWorkspaceScopeGrant, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { paperclipGoogleSignInAvailable } from "../../google-sign-in-availability.js";
 import { and, eq, lt } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -103,6 +104,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
   ): Promise<ToolOAuthStartResult> {
     await input.actor.managementContext?.reauthorize();
     let connection = await getConnectionRow(connectionId, companyId);
+    await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
@@ -137,8 +139,8 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         : connection.credentialPolicy === "per_agent" ? authorizationSubjectAgentId ?? null : null,
     };
     const requestedScopes = await (async () => {
-      if (input.workspaceServices && sourceTemplateKey !== "google-workspace") throw badRequest("Service selection requires Google Workspace");
-      if (sourceTemplateKey === "google-workspace") {
+      if (input.workspaceServices && !isGoogleWorkspaceUnifiedSlug(sourceTemplateKey)) throw badRequest("Service selection requires Google Workspace");
+      if (isGoogleWorkspaceUnifiedSlug(sourceTemplateKey)) {
         if (input.workspaceServices && input.scopes) throw badRequest("Choose services or scopes, not both");
         const allowed = normalizeOauthScopes(galleryMethod?.defaults?.scopesHint);
         let scopes = input.scopes ?? (input.workspaceServices ? googleWorkspaceSelectedScopes(input.workspaceServices) : undefined);
@@ -241,7 +243,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       // An agent has no browser session. Reuse the saved setup; the addressed
       // human starts provider authorization in their own authenticated session.
       // No provider state or credentials are issued by this handoff.
-      if (sourceTemplateKey === "google-workspace" && (input.workspaceServices || input.scopes)) {
+      if (isGoogleWorkspaceUnifiedSlug(sourceTemplateKey) && (input.workspaceServices || input.scopes)) {
         await input.actor.managementContext.reauthorize();
         const userId = input.actor.managementContext.responsibleUserId!;
         await db.transaction(async tx => {
@@ -277,7 +279,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
       return { connectionId: connection.id, provider: sourceTemplateKey ?? "oauth",
         authorizationUrl: destination, expiresAt: null };
     }
-    if (sourceTemplateKey === "google-workspace" && connection.status === "draft") {
+    if (isGoogleWorkspaceUnifiedSlug(sourceTemplateKey) && connection.status === "draft") {
       const workspaceSetup = { version: 1, ...workspaceDraftBinding, requestedScopes };
       const updated = await db.transaction(async tx => {
         const [saved] = await tx.select().from(toolConnections).where(and(
@@ -552,6 +554,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         "This app uses shared machine credentials and does not need browser sign in",
       );
     }
+    await assertSignInServer(db, connection, endpoints.tokenUrl);
     const resolvedClient = await ensureOAuthClient({
       connection,
       endpoints,
@@ -667,7 +670,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
     // against which it could safely judge the caller's requested scope.
     if (authorizationScopes.length > 0)
       authorizationUrl.searchParams.set("scope", authorizationScopes.join(" "));
-    if (galleryMethod && connection.config.sourceTemplateKey === "google-workspace")
+    if (galleryMethod && isGoogleWorkspaceUnifiedSlug(connection.config.sourceTemplateKey))
       authorizationUrl.searchParams.set("enable_granular_consent", "true");
     const reviewedAuthorizationParams =
       galleryMethod?.defaults?.oauthAuthorizationParams;
@@ -855,6 +858,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextTransportConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, saved, nextConfig),
           updatedAt: new Date(),
         })
         .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)));

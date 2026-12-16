@@ -16,8 +16,6 @@ import {
   authUsers,
   agentWakeupRequests,
   activityLog,
-  caseHandoffs,
-  cases,
   companies,
   createDb,
   documentRevisions,
@@ -47,8 +45,8 @@ import { deliverReconciledExecutions, markExecutionReconciliation } from "../ser
 import { workspaceOperationService, isNativeWorkspaceFinalizationOperationActive } from "../services/workspace-operations.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { buildConfigurationIncompleteRecoveryNoticeSeed } from "../services/recovery/stranded-notice.js";
 import { issueService } from "../services/issues.js";
-import { caseHandoffService } from "../services/case-handoffs.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
@@ -197,8 +195,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
 
   afterEach(async () => {
     await heartbeatService(db).drainActiveRunExecutions();
-    await db.delete(caseHandoffs);
-    await db.delete(cases);
     await db.delete(documentRevisions);
     await db.delete(documents);
     await db.delete(workspaceOperations);
@@ -791,61 +787,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
-  it.each(["awaiting_release", "pending_dispatch"] as const)("preserves an accepted %s agent transfer at both recovery boundaries", async state => {
-    const { companyId, coderId, managerId, sourceIssue } = await seedCompany();
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    if (state === "awaiting_release") {
-      const runId = randomUUID();
-      await seedHeartbeatRun({ companyId, agentId: coderId, runId, issueId: sourceIssue.id, status: "failed" });
-      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId })
-        .where(eq(issues.id, sourceIssue.id));
-    }
-    const [observed] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
-    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
-    const toAgentId = state === "awaiting_release" ? managerId : coderId;
-    const receipt = await caseHandoffService(db).handoff(companyId,
-      { type: "board", source: "local_implicit" }, {
-        idempotencyKey: randomUUID(),
-        case: { create: { caseType: "work", title: "Continue accepted work" } },
-        bindIssueId: observed!.id,
-        expectedIssueStatusVersion: observed!.statusVersion,
-        toAgentId,
-        phase: "verification",
-        instructions: "Verify the saved work after the source execution settles.",
-        workflow_document_text: "Implementation → verification → done.",
-      });
-    expect(receipt.state).toBe(state);
-    const [pending] = await db.select().from(issues).where(eq(issues.id, observed!.id));
-    if (state === "awaiting_release") expect(pending).toMatchObject({
-      status: observed!.status,
-      statusVersion: observed!.statusVersion,
-      lastStatusDecisionId: observed!.lastStatusDecisionId,
-      assigneeAgentId: observed!.assigneeAgentId,
-      executionRunId: observed!.executionRunId,
-      checkoutRunId: observed!.checkoutRunId,
-    });
-    else expect(pending).toMatchObject({ status: "todo", assigneeAgentId: coderId });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id));
-    const activities = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id);
-    const enqueueWakeup = vi.fn(async () => null);
-    const recovery = recoveryService(db, { enqueueWakeup });
-    // A fresh issue snapshot alone cannot identify the ledger's successor.
-    // The locked mutation boundary must consult the accepted handoff too.
-    expect(await recovery.escalateStrandedAssignedIssue({
-      issue: pending!, previousStatus: state === "awaiting_release" ? "in_progress" : "todo", latestRun: null,
-      comment: "The original assignee is not invokable.",
-    })).toBeNull();
-    expect(await recovery.reconcileStrandedAssignedIssues()).toMatchObject({ escalated: 0, issueIds: [] });
-    expect(await db.select().from(issues).where(eq(issues.id, pending!.id))).toEqual([pending]);
-    expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))
-      .toMatchObject([{ state, toAgentId }]);
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, pending!.id))).toEqual(comments);
-    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)).orderBy(activityLog.id)).toEqual(activities);
-    expect(await db.select().from(issueRecoveryActions)).toEqual([]);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
-  });
-
   it.each([false, true])("settles escalation on a one-connection pool (legacy recovery issue: %s)", async (legacyRecoveryIssue) => {
     const { sourceIssue } = await seedCompany();
     if (legacyRecoveryIssue) {
@@ -897,6 +838,42 @@ describeEmbeddedPostgres("issue recovery actions", () => {
           },
         },
       }) as const;
+
+  it.each([
+    { reason: "skill_unavailable", skillKey: "github/example/revision/prepare-project-pr" },
+    { reason: "future_configuration_reason" },
+    { reason: "secret_binding_missing", missingBindings: [{ bindingType: "user_secret_ref", consumerType: "agent", envKey: "REPORTING_API_KEY", configPath: "env.REPORTING_API_KEY", errorCode: "user_secret_missing" }] },
+  ])("keeps configuration recovery guidance aligned with the notice: $reason", async configurationIncomplete => {
+    const { coderId, sourceIssue } = await seedCompany();
+    const latestRun = { ...makeUnresolvedBaseRefRun(coderId, sourceIssue.id)("unused", "unused"),
+      resultJson: { configurationIncomplete } };
+    await recoveryService(db, { enqueueWakeup: async () => null }).escalateStrandedAssignedIssue({
+      issue: sourceIssue, previousStatus: "in_progress", latestRun, recoveryCause: "configuration_incomplete",
+    });
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
+    expect(action.nextAction).toBe(buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).nextAction);
+    if (configurationIncomplete.reason !== "secret_binding_missing") expect(action.nextAction).not.toMatch(/secret/i);
+    else expect(action.nextAction).toMatch(/My secrets/);
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
+    expect(notice.body).toBe(buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).body);
+  });
+
+  it("keeps one skill notice per failed run and leaves preparation diagnostics with the run", async () => {
+    const { coderId, sourceIssue } = await seedCompany();
+    const recovery = recoveryService(db, { enqueueWakeup: async () => null });
+    const run = { ...makeUnresolvedBaseRefRun(coderId, sourceIssue.id)("unused", "unused"),
+      error: "Cannot copy /private/skill-cache: fixture-private-diagnostic",
+      resultJson: { configurationIncomplete: { reason: "skill_unavailable", skillKey: "github/example/revision/prepare-project-pr" } } };
+    const second = { ...run, id: randomUUID() };
+    for (const latestRun of [run, second, second]) {
+      await recovery.escalateStrandedAssignedIssue({ issue: (await issueService(db).getById(sourceIssue.id))!,
+        previousStatus: "in_progress", latestRun, recoveryCause: "configuration_incomplete" });
+    }
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
+    expect(comments).toHaveLength(2);
+    expect(comments.map(comment => comment.metadata?.sourceRunId).sort()).toEqual([run.id, second.id].sort());
+    expect(JSON.stringify(comments)).not.toMatch(/fixture-private-diagnostic|\/private\/skill-cache/);
+  });
 
   it("bounds configuration-incomplete recovery by the unresolved base ref fingerprint", async () => {
     const { coderId, sourceIssue } = await seedCompany();
