@@ -536,4 +536,97 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
       root.unmount();
     });
   });
+
+  it("surfaces per-agent model breakdown failures both on initial expand and on background refresh", async () => {
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        apiRunCount: 2,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockRejectedValueOnce(new Error("Model endpoint failed"));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AuditHub section="costs" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Builder costs"] > div')).not.toBeNull();
+    });
+
+    const agentGroup = container.querySelector('[aria-label="Builder costs"] > div')!;
+    await act(async () => {
+      agentGroup.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Model breakdown could not be loaded. Please try again shortly.");
+    });
+
+    // Next refetch succeeds, then a later refresh fails while retaining loaded rows with a stale warning
+    mockCostsByAgentModel
+      .mockResolvedValueOnce([
+        {
+          agentId: "agent-1",
+          agentName: "Builder",
+          agentAppearance: null,
+          provider: "openai",
+          biller: "openai",
+          billingType: "metered_api",
+          model: "gpt-5",
+          costCents: 250,
+          costCentsExact: "250.0000000",
+          inputTokens: 1000,
+          cachedInputTokens: 200,
+          outputTokens: 300,
+          eventCount: 2,
+          estimatedEventCount: 0,
+          unpricedEventCount: 0,
+        },
+      ])
+      .mockRejectedValueOnce(new Error("Refresh failed"));
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["costs", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("gpt-5");
+    });
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["costs", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("gpt-5");
+      expect(container.textContent).toContain("Model breakdown could not be refreshed. Showing the last loaded data.");
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

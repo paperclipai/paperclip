@@ -413,7 +413,7 @@ export function Costs({
     staleTime: 10_000,
   });
 
-  const { data: agentModelList, isLoading: agentModelLoading } = useQuery({
+  const { data: agentModelList, isLoading: agentModelLoading, error: agentModelError } = useQuery({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
     queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
     enabled:
@@ -721,7 +721,8 @@ export function Costs({
   const overviewError = Boolean((!costSummary && costSummaryError) || (!costOverview && costOverviewError));
   const hasStaleSpendError = Boolean(
     (costSummary && costSummaryError) ||
-    (activeMainTab === "overview" && costOverview && costOverviewError),
+    (activeMainTab === "overview" && costOverview && costOverviewError) ||
+    (activeMainTab === "overview" && expandedAgents.size > 0 && agentModelList && agentModelError),
   );
   const hasStaleFinanceError = Boolean(
     (financeSummary && financeSummaryError) ||
@@ -940,6 +941,11 @@ export function Costs({
 
                               {isExpanded && modelRows.length > 0 ? (
                                 <div className="mt-3 space-y-2 border-l border-border pl-4">
+                                  {agentModelError ? (
+                                    <p role="status" className="text-xs text-muted-foreground">
+                                      Model breakdown could not be refreshed. Showing the last loaded data.
+                                    </p>
+                                  ) : null}
                                   {modelRows.map((modelRow) => {
                                     const sharePct = row.costCents > 0 ? Math.round((modelRow.costCents / row.costCents) * 100) : 0;
                                     return (
@@ -976,6 +982,10 @@ export function Costs({
                                 <div className="mt-3 border-l border-border pl-4 text-xs text-muted-foreground">
                                   Loading model breakdown…
                                 </div>
+                              ) : isExpanded && agentModelError ? (
+                                <p role="alert" className="mt-3 border-l border-border pl-4 text-xs text-destructive">
+                                  Model breakdown could not be loaded. Please try again shortly.
+                                </p>
                               ) : null}
                             </div>
                           );
