@@ -47,6 +47,32 @@ it("exports turn and tool content without raw payloads, reasoning, credentials o
   expect(spans[1].status.code).toBe(2);
   expect(spanAttributes(spans[2])).toMatchObject({ "gen_ai.usage.input_tokens": 12, "gen_ai.usage.cache_read.input_tokens": 4, "paperclip.cost.usd": 0.2 });
 });
+it.each(["plain", "escaped", "incomplete"])("masks a token in %s OpenCode shell output before export", async format => {
+  const { observer, bodies } = setup();
+  const canary = "disposable-output-marker";
+  const broker = { url: "http://127.0.0.1:9876", token: canary };
+  const encode = (token: string) => {
+    const json = JSON.stringify({ ...broker, token });
+    if (format === "escaped") return JSON.stringify(json);
+    if (format === "incomplete") return json.slice(0, -2);
+    return json;
+  };
+  const output = "Diagnostic output\n" + encode(canary);
+  observer.observe(event("turn.submitted"));
+  observer.observe(event("tool.execution.completed", {
+    name: "bash", output, status: "completed", outputTruncated: format === "incomplete",
+  }, "run-one", "shell"));
+  observer.observe(event("item.completed", { kind: "agentMessage", text: output }));
+  observer.observe(event("turn.completed"));
+  await observer.close();
+
+  const [turn, shell] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
+  expect(shell.name).toBe("tool bash");
+  expect(shell.status.code).toBe(1);
+  for (const span of [turn, shell]) {
+    expect(spanAttributes(span)["braintrust.output"]).toBe("Diagnostic output\n" + encode("[REDACTED]"));
+  }
+});
 it("honors all capture switches while retaining usage and the correct warm-run identity", async () => {
   const { observer, bodies } = setup({ ...environment, OTEL_LOG_USER_PROMPTS: "0", OTEL_LOG_ASSISTANT_RESPONSES: "0", OTEL_LOG_TOOL_CONTENT: "0" });
   for (const runId of ["first", "second"]) {
