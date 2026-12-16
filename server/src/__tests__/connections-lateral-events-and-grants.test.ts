@@ -307,6 +307,8 @@ describe.skipIf(!support.supported)("connections lateral tool_call_events, batch
 
     const grantQueries = viewerQueries.filter((q) => q.query.includes("connection_grants"));
     expect(grantQueries.length).toBe(1);
+    expect(grantQueries[0]!.query).toContain("consentedAt");
+    expect(grantQueries[0]!.query).not.toMatch(/,\s*"provider_tenant"\s*,/);
 
     const viewerById = new Map(forViewer.map((c) => [c.id, c]));
     expect(viewerById.get(aiConn!.id)).toMatchObject({

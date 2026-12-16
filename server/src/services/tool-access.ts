@@ -1102,9 +1102,10 @@ export function toolAccessService(
     | "kind"
     | "subjectUserId"
     | "credentialSecretRefs"
-    | "providerTenant"
-    | "externalCredential"
-  >;
+  > & {
+    oauthConsentedAt: string | null;
+    hasExternalCredential: boolean;
+  };
 
   async function loadConnectionAnnotationGrants(
     companyId: string,
@@ -1138,8 +1139,8 @@ export function toolAccessService(
         kind: connectionGrants.kind,
         subjectUserId: connectionGrants.subjectUserId,
         credentialSecretRefs: connectionGrants.credentialSecretRefs,
-        providerTenant: connectionGrants.providerTenant,
-        externalCredential: connectionGrants.externalCredential,
+        oauthConsentedAt: sql<string | null>`${connectionGrants.providerTenant} -> 'oauth' ->> 'consentedAt'`,
+        hasExternalCredential: sql<boolean>`${connectionGrants.externalCredential} is not null`,
       })
       .from(connectionGrants)
       .where(
