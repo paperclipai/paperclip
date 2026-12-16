@@ -2,7 +2,7 @@ import { lstat, mkdir, readdir, readFile, realpath, rename, rm, symlink, writeFi
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { environments, executionWorkspaces, issues, projectWorkspaces } from "@paperclipai/db";
+import { environments, executionWorkspaces, issueComments, issues, projectWorkspaces } from "@paperclipai/db";
 import { captureDirectorySnapshot, directorySnapshotSha256, disposeDirectorySnapshot, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,6 +13,8 @@ import { environmentService } from "../services/environments.js";
 import {
   db, externalDatabaseUrl, fixture, home, persistRecoveryInput, readIssue, reuse, support, useWorkspacePreparationHarness,
 } from "../services/heartbeat/__tests__/workspace-preparation-harness.js";
+import { startHeartbeatRuntimeServices } from "../services/heartbeat/runtime-services.js";
+import { issueService } from "../services/issues.js";
 import { prepareHeartbeatWorkspace } from "../services/heartbeat/workspace-preparation.js";
 import { nativeWorkspaceSyncInternals } from "../services/native-runtime/native-workspace-sync.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
@@ -170,6 +172,54 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
       expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
     }, 90_000);
   });
+
+  it.each(["a shared folder", "its own worktree"])("continues after a Retry, a follow-up and another Retry, for an earlier task in %s", async (kind) => {
+    const base = await earlierTask(kind === "its own worktree");
+    hosted = true;
+    let workspace = base.workspace;
+    const used = new Set<string>();
+    for (let round = 0; round < 2; round += 1) {
+      const sourceRunId = base.input.run.id;
+      await reuse(base.input, workspace);
+      base.input.task.freshWorkspace = { mode: "fresh_isolated_workspace", retryIntentId: randomUUID(), sourceRunId, retainedSourceIds: [] };
+      Object.assign(base.input.reuse, { requestedShouldReuseExisting: false, existingExecutionWorkspace: null, reusableExistingExecutionWorkspace: null });
+      const retried = await prepareHeartbeatWorkspace(db, base.input);
+      if (kind === "its own worktree") expect((await lstat(path.join(retried.executionWorkspace.cwd, ".git"))).isDirectory()).toBe(true);
+      used.add(retried.executionWorkspace.cwd);
+      workspace = retried.persistedExecutionWorkspace!;
+      base.input.task.freshWorkspace = null;
+      await reuse(base.input, workspace);
+      expect((await prepareHeartbeatWorkspace(db, base.input)).executionWorkspace.cwd).toBe(retried.executionWorkspace.cwd);
+    }
+    expect(used.size).toBe(2);
+    expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
+  }, 90_000);
+
+  it.each(["a shared folder", "its own worktree"])("tells the person about the earlier folder after an interruption, for a task in %s", async (kind) => {
+    const base = await earlierTask(kind === "its own worktree");
+    hosted = true;
+    await reuse(base.input, base.workspace);
+    const acquire = base.input.services.envOrchestrator.acquireForRun;
+    base.input.services.envOrchestrator.acquireForRun = async () => { throw new Error("sandbox did not start"); };
+    await expect(prepareHeartbeatWorkspace(db, base.input)).rejects.toThrow();
+    base.input.services.envOrchestrator.acquireForRun = acquire;
+    const moved = await executionWorkspaceService(db).getStoredById(base.issue.companyId, (await readIssue(base.issue.id)).executionWorkspaceId!);
+    expect(moved!.id).not.toBe(base.workspace.id);
+    for (let run = 0; run < 2; run += 1) {
+      await reuse(base.input, moved as never);
+      const next = await prepareHeartbeatWorkspace(db, base.input);
+      expect(next.resolvedWorkspace.unusedSavedFolder).toBeUndefined();
+      const services = () => startHeartbeatRuntimeServices(db, { run: base.input.run, agent: base.input.agent, issueId: base.issue.id, issueRef: null,
+        executionWorkspace: next.executionWorkspace, persistedExecutionWorkspace: next.persistedExecutionWorkspace, context: {},
+        issuesSvc: issueService(db), onLog: async () => {}, hostExecutionWorkspaceConfig: {}, adapterEnv: {}, workspaceOperationRecorder: next.workspaceOperationRecorder });
+      await services();
+      await services();
+    }
+    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, base.issue.id));
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain("The results of this task's earlier runs are still in the folder it used before");
+    expect(comments[0]!.body).not.toContain(base.source);
+  }, 90_000);
 
   it.each(["an unfinished repository", "a file", "nothing", "a link"])("never uses settings the task left behind when .git in the task's own folder is now %s", async (kind) => {
     const base = await earlierTask(true);

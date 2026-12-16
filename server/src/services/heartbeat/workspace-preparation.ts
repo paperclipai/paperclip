@@ -51,7 +51,7 @@ import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { isHostedTaskFolder, permittedHostFolder } from "../managed-sandbox-host-floor.js";
 import { addRepositoryWhenFolderHasNone } from "../managed-repository-checkout.js";
-import { unusedFolderText } from "./unused-saved-settings.js";
+import { nextPendingFolderNotice, PENDING_FOLDER_NOTICE_KEY, unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
@@ -1460,6 +1460,8 @@ async function prepareHeartbeatWorkspaceLocked(
     }
   }
   const coreConfigFingerprint = baseExecutionWorkspaceMetadata?.[WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY];
+  const pendingFolderNotice = issueId && (resolvedWorkspace.unusedSavedFolder || fresh)
+    ? await nextPendingFolderNotice(db, { companyId: agent.companyId, issueId, unused: resolvedWorkspace.unusedSavedFolder }) : null;
   const nextExecutionWorkspaceMetadata = {
     ...baseExecutionWorkspaceMetadata,
     ...(pluginPrepared?.metadata ?? {}),
@@ -1468,6 +1470,7 @@ async function prepareHeartbeatWorkspaceLocked(
       : {}),
     ...(taskWorkspaceOwner && !pluginPrepared ? { runnerTaskWorkspaceOwner: taskWorkspaceOwner } : {}),
     ...(providerFresh && pluginTaskWorkspace && !pluginPrepared ? { runnerTaskFreshWorkspace: providerFresh } : {}),
+    ...(pendingFolderNotice ? { [PENDING_FOLDER_NOTICE_KEY]: pendingFolderNotice } : {}),
     ...(copyOnlyProvisioning ? { [CONTROLLER_PROVISION_COPY_ONLY]: true } : {}),
     ...(persistedWorktreeInstanceRoot
       ? {

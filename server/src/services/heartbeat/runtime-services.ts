@@ -8,7 +8,7 @@ import {
   ensureRuntimeServicesForRun, listServicesNotStartedForRun, persistAdapterManagedRuntimeServices,
   type RealizedExecutionWorkspace, type RuntimeServiceRef,
 } from "../workspace-runtime.js";
-import { postUnusedSettingNotice, servicesNotStartedNotice, unusedFolderNotice, type UnusedSavedFolder } from "./unused-saved-settings.js";
+import { clearPendingFolderNotice, postUnusedSettingNotice, readPendingFolderNotice, servicesNotStartedNotice, unusedFolderNotice, type UnusedSettingNotice } from "./unused-saved-settings.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -92,9 +92,8 @@ export function prepareHeartbeatRuntimeServiceIntents(input: {
 }
 
 export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServiceContext & {
-  persistedExecutionWorkspace: { id: string } | null;
+  persistedExecutionWorkspace: { id: string; metadata?: Record<string, unknown> | null } | null;
   hostExecutionWorkspaceConfig: Record<string, unknown>;
-  unusedSavedFolder?: UnusedSavedFolder;
   skipHostProvision?: boolean;
   adapterEnv: RuntimeInput["adapterEnv"];
   workspaceOperationRecorder: RuntimeInput["recorder"];
@@ -125,10 +124,13 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
   if (notStarted) await onLog("stderr", `[paperclip] ${notStarted.body.replaceAll("\n\n", " ")}\n`);
   if (issueId) {
     try {
-      const folder = input.unusedSavedFolder ? await unusedFolderNotice(input.unusedSavedFolder, executionWorkspace) : null;
-      for (const notice of [folder, notStarted]) {
-        if (notice) await postUnusedSettingNotice(db, { companyId: agent.companyId, issueId, runId: run.id, notice, issuesSvc });
+      const pending = readPendingFolderNotice(persistedExecutionWorkspace?.metadata, issueId);
+      const post = (notice: UnusedSettingNotice) => postUnusedSettingNotice(db, { companyId: agent.companyId, issueId, runId: run.id, notice, issuesSvc });
+      if (pending) {
+        await post(unusedFolderNotice(pending, executionWorkspace));
+        await clearPendingFolderNotice(db, agent.companyId, issueId);
       }
+      if (notStarted) await post(notStarted);
     } catch (err) {
       await onLog("stderr", `[paperclip] Failed to post a notice about unused settings: ${err instanceof Error ? err.message : String(err)}\n`);
     }
