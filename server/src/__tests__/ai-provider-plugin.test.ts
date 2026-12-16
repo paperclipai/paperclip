@@ -612,13 +612,46 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       leaseId: "lease-codex-1",
     });
 
-    // 4. revokeAllForPlugin revokes active plugin connections before worker shutdown
+    // 4. revokeAllForPlugin revokes active plugin connections in bounded parallel before worker shutdown
+    const secondCreateRes = await request(app)
+      .post(`/api/companies/${companyId}/ai-connections`)
+      .send({
+        provider: "openai",
+        method: "api_key",
+        name: "Codex Plugin AI 2",
+        ownership: "shared",
+        allAgents: false,
+        agentIds: [agentId],
+        routing: {
+          kind: "plugin",
+          pluginKey,
+          protocol: "responses",
+          auth: "bearer",
+        },
+      });
+    expect(secondCreateRes.status).toBe(201);
+    const secondConnectionId = (secondCreateRes.body as { connectionId: string }).connectionId;
+
+    let activeRevokes = 0;
+    let maxConcurrentRevokes = 0;
     revokeHandler.mockClear();
+    revokeHandler.mockImplementation(async () => {
+      activeRevokes += 1;
+      maxConcurrentRevokes = Math.max(maxConcurrentRevokes, activeRevokes);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      activeRevokes -= 1;
+    });
     await aiProviderPluginService(db, workerManager).revokeAllForPlugin(pluginKey);
+    expect(maxConcurrentRevokes).toBeGreaterThanOrEqual(2);
     expect(revokeHandler).toHaveBeenCalledWith({
       companyId,
       connectionId,
     });
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId: secondConnectionId,
+    });
+    revokeHandler.mockImplementation(async () => undefined);
 
     // 5. If access is revoked mid-flight while prepareAiProviderRuntime awaits, newly minted lease is immediately revoked
     revokeHandler.mockClear();
