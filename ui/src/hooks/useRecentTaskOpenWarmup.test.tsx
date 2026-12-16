@@ -374,4 +374,92 @@ describe("useRecentTaskOpenWarmup", () => {
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-3", "id-4"]);
   });
+
+  it("latches usePreloadTaskChats per company within a mounted list so in-place view/expansion reshuffles do not re-fire chat-bootstrap", async () => {
+    function ListProbe({ companyId, listTasks, ready }: { companyId: string; listTasks: RecentTaskOpenWarmupTask[]; ready: boolean }) {
+      usePreloadTaskChats(companyId, listTasks, ready);
+      return null;
+    }
+
+    // Initial list render loads top 10 tasks
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ListProbe companyId="company-1" listTasks={tasks(10)} ready />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // Expanding all tasks or toggling Board <-> List reshuffles new tasks into the top 10
+    const reshuffled = [tasks(15)[0]!, tasks(15)[10]!, tasks(15)[11]!, tasks(15)[12]!, ...tasks(10).slice(1, 7)];
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ListProbe companyId="company-1" listTasks={reshuffled} ready />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // Switching companies resets the latch and preloads the new company once ready
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ListProbe companyId="company-2" listTasks={[tasks(15)[13]!, tasks(15)[14]!]} ready />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![0]).toBe("company-2");
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-13", "id-14"]);
+  });
+
+  it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {
+    const recentTasks = tasks(10); // id-0..id-9
+    const pageTasks = tasks(20).slice(10); // id-10..id-19 (disjoint from Recents)
+
+    function PageList() {
+      usePreloadTaskChats("company-1", pageTasks, true);
+      return null;
+    }
+
+    function AppShell({ navigationKey, showList }: { navigationKey: string; showList: boolean }) {
+      useRecentTaskOpenWarmup({ companyId: "company-1", userId: "user-1", tasks: recentTasks, navigationKey });
+      return showList ? <PageList /> : null;
+    }
+
+    // Initial landing on task list coalesces 5 page + 5 sidebar tasks (leaving id-5..id-9 un-warmed)
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/issues" showList />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    // Navigating to Project Detail -> Budget changes navigationKey without changing Recents
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/projects/proj-1/overview" showList={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/projects/proj-1/budget" showList={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+  });
 });

@@ -334,4 +334,92 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledWith(agent.id, companyId);
     expect(container.querySelector("[data-lifecycle-state]")?.getAttribute("data-lifecycle-state")).toBe("preparing");
   });
+
+  it("seeds lifecycle cache from fetchAgentDetailWithAliases and avoids duplicate UUID fetches on mount or stale revisit", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const agent = makeAgent({ companyId });
+    let resolveSecondFetch!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(agent)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveSecondFetch = resolve; }));
+
+    // Mirror production QueryClient where default staleTime is 0
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function AgentPageWithConfigForm() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(agent.urlKey, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId),
+        staleTime: 30_000,
+      });
+      const detailLifecycle = useAgentLifecycleStatus(detail.data, {
+        initialDataUpdatedAt: detail.dataUpdatedAt,
+      });
+      // Mirrors AgentConfigForm mounting with props.agent after detail loads
+      const formLifecycle = useAgentLifecycleStatus(detail.data);
+      return (
+        <div
+          data-detail-state={detailLifecycle.data?.lifecycleState ?? ""}
+          data-form-state={formLifecycle.data?.lifecycleState ?? ""}
+        />
+      );
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // 1. Initial mount: only GET /api/agents/:slug fires; lifecycle cache is seeded for both observers
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AgentPageWithConfigForm />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(agent.urlKey, companyId);
+    expect(
+      queryClient.getQueryData([...queryKeys.agents.detail(agent.id), "lifecycle", companyId]),
+    ).toEqual(agent);
+
+    // 2. Unmount, mark both detail & lifecycle stale (simulating revisit after >30s), and remount
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <div />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey), refetchType: "none" });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id), refetchType: "none" });
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AgentPageWithConfigForm />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    // Only the slug fetch should be in flight; lifecycle observers must join it instead of firing GET /api/agents/:uuid
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(mockAgentsApi.get).toHaveBeenLastCalledWith(agent.urlKey, companyId);
+
+    await act(async () => {
+      resolveSecondFetch({ ...agent, lifecycleState: "ready", lifecycleVersion: 2 });
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("[data-form-state]")?.getAttribute("data-form-state")).toBe("ready");
+  });
 });
