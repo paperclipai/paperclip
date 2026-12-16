@@ -15,6 +15,7 @@ import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { skillAccessService } from "../services/skill-access.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -256,17 +257,34 @@ export function activityRoutes(db: Db) {
       throw badRequest("Invalid activity query", parsedQuery.error.issues);
     }
 
+    const entityType = req.query.entityType as string | undefined;
+    const [readCondition, skillCondition] = await Promise.all([
+      issueReadSqlCondition(db, req.actor),
+      skillAccessService(db).activityCondition(companyId, entityType),
+    ]);
     const filters = {
       companyId,
       agentId: parsedQuery.data.agentId,
-      entityType: req.query.entityType as string | undefined,
+      entityType,
       entityId: req.query.entityId as string | undefined,
       limit: normalizeActivityLimit(Number(req.query.limit)),
-      readCondition: await issueReadSqlCondition(db, req.actor),
+      readCondition,
+      skillCondition,
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
-    const result = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, await svc.list(filters));
-    res.json(await svc.withActorNames(result));
+    const listed = await svc.list(filters);
+    const [sanitized, named] = await Promise.all([
+      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed),
+      svc.withActorNames(listed),
+    ]);
+    res.json(
+      sanitized === listed
+        ? named
+        : sanitized.map((row, index) => ({
+            ...row,
+            actorName: named[index]?.actorName ?? row.actorId,
+          })),
+    );
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
