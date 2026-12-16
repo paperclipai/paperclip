@@ -638,7 +638,8 @@ export async function reconcileTaskChatRetryReceipts(db: Db, scope: { companyId?
   const pending = await db.select().from(agentWakeupRequests).where(and(
     scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
     scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-    eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.reason, "task_retry"),
+    sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
     or(sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`,
       sql`${agentWakeupRequests.payload}#>>'{taskRetry,queuedChatRequestId}' is not null`),
   )).orderBy(agentWakeupRequests.updatedAt).limit(50);

@@ -31,6 +31,7 @@ function managedEnv(raw: string | undefined = MANAGED_RAW) {
 function stubDb(row: Record<string, unknown>) {
   const persistedSets: Array<Record<string, unknown>> = [];
   const db = {
+    execute: async () => [], // Commit-bound plugin catalog notification.
     transaction: (fn: (tx: Db) => Promise<unknown>) => fn(db),
     select: () => ({ from: () => ({ where: () => Promise.resolve([row]) }) }),
     insert: () => {

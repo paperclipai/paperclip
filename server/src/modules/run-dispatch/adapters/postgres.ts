@@ -595,7 +595,8 @@ export function createPostgresRunDispatchAdapter(
 
   async function nextScheduledRetryAt(input: { cutoff: Date | null }): Promise<number | null> {
     const [row] = await db.select({ at: heartbeatRuns.scheduledRetryAt }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.status, "scheduled_retry"),
+      .where(and(
+        sql`${heartbeatRuns.status} = 'scheduled_retry'`,
         sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
         input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined))
       .orderBy(asc(heartbeatRuns.scheduledRetryAt)).limit(1);
@@ -604,11 +605,14 @@ export function createPostgresRunDispatchAdapter(
 
   async function listDueRetries(input: ListDueRetriesInput): Promise<DueRetryRun[]> {
     const rows = await db
-      .select()
+      .select({
+        id: heartbeatRuns.id,
+        companyId: heartbeatRuns.companyId,
+      })
       .from(heartbeatRuns)
       .where(
         and(
-          eq(heartbeatRuns.status, "scheduled_retry"),
+          sql`${heartbeatRuns.status} = 'scheduled_retry'`,
           sql`jsonb_typeof(${heartbeatRuns.resultJson}->'startupCancellation') is distinct from 'object'`,
           lte(heartbeatRuns.scheduledRetryAt, input.now),
           input.cutoff ? gte(heartbeatRuns.createdAt, input.cutoff) : undefined,

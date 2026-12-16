@@ -19,7 +19,7 @@ import {
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
-import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
+import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
 
 function groupByProfile<T extends { profileId: string }>(rows: T[]) {
   const groups = new Map<string, T[]>();
@@ -442,13 +442,14 @@ export function createToolProfileService(db: Db, now: () => Date) {
       }
       const bindingsByProfile = groupByProfile(bindings);
       const agentIds = companyAgents.map(agent => agent.id);
+      const getCatalogById = createCatalogById(catalog);
       return profiles.map((profile, index) => {
         const { id, name, status, updatedAt } = profile;
         const entries = entriesByProfile[index];
         const bindings = bindingsByProfile.get(id) ?? [];
         return {
           id, name, status, updatedAt,
-          newToolsPendingCount: pendingNewToolsForProfile({ profile, entries, catalog }).length,
+          newToolsPendingCount: countPendingNewToolsForProfile({ profile, entries, catalog, catalogById: getCatalogById }),
           summary: summarizeProfile({ profile, entries, bindings, catalog, agentIds }),
         };
       });
@@ -526,12 +527,14 @@ export function createToolProfileService(db: Db, now: () => Date) {
       const connectionsById = new Map(
         connections.map((connection) => [connection.id, connection]),
       );
+      const getCatalogById = createCatalogById(catalog);
       return profiles.map((profile) =>
         buildProfileDetails({
           profile,
           entries: entriesByProfile.get(profile.id) ?? [],
           bindings: bindingsByProfile.get(profile.id) ?? [],
           catalog,
+          catalogById: getCatalogById,
           agentIds,
           applicationsById,
           connectionsById,

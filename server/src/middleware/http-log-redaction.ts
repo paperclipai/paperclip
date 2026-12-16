@@ -14,8 +14,11 @@ export const HTTP_LOG_REDACT_PATHS = [
   'req.headers["x-csrf-token"]',
   'req.headers["x-xsrf-token"]',
   'req.headers["x-api-key"]',
+  // The local board page's operator token grants board access.
+  'req.headers["x-paperclip-local-operator"]',
   // Cloud proxy credentials and signed assertions authorize tenant access.
   'req.headers["x-paperclip-cloud-tenant-token"]',
+  'req.headers["x-paperclip-cloud-tenant-stack-token"]',
   'req.headers["x-paperclip-cloud-session-id"]',
   'req.headers["x-paperclip-cloud-runtime-identity"]',
   'req.headers["x-paperclip-cloud-control"]',

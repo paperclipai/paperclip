@@ -21,11 +21,28 @@ export interface AggregatorAppCatalogEntry {
 
 // The public catalogs use different brand names for these same services.
 const SERVICE_IDENTITY_ALIASES = new Map([
+  ["bunnycdn", "bunnynet"],
+  ["cal", "calcom"],
+  ["cloudflareapikey", "cloudflare"],
   ["closeio", "close"],
+  ["filloutforms", "fillout"],
+  ["fixerio", "fixer"],
+  ["hubspotcms", "hubspot"],
+  ["hubspotcmsapi", "hubspot"],
+  ["hubspotcrm", "hubspot"],
+  ["hubspotcrmapi", "hubspot"],
+  ["ipinfoio", "ipinfo"],
+  ["loopsso", "loops"],
   ["microsoftexcel", "excel"],
   ["microsoftonedrive", "onedrive"],
   ["microsoftsharepoint", "sharepoint"],
+  ["onesignalrest", "onesignal"],
+  ["onesignalrestapi", "onesignal"],
+  ["plausibleanalytics", "plausible"],
+  ["polygon", "polygonio"],
   ["squareup", "square"],
+  ["toggltrack", "toggl"],
+  ["urlscanio", "urlscan"],
   ["x", "twitter"],
 ]);
 

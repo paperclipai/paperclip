@@ -1,5 +1,5 @@
 import { toolApplications, toolCatalogEntries, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import type { ToolCatalogEntry, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
 
 export function toProfile(row: typeof toolProfiles.$inferSelect): ToolProfile {
   return {
@@ -66,6 +66,77 @@ export const profileCatalogColumns = {
   status: toolCatalogEntries.status,
   firstSeenAt: toolCatalogEntries.firstSeenAt,
 };
+
+export const profileEffectiveSummaryCatalogColumns = {
+  id: toolCatalogEntries.id,
+  companyId: toolCatalogEntries.companyId,
+  applicationId: toolCatalogEntries.applicationId,
+  connectionId: toolCatalogEntries.connectionId,
+  entryKind: toolCatalogEntries.entryKind,
+  name: toolCatalogEntries.name,
+  toolName: toolCatalogEntries.toolName,
+  title: toolCatalogEntries.title,
+  riskLevel: toolCatalogEntries.riskLevel,
+  isReadOnly: toolCatalogEntries.isReadOnly,
+  isWrite: toolCatalogEntries.isWrite,
+  isDestructive: toolCatalogEntries.isDestructive,
+  status: toolCatalogEntries.status,
+  version: toolCatalogEntries.version,
+  versionHash: toolCatalogEntries.versionHash,
+  schemaHash: toolCatalogEntries.schemaHash,
+  firstSeenAt: toolCatalogEntries.firstSeenAt,
+  lastSeenAt: toolCatalogEntries.lastSeenAt,
+  reviewedAt: toolCatalogEntries.reviewedAt,
+  reviewedByAgentId: toolCatalogEntries.reviewedByAgentId,
+  reviewedByUserId: toolCatalogEntries.reviewedByUserId,
+  quarantinedAt: toolCatalogEntries.quarantinedAt,
+  quarantineReason: toolCatalogEntries.quarantineReason,
+  createdAt: toolCatalogEntries.createdAt,
+  updatedAt: toolCatalogEntries.updatedAt,
+};
+
+export type ProfileEffectiveSummaryCatalogEntry = Pick<
+  typeof toolCatalogEntries.$inferSelect,
+  keyof typeof profileEffectiveSummaryCatalogColumns
+>;
+
+export function toSummaryCatalogEntry(
+  row: ProfileEffectiveSummaryCatalogEntry,
+): ToolCatalogEntry {
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    applicationId: row.applicationId,
+    connectionId: row.connectionId,
+    entryKind: row.entryKind,
+    name: row.name,
+    toolName: row.toolName,
+    title: row.title,
+    description: null,
+    inputSchema: {},
+    outputSchema: null,
+    annotations: {},
+    icons: null,
+    riskLevel: row.riskLevel,
+    isReadOnly: row.isReadOnly,
+    isWrite: row.isWrite,
+    isDestructive: row.isDestructive,
+    status: row.status,
+    addedAt: row.firstSeenAt,
+    version: row.version,
+    versionHash: row.versionHash,
+    schemaHash: row.schemaHash,
+    firstSeenAt: row.firstSeenAt,
+    lastSeenAt: row.lastSeenAt,
+    reviewedAt: row.reviewedAt,
+    reviewedByAgentId: row.reviewedByAgentId,
+    reviewedByUserId: row.reviewedByUserId,
+    quarantinedAt: row.quarantinedAt,
+    quarantineReason: row.quarantineReason,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
 
 export const profileReviewCatalogColumns = {
   ...profileCatalogColumns,
@@ -215,20 +286,34 @@ export function profileCoversCatalogScope(input: {
   );
 }
 
-export function pendingNewToolsForProfile(input: {
+function buildCatalogById(catalog: ProfileCatalogEntry[]): Map<string, ProfileCatalogEntry> {
+  const map = new Map<string, ProfileCatalogEntry>();
+  for (const entry of catalog) map.set(entry.id, entry);
+  return map;
+}
+
+export function createCatalogById(catalog: ProfileCatalogEntry[]): () => Map<string, ProfileCatalogEntry> {
+  let cached: Map<string, ProfileCatalogEntry> | undefined;
+  return () => (cached ??= buildCatalogById(catalog));
+}
+
+function resolvePendingScope(input: {
   profile: Pick<typeof toolProfiles.$inferSelect, "status" | "defaultAction" | "newToolsReviewedAt" | "createdAt">;
   entries: ProfileSummaryEntry[];
   catalog: ProfileCatalogEntry[];
-  applicationsById?: Map<string, ProfileApplication>;
-  connectionsById?: Map<string, ProfileConnection>;
-}): ToolProfileNewToolReviewItem[] {
+  catalogById?: Map<string, ProfileCatalogEntry> | (() => Map<string, ProfileCatalogEntry>);
+}): {
+  watermark: Date;
+  coveredApplications: Set<string | null>;
+  coveredConnections: Set<string | null>;
+  explicitlyReviewed: (entry: ProfileCatalogMatch) => boolean;
+} | null {
   if (
     input.profile.status !== "active" ||
     input.profile.defaultAction !== "deny"
   )
-    return [];
-  const watermark = input.profile.newToolsReviewedAt ?? input.profile.createdAt;
-  const catalogById = new Map(input.catalog.map((entry) => [entry.id, entry]));
+    return null;
+  let catalogById: Map<string, ProfileCatalogEntry> | undefined;
   const coveredApplications = new Set<string | null>();
   const coveredConnections = new Set<string | null>();
   for (const entry of input.entries) {
@@ -236,40 +321,88 @@ export function pendingNewToolsForProfile(input: {
     if (entry.selectorType === "application") coveredApplications.add(entry.applicationId);
     else if (entry.selectorType === "connection") coveredConnections.add(entry.connectionId);
     else if (entry.selectorType === "catalog_entry" && entry.catalogEntryId) {
+      if (!catalogById) {
+        catalogById = typeof input.catalogById === "function"
+          ? input.catalogById()
+          : (input.catalogById ?? buildCatalogById(input.catalog));
+      }
       const scopedEntry = catalogById.get(entry.catalogEntryId);
       if (!scopedEntry) continue;
       coveredConnections.add(scopedEntry.connectionId);
       if (scopedEntry.applicationId) coveredApplications.add(scopedEntry.applicationId);
     }
   }
-  if (coveredApplications.size === 0 && coveredConnections.size === 0) return [];
-  const explicitlyReviewed = profileCatalogMatcher(input.entries);
+  if (coveredApplications.size === 0 && coveredConnections.size === 0) return null;
+  return {
+    watermark: input.profile.newToolsReviewedAt ?? input.profile.createdAt,
+    coveredApplications,
+    coveredConnections,
+    explicitlyReviewed: profileCatalogMatcher(input.entries),
+  };
+}
 
-  return input.catalog
-    .filter((catalogEntry) =>
+export function countPendingNewToolsForProfile(input: {
+  profile: Pick<typeof toolProfiles.$inferSelect, "status" | "defaultAction" | "newToolsReviewedAt" | "createdAt">;
+  entries: ProfileSummaryEntry[];
+  catalog: ProfileCatalogEntry[];
+  catalogById?: Map<string, ProfileCatalogEntry> | (() => Map<string, ProfileCatalogEntry>);
+}): number {
+  const scope = resolvePendingScope(input);
+  if (!scope) return 0;
+  let count = 0;
+  for (const catalogEntry of input.catalog) {
+    if (
       (catalogEntry.status === "active" || catalogEntry.status === "quarantined")
-      && catalogEntry.firstSeenAt > watermark
-      && (coveredApplications.has(catalogEntry.applicationId) || coveredConnections.has(catalogEntry.connectionId))
-      && !explicitlyReviewed(catalogEntry),
-    )
-    .map((catalogEntry) => ({
-      catalogEntryId: catalogEntry.id,
-      applicationId: catalogEntry.applicationId,
-      applicationName: catalogEntry.applicationId
-        ? (input.applicationsById?.get(catalogEntry.applicationId)?.name ??
-          null)
-        : null,
-      connectionId: catalogEntry.connectionId,
-      connectionName:
-        input.connectionsById?.get(catalogEntry.connectionId)?.name ?? null,
-      toolName: catalogEntry.toolName,
-      title: catalogEntry.title ?? null,
-      description: catalogEntry.description ?? null,
-      capability: catalogEntry.riskLevel,
-      riskLevel: catalogEntry.riskLevel,
-      addedAt: catalogEntry.firstSeenAt,
-      firstSeenAt: catalogEntry.firstSeenAt,
-    }));
+      && catalogEntry.firstSeenAt > scope.watermark
+      && (scope.coveredApplications.has(catalogEntry.applicationId) || scope.coveredConnections.has(catalogEntry.connectionId))
+      && !scope.explicitlyReviewed(catalogEntry)
+    ) {
+      count++;
+    }
+  }
+  return count;
+}
+
+export function pendingNewToolsForProfile(input: {
+  profile: Pick<typeof toolProfiles.$inferSelect, "status" | "defaultAction" | "newToolsReviewedAt" | "createdAt">;
+  entries: ProfileSummaryEntry[];
+  catalog: ProfileCatalogEntry[];
+  catalogById?: Map<string, ProfileCatalogEntry> | (() => Map<string, ProfileCatalogEntry>);
+  applicationsById?: Map<string, ProfileApplication>;
+  connectionsById?: Map<string, ProfileConnection>;
+}): ToolProfileNewToolReviewItem[] {
+  const scope = resolvePendingScope(input);
+  if (!scope) return [];
+
+  const items: ToolProfileNewToolReviewItem[] = [];
+  for (const catalogEntry of input.catalog) {
+    if (
+      (catalogEntry.status === "active" || catalogEntry.status === "quarantined")
+      && catalogEntry.firstSeenAt > scope.watermark
+      && (scope.coveredApplications.has(catalogEntry.applicationId) || scope.coveredConnections.has(catalogEntry.connectionId))
+      && !scope.explicitlyReviewed(catalogEntry)
+    ) {
+      items.push({
+        catalogEntryId: catalogEntry.id,
+        applicationId: catalogEntry.applicationId,
+        applicationName: catalogEntry.applicationId
+          ? (input.applicationsById?.get(catalogEntry.applicationId)?.name ??
+            null)
+          : null,
+        connectionId: catalogEntry.connectionId,
+        connectionName:
+          input.connectionsById?.get(catalogEntry.connectionId)?.name ?? null,
+        toolName: catalogEntry.toolName,
+        title: catalogEntry.title ?? null,
+        description: catalogEntry.description ?? null,
+        capability: catalogEntry.riskLevel,
+        riskLevel: catalogEntry.riskLevel,
+        addedAt: catalogEntry.firstSeenAt,
+        firstSeenAt: catalogEntry.firstSeenAt,
+      });
+    }
+  }
+  return items;
 }
 
 export function buildProfileDetails(input: {
@@ -277,20 +410,20 @@ export function buildProfileDetails(input: {
   entries: Array<typeof toolProfileEntries.$inferSelect>;
   bindings: Array<typeof toolProfileBindings.$inferSelect>;
   catalog: ProfileCatalogEntry[];
+  catalogById?: Map<string, ProfileCatalogEntry> | (() => Map<string, ProfileCatalogEntry>);
   agentIds: string[];
   applicationsById?: Map<string, ProfileApplication>;
   connectionsById?: Map<string, ProfileConnection>;
 }): ToolProfileWithDetails {
-  const pendingNewTools = pendingNewToolsForProfile({
+  const newToolsPendingCount = countPendingNewToolsForProfile({
     profile: input.profile,
     entries: input.entries,
     catalog: input.catalog,
-    applicationsById: input.applicationsById,
-    connectionsById: input.connectionsById,
+    catalogById: input.catalogById,
   });
   return {
     ...toProfile(input.profile),
-    newToolsPendingCount: pendingNewTools.length,
+    newToolsPendingCount,
     entries: input.entries.map(toProfileEntry),
     bindings: input.bindings.map(toProfileBinding),
     summary: summarizeProfile(input),

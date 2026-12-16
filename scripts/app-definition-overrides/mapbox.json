@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "slug": "mapbox",
+  "name": "Mapbox",
+  "description": "Search and geocode places, compute routes, isochrones, travel matrices, elevations, spatial geometry, and render interactive Mapbox maps from your Paperclip agents.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/mapbox.svg",
+    "darkLogoUrl": "/brands/apps/mapbox-dark.svg"
+  },
+  "urlPatterns": [
+    "https://console.mapbox.com/*",
+    "https://account.mapbox.com/*",
+    "https://mcp.mapbox.com/*"
+  ],
+  "docsUrl": "https://mcp.mapbox.com/docs/mcp",
+  "agentInstructions": {
+    "id": "mapbox-default-v1",
+    "version": 1,
+    "summary": "Tell agents how to use Mapbox geocoding, routing, spatial geometry, and map rendering tools.",
+    "text": "Use Mapbox when geocoding addresses or places, calculating driving/walking/cycling routes, travel-time matrices, isochrones, elevations, spatial geometry operations, or rendering maps.\n\n- Start with `search_and_geocode_tool` or `reverse_geocode_tool` to resolve exact `[longitude, latitude]` coordinates before calling `directions_tool`, `matrix_tool`, `isochrone_tool`, or `elevation_tool`.\n- Remember Mapbox coordinates use `[longitude, latitude]` order.\n- When displaying geographic results, use `render_map_tool` or `static_map_image_tool` when visual map output is helpful, and keep `feedback_tool` / `report_tool` for explicit user-requested map feedback."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "area_tool",
+      "bbox_tool",
+      "bearing_tool",
+      "buffer_tool",
+      "category_list_tool",
+      "category_search_tool",
+      "centroid_tool",
+      "convex_tool",
+      "destination_tool",
+      "difference_tool",
+      "directions_tool",
+      "distance_tool",
+      "elevation_tool",
+      "ground_location_tool",
+      "intersect_tool",
+      "isochrone_tool",
+      "length_tool",
+      "list_public_tokens_tool",
+      "map_matching_tool",
+      "matrix_tool",
+      "midpoint_tool",
+      "nearest_point_on_line_tool",
+      "nearest_point_tool",
+      "optimization_tool",
+      "place_details_tool",
+      "points_within_polygon_tool",
+      "render_map_tool",
+      "resource_reader_tool",
+      "reverse_geocode_tool",
+      "search_and_geocode_tool",
+      "simplify_tool",
+      "static_map_image_tool",
+      "union_tool"
+    ],
+    "write": [
+      "feedback_tool",
+      "report_tool"
+    ],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect with Mapbox access token",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to Mapbox's hosted MCP server using a Mapbox access token (`pk.eyJ...`) with no browser redirect.",
+      "defaults": {
+        "serverUrl": "https://mcp.mapbox.com/mcp"
+      },
+      "guidanceMd": "Copy your Mapbox public access token (`pk.eyJ...`) from Mapbox Console -> Access tokens. Paperclip stores the token in its encrypted vault and sends it as a Bearer header to `https://mcp.mapbox.com/mcp`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Mapbox Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "pk.eyJ...",
+          "secret": true,
+          "helperMd": "Find your default public token (pk.eyJ...) or create a scoped token at https://console.mapbox.com/account/access-tokens/."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://console.mapbox.com/account/access-tokens/",
+        "docs": "https://mcp.mapbox.com/docs/mcp"
+      }
+    },
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Mapbox (OAuth)",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "oauthClientRegistration": "dcr",
+      "whenToUse": "Sign in with your Mapbox account in the browser using OAuth 2.0 DCR.",
+      "defaults": {
+        "serverUrl": "https://mcp.mapbox.com/mcp",
+        "scopesHint": [
+          "styles:tiles",
+          "styles:read",
+          "fonts:read",
+          "datasets:read",
+          "tokens:read",
+          "user-feedback:read",
+          "user-feedback:write"
+        ]
+      },
+      "guidanceMd": "Sign in to Mapbox in the browser using OAuth 2.0 DCR against `https://mcp.mapbox.com/mcp`.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://mcp.mapbox.com/docs/mcp"
+      }
+    }
+  ]
+}

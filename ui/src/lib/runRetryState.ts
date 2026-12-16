@@ -29,6 +29,17 @@ const RETRY_REASON_LABELS: Record<string, string> = {
   assignment_recovery: "Assignment recovery",
   issue_continuation_needed: "Continuation needed",
   max_turns_continuation: "Max-turn continuation",
+  interrupted_preparation: "Interrupted setup",
+  server_restart: "Server update",
+  storage_unavailable_wait: "Waiting for storage",
+  ai_connection_busy: "Waiting for AI connection",
+  agent_directory_wait: "Waiting for agent files",
+  workspace_busy: "Waiting for workspace",
+  runtime_update_wait: "Waiting for computer update",
+  runner_revision_wait: "Waiting for Runner update",
+  environment_provider_wait: "Waiting for sandbox provider",
+  interaction_continuation_infra_retry: "Temporary interruption",
+  native_safe_replacement: "Fresh session continuation",
 };
 
 function readNonEmptyString(value: unknown) {

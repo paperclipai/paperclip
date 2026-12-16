@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "slug": "novu",
+  "name": "Novu",
+  "description": "Inspect subscribers, workflows, topics, and notification activity, and create subscribers or trigger notification workflows in Novu.",
+  "categories": [
+    "communication",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/novu.png"
+  },
+  "urlPatterns": [
+    "https://dashboard.novu.co/*",
+    "https://api.novu.co/*"
+  ],
+  "docsUrl": "https://docs.novu.co/api-reference/overview",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.novu.co/api-reference/overview",
+    "quarantineNewEntries": true,
+    "read": [
+      "novu_list_subscribers",
+      "novu_get_subscriber",
+      "novu_list_workflows",
+      "novu_list_topics",
+      "novu_list_notifications"
+    ],
+    "write": [
+      "novu_create_subscriber",
+      "novu_trigger_event"
+    ],
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "novu-default-v1",
+    "version": 1,
+    "text": "Use Novu read tools freely to inspect subscribers, workflows, topics, and notification delivery logs. Before creating or updating a subscriber or triggering a notification workflow, confirm the target environment, workflow identifier, and recipient so you do not send unintended live messages, and pass only non-secret template fields. If a write fails or times out with an unknown outcome, inspect recent notifications or subscribers before retrying to avoid duplicate deliveries."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Novu API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Novu environment using its API key from Novu Dashboard -> API Keys.",
+      "defaults": {
+        "serverUrl": "https://api.novu.co/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Novu API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter your Novu environment API key",
+          "secret": true,
+          "helperMd": "Copy your environment API key from Novu Dashboard -> API Keys. Paperclip vaults it and sends it as an ApiKey authorization header."
+        }
+      ],
+      "guidanceMd": "Enter your Novu environment API key. Paperclip verifies access with GET /v1/subscribers?page=0&limit=1 and defaults all 7 tools (5 read, 2 write) to Allowed; narrow write permissions anytime on Permissions.",
+      "warnings": [
+        "Triggering a workflow can send real emails, SMS, push, or in-app notifications to recipients. Use a Development environment key for testing and narrow write permissions on Permissions for production."
+      ],
+      "consoleLinks": {
+        "keys": "https://dashboard.novu.co/",
+        "docs": "https://docs.novu.co/api-reference/overview"
+      },
+      "riskTier": "S2",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Inspect Novu subscribers, workflows, topics, and notifications, and create subscribers or trigger workflows."
+      }
+    }
+  ]
+}
