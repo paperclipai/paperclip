@@ -8454,6 +8454,62 @@ function hasRetiredSessionContinuityBreak(
   return false;
 }
 
+export async function resolveResumedIncompleteHarnessRecovery(input: {
+  root: string;
+  backupAvailable: boolean;
+  incompleteReason: string | null | undefined;
+  reusableLeaseConfigured: boolean | undefined;
+  restartableBootstrap: boolean;
+  restoreDurableBackup: () => Promise<void>;
+  takeProvenBootstrapRestart: () => Promise<boolean>;
+  retiredSourceBackupAuthorized: () => Promise<boolean>;
+  claimUntouchedRemoteSession: () => Promise<boolean>;
+}): Promise<"proven_restart" | "restore_retired_source" | "untouched_session" | "fail_closed"> {
+  let resumedBackupAvailable = input.backupAvailable;
+  if (!resumedBackupAvailable) {
+    // A warm fast path may have skipped eager failover backup prefetch when a
+    // live owner was retained; lazily load any durable backup now that resumed
+    // remote state is incomplete.
+    await input.restoreDurableBackup();
+    resumedBackupAvailable = harnessBackupCandidates(input.root).some(
+      (candidate) => existsSync(resolve(candidate, "manifest.json")),
+    );
+  }
+  const provenRestart = input.restartableBootstrap && !resumedBackupAvailable
+    && await input.takeProvenBootstrapRestart();
+  // A resumed allocation that never held this session (for example the created
+  // lease of a run that failed before restoring) takes the backup under the
+  // same retired-or-idle source proof.
+  const restoresRetiredSource = !provenRestart && input.incompleteReason === "unavailable"
+    && resumedBackupAvailable && input.reusableLeaseConfigured === true
+    && await input.retiredSourceBackupAuthorized();
+  if (restoresRetiredSource) return "restore_retired_source";
+  if ((input.incompleteReason !== "unavailable" && !provenRestart) || resumedBackupAvailable
+    || !(await input.claimUntouchedRemoteSession())) {
+    return "fail_closed";
+  }
+  return provenRestart ? "proven_restart" : "untouched_session";
+}
+
+export function shouldFastPathWarmControllerRestore(input: {
+  execution: NativeExecutionInput;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredContinuityBreak: boolean;
+  retainedRunId: string | undefined;
+  existingIdentity: Record<string, unknown> | null;
+}): boolean {
+  if (input.retiredContinuityBreak || !input.retainedRunId) return false;
+  if (input.runnerExecutionTarget?.kind !== "remote") return false;
+  // Require explicit proven sandbox lease reuse for sandbox targets; created,
+  // replacement, or unproven leases still prefetch durable failover backups.
+  if (input.runnerExecutionTarget.transport === "sandbox"
+    && input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome !== "resumed") {
+    return false;
+  }
+  return durableIdentityMatchesSession(input.existingIdentity, input.execution)
+    && input.existingIdentity.runId === input.retainedRunId;
+}
+
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
@@ -8467,6 +8523,20 @@ async function restoreWarmRunnerdController(input: {
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
+  // Fast-path an active in-memory warm owner reusing a proven resumed sandbox
+  // when the durable identity on disk already matches that owner. Retaining
+  // that owner makes the checkpoint restore steps below no-ops; if a resumed
+  // sandbox later discovers incomplete remote harness state, that path lazily
+  // restores the durable backup before deciding recovery or fail-closed.
+  if (shouldFastPathWarmControllerRestore({
+    execution: input.execution,
+    runnerExecutionTarget: input.runnerExecutionTarget,
+    retiredContinuityBreak,
+    retainedRunId: idleWarmNativeSessionOwnerRunId(input),
+    existingIdentity: readRunnerdDurableIdentity(root),
+  })) {
+    return;
+  }
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
@@ -19741,22 +19811,25 @@ async function createRunnerdBackendWithinSessionClaim(
                       !state.runnerState ||
                       !state.providerSessionIdentity
                     ) {
-                      const provenRestart = restartableBootstrapState(state) && !backupAvailable
-                        && await moveInterruptedBootstrapSessionAside()
-                        && takeRemoteBootstrapRestartProof(input.execution.binding.runId);
-                      // A resumed allocation that never held this session (for example
-                      // the created lease of a run that failed before restoring) takes
-                      // the backup under the same retired-or-idle source proof.
-                      const restoresRetiredSource = !provenRestart && state.incompleteReason === "unavailable"
-                        && backupAvailable && remoteTarget.reusableLeaseConfigured === true
-                        && await retiredSourceBackupAuthorized();
-                      if (restoresRetiredSource) {
+                      const decision = await resolveResumedIncompleteHarnessRecovery({
+                        root,
+                        backupAvailable,
+                        incompleteReason: state.incompleteReason,
+                        reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
+                        restartableBootstrap: restartableBootstrapState(state),
+                        restoreDurableBackup: () => restoreDurableHarnessForExecution(input.db, input.execution, root),
+                        takeProvenBootstrapRestart: async () =>
+                          await moveInterruptedBootstrapSessionAside()
+                          && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
+                        retiredSourceBackupAuthorized,
+                        claimUntouchedRemoteSession,
+                      });
+                      if (decision === "restore_retired_source") {
                         await measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
                           attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
                             lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason: "state_absent" },
                         });
-                      } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
-                          !(await claimUntouchedRemoteSession())) {
+                      } else if (decision === "fail_closed") {
                         throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
                     } else {
