@@ -16,7 +16,6 @@ export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string
     queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
   });
   const connections = useQuery({
     queryKey: queryKeys.tools.connections(companyId),

@@ -76,15 +76,44 @@ import type {
 } from "@paperclipai/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
 import { BROWSER_DATA_OWNER_KEY } from "@/lib/account-browser-data";
+import { connectivity } from "@/lib/connectivity";
 
-const EFFECTIVE_PROFILES_COALESCE_WINDOW_MS = 2_500;
+// Short window (< LiveUpdatesProvider's 1,000 ms minimum reconnect backoff)
+// coalesces back-to-back initial mount + route_sync refetches without blocking
+// real disconnect/reconnect refreshes.
+const EFFECTIVE_PROFILES_COALESCE_WINDOW_MS = 750;
+const MAX_RECENT_EFFECTIVE_PROFILES_ENTRIES = 16;
 
 interface RecentEffectiveProfilesEntry {
   promise: Promise<ToolProfileEffectiveSummary>;
   expiresAt: number | null;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const recentEffectiveProfilesByKey = new Map<string, RecentEffectiveProfilesEntry>();
+
+function deleteRecentEffectiveProfilesEntry(key: string): void {
+  const existing = recentEffectiveProfilesByKey.get(key);
+  if (!existing) return;
+  if (existing.cleanupTimer !== null) {
+    clearTimeout(existing.cleanupTimer);
+    existing.cleanupTimer = null;
+  }
+  recentEffectiveProfilesByKey.delete(key);
+}
+
+function pruneRecentEffectiveProfilesEntries(now: number): void {
+  for (const [key, entry] of recentEffectiveProfilesByKey) {
+    if (entry.expiresAt !== null && entry.expiresAt <= now) {
+      deleteRecentEffectiveProfilesEntry(key);
+    }
+  }
+  while (recentEffectiveProfilesByKey.size >= MAX_RECENT_EFFECTIVE_PROFILES_ENTRIES) {
+    const oldestKey = recentEffectiveProfilesByKey.keys().next().value;
+    if (oldestKey === undefined) break;
+    deleteRecentEffectiveProfilesEntry(oldestKey);
+  }
+}
 
 function currentEffectiveProfilesOwnerKey(): string {
   if (typeof window === "undefined") return "";
@@ -100,7 +129,28 @@ function currentEffectiveProfilesOwnerKey(): string {
 }
 
 export function clearEffectiveProfilesForAgentCache(): void {
+  for (const entry of recentEffectiveProfilesByKey.values()) {
+    if (entry.cleanupTimer !== null) clearTimeout(entry.cleanupTimer);
+  }
   recentEffectiveProfilesByKey.clear();
+}
+
+export function __recentEffectiveProfilesCacheSizeForTests(): number {
+  return recentEffectiveProfilesByKey.size;
+}
+
+connectivity.onRecover(clearEffectiveProfilesForAgentCache);
+connectivity.subscribe(() => {
+  if (connectivity.getSnapshot().status !== "online") {
+    clearEffectiveProfilesForAgentCache();
+  }
+});
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("online", clearEffectiveProfilesForAgentCache);
+  window.addEventListener("offline", clearEffectiveProfilesForAgentCache);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", clearEffectiveProfilesForAgentCache);
 }
 
 const mutatingApi = {
@@ -629,10 +679,11 @@ export const toolsApi = {
     mutatingApi.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
   getEffectiveProfilesForAgent: (companyId: string, agentId: string, options?: RequestOptions) => {
     const path = `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`;
-    if (options?.fresh || options?.signal) {
+    if (options?.fresh || options?.signal || connectivity.getSnapshot().status !== "online") {
       return api.get<ToolProfileEffectiveSummary>(path, options);
     }
     const now = Date.now();
+    pruneRecentEffectiveProfilesEntries(now);
     const key = `${currentEffectiveProfilesOwnerKey()}:${companyId}:${agentId}`;
     const existing = recentEffectiveProfilesByKey.get(key);
     if (existing && (existing.expiresAt === null || existing.expiresAt > now)) {
@@ -641,17 +692,25 @@ export const toolsApi = {
     const entry: RecentEffectiveProfilesEntry = {
       promise: Promise.resolve(undefined as never),
       expiresAt: null,
+      cleanupTimer: null,
     };
     entry.promise = api.get<ToolProfileEffectiveSummary>(path, options).then(
       (value) => {
         if (recentEffectiveProfilesByKey.get(key) === entry) {
           entry.expiresAt = Date.now() + EFFECTIVE_PROFILES_COALESCE_WINDOW_MS;
+          const timer = setTimeout(() => {
+            if (recentEffectiveProfilesByKey.get(key) === entry) {
+              deleteRecentEffectiveProfilesEntry(key);
+            }
+          }, EFFECTIVE_PROFILES_COALESCE_WINDOW_MS);
+          (timer as { unref?: () => void }).unref?.();
+          entry.cleanupTimer = timer;
         }
         return value;
       },
       (error) => {
         if (recentEffectiveProfilesByKey.get(key) === entry) {
-          recentEffectiveProfilesByKey.delete(key);
+          deleteRecentEffectiveProfilesEntry(key);
         }
         throw error;
       },
