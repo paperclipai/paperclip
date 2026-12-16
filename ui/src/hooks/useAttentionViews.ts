@@ -91,14 +91,24 @@ export function useAttentionViewFeed(
       return feed;
     },
     enabled: !!companyId && !!userId && (options.enabled ?? true),
+    placeholderData: (previousData, previousQuery) => {
+      if (!previousData || !previousQuery || !companyId || !userId) return undefined;
+      if (previousData.companyId !== companyId) return undefined;
+      const [, previousCompanyId, previousUserId, previousView] = previousQuery.queryKey as readonly unknown[];
+      if (previousCompanyId !== companyId || previousUserId !== userId) return undefined;
+      if (previousView === "waiting" || view === "waiting" || previousView === "archived" || view === "archived") {
+        return undefined;
+      }
+      return previousData;
+    },
     refetchOnWindowFocus: true,
     refetchInterval: options.refetchInterval,
   });
   useEffect(() => {
-    if (companyId && userId && query.data) {
+    if (companyId && userId && query.data && !query.isPlaceholderData) {
       seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
     }
-  }, [companyId, userId, view, query.data, query.dataUpdatedAt, queryClient]);
+  }, [companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
   return query;
 }
 

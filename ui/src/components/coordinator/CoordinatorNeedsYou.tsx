@@ -184,7 +184,10 @@ export function CoordinatorNeedsYou() {
     });
   }, [feed.dataUpdatedAt]);
   const feedView = useQueryView(feed);
-  const feedWaiting = feedView.kind === "loading" || feedView.kind === "reconnecting";
+  const feedWaiting =
+    feedView.kind === "loading" ||
+    feedView.kind === "reconnecting" ||
+    (feed.isPlaceholderData && (feed.data?.items.length ?? 0) === 0);
   const latestCounts = useMemo(() => {
     const candidates = [feed, mineFeedCache, summary].filter((snapshot) => snapshot.data !== undefined);
     return candidates.sort(
@@ -270,7 +273,7 @@ export function CoordinatorNeedsYou() {
   useEffect(() => {
     if (!deepLinkDecisionId || !selectedCompanyId) return;
     if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
-      if (!feedWaiting && everyone && view !== "all") setView("all");
+      if (!feedWaiting && !feed.isPlaceholderData && everyone && view !== "all") setView("all");
       return;
     }
     // A saved decision link takes precedence over local toolbar filters and the
@@ -285,7 +288,7 @@ export function CoordinatorNeedsYou() {
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams]);
   const keptProjectId = waitingOpen ? undefined : toolbar.project?.id;
   const keptProjectName = waitingOpen ? undefined : toolbar.project?.name;
   const projects = useMemo(() => {
