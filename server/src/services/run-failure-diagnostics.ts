@@ -23,6 +23,7 @@ import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -281,6 +282,12 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
     if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
   }
+  const stagedAttachment = readNativeStagedAttachmentError(options.error) ??
+    readNativeStagedAttachmentError(options.nativeCloseFailure);
+  if (stagedAttachment) {
+    execution.nativeStagedAttachmentCheck = stagedAttachment.check;
+    if (stagedAttachment.refusedBy.length) execution.nativeStagedAttachmentRefusedBy = stagedAttachment.refusedBy.join(",");
+  }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
     const diagnostic = readWorkspaceBaseRefDiagnostic(read(configuration, "baseRefDiagnostic"));
@@ -491,7 +498,7 @@ export function sanitizeRunFailureDiagnostics(raw: RunFailureDiagnostics): RunFa
       typeof value === "string" ? text(value, `${prefix}.${key}`, limits[key] ?? 200) : value,
     ]));
   return {
-    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024 }),
+    execution: context(raw.execution, "execution", { remoteRunnerFreshRelaunchRefusedBy: 1024, nativeStagedAttachmentRefusedBy: 1024 }),
     adapter: context(raw.adapter, "adapter", { causeMessage: 2048, stackPreview: 8192 }),
     provider: context(raw.provider, "provider", { title: 4096, details: 12288 }),
     exceptions: raw.exceptions.map((entry, i) => context(entry as Context, `exceptions.${i}`, { message: 2048, stack: 8192 })),

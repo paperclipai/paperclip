@@ -20490,8 +20490,12 @@ describe("runnerd provider runtime wiring", () => {
           runnerExecutionTarget: { kind: "remote", transport: "sandbox", leaseId: "attachment-lease", remoteCwd: "/workspace",
             runner: { execute: vi.fn() }, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never });
         if (mode === "attached") { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
-        else await expect(resume).rejects.toThrow(mode === "changed-template" ? "staged_attachment_binding_mismatch"
-          : mode === "changed-preparation" ? "native_attachment_admission_changed" : "staged_attachment_recovery_unproven");
+        else if (mode === "changed-admission" || mode === "changed-template-digest") {
+          await expect(resume).rejects.toMatchObject({ message: "native_runner_staged_attachment_recovery_unproven",
+            nativeStagedAttachment: { check: "restart_proof",
+              refusedBy: [mode === "changed-admission" ? "admission_changed" : "template_changed"] } });
+        } else await expect(resume).rejects.toThrow(mode === "changed-template" ? "staged_attachment_binding_mismatch"
+          : "native_attachment_admission_changed");
         expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledWith(expect.objectContaining({ binding: expect.objectContaining({
           companyId: current.binding.companyId, issueId: current.binding.issueId, agentId: current.binding.agentId, runId: current.binding.runId,
         }) }));
@@ -20499,11 +20503,13 @@ describe("runnerd provider runtime wiring", () => {
     });
 
   it.each([
-    { label: "a sandbox this run created", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/workspace", admitted: true },
-    { label: "a replacement sandbox", outcome: "replacement", providerLeaseId: "sandbox", remoteCwd: "/workspace", admitted: false },
-    { label: "another provider lease", outcome: "created", providerLeaseId: "other-sandbox", remoteCwd: "/workspace", admitted: false },
-    { label: "another remote directory", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/elsewhere", admitted: false },
-  ] as const)("binds a staged attachment restart to the claimed sandbox lease: $label", async ({ outcome, providerLeaseId, remoteCwd, admitted }) => {
+    { label: "a sandbox this run created", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/workspace", refusedBy: null },
+    { label: "a replacement sandbox", outcome: "replacement", providerLeaseId: "sandbox", remoteCwd: "/workspace", refusedBy: ["sandbox_replaced"] },
+    { label: "another provider lease", outcome: "created", providerLeaseId: "other-sandbox", remoteCwd: "/workspace", refusedBy: ["provider_lease_changed"] },
+    { label: "another remote directory", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/elsewhere", refusedBy: ["remote_cwd_changed"] },
+    { label: "a replacement sandbox elsewhere", outcome: "replacement", providerLeaseId: "other-sandbox", remoteCwd: "/elsewhere",
+      refusedBy: ["sandbox_replaced", "provider_lease_changed", "remote_cwd_changed"] },
+  ] as const)("binds a staged attachment restart to the claimed sandbox lease: $label", async ({ outcome, providerLeaseId, remoteCwd, refusedBy }) => {
     const current = scopedNativeExecution(`staged-attachment-lease-${outcome}-${providerLeaseId}-${remoteCwd.length}`);
     current.task.prompt = "Inspect attachment ref:original";
     const root = await initializeScopedRunnerRoot(current, "attachment-runner");
@@ -20531,8 +20537,12 @@ describe("runnerd provider runtime wiring", () => {
           remote: { kind: "sandbox", leaseId: "attachment-lease", providerLeaseId: "sandbox", remoteCwd: "/workspace" } } as never,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", leaseId: "attachment-lease", remoteCwd,
           runner: { execute: vi.fn() }, sandboxLeaseAcquisition: { outcome, providerLeaseId } } as never });
-      if (admitted) { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
-      else { await expect(resume).rejects.toThrow("staged_attachment_recovery_unproven"); expect(verify).not.toHaveBeenCalled(); }
+      if (!refusedBy) { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
+      else {
+        await expect(resume).rejects.toMatchObject({ message: "native_runner_staged_attachment_recovery_unproven",
+          nativeStagedAttachment: { check: "restart_proof", refusedBy } });
+        expect(verify).not.toHaveBeenCalled();
+      }
     } finally { restore.mockRestore(); header.mockRestore(); verify.mockRestore(); await controller.stop(); }
   });
 
