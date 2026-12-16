@@ -44,6 +44,7 @@
       "ownershipModes": [
         "customer"
       ],
+      "label": "Use Context7 without an account",
       "whenToUse": "Use the public hosted MCP server for read-only library documentation lookups.",
       "defaults": {
         "serverUrl": "https://mcp.context7.com/mcp"

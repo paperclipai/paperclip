@@ -767,6 +767,7 @@ describe("AppDefinition catalog", () => {
     });
     expect(method("context7", "mcp")).toMatchObject({
       auth: "none",
+      label: "Use Context7 without an account",
       defaults: { serverUrl: "https://mcp.context7.com/mcp" },
     });
     expect(
