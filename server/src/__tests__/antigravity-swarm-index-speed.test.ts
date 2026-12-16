@@ -239,6 +239,14 @@ describeEmbedded("antigravity swarm activity_log index scoping and retryOfRunId 
       .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), recordedSwarmRequestSql(f.companyId, sql`${issueComments}`)));
     expect(matched.map((r) => r.id)).toEqual([f.comment.id]);
 
+    await db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      authorUserId: f.userId,
+      body: "Newer ordinary comment after swarm request",
+      createdAt: new Date(Date.now() + 5_000),
+    });
+
     const [sourceRun] = await db.insert(heartbeatRuns).values({
       companyId: f.companyId,
       agentId: f.antigravityAgentId,
@@ -253,7 +261,6 @@ describeEmbedded("antigravity swarm activity_log index scoping and retryOfRunId 
       agentId: f.antigravityAgentId,
       issueId: f.issueId,
       nativeIssueId: f.issueId,
-      retryOfRunId: sourceRun!.id,
       scopeKind: "issue",
       status: "running",
       contextSnapshot: { issueId: f.issueId },
