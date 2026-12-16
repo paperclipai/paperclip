@@ -20,6 +20,7 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
+import { attentionService } from "../services/attention.js";
 import { scheduledProviderWaits } from "../services/attention-provider-limits.js";
 import { listAttentionRetentionCandidates } from "../services/attention-retention.js";
 import { budgetService } from "../services/budgets.js";
@@ -470,6 +471,29 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
     const pendingRequestPlan = await explainGenericPlan(db, pendingRequestCapture.queries[0]!);
     expectIndexedGenericPlanWithoutSeqScan(
       pendingRequestPlan,
+      "issue_thread_interactions_company_pending_created_idx",
+      "issue_thread_interactions",
+    );
+
+    // Query 5c: loadInteractionLane inside attentionService.list uses literal status = 'pending'
+    // so force_generic_plan selects issue_thread_interactions_company_pending_created_idx.
+    const attentionCapture = await captureClientQueries(db, () =>
+      attentionService(db).list(companyId, {
+        userId: targetUserId,
+        view: "mine",
+        all: true,
+        allowUnscopedAll: true,
+      }),
+    );
+    const interactionLaneQuery = attentionCapture.queries.find(
+      (q) =>
+        q.query.includes('from "issue_thread_interactions"') &&
+        q.query.includes("propose_dashboard_changes"),
+    );
+    expect(interactionLaneQuery, "expected loadInteractionLane query").toBeDefined();
+    const interactionLanePlan = await explainGenericPlan(db, interactionLaneQuery!);
+    expectIndexedGenericPlanWithoutSeqScan(
+      interactionLanePlan,
       "issue_thread_interactions_company_pending_created_idx",
       "issue_thread_interactions",
     );
