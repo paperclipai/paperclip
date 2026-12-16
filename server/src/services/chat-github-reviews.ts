@@ -1490,7 +1490,6 @@ export function githubChatReviewService(
               )
               .limit(1);
             if (newerArtifact) throw conflict("github_review_superseded");
-            await currentHead(parsed.reviewedCommit);
             const resolvedBody = parsed.attachmentId
               ? await resolveGitHubArtifactBodyFromAttachment(db, {
                   companyId: session.companyId,
@@ -1499,6 +1498,7 @@ export function githubChatReviewService(
                   format: parsed.format,
                 })
               : undefined;
+            await currentHead(parsed.reviewedCommit);
             receipt = await publishGitHubPullRequestArtifact(api, {
               repository: source.repository,
               pullNumber: source.number,

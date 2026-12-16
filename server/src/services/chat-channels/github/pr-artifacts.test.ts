@@ -322,7 +322,6 @@ describe("GitHub PR artifacts helpers", () => {
     );
     expect(resolved).toBe(htmlBytes.toString("utf8"));
 
-    // Reject SHA-256 mismatch
     const tamperedStorage = {
       getObject: async () => ({ stream: Readable.from([Buffer.from("tampered", "utf8")]) }),
     } as never;
@@ -334,7 +333,6 @@ describe("GitHub PR artifacts helpers", () => {
       ),
     ).rejects.toThrow(/changed before publication/);
 
-    // Reject missing / cross-task attachment
     const emptyDb = {
       select: () => ({
         from: () => ({
@@ -351,5 +349,24 @@ describe("GitHub PR artifacts helpers", () => {
         fakeStorage,
       ),
     ).rejects.toThrow(/must belong to this task/);
+
+    let destroyed = false;
+    const stalledStream = new Readable({ read() {} });
+    const origDestroy = stalledStream.destroy.bind(stalledStream);
+    stalledStream.destroy = ((err?: Error) => {
+      destroyed = true;
+      return origDestroy(err);
+    }) as typeof stalledStream.destroy;
+    const stalledStorage = {
+      getObject: async () => ({ stream: stalledStream }),
+    } as never;
+    await expect(
+      resolveGitHubArtifactBodyFromAttachment(
+        fakeDb,
+        { companyId: "c1", issueId: "i1", attachmentId, format: "html", timeoutMs: 40 },
+        stalledStorage,
+      ),
+    ).rejects.toThrow(/timed out/);
+    expect(destroyed).toBe(true);
   });
 });

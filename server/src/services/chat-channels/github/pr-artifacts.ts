@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { assets, issueAttachments, type Db } from "@paperclipai/db";
 import { githubCommitSchema } from "@paperclipai/shared";
-import { HttpError, forbidden } from "../../../errors.js";
+import { HttpError, forbidden, unprocessable } from "../../../errors.js";
 import { getStorageService } from "../../../storage/index.js";
 import {
   MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH,
@@ -325,6 +325,8 @@ export async function readGitHubPullRequestArtifacts(
   };
 }
 
+export const GITHUB_PR_ARTIFACT_ATTACHMENT_READ_TIMEOUT_MS = 15_000;
+
 export async function resolveGitHubArtifactBodyFromAttachment(
   db: Db,
   params: {
@@ -332,6 +334,7 @@ export async function resolveGitHubArtifactBodyFromAttachment(
     issueId: string;
     attachmentId: string;
     format: GitHubPullRequestArtifactFormat;
+    timeoutMs?: number;
   },
   storage = getStorageService(),
 ): Promise<string> {
@@ -340,6 +343,8 @@ export async function resolveGitHubArtifactBodyFromAttachment(
       ? GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH
       : GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH;
   const maxBytes = maxLength * 4;
+  const timeoutMs =
+    params.timeoutMs ?? GITHUB_PR_ARTIFACT_ATTACHMENT_READ_TIMEOUT_MS;
   const [attachment] = await db
     .select({ asset: assets })
     .from(issueAttachments)
@@ -366,28 +371,60 @@ export async function resolveGitHubArtifactBodyFromAttachment(
       `Artifact attachment exceeds the ${params.format} size limit`,
     );
   }
-  const stored = await storage.getObject(
-    params.companyId,
-    attachment.asset.objectKey,
-  );
-  const chunks: Buffer[] = [];
-  let count = 0;
-  try {
-    for await (const chunk of stored.stream) {
-      const buf = Buffer.from(chunk);
-      count += buf.length;
-      if (count > maxBytes) {
-        throw new HttpError(
-          400,
-          `Artifact attachment exceeds the ${params.format} size limit`,
-        );
-      }
-      chunks.push(buf);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let storedStream: { destroy: (err?: Error) => void } | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = unprocessable(
+        "Artifact attachment read timed out. Retry this operation.",
+        { code: "github_bot_temporarily_unavailable", retryable: true },
+      );
+      storedStream?.destroy(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
+  const readBytes = async (): Promise<Buffer> => {
+    const stored = await storage.getObject(
+      params.companyId,
+      attachment.asset.objectKey,
+    );
+    storedStream = stored.stream;
+    if (timedOut) {
+      stored.stream.destroy();
+      throw unprocessable(
+        "Artifact attachment read timed out. Retry this operation.",
+        { code: "github_bot_temporarily_unavailable", retryable: true },
+      );
     }
+    const chunks: Buffer[] = [];
+    let count = 0;
+    try {
+      for await (const chunk of stored.stream) {
+        const buf = Buffer.from(chunk);
+        count += buf.length;
+        if (count > maxBytes) {
+          throw new HttpError(
+            400,
+            `Artifact attachment exceeds the ${params.format} size limit`,
+          );
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      stored.stream.destroy();
+    }
+    return Buffer.concat(chunks);
+  };
+
+  let bytes: Buffer;
+  try {
+    bytes = await Promise.race([readBytes(), timeoutPromise]);
   } finally {
-    stored.stream.destroy();
+    if (timer) clearTimeout(timer);
   }
-  const bytes = Buffer.concat(chunks);
   if (
     createHash("sha256").update(bytes).digest("hex") !==
     attachment.asset.sha256
