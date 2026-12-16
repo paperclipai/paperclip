@@ -50,25 +50,19 @@ function resolveDeclaredWarmProviderSelection(adapterConfig: unknown): WarmProvi
  * Harnesses whose native sessions must always run per-turn (never warm), shared
  * by both the heartbeat native session policy and the run-scoped environment
  * lifecycle view (plugin task and sandbox lease retention):
- * - Google Antigravity (`acpx_runtime` / `antigravity`): runs turn by turn with
- *   any credential, as Kimi does with a managed key; a warm owner needs its own
- *   proof that a credential change retires it and refreshes its native home on
- *   attach, so no choice selects warm yet.
  * - `openai_dot_mcp`, `grok_bot_mcp`, `muse_external`, and `cursor_cloud_api`:
  *   external/cloud-hosted backends whose configuration validators accept only a
  *   per-turn lifecycle.
  */
 export function requiresPerTurnNativeSession(profile: WarmProviderSelection): boolean {
-  return (profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity")
-    || PER_TURN_ONLY_BACKENDS.has(profile.backend);
+  return PER_TURN_ONLY_BACKENDS.has(profile.backend);
 }
 
 /**
  * True when an adapter configuration targets a per-turn-only harness, including
  * when full provider-profile resolution refuses the configuration (for example,
- * a pending Antigravity rollout without a company grant, or an incomplete/invalid
- * external backend config). Keeps plugin task and sandbox lease retention aligned
- * with `requiresPerTurnNativeSession`.
+ * an incomplete/invalid external backend config). Keeps plugin task and sandbox
+ * lease retention aligned with `requiresPerTurnNativeSession`.
  */
 export function requiresPerTurnNativeSessionForConfig(adapterConfig: unknown, companyId?: string): boolean {
   const profile = resolveWarmProviderSelection(adapterConfig, companyId)
@@ -76,28 +70,55 @@ export function requiresPerTurnNativeSessionForConfig(adapterConfig: unknown, co
   return profile !== null && requiresPerTurnNativeSession(profile);
 }
 
-/** Copilot carries a token in its fenced session environment, not a temporary auth file.
- * Credential generation changes still retire the exact warm owner before attachment. */
+/**
+ * Managed AI warm-session support per harness:
+ * - Codex supports warm sessions for any managed account.
+ * - Copilot carries a GitHub token in its fenced session environment, not a
+ *   temporary auth file; credential generation changes retire the warm owner.
+ * - Google Antigravity supports warm sessions with Google API-key and Google
+ *   sign-in credentials: credential-identity / `GEMINI_API_KEY` changes retire
+ *   the warm owner (flushing any OAuth refresh on close) and re-stage its
+ *   fenced native home on the next attach.
+ */
 export function supportsManagedNativeWarmSession(
   profile: WarmProviderSelection,
   attribution: { provider: string; method: string } | undefined,
 ): boolean {
-  return profile.backend === "codex_app_server" ||
-    (profile.backend === "acpx_runtime" && profile.acpxAgent === "copilot" &&
-      attribution?.provider === "github" && attribution.method === "api_key");
+  const validMethod = attribution?.method === "api_key" || attribution?.method === "subscription";
+  if (profile.backend === "codex_app_server") return true;
+  if (profile.backend === "opencode_server") return attribution === undefined || validMethod;
+  if (profile.backend !== "acpx_runtime") return false;
+  if (profile.acpxAgent === "copilot") {
+    return attribution?.provider === "github" && attribution.method === "api_key";
+  }
+  if (profile.acpxAgent === "antigravity") {
+    return attribution === undefined || (attribution.provider === "google" && validMethod);
+  }
+  if (profile.acpxAgent === "claude") {
+    return attribution === undefined || (attribution.provider === "anthropic" && validMethod);
+  }
+  if (profile.acpxAgent === "grok") {
+    return attribution === undefined || (attribution.provider === "xai" && validMethod);
+  }
+  return false;
 }
 
 /**
  * Harnesses measured to start a follow-up turn faster on a live runner
  * (doc/plans/2026-11-07-warm-follow-up-ttft.md, doc/plans/2026-11-08-large-workspace-speed.md).
- * Locally, ACPX harnesses (Claude) relaunch their provider process on every
- * follow-up turn, so warm does not shorten their follow-up. On a remote sandbox
- * the dominant cost is a new sandbox and a full workspace upload, so Claude
- * gains from warm there too.
+ * Locally, ACPX harnesses like Claude and Grok relaunch their provider process on every
+ * follow-up turn, so warm does not shorten their follow-up. Antigravity keeps
+ * its `agy acp` process alive across turns (avoiding cold boot and
+ * `session/resume` continuity breaks both locally and on remote sandboxes). On
+ * a remote sandbox the dominant cost is a new sandbox and a full workspace
+ * upload, so Claude and Grok gain from warm there too.
  */
 export function defaultsToWarmFollowUp(profile: WarmProviderSelection, target: "local" | "remote_sandbox"): boolean {
   if (profile.backend === "codex_app_server" || profile.backend === "opencode_server") return true;
-  return target === "remote_sandbox" && profile.backend === "acpx_runtime" && profile.acpxAgent === "claude";
+  if (profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity") return true;
+  return target === "remote_sandbox"
+    && profile.backend === "acpx_runtime"
+    && (profile.acpxAgent === "claude" || profile.acpxAgent === "grok");
 }
 
 /**

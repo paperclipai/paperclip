@@ -61,6 +61,8 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
   expect(installs).toHaveLength(1);
   const flags = installs[0].slice(installs[0].indexOf("pnpm install")).split(/\s+/);
   expect(flags).toEqual(expect.arrayContaining(["--prod", "--frozen-lockfile", "--offline"]));
+  const ui = JSON.parse(readFileSync(path.join(repoRoot, "ui/package.json"), "utf8"));
+  expect(flags[flags.indexOf("--filter") + 1]).toBe(`'!${ui.name}'`);
   // pnpm does not prune a workspace install in place, so the stage must start
   // from no node_modules at all.
   expect(installs[0].indexOf("rm -rf")).toBeGreaterThanOrEqual(0);
@@ -74,37 +76,45 @@ it("ships runtime dependencies only, never the build and test tooling", () => {
 });
 
 it("fails the image build when any link under /app dangles", () => {
-  // cloudBundledPackageDigest() follows every link of a bundled plugin, so a
-  // single dangling link makes Cloud package qualification fail.
-  for (const stage of ["production", "cloud"]) {
+  for (const stage of ["production-app-verify", "cloud"]) {
     const body = stageBody(stage);
     expect(body, `${stage} must check for dangling links`).toContain("find /app -xtype l");
-    // The check must run after every copy into /app.
     const appCopies = [...body.matchAll(/^COPY .* (\/app\S*)$/gm)].map((match) => match.index ?? 0);
     expect(appCopies.length).toBeGreaterThan(0);
     expect(body.indexOf("find /app -xtype l")).toBeGreaterThan(Math.max(...appCopies));
   }
+  const production = stageBody("production");
+  expect(copiesFrom(production, "production-app-verify").length).toBeGreaterThan(0);
   expect(stageBody("prod-deps")).toContain("/package-modules");
 });
 
 it("checks that the managed plugin runtime loader resolves from the production install", () => {
-  // bundled-plugin-runtime.ts starts managed plugin workers with tsx's loader
-  // from server/node_modules. With a production-only install, tsx must be a
-  // declared runtime dependency, and the image build must prove it resolves.
   const server = JSON.parse(readFileSync(path.join(repoRoot, "server/package.json"), "utf8"));
   expect(server.dependencies?.tsx, "server must declare tsx as a runtime dependency").toBeTruthy();
 
-  // `pnpm paperclipai` runs the CLI source through tsx too; the CLI keeps tsx
-  // as a devDependency, so the script must use the server's runtime copy.
   const root = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   expect(root.scripts.paperclipai).toMatch(/^node server\/node_modules\/tsx\/dist\/cli\.mjs /);
 
+  const appVerify = stageBody("production-app-verify");
+  expect(appVerify).toContain("scripts.paperclipai");
+  const check = instructions(appVerify, "RUN").find((line) => line.includes("resolveBundledPluginRuntimeLoader"));
+  expect(check, "the production-app-verify stage must resolve the managed plugin loader").toBeTruthy();
+  const app = appVerify.indexOf("--from=build /app /app");
+  expect(appVerify.indexOf("resolveBundledPluginRuntimeLoader")).toBeGreaterThan(app);
+  expect(copiesFrom(stageBody("production"), "production-app-verify").length).toBeGreaterThan(0);
+});
+
+it("avoids RUN and non-linked COPY after the provider-pack check in production so cached base layers stay lazy", () => {
   const production = stageBody("production");
-  expect(production).toContain("scripts.paperclipai");
-  const check = instructions(production, "RUN").find((line) => line.includes("resolveBundledPluginRuntimeLoader"));
-  expect(check, "the production stage must resolve the managed plugin loader").toBeTruthy();
-  const app = production.indexOf("--from=build /app /app");
-  expect(production.indexOf("resolveBundledPluginRuntimeLoader")).toBeGreaterThan(app);
+  const readabilityCheck = production.indexOf("gosu 65534:65534");
+  expect(readabilityCheck).toBeGreaterThanOrEqual(0);
+  const afterProviderPack = production.slice(production.indexOf("\n", readabilityCheck) + 1);
+  expect(instructions(afterProviderPack, "RUN")).toEqual([]);
+  const postCopies = instructions(afterProviderPack, "COPY");
+  expect(postCopies.length).toBeGreaterThan(0);
+  for (const copy of postCopies) {
+    expect(copy, `post-provider-pack copy must use --link: ${copy}`).toContain("--link");
+  }
 });
 
 it("copies the large provider-pack files as a linked layer with fixed timestamps", () => {
@@ -124,8 +134,19 @@ it("copies the large provider-pack files as a linked layer with fixed timestamps
   const rest = production.search(
     /^COPY --chown=0:0 --from=runner-provider-pack \/provider-pack \/opt\/paperclip-runner\/provider-pack$/m,
   );
+  const transport = production.search(
+    /^COPY --chown=0:0 --from=runner-provider-pack \/provider-pack-transport\/ \/opt\/paperclip-runner\/$/m,
+  );
+  const readabilityCheck = production.indexOf("gosu 65534:65534");
+  const app = production.indexOf("--from=build /app /app");
   expect(large, "large files need --link so the layer does not depend on the app layer").toBeGreaterThanOrEqual(0);
   expect(rest).toBeGreaterThan(large);
+  expect(transport).toBeGreaterThan(rest);
+  expect(readabilityCheck).toBeGreaterThan(transport);
+  // All provider-pack layers and their readability check must sit BEFORE the
+  // per-commit /app copy so overlay2 `docker pull` (CI PID 1 probe and deploys)
+  // reuses the ~2.08 GB of unchanged layers instead of breaking chainID at /app.
+  expect(app, "the per-commit /app copy must come after all runner-provider-pack layers and checks").toBeGreaterThan(readabilityCheck);
 });
 
 function linkedCopyOwners(text: string): string[] {

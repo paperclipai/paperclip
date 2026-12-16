@@ -186,6 +186,22 @@ describe("cursor_cloud execute", () => {
     expect(prompt.split("Append the same ledger entry.")).toHaveLength(3);
   });
 
+  it.each(["local", "LOCAL", "process", "", "machine", "../host"])(
+    "always drives the Cursor SDK through a cloud runtime even when a saved runtimeEnvType asks otherwise (%s)", async (runtimeEnvType) => {
+      const sdkAgent = createMockSdkAgent();
+      createMock.mockResolvedValue(sdkAgent);
+      const ctx = createContext();
+      ctx.config.runtimeEnvType = runtimeEnvType;
+      const result = await execute(ctx);
+      expect(result.exitCode, JSON.stringify(result)).toBe(0);
+      const options = createMock.mock.calls[0]?.[0];
+      expect(options?.cloud, JSON.stringify(options)).toBeDefined();
+      expect(["cloud", "pool", "machine"]).toContain(options?.cloud?.env?.type);
+      expect(options).not.toHaveProperty("cwd");
+      expect(options).not.toHaveProperty("command");
+      expect(options).not.toHaveProperty("local");
+    });
+
   it("delivers a large wake through the SDK prompt without a configured JSON env copy", async () => {
     const sdkAgent = createMockSdkAgent();
     createMock.mockResolvedValue(sdkAgent);

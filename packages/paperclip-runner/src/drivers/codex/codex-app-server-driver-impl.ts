@@ -74,6 +74,18 @@ import {
 const DRIVER_KIND = "codex_app_server";
 const DRIVER_VERSION = "codex-v2";
 
+function parallelWave<const T extends readonly Promise<unknown>[]>(
+  operations: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  // Suppress secondary rejections if one sibling fails and cleanup closes the transport.
+  for (const operation of operations) {
+    void operation.catch(() => {});
+  }
+  return Promise.all(operations) as Promise<{
+    -readonly [K in keyof T]: Awaited<T[K]>;
+  }>;
+}
+
 interface BootstrapCancellation {
   /** `keepRunner` detaches this controller from a durable Runner exactly as a
    * server restart does: no turn stop, no suspend, no signal. The Runner and
@@ -314,8 +326,11 @@ export class CodexAppServerDriver implements HarnessDriver {
       workingDirectory === null ? undefined : { workingDirectory },
     );
     const cancellation = bootstrapCancellation(transport, input.signal);
+    let pendingOwnership: Promise<void> | null = null;
     try {
-      await cancellation.wait(this.#persistProcessOwnership(transport));
+      pendingOwnership = this.#persistProcessOwnership(transport);
+      await cancellation.wait(pendingOwnership);
+      pendingOwnership = null;
       const initialize = await cancellation.wait(this.#initialize(transport));
       const requestedMode =
         this.#options.requestedCollaborationMode ?? "default";
@@ -354,19 +369,34 @@ export class CodexAppServerDriver implements HarnessDriver {
           persistExtendedHistory: false,
         }),
       );
-      await cancellation.wait(this.#persistProcessOwnership(transport));
-      const collaborationMode = await cancellation.wait(
-        this.#negotiateCollaborationMode(transport, response, requestedMode),
+      let openedError: unknown = null;
+      let preOpened: OpenedCodexThread | null = null;
+      try {
+        preOpened = this.#openedThread(
+          response,
+          initialize,
+          workingDirectory,
+          null,
+        );
+      } catch (error) {
+        openedError = error;
+      }
+      pendingOwnership = this.#persistProcessOwnership(transport);
+      const [, collaborationMode, goal] = await cancellation.wait(
+        parallelWave([
+          pendingOwnership,
+          this.#negotiateCollaborationMode(transport, response, requestedMode),
+          preOpened !== null
+            ? this.#discoverGoal(transport, preOpened.threadId)
+            : Promise.resolve(undefined),
+        ]),
       );
-      const opened = this.#openedThread(
-        response,
-        initialize,
-        workingDirectory,
-        collaborationMode,
-      );
-      const goal = await cancellation.wait(
-        this.#discoverGoal(transport, opened.threadId),
-      );
+      pendingOwnership = null;
+      if (preOpened === null) throw openedError;
+      preOpened.collaborationMode = collaborationMode;
+      preOpened.context.collaborationMode =
+        collaborationMode === null ? "default" : "plan";
+      const opened = preOpened;
       if (opened.context.liveConsole)
         opened.context.liveConsole.goals = this.#caps.goals;
       return this.#session({
@@ -385,8 +415,12 @@ export class CodexAppServerDriver implements HarnessDriver {
       // Cleanup must never replace the provider/bootstrap failure that caused
       // the session open to abort. Remote transports may perform checkpoint
       // work during close; when no durable provider identity exists that
-      // cleanup can fail independently.
-      await cancellation.close().catch(() => {});
+      // cleanup can fail independently. Also wait for any in-flight ownership
+      // persistence callback so it cannot outlive failure cleanup.
+      await Promise.allSettled([
+        cancellation.close(),
+        pendingOwnership ?? Promise.resolve(),
+      ]);
       if (error instanceof NativeSessionProtocolIntegrityError) throw error;
       if (input.signal?.aborted) input.signal.throwIfAborted();
       // The controller may retry this bootstrap on the same run only when the
@@ -476,8 +510,11 @@ export class CodexAppServerDriver implements HarnessDriver {
     // the same way. A Stop, identity refusals, other recovery failures and
     // protocol integrity faults still close and stop it.
     const cancellation = bootstrapCancellation(transport, options.signal);
+    let pendingOwnership: Promise<void> | null = null;
     try {
-      await cancellation.wait(this.#persistProcessOwnership(transport));
+      pendingOwnership = this.#persistProcessOwnership(transport);
+      await cancellation.wait(pendingOwnership);
+      pendingOwnership = null;
       const initialize = await cancellation.wait(this.#initialize(transport));
       if (transport.prepareConversationResume) {
         const resumeDirectory = snapshot.workingDirectory
@@ -490,9 +527,16 @@ export class CodexAppServerDriver implements HarnessDriver {
       const existing = await cancellation.wait(
         readCodexThreadState(transport, snapshot.driverSessionId),
       );
-      await cancellation.wait(this.#persistProcessOwnership(transport));
       const existingThread = record(existing.thread);
-      existingThread.turns = await cancellation.wait(readCodexTurnMetadata(transport, snapshot.driverSessionId));
+      pendingOwnership = this.#persistProcessOwnership(transport);
+      const [, turns] = await cancellation.wait(
+        parallelWave([
+          pendingOwnership,
+          readCodexTurnMetadata(transport, snapshot.driverSessionId),
+        ]),
+      );
+      pendingOwnership = null;
+      existingThread.turns = turns;
       if (text(existingThread.id) !== snapshot.driverSessionId) {
         await cancellation.wait(cancellation.close());
         return {
@@ -519,20 +563,48 @@ export class CodexAppServerDriver implements HarnessDriver {
       const response = await cancellation.wait(
         transport.request("thread/resume", this.#resumeThreadParams(snapshot.driverSessionId, workingDirectory)),
       );
-      await cancellation.wait(this.#persistProcessOwnership(transport));
-      const collaborationMode = await cancellation.wait(
-        this.#negotiateCollaborationMode(
-          transport,
+      let openedError: unknown = null;
+      let preOpened: OpenedCodexThread | null = null;
+      try {
+        preOpened = this.#openedThread(
           response,
-          this.#options.requestedCollaborationMode ?? "default",
-        ),
+          initialize,
+          workingDirectory,
+          null,
+        );
+      } catch (error) {
+        openedError = error;
+      }
+      const goalThreadId =
+        preOpened !== null &&
+        preOpened.threadId === snapshot.driverSessionId &&
+        (!snapshot.providerSessionId ||
+          preOpened.providerSessionId === snapshot.providerSessionId) &&
+        (snapshot.providerIdentity === undefined ||
+          canonicalJson(preOpened.providerIdentity) ===
+            canonicalJson(snapshot.providerIdentity))
+          ? preOpened.threadId
+          : null;
+      pendingOwnership = this.#persistProcessOwnership(transport);
+      const [, collaborationMode, goal] = await cancellation.wait(
+        parallelWave([
+          pendingOwnership,
+          this.#negotiateCollaborationMode(
+            transport,
+            response,
+            this.#options.requestedCollaborationMode ?? "default",
+          ),
+          goalThreadId !== null
+            ? this.#discoverGoal(transport, goalThreadId)
+            : Promise.resolve(undefined),
+        ]),
       );
-      const opened = this.#openedThread(
-        response,
-        initialize,
-        workingDirectory,
-        collaborationMode,
-      );
+      pendingOwnership = null;
+      if (preOpened === null) throw openedError;
+      preOpened.collaborationMode = collaborationMode;
+      preOpened.context.collaborationMode =
+        collaborationMode === null ? "default" : "plan";
+      const opened = preOpened;
       if (opened.threadId !== snapshot.driverSessionId) {
         await cancellation.wait(cancellation.close());
         return {
@@ -579,9 +651,6 @@ export class CodexAppServerDriver implements HarnessDriver {
         snapshot.dispositionOnlyRecoveryTurnId ?? null;
       let reconcileUncheckpointedDispositionTurn = false;
       let providerTurnIds: Set<string> | null = null;
-      const goal = await cancellation.wait(
-        this.#discoverGoal(transport, opened.threadId),
-      );
       const recoveringAutonomousGoal = snapshot.goal?.status === "active"
         && goal != null
         && goal.createdAt === snapshot.goal.createdAt;
@@ -798,7 +867,10 @@ export class CodexAppServerDriver implements HarnessDriver {
         session,
       };
     } catch (error) {
-      await cancellation.close(isTransientRunnerRecoveryFailure(error)).catch(() => {});
+      await Promise.allSettled([
+        cancellation.close(isTransientRunnerRecoveryFailure(error)),
+        pendingOwnership ?? Promise.resolve(),
+      ]);
       if (error instanceof NativeSessionProtocolIntegrityError) throw error;
       if (error instanceof Error && error.message === "native_runner_reuse_unavailable") throw error;
       if (options.signal.aborted) options.signal.throwIfAborted();

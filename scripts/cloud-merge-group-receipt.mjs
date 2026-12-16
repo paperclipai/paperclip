@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createActionsReader } from "./github-actions-reader.mjs";
+import { createActionsReader, listAttemptJobs as listRunAttemptJobs } from "./github-actions-reader.mjs";
 import { isWorkflowJob } from "./cloud-release-admission.mjs";
 
 const repository = "paperclipai/paperclip";
@@ -33,22 +33,15 @@ function trustedMergeGroupRun(run, sha, workflow) {
 }
 
 async function listAttemptJobs(run, api) {
-  const jobs = [];
-  let total;
-  for (let page = 1; page <= 10; page += 1) {
-    const batch = await api(`/repos/${repository}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch.jobs) || !Number.isSafeInteger(batch.total_count) || batch.total_count < 0) {
-      throw new Error("Invalid merge-queue job listing.");
-    }
-    if ((total !== undefined && total !== batch.total_count) ||
-        batch.jobs.length !== Math.min(100, Math.max(0, batch.total_count - (page - 1) * 100))) {
-      throw new Error("Incomplete merge-queue job listing.");
-    }
-    total = batch.total_count;
-    jobs.push(...batch.jobs);
-    if (page * 100 >= total) return jobs;
-  }
-  throw new Error("Incomplete merge-queue job listing.");
+  return listRunAttemptJobs({
+    api,
+    repository,
+    runId: run.id,
+    attempt: run.run_attempt,
+    requireTotal: true,
+    malformedMessage: "Invalid merge-queue job listing.",
+    incompleteMessage: "Incomplete merge-queue job listing.",
+  });
 }
 
 /**

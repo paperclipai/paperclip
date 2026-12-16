@@ -9,6 +9,17 @@ describe("runRetryState", () => {
     expect(formatRetryReason("ai_connection_pool_wait")).toBe("Waiting for pool usage to recover");
     expect(formatRetryReason("issue_continuation_needed")).toBe("Continuation needed");
     expect(formatRetryReason("max_turns_continuation")).toBe("Max-turn continuation");
+    expect(formatRetryReason("interrupted_preparation")).toBe("Interrupted setup");
+    expect(formatRetryReason("server_restart")).toBe("Server update");
+    expect(formatRetryReason("storage_unavailable_wait")).toBe("Waiting for storage");
+    expect(formatRetryReason("ai_connection_busy")).toBe("Waiting for AI connection");
+    expect(formatRetryReason("agent_directory_wait")).toBe("Waiting for agent files");
+    expect(formatRetryReason("workspace_busy")).toBe("Waiting for workspace");
+    expect(formatRetryReason("runtime_update_wait")).toBe("Waiting for computer update");
+    expect(formatRetryReason("runner_revision_wait")).toBe("Waiting for Runner update");
+    expect(formatRetryReason("environment_provider_wait")).toBe("Waiting for sandbox provider");
+    expect(formatRetryReason("interaction_continuation_infra_retry")).toBe("Temporary interruption");
+    expect(formatRetryReason("native_safe_replacement")).toBe("Fresh session continuation");
     expect(formatRetryReason("custom_reason")).toBe("custom reason");
   });
 

@@ -24,6 +24,7 @@ import {
   isArtifactReviewDocumentKey,
   type Issue,
   type IssueDocument,
+  type IssueDocumentSummary,
 } from "@paperclipai/shared";
 import {
   Globe,
@@ -110,6 +111,16 @@ export interface TaskSidePanelProps {
   pluginPanelsLoading?: boolean;
   openedPluginPanelKeys?: Set<string>;
   dismissedPluginPanelKeys?: Set<string>;
+  /** Explicit user request to dock a plugin view into the side panel. */
+  openPluginPanelRequest?: { panelId: string; requestId: number } | null;
+  onPluginPanelRequestHandled?: (requestId: number) => void;
+  /** Explicit user request to return a docked plugin tab to inline chat without closing the remote resource. */
+  closePluginPanelRequest?: { panelId: string; requestId: number } | null;
+  onClosePluginPanelRequestHandled?: (requestId: number) => void;
+  /** Whether the side panel container is currently visible; hidden panels unmount plugin views so inline chat can own them exclusively. */
+  visible?: boolean;
+  /** Reports which plugin panel tab is currently active inside this mounted side panel. */
+  onActivePluginPanelChange?: (panelId: string | null) => void;
   openBrowserId?: string | null;
   onBrowserOpened?: () => void;
   accountScope: string;
@@ -270,6 +281,12 @@ function TaskSidePanelForScope({
   pluginPanelsLoading = false,
   openedPluginPanelKeys,
   dismissedPluginPanelKeys,
+  openPluginPanelRequest,
+  onPluginPanelRequestHandled,
+  closePluginPanelRequest,
+  onClosePluginPanelRequestHandled,
+  visible = true,
+  onActivePluginPanelChange,
   openBrowserId,
   onBrowserOpened,
   issue,
@@ -316,8 +333,6 @@ function TaskSidePanelForScope({
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
-  const { data: documentsData } = useIssueDocuments(issue.id);
-  const documents = documentsData ?? EMPTY_ISSUE_DOCUMENTS;
   const { data: planDocument } = useIssuePlanDocument(issue.id);
   const restoredRef = useRef(
     readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled),
@@ -384,6 +399,22 @@ function TaskSidePanelForScope({
     });
   }, [accountScope, issue.companyId, issue.id, launcherOpen]);
   const controller = useSidePanelTabs<TaskSidePanelTabPayload>({ initialState, onStateChange: persist });
+  const needsFullDocumentsFallback =
+    issue.documentSummaries === undefined &&
+    (visible || inline) &&
+    Boolean(
+      launcherOpen ||
+        !controller.activeTabId ||
+        documentDeepLink ||
+        controller.tabs.some((tab) => tab.payload.kind === "issue-document" || tab.payload.kind === "artifacts"),
+    );
+  const { data: documentsData } = useIssueDocuments(issue.id, { enabled: needsFullDocumentsFallback });
+  const documents: readonly IssueDocumentSummary[] =
+    documentsData ?? issue.documentSummaries ?? EMPTY_ISSUE_DOCUMENTS;
+  const fullDocumentByKey = useMemo(
+    () => new Map((documentsData ?? []).map((document) => [document.key, document])),
+    [documentsData],
+  );
   const localOpenedPluginPanels = useRef(new Set<string>());
   const openedPluginPanels = openedPluginPanelKeys ?? localOpenedPluginPanels.current;
   const localDismissedPluginPanels = useRef(new Set<string>());
@@ -423,6 +454,39 @@ function TaskSidePanelForScope({
   }, [openBrowserId, controller.activeTabId, onBrowserOpened, accountScope, issue.companyId, issue.id, fileTabsEnabled]);
   const activeTab = controller.tabs.find((tab) => tab.id === controller.activeTabId) ?? null;
   const activeKind = activeTab?.payload.kind;
+  const activePluginPanelId = activeKind === "plugin-panel" ? activeTab?.id ?? null : null;
+  const mountedPluginPanelId = visible ? activePluginPanelId : null;
+  useLayoutEffect(() => {
+    if (!onActivePluginPanelChange || !mountedPluginPanelId) return;
+    onActivePluginPanelChange(mountedPluginPanelId);
+    return () => onActivePluginPanelChange(null);
+  }, [onActivePluginPanelChange, mountedPluginPanelId]);
+  const handledOpenPluginPanelRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!openPluginPanelRequest || handledOpenPluginPanelRequestRef.current === openPluginPanelRequest.requestId) return;
+    const panel = pluginPanels.find((candidate) => taskPluginPanelId(candidate) === openPluginPanelRequest.panelId);
+    if (!panel) {
+      if (!pluginPanelsLoading) {
+        handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
+        onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
+      }
+      return;
+    }
+    handledOpenPluginPanelRequestRef.current = openPluginPanelRequest.requestId;
+    if (coordinatorWorkspaceEnabled) userInteractedRef.current = true;
+    setLauncherOpen(false);
+    controller.openTab(taskPanelPluginTab(panel));
+    onPluginPanelRequestHandled?.(openPluginPanelRequest.requestId);
+  }, [openPluginPanelRequest, pluginPanels, pluginPanelsLoading, coordinatorWorkspaceEnabled, controller.openTab, onPluginPanelRequestHandled]);
+  const handledClosePluginPanelRequestRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!closePluginPanelRequest || handledClosePluginPanelRequestRef.current === closePluginPanelRequest.requestId) return;
+    handledClosePluginPanelRequestRef.current = closePluginPanelRequest.requestId;
+    if (controller.tabs.some((tab) => tab.id === closePluginPanelRequest.panelId)) {
+      controller.closeTab(closePluginPanelRequest.panelId);
+    }
+    onClosePluginPanelRequestHandled?.(closePluginPanelRequest.requestId);
+  }, [closePluginPanelRequest, controller.tabs, controller.closeTab, onClosePluginPanelRequestHandled]);
   const documentTab = activeTab?.payload.kind === "issue-document" && !activeTab.payload.revisionId &&
     !activeTab.payload.documentIssueId && !parseDocumentAnnotationHash(location.hash)?.threadId &&
     !parseDocumentAnnotationHash(location.hash)?.commentId ? activeTab.payload : null;
@@ -847,7 +911,7 @@ function TaskSidePanelForScope({
     content = null; // Mounted below independently of the selected tab.
   } else if (activeTab.payload.kind === "plugin-panel") {
     const panel = pluginPanels.find(panel => taskPluginPanelId(panel) === activeTab.id);
-    content = panel ? (
+    content = panel && visible ? (
       <PluginSlotMount key={taskPluginPanelId(panel)} slot={panel.slot} context={{ companyId: issue.companyId, projectId: issue.projectId, entityId: panel.entityId, entityType: "agent" }} />
     ) : null;
   } else if (activeTab.payload.kind === "properties") {
@@ -905,9 +969,15 @@ function TaskSidePanelForScope({
     const documentBody = documentKey === "plan" && !revisionId && !documentIssueId ? (
       <IssuePropertiesPlansTab issue={issue} inline={inline} />
     ) : hasSharedEditor && documentTab ? <div ref={setAuthoringSlot} /> : (
-      <TaskDocumentPanel companyId={issue.companyId} issueId={documentIssueId ?? issue.id}
-        documentKey={documentKey} revisionId={revisionId} documentIssueId={documentIssueId} currentIssueId={issue.id}
-        initialDocument={!documentIssueId || documentIssueId === issue.id ? documentByKey.get(documentKey) : undefined} />
+      <TaskDocumentPanel
+        companyId={issue.companyId}
+        issueId={documentIssueId ?? issue.id}
+        documentKey={documentKey}
+        revisionId={revisionId}
+        documentIssueId={documentIssueId}
+        currentIssueId={issue.id}
+        initialDocument={!documentIssueId || documentIssueId === issue.id ? fullDocumentByKey.get(documentKey) : undefined}
+      />
     );
     content = showDocumentSourceTask ? (
       <div className="flex flex-col gap-4">

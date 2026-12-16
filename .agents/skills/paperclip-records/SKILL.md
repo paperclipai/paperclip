@@ -9,7 +9,8 @@ Use Paperclip's **built-in Record Database agent tools** to store, query, link, 
 
 - **Terminology:** A **Record Database** is a company-scoped structured business tracker organized at a slash-path like `aeo/queries` or `marketing/campaigns` — **not** Paperclip's underlying PostgreSQL database.
 - **Always available to agents:** All built-in Record Database tools work even when the experimental human Web UI toggle (`enableRecords`) is off.
-- **Designing a new workflow model with a human?** Load the sibling **`paperclip-model-records-interview`** skill first. Use *this* skill for technical execution and unattended jobs.
+- **Designing a new workflow model with a human?** Load the sibling **`paperclip-model-records-interview`** skill first.
+- **Coordinating requirements, reviews, gates, event-driven routines, or task frontiers across records?** Load the sibling **`paperclip-workflow-coordination`** skill (`upsert_requirement`, `set_record_requirements`, `inspect_work_frontier`, `create_coordinated_tasks`). Use *this* skill for Record Database CRUD, schema evolution, queries, and media attachments.
 
 ---
 

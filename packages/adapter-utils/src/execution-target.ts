@@ -1,4 +1,6 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
+import { ownRemoteCommandEnvironment, remoteSetupEnvironment } from "./remote-command-environment.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -79,6 +81,7 @@ import { createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runS
 import {
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
+  ensurePathInEnv,
   resolveCommandForLogs,
   runChildProcess,
   type RunProcessResult,
@@ -744,6 +747,14 @@ function adapterExecutionTargetTimeoutMs(
   return target.transport === "sandbox" ? target.timeoutMs : undefined;
 }
 
+export async function adapterExecutionTargetSetupEnv<Local extends NodeJS.ProcessEnv>(
+  target: AdapterExecutionTarget | null | undefined,
+  ownEnv: Record<string, string>,
+  localEnv: Local,
+): Promise<Record<string, string> | Local> {
+  return target?.kind === "remote" ? await remoteSetupEnvironment(ownEnv) : localEnv;
+}
+
 export async function ensureAdapterExecutionTargetCommandResolvable(
   command: string,
   target: AdapterExecutionTarget | null | undefined,
@@ -763,9 +774,13 @@ export async function ensureAdapterExecutionTargetCommandResolvable(
     );
     return;
   }
-  await ensureCommandResolvable(command, cwd, env, {
-    remoteExecution: adapterExecutionTargetToRemoteSpec(target),
-  });
+  const remoteExecution = adapterExecutionTargetToRemoteSpec(target);
+  await ensureCommandResolvable(command, cwd, remoteExecution ? sshClientLookupEnv() : env, { remoteExecution });
+}
+
+function sshClientLookupEnv(): NodeJS.ProcessEnv {
+  const { PATH, Path, PATHEXT } = ensurePathInEnv(process.env);
+  return { PATH: PATH || Path, ...(PATHEXT ? { PATHEXT } : {}) };
 }
 
 function executionTargetCheckUnavailable(message: string, cause?: unknown): Error {
@@ -1352,6 +1367,7 @@ export async function ensureAdapterExecutionTargetDirectory(
   const createIfMissing = options.createIfMissing ?? false;
 
   if (!target || target.kind === "local") {
+    await assertHostProcessAllowed();
     const { ensureAbsoluteDirectory } = await import("./server-utils.js");
     await ensureAbsoluteDirectory(cwd, { createIfMissing });
     return;
@@ -2211,7 +2227,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
     // adapter/runtime inputs and registered contributions. Compare against an
     // empty inherited baseline so an explicit identity value (notably PATH)
     // is not reclassified as ambient merely because it equals the host value.
-    env: sanitizeRemoteExecutionEnv(launchEnv, {}),
+    env: sanitizeRemoteExecutionEnv(ownRemoteCommandEnvironment(launchEnv, "agent launch"), {}),
   }), "utf8").toString("base64");
   // Base64 plus JSON escaping can push an otherwise valid child environment
   // past Linux's per-argument/per-variable exec limit. Keep small launches on
