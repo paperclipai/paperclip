@@ -134,6 +134,37 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     expect(publications).toHaveLength(1);
   }, 30_000);
 
+  it('drops activity that a source transaction queued before it lost a deadlock', async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: 'Discarded activity', issuePrefix: `Q${companyId.slice(0, 6)}` });
+    const service = skillSourceService(db);
+    const created = await service.create(companyId, { repositoryUrl: 'https://github.com/acme/skills', trackingRef: 'main', commitSha: sha, selectedPaths: ['a/SKILL.md'] },
+      { ...context, read: () => githubFixture({ 'a/SKILL.md': md('a') }, {}, sha) });
+
+    const publications: ActivityPublication[] = [];
+    let audits = 0;
+    const refreshContext: SkillSourceContext = { ...context,
+      read: () => githubFixture({ 'a/SKILL.md': `${md('a')}Changed.` }, {}, 'c'.repeat(40)),
+      audit: async (tx, sourceId, action, details) => {
+        const { publication } = await persistActivity(tx as unknown as Db, { companyId, actorType: 'user', actorId: 'board',
+          action, entityType: 'company_skill_source', entityId: sourceId, details });
+        publications.push(publication);
+        // The first attempt queues its activity and then loses a later lock wait.
+        if (++audits === 1) throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
+      },
+      checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
+    };
+
+    const refreshed = await service.refresh(companyId, created.source.id, refreshContext);
+
+    expect(audits).toBe(2);
+    expect(refreshed.updated).toHaveLength(1);
+    const rows = await db.select({ id: activityLog.id }).from(activityLog)
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, 'company.skill_source_refreshed')));
+    expect(rows).toHaveLength(1);
+    expect(publications).toHaveLength(1);
+  });
+
   it('publishes two assigned skills while a concurrent version save holds the second skill', async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: 'Concurrent skill publication', issuePrefix: 'CSP' });
