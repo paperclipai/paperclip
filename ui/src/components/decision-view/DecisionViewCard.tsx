@@ -101,7 +101,8 @@ export function DecisionViewCard({
     !submitting &&
     !cancelling &&
     Boolean(onSubmitDecision) &&
-    (!requireDraft || (draft !== null && draft.valid && draft.summary.trim().length > 0));
+    draft?.valid !== false &&
+    (!requireDraft || (draft !== null && draft.summary.trim().length > 0));
 
   const effectiveError = errorMessage || localError;
 
@@ -111,16 +112,17 @@ export function DecisionViewCard({
   }, []);
 
   const handleDraftInvalid = useCallback((reason: string) => {
-    setDraft((prev) => ({
-      value: prev?.value ?? null,
-      summary: prev?.summary ?? "",
+    setDraft({
+      value: null,
+      summary: "",
       valid: false,
-    }));
+    });
     setLocalError(reason);
   }, []);
 
   const handleSubmit = useCallback(async () => {
     if (!onSubmitDecision || !isPending) return;
+    if (draft?.valid === false) return;
     const value = draft ? draft.value : null;
     const summary = draft?.summary.trim() || interaction.payload.prompt.trim();
     if (!summary) {
