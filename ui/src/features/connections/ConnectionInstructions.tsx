@@ -85,6 +85,7 @@ export function AgentConnectionInstructions({ companyId, agentId }: { companyId:
     queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
   const view = useQueryView(query);
   const sources = query.data?.installedConnections.filter((connection) => connection.agentInstructions && connection.enabled && connection.status === "active") ?? [];
