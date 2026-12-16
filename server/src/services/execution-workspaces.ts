@@ -4782,7 +4782,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       authorizationActor: AuthorizationActor;
     }): Promise<ReopenClosedIsolatedExecutionWorkspaceResult> => {
       const { issue, actor } = input;
-      const [boundSnapshot] = await db.select({ id: issues.id }).from(issues).where(and(
+      const [boundSnapshot] = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(and(
         eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
         eq(issues.executionWorkspaceId, input.workspaceId),
         await issueReadSqlCondition(db, input.authorizationActor),
@@ -4791,6 +4791,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         eq(executionWorkspaces.id, input.workspaceId), eq(executionWorkspaces.companyId, issue.companyId),
         reopenableWorkspaceMode(),
       )).then(rows => rows[0] ?? null) : null;
+      const taskAgentId = boundSnapshot?.assigneeAgentId ?? actor.agentId;
       if (!authorizedSnapshot) return { ok: false, code: "not_reopenable", message: "Execution workspace is not reopenable" };
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: authorizedSnapshot.id });
       const sourceIssueId = authorizedSnapshot.sourceIssueId;
@@ -4886,7 +4887,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: snapshot.id });
       const folder = snapshot.providerRef ?? snapshot.cwd;
-      if (folder && await permittedHostFolder(folder, { companyId: issue.companyId, agentId: actor.agentId }) === null) {
+      if (folder && await permittedHostFolder(folder, { companyId: issue.companyId, agentId: taskAgentId }) === null) {
         return { ok: true, reopened: false, workspace: toExecutionWorkspace(snapshot),
           generation: readExecutionWorkspaceLifecycleGeneration(snapshot.metadata) };
       }
@@ -5187,6 +5188,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             issue: row.sourceIssueId
               ? { id: row.sourceIssueId, identifier: null, title: row.name }
               : null,
+            taskAgentId,
             agent: {
               id: actor.agentId ?? null,
               name: actor.actorType === "user" ? "User" : "Agent",

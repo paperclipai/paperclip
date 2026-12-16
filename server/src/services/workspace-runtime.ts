@@ -3978,10 +3978,11 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   beforeSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   afterSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   finishingAdmittedRun?: boolean;
+  taskAgentId?: string | null;
 }): Promise<RealizedExecutionWorkspace | null> {
   const cwd = asString(input.workspace.cwd ?? input.workspace.providerRef, "").trim();
   if (!cwd) return null;
-  const permitted = await permittedHostFolder(cwd, { companyId: input.agent.companyId, agentId: input.agent.id }) !== null;
+  const permitted = await permittedHostFolder(cwd, { companyId: input.agent.companyId, agentId: input.taskAgentId ?? input.agent.id }) !== null;
   if (!permitted && !input.finishingAdmittedRun) return null;
   assertGitRefNames(input.workspace.branchName, input.workspace.baseRef);
 

@@ -8,6 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
+import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { environmentService } from "../services/environments.js";
 import {
@@ -172,6 +173,23 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
       expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
     }, 90_000);
   });
+
+  it("reopens a finished task whose folder belongs to its agent when a person asks for it", async () => {
+    const base = await setup(true);
+    const folder = path.join(resolveDefaultAgentWorkspaceDir(base.input.agent.id), "project");
+    await mkdir(path.dirname(folder), { recursive: true });
+    await rename(base.source, folder);
+    await db.update(projectWorkspaces).set({ cwd: folder }).where(eq(projectWorkspaces.projectId, base.issue.projectId!));
+    const { persistedExecutionWorkspace: workspace } = await prepareHeartbeatWorkspace(db, base.input);
+    await db.update(issues).set({ assigneeAgentId: base.input.agent.id }).where(eq(issues.id, base.issue.id));
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date(), cleanupReason: "issue_terminal" })
+      .where(eq(executionWorkspaces.id, workspace!.id));
+    hosted = true;
+    const reopened = await executionWorkspaceService(db).reopenClosedIsolatedExecutionWorkspaceForIssue({ workspaceId: workspace!.id,
+      issue: base.issue, actor: { agentId: null, actorType: "user" },
+      authorizationActor: { type: "board", userId: "local-board", source: "local_implicit", isInstanceAdmin: true, companyIds: [base.issue.companyId] } as never });
+    expect(reopened, JSON.stringify(reopened)).toMatchObject({ ok: true, reopened: true });
+  }, 90_000);
 
   it.each(["a shared folder", "its own worktree"])("continues after a Retry, a follow-up and another Retry, for an earlier task in %s", async (kind) => {
     const base = await earlierTask(kind === "its own worktree");

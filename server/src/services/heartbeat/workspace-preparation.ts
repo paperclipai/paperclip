@@ -746,10 +746,11 @@ async function prepareHeartbeatWorkspaceLocked(
   }
   const admittedSync = nativeRecoveryExecutionWorkspaceId
     ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
-  const finishingAdmittedRun = admittedSync !== null && reusableExistingExecutionWorkspace?.cwd != null
-    && await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id,
-      workspaceId: nativeRecoveryExecutionWorkspaceId!, reference: admittedSync })
-      .then((cwd) => path.resolve(cwd) === path.resolve(reusableExistingExecutionWorkspace!.cwd!), () => false);
+  const admittedCwd = admittedSync !== null && reusableExistingExecutionWorkspace?.cwd
+    && await permittedHostFolder(reusableExistingExecutionWorkspace.cwd, { companyId: agent.companyId, agentId: agent.id }) === null
+    ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id,
+      workspaceId: nativeRecoveryExecutionWorkspaceId!, reference: admittedSync }).catch(() => null) : null;
+  const finishingAdmittedRun = admittedCwd !== null && path.resolve(admittedCwd) === path.resolve(reusableExistingExecutionWorkspace!.cwd!);
   if (detachedWorkspaceId) {
     resolvedWorkspace.warnings.push("This run uses a separate workspace. Files from the previous workspace stay in its original environment.");
   }
@@ -2008,7 +2009,7 @@ async function prepareHeartbeatWorkspaceLocked(
     // workspace that the fresh sync preparation will seed from.
     const reference = readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync);
     const cwd = reference
-      ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
+      ? admittedCwd ?? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
       : nativeExecutionUsesTaskWorkspace(persistedNativeExecutionInput)
         && executionTarget?.kind !== "remote"
         ? persistedNativeExecutionInput.workspace.cwd

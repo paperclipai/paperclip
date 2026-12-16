@@ -611,9 +611,8 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   if (repoUrl && !await repositorySourceAllowed(repoUrl)) {
     const cwd = resolveManagedProjectWorkspaceDir({ companyId: input.companyId, projectId: input.projectId,
       repoName: deriveRepoNameFromRepoUrl(repoUrl) });
-    await retainCurrentWorkspaceSource(cwd);
-    await fs.mkdir(cwd, { recursive: true });
-    return { cwd, warning: null, unusedRepository: true, unusedFolder: savedCwd ?? localRepositoryPath(repoUrl) ?? repoUrl };
+    const managed = await materializeManagedProjectWorkspace(cwd, { repoUrl: null });
+    return { ...managed, unusedRepository: true, unusedFolder: savedCwd ?? localRepositoryPath(repoUrl) ?? repoUrl };
   }
   const managed = await ensureManagedProjectWorkspace({
     companyId: input.companyId,
