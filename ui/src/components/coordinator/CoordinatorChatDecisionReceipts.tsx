@@ -2,45 +2,27 @@ import { useMemo } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import type { DecisionHistoryItem, DecisionHistoryPage } from "@paperclipai/shared";
 import { ArrowUpRight, Check, MessageSquare, RotateCcw, X } from "lucide-react";
-import { api, detachInflightGet } from "@/api/client";
 import { Link } from "@/lib/router";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 import { Button } from "@/components/ui/button";
-
-const COORDINATOR_DECISION_RECEIPTS_STALE_TIME_MS = 30_000;
-const inflightViewerByPath = new Map<string, { userId: string; count: number }>();
+import {
+  COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+  getViewerScopedChatProjection,
+} from "./CoordinatorChatTaskHandoffs";
 
 export function useCoordinatorChatDecisionReceipts(issueId: string | null, conversationMode: boolean | undefined) {
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
   const query = useInfiniteQuery({
     queryKey: ["issues", "decision-receipts", issueId, userId],
     enabled: enabled && !!issueId && !!userId && conversationMode === true,
-    staleTime: COORDINATOR_DECISION_RECEIPTS_STALE_TIME_MS,
+    staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "100" });
       if (pageParam) params.set("cursor", pageParam);
       const path = `/issues/${issueId}/decision-receipts?${params}`;
-      // Coalesce concurrent reads for the same viewer, but never join an older
-      // account's in-flight URL-only request after the session changes.
-      const viewer = userId!;
-      const active = inflightViewerByPath.get(path);
-      let slot: { userId: string; count: number };
-      if (active && active.userId === viewer) {
-        active.count += 1;
-        slot = active;
-      } else {
-        if (active) detachInflightGet(path);
-        slot = { userId: viewer, count: 1 };
-        inflightViewerByPath.set(path, slot);
-      }
-      return api.get<DecisionHistoryPage>(path, { signal, cache: "no-store" }).finally(() => {
-        slot.count -= 1;
-        if (slot.count <= 0 && inflightViewerByPath.get(path) === slot) {
-          inflightViewerByPath.delete(path);
-        }
-      });
+      return getViewerScopedChatProjection<DecisionHistoryPage>(path, userId!, signal);
     },
     getNextPageParam: page => page.nextCursor,
     });

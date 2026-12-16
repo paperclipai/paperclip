@@ -35,8 +35,11 @@ function hasLiveKnownMissingPlan(
     );
   };
 
-  const docsKey = queryKeys.issues.documents(issueId);
-  if (isFreshLiveRead(docsKey)) {
+  for (const docsKey of [
+    queryKeys.issues.documents(issueId),
+    [...queryKeys.issues.documents(issueId), "list"],
+  ]) {
+    if (!isFreshLiveRead(docsKey)) continue;
     const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
     if (Array.isArray(docs)) {
       return !docs.some((doc) => doc.key === "plan");

@@ -146,4 +146,47 @@ describe("CoordinatorChat hooks deduplication and viewer isolation", () => {
       await Promise.resolve();
     });
   });
+
+  it("coalesces overlapping HTTP GETs across separate QueryClients for the same viewer", async () => {
+    const secondClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const secondHost = document.body.appendChild(document.createElement("div"));
+    const secondRoot = createRoot(secondHost);
+    const resolvers: Array<() => void> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      return new Promise<Response>((resolve) => {
+        resolvers.push(() => {
+          if (url.includes("/pending-questions")) resolve(jsonResponse([]));
+          else resolve(jsonResponse({ items: [], nextCursor: null }));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      // Two independent QueryClients bypass React Query dedup and hit the HTTP coalescing layer directly.
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <Probe issueId="chat-3" tag="client-1" />
+          </QueryClientProvider>,
+        );
+        secondRoot.render(
+          <QueryClientProvider client={secondClient}>
+            <Probe issueId="chat-3" tag="client-2" />
+          </QueryClientProvider>,
+        );
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        for (const resolve of resolvers.splice(0)) resolve();
+        await Promise.resolve();
+      });
+    } finally {
+      await act(async () => secondRoot.unmount());
+      secondClient.clear();
+      secondHost.remove();
+    }
+  });
 });

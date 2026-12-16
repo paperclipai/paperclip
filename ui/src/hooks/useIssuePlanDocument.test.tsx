@@ -146,7 +146,7 @@ it("skips a cold 404 plan fetch when live cached documentSummaries or documents 
   });
 });
 it("skips a cold 404 plan fetch when live cached documents list has no plan key", async () => {
-  client.setQueryData(queryKeys.issues.documents(issue.id), [{ key: "notes" }]);
+  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
   await mount();
   await vi.waitFor(() => {
     expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
