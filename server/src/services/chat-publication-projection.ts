@@ -8,7 +8,9 @@ import { redactSensitiveText } from "../redaction.js";
 
 // Bound sanitization work, not the amount silently delivered. The Board accepts
 // 100k UTF-16 units; expansion from redaction/mention neutralization is allowed.
-const MAX_TEXT_INPUT_LENGTH = 1_000_000;
+export const MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH = 1_000_000;
+const MAX_TEXT_INPUT_LENGTH = MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH;
+export const MAX_HTML_ARTIFACT_INPUT_LENGTH = 2_500_000;
 const MAX_TEXT_OUTPUT_LENGTH = 4_000_000;
 const MAX_ATTACHMENTS = 20;
 const MAX_CARD_ACTIONS = 12;
@@ -54,6 +56,10 @@ const AUTOLINK_RE = /<(https?:\/\/[^\s<>]+)>/gi;
 const PLAIN_HTTP_URL_RE = /https?:\/\/[^\s<>"'`]+/gi;
 const UNSAFE_SCHEME_RE =
   /\b(?:javascript|data|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
+const HTML_UNSAFE_SCHEME_RE =
+  /\b(?:javascript|file|vbscript|ssh):[^\s<>"'`)\]]+/gi;
+const HTML_NON_IMAGE_DATA_URI_RE =
+  /\bdata:(?!image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,)[^\s<>"'`)\]]+/gi;
 const PROVIDER_BROADCAST_RE = /@(channel|here|everyone|all)\b/gi;
 const SLACK_BROADCAST_RE = /<!(channel|here|everyone|group)>/gi;
 
@@ -284,6 +290,33 @@ export function projectSafeChatPublicationText(input: string): string {
     );
   }
   return output;
+}
+
+/**
+ * Sanitize self-contained HTML pull request artifacts using the same hidden-block,
+ * URL, and credential redaction rules as external chat text, while preserving
+ * HTML markup and explicit base64 data:image/* assets.
+ */
+export function projectSafeHtmlArtifactPublication(input: string): string {
+  if (input.length > MAX_HTML_ARTIFACT_INPUT_LENGTH) {
+    throw new UnsafeChatPublicationError(
+      "External HTML artifact exceeds its processing limit",
+    );
+  }
+  let output = input.replace(/<\|[^|\r\n]{1,80}\|>/g, "");
+  for (const pattern of HIDDEN_BLOCKS) {
+    if (pattern.source === "<!--[\\s\\S]*?-->") continue;
+    output = output.replace(pattern, "");
+  }
+  output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
+    const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
+    const candidate = trailing ? href.slice(0, -trailing.length) : href;
+    return `${sanitizeExternalChatUrl(candidate) ?? "[link removed]"}${trailing}`;
+  });
+  output = output
+    .replace(HTML_UNSAFE_SCHEME_RE, "[link removed]")
+    .replace(HTML_NON_IMAGE_DATA_URI_RE, "[link removed]");
+  return sanitizeCredentialText(output);
 }
 
 function projectAttachmentIds(

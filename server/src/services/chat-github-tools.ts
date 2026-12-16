@@ -34,6 +34,13 @@ const objectSchema = (
 ) => ({ type: "object", properties, required, additionalProperties: false });
 const text = { type: "string", minLength: 1 };
 const path = { type: "string", minLength: 1, maxLength: 1024 };
+export const GITHUB_DURABLE_PUBLICATION_TOOLS = [
+  "comment",
+  "update_comment",
+  "submit_review",
+  "publish_artifact",
+] as const;
+
 export const GITHUB_BOT_TOOLS = [
   {
     name: "read_pull_request",

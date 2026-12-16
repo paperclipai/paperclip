@@ -68,7 +68,10 @@ import {
   isIssueWithinLowTrustBoundary,
   resolveCoreTrustPreset,
 } from "./trust-preset-resolver.js";
-import { githubBotToolsForSession } from "./chat-github-tools.js";
+import {
+  GITHUB_DURABLE_PUBLICATION_TOOLS,
+  githubBotToolsForSession,
+} from "./chat-github-tools.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import {
   githubAutomaticAdmission,
@@ -744,9 +747,7 @@ export function githubChatReviewService(
     const source = await tracePreflight("scope", () => scope(session));
     if (
       invocationId &&
-      ["comment", "update_comment", "submit_review", "publish_artifact"].includes(
-        name,
-      )
+      (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(name)
     ) {
       const [existing] = await db.select().from(chatActions).where(and(
         eq(chatActions.companyId, session.companyId), eq(chatActions.endpointId, source.endpoint.id),

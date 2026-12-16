@@ -1,11 +1,18 @@
 import { z } from "zod";
 import { githubCommitSchema } from "@paperclipai/shared";
 import { HttpError } from "../../../errors.js";
-import { redactSensitiveText } from "../../../redaction.js";
-import { projectSafeChatPublicationText } from "../../chat-publication-projection.js";
+import {
+  MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH,
+  MAX_HTML_ARTIFACT_INPUT_LENGTH,
+  projectSafeChatPublicationText,
+  projectSafeHtmlArtifactPublication,
+} from "../../chat-publication-projection.js";
 
 export const GITHUB_PR_ARTIFACT_NAME_MAX_LENGTH = 128;
-export const GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH = 2_500_000;
+export const GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH =
+  MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH;
+export const GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH =
+  MAX_HTML_ARTIFACT_INPUT_LENGTH;
 
 export const GITHUB_PR_ARTIFACT_FORMAT_TO_PROVIDER = {
   markdown: "generic",
@@ -16,13 +23,6 @@ export type GitHubPullRequestArtifactFormat =
   keyof typeof GITHUB_PR_ARTIFACT_FORMAT_TO_PROVIDER;
 export type GitHubPullRequestArtifactProviderType =
   (typeof GITHUB_PR_ARTIFACT_FORMAT_TO_PROVIDER)[GitHubPullRequestArtifactFormat];
-
-const PRIVATE_KEY_RE =
-  /-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----[\s\S]*?-----END(?: [A-Z0-9]+)? PRIVATE KEY-----/gi;
-const KNOWN_CREDENTIAL_RE =
-  /\b(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|gh(?:p|o|u|s|r)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g;
-const CONNECTION_STRING_RE =
-  /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()"']+/gi;
 
 const SAFE_ARTIFACT_NAME_RE = /^[^\x00-\x1f\x7f/\\]+$/;
 
@@ -67,7 +67,22 @@ export const publishGitHubArtifactInputSchema = z
     reviewedCommit: githubCommitSchema,
     idempotencyKey: z.string().min(1).max(160),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (
+      value.format === "markdown" &&
+      value.body.length > GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.too_big,
+        maximum: GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH,
+        origin: "string",
+        inclusive: true,
+        path: ["body"],
+        message: `Markdown artifact body must be at most ${GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH} characters`,
+      });
+    }
+  });
 
 export type ReadGitHubArtifactsInput = z.infer<
   typeof readGitHubArtifactsInputSchema
@@ -196,12 +211,7 @@ export function sanitizeGitHubPullRequestArtifactBody(
   if (format === "markdown") {
     return projectSafeChatPublicationText(body);
   }
-  return redactSensitiveText(
-    body
-      .replace(PRIVATE_KEY_RE, "[REDACTED]")
-      .replace(KNOWN_CREDENTIAL_RE, "[REDACTED]")
-      .replace(CONNECTION_STRING_RE, "[REDACTED]"),
-  );
+  return projectSafeHtmlArtifactPublication(body);
 }
 
 export function parseReadGitHubArtifactsInput(

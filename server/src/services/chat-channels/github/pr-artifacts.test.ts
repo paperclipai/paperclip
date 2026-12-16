@@ -60,17 +60,40 @@ describe("GitHub PR artifacts helpers", () => {
     expect(() => parseReadGitHubArtifactsInput({ number: 0 })).toThrow();
   });
 
-  it("preserves embedded data:image URIs in HTML artifacts while redacting secrets", () => {
+  it("preserves embedded data:image URIs in HTML artifacts while redacting secrets, hidden blocks, and token-bearing URLs", () => {
     const html = [
       '<html><body><img src="data:image/jpeg;base64,/9j/4AAQSkZJRg==" />',
-      '<p>leaked: ghp_123456789012345678901234567890123456</p>',
-      '<p>db: postgres://user:pass@host:5432/db</p></body></html>',
+      "<thinking>internal chain of thought</thinking>",
+      "<p>password: super-secret-value</p>",
+      "<p>api_key: my-api-key-12345</p>",
+      "<p>leaked: ghp_123456789012345678901234567890123456</p>",
+      "<p>db: postgres://user:pass@host:5432/db</p>",
+      '<a href="https://example.com/report?sig=secret-token#frag">link</a>',
+      '<a href="data:text/html;base64,PHNjcmlwdD4=">bad-data</a></body></html>',
     ].join("\n");
     const sanitized = sanitizeGitHubPullRequestArtifactBody("html", html);
     expect(sanitized).toContain('src="data:image/jpeg;base64,/9j/4AAQSkZJRg=="');
+    expect(sanitized).not.toContain("internal chain of thought");
+    expect(sanitized).not.toContain("super-secret-value");
+    expect(sanitized).not.toContain("my-api-key-12345");
     expect(sanitized).not.toContain("ghp_123456789012345678901234567890123456");
     expect(sanitized).not.toContain("postgres://user:pass@host:5432/db");
+    expect(sanitized).not.toContain("sig=secret-token");
+    expect(sanitized).toContain("https://example.com/report");
+    expect(sanitized).not.toContain("data:text/html");
     expect(sanitized).toContain("[REDACTED]");
+  });
+
+  it("rejects Markdown artifacts over 1,000,000 chars synchronously", () => {
+    expect(() =>
+      parsePublishGitHubArtifactInput({
+        name: "oversized-md",
+        format: "markdown",
+        body: "a".repeat(1_000_001),
+        reviewedCommit: HEAD_SHA,
+        idempotencyKey: "k-big",
+      }),
+    ).toThrow(/1000000/);
   });
 
   it("projects Markdown artifacts through external chat sanitization", () => {

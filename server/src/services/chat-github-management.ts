@@ -689,11 +689,13 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
             eq(toolCatalogEntries.status, "active"),
           ),
         );
+      const optionalTools = new Set([
+        "formal_review",
+        "read_artifacts",
+        "publish_artifact",
+      ]);
       const requiredTools = GITHUB_BOT_TOOLS.filter(
-        (tool) =>
-          tool.name !== "formal_review" &&
-          tool.name !== "read_artifacts" &&
-          tool.name !== "publish_artifact",
+        (tool) => !optionalTools.has(tool.name),
       );
       const denied: string[] = requiredTools
         .filter(
@@ -729,7 +731,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           },
         });
         if (
-          entry.toolName !== "formal_review" &&
+          !optionalTools.has(entry.toolName) &&
           !decision.allowed &&
           decision.decision !== "require_approval"
         ) {
