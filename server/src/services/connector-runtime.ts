@@ -338,8 +338,10 @@ export function annotateConnectorSkills(
         ? {
             ...entry,
             desired: true,
+            managed: true,
             state: "configured",
             readOnly: true,
+            sourcePath: null,
             originLabel: `${assignment.label} assignment`,
             detail: `Provided automatically by ${assignment.label}: ${assignment.resources.map((resource) => resource.label).join(", ")}. Manage this skill through the connector assignment.`,
           }

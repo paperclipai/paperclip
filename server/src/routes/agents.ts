@@ -78,7 +78,7 @@ import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-s
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { lstat, readFile, rm, stat } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
@@ -126,7 +126,6 @@ import {
   resolvePaperclipInstanceRootForAdapter,
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
-  type PaperclipSkillEntry,
 } from "@paperclipai/adapter-utils/server-utils";
 import { trackAgentCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
@@ -155,9 +154,7 @@ import {
   workspaceOperationService,
 } from "../services/index.js";
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
-import { buildSkillRuntimeName, ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
-import { resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { ensureSkillCacheDirectory } from "../services/skill-version-cache.js";
+import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
@@ -3043,135 +3040,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
     };
   }
 
-  async function buildReadOnlyRuntimeSkillEntries(
-    companyId: string,
-    adapterConfig: Record<string, unknown>,
-  ): Promise<PaperclipSkillEntry[]> {
-    const preference = readPaperclipSkillSyncPreference(adapterConfig);
-    const hasRequestedVersionPin = preference.desiredSkillEntries.some((entry) => entry.versionId !== null);
-    const betaSkillsEnabled = hasRequestedVersionPin
-      ? (await instanceSettings.getExperimental()).enableBetaSkills === true
-      : false;
-    const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
-      versionPinsEnabled: betaSkillsEnabled,
-    });
-    const hasActiveVersionPin = Array.from(versionSelections.values()).some((value) => value !== null);
-
-    if (hasActiveVersionPin || typeof companySkills.list !== "function") {
-      return companySkills.listRuntimeSkillEntries(companyId, {
-        materializeMissing: false,
-        versionSelections,
-      });
-    }
-
-    const listedSkills = await companySkills.list(companyId);
-    const managedRoot = path.resolve(resolvePaperclipInstanceRoot(), "skills", companyId);
-    let requiresFullRuntimeResolution = false;
-
-    const entries = await Promise.all(
-      listedSkills.map(async (skill): Promise<PaperclipSkillEntry | null> => {
-        const runtimeName = buildSkillRuntimeName(skill.key, skill.slug);
-        const isBundled = skill.sourceBadge === "paperclip"
-          && skill.editable === false
-          && skill.sourceLabel === "Paperclip bundled";
-        const isVersionedSource = skill.sourceType !== "local_path" || isBundled;
-
-        if (!isVersionedSource) {
-          if (skill.currentVersionId) {
-            requiresFullRuntimeResolution = true;
-            return null;
-          }
-          const rawLocator = typeof skill.sourceLocator === "string" && skill.sourceLocator.trim().length > 0
-            ? path.resolve(skill.sourceLocator.trim())
-            : null;
-          const localDir = rawLocator && path.basename(rawLocator).toLowerCase() === "skill.md"
-            ? path.dirname(rawLocator)
-            : rawLocator;
-          if (!localDir) {
-            requiresFullRuntimeResolution = true;
-            return null;
-          }
-          try {
-            const [dirStat, fileStat] = await Promise.all([
-              stat(localDir),
-              stat(path.join(localDir, "SKILL.md")),
-            ]);
-            if (dirStat.isDirectory() && fileStat.isFile()) {
-              return {
-                key: skill.key,
-                runtimeName,
-                versionId: null,
-                currentVersionId: null,
-                source: localDir,
-                sourceStatus: "available",
-                missingDetail: null,
-              };
-            }
-          } catch {
-            // Fall through to full runtime resolution for missing/cached local_path skills.
-          }
-          requiresFullRuntimeResolution = true;
-          return null;
-        }
-
-        if (!skill.currentVersionId) {
-          requiresFullRuntimeResolution = true;
-          return null;
-        }
-
-        const versionPath = path.resolve(managedRoot, "__versions__", skill.id, skill.currentVersionId);
-        try {
-          await ensureSkillCacheDirectory(versionPath);
-          const entrypoint = await lstat(path.join(versionPath, "SKILL.md"));
-          if (!entrypoint.isFile() || entrypoint.isSymbolicLink()) {
-            throw unprocessable("Unsafe skill cache entrypoint.");
-          }
-          return {
-            key: skill.key,
-            runtimeName,
-            versionId: skill.currentVersionId,
-            currentVersionId: skill.currentVersionId,
-            source: versionPath,
-            sourceStatus: "available",
-            missingDetail: null,
-          };
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            return {
-              key: skill.key,
-              runtimeName,
-              versionId: skill.currentVersionId,
-              currentVersionId: skill.currentVersionId,
-              source: versionPath,
-              sourceStatus: "missing",
-              missingDetail: "The selected skill version will be materialized on the next run.",
-            };
-          }
-          return {
-            key: skill.key,
-            runtimeName,
-            versionId: skill.currentVersionId,
-            currentVersionId: skill.currentVersionId,
-            source: versionPath,
-            sourceStatus: "missing",
-            missingDetail: `Failed to materialize the selected skill version: ${error instanceof Error ? error.message : String(error)}`,
-          };
-        }
-      }),
-    );
-
-    if (requiresFullRuntimeResolution) {
-      return companySkills.listRuntimeSkillEntries(companyId, {
-        materializeMissing: false,
-        versionSelections,
-      });
-    }
-
-    const resolved = entries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
-    resolved.sort((left, right) => left.key.localeCompare(right.key));
-    return resolved;
-  }
-
   async function resolveDesiredSkillAssignment(
     companyId: string,
     adapterType: string,
@@ -4243,6 +4111,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     const rawAdapterConfig = agent.adapterConfig as Record<string, unknown>;
+    const preference = readPaperclipSkillSyncPreference(rawAdapterConfig);
+    const hasRequestedVersionPin = preference.desiredSkillEntries.some((entry) => entry.versionId !== null);
     const [
       { config: runtimeConfig },
       runtimeSkillEntries,
@@ -4254,7 +4124,20 @@ function inlineAgentFileMimeType(filename: string): string | null {
         buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
         { adapterType: agent.adapterType, skipUserSecrets: true },
       ),
-      buildReadOnlyRuntimeSkillEntries(agent.companyId, rawAdapterConfig),
+      (async () => {
+        const betaSkillsEnabled = hasRequestedVersionPin
+          ? (await instanceSettings.getExperimental()).enableBetaSkills === true
+          : false;
+        const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
+          versionPinsEnabled: betaSkillsEnabled,
+        });
+        return typeof companySkills.listReadOnlyRuntimeSkillEntries === "function"
+          ? companySkills.listReadOnlyRuntimeSkillEntries(agent.companyId, { versionSelections })
+          : companySkills.listRuntimeSkillEntries(agent.companyId, {
+              materializeMissing: false,
+              versionSelections,
+            });
+      })(),
       resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id }),
     ]);
     const runtimeSkillConfig = {

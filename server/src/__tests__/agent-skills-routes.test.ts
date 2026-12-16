@@ -10,6 +10,7 @@ import { listCodexSkills } from "@paperclipai/adapter-codex-local/server";
 import { listCursorSkills } from "@paperclipai/adapter-cursor-local/server";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { buildSkillRuntimeName } from "../services/company-skills.js";
+import { annotateConnectorSkills, applyConnectorSkills } from "../services/connector-runtime.js";
 
 const runnerTarget = vi.hoisted(() => ({ driver: "local", platform: "linux", architecture: "x64" }));
 vi.mock("../services/agent-runner-selection.js", async (importOriginal) => {
@@ -62,7 +63,7 @@ const mockAgentInstructionsService = vi.hoisted(() => ({
 }));
 
 const mockCompanySkillService = vi.hoisted(() => ({
-  list: vi.fn(),
+  listReadOnlyRuntimeSkillEntries: vi.fn(),
   listRuntimeSkillEntries: vi.fn(),
   resolveRequestedSkillEntries: vi.fn(),
   resolveRequestedSkillKeys: vi.fn(),
@@ -371,19 +372,11 @@ describe("agent skill routes", () => {
     mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null, experimental: {}, general: {} });
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: false });
     mockSecretService.syncEnvBindingsForTarget.mockResolvedValue(undefined);
-    mockCompanySkillService.list.mockResolvedValue([
+    mockCompanySkillService.listReadOnlyRuntimeSkillEntries.mockResolvedValue([
       {
-        id: "skill-paperclip-1",
-        companyId: "company-1",
         key: "paperclipai/paperclip/paperclip",
-        slug: "paperclip",
-        name: "Paperclip",
-        sourceType: "local_path",
-        sourceLocator: null,
-        sourceBadge: "paperclip",
-        sourceLabel: "Paperclip bundled",
-        editable: false,
-        currentVersionId: "version-paperclip-1",
+        runtimeName: "paperclip",
+        source: "/tmp/paperclip",
       },
     ]);
     mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([
@@ -476,7 +469,9 @@ describe("agent skill routes", () => {
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(mockCompanySkillService.list).toHaveBeenCalledWith("company-1");
+    expect(mockCompanySkillService.listReadOnlyRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      versionSelections: expect.any(Map),
+    }));
     expect(mockCompanySkillService.listRuntimeSkillEntries).not.toHaveBeenCalled();
     expect(mockAdapter.listSkills).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -600,7 +595,9 @@ describe("agent skill routes", () => {
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(mockCompanySkillService.list).toHaveBeenCalledWith("company-1");
+    expect(mockCompanySkillService.listReadOnlyRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      versionSelections: expect.any(Map),
+    }));
     expect(mockCompanySkillService.listRuntimeSkillEntries).not.toHaveBeenCalled();
   });
 
@@ -621,7 +618,9 @@ describe("agent skill routes", () => {
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(mockCompanySkillService.list).toHaveBeenCalledWith("company-1");
+    expect(mockCompanySkillService.listReadOnlyRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      versionSelections: expect.any(Map),
+    }));
     expect(mockCompanySkillService.listRuntimeSkillEntries).not.toHaveBeenCalled();
     expect(mockAdapter.listSkills).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -881,11 +880,13 @@ describe("agent skill routes", () => {
     );
 
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(mockCompanySkillService.list).toHaveBeenCalledWith("company-1");
+    expect(mockCompanySkillService.listReadOnlyRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      versionSelections: expect.any(Map),
+    }));
     expect(mockCompanySkillService.listRuntimeSkillEntries).not.toHaveBeenCalled();
   });
 
-  it("overlaps secret resolution, skill listing, and connector assignments and avoids disk writes on GET /agents/:id/skills", async () => {
+  it("overlaps secret resolution, read-only skill listing, and connector assignments and avoids disk writes on GET /agents/:id/skills", async () => {
     function deferred<T>() {
       let resolve!: (value: T) => void;
       const promise = new Promise<T>((res) => { resolve = res; });
@@ -898,7 +899,7 @@ describe("agent skill routes", () => {
 
     mockAgentService.getById.mockResolvedValue(makeAgent("claude_local"));
     mockSecretService.resolveAdapterConfigForRuntime.mockReturnValueOnce(secretsDeferred.promise);
-    mockCompanySkillService.list.mockReturnValueOnce(skillsDeferred.promise);
+    mockCompanySkillService.listReadOnlyRuntimeSkillEntries.mockReturnValueOnce(skillsDeferred.promise);
     mockConnectorRuntime.resolveConnectorAssignments.mockReturnValueOnce(connectorsDeferred.promise);
 
     const app = await createApp();
@@ -910,24 +911,17 @@ describe("agent skill routes", () => {
 
     await vi.waitFor(() => {
       expect(mockSecretService.resolveAdapterConfigForRuntime).toHaveBeenCalledOnce();
-      expect(mockCompanySkillService.list).toHaveBeenCalledOnce();
+      expect(mockCompanySkillService.listReadOnlyRuntimeSkillEntries).toHaveBeenCalledOnce();
       expect(mockConnectorRuntime.resolveConnectorAssignments).toHaveBeenCalledOnce();
     });
 
     secretsDeferred.resolve({ config: { env: {} } });
     skillsDeferred.resolve([
       {
-        id: "skill-paperclip-1",
-        companyId: "company-1",
         key: "paperclipai/paperclip/paperclip",
-        slug: "paperclip",
-        name: "Paperclip",
-        sourceType: "local_path",
-        sourceLocator: null,
-        sourceBadge: "paperclip",
-        sourceLabel: "Paperclip bundled",
-        editable: false,
-        currentVersionId: "version-paperclip-1",
+        runtimeName: "paperclip",
+        source: "/tmp/paperclip",
+        sourceStatus: "available",
       },
     ]);
     connectorsDeferred.resolve([
@@ -936,7 +930,7 @@ describe("agent skill routes", () => {
         label: "Slack",
         skillKey: "paperclipai/paperclip/slack",
         resources: [{ id: "conn-1", label: "#alerts", connectionId: "conn-1" }],
-        tools: [{ name: "slack_post_message", description: "Post", parameters: {} }],
+        tools: [{ name: "slack_post_message", description: "Post", inputSchema: {} }],
       },
     ]);
 
@@ -949,15 +943,17 @@ describe("agent skill routes", () => {
         expect.objectContaining({
           key: "paperclipai/paperclip/slack",
           desired: true,
+          managed: true,
           state: "configured",
           readOnly: true,
+          sourcePath: null,
           originLabel: "Slack assignment",
         }),
       ]),
     );
   });
 
-  it("falls back to listRuntimeSkillEntries when beta version pins are active or a skill lacks currentVersionId", async () => {
+  it("threads pinned beta version selections to listReadOnlyRuntimeSkillEntries", async () => {
     const pinnedVersionId = "22222222-2222-4222-8222-222222222222";
     mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: true });
     mockAgentService.getById.mockResolvedValue({
@@ -975,45 +971,13 @@ describe("agent skill routes", () => {
         .get("/api/agents/11111111-1111-4111-8111-111111111111/skills?companyId=company-1"),
     );
     expect(pinnedRes.status, JSON.stringify(pinnedRes.body)).toBe(200);
-    expect(mockCompanySkillService.list).not.toHaveBeenCalled();
-    expect(mockCompanySkillService.listRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
-      materializeMissing: false,
+    expect(mockCompanySkillService.listReadOnlyRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
       versionSelections: new Map([["github/fixture/pinned", pinnedVersionId]]),
     }));
-
-    mockCompanySkillService.list.mockClear();
-    mockCompanySkillService.listRuntimeSkillEntries.mockClear();
-    mockInstanceSettingsService.getExperimental.mockResolvedValue({ enableBetaSkills: false });
-    mockAgentService.getById.mockResolvedValue(makeAgent("claude_local"));
-    mockCompanySkillService.list.mockResolvedValueOnce([
-      {
-        id: "skill-unversioned-1",
-        companyId: "company-1",
-        key: "github/fixture/legacy",
-        slug: "legacy",
-        name: "Legacy",
-        sourceType: "github",
-        sourceLocator: "https://github.com/fixture/legacy",
-        sourceBadge: "github",
-        sourceLabel: "fixture/legacy",
-        editable: false,
-        currentVersionId: null,
-      },
-    ]);
-
-    const legacyRes = await requestApp(
-      await createApp(),
-      (baseUrl) => request(baseUrl)
-        .get("/api/agents/11111111-1111-4111-8111-111111111111/skills?companyId=company-1"),
-    );
-    expect(legacyRes.status, JSON.stringify(legacyRes.body)).toBe(200);
-    expect(mockCompanySkillService.list).toHaveBeenCalledWith("company-1");
-    expect(mockCompanySkillService.listRuntimeSkillEntries).toHaveBeenCalledWith("company-1", expect.objectContaining({
-      materializeMissing: false,
-    }));
+    expect(mockCompanySkillService.listRuntimeSkillEntries).not.toHaveBeenCalled();
   });
 
-  it("matches full runtime SkillSnapshot output across ephemeral and persistent adapters", async () => {
+  it("matches materialized SkillSnapshot output across ephemeral and persistent adapters including assigned connectors", async () => {
     const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-readonly-skills-parity-"));
     const localSkillDir = path.join(tempHome, "local-custom-skill");
     const versionedDir = path.resolve(
@@ -1040,50 +1004,16 @@ describe("agent skill routes", () => {
     await fs.mkdir(cursorSkillsHome, { recursive: true });
     await fs.symlink(versionedDir, path.join(cursorSkillsHome, "paperclip"));
 
-    try {
-      const listedSkills = [
-        {
-          id: "skill-materialized",
-          companyId: "company-1",
-          key: "paperclipai/paperclip/paperclip",
-          slug: "paperclip",
-          name: "Paperclip",
-          sourceType: "local_path",
-          sourceLocator: null,
-          sourceBadge: "paperclip",
-          sourceLabel: "Paperclip bundled",
-          editable: false,
-          currentVersionId: "ver-materialized",
-        },
-        {
-          id: "skill-unmaterialized",
-          companyId: "company-1",
-          key: "github/acme/deploy",
-          slug: "deploy",
-          name: "Deploy",
-          sourceType: "github",
-          sourceLocator: "https://github.com/acme/deploy",
-          sourceBadge: "github",
-          sourceLabel: "acme/deploy",
-          editable: false,
-          currentVersionId: "ver-unmaterialized",
-        },
-        {
-          id: "skill-local",
-          companyId: "company-1",
-          key: "company/company-1/local-custom",
-          slug: "local-custom",
-          name: "Local Custom",
-          sourceType: "local_path",
-          sourceLocator: localSkillDir,
-          sourceBadge: "local",
-          sourceLabel: localSkillDir,
-          editable: true,
-          currentVersionId: null,
-        },
-      ];
+    const slackAssignment = {
+      key: "slack",
+      label: "Slack",
+      skillKey: "paperclipai/paperclip/slack",
+      resources: [{ id: "conn-1", label: "#alerts", connectionId: "conn-1" }],
+      tools: [{ name: "slack_post_message", description: "Post", inputSchema: {} }],
+    };
 
-      const fullRuntimeEntries = [
+    try {
+      const runtimeEntries = [
         {
           key: "company/company-1/local-custom",
           runtimeName: buildSkillRuntimeName("company/company-1/local-custom", "local-custom"),
@@ -1133,7 +1063,9 @@ describe("agent skill routes", () => {
         });
         mockSecretService.resolveAdapterConfigForRuntime.mockResolvedValue({ config: adapterConfig });
         mockAdapter.listSkills.mockImplementation((ctx) => candidate.listSkills(ctx));
-        mockCompanySkillService.list.mockResolvedValue(listedSkills);
+        mockCompanySkillService.listReadOnlyRuntimeSkillEntries.mockResolvedValue(runtimeEntries);
+        mockConnectorRuntime.resolveConnectorAssignments.mockResolvedValue([slackAssignment]);
+        mockMaterializeAsset.mockClear();
 
         const fastRes = await requestApp(
           await createApp(),
@@ -1141,24 +1073,42 @@ describe("agent skill routes", () => {
             .get("/api/agents/11111111-1111-4111-8111-111111111111/skills?companyId=company-1"),
         );
         expect(fastRes.status, JSON.stringify(fastRes.body)).toBe(200);
+        expect(mockMaterializeAsset).not.toHaveBeenCalled();
 
-        mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValueOnce(fullRuntimeEntries);
-        mockCompanySkillService.list.mockResolvedValueOnce([
-          { ...listedSkills[1], currentVersionId: null },
-        ]);
-        const fullRes = await requestApp(
-          await createApp(),
-          (baseUrl) => request(baseUrl)
-            .get("/api/agents/11111111-1111-4111-8111-111111111111/skills?companyId=company-1"),
+        const materializedConnectorConfig = await applyConnectorSkills(
+          { ...adapterConfig, paperclipRuntimeSkills: runtimeEntries },
+          runtimeEntries,
+          [slackAssignment],
+          { materialize: true },
         );
-        expect(fullRes.status).toBe(200);
-        expect(fastRes.body).toEqual(fullRes.body);
+        const materializedSnapshot = annotateConnectorSkills(
+          await candidate.listSkills({
+            agentId: "11111111-1111-4111-8111-111111111111",
+            companyId: "company-1",
+            adapterType: candidate.type,
+            config: materializedConnectorConfig,
+          }),
+          [slackAssignment],
+        );
+        expect(fastRes.body).toEqual({
+          ...materializedSnapshot,
+          desiredSkillEntries: materializedSnapshot.desiredSkills.map((key) => ({ key, versionId: null })),
+        });
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "paperclipai/paperclip/paperclip")?.state)
           .toBe(candidate.type === "cursor" ? "installed" : "configured");
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "github/acme/deploy")?.state)
           .toBe("missing");
         expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "company/company-1/local-custom")?.state)
           .toBe("available");
+        expect(fastRes.body.entries.find((entry: Record<string, unknown>) => entry.key === "paperclipai/paperclip/slack"))
+          .toMatchObject({
+            desired: true,
+            managed: true,
+            state: "configured",
+            readOnly: true,
+            sourcePath: null,
+            originLabel: "Slack assignment",
+          });
       }
     } finally {
       await fs.rm(tempHome, { recursive: true, force: true });
