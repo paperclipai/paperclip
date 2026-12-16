@@ -726,4 +726,72 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
       expect(drawerHeading?.className).toContain(token);
     }
   });
+
+  it("skips target database and record queries for empty relation sections and reuses cache across drawer reopens", async () => {
+    const sharedQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 1. Empty relation column (0 linked items) should not fetch targetDb or linked records.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={sharedQueryClient}>
+          <MemoryRouter>
+            <RecordRelationTableSection
+              companyId="company-1"
+              record={CAMPAIGN_RECORD}
+              column={CAMPAIGN_COLUMNS[1]!}
+              items={[]}
+              onLink={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockRecordsApi.getDatabase).not.toHaveBeenCalled();
+    expect(mockRecordsApi.queryRecords).not.toHaveBeenCalled();
+
+    // 2. Populated relation section fetches targetDb + linkedRecords once.
+    const populatedNode = (
+      <QueryClientProvider client={sharedQueryClient}>
+        <MemoryRouter>
+          <RecordRelationTableSection
+            companyId="company-1"
+            record={CAMPAIGN_RECORD}
+            column={CAMPAIGN_COLUMNS[1]!}
+            items={CAMPAIGN_RECORD.relationsByColumnId?.["col-camp-waves"] ?? []}
+            onLink={vi.fn()}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    await act(async () => {
+      root.render(populatedNode);
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("D+0");
+    });
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    // 3. Unmount and remount (drawer close + reopen) reuses staleTime caches with 0 extra requests.
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(populatedNode);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain("D+0");
+    expect(mockRecordsApi.getDatabase).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+  });
 });

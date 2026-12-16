@@ -7,6 +7,7 @@ import type { CompanyArtifact } from "@/api/artifacts";
 import { ArtifactCard } from "./ArtifactCard";
 import { ArtifactPrint } from "./v1/ArtifactPrint";
 import { ArtifactRow } from "./v1/ArtifactRow";
+import { subjectFromCompanyArtifact } from "./v1/kinds";
 import { testSubject } from "./v1/test-subject";
 
 vi.mock("@/lib/router", () => ({
@@ -134,6 +135,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(img).not.toBeNull();
       expect(img?.getAttribute("loading")).toBe("lazy");
       expect(img?.getAttribute("decoding")).toBe("async");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/img-1/content?size=512");
     });
 
     it("sets loading=lazy and decoding=async on ArtifactRow image thumbnails", () => {
@@ -152,6 +154,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(img).not.toBeNull();
       expect(img?.getAttribute("loading")).toBe("lazy");
       expect(img?.getAttribute("decoding")).toBe("async");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/img-2/content?size=96");
     });
 
     it("sets loading=lazy and decoding=async on ArtifactCard image previews", () => {
@@ -161,6 +164,8 @@ describe("Artifact media lazy loading and video viewport gating", () => {
         title: "diagram.png",
         contentType: "image/png",
         contentPath: "/api/attachments/img-3/content",
+        openPath: "/api/attachments/img-3/content",
+        downloadPath: "/api/attachments/img-3/content?download=1",
       });
 
       act(() => {
@@ -171,6 +176,37 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(img).not.toBeNull();
       expect(img?.getAttribute("loading")).toBe("lazy");
       expect(img?.getAttribute("decoding")).toBe("async");
+      expect(img?.getAttribute("src")).toBe("/api/attachments/img-3/content?size=512");
+      const openLink = container.querySelector('a[title="Open file in new tab"]');
+      const downloadLink = container.querySelector('a[title="Download file"]');
+      expect(openLink?.getAttribute("href")).toBe("/api/attachments/img-3/content");
+      expect(downloadLink?.getAttribute("href")).toBe("/api/attachments/img-3/content?download=1");
+    });
+
+    it("sizes company artifact subjects per surface: 96px in ArtifactRow and 512px in ArtifactPrint", () => {
+      const subject = subjectFromCompanyArtifact(
+        makeVideoCardArtifact({
+          id: "art-img-surface",
+          mediaKind: "image",
+          title: "dashboard.png",
+          contentType: "image/png",
+          contentPath: "/api/attachments/img-surface/content",
+        }),
+      );
+
+      act(() => {
+        root.render(<ArtifactRow subject={subject} onClick={() => {}} />);
+      });
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(
+        "/api/attachments/img-surface/content?size=96",
+      );
+
+      act(() => {
+        root.render(<ArtifactPrint subject={subject} />);
+      });
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(
+        "/api/attachments/img-surface/content?size=512",
+      );
     });
   });
 

@@ -343,4 +343,70 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
       }),
     );
   });
+
+  it("debounces rapid search input into a single queryRecords call and clears immediately", async () => {
+    mockRecordsApi.queryRecords.mockClear();
+    await renderDatabasePage("/records/connectors");
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+
+    const searchToggle = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.getAttribute("aria-label")?.toLowerCase().includes("search"),
+    );
+    if (searchToggle) {
+      await act(async () => {
+        searchToggle.click();
+      });
+    }
+    const searchInput = container.querySelector(
+      'input[type="search"], input[placeholder*="Search"], input[aria-label*="Search"]',
+    ) as HTMLInputElement | null;
+    expect(searchInput).not.toBeNull();
+
+    const setInputValue = (el: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      setInputValue(searchInput!, "g");
+      setInputValue(searchInput!, "gi");
+      setInputValue(searchInput!, "git");
+    });
+
+    // Debounce timer has not elapsed yet -> 0 queryRecords calls.
+    expect(mockRecordsApi.queryRecords).not.toHaveBeenCalled();
+
+    // After debounce window, fires exactly once with the final search term.
+    await vi.waitFor(
+      () => {
+        expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 1000 },
+    );
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({ search: "git" }),
+    );
+
+    // Clearing the search input resets the query immediately without waiting for debounce.
+    mockRecordsApi.queryRecords.mockClear();
+    await act(async () => {
+      setInputValue(searchInput!, "");
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({ search: undefined }),
+    );
+  });
 });

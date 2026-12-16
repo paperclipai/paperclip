@@ -5,6 +5,7 @@ import { Link } from "@/lib/router";
 import { cn, formatDate } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useNearViewport } from "./v1/ArtifactPrint";
+import { withArtifactThumbnailSize } from "./thumbnail-url";
 
 interface ArtifactCardProps {
   artifact: CompanyArtifact;
@@ -44,7 +45,7 @@ function ImagePreview({ artifact }: { artifact: PreviewArtifact }) {
   return (
     <PreviewFrame>
       <img
-        src={artifact.contentPath}
+        src={withArtifactThumbnailSize(artifact.contentPath, 512) ?? artifact.contentPath}
         alt={artifact.title}
         loading="lazy"
         decoding="async"
