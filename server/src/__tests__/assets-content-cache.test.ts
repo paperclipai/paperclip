@@ -852,11 +852,22 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     const first = await request(app).get("/api/assets/large-avatar/content?size=64").expect(200);
     expect(first.headers["etag"]).toBe(`"${sha}-s64"`);
     expect(first.headers["cache-control"]).toBe("private, no-cache");
+    expect(first.headers["accept-ranges"]).toBe("none");
     expect(first.headers["content-type"]).toBe("image/png");
     const firstBody = Buffer.from(first.body);
     expect(firstBody.byteLength).toBeLessThan(64 * 1024);
     const meta = await sharp(firstBody).metadata();
     expect(meta).toMatchObject({ format: "png", width: 64, height: 64, hasAlpha: true });
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 1b. Range header on a ?size= URL does not mix raw bytes: returns 200 with Accept-Ranges: none and resized bytes.
+    const rangeOnSized = await request(app)
+      .get("/api/assets/large-avatar/content?size=64")
+      .set("Range", "bytes=0-99")
+      .expect(200);
+    expect(rangeOnSized.headers["accept-ranges"]).toBe("none");
+    expect(rangeOnSized.headers["etag"]).toBe(`"${sha}-s64"`);
+    expect(Buffer.from(rangeOnSized.body)).toEqual(firstBody);
     expect(storage.getObject).toHaveBeenCalledTimes(1);
 
     // 2. Second ?size=64 hits the LRU cache -> 0 additional storage reads.
@@ -971,5 +982,142 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     // Revoked actor gets 404 even with invalid ?size= or matching If-None-Match.
     canActorReadAssetContentMock.mockResolvedValueOnce(false);
     await request(app).get("/api/assets/corrupt-avatar/content?size=invalid").expect(404);
+  });
+
+  it("coalesces concurrent ?size= resizes, resizes JPEG/WebP, and enforces dedicated compute source-byte and uncacheable budgets", async () => {
+    const {
+      createAssetContentCache,
+      AssetCacheBypassError,
+      AssetCacheClientAbortedError,
+    } = await import("../services/asset-content-cache.js");
+
+    // 1. Route-level concurrent coalescing + JPEG/WebP format preservation.
+    const jpegBytes = await sharp({
+      create: { width: 320, height: 240, channels: 3, background: { r: 220, g: 80, b: 40 } },
+    })
+      .jpeg({ quality: 90 })
+      .toBuffer();
+    const webpBytes = await sharp({
+      create: { width: 300, height: 300, channels: 4, background: { r: 40, g: 180, b: 120, alpha: 0.5 } },
+    })
+      .webp({ quality: 90 })
+      .toBuffer();
+
+    const jpegAsset = makeAsset({
+      id: "jpeg-logo",
+      objectKey: "company-1/assets/companies/logo.jpg",
+      contentType: "image/jpeg",
+      byteSize: jpegBytes.byteLength,
+      sha256: sha256Hex(jpegBytes),
+      originalFilename: "logo.jpg",
+    });
+    const webpAsset = makeAsset({
+      id: "webp-logo",
+      objectKey: "company-1/assets/companies/logo.webp",
+      contentType: "image/webp",
+      byteSize: webpBytes.byteLength,
+      sha256: sha256Hex(webpBytes),
+      originalFilename: "logo.webp",
+    });
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockImplementation(async (id: string) => {
+      if (id === "jpeg-logo") return jpegAsset;
+      if (id === "webp-logo") return webpAsset;
+      return null;
+    });
+
+    let releaseJpeg!: () => void;
+    vi.mocked(storage.getObject).mockImplementation(async (_companyId, objectKey) => {
+      if (objectKey === jpegAsset.objectKey) {
+        const stream = new PassThrough();
+        releaseJpeg = () => stream.end(jpegBytes);
+        return { stream, contentType: "image/jpeg", contentLength: jpegBytes.byteLength };
+      }
+      return { stream: Readable.from(webpBytes), contentType: "image/webp", contentLength: webpBytes.byteLength };
+    });
+
+    const app = await buildApp(storage);
+    const concurrent = Array.from({ length: 3 }, () =>
+      request(app)
+        .get("/api/assets/jpeg-logo/content?size=64")
+        .then((res) => res),
+    );
+    await vi.waitFor(() => {
+      expect(storage.getObject).toHaveBeenCalledTimes(1);
+    });
+    releaseJpeg();
+    const responses = await Promise.all(concurrent);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect(res.headers["content-type"]).toBe("image/jpeg");
+      expect(await sharp(Buffer.from(res.body)).metadata()).toMatchObject({ format: "jpeg", width: 64, height: 48 });
+    }
+
+    const webpRes = await request(app).get("/api/assets/webp-logo/content?size=48").expect(200);
+    expect(webpRes.headers["content-type"]).toBe("image/webp");
+    expect(await sharp(Buffer.from(webpRes.body)).metadata()).toMatchObject({ format: "webp", width: 48, height: 48 });
+
+    // 2. Unit-level compute source-byte budget, concurrency cap, abort, and uncacheable negative-cache bypass.
+    const cache = createAssetContentCache({
+      maxEntryBytes: 1024,
+      maxTotalBytes: 4096,
+      maxInFlightComputes: 2,
+      maxComputeSourceBytes: 5 * 1024 * 1024,
+      loadTimeoutMs: 5_000,
+    });
+
+    let finishFirst!: (value: { body: Buffer; contentType: string }) => void;
+    const p1 = cache.getOrCompute(
+      "c1:a1:sha1:s64",
+      3 * 1024 * 1024,
+      () => new Promise((resolve) => { finishFirst = resolve; }),
+    );
+    expect(cache.computeInFlightSize).toBe(1);
+    expect(cache.computeInFlightBytes).toBe(3 * 1024 * 1024);
+
+    // Second compute requesting 3 MiB exceeds 5 MiB compute source budget -> AssetCacheBypassError.
+    await expect(
+      cache.getOrCompute("c1:a2:sha2:s64", 3 * 1024 * 1024, async () => ({
+        body: Buffer.from("ok"),
+        contentType: "image/png",
+      })),
+    ).rejects.toBeInstanceOf(AssetCacheBypassError);
+
+    // Waiting client aborting cancels the lone compute flight and releases compute source bytes.
+    const abortCtrl = new AbortController();
+    const pAborted = cache.getOrCompute(
+      "c1:a3:sha3:s64",
+      1024 * 1024,
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new AssetCacheClientAbortedError()), { once: true });
+        }),
+      { signal: abortCtrl.signal },
+    );
+    expect(cache.computeInFlightSize).toBe(2);
+    expect(cache.computeInFlightBytes).toBe(4 * 1024 * 1024);
+    abortCtrl.abort();
+    await expect(pAborted).rejects.toBeInstanceOf(AssetCacheClientAbortedError);
+
+    finishFirst({ body: Buffer.from("thumb"), contentType: "image/png" });
+    const res1 = await p1;
+    expect(res1.cached).toBe(true);
+    expect(cache.computeInFlightSize).toBe(0);
+    expect(cache.computeInFlightBytes).toBe(0);
+
+    // Oversized computed output (> maxEntryBytes) is marked uncacheable so subsequent requests bypass without re-running loader.
+    const oversizedLoader = vi.fn(async () => ({
+      body: Buffer.alloc(2048, 0x77),
+      contentType: "image/png",
+    }));
+    const oversized = await cache.getOrCompute("c1:huge:sha:s512", 4096, oversizedLoader);
+    expect(oversized.cached).toBe(false);
+    expect(oversizedLoader).toHaveBeenCalledTimes(1);
+    await expect(
+      cache.getOrCompute("c1:huge:sha:s512", 4096, oversizedLoader),
+    ).rejects.toBeInstanceOf(AssetCacheBypassError);
+    expect(oversizedLoader).toHaveBeenCalledTimes(1);
   });
 });

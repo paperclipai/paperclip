@@ -428,26 +428,25 @@ export function assetRoutes(db: Db, storage: StorageService) {
 
     // Use the persisted size only after resource authorization. Single ranges
     // keep saved API text pages bounded all the way to disk or object storage.
-    const rawRange = req.headers.range;
-    const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
-    const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
-    const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
     const validSha256Etag = hasValidAssetSha256Etag(asset.sha256);
     const cacheableBrandingOrAvatarAsset =
       validSha256Etag && isCacheableAssetObjectKey(asset.objectKey);
     const effectiveThumbnailSize =
-      !rawRange
-      && cacheableBrandingOrAvatarAsset
+      cacheableBrandingOrAvatarAsset
       && parsedSize.size !== null
       && isResizableRasterContentType(asset.contentType)
       && asset.byteSize > 0
       && asset.byteSize <= MAX_ATTACHMENT_BYTES
         ? parsedSize.size
         : null;
+    const rawRange = effectiveThumbnailSize !== null ? undefined : req.headers.range;
+    const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
+    const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
+    const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
     const etagToken = validSha256Etag
       ? formatAssetEtagToken(asset.sha256, effectiveThumbnailSize)
       : null;
-    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Accept-Ranges", effectiveThumbnailSize !== null ? "none" : "bytes");
     if (etagToken) res.setHeader("ETag", `"${etagToken}"`);
     if (rawRange && (!rangeSyntax || (!rangeSyntax[1] && !rangeSyntax[2])
       || (!emptyRead && (!Array.isArray(ranges) || ranges.length !== 1)))) {
@@ -485,6 +484,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
       try {
         const loaded = await contentCache.getOrCompute(
           cacheKey,
+          asset.byteSize,
           async (signal) => {
             const object = await storage.getObject(asset.companyId, asset.objectKey, { signal });
             if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
@@ -502,6 +502,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
               sourceBuffer,
               sourceContentType,
               effectiveThumbnailSize,
+              signal,
             );
             if (resized) {
               return {
@@ -542,6 +543,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
           next(err);
           return;
         }
+        res.setHeader("Accept-Ranges", "bytes");
         if (validSha256Etag) {
           res.setHeader("ETag", `"${asset.sha256}"`);
         }
