@@ -21,6 +21,8 @@ import {
   createPackageIoQueue,
   createVersionFileLruCache,
   flushPendingSkillPackageCacheTrims,
+  shutdownSkillPackageCacheTrims,
+  SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY,
   SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY,
   SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES,
   SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY,
@@ -1506,5 +1508,44 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     expect(cache.get("c")).toBeUndefined();
     expect(cache.get("d")?.content).toBe("123456789012");
     expect(cache.bytes).toBe(12);
+  });
+
+  it("bounds concurrent background cache trims across companies and cancels them cleanly on shutdown", async () => {
+    const fixtures = await Promise.all(
+      Array.from({ length: SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY + 1 }, () => fixture()),
+    );
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let reachedCap!: () => void;
+    const capReached = new Promise<void>(resolve => { reachedCap = resolve; });
+    const trimSignals: AbortSignal[] = [];
+    vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async (_db, _companyId, _dir, _verify, _remove, signal) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      if (signal) trimSignals.push(signal);
+      if (inFlight === SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY) reachedCap();
+      try {
+        await new Promise<void>(resolve => {
+          if (signal?.aborted) { resolve(); return; }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      } finally {
+        inFlight--;
+      }
+    });
+
+    const results = await Promise.all(
+      fixtures.map(f => f.store.readVersionFile(f.skills[0]!.version, "SKILL.md")),
+    );
+    expect(results.every(entry => entry?.content === files[0]!.content)).toBe(true);
+    await capReached;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(maxInFlight).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+    expect(inFlight).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+
+    await shutdownSkillPackageCacheTrims(db);
+    expect(inFlight).toBe(0);
+    expect(trimSignals.length).toBe(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+    expect(trimSignals.every(signal => signal.aborted)).toBe(true);
   });
 });

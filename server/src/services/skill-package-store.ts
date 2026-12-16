@@ -143,6 +143,7 @@ function sharedFlight<T>(db: Db, key: string, cancellation: AbortSignal | undefi
 export const SKILL_PACKAGE_STORAGE_IO_CONCURRENCY = 8;
 export const SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY = 8;
 export const SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY = 8;
+export const SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY = 2;
 export const SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES = 2 * MAX_SKILL_PACKAGE_BYTES;
 type PackageIoWaiter = { wake: () => void; bytes: number };
 export type PackageIoQueue = {
@@ -161,6 +162,9 @@ const coldResponses = createPackageIoQueue(SKILL_PACKAGE_COLD_RESPONSE_CONCURREN
 // Bound local response buffers independently so stalled storage does not prevent
 // verified cached reads, including reads inside an existing DB transaction.
 const inventoryIo = createPackageIoQueue(SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY);
+// Bound detached background cache trims across all companies so eviction work
+// cannot compete unboundedly with foreground DB connections or storage I/O.
+const cacheTrimIo = createPackageIoQueue(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
 export function skillPackageStorageIoDepth() {
   return { active: storageIo.active, waiting: storageIo.waiting.length };
 }
@@ -300,11 +304,12 @@ function setCachedVersionFile(owner: Db, key: string, entry: Omit<CachedVersionF
 
 type PendingCacheTrim = {
   work: Promise<void>;
+  controller: AbortController;
   pendingPasses: number;
   latestDirectory: string;
 };
 const pendingCacheTrims = new WeakMap<Db, Map<string, PendingCacheTrim>>();
-const activeCacheTrims = new Set<Promise<void>>();
+const activeCacheTrims = new Set<PendingCacheTrim>();
 
 export async function flushPendingSkillPackageCacheTrims(db?: Db): Promise<void> {
   if (db) {
@@ -314,7 +319,23 @@ export async function flushPendingSkillPackageCacheTrims(db?: Db): Promise<void>
     return;
   }
   while (activeCacheTrims.size > 0) {
-    await Promise.allSettled([...activeCacheTrims]);
+    await Promise.allSettled([...activeCacheTrims].map(entry => entry.work));
+  }
+}
+
+export async function shutdownSkillPackageCacheTrims(db?: Db): Promise<void> {
+  const reason = new Error("Skill package cache trim cancelled for shutdown");
+  const targets = db
+    ? [...(pendingCacheTrims.get(db)?.values() ?? [])]
+    : [...activeCacheTrims];
+  for (const entry of targets) {
+    entry.pendingPasses = 0;
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(reason);
+    }
+  }
+  if (targets.length > 0) {
+    await Promise.allSettled(targets.map(entry => entry.work));
   }
 }
 
@@ -560,35 +581,41 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const activeStorage = storage();
     const state: PendingCacheTrim = {
       work: Promise.resolve(),
+      controller: new AbortController(),
       pendingPasses: 1,
       latestDirectory: directory,
     };
     const work = (async () => {
-      while (state.pendingPasses > 0) {
+      while (state.pendingPasses > 0 && !state.controller.signal.aborted) {
         state.pendingPasses--;
         const targetDirectory = state.latestDirectory;
-        await withDedicatedDbConnection(cacheOwner, async database => {
-          // Verify possible eviction candidates outside both the preparation lock
-          // and the storage slot used for this fill; take the lock only to remove.
-          const reader = skillPackageStore(database, activeStorage, cacheOwner);
-          await trimSkillPackageCache(
-            database,
-            companyId,
-            targetDirectory,
-            (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
-            async remove => {
-              try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
-              catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-            },
-          );
-        }, { admitWithoutWaiting: true }).catch(() => undefined);
+        await withPackageIo(
+          signal => withDedicatedDbConnection(cacheOwner, async database => {
+            // Verify possible eviction candidates outside both the preparation lock
+            // and the storage slot used for this fill; take the lock only to remove.
+            const reader = skillPackageStore(database, activeStorage, cacheOwner);
+            await trimSkillPackageCache(
+              database,
+              companyId,
+              targetDirectory,
+              (candidateId, verifySignal) => reader.verifyDurable(companyId, candidateId, verifySignal).catch(() => false),
+              async remove => {
+                try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
+                catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
+              },
+              signal,
+            );
+          }),
+          state.controller.signal,
+          cacheTrimIo,
+        ).catch(() => undefined);
       }
     })().finally(() => {
-      activeCacheTrims.delete(work);
+      activeCacheTrims.delete(state);
       if (pending!.get(trimKey) === state) pending!.delete(trimKey);
     });
     state.work = work;
-    activeCacheTrims.add(work);
+    activeCacheTrims.add(state);
     pending.set(trimKey, state);
   }
   // Archive reads and verification own private scratch space outside the warm
