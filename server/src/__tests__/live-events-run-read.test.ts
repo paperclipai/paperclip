@@ -331,7 +331,7 @@ describe("live-event run read boundaries", () => {
       await expect.poll(() => messages.some(message => message.payload.agentId === marker), { timeout: 10_000 }).toBe(true);
       const decision = await authorizationService(db).decide({
         actor: { type: "board", userId: viewer, source: "session", companyIds: [companyId] },
-        action: "issue:write",
+        action: "tasks:assign",
         resource: { type: "issue", companyId, issueId },
       });
       expect(decision.allowed).toBe(false);
