@@ -103,13 +103,14 @@ function RecentTasksList({
 }) {
   const { entries } = useRecentTasks({ companyId, userId });
   const { pathname } = useLocation();
+  const warmupNavigationKey = pathname.replace(/^(\/[^/]+)?\/chats(?:\/.*)?$/, "$1/chats");
   const queryClient = useQueryClient();
   const toastActions = useOptionalToastActions();
   const [renameEntry, setRenameEntry] = useState<RecentTaskEntry | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [pendingAction, setPendingAction] = useState<"rename" | "archive" | "pause" | null>(null);
   const restartRetryStorageKey = restartWakeRetryStorageKey(companyId, userId);
-  useRecentTaskOpenWarmup({ companyId, userId, tasks: entries, navigationKey: pathname });
+  useRecentTaskOpenWarmup({ companyId, userId, tasks: entries, navigationKey: warmupNavigationKey });
 
   if (entries.length === 0) return null;
 

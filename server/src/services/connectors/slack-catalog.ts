@@ -274,6 +274,7 @@ export async function slackToolsForSession(
   candidateConnectionIds?: ReadonlySet<string>,
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId) return [];
+  if (candidateConnectionIds?.size === 0) return [];
   const endpoints = await slackEndpointCandidates(db, {
     companyId: session.companyId,
     agentId: session.agentId,

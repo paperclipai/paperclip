@@ -1,4 +1,5 @@
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
+import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
@@ -1529,7 +1530,32 @@ describe("remote controller restart adoption", () => {
     expect(readRemoteRunnerRecoveryError(connectedError)).toMatchObject({
       stage: "runner_state",
       reason: "state_read_failed",
+      freshRelaunchRefusedBy: ["connected", "ticket_used"],
     });
+
+    await writeControlPlane({ commands: [{ type: "run.attach", status: "completed" }, { type: "turn.start", status: "pending" }] });
+    const turnError = await verifyRemoteRunnerOrSettledExit({
+      claim,
+      target: missingStateTarget() as never,
+      identity,
+      runId: "run",
+      normalizedSessionId: "session",
+      providerAttempt: 1,
+      controlPlaneRoot: stateDir,
+    } as never).catch(caught => caught);
+    expect(readRemoteRunnerRecoveryError(turnError)?.freshRelaunchRefusedBy).toEqual(["turn_command"]);
+
+    await writeControlPlane({});
+    const rootlessError = await verifyRemoteRunnerOrSettledExit({
+      claim,
+      target: missingStateTarget() as never,
+      identity,
+      runId: "run",
+      normalizedSessionId: "session",
+      providerAttempt: 1,
+    } as never).catch(caught => caught);
+    expect(readRemoteRunnerRecoveryError(rootlessError)?.freshRelaunchRefusedBy)
+      .toEqual(["control_plane_root_missing"]);
   });
 });
 
@@ -14249,9 +14275,11 @@ describe("native warm session supervision", () => {
       const next = { ...f.current, binding: { ...f.current.binding, runId: "managed-identity-foreign-three" },
         session: { ...f.current.session, normalizedSessionId: "managed-identity-foreign-rotated" } } as NativeExecutionInputV1;
       state.execute.mockClear();
-      await expect(executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "foreign",
-        runnerExecutionTarget: f.target, instructionWorkingCopy: { ...f.copy, runId: next.binding.runId } }))
-        .rejects.toThrow("native_session_supervisor_busy");
+      const busy = await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "foreign",
+        runnerExecutionTarget: f.target, instructionWorkingCopy: { ...f.copy, runId: next.binding.runId } }).catch(caught => caught);
+      expect(busy).toBeInstanceOf(Error);
+      expect((busy as Error).message).toBe("native_session_supervisor_busy");
+      expect(readNativeSupervisorBusyError(busy)).toEqual({ stage: "warm_retirement", owner: "task", reasons: ["other_run_preparing"] });
       expect(state.execute).not.toHaveBeenCalled();
       expect(f.close).not.toHaveBeenCalled();
       await reservation!.release();

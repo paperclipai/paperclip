@@ -1,5 +1,5 @@
 import { filterConnectionManagementRows, connectionManagementGuard, connectionRequestContext, connectionRequestUserId, requiredConnectionUserAction } from "./connection-management-authz.js";
-import { isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_SESSION_GOOGLE_DATA_CODE } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -528,6 +528,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           "Final: only a person can reveal a gateway client token value, on the gateway's Tokens page. Do not ask for or repeat token values in chat.",
           "gateway_token_requires_person");
       }
+      assertSupportSessionMayMintCredentials(req.actor);
       await assertBoardPermission(req, companyId, "tools:admin");
       res.json(await toolGateway.revealNamedGatewayToken({ companyId, tokenId: req.params.tokenId as string, userId: req.actor.userId }));
     } catch (err) {

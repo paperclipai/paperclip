@@ -24,6 +24,7 @@ const SYSTEM = `Return only a brief, positive acknowledgement as plain text in t
 One sentence, at most two, at most 320 characters.
 Name or refer to the specific request in the user's message (using recent turns or title for short follow-ups). Never reply with generic filler like "I'll help you with that" or "Happy to help".
 Do not answer the task, solve the question, ask questions, invent findings, claim completed actions, or promise an ETA.
+When the user supplies text for the agent to return verbatim, acknowledge the request without repeating that text as the answer.
 The input state field describes delivery: queued means received, not executing; accepted means describe intent, not actions already performed.
 Never print a state label such as Queued.
 Do not output JSON, copy the input structure, or add tools, links, mentions, markdown, or reasoning.
@@ -86,6 +87,12 @@ export function fastResponsePrompt(input: FastResponsePromptInput) {
 const object = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
 
+export const FAST_RESPONSE_OPENROUTER_TRACE = Object.freeze({
+  trace_name: "fast-responses",
+  generation_name: "fast-response",
+  feature: "fast-responses",
+});
+
 export interface FastResponseOutcome {
   text?: string;
   errorCode?: string;
@@ -93,14 +100,25 @@ export interface FastResponseOutcome {
   receipt: DecisionProviderReceipt;
 }
 export function fastResponseModel(
-  input: { metadata: AiConnectionMetadata; credential: string; model: string },
+  input: {
+    metadata: AiConnectionMetadata;
+    credential: string;
+    model: string;
+    openRouterTrace?: Record<string, string>;
+  },
   fetchImpl?: typeof fetch,
 ): Extract<LanguageModel, { specificationVersion: "v4" }> {
-  const { metadata, credential, model } = input,
+  const { metadata, credential, model, openRouterTrace } = input,
     route = metadata.routing;
   const guardedFetch: typeof fetch = async (url, init) => {
     const headers = new Headers(init?.headers);
-    if (isOpenRouterUrl(String(url))) {
+    const requestUrl =
+      typeof url === "string"
+        ? url
+        : url instanceof URL
+          ? url.toString()
+          : url.url;
+    if (isOpenRouterUrl(requestUrl)) {
       for (const [name, value] of Object.entries(OPENROUTER_ATTRIBUTION_HEADERS)) headers.set(name, value);
     }
     if (route?.auth === "none") {
@@ -129,7 +147,10 @@ export function fastResponseModel(
     (route?.kind === "openrouter" && route.protocol === "chat")
   )
     return createOpenRouter({ ...common, apiKey: credential }).chat(model, {
-      extraBody: { provider: { sort: "latency" } },
+      extraBody: {
+        provider: { sort: "latency" },
+        ...(openRouterTrace ? { trace: openRouterTrace } : {}),
+      },
       reasoning: { effort: "low", exclude: true },
       usage: { include: true },
     });
@@ -169,6 +190,7 @@ export async function runFastResponseProvider(
 ): Promise<FastResponseOutcome> {
   return runTextGenerationProvider({
     ...input,
+    openRouterTrace: FAST_RESPONSE_OPENROUTER_TRACE,
     system: SYSTEM,
     prompt: input.prompt.startsWith(SYSTEM + "\n\n")
       ? input.prompt.slice(SYSTEM.length + 2)
@@ -198,6 +220,7 @@ export async function runTextGenerationProvider(
     metadata: AiConnectionMetadata;
     credential: string;
     model: string;
+    openRouterTrace?: Record<string, string>;
     system: string;
     prompt: string;
     maxOutputTokens: number;

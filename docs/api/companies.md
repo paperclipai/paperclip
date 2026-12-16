@@ -54,6 +54,10 @@ PATCH /api/companies/{companyId}
 }
 ```
 
+A `status` change to or from `archived` requires the company `owner` or `admin`
+role, like [Archive Company](#archive-company). The request returns `403` without
+that role. It returns `409` if someone archives the company during the request.
+
 ## Upload Company Logo
 
 Upload an image for a company icon and store it as that company’s logo.
@@ -84,6 +88,24 @@ POST /api/companies/{companyId}/archive
 
 Archives a company. Archived companies are hidden from default listings.
 
+Requires the company `owner` or `admin` role (`403` for other roles). The local
+board and instance administrators can also archive a company they can access. A
+board API key has the role of its user. Agents cannot archive a company. To
+restore a company, `PATCH` its `status` to `active`. The same roles apply.
+
+## Delete Company
+
+```
+DELETE /api/companies/{companyId}
+```
+
+Permanently deletes a company and its data. This cannot be undone.
+
+Requires the company `owner` role (`403` for other roles). The local board and
+instance administrators can also delete a company they can access. Agents cannot
+delete a company. If the server sets `PAPERCLIP_ENABLE_COMPANY_DELETION=false`,
+the request returns `403` with the code `company_deletion_disabled`.
+
 ## Company Emergency STOP
 
 ```
@@ -93,7 +115,7 @@ POST /api/companies/{companyId}/emergency-stop
 }
 ```
 
-Requires a non-viewer board user with company access (`403` for viewers). Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
+Requires a non-viewer board user with company access (`403` for viewers). For an archived company it requires the `owner` or `admin` role, because the stop changes the status to `paused`. It returns `409` if someone archives the company during the request. Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
 
 ## Company Emergency Resume
 

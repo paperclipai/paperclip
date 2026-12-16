@@ -350,6 +350,9 @@ export const queryKeys = {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
     detail: (issueId: string, viewId: string) => ["mcp-app-views", issueId, "detail", viewId] as const,
   },
+  pluginChatEmbeds: {
+    list: (issueId: string) => ["plugin-chat-embeds", issueId] as const,
+  },
   toolCallProgress: (issueId: string) => ["tool-call-progress", issueId] as const,
   cloudInference: {
     status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,
@@ -836,6 +839,25 @@ export const queryKeys = {
     all: ["adapters"] as const,
     availability: (companyId: string | null, environmentId?: string | null) =>
       ["adapters", "availability", companyId, environmentId ?? null] as const,
+  },
+  coordination: {
+    all: ["coordination"] as const,
+    responsibilityOverview: (responsibilityId: string) =>
+      ["coordination", "responsibility-overview", responsibilityId] as const,
+    responsibilityPermissions: (responsibilityId: string) =>
+      ["coordination", "responsibility-permissions", responsibilityId] as const,
+    requirements: (companyId: string, filtersKey = "__all__") =>
+      ["coordination", "requirements", companyId, filtersKey] as const,
+    requirement: (companyId: string, requirementId: string) =>
+      ["coordination", "requirement", companyId, requirementId] as const,
+    databaseRules: (companyId: string, databaseRef: string) =>
+      ["coordination", "database-rules", companyId, databaseRef] as const,
+    recordRequirements: (companyId: string, recordId: string) =>
+      ["coordination", "record-requirements", companyId, recordId] as const,
+    routineEventTriggers: (routineId: string) =>
+      ["coordination", "routine-event-triggers", routineId] as const,
+    frontier: (companyId: string, scopeKey = "__all__") =>
+      ["coordination", "frontier", companyId, scopeKey] as const,
   },
 };
 

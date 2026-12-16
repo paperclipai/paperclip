@@ -1,0 +1,691 @@
+// @vitest-environment jsdom
+import { act, forwardRef, useImperativeHandle, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Agent, Issue } from "@paperclipai/shared";
+import { BreadcrumbProvider } from "../context/BreadcrumbContext";
+import { PanelProvider } from "../context/PanelContext";
+import { ThemeProvider } from "../context/ThemeContext";
+import { ToastProvider } from "../context/ToastContext";
+import { DialogProvider } from "../context/DialogContext";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { queryKeys } from "@/lib/queryKeys";
+import { resetIssueChatBootstrapsForTest } from "@/lib/issue-chat-bootstrap";
+import { useIssueNavigationPrefetch } from "@/hooks/useIssueNavigationPrefetch";
+import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
+import { useIssueChatBinding } from "@/components/chat/ExternallyConnectedTaskBanner";
+import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
+import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
+import { IssueDetail } from "./IssueDetail";
+
+const { CompanyLiveConnectionContext } = __liveUpdatesTestUtils;
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const COMPANY_ID = "company-1";
+const ISSUE_UUID = "11111111-1111-4111-8111-111111111111";
+const ISSUE_KEY = "ACME-42";
+const RUN_ID = "33333333-3333-4333-8333-333333333333";
+
+const AGENT: Agent = {
+  id: "agent-1",
+  companyId: COMPANY_ID,
+  name: "Builder",
+  urlKey: "builder",
+  role: "engineer",
+  title: "Engineer",
+  icon: null,
+  status: "idle",
+  reportsTo: null,
+  capabilities: null,
+  adapterType: "claude_local",
+  adapterConfig: {},
+  runtimeConfig: {},
+  budgetMonthlyCents: 0,
+  spentMonthlyCents: 0,
+  pauseReason: null,
+  pausedAt: null,
+  permissions: { canCreateAgents: false },
+  lastHeartbeatAt: null,
+  metadata: null,
+  createdAt: new Date("2026-08-01T10:00:00Z"),
+  updatedAt: new Date("2026-08-01T10:00:00Z"),
+};
+
+const BASE_ISSUE: Issue = {
+  id: ISSUE_UUID,
+  companyId: COMPANY_ID,
+  projectId: null,
+  projectWorkspaceId: null,
+  goalId: null,
+  parentId: null,
+  title: "Optimize task detail request storm",
+  description: "Ensure single bootstrap and instant warm reopen.",
+  status: "done",
+  priority: "medium",
+  reviewPolicy: null,
+  assigneeAgentId: AGENT.id,
+  assigneeUserId: null,
+  responsibleUserId: null,
+  checkoutRunId: null,
+  executionRunId: null,
+  executionAgentNameKey: null,
+  executionLockedAt: null,
+  createdByAgentId: null,
+  createdByUserId: "user-1",
+  issueNumber: 42,
+  identifier: ISSUE_KEY,
+  originKind: "manual",
+  originId: null,
+  originRunId: null,
+  requestDepth: 0,
+  billingCode: null,
+  assigneeAdapterOverrides: null,
+  executionPolicy: null,
+  executionState: null,
+  executionWorkspaceId: null,
+  executionWorkspacePreference: null,
+  executionWorkspaceSettings: null,
+  startedAt: new Date("2026-08-01T10:00:00Z"),
+  completedAt: new Date("2026-08-01T10:05:00Z"),
+  cancelledAt: null,
+  hiddenAt: null,
+  project: null,
+  goal: null,
+  currentExecutionWorkspace: null,
+  planDocument: null,
+  documentSummaries: [],
+  workProducts: [],
+  externalChannelBinding: null,
+  mentionedProjects: [],
+  myLastTouchAt: null,
+  lastExternalCommentAt: null,
+  lastActivityAt: null,
+  isUnreadForMe: false,
+  workMode: "standard",
+  createdAt: new Date("2026-08-01T10:00:00Z"),
+  updatedAt: new Date("2026-08-01T10:05:00Z"),
+};
+
+const liveState = vi.hoisted(() => ({
+  connected: true,
+  issue: null as Issue | null,
+  liveRuns: [] as Array<Record<string, unknown>>,
+  recentRuns: [] as Array<Record<string, unknown>>,
+  pluginSlots: [] as Array<Record<string, unknown>>,
+}));
+
+vi.mock("../components/MarkdownEditor", () => {
+  const MarkdownEditor = forwardRef(function MockMarkdownEditor(
+    { value, onChange }: { value: string; onChange: (value: string) => void },
+    ref: React.ForwardedRef<{ focus: () => void; insertMarkdown?: (value: string) => void }>,
+  ) {
+    useImperativeHandle(ref, () => ({ focus: () => {}, insertMarkdown: () => {} }));
+    return <textarea value={value} onChange={(e) => onChange(e.target.value)} />;
+  });
+  return { MarkdownEditor };
+});
+
+vi.mock("../context/SidebarContext", () => ({
+  useSidebar: () => ({
+    isMobile: false,
+    sidebarOpen: true,
+    setSidebarOpen: vi.fn(),
+    toggleSidebar: vi.fn(),
+  }),
+}));
+
+vi.mock("../context/CompanyContext", () => {
+  const company = { id: "company-1", name: "Acme", issuePrefix: "ACME" };
+  const ctx = {
+    selectedCompanyId: "company-1",
+    selectedCompany: company,
+    companies: [company],
+    setSelectedCompanyId: vi.fn(),
+  };
+  return {
+    useCompany: () => ctx,
+    useOptionalCompany: () => ctx,
+  };
+});
+
+vi.mock("../context/LiveUpdatesProvider", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../context/LiveUpdatesProvider")>();
+  return {
+    ...actual,
+    useTranscriptLiveStream: () => ({
+      healthy: liveState.connected,
+      epoch: 1,
+    }),
+  };
+});
+
+vi.mock("../context/DesignSandboxContext", () => ({
+  useDesignSandbox: () => false,
+}));
+
+vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
+  useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
+}));
+
+vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
+  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
+}));
+
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
+  useCoordinatorWorkspaceEnabled: () => ({ enabled: true, loaded: true, userId: "user-1" }),
+}));
+
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({ slots: liveState.pluginSlots, errorMessage: null, isLoading: false }),
+  PluginSlotOutlet: () => null,
+  PluginSlotMount: () => null,
+}));
+
+vi.mock("@/plugins/launchers", () => ({
+  usePluginLaunchers: () => ({ launchers: [] }),
+  PluginLauncherOutlet: () => null,
+}));
+
+vi.mock("@/lib/router", async () => {
+  const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
+  return {
+    ...actual,
+    Link: ({ to, children, ...props }: { to: string; children: ReactNode } & React.ComponentProps<"a">) => (
+      <a href={to} {...props}>{children}</a>
+    ),
+  };
+});
+
+function Providers({ client, initialEntry, children }: { client: QueryClient; initialEntry: string | { pathname: string; state?: unknown }; children: ReactNode }) {
+  return (
+    <QueryClientProvider client={client}>
+      <CompanyLiveConnectionContext.Provider value={liveState.connected ? COMPANY_ID : null}>
+        <ThemeProvider>
+          <TooltipProvider>
+            <ToastProvider>
+              <DialogProvider>
+                <PanelProvider>
+                  <BreadcrumbProvider>
+                    <MemoryRouter initialEntries={[initialEntry]}>
+                      {children}
+                    </MemoryRouter>
+                  </BreadcrumbProvider>
+                </PanelProvider>
+              </DialogProvider>
+            </ToastProvider>
+          </TooltipProvider>
+        </ThemeProvider>
+      </CompanyLiveConnectionContext.Provider>
+    </QueryClientProvider>
+  );
+}
+
+describe("IssueDetail request budget, live-runs dedupe, quiet polling, and instant warm reopen", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  let client: QueryClient;
+  let requests: string[];
+  let originalFetch: typeof globalThis.fetch;
+
+  beforeEach(() => {
+    resetIssueChatBootstrapsForTest();
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+    requests = [];
+    liveState.connected = true;
+    liveState.issue = { ...BASE_ISSUE };
+    liveState.liveRuns = [];
+    liveState.recentRuns = [
+      {
+        runId: RUN_ID,
+        status: "failed",
+        agentId: AGENT.id,
+        adapterType: "claude_local",
+        runtimeMode: "legacy",
+        createdAt: "2026-08-01T10:00:00.000Z",
+        startedAt: "2026-08-01T10:00:01.000Z",
+        finishedAt: "2026-08-01T10:01:00.000Z",
+        hasStoredOutput: true,
+        logBytes: 64,
+      },
+    ];
+    liveState.pluginSlots = [
+      {
+        pluginId: "plugin-1",
+        pluginKey: "acme.panel",
+        pluginDisplayName: "Acme Panel",
+        pluginVersion: "1.0.0",
+        id: "slot-1",
+        displayName: "Panel",
+        type: "detailTab",
+        entityTypes: ["agent"],
+        taskSidePanel: {
+          availabilityPath: "/agents/:entityId/ready",
+        },
+        chatEmbed: {
+          availabilityPath: "/agents/:entityId/embed",
+          activation: { namespace: "acme", activityKey: "used" },
+        },
+      },
+    ];
+
+    if (!globalThis.ResizeObserver) {
+      globalThis.ResizeObserver = class ResizeObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      };
+    }
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+
+    originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(rawUrl, "http://localhost");
+      const pathname = url.pathname;
+      const fullPath = `${pathname}${url.search}`;
+      const method = (init?.method ?? "GET").toUpperCase();
+      requests.push(`${method} ${fullPath}`);
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      if (pathname === "/api/auth/get-session") {
+        return json({
+          session: { id: "s1", userId: "user-1" },
+          user: { id: "user-1", email: "user@example.test", name: "User", image: null },
+          sentryDsn: null,
+        });
+      }
+      if (pathname === "/api/cli-auth/me") {
+        return json({
+          source: "session",
+          userId: "user-1",
+          isInstanceAdmin: false,
+          companyIds: [COMPANY_ID],
+          memberships: [{ companyId: COMPANY_ID, status: "active", membershipRole: "owner" }],
+        });
+      }
+      if (pathname === `/api/companies/${COMPANY_ID}/issues/chat-bootstrap`) {
+        const currentIssue = liveState.issue ?? BASE_ISSUE;
+        return json({
+          items: [
+            {
+              ref: url.searchParams.get("ids") ?? ISSUE_KEY,
+              issue: currentIssue,
+              recentComments: { comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null },
+              commentInputFacts: [],
+              recentActivity: [],
+              recentRuns: liveState.recentRuns,
+              interactions: [],
+              attachments: [],
+              liveRuns: liveState.liveRuns,
+              activeRun: null,
+            },
+          ],
+        });
+      }
+      if (pathname === `/api/issues/${ISSUE_KEY}` || pathname === `/api/issues/${ISSUE_UUID}`) {
+        return json(liveState.issue ?? BASE_ISSUE);
+      }
+      if (/^\/api\/heartbeat-runs\/[^/]+\/log$/.test(pathname)) {
+        return json({
+          store: "local",
+          logRef: "log-1",
+          content: JSON.stringify({ ts: "2026-08-01T10:00:10.000Z", stream: "stdout", chunk: "hello world" }) + "\n",
+        });
+      }
+      if (/^\/api\/issues\/[^/]+\/documents\/plan$/.test(pathname)) {
+        return json({ error: "Not found" }, 404);
+      }
+      if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
+        return json({ comments: [], hasMore: false, oldestCommentId: null, latestCommentId: null });
+      }
+      if (/^\/api\/issues\/[^/]+\/(chat-handoffs|decision-receipts)$/.test(pathname)) {
+        return json({ items: [], nextCursor: null });
+      }
+      if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
+        return json({ queues: [], items: [], entries: [], revision: "rev-1" });
+      }
+      if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
+        return json(liveState.liveRuns);
+      }
+      if (/^\/api\/issues\/[^/]+\/runs$/.test(pathname)) {
+        return json(liveState.recentRuns);
+      }
+      if (/^\/api\/issues\/[^/]+\/(chat-binding|active-run|runner-goal|context-usage)$/.test(pathname)) {
+        return json(null);
+      }
+      if (/^\/api\/companies\/[^/]+\/email\/tasks\/[^/]+$/.test(pathname)) {
+        return json(null);
+      }
+      if (pathname === `/api/companies/${COMPANY_ID}/agents`) {
+        return json([AGENT]);
+      }
+      if (pathname === `/api/companies/${COMPANY_ID}/access/user-directory`) {
+        return json({ users: [] });
+      }
+      return json([]);
+    }) as typeof fetch;
+
+    client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000, gcTime: 300_000 } },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    client.clear();
+    globalThis.fetch = originalFetch;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function settleUi(cycles = 6) {
+    for (let i = 0; i < cycles; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 15));
+      });
+    }
+  }
+
+  it("shares one in-flight chat-bootstrap across :key and :uuid hooks without self-invalidating live-runs, fetching 404 plan/documents, or firing unbootstrapped satellite requests", async () => {
+    await act(async () => {
+      root.render(
+        <Providers
+          client={client}
+          initialEntry={{
+            pathname: `/ACME/issues/${ISSUE_KEY}`,
+            state: {
+              issueDetailHeaderSeed: {
+                id: ISSUE_UUID,
+                identifier: ISSUE_KEY,
+                title: BASE_ISSUE.title,
+                status: BASE_ISSUE.status,
+              },
+            },
+          }}
+        >
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await settleUi(8);
+
+    const bootstrapCalls = requests.filter((r) => r.includes("/issues/chat-bootstrap"));
+    const coreCalls = requests.filter((r) => r.includes("?view=core"));
+    const planCalls = requests.filter((r) => r.includes("/documents/plan"));
+    const documentsListCalls = requests.filter((r) => /\/api\/issues\/[^/]+\/documents$/.test(r.split(" ")[1] ?? ""));
+    const liveRunsCalls = requests.filter((r) => r.includes("/live-runs") && !r.includes(`/companies/${COMPANY_ID}/live-runs`));
+    const queuedCommentsCalls = requests.filter((r) => r.includes("/queued-comments"));
+    const chatBindingCalls = requests.filter((r) => r.includes("/chat-binding"));
+    const emailThreadCalls = requests.filter((r) => r.includes("/email/tasks/"));
+    const runnerGoalCalls = requests.filter((r) => r.includes("/runner-goal"));
+    const mentionPoolCalls = requests.filter((r) => r.includes(`/api/companies/${COMPANY_ID}/issues?`) && r.includes("limit=100"));
+
+    expect(bootstrapCalls).toEqual([`GET /api/companies/${COMPANY_ID}/issues/chat-bootstrap?ids=${ISSUE_KEY}`]);
+    expect(coreCalls).toHaveLength(0);
+    expect(planCalls).toHaveLength(0);
+    expect(documentsListCalls).toHaveLength(0);
+    expect(liveRunsCalls).toHaveLength(0);
+    expect(queuedCommentsCalls).toHaveLength(1);
+    expect(chatBindingCalls.length).toBeLessThanOrEqual(1);
+    expect(emailThreadCalls.length).toBeLessThanOrEqual(1);
+    expect(runnerGoalCalls).toHaveLength(0);
+    for (const call of mentionPoolCalls) {
+      expect(call).toContain("view=index");
+    }
+
+    // Warm reopen renders immediately on frame 1 with 0 TaskChatLoadingShell flash and 0 run log or satellite refetches!
+    const logCallsBeforeReopen = requests.filter((r) => r.includes("/heartbeat-runs/")).length;
+    expect(logCallsBeforeReopen).toBe(1);
+    expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
+
+    act(() => {
+      root.render(
+        <Providers client={client} initialEntry="/ACME/agents">
+          <div>Agents page</div>
+        </Providers>,
+      );
+    });
+
+    requests.length = 0;
+    act(() => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    // Synchronous frame 1 check: must NOT flash TaskChatLoadingShell!
+    expect(container.querySelector('[data-testid="task-chat-loading-shell"]')).toBeNull();
+    await settleUi(4);
+    expect(requests.filter((r) => r.includes("/heartbeat-runs/"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/issues/chat-bootstrap"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/queued-comments"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(0);
+    expect(requests.filter((r) => r.includes("/email/tasks/"))).toHaveLength(0);
+  });
+
+  it("does not poll runs?view=recent or queued-comments every 1s when WebSocket is connected", async () => {
+    vi.useFakeTimers();
+    liveState.issue = { ...BASE_ISSUE, status: "in_progress", executionRunId: RUN_ID };
+    liveState.liveRuns = [{ id: RUN_ID, status: "running", agentId: AGENT.id, adapterType: "claude_local" }];
+    liveState.recentRuns = [
+      {
+        runId: RUN_ID,
+        status: "running",
+        agentId: AGENT.id,
+        adapterType: "claude_local",
+        runtimeMode: "legacy",
+        createdAt: "2026-08-01T10:00:00.000Z",
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    requests.length = 0;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+
+    const recentRunsPolls = requests.filter((r) => r.includes("/runs"));
+    const queuedCommentPolls = requests.filter((r) => r.includes("/queued-comments"));
+    expect(recentRunsPolls).toEqual([]);
+    expect(queuedCommentPolls).toEqual([]);
+  });
+
+  it("requires hover dwell before firing navigation prefetch so sweeping across task links fires 0 requests", async () => {
+    vi.useFakeTimers();
+    function SweepRow({ id }: { id: string }) {
+      const handlers = useIssueNavigationPrefetch(id, BASE_ISSUE);
+      return <a href={`/issues/${id}`} data-testid={id} {...handlers}>{id}</a>;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <div>
+            <SweepRow id="ACME-1" />
+            <SweepRow id="ACME-2" />
+            <SweepRow id="ACME-3" />
+          </div>
+        </QueryClientProvider>,
+      );
+    });
+
+    requests.length = 0;
+    for (const id of ["ACME-1", "ACME-2", "ACME-3"]) {
+      const link = container.querySelector<HTMLAnchorElement>(`[data-testid="${id}"]`)!;
+      act(() => {
+        link.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      act(() => {
+        link.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(requests).toHaveLength(0);
+  });
+
+  it("skips initial healthy WebSocket onopen invalidation for freshly fetched live-runs and off-surface attention queries while reconciling active attention surfaces and per-entity detail reads", () => {
+    const now = 100_000;
+    const freshState = { data: { id: ISSUE_UUID }, dataUpdatedAt: now - 1_500, fetchStatus: "idle" };
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: queryKeys.issues.liveRuns(ISSUE_KEY), state: freshState },
+        { now, isRestoredSavedRead: false, onAttentionSurface: false },
+      ),
+    ).toBe(false);
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: [...queryKeys.attention(COMPANY_ID), "history", "recent", "mine"], state: freshState },
+        { now, isRestoredSavedRead: false, onAttentionSurface: false },
+      ),
+    ).toBe(false);
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: [...queryKeys.attention(COMPANY_ID), "history", "recent", "mine"], state: freshState },
+        { now, isRestoredSavedRead: false, onAttentionSurface: true },
+      ),
+    ).toBe(true);
+    // Per-entity detail queries still reconcile the read-before-subscribe gap on initial healthy open
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: queryKeys.issues.detail(ISSUE_KEY), state: freshState },
+        { now, isRestoredSavedRead: false, onAttentionSurface: false },
+      ),
+    ).toBe(true);
+    // Restored saved reads and stale (>10s) queries still reconcile
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: queryKeys.issues.liveRuns(ISSUE_KEY), state: freshState },
+        { now, isRestoredSavedRead: true, onAttentionSurface: false },
+      ),
+    ).toBe(true);
+    expect(
+      shouldReconcileOnInitialHealthyOpen(
+        COMPANY_ID,
+        { queryKey: queryKeys.issues.liveRuns(ISSUE_KEY), state: { ...freshState, dataUpdatedAt: now - 12_000 } },
+        { now, isRestoredSavedRead: false, onAttentionSurface: false },
+      ),
+    ).toBe(true);
+  });
+
+  it("skips GET /issues/:id/chat-binding when skipExternalBinding is true while fetching normally when false", async () => {
+    function BindingProbe({ skip }: { skip: boolean }) {
+      const { binding, isLoading } = useIssueChatBinding(COMPANY_ID, ISSUE_UUID, skip);
+      return <output data-testid="binding">{isLoading ? "loading" : binding?.provider ?? "none"}</output>;
+    }
+
+    requests.length = 0;
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <BindingProbe skip={true} />
+        </QueryClientProvider>,
+      );
+    });
+    await settleUi(2);
+    expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(0);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <BindingProbe skip={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settleUi(2);
+    expect(requests.filter((r) => r.includes("/chat-binding"))).toHaveLength(1);
+  });
+
+  it("prefers unsupported fallback over cached runner-goal data when agent transitions from paperclip_runner to legacy adapter", async () => {
+    client.setQueryData(queryKeys.issues.runnerGoal(ISSUE_UUID, AGENT.id), {
+      issueId: ISSUE_UUID,
+      agentId: AGENT.id,
+      adapterType: "paperclip_runner",
+      sessionId: "sess-1",
+      capability: {
+        availability: "available",
+        verified: true,
+        actions: ["set", "pause", "resume", "clear"],
+        autonomousUpdates: true,
+        persistentAcrossResume: true,
+        maxObjectiveChars: 4_000,
+        tokenBudgetControl: true,
+        usageReporting: true,
+        reasonCode: null,
+        reason: null,
+      },
+      goal: { objective: "Ship it", status: "active", workingNow: true },
+      workingNow: true,
+      activeRunId: null,
+      pendingAction: null,
+      revision: 1,
+      observedAt: null,
+    });
+
+    function GoalProbe({ adapterType }: { adapterType: Agent["adapterType"] }) {
+      const control = useRunnerGoalControl(ISSUE_UUID, AGENT.id, { adapterType, adapterConfig: {} });
+      return <output data-testid="goal-avail">{control.data?.capability.availability ?? "none"}</output>;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <GoalProbe adapterType="paperclip_runner" />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-testid="goal-avail"]')?.textContent).toBe("available");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <GoalProbe adapterType="claude_local" />
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.querySelector('[data-testid="goal-avail"]')?.textContent).toBe("unsupported");
+  });
+});

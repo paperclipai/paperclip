@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "zenodo",
+  "name": "Zenodo",
+  "description": "Read-only search and retrieval of open-access research records, datasets, software releases, communities, and licenses on Zenodo.",
+  "categories": [
+    "data",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/zenodo.svg",
+    "darkLogoUrl": "/brands/apps/zenodo-dark.svg"
+  },
+  "urlPatterns": [
+    "https://zenodo.org/*"
+  ],
+  "docsUrl": "https://developers.zenodo.org/",
+  "methods": [
+    {
+      "key": "rest-public",
+      "label": "Connect Zenodo",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect immediately to Zenodo's public open-research REST API with no sign-in or API key required.",
+      "defaults": {
+        "serverUrl": "https://zenodo.org/api"
+      },
+      "guidanceMd": "Connect Zenodo's public REST API immediately with no account or token required. Public access provides read-only search across Zenodo records, communities, and licenses; switch to the personal access token method if you want higher authenticated rate limits.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "keys": "https://zenodo.org/account/settings/applications/tokens/new/",
+        "docs": "https://developers.zenodo.org/"
+      },
+      "warnings": [
+        "Search queries are sent to Zenodo's public API. Do not include secrets, personal data, or confidential text in queries."
+      ]
+    },
+    {
+      "key": "rest-api-key",
+      "label": "Connect with personal access token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use a Zenodo personal access token (`Authorization: Bearer <token>`) for higher authenticated rate limits on read-only queries.",
+      "defaults": {
+        "serverUrl": "https://zenodo.org/api"
+      },
+      "guidanceMd": "Create a personal access token at https://zenodo.org/account/settings/applications/tokens/new/ and paste it here. Paperclip stores the token in its encrypted vault and sends it as `Authorization: Bearer <token>`.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Zenodo personal access token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Zenodo personal access token",
+          "secret": true,
+          "helperMd": "Zenodo personal access tokens authenticate read-only REST API queries for higher rate limits."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://zenodo.org/account/settings/applications/tokens/new/",
+        "docs": "https://developers.zenodo.org/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "zenodo-default-v1",
+    "version": 1,
+    "text": "Use Zenodo for read-only discovery of open-access research records, datasets, software releases, communities, and licenses:\n- Start with `zenodo_search_records` or `zenodo_search_communities` using focused queries and modest `size` values (5-20).\n- Once you have a numeric `recordId` or community slug, call `zenodo_get_record`, `zenodo_get_community`, or `zenodo_list_community_records` for full metadata, DOIs, creators, licenses, and file listings.\n- Use `zenodo_search_licenses` to look up SPDX license metadata.\n- Never include private user data, credentials, or confidential internal text in public Zenodo search queries."
+  }
+}

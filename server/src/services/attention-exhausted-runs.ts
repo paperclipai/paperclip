@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 
 import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
@@ -22,10 +22,10 @@ export type ListAttentionExhaustedRunsOptions = {
  * the JS fallback on every JSONB value shape.
  */
 function resolvedRunIssueTextSql() {
-  return sql<string | null>`coalesce(
-    ${heartbeatRuns.issueId}::text,
-    ${heartbeatRuns.nativeIssueId}::text,
-    case
+  return sql<string | null>`case
+    when ${heartbeatRuns.issueId} is not null then ${heartbeatRuns.issueId}::text
+    when ${heartbeatRuns.nativeIssueId} is not null then ${heartbeatRuns.nativeIssueId}::text
+    else case
       when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'issueId') = 'string'
         then nullif(${heartbeatRuns.contextSnapshot} ->> 'issueId', '')
       when ${heartbeatRuns.contextSnapshot} -> 'issueId' is null
@@ -37,7 +37,7 @@ function resolvedRunIssueTextSql() {
         end
       else null
     end
-  )`;
+  end`;
 }
 
 export function listAttentionExhaustedRuns(
@@ -47,21 +47,22 @@ export function listAttentionExhaustedRuns(
 ) {
   // Recovery can revisit an exhausted run. Deduplicate its historical events
   // before joining run data so duplicate events never multiply the wire payload.
+  // Keep both receipt filters as SQL literals so prepared statements match
+  // `heartbeat_run_events_retry_exhausted_idx`, and omit `message` on compact
+  // reads so Postgres can use an Index-Only Scan without heap visits.
+  const exhaustionFilter = and(
+    eq(heartbeatRunEvents.companyId, companyId),
+    sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
+    sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
+  );
   const latestExhaustion = db
     .selectDistinctOn([heartbeatRunEvents.runId], {
       runId: heartbeatRunEvents.runId,
       eventId: heartbeatRunEvents.id,
-      message: heartbeatRunEvents.message,
+      message: options.compact ? sql<string | null>`null` : heartbeatRunEvents.message,
     })
     .from(heartbeatRunEvents)
-    // Keep both receipt filters as SQL literals. They must match the partial
-    // index heartbeat_run_events_retry_exhausted_idx; a bound parameter would
-    // stop a generic prepared plan from using it.
-    .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      sql`${heartbeatRunEvents.eventType} = 'lifecycle'`,
-      sql`${heartbeatRunEvents.message} like 'Bounded retry exhausted%'`,
-    ))
+    .where(exhaustionFilter)
     .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
     .as("latest_exhaustion");
 
@@ -80,20 +81,36 @@ export function listAttentionExhaustedRuns(
       providerLimited: sql<boolean>`${usageLimitFailure} is true`,
       providerResumed: sql<boolean>`case when ${usageLimitFailure} then ${providerWorkResumed} else false end`,
       providerRetryAt: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerFailure,retryAt}'`,
-      account: sql<string | null>`coalesce(nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
-        nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', ''))`,
+      account: sql<string | null>`case
+        when ${usageLimitFailure}
+          then coalesce(
+            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
+            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', '')
+          )
+        else null
+      end`,
       settledProviderHold: sql<boolean>`${heartbeatRuns.errorCode} = 'native_provider_usage_limit' and exists(
         select 1 from ${issueRecoveryActions} hold where hold.company_id = ${heartbeatRuns.companyId}
           and hold.source_issue_id = coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})
           and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
           and hold.status in ('resolved','cancelled'))`,
       boundTaskId: sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
-      // Preserve JSON types and issueId/taskId fallback semantics without
-      // transferring prompts, transcripts, or the rest of the run context.
-      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
-        'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
-        'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
-      )`,
+      // Preserve JSON types and issueId/taskId fallback semantics while avoiding
+      // `context_snapshot` detoast on compact summary reads when `issue_id` or
+      // `native_issue_id` is already bound.
+      contextSnapshot: options.compact
+        ? sql<Record<string, unknown>>`case
+            when ${heartbeatRuns.issueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.issueId}::text, 'taskId', null)
+            when ${heartbeatRuns.nativeIssueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.nativeIssueId}::text, 'taskId', null)
+            else jsonb_build_object(
+              'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+              'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+            )
+          end`
+        : sql<Record<string, unknown>>`jsonb_build_object(
+            'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+            'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+          )`,
       createdAt: heartbeatRuns.createdAt,
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
@@ -117,17 +134,17 @@ export function listAttentionExhaustedRuns(
     .where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(agents.companyId, companyId),
-      notInArray(agents.status, ["terminated"]),
-      inArray(heartbeatRuns.status, ["failed", "timed_out"]),
+      sql`${agents.status} <> 'terminated'`,
+      sql`${heartbeatRuns.status} in ('failed', 'timed_out')`,
       options.excludeClosedIssues
         ? or(
             sql`${resolvedIssueText} is null`,
             and(
               sql`${issues.id} is not null`,
-              notInArray(issues.status, ["done", "cancelled"]),
+              sql`${issues.status} not in ('done', 'cancelled')`,
               isNull(issues.hiddenAt),
               isNull(issues.harnessKind),
-              ne(issues.scope, "chat"),
+              sql`${issues.scope} <> 'chat'`,
               isNull(issues.conversationAgentId),
             ),
           )

@@ -2628,12 +2628,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const refreshing = refreshRunAdmission();
       if (refreshing) await refreshing;
       if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
-      const [cutoff, agent] = await Promise.all([
+
+      // Wave 1: independent agent-scoped pre-checks (cutoff, agent row, running count).
+      const [cutoffResult, agentResult, runningCountResult] = await Promise.allSettled([
         getWorktreeExecutionCutoff(),
         getAgent(agentId),
+        countRunningRunsForAgent(agentId),
       ]);
+      if (cutoffResult.status === "rejected") throw cutoffResult.reason;
+      if (agentResult.status === "rejected") throw agentResult.reason;
+      const cutoff = cutoffResult.value;
+      const agent = agentResult.value;
       if (!agent) return [];
-      const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
+
+      // Wave 2: overlap company org rows and queued candidate scan.
+      // Keep canStartNewExternalBotWork conditional below so empty queues, saturated
+      // agents, and already-started runs do not wait on external-bot reconciliation.
+      const [companyAgentsResult, queuedRunsResult] = await Promise.allSettled([
+        listCompanyAgentOrgRows(agent.companyId),
+        listQueuedRunCandidates(agentId, cutoff),
+      ]);
+      if (companyAgentsResult.status === "rejected") throw companyAgentsResult.reason;
+      const companyAgents = companyAgentsResult.value;
       const invokability = evaluateAgentInvokability(toAgentOrgRow(agent), companyAgents);
       if (!invokability.invokable) {
         if (attachSetupRequest) await attachQueuedSetupRequest(agent);
@@ -2642,32 +2658,78 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         return [];
       }
+      if (runningCountResult.status === "rejected") throw runningCountResult.reason;
       const policy = parseHeartbeatPolicy(agent);
-      const [runningCount, queuedRuns] = await Promise.all([
-        countRunningRunsForAgent(agentId),
-        listQueuedRunCandidates(agentId, cutoff),
-      ]);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCountResult.value);
       if (availableSlots <= 0) return [];
 
+      if (queuedRunsResult.status === "rejected") throw queuedRunsResult.reason;
+      const queuedRuns = queuedRunsResult.value;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
-      if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
+      if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
-      const queuedIssueIds = [...new Set(queuedRuns.flatMap((run) => {
-        const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
-        return issueId ? [issueId] : [];
-      }))];
-      const [dependencyReadiness, issueRows] = await Promise.all([
-        listQueuedRunDependencyReadiness(agent.companyId, queuedRuns),
-        queuedIssueIds.length > 0
-          ? db.select({ id: issues.id, status: issues.status, priority: issues.priority, updatedAt: issues.updatedAt,
-            executionRunId: issues.executionRunId, createdByUserId: issues.createdByUserId }).from(issues)
-            .where(and(eq(issues.companyId, agent.companyId), inArray(issues.id, queuedIssueIds)))
-          : Promise.resolve([]),
-      ]);
-      const issueById = new Map(issueRows.map((row) => [row.id, row]));
-      const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
+      // Single-candidate fast path: when only one run is queued and not in backoff,
+      // multi-run dispatch sorting (dependency readiness, issue priority, and start-history
+      // share counters) cannot change candidate order; authoritative checks run in claimQueuedRun.
+      const singleFastPath = queuedRuns.length === 1 && !claimBackoffs.has(queuedRuns[0]!.id);
+      let issueById = new Map<string, {
+        id: string;
+        status: string;
+        priority: string | null;
+        updatedAt: Date;
+        executionRunId: string | null;
+        createdByUserId: string | null;
+      }>();
+      let dispatcher: Awaited<ReturnType<typeof queuedRunDispatcherForAgent>>;
+      if (singleFastPath) {
+        const single = queuedRuns[0]!;
+        let yielded = false;
+        dispatcher = {
+          next: () => {
+            if (yielded) return null;
+            yielded = true;
+            return single;
+          },
+          claimed: () => {},
+          personRun: (run) => isPersonRequestedRun({
+            wakeReason: readNonEmptyString(parseObject(run.contextSnapshot).wakeReason),
+            requestedByUser: false,
+          }),
+          personOrigin: () => undefined,
+        };
+      } else {
+        const queuedIssueIds = [...new Set(queuedRuns.flatMap((run) => {
+          const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+          return issueId ? [issueId] : [];
+        }))];
+        const [dependencyReadiness, issueRows] = await Promise.all([
+          listQueuedRunDependencyReadiness(agent.companyId, queuedRuns),
+          queuedIssueIds.length > 0
+            ? db.select({ id: issues.id, status: issues.status, priority: issues.priority, updatedAt: issues.updatedAt,
+              executionRunId: issues.executionRunId, createdByUserId: issues.createdByUserId }).from(issues)
+              .where(and(eq(issues.companyId, agent.companyId), inArray(issues.id, queuedIssueIds)))
+            : Promise.resolve([]),
+        ]);
+        issueById = new Map(issueRows.map((row) => [row.id, row]));
+        dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
+      }
+
+      const resolveBackoffTaskStamp = async (candidate: QueuedRunCandidate, currentStamp: string | null) => {
+        if (currentStamp !== null || !singleFastPath) return currentStamp;
+        const issueId = readNonEmptyString(parseObject(candidate.contextSnapshot).issueId);
+        if (!issueId) return null;
+        const [row] = await db.select({
+          id: issues.id,
+          status: issues.status,
+          priority: issues.priority,
+          updatedAt: issues.updatedAt,
+          executionRunId: issues.executionRunId,
+          createdByUserId: issues.createdByUserId,
+        }).from(issues).where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId))).limit(1);
+        if (row) issueById.set(row.id, row);
+        return queuedRunTaskStamp(candidate, issueById);
+      };
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       const slots = { full: false };
@@ -2682,12 +2744,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
-        const start = await reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) });
+        const [startResult, queuedRunResult] = await Promise.allSettled([
+          reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) }),
+          db.select().from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.id, candidate.id), eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.status, "queued"))),
+        ]);
+        if (startResult.status === "rejected") throw startResult.reason;
+        const start = startResult.value;
         if (start.held) continue;
+        if (queuedRunResult.status === "rejected") {
+          await start.release();
+          throw queuedRunResult.reason;
+        }
         claimAttempts += 1;
         triedThisPass.push(candidate.id);
-        const [queuedRun] = await db.select().from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.id, candidate.id), eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.status, "queued")));
+        const [queuedRun] = queuedRunResult.value;
         if (!queuedRun) {
           await start.release();
           continue;
@@ -2714,14 +2785,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
           );
           noteDeclinedAgedClaim(candidate, err.message);
-          backOffClaim(candidate, dispatcher.personRun(candidate), taskStamp);
+          backOffClaim(candidate, dispatcher.personRun(candidate), await resolveBackoffTaskStamp(candidate, taskStamp));
           continue;
         }
         if (!claimed) {
           await start.release();
           if (slots.full) break;
           noteDeclinedAgedClaim(candidate, "claim_declined");
-          backOffClaim(candidate, dispatcher.personRun(candidate), taskStamp);
+          backOffClaim(candidate, dispatcher.personRun(candidate), await resolveBackoffTaskStamp(candidate, taskStamp));
           continue;
         }
         claimedRuns.push(claimed);

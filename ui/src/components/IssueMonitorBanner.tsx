@@ -67,6 +67,7 @@ export interface MonitorSurfaceCopy {
   /** `warning` (amber) once overdue, `info` (blue) while still on schedule. */
   tone: "info" | "warning";
   workspaceWait?: boolean;
+  suppressPinnedBanner?: boolean;
   pullRequestReview?: boolean;
   checkUnavailable?: boolean;
 }
@@ -154,6 +155,64 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "storage_unavailable_wait") {
+    return {
+      bannerTitle: "Waiting for file storage",
+      stripTitle: "Waiting for file storage",
+      bannerMeta: ["File storage is temporarily unavailable. Work resumes automatically when it recovers."],
+      stripMeta: ["Work resumes automatically when file storage recovers."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "ai_connection_busy") {
+    return {
+      bannerTitle: "Waiting for AI connection",
+      stripTitle: "Waiting for AI connection",
+      bannerMeta: ["Another task is using this AI connection. Work starts automatically when it is free."],
+      stripMeta: ["Work starts automatically when the AI connection is free."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "agent_directory_wait") {
+    return {
+      bannerTitle: "Waiting for agent files",
+      stripTitle: "Waiting for agent files",
+      bannerMeta: ["Another run is finishing up with this agent’s files. Work starts automatically when it is done."],
+      stripMeta: ["Work starts automatically when the agent’s files are ready."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "interrupted_preparation") {
+    return {
+      bannerTitle: "Restarting interrupted setup",
+      stripTitle: "Restarting interrupted setup",
+      bannerMeta: ["Task setup was interrupted before work started. Retrying automatically."],
+      stripMeta: ["Task setup was interrupted before work started. Retrying automatically."],
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
+  if (derived.source === "scheduled-retry" && derived.state !== "overdue" && scheduledRetryReason === "server_restart") {
+    return {
+      bannerTitle: "Resuming after server update",
+      stripTitle: "Resuming after server update",
+      bannerMeta: ["The server updated before work finished. Resuming automatically."],
+      stripMeta: ["Work resumes automatically after the server update."],
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   const eta = formatMonitorEta(derived.nextCheckAt, now); // "in 2h 12m" | "due now" | "overdue by 18m"
   const absolute = formatMonitorAbsolute(derived.nextCheckAt, {}, now); // local time, e.g. "Today, 4:08 PM"
   const awaitingPullRequestReview = derived.source === "monitor" && derived.serviceName?.toLowerCase() === "github" && pendingPullRequestReviews > 0;
@@ -229,6 +288,7 @@ export function buildMonitorSurfaceCopy(
     bannerMeta,
     stripMeta,
     tone: derived.state === "overdue" ? "warning" : "info",
+    suppressPinnedBanner: isScheduledRetryOnly && derived.state !== "overdue",
   };
 }
 
@@ -333,9 +393,9 @@ export function IssueMonitorBanner({
   const copy = useMonitorSurfaceCopy(issue, reviews.length, hasActiveRun);
   if (!copy) return null;
 
-  // A busy workspace is a transient system wait the user cannot act on. It stays
-  // a quiet status (composer strip, properties row), never a pinned notice.
-  if (copy.workspaceWait) return null;
+  // Quiet system waits and on-schedule transient retries live in the composer
+  // strip and properties row, never as a duplicate top pinned notice.
+  if (copy.workspaceWait || copy.suppressPinnedBanner) return null;
 
   const source = deriveMonitorState(issue).source === "scheduled-retry" ? "scheduled-retry" : "monitor";
   const canCancel = onCancelMonitor && source === "monitor";
