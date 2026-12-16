@@ -797,6 +797,11 @@ export type NativeInstructionWorkingCopy = {
 type WarmAttachAssignedMcpHandle = {
   readonly forInitialAuthority: Awaited<ReturnType<typeof createAssignedMcpTools>> | undefined;
   borrow(): Awaited<ReturnType<typeof createAssignedMcpTools>> | undefined;
+  borrowForRun(next: {
+    gatewayPublicId: string;
+    bearerToken: string;
+    expectedAssignmentDigest: string;
+  }): Promise<Awaited<ReturnType<typeof createAssignedMcpTools>> | null>;
   claimForWarmSession(): boolean;
   releaseWarmSession(): void;
   isClosed(): boolean;
@@ -807,6 +812,11 @@ export function createTransferableAssignedMcpHandle<T extends { close?: () => vo
 ): {
   readonly forInitialAuthority: T | undefined;
   borrow(): T | undefined;
+  borrowForRun(next: {
+    gatewayPublicId: string;
+    bearerToken: string;
+    expectedAssignmentDigest: string;
+  }): Promise<T | null>;
   claimForWarmSession(): boolean;
   releaseWarmSession(): void;
   isClosed(): boolean;
@@ -837,6 +847,22 @@ export function createTransferableAssignedMcpHandle<T extends { close?: () => vo
       assignedMcpTools && !closed
         ? ({ ...assignedMcpTools, close: () => {} } as T)
         : undefined,
+    borrowForRun: async (next: {
+      gatewayPublicId: string;
+      bearerToken: string;
+      expectedAssignmentDigest: string;
+    }): Promise<T | null> => {
+      if (!assignedMcpTools || closed) return null;
+      const rebindable = assignedMcpTools as T & {
+        rebindForRun?: (input: {
+          gatewayPublicId: string;
+          bearerToken: string;
+          expectedAssignmentDigest: string;
+        }) => Promise<T | null>;
+      };
+      if (typeof rebindable.rebindForRun !== "function") return null;
+      return rebindable.rebindForRun(next);
+    },
     claimForWarmSession: () => {
       if (closed) return false;
       ownedByWarmSession = true;
@@ -879,7 +905,6 @@ export function computeWarmAssignedMcpKey(input: {
     hasAssignedMcp,
     assignedMcpUrl,
     assignedMcpName,
-    assignedMcpTokenDigest: assignedMcpToken ? nativeSha256(assignedMcpToken) : null,
     pinnedMcpDigest: input.pinnedMcpDigest ?? null,
     connectorSkillKeys,
   });
@@ -924,6 +949,7 @@ export function computeWarmPluginCredentialKey(input: {
 
 type WarmAttachReusableState = {
   assignedMcpKey: string;
+  assignedMcpTokenDigest?: string | null;
   assignedMcpHandle: WarmAttachAssignedMcpHandle;
   descriptor: () => ReturnType<NativeSessionBackend["descriptor"]>;
   providerKind: NativeExecutionInput["provider"]["kind"];
@@ -2816,7 +2842,8 @@ export class SessionAuthorityEpoch {
   readonly #drainingRun?: { runId: string; capture?: (event: PrpEvent) => Promise<void> };
 
   constructor(runId: string, authority: PaperclipRunnerToolAuthority, private readonly toolTrace?: NativeToolTrace,
-    private readonly onAccountingEvent?: (event: PrpEvent) => Promise<void>, previous?: SessionAuthorityEpoch) {
+    private readonly onAccountingEvent?: (event: PrpEvent) => Promise<void>, previous?: SessionAuthorityEpoch,
+    readonly trace?: NativeRunTrace) {
     this.runId = runId;
     this.#authority = authority;
     if (previous) {
@@ -13994,17 +14021,59 @@ async function executePaperclipNativeSessionAttempt(
       ) {
         return null;
       }
-      const [reviewRun] = await input.db
-        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.id, input.execution.binding.runId),
-            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-          ),
-        )
-        .limit(1);
+      const assignedMcpUrl = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL;
+      const assignedMcpToken = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN;
+      const assignedMcpName = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_NAME;
+      const hasAssignedMcp = Boolean(assignedMcpName || assignedMcpUrl || assignedMcpToken);
+      const firstPartyOnly = input.execution.provider.kind === "grok_bot";
+      const museRuntime = input.execution.provider.kind === "muse";
+      const currentAssignedMcpTokenDigest = assignedMcpToken ? nativeSha256(assignedMcpToken) : null;
+      const needsAssignedMcpRebind =
+        hasAssignedMcp &&
+        !firstPartyOnly &&
+        !museRuntime &&
+        currentAssignedMcpTokenDigest !== warmState.assignedMcpTokenDigest;
+      let assignedGatewayPublicId: string | undefined;
+      if (needsAssignedMcpRebind) {
+        if (!assignedMcpName?.trim() || !assignedMcpUrl?.trim() || !assignedMcpToken?.trim()) {
+          return null;
+        }
+        try {
+          assignedGatewayPublicId = new URL(assignedMcpUrl).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1];
+        } catch {
+          return null;
+        }
+        if (!assignedGatewayPublicId) return null;
+      }
+      const pinnedMcpDigest = "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined;
+      if (needsAssignedMcpRebind && !pinnedMcpDigest?.trim()) {
+        return null;
+      }
+      const [[reviewRun], reboundAssignedMcp] = await Promise.all([
+        input.db
+          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, input.execution.binding.runId),
+              eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+            ),
+          )
+          .limit(1),
+        needsAssignedMcpRebind
+          ? timeController("assigned_mcp", () =>
+              warmState.assignedMcpHandle.borrowForRun({
+                gatewayPublicId: assignedGatewayPublicId!,
+                bearerToken: assignedMcpToken!,
+                expectedAssignmentDigest: pinnedMcpDigest!,
+              }),
+            )
+          : Promise.resolve(warmState.assignedMcpHandle.borrow() ?? null),
+      ]);
       if (readNativeReviewAssignmentContext(reviewRun?.contextSnapshot)) {
+        return null;
+      }
+      if (needsAssignedMcpRebind && !reboundAssignedMcp) {
         return null;
       }
       executionContext?.assertOpen();
@@ -14099,8 +14168,6 @@ async function executePaperclipNativeSessionAttempt(
       const connectorAssignments = input.execution.provider.kind !== "muse"
         ? connectorToolDefinitionsForSkills(pinnedSkills)
         : [];
-      const firstPartyOnly = input.execution.provider.kind === "grok_bot";
-      const museRuntime = input.execution.provider.kind === "muse";
       const cloudArtifactRoot = input.execution.provider.kind === "cursor_cloud"
         ? join(runnerdStateRoot(input.execution), "cursor-cloud", "artifacts")
         : undefined;
@@ -14109,7 +14176,7 @@ async function executePaperclipNativeSessionAttempt(
         runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
         responsibilitiesEnabled: input.responsibilitiesEnabled === true,
         connectorAssignments,
-        assignedMcpTools: warmState.assignedMcpHandle.borrow(),
+        assignedMcpTools: reboundAssignedMcp ?? undefined,
         assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
           ? "claude" : undefined,
         companyId: input.execution.binding.companyId,
@@ -14151,6 +14218,7 @@ async function executePaperclipNativeSessionAttempt(
         toolTrace,
         producerUsage?.capture,
         sessionToolAuthorityEpochs.get(sessionScopeId),
+        trace,
       );
       executionContext?.assertOpen();
       const priorAuthorityEpoch = sessionToolAuthorityEpochs.get(sessionScopeId);
@@ -18946,6 +19014,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const runnerEnvironment = preparedEnvironment.value;
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
   const assignedMcpHandle = createTransferableAssignedMcpHandle(assignedMcpTools);
+  const assignedMcpTokenDigest = assignedMcpToken ? nativeSha256(assignedMcpToken) : null;
   const assignedMcpKey = computeWarmAssignedMcpKey({
     companyId: input.execution.binding.companyId,
     workMode: input.execution.task.workMode,
@@ -19022,7 +19091,22 @@ async function createRunnerdBackendWithinSessionClaim(
     input.toolTrace,
     input.onAccountingEvent,
     sessionToolAuthorityEpochs.get(sessionScopeId),
+    input.trace,
   );
+  const measureAttachOperation = <T>(
+    name: string,
+    fn: () => Promise<T>,
+    attributes?: Record<string, number | boolean>,
+  ): Promise<T> => {
+    const activeTrace = sessionToolAuthorityEpochs.get(sessionScopeId)?.trace;
+    const recordInTrace = activeTrace && (name === "runner.transport.attach" || name.startsWith("runner.attach."));
+    const run = recordInTrace
+      ? () => activeTrace.measure(name, fn, { parentName: "runner.session.startup", attributes })
+      : fn;
+    return process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()
+      ? measureRunnerOperation(name, run, attributes)
+      : run();
+  };
   let dynamicTools: Awaited<
     ReturnType<SessionAuthorityEpoch["definitions"]>
   >;
@@ -19337,7 +19421,7 @@ async function createRunnerdBackendWithinSessionClaim(
       codexTransportFactory: recovery => createRunnerdCodexTransport({ provider: provider.kind, stateDirectory: root,
         ...accountingTransportOptions,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
+        measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
         onCredentialsUpdated: event => owner.credentialsUpdated(event),
@@ -19387,6 +19471,7 @@ async function createRunnerdBackendWithinSessionClaim(
     sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
     const pluginWarmAttachState: WarmAttachReusableState = {
       assignedMcpKey,
+      assignedMcpTokenDigest,
       assignedMcpHandle,
       descriptor: () => backend.descriptor(),
       providerKind: input.execution.provider.kind,
@@ -21257,7 +21342,7 @@ async function createRunnerdBackendWithinSessionClaim(
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
-        measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
+        measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
         // Remote launchers record their own stage and launch spans.
         onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
@@ -21636,6 +21721,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let replacementBackend: ManagedRunnerdBackend | null = null;
   const standardWarmAttachState: WarmAttachReusableState = {
     assignedMcpKey,
+    assignedMcpTokenDigest,
     assignedMcpHandle,
     descriptor: () => backend.descriptor(),
     providerKind: input.execution.provider.kind,

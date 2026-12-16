@@ -896,4 +896,57 @@ describe("assigned MCP runner tools", () => {
       await provider.shutdown();
     }
   });
+
+  it("rebinds a pinned catalog to a fresh run token without re-listing tools and fails closed on digest mismatch", async () => {
+    const f = fixture([descriptor("recall")]);
+    const validateNamedGatewayToken = vi.fn(async (args: { bearerToken: string; expectedAssignmentDigest?: string }) => {
+      if (args.bearerToken === "tok-invalid") throw new ToolGatewayHttpError(401, "invalid token", "gateway_token_invalid");
+      return args.expectedAssignmentDigest === "sha256:pinned-v1";
+    });
+    const gateway = { ...f.gateway, validateNamedGatewayToken } as unknown as ToolGatewayService;
+    const assigned = await createAssignedMcpTools({ ...f, gateway });
+    expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+
+    // Mismatched assignment digest fails closed (returns null so caller falls back to full discovery).
+    expect(await assigned.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-run-2",
+      expectedAssignmentDigest: "sha256:pinned-v2",
+    })).toBeNull();
+
+    // Invalid token propagates auth failure.
+    await expect(assigned.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-invalid",
+      expectedAssignmentDigest: "sha256:pinned-v1",
+    })).rejects.toThrow("invalid token");
+
+    // Valid token + matching digest rebinds execute() to the new run token without re-listing tools.
+    const rebound = await assigned.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-run-2",
+      expectedAssignmentDigest: "sha256:pinned-v1",
+    });
+    expect(rebound).not.toBeNull();
+    expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    const toolName = rebound!.definitions()[0]!.name as string;
+    await rebound!.execute({ tool: toolName, arguments: { q: "hi" } });
+    expect(f.executeTool).toHaveBeenLastCalledWith({
+      gatewayPublicId: f.gatewayPublicId,
+      sessionToken: "tok-run-2",
+      tool: "recall",
+      parameters: { q: "hi" },
+    });
+
+    // Original handle retains Turn 1's token; closing the borrowed view does not drop the catalog.
+    rebound!.close();
+    await assigned.execute({ tool: toolName, arguments: { q: "from-t1" } });
+    expect(f.executeTool).toHaveBeenLastCalledWith({
+      gatewayPublicId: f.gatewayPublicId,
+      sessionToken: f.bearerToken,
+      tool: "recall",
+      parameters: { q: "from-t1" },
+    });
+    assigned.close();
+  });
 });

@@ -715,6 +715,18 @@ async function loadAssignedCatalog(input: {
   return { ...resolved, reviewPublicationTools };
 }
 
+export interface AssignedMcpTools {
+  definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
+  has(name: string): boolean;
+  execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
+  rebindForRun?(next: {
+    gatewayPublicId: string;
+    bearerToken: string;
+    expectedAssignmentDigest: string;
+  }): Promise<AssignedMcpTools | null>;
+  close(): void;
+}
+
 /** Server-owned MCP bindings projected into the runner's existing tool channel. */
 export async function createAssignedMcpTools(input: {
   gateway: ToolGatewayService;
@@ -763,157 +775,186 @@ export async function createAssignedMcpTools(input: {
     return matches[0]?.[0];
   }
 
-  // Intersect fresh grants with this session's pinned catalog. Revocations
-  // take effect immediately; newly assigned tools require a new session.
-  async function authorizedTools(currentWorkMode?: WorkMode, candidateToolNames?: readonly string[]) {
-    const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
-      gatewayPublicId: input.gatewayPublicId, bearerToken: input.bearerToken, candidateToolNames,
-    })).map(tool => [tool.name, tool]));
-    return [...tools].filter(([, { tool }]) => {
-      const fresh = current.get(tool.name);
-      return fresh && permits(tool) && permits(tool, currentWorkMode) &&
-        permits(fresh) && permits(fresh, currentWorkMode);
-    });
-  }
+  function buildBoundAssignedTools(bound: { gatewayPublicId: string; bearerToken: string; ownsCatalog: boolean }): AssignedMcpTools {
+    // Intersect fresh grants with this session's pinned catalog. Revocations
+    // take effect immediately; newly assigned tools require a new session.
+    async function authorizedTools(currentWorkMode?: WorkMode, candidateToolNames?: readonly string[]) {
+      const current = new Map(deduplicateToolDescriptors(await input.gateway.listToolsForNamedGateway({
+        gatewayPublicId: bound.gatewayPublicId, bearerToken: bound.bearerToken, candidateToolNames,
+      })).map(tool => [tool.name, tool]));
+      return [...tools].filter(([, { tool }]) => {
+        const fresh = current.get(tool.name);
+        return fresh && permits(tool) && permits(tool, currentWorkMode) &&
+          permits(fresh) && permits(fresh, currentWorkMode);
+      });
+    }
 
-  async function search(argumentsValue: unknown, currentWorkMode?: WorkMode) {
-    const args = object(argumentsValue);
-    const offset = args.offset ?? 0;
-    const limit = args.limit ?? 5;
-    const schemaOffset = args.schemaOffset ?? 0;
-    const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
-    if (typeof args.query !== "string" || args.query.length > 200 ||
-      typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
-      typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
-      (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
-      typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
-      throw new Error("assigned_mcp_tool_invalid_arguments");
-    }
-    if (schemaOffset > 0 && !hasSchemaTool) {
-      throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
-    }
-    const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
-    if (hasSchemaTool) {
-      const authorized = await authorizedTools(currentWorkMode);
-      const reference = resolveAssignedName(args.schemaTool as string, "schemaTool");
-      const selected = authorized.find(([name]) => name === reference);
-      if (!selected) {
-        throw new Error(`assigned_mcp_tool_unknown: schemaTool must match an authorized inputSchemaRef.${closestNames(args.schemaTool as string, authorized.map(([name]) => name))} Omit schemaTool to search assigned tools, then use an exact inputSchemaRef from the results.`);
+    async function search(argumentsValue: unknown, currentWorkMode?: WorkMode) {
+      const args = object(argumentsValue);
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 5;
+      const schemaOffset = args.schemaOffset ?? 0;
+      const hasSchemaTool = typeof args.schemaTool === "string" && args.schemaTool.trim().length > 0;
+      if (typeof args.query !== "string" || args.query.length > 200 ||
+        typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
+        typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
+        (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
+        typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0) {
+        throw new Error("assigned_mcp_tool_invalid_arguments");
       }
-      const schema = JSON.stringify(selected[1].schema);
-      const end = schemaOffset + schemaChunkCharacters;
-      return {
-        name: selected[0], schemaJson: schema.slice(schemaOffset, end),
-        nextSchemaOffset: end < schema.length ? end : null,
-      };
-    }
-    // Keep offsets anchored to the pinned catalog while fresh grants only
-    // decide which entries are returned from that stable sequence.
-    const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
-      terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    const candidates = matches.slice(offset).map(([, { tool }]) => tool.name);
-    const authorized = await authorizedTools(currentWorkMode, candidates);
-    const authorizedNames = new Set(authorized.map(([name]) => name));
-    const page: ToolDefinition[] = [];
-    let nextOffset = offset;
-    while (nextOffset < matches.length && page.length < limit) {
-      const [name, entry] = matches[nextOffset]!;
-      if (!authorizedNames.has(name)) {
+      if (schemaOffset > 0 && !hasSchemaTool) {
+        throw new Error("assigned_mcp_tool_invalid_arguments: A positive schemaOffset requires an exact inputSchemaRef in schemaTool. Omit schemaTool and schemaOffset to search assigned tools.");
+      }
+      const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+      if (hasSchemaTool) {
+        const authorized = await authorizedTools(currentWorkMode);
+        const reference = resolveAssignedName(args.schemaTool as string, "schemaTool");
+        const selected = authorized.find(([name]) => name === reference);
+        if (!selected) {
+          throw new Error(`assigned_mcp_tool_unknown: schemaTool must match an authorized inputSchemaRef.${closestNames(args.schemaTool as string, authorized.map(([name]) => name))} Omit schemaTool to search assigned tools, then use an exact inputSchemaRef from the results.`);
+        }
+        const schema = JSON.stringify(selected[1].schema);
+        const end = schemaOffset + schemaChunkCharacters;
+        return {
+          name: selected[0], schemaJson: schema.slice(schemaOffset, end),
+          nextSchemaOffset: end < schema.length ? end : null,
+        };
+      }
+      // Keep offsets anchored to the pinned catalog while fresh grants only
+      // decide which entries are returned from that stable sequence.
+      const matches = [...tools].filter(([, { tool }]) => permits(tool)).filter(([name, { tool }]) =>
+        terms.every(term => `${name} ${tool.displayName} ${tool.description}`.toLowerCase().includes(term)))
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      const candidates = matches.slice(offset).map(([, { tool }]) => tool.name);
+      const authorized = await authorizedTools(currentWorkMode, candidates);
+      const authorizedNames = new Set(authorized.map(([name]) => name));
+      const page: ToolDefinition[] = [];
+      let nextOffset = offset;
+      while (nextOffset < matches.length && page.length < limit) {
+        const [name, entry] = matches[nextOffset]!;
+        if (!authorizedNames.has(name)) {
+          nextOffset += 1;
+          continue;
+        }
+        let next: ToolDefinition = structuredClone(entry.definition);
+        if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
+          // One large schema must not block browsing the tools after it. Expose
+          // a reference whose schema can be fetched in bounded, reauthorized
+          // chunks, without weakening the gateway's argument validation.
+          next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
+        }
+        if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
+          break;
+        }
+        page.push(next);
         nextOffset += 1;
-        continue;
       }
-      let next: ToolDefinition = structuredClone(entry.definition);
-      if (Buffer.byteLength(JSON.stringify([next]), "utf8") > searchPageBytes) {
-        // One large schema must not block browsing the tools after it. Expose
-        // a reference whose schema can be fetched in bounded, reauthorized
-        // chunks, without weakening the gateway's argument validation.
-        next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
-      }
-      if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > searchPageBytes) {
-        break;
-      }
-      page.push(next);
-      nextOffset += 1;
+      return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
     }
-    return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
+
+    const boundAssigned: AssignedMcpTools = {
+      definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
+        const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
+        if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
+        const compact = structuredClone(ON_DEMAND_TOOLS);
+        if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
+        return compact;
+      },
+      has(name: string): boolean {
+        return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
+      },
+      async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
+        if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
+        let name = call.tool;
+        let parameters = call.arguments;
+        if (name === CALL_TOOL) {
+          const args = object(parameters);
+          if (typeof args.name !== "string") throw new Error("assigned_mcp_tool_invalid_arguments");
+          parameters = object(args.arguments);
+          const resolved = resolveAssignedName(args.name, "name");
+          if (!resolved) {
+            const authorized = await authorizedTools(currentWorkMode).then(entries => entries.map(([candidate]) => candidate), () => []);
+            throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
+          }
+          name = resolved;
+        }
+        const descriptor = tools.get(name)?.tool;
+        if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
+        if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
+        // Reauthorize through the existing gateway on every call. Discovery is
+        // not a grant: revocation, policy, approval, and audit remain server-owned.
+        let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
+        try {
+          result = await input.gateway.executeTool({
+            gatewayPublicId: bound.gatewayPublicId,
+            sessionToken: bound.bearerToken,
+            tool: descriptor.name,
+            parameters,
+          });
+        } catch (error) {
+          if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
+            throw toolReportedError({
+              toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
+              retryable: error.details.retryable === true,
+              paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
+            });
+          }
+          throw error;
+        }
+        if (result.status !== "completed" && result.status !== "replayed") {
+          throw new Error("assigned_mcp_tool_execution_incomplete");
+        }
+        // The gateway normally throws provider errors. Keep a malformed or older
+        // provider response from being reported as successful through PRP.
+        if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
+          throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+        }
+        if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
+          const response = result.result as Record<string, unknown>;
+          const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
+          if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
+            return { ...response, paperclipRetainToolReceipt: true };
+          }
+          if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
+            const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
+            return unmarked;
+          }
+        }
+        return result.result;
+      },
+      async rebindForRun(next: {
+        gatewayPublicId: string;
+        bearerToken: string;
+        expectedAssignmentDigest: string;
+      }): Promise<AssignedMcpTools | null> {
+        if (typeof input.gateway.validateNamedGatewayToken !== "function") return null;
+        if (!next.expectedAssignmentDigest?.trim()) return null;
+        const valid = await input.gateway.validateNamedGatewayToken({
+          gatewayPublicId: next.gatewayPublicId,
+          bearerToken: next.bearerToken,
+          expectedAssignmentDigest: next.expectedAssignmentDigest,
+        });
+        if (!valid) return null;
+        return buildBoundAssignedTools({
+          gatewayPublicId: next.gatewayPublicId,
+          bearerToken: next.bearerToken,
+          ownsCatalog: false,
+        });
+      },
+      close(): void {
+        if (!bound.ownsCatalog) return;
+        collectedSessions.unregister(boundAssigned);
+        release(catalog);
+      },
+    };
+    return boundAssigned;
   }
 
-  const assigned = {
-    definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
-      const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
-      if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;
-      const compact = structuredClone(ON_DEMAND_TOOLS);
-      if (fits && !fits(compact)) throw new Error("assigned_mcp_tool_catalog_capacity_exceeded");
-      return compact;
-    },
-    has(name: string): boolean {
-      return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
-    },
-    async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
-      if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
-      let name = call.tool;
-      let parameters = call.arguments;
-      if (name === CALL_TOOL) {
-        const args = object(parameters);
-        if (typeof args.name !== "string") throw new Error("assigned_mcp_tool_invalid_arguments");
-        parameters = object(args.arguments);
-        const resolved = resolveAssignedName(args.name, "name");
-        if (!resolved) {
-          const authorized = await authorizedTools(currentWorkMode).then(entries => entries.map(([candidate]) => candidate), () => []);
-          throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
-        }
-        name = resolved;
-      }
-      const descriptor = tools.get(name)?.tool;
-      if (!descriptor) throw new Error("assigned_mcp_tool_unknown");
-      if (!permits(descriptor) || !permits(descriptor, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
-      // Reauthorize through the existing gateway on every call. Discovery is
-      // not a grant: revocation, policy, approval, and audit remain server-owned.
-      let result: Awaited<ReturnType<ToolGatewayService["executeTool"]>>;
-      try {
-        result = await input.gateway.executeTool({
-          gatewayPublicId: input.gatewayPublicId,
-          sessionToken: input.bearerToken,
-          tool: descriptor.name,
-          parameters,
-        });
-      } catch (error) {
-        if (error instanceof ToolGatewayHttpError && error.reasonCode === "tool_error") {
-          throw toolReportedError({
-            toolCode: typeof error.details.toolCode === "string" ? error.details.toolCode : undefined,
-            retryable: error.details.retryable === true,
-            paperclipRefusal: typeof error.details.paperclipRefusal === "string" ? error.details.paperclipRefusal : undefined,
-          });
-        }
-        throw error;
-      }
-      if (result.status !== "completed" && result.status !== "replayed") {
-        throw new Error("assigned_mcp_tool_execution_incomplete");
-      }
-      // The gateway normally throws provider errors. Keep a malformed or older
-      // provider response from being reported as successful through PRP.
-      if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-        throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
-      }
-      if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
-        const response = result.result as Record<string, unknown>;
-        const data = response.data as { status?: unknown; receipt?: unknown } | undefined;
-        if (reviewPublicationTools.has(descriptor.name) && data?.status === "processed" && data.receipt) {
-          return { ...response, paperclipRetainToolReceipt: true };
-        }
-        if (Object.hasOwn(response, "paperclipRetainToolReceipt")) {
-          const { paperclipRetainToolReceipt: _reserved, ...unmarked } = response;
-          return unmarked;
-        }
-      }
-      return result.result;
-    },
-    close(): void {
-      collectedSessions.unregister(assigned);
-      release(catalog);
-    },
-  };
+  const assigned = buildBoundAssignedTools({
+    gatewayPublicId: input.gatewayPublicId,
+    bearerToken: input.bearerToken,
+    ownsCatalog: true,
+  });
   collectedSessions.register(assigned, drop, assigned);
   return assigned;
 }
