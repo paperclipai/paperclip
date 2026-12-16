@@ -260,25 +260,40 @@ export function redactHeartbeatRunListRow<T extends Record<string, unknown> & { 
   };
 }
 
+const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+export type WorkspaceOperationPrivacyTarget = {
+  companyId: string;
+  issueId?: string | null;
+  heartbeatRunId?: string | null;
+  executionWorkspaceId?: string | null;
+  metadata?: Record<string, unknown> | null;
+};
+
+function collectWorkspaceOperationSourceIds(
+  metadata: Record<string, unknown> | null | undefined,
+  key: string,
+  current?: string | null,
+): Set<string> {
+  const history = asRecord(metadata?.[key]);
+  return new Set([...Object.keys(history ?? {}), ...(current ? [current] : [])]);
+}
+
 /** Check all durable sources, including tombstones left after a task/run is deleted. */
 export async function canActorReadWorkspaceOperation(
   db: Db,
   access: Parameters<typeof canActorReadHeartbeatRun>[1],
   actor: AuthorizationActor,
-  operation: { companyId: string; issueId?: string | null; heartbeatRunId?: string | null; executionWorkspaceId?: string | null; metadata?: Record<string, unknown> | null },
+  operation: WorkspaceOperationPrivacyTarget,
 ): Promise<boolean> {
-  const sourceIds = (key: string, current?: string | null) => {
-    const history = asRecord(operation.metadata?.[key]);
-    return new Set([...Object.keys(history ?? {}), ...(current ? [current] : [])]);
-  };
-  const issueIds = sourceIds("_issuePrivacySources", operation.issueId);
-  const runIds = sourceIds("_runPrivacySources", operation.heartbeatRunId);
+  const issueIds = collectWorkspaceOperationSourceIds(operation.metadata, "_issuePrivacySources", operation.issueId);
+  const runIds = collectWorkspaceOperationSourceIds(operation.metadata, "_runPrivacySources", operation.heartbeatRunId);
   for (const issueId of issueIds) {
-    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(issueId)) return false;
+    if (!UUID_RE.test(issueId)) return false;
     if (!(await canActorReadHeartbeatRun(db, access, actor, { companyId: operation.companyId, scopeKind: "issue", issueId }))) return false;
   }
   for (const runId of runIds) {
-    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(runId)) return false;
+    if (!UUID_RE.test(runId)) return false;
     const [run] = await db.select({
       companyId: heartbeatRuns.companyId,
       scopeKind: heartbeatRuns.scopeKind,
@@ -291,4 +306,195 @@ export async function canActorReadWorkspaceOperation(
     if (!(await canActorReadExecutionWorkspace(db, actor, operation.executionWorkspaceId))) return false;
   }
   return issueIds.size > 0 || runIds.size > 0 || Boolean(operation.executionWorkspaceId);
+}
+
+/**
+ * Batched equivalent of filtering with `canActorReadWorkspaceOperation`.
+ * Reuses an already-authorized `verifiedRun` and deduplicates all referenced
+ * run, issue, and execution-workspace checks across the batch.
+ */
+export async function filterReadableWorkspaceOperations<T extends WorkspaceOperationPrivacyTarget>(
+  db: Db,
+  access: Parameters<typeof canActorReadHeartbeatRun>[1],
+  actor: AuthorizationActor,
+  operations: readonly T[],
+  options?: {
+    /**
+     * A heartbeat run that the caller already loaded and authorized for `actor`
+     * in this request (via `canActorReadHeartbeatRun`). Operations referencing
+     * this `(companyId, id)` (and its `issueId` when issue-scoped) skip
+     * redundant run/issue lookups.
+     */
+    verifiedRun?: {
+      id: string;
+      companyId: string;
+      scopeKind?: "company" | "issue" | null;
+      issueId?: string | null;
+    };
+    /**
+     * Company ID for which the caller already verified `company_scope:read` in
+     * this request. Forwarded to `getHeartbeatRunReadDecisions`.
+     */
+    verifiedCompanyScopeReadId?: string;
+  },
+): Promise<T[]> {
+  if (operations.length === 0) return [];
+
+  const verifiedRun = options?.verifiedRun;
+  const preAuthorizedRunKey = verifiedRun
+    ? JSON.stringify([verifiedRun.companyId, verifiedRun.id.toLowerCase()])
+    : null;
+  const preAuthorizedIssueKey = verifiedRun && verifiedRun.scopeKind !== "company" && verifiedRun.issueId
+    ? JSON.stringify([verifiedRun.companyId, verifiedRun.issueId.toLowerCase()])
+    : null;
+
+  const runsToLoadByCompany = new Map<string, Set<string>>();
+  const issueBindingsByKey = new Map<string, RunIssueBinding>();
+  const candidates: Array<{
+    op: T;
+    issueIds: Set<string>;
+    runIds: Set<string>;
+    executionWorkspaceId: string | null;
+  }> = [];
+
+  for (const op of operations) {
+    const issueIds = collectWorkspaceOperationSourceIds(op.metadata, "_issuePrivacySources", op.issueId);
+    const runIds = collectWorkspaceOperationSourceIds(op.metadata, "_runPrivacySources", op.heartbeatRunId);
+    const executionWorkspaceId = op.executionWorkspaceId ?? null;
+
+    if (issueIds.size === 0 && runIds.size === 0 && !executionWorkspaceId) continue;
+
+    let valid = true;
+    for (const issueId of issueIds) {
+      if (!UUID_RE.test(issueId)) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+
+    for (const runId of runIds) {
+      if (!UUID_RE.test(runId)) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) continue;
+
+    candidates.push({ op, issueIds, runIds, executionWorkspaceId });
+
+    for (const runId of runIds) {
+      const normalizedRunId = runId.toLowerCase();
+      if (JSON.stringify([op.companyId, normalizedRunId]) === preAuthorizedRunKey) continue;
+      let ids = runsToLoadByCompany.get(op.companyId);
+      if (!ids) {
+        ids = new Set();
+        runsToLoadByCompany.set(op.companyId, ids);
+      }
+      ids.add(normalizedRunId);
+    }
+
+    for (const issueId of issueIds) {
+      const normalizedIssueId = issueId.toLowerCase();
+      const issueKey = JSON.stringify([op.companyId, normalizedIssueId]);
+      if (issueKey === preAuthorizedIssueKey || issueBindingsByKey.has(issueKey)) continue;
+      issueBindingsByKey.set(issueKey, {
+        companyId: op.companyId,
+        scopeKind: "issue",
+        issueId: normalizedIssueId,
+      });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  const loadedRuns = new Map<string, { companyId: string; scopeKind: "company" | "issue" | null; issueId: string | null }>();
+  for (const [companyId, runIds] of runsToLoadByCompany) {
+    const ids = [...runIds];
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      const chunk = ids.slice(offset, offset + 500);
+      const rows = await retryIdempotentDatabaseOperation(() => db
+        .select({
+          id: heartbeatRuns.id,
+          companyId: heartbeatRuns.companyId,
+          scopeKind: heartbeatRuns.scopeKind,
+          issueId: heartbeatRuns.issueId,
+        })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, chunk))));
+      for (const row of rows) {
+        loadedRuns.set(JSON.stringify([row.companyId, row.id.toLowerCase()]), {
+          companyId: row.companyId,
+          scopeKind: row.scopeKind,
+          issueId: row.issueId,
+        });
+        if (row.scopeKind !== "company" && row.issueId) {
+          const normalizedIssueId = row.issueId.toLowerCase();
+          const issueKey = JSON.stringify([row.companyId, normalizedIssueId]);
+          if (issueKey !== preAuthorizedIssueKey && !issueBindingsByKey.has(issueKey)) {
+            issueBindingsByKey.set(issueKey, {
+              companyId: row.companyId,
+              scopeKind: "issue",
+              issueId: normalizedIssueId,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const allowedIssueKeys = new Set<string>();
+  if (preAuthorizedIssueKey) allowedIssueKeys.add(preAuthorizedIssueKey);
+  if (issueBindingsByKey.size > 0) {
+    const entries = [...issueBindingsByKey.entries()];
+    const decisions = await getHeartbeatRunReadDecisions(
+      db,
+      access,
+      actor,
+      entries.map(([, binding]) => binding),
+      options?.verifiedCompanyScopeReadId
+        ? { verifiedCompanyScopeReadId: options.verifiedCompanyScopeReadId }
+        : undefined,
+    );
+    for (let index = 0; index < entries.length; index++) {
+      if (decisions[index]) allowedIssueKeys.add(entries[index]![0]);
+    }
+  }
+
+  const passedIssueAndRun = candidates.filter(({ op, issueIds, runIds }) => {
+    for (const issueId of issueIds) {
+      if (!allowedIssueKeys.has(JSON.stringify([op.companyId, issueId.toLowerCase()]))) return false;
+    }
+    for (const runId of runIds) {
+      const runKey = JSON.stringify([op.companyId, runId.toLowerCase()]);
+      if (runKey === preAuthorizedRunKey) continue;
+      const loaded = loadedRuns.get(runKey);
+      if (!loaded) return false;
+      if (loaded.scopeKind === "company") continue;
+      if (!loaded.issueId) return false;
+      if (!allowedIssueKeys.has(JSON.stringify([loaded.companyId, loaded.issueId.toLowerCase()]))) return false;
+    }
+    return true;
+  });
+
+  if (passedIssueAndRun.length === 0) return [];
+
+  const distinctWorkspaceIds = new Set<string>();
+  for (const { executionWorkspaceId } of passedIssueAndRun) {
+    if (executionWorkspaceId) distinctWorkspaceIds.add(executionWorkspaceId);
+  }
+  const allowedWorkspaceIds = new Set<string>();
+  if (distinctWorkspaceIds.size > 0) {
+    const ids = [...distinctWorkspaceIds];
+    const workspaceDecisions = await Promise.all(
+      ids.map((workspaceId) => retryIdempotentDatabaseOperation(() => canActorReadExecutionWorkspace(db, actor, workspaceId))),
+    );
+    for (let index = 0; index < ids.length; index++) {
+      if (workspaceDecisions[index]) allowedWorkspaceIds.add(ids[index]!);
+    }
+  }
+
+  return passedIssueAndRun
+    .filter(({ executionWorkspaceId }) => !executionWorkspaceId || allowedWorkspaceIds.has(executionWorkspaceId))
+    .map(({ op }) => op);
 }

@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
-import { asc, desc, eq, gte, inArray, isNull, lt, or, and } from "drizzle-orm";
+import { asc, desc, eq, gte, inArray, isNull, lt, and } from "drizzle-orm";
 import { conflict, notFound } from "../errors.js";
 import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -856,28 +856,53 @@ export function workspaceOperationService(db: Db) {
       const runCondition = companyId
         ? and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.heartbeatRunId, runId))!
         : eq(workspaceOperations.heartbeatRunId, runId);
-      const conditions = [runCondition];
-      if (executionWorkspaceId) {
-        const cleanupCondition = companyId
-          ? and(
-              eq(workspaceOperations.companyId, companyId),
-              eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-              isNull(workspaceOperations.heartbeatRunId),
-            )!
-          : and(
-              eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-              isNull(workspaceOperations.heartbeatRunId),
-            )!;
-        conditions.push(cleanupCondition);
-      }
 
-      const rows = await db
+      const queryRunRows = () => db
         .select()
         .from(workspaceOperations)
-        .where(conditions.length === 1 ? conditions[0]! : or(...conditions)!)
+        .where(runCondition)
         .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id));
 
-      return rows.map(toWorkspaceOperation);
+      if (!executionWorkspaceId) {
+        const rows = await queryRunRows();
+        return rows.map(toWorkspaceOperation);
+      }
+
+      const cleanupCondition = companyId
+        ? and(
+            eq(workspaceOperations.companyId, companyId),
+            eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+            isNull(workspaceOperations.heartbeatRunId),
+          )!
+        : and(
+            eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+            isNull(workspaceOperations.heartbeatRunId),
+          )!;
+
+      // Split the disjoint run-scoped and workspace-null-run predicates into two
+      // parallel indexed queries instead of a single OR/BitmapOr plan.
+      const [runRows, cleanupRows] = await Promise.all([
+        queryRunRows(),
+        db
+          .select()
+          .from(workspaceOperations)
+          .where(cleanupCondition)
+          .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id)),
+      ]);
+
+      if (cleanupRows.length === 0) return runRows.map(toWorkspaceOperation);
+      if (runRows.length === 0) return cleanupRows.map(toWorkspaceOperation);
+
+      const toEpochMs = (value: Date | string) => (value instanceof Date ? value.getTime() : new Date(value).getTime());
+      const merged = [...runRows, ...cleanupRows].sort((a, b) => {
+        const startedDiff = toEpochMs(a.startedAt) - toEpochMs(b.startedAt);
+        if (startedDiff !== 0) return startedDiff;
+        const createdDiff = toEpochMs(a.createdAt) - toEpochMs(b.createdAt);
+        if (createdDiff !== 0) return createdDiff;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+
+      return merged.map(toWorkspaceOperation);
     },
 
     listForExecutionWorkspace: async (executionWorkspaceId: string, companyId?: string | null) => {

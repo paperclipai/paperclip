@@ -55,7 +55,11 @@ import { attentionService } from "../services/attention.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { authorizationService } from "../services/authorization.js";
 import { SHOWN_ACTIVITY_FIELDS, SHOWN_EXECUTION_FIELDS, SHOWN_OPERATION_FIELDS, SHOWN_RUN_FIELDS } from "../services/cloud-support-session.js";
-import { canActorReadWorkspaceOperation, getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+import {
+  canActorReadWorkspaceOperation,
+  filterReadableWorkspaceOperations,
+  getHeartbeatRunReadDecisions,
+} from "../services/heartbeat-run-privacy.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { claimCancellationRequest } from "../services/native-runtime/native-cancellation-request.js";
 
@@ -1121,6 +1125,165 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([true]);
     await db.delete(issues).where(eq(issues.id, fixture.issueId));
     expect(await getHeartbeatRunReadDecisions(db, access, actor, [binding])).toEqual([false]);
+  });
+
+  it("batches workspace operation privacy checks to O(1) for verified runs while preserving exact ACL parity", async () => {
+    const fixture = await seedFixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Shared Workspace",
+      status: "active",
+      sourceIssueId: fixture.issueId,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+    await db.update(heartbeatRuns)
+      .set({ contextSnapshot: { executionWorkspaceId: workspace!.id } })
+      .where(eq(heartbeatRuns.id, fixture.privateRunId));
+    await db.update(workspaceOperations)
+      .set({ executionWorkspaceId: workspace!.id })
+      .where(eq(workspaceOperations.id, fixture.operationId));
+
+    // Seed 24 additional operations sharing the same verified run + workspace (25 total).
+    const extraOps = Array.from({ length: 24 }, (_, idx) => ({
+      companyId: fixture.companyId,
+      executionWorkspaceId: workspace!.id,
+      heartbeatRunId: fixture.privateRunId,
+      issueId: fixture.issueId,
+      phase: "prepare",
+      status: "succeeded",
+      stdoutExcerpt: `op-${idx}`,
+    }));
+    await db.insert(workspaceOperations).values(extraOps);
+
+    // Seed a secondary private issue + run + workspace that grantedAgentId CANNOT read.
+    const [secretIssue] = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Unshared Secret",
+      visibility: "private",
+      assigneeAgentId: fixture.ownerAgentId,
+    }).returning();
+    const [secretRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId,
+      agentId: fixture.ownerAgentId,
+      scopeKind: "issue",
+      issueId: secretIssue!.id,
+      invocationSource: "on_demand",
+      status: "succeeded",
+    }).returning();
+    const [secretWorkspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Secret Workspace",
+      status: "active",
+      sourceIssueId: secretIssue!.id,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+
+    const actor = {
+      type: "agent" as const,
+      companyId: fixture.companyId,
+      agentId: fixture.grantedAgentId,
+    };
+    const verifiedRun = {
+      id: fixture.privateRunId,
+      companyId: fixture.companyId,
+      scopeKind: "issue" as const,
+      issueId: fixture.issueId,
+    };
+
+    const allRunOps = await db.select().from(workspaceOperations)
+      .where(eq(workspaceOperations.heartbeatRunId, fixture.privateRunId));
+    expect(allRunOps).toHaveLength(25);
+
+    // 1. O(1) DB queries when 25 operations share verifiedRun + executionWorkspaceId
+    const queries: string[] = [];
+    const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
+    const batchedReadable = await filterReadableWorkspaceOperations(
+      observedDb,
+      authorizationService(observedDb),
+      actor,
+      allRunOps,
+      { verifiedRun },
+    );
+    expect(batchedReadable).toHaveLength(25);
+    const heartbeatRunSelects = queries.filter((q) => q.includes('from "heartbeat_runs"'));
+    const executionWorkspaceSelects = queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'));
+    const directIssueSelects = queries.filter((q) => q.startsWith('select "id" from "issues"'));
+    expect(heartbeatRunSelects).toHaveLength(0);
+    expect(directIssueSelects).toHaveLength(0);
+    expect(executionWorkspaceSelects).toHaveLength(1);
+    expect(queries.length).toBeLessThanOrEqual(3);
+
+    // 2. Exact parity with canActorReadWorkspaceOperation across mixed allow/deny edge cases
+    const deletedRunId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const mixedBatch = [
+      allRunOps[0]!, // readable (verifiedRun + readable workspace)
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        metadata: { _runPrivacySources: { [secretRun!.id]: true } }, // secondary private run -> deny
+      },
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        metadata: { _issuePrivacySources: { [secretIssue!.id]: true } }, // secondary private issue -> deny
+      },
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        metadata: { _runPrivacySources: { [deletedRunId]: true } }, // deleted run tombstone -> deny
+      },
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        metadata: { _issuePrivacySources: { "not-a-uuid": true } }, // invalid UUID -> deny without SQL error
+      },
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        executionWorkspaceId: secretWorkspace!.id, // inaccessible workspace -> deny
+      },
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        issueId: null,
+        heartbeatRunId: null,
+        executionWorkspaceId: null,
+        metadata: null, // no privacy source -> deny
+      },
+      {
+        ...allRunOps[0]!,
+        id: randomUUID(),
+        companyId: otherCompanyId, // cross-company even with same heartbeatRunId -> deny
+      },
+    ];
+
+    const access = authorizationService(db);
+    const expectedIds: string[] = [];
+    for (const op of mixedBatch) {
+      if (await canActorReadWorkspaceOperation(db, access, actor, op)) {
+        expectedIds.push(op.id);
+      }
+    }
+    const actualIds = (await filterReadableWorkspaceOperations(db, access, actor, mixedBatch, { verifiedRun }))
+      .map((op) => op.id);
+    expect(expectedIds).toEqual([allRunOps[0]!.id]);
+    expect(actualIds).toEqual(expectedIds);
+
+    // 3. End-to-end route check: GET /api/heartbeat-runs/:runId/workspace-operations stays O(1) for 25 operations
+    queries.length = 0;
+    const app = createApp(fixture.companyId, fixture.grantedAgentId, observedDb);
+    const response = await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/workspace-operations`).expect(200);
+    expect(response.body).toHaveLength(25);
+    // Only 1 narrow heartbeat_runs read (getRunWorkspaceAccess), 0 per-operation re-reads
+    expect(queries.filter((q) => q.includes('from "heartbeat_runs"'))).toHaveLength(1);
+    expect(queries.filter((q) => q.includes('from "execution_workspaces"'))).toHaveLength(1);
   });
 
 });

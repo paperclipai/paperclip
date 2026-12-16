@@ -78,7 +78,9 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
   const { data: workspaceOperations = [] } = useQuery({
     queryKey: queryKeys.runWorkspaceOperations(run.id),
     queryFn: () => heartbeatsApi.workspaceOperations(run.id),
-    refetchInterval: isLive ? 2000 : false,
+    refetchInterval: isLive ? 10_000 : false,
+    staleTime: 5_000,
+    refetchOnWindowFocus: false,
   });
 
   function isRunLogUnavailable(err: unknown): boolean {
