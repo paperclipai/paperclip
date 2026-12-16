@@ -4175,7 +4175,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             const fileDetail = await companySkills
               .readFile(companyId, skill.id, inventoryEntry.path)
               .catch(() => null);
-            if (!fileDetail) return null;
+            if (!fileDetail) return inventoryEntry.path === "SKILL.md" ? withSkillSourceMetadata(skill, skill.markdown) : null;
             return inventoryEntry.path === "SKILL.md"
               ? withSkillSourceMetadata(skill, fileDetail.content)
               : fileDetail.content;

@@ -560,6 +560,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
           : { selectionConfig: effectiveResolvedConfig, includeLegacy: agent.adapterType !== "paperclip_runner" }),
+        onFilesLeftOut: async message => {
+          await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn", message,
+            payload: { code: "SKILL_FILES_LEFT_OUT" } });
+        },
         selectVersions: async entries => {
           const available = hasStoredVersions ? entries.filter(entry => Object.prototype.hasOwnProperty.call(storedVersions, entry.key)) : entries;
           const availableKeys = new Set(available.map(entry => entry.key));

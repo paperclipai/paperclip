@@ -1,0 +1,583 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import express from "express";
+import { eq } from "drizzle-orm";
+import request from "supertest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
+import { createTarballFromDirectory } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
+import { agents, companies, companyMemberships, companySkills, createDb, projects, projectWorkspaces } from "@paperclipai/db";
+import { prepareClaudePromptBundle } from "../../../packages/adapters/claude-local/src/server/prompt-cache.js";
+import { errorHandler } from "../middleware/index.js";
+import { companySkillRoutes } from "../routes/company-skills.js";
+import { companySkillService } from "../services/company-skills.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const OUTSIDE = "MADE-UP OUTSIDE TEXT";
+
+describe.skipIf(!support.supported)("project skill files", () => {
+  let db: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let root: string;
+  let workspace: string;
+  let outside: string;
+  let otherWorkspace: string;
+  let skillDir: string;
+  let companyId: string;
+  let agentId: string;
+  let skillId: string;
+  let actor: Record<string, unknown>;
+  let left: string[];
+  const previous = { home: process.env.PAPERCLIP_HOME, instance: process.env.PAPERCLIP_INSTANCE_ID };
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("project-skill-files-");
+    db = createDb(tempDb.connectionString);
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "project-skill-files-")));
+    process.env.PAPERCLIP_HOME = path.join(root, "home");
+    process.env.PAPERCLIP_INSTANCE_ID = "default";
+  }, 120_000);
+
+  afterAll(async () => {
+    if (previous.home === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previous.home;
+    if (previous.instance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = previous.instance;
+    await tempDb?.cleanup();
+    execFileSync("chmod", ["-R", "u+w", root]);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  async function addCompany(cwd: string) {
+    const [company, project, workspaceId, agent] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await fs.mkdir(path.join(cwd, "skills/example/references"), { recursive: true });
+    await fs.writeFile(path.join(cwd, "skills/example/SKILL.md"), "---\nname: Example\n---\ninside\n");
+    await fs.writeFile(path.join(cwd, "skills/example/references/note.md"), "inside note\n");
+    await fs.writeFile(path.join(cwd, "shared.md"), "shared note\n");
+    await db.insert(companies).values({ id: company, name: "Example", issuePrefix: `T${company.replace(/-/g, "").slice(0, 6).toUpperCase()}` });
+    await db.insert(projects).values({ id: project, companyId: company, name: "Example" });
+    await db.insert(projectWorkspaces).values({ id: workspaceId, companyId: company, projectId: project, name: "Primary", cwd, isPrimary: true });
+    await db.insert(agents).values({ id: agent, companyId: company, name: "Agent", role: "engineer", adapterType: "claude_local", adapterConfig: {} });
+    await db.insert(companyMemberships).values({ companyId: company, principalType: "user", principalId: "member", status: "active", membershipRole: "member" });
+    return { company, project, agent };
+  }
+
+  function app() {
+    const server = express();
+    server.use(express.json());
+    server.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
+    server.use("/api", companySkillRoutes(db));
+    server.use(errorHandler);
+    return server;
+  }
+
+  const files = () => `/api/companies/${companyId}/skills/${skillId}/files`;
+  const view = (name: string) => request(app()).get(files()).query({ path: name });
+  const member = () => ({ type: "board", userId: "member", source: "session", isInstanceAdmin: false, companyIds: [companyId],
+    memberships: [{ companyId, status: "active", membershipRole: "member" }] });
+  const admin = () => ({ type: "board", userId: "local-board", source: "local_implicit", companyIds: [companyId], isInstanceAdmin: false });
+
+  async function runSkill(snapshotLatest = true) {
+    left = [];
+    const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, {
+      snapshotLatest, onlyKeys: new Set([(await db.select().from(companySkills).where(eq(companySkills.id, skillId)))[0]!.key]),
+      onFilesLeftOut: async (message: string) => { left.push(message); },
+    } as Parameters<ReturnType<typeof companySkillService>["listRuntimeSkillEntries"]>[1]);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ sourceStatus: "available" });
+    const read: Record<string, string> = {};
+    const walk = async (directory: string, base = "") => {
+      for (const name of await fs.readdir(directory)) {
+        const target = path.join(directory, name);
+        if ((await fs.stat(target)).isDirectory()) await walk(target, `${base}${name}/`);
+        else read[`${base}${name}`] = await fs.readFile(target, "utf8");
+      }
+    };
+    await walk(entries[0]!.source);
+    return { read, source: entries[0]!.source, entry: entries[0]! };
+  }
+
+  beforeEach(async () => {
+    const base = await fs.mkdtemp(path.join(root, "case-"));
+    workspace = path.join(base, "workspace");
+    outside = path.join(base, "outside");
+    otherWorkspace = path.join(base, "other-workspace");
+    const added = await addCompany(workspace);
+    await addCompany(otherWorkspace);
+    ({ company: companyId, agent: agentId } = added);
+    skillDir = path.join(workspace, "skills/example");
+    await fs.mkdir(path.join(outside, "references"), { recursive: true });
+    for (const name of ["SKILL.md", "note.md", "references/note.md"]) await fs.writeFile(path.join(outside, name), `${OUTSIDE}\n`);
+    actor = admin();
+    const scan = await request(app()).post(`/api/companies/${companyId}/skills/scan-projects`).send({ projectIds: [added.project], mode: "import" });
+    expect(scan.body.imported).toHaveLength(1);
+    skillId = scan.body.imported[0].id;
+    actor = member();
+  });
+
+  const replace = async (target: string, link: string) => {
+    await fs.rm(target, { recursive: true, force: true });
+    await fs.symlink(link, target);
+  };
+  const LINKS: Array<[string, string, () => Promise<void>]> = [
+    ["a file", "references/note.md", () => replace(path.join(skillDir, "references/note.md"), path.join(outside, "note.md"))],
+    ["its folder", "references/note.md", () => replace(path.join(skillDir, "references"), path.join(outside, "references"))],
+    ["SKILL.md", "SKILL.md", () => replace(path.join(skillDir, "SKILL.md"), path.join(outside, "SKILL.md"))],
+    ["SKILL.md, to a file that does not exist,", "SKILL.md", () => replace(path.join(skillDir, "SKILL.md"), path.join(outside, "missing/SKILL.md"))],
+    ["the skill folder", "references/note.md", () => replace(skillDir, outside)],
+    ["a folder above the skill", "references/note.md", async () => {
+      await fs.mkdir(path.join(outside, "skills/example/references"), { recursive: true });
+      for (const name of ["SKILL.md", "references/note.md"]) await fs.writeFile(path.join(outside, "skills/example", name), `${OUTSIDE}\n`);
+      await replace(path.join(workspace, "skills"), path.join(outside, "skills"));
+    }],
+    ["a chain of links", "references/note.md", async () => {
+      await fs.mkdir(path.join(workspace, "p/q"), { recursive: true });
+      await fs.symlink("../..", path.join(workspace, "p/q/r"));
+      await replace(path.join(skillDir, "references"), "../../p/q/r/../outside/references");
+    }],
+  ];
+
+  it.each(LINKS)("does not show a file when %s leads outside the project, for a member and an agent", async (place, file, link) => {
+    expect((await view(file)).body.content).toContain("inside");
+    await link();
+    for (const current of [member(), { type: "agent", agentId, companyId, source: "agent_key" }]) {
+      actor = current;
+      const response = await view(file);
+      expect(JSON.stringify(response.body)).not.toContain(OUTSIDE);
+      expect(response.status).toBe(422);
+      expect(response.body.error).toContain("points outside the project");
+    }
+  });
+
+  it("keeps a skill within its own company", async () => {
+    await replace(path.join(skillDir, "references"), path.join(otherWorkspace, "skills/example/references"));
+    const response = await view("references/note.md");
+    expect(response.status).toBe(422);
+    expect(JSON.stringify(response.body)).not.toContain("inside note");
+  });
+
+  it.each(LINKS)("leaves the file out of a run and says so when %s leads outside", async (_place, _file, link) => {
+    await link();
+    const { read, entry } = await runSkill();
+    expect(JSON.stringify(read)).not.toContain(OUTSIDE);
+    expect(read["SKILL.md"]).toContain("inside");
+    const bundle = await prepareClaudePromptBundle({ companyId, skills: [entry], instructionsContents: null, onLog: async () => {} });
+    const archivePath = path.join(path.dirname(workspace), "upload.tar");
+    await createTarballFromDirectory({ localDir: bundle.rootDir, archivePath, followSymlinks: true });
+    const upload = execFileSync("tar", ["-xOf", archivePath], { encoding: "utf8" });
+    expect(upload).toContain("inside");
+    expect(upload).not.toContain(OUTSIDE);
+    expect(left).toHaveLength(1);
+    expect(left[0]).toContain("outside the project");
+  });
+
+  it.each(LINKS)("hands out a folder without outside files when no version is saved and %s leads outside", async (_place, _file, link) => {
+    await link();
+    const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, {});
+    for (const entry of entries.filter(({ key, sourceStatus }) => key.includes("example") && sourceStatus === "available")) {
+      for (const name of ["SKILL.md", "references/note.md"]) {
+        expect(await fs.readFile(path.join(entry.source, name), "utf8").catch(() => "")).not.toContain(OUTSIDE);
+      }
+    }
+  });
+
+  it.each([
+    ["the skill folder", () => replace(skillDir, outside)],
+    ["a folder above the skill", async () => {
+      await fs.mkdir(path.join(outside, "skills/example/references"), { recursive: true });
+      for (const name of ["SKILL.md", "references/note.md"]) await fs.writeFile(path.join(outside, "skills/example", name), `${OUTSIDE}\n`);
+      await replace(path.join(workspace, "skills"), path.join(outside, "skills"));
+    }],
+  ] as const)("uses the saved SKILL.md and reports the skipped folder when %s is a link and no version is saved", async (_place, link) => {
+    await link();
+    left = [];
+    const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, {
+      onFilesLeftOut: async (message: string) => { left.push(message); },
+    } as Parameters<ReturnType<typeof companySkillService>["listRuntimeSkillEntries"]>[1]);
+    const entry = entries.find(({ key }) => key.includes("example"))!;
+    expect(entry.sourceStatus).toBe("available");
+    const read: Record<string, string> = {};
+    for (const name of (await fs.readdir(entry.source, { recursive: true })) as string[]) {
+      const target = path.join(entry.source, name);
+      if ((await fs.stat(target)).isFile()) read[name] = await fs.readFile(target, "utf8");
+    }
+    expect(Object.keys(read)).toEqual(["SKILL.md"]);
+    expect(read["SKILL.md"]).toContain("inside");
+    expect(JSON.stringify(read)).not.toContain(OUTSIDE);
+    expect(left.join()).toContain("points outside the project");
+  });
+
+  it("does not claim an outside folder when the skill folder is simply gone and no version is saved", async () => {
+    await fs.rm(skillDir, { recursive: true, force: true });
+    left = [];
+    await companySkillService(db).listRuntimeSkillEntries(companyId, {
+      onFilesLeftOut: async (message: string) => { left.push(message); },
+    } as Parameters<ReturnType<typeof companySkillService>["listRuntimeSkillEntries"]>[1]);
+    expect(left.join()).not.toContain("points outside the project");
+  });
+
+  it.each(LINKS)("changes nothing outside when %s leads outside", async (place, file, link) => {
+    await link();
+    const before = await fs.stat(path.join(outside, file === "SKILL.md" ? file : "references/note.md"), { bigint: true });
+    actor = admin();
+    const edit = await request(app()).patch(files()).send({ path: file, content: "---\nname: Example\n---\nedited\n" });
+    const add = file === "SKILL.md" ? null : await request(app()).patch(files()).send({ path: "references/new.md", content: "new\n" });
+    const remove = await request(app()).delete(files()).send({ path: "references", target: "folder" });
+    const after = await fs.stat(path.join(outside, file === "SKILL.md" ? file : "references/note.md"), { bigint: true });
+    expect({ ino: after.ino, mtime: after.mtimeNs, ctime: after.ctimeNs }).toEqual({ ino: before.ino, mtime: before.mtimeNs, ctime: before.ctimeNs });
+    expect(edit.status).toBe(422);
+    if (place.includes("does not exist")) await expect(fs.lstat(path.join(outside, "missing"))).rejects.toMatchObject({ code: "ENOENT" });
+    if (add && place !== "a file") expect(add.status).toBe(422);
+    expect((await fs.readdir(path.join(outside, "references"))).sort()).toEqual(["note.md"]);
+    if (!["a file", "SKILL.md", "SKILL.md, to a file that does not exist,"].includes(place)) expect(remove.status).toBeGreaterThanOrEqual(400);
+  });
+
+  it.each([
+    ["a run", { snapshotLatest: true }],
+    ["a run that continues with no saved version", { admittedVersionsOnly: true, stored: null }],
+    ["a run that continues with a saved version", { admittedVersionsOnly: true, stored: "current" }],
+    ["the skill list of an agent", { materializeMissing: false }],
+    ["a change of the skills of an agent", {}],
+  ])("gives %s a copy without links, never the project folder", async (_place, { stored, ...options }: Record<string, unknown>) => {
+    const image = Buffer.from([0, 255, 1, 254]);
+    await fs.mkdir(path.join(workspace, "scripts"), { recursive: true });
+    await fs.writeFile(path.join(workspace, "SKILL.md"), "---\nname: Top\n---\ninside top\n");
+    await fs.writeFile(path.join(workspace, "scripts/run.sh"), "echo\n", { mode: 0o755 });
+    await fs.writeFile(path.join(workspace, "scripts/image.png"), image);
+    for (const folder of [".git", "node_modules", "other"]) {
+      await fs.mkdir(path.join(workspace, folder), { recursive: true });
+      await fs.symlink(outside, path.join(workspace, folder, "link"));
+    }
+    await fs.symlink(outside, path.join(workspace, "link"));
+    actor = admin();
+    const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId));
+    const scan = await request(app()).post(`/api/companies/${companyId}/skills/scan-projects`).send({ projectIds: [project!.id], mode: "import" });
+    const top = [...scan.body.imported, ...scan.body.updated].find((skill: { sourceLocator: string }) => skill.sourceLocator.endsWith("/workspace"));
+    const service = companySkillService(db);
+    const onlyKeys = new Set<string>([top.key]);
+    const version = stored === "current"
+      ? (await service.listRuntimeSkillEntries(companyId, { snapshotLatest: true, onlyKeys }))[0]!.versionId! : null;
+    const read = () => service.listRuntimeSkillEntries(companyId, {
+      ...options, onlyKeys, ...(stored === undefined ? {} : { versionSelections: new Map([[top.key, version]]) }),
+    });
+    const [entry] = await read();
+    const [[again], [same]] = await Promise.all([read(), read()]);
+    expect(entry).toMatchObject({ sourceStatus: "available" });
+    expect([again!.source, same!.source]).toEqual([entry!.source, entry!.source]);
+    const source = await fs.realpath(entry!.source);
+    expect(source.startsWith(await fs.realpath(workspace))).toBe(false);
+    const files = (await fs.readdir(source, { recursive: true })).sort();
+    if (stored === "current" || "snapshotLatest" in options) {
+      expect(files).toEqual(expect.arrayContaining(["SKILL.md", "scripts/image.png", "scripts/run.sh"]));
+      expect(files.filter((file) => /link|\.git|node_modules/.test(file))).toEqual([]);
+    } else expect(files).toEqual(["SKILL.md", "scripts", "scripts/image.png", "scripts/run.sh"]);
+    expect((await fs.readFile(path.join(source, "scripts/image.png"))).equals(image)).toBe(true);
+    expect((await fs.stat(path.join(source, "scripts/run.sh"))).mode & 0o100).toBe(0o100);
+  });
+
+  describe("when the skill changes while Paperclip reads it", () => {
+    const OUTSIDE_REASON = "it points outside the project";
+    const CHANGED_REASON = "it changed while Paperclip read the skill";
+    const remove = (target: string) => fs.rm(target, { recursive: true });
+    const CHANGES: Array<{ what: string; after: string; change: () => Promise<void>; kept: string[]; message: string }> = [
+      { what: "a link replaces a folder", after: "references", change: () => replace(path.join(skillDir, "references"), outside),
+        kept: ["SKILL.md"], message: `references (${OUTSIDE_REASON})` },
+      { what: "a link replaces a deeper folder", after: "note.md", change: () => replace(path.join(skillDir, "references/deep"), outside),
+        kept: ["SKILL.md", "references/note.md"], message: `references/deep (${OUTSIDE_REASON})` },
+      { what: "a link replaces a file", after: "more.md", change: () => replace(path.join(skillDir, "references/note.md"), path.join(outside, "note.md")),
+        kept: ["SKILL.md", "references/deep/more.md"], message: `references/note.md (${OUTSIDE_REASON})` },
+      { what: "a link replaces SKILL.md", after: "more.md", change: () => replace(path.join(skillDir, "SKILL.md"), path.join(outside, "SKILL.md")),
+        kept: ["SKILL.md", "references/deep/more.md", "references/note.md"], message: `SKILL.md (${OUTSIDE_REASON})` },
+      { what: "a link replaces the skill folder", after: "more.md", change: () => replace(skillDir, outside),
+        kept: ["SKILL.md"], message: `SKILL.md (${OUTSIDE_REASON})` },
+      { what: "a folder disappears", after: "references", change: () => remove(path.join(skillDir, "references")),
+        kept: ["SKILL.md"], message: `references (${CHANGED_REASON})` },
+      { what: "a file disappears", after: "more.md", change: () => remove(path.join(skillDir, "references/note.md")),
+        kept: ["SKILL.md", "references/deep/more.md"], message: `references/note.md (${CHANGED_REASON})` },
+      { what: "a folder replaces a file", after: "more.md", change: async () => {
+        await remove(path.join(skillDir, "references/note.md"));
+        await fs.mkdir(path.join(skillDir, "references/note.md"));
+      }, kept: ["SKILL.md", "references/deep/more.md"], message: `references/note.md (${CHANGED_REASON})` },
+      { what: "SKILL.md disappears", after: "references", change: () => remove(path.join(skillDir, "SKILL.md")),
+        kept: ["SKILL.md", "references/deep/more.md", "references/note.md"], message: `SKILL.md (${CHANGED_REASON})` },
+      { what: "the skill folder disappears", after: "more.md", change: () => remove(skillDir),
+        kept: ["SKILL.md"], message: `SKILL.md (${CHANGED_REASON})` },
+    ];
+    let isChanged: boolean;
+    const changeAfterListing = (name: string, change: () => Promise<void>, moment = 1) => {
+      isChanged = false;
+      let listings = 0;
+      const readdir = fs.readdir.bind(fs);
+      vi.spyOn(fs, "readdir").mockImplementation((async (...args: Parameters<typeof readdir>) => {
+        const location = await fs.realpath(String(args[0])).catch(() => "");
+        const entries = await readdir(...args);
+        if ((location === skillDir || location.startsWith(`${skillDir}/`)) && entries.some((entry: unknown) => (entry as { name?: string }).name === name) && (listings += 1) === moment) {
+          isChanged = true;
+          await change();
+        }
+        return entries;
+      }) as never);
+    };
+    beforeEach(async () => {
+      await fs.mkdir(path.join(skillDir, "references/deep"), { recursive: true });
+      await fs.writeFile(path.join(skillDir, "references/deep/more.md"), "inside more\n");
+      await fs.writeFile(path.join(outside, "more.md"), `${OUTSIDE}\n`);
+    });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it.each(CHANGES.flatMap((entry) => [{ ...entry, snapshotLatest: true }, { ...entry, snapshotLatest: false }]))(
+      "a run goes on with the other files and says so: $what (saves a version: $snapshotLatest)", async ({ after, change, kept, message, snapshotLatest }) => {
+        const original = path.join(path.dirname(workspace), "original");
+        await fs.cp(skillDir, original, { recursive: true });
+        const reports: string[][] = [];
+        for (let moment = 1; ; moment += 1) {
+          await fs.rm(skillDir, { recursive: true, force: true });
+          await fs.cp(original, skillDir, { recursive: true });
+          const messages: string[] = [];
+          changeAfterListing(after, change, moment);
+          const entries = await companySkillService(db)
+            .listRuntimeSkillEntries(companyId, { snapshotLatest, onFilesLeftOut: async (text) => { messages.push(text); } });
+          vi.restoreAllMocks();
+          if (!isChanged) break;
+          const entry = entries.find(({ key }) => key.includes("example"))!;
+          const files = (await fs.readdir(entry.source, { recursive: true }).catch(() => [])).filter((name) => name.endsWith(".md")).sort();
+          for (const file of files) expect(await fs.readFile(path.join(entry.source, file), "utf8")).toContain("inside");
+          if (messages.join().includes(message)) {
+            expect(entry.sourceStatus).toBe("available");
+            expect(files).toEqual(kept);
+          }
+          reports.push(messages);
+        }
+        expect(reports.flat().join()).toContain(message);
+      }, 30_000);
+
+    it.each(CHANGES.slice(0, 2))("an import is refused: $what", async ({ after, change }) => {
+      await db.delete(companySkills).where(eq(companySkills.id, skillId));
+      actor = admin();
+      changeAfterListing(after, change);
+      const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source: skillDir });
+      expect(isChanged).toBe(true);
+      expect(response.status).toBe(422);
+      expect((await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).filter(({ name }) => name === "Example")).toEqual([]);
+    });
+  });
+
+  it("keeps one saved version when nothing changes", async () => {
+    const first = await runSkill();
+    expect(first.read["references/note.md"]).toBe("inside note\n");
+    expect((await runSkill()).source).toBe(first.source);
+    expect(left).toEqual([]);
+  });
+
+  it("edits, adds and deletes ordinary files as before", async () => {
+    actor = admin();
+    expect((await request(app()).patch(files()).send({ path: "references/note.md", content: "edited\n" })).body.content).toBe("edited\n");
+    expect((await request(app()).patch(files()).send({ path: "references/deep/new.md", content: "new\n" })).status).toBe(200);
+    expect((await request(app()).delete(files()).send({ path: "references/deep", target: "folder" })).status).toBe(200);
+    expect(await fs.readdir(path.join(skillDir, "references"))).toEqual(["note.md"]);
+  });
+
+  it.each(["a file", "the skill folder"])("uses the saved text when the project of a scanned skill is not known and %s leads outside", async (place) => {
+    await LINKS.find(([name]) => name === place)![2]();
+    await db.delete(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId));
+    await db.update(companySkills).set({ metadata: { sourceKind: "project_scan", workspaceCwd: path.join(root, "moved") } }).where(eq(companySkills.id, skillId));
+    expect((await view("references/note.md")).status).toBe(422);
+    const { read } = await runSkill();
+    expect(Object.keys(read)).toEqual(["SKILL.md"]);
+    expect(read["SKILL.md"]).toContain("inside");
+    actor = admin();
+    expect((await request(app()).patch(files()).send({ path: "SKILL.md", content: "edited\n" })).status).toBe(422);
+    expect(await fs.readFile(path.join(outside, "SKILL.md"), "utf8")).toBe(`${OUTSIDE}\n`);
+  });
+
+  describe("with a folder elsewhere that links to the skills of a project", () => {
+    let alias: string;
+    beforeEach(async () => {
+      alias = path.join(path.dirname(workspace), "alias");
+      await fs.symlink(path.join(workspace, "skills"), alias);
+      actor = admin();
+    });
+
+    it.each(["example", "example/SKILL.md"])("saves the real place of an import from alias/%s", async (source) => {
+      await db.delete(companySkills).where(eq(companySkills.id, skillId));
+      const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source: path.join(alias, source) });
+      expect(response.status).toBe(201);
+      const [saved] = await db.select().from(companySkills).where(eq(companySkills.id, response.body.imported[0].id));
+      expect(saved!.sourceLocator).toBe(await fs.realpath(skillDir));
+      skillId = saved!.id;
+      await replace(path.join(skillDir, "references/note.md"), path.join(outside, "SKILL.md"));
+      expect((await view("references/note.md")).status).toBe(422);
+    });
+
+    it("uses a skill saved under the link only while the link leads to a project", async () => {
+      await db.update(companySkills).set({ sourceLocator: path.join(alias, "example"), metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+      expect((await view("references/note.md")).body.content).toBe("inside note\n");
+      expect((await runSkill()).read["references/note.md"]).toBe("inside note\n");
+      await replace(path.join(skillDir, "references/note.md"), path.join(outside, "SKILL.md"));
+      expect((await view("references/note.md")).status).toBe(422);
+      await fs.mkdir(path.join(outside, "example/references"), { recursive: true });
+      for (const name of ["SKILL.md", "references/note.md"]) await fs.writeFile(path.join(outside, "example", name), OUTSIDE);
+      await replace(alias, outside);
+      expect((await view("references/note.md")).status).toBe(422);
+      const { read } = await runSkill();
+      expect(JSON.stringify(read)).not.toContain(OUTSIDE);
+      expect(read["SKILL.md"]).toContain("inside");
+    });
+  });
+
+  it("works when the workspace is saved under a link to its folder", async () => {
+    const alias = path.join(path.dirname(workspace), "alias");
+    await fs.symlink(workspace, alias);
+    await db.update(companySkills).set({ sourceLocator: path.join(alias, "skills/example"),
+      metadata: { sourceKind: "project_scan", workspaceCwd: alias } }).where(eq(companySkills.id, skillId));
+    expect((await view("references/note.md")).body.content).toBe("inside note\n");
+    expect((await runSkill()).read["references/note.md"]).toBe("inside note\n");
+  });
+
+  it("keeps a linked skill folder inside the project for a skill imported by its path, but no link to the outside", async () => {
+    await fs.symlink("skills", path.join(workspace, "linked"));
+    await db.update(companySkills).set({ sourceLocator: path.join(workspace, "linked/example"), metadata: { sourceKind: "local_path" } })
+      .where(eq(companySkills.id, skillId));
+    expect((await view("references/note.md")).body.content).toBe("inside note\n");
+    await replace(path.join(skillDir, "references/note.md"), path.join(outside, "note.md"));
+    expect((await view("references/note.md")).status).toBe(422);
+    expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+  });
+
+  describe("with a project inside the folder of another project", () => {
+    let inner: string;
+    beforeEach(async () => {
+      inner = path.join(workspace, "packages/inner");
+      await fs.mkdir(path.join(inner, "skills"), { recursive: true });
+      await fs.rename(skillDir, path.join(inner, "skills/example"));
+      const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId));
+      await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Inner", cwd: inner });
+      await fs.writeFile(path.join(workspace, "outer.md"), OUTSIDE);
+    });
+
+    it.each([
+      ["scanned", () => ({ sourceKind: "project_scan", workspaceCwd: inner })],
+      ["imported by its path", () => ({ sourceKind: "local_path" })],
+    ])("keeps a skill that was %s inside the inner project", async (_place, metadata) => {
+      await db.update(companySkills).set({ sourceLocator: path.join(inner, "skills/example"), metadata: metadata() }).where(eq(companySkills.id, skillId));
+      expect((await view("references/note.md")).body.content).toBe("inside note\n");
+      await replace(path.join(inner, "skills/example/references/note.md"), path.join(workspace, "outer.md"));
+      const response = await view("references/note.md");
+      expect(response.status).toBe(422);
+      expect(response.body.code).toBe("skill_file_outside_project");
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+      for (const name of ["references/note.md", "SKILL.md"]) {
+        await fs.mkdir(path.join(outside, "skills/example/references"), { recursive: true });
+        await fs.writeFile(path.join(outside, "skills/example", name), OUTSIDE);
+      }
+      await replace(inner, outside);
+      expect((await view("references/note.md")).status).toBe(422);
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+    });
+
+    it("refuses a linked skill folder that leads to the outer project", async () => {
+      await fs.cp(path.join(inner, "skills/example"), path.join(workspace, "shared/example"), { recursive: true });
+      await fs.symlink(path.join(workspace, "shared"), path.join(inner, "linked"));
+      await db.update(companySkills).set({ sourceLocator: path.join(inner, "linked/example"), metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+      expect((await view("references/note.md")).status).toBe(422);
+    });
+  });
+
+  describe("with a link in the outer project that leads to the inner one", () => {
+    let inner: string;
+    beforeEach(async () => {
+      inner = path.join(workspace, "packages/b");
+      await fs.mkdir(path.join(inner, "skills"), { recursive: true });
+      await fs.rename(skillDir, path.join(inner, "skills/example"));
+      await fs.symlink("b", path.join(workspace, "packages/link-to-b"));
+      await fs.mkdir(path.join(workspace, "secret/references"), { recursive: true });
+      for (const name of ["SKILL.md", "references/note.md"]) await fs.writeFile(path.join(workspace, "secret", name), OUTSIDE);
+      const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId));
+      await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Inner", cwd: inner });
+      await db.update(companySkills).set({ sourceLocator: path.join(workspace, "packages/link-to-b/skills/example"), metadata: { sourceKind: "local_path" } })
+        .where(eq(companySkills.id, skillId));
+      expect((await view("references/note.md")).body.content).toBe("inside note\n");
+      actor = admin();
+    });
+
+    it.each(["skills/example", "skills"])("uses nothing from the outer project when %s is replaced by a link", async (replaced) => {
+      await fs.mkdir(path.join(workspace, "secret/example"), { recursive: true });
+      await fs.cp(path.join(workspace, "secret/references"), path.join(workspace, "secret/example/references"), { recursive: true });
+      await fs.writeFile(path.join(workspace, "secret/example/SKILL.md"), OUTSIDE);
+      await replace(path.join(inner, replaced), path.join(workspace, "secret"));
+      expect((await view("references/note.md")).status).toBe(422);
+      expect((await request(app()).patch(files()).send({ path: "references/note.md", content: "changed" })).status).toBe(422);
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+      expect(await fs.readFile(path.join(workspace, "secret/references/note.md"), "utf8")).toBe(OUTSIDE);
+    });
+  });
+
+  it("does not accept a folder as a project only because the inner project was replaced by a link to it", async () => {
+    const inner = path.join(workspace, "packages/inner");
+    await fs.mkdir(path.dirname(inner), { recursive: true });
+    await fs.symlink(outside, inner);
+    const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId));
+    await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Inner", cwd: inner });
+    await db.update(companySkills).set({ sourceLocator: outside, metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+    const restore = setHostProcessRestriction(() => true);
+    try {
+      expect((await view("references/note.md")).status).toBe(422);
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+    } finally {
+      restore();
+    }
+  });
+
+  it("refuses the import by path of a skill with links, and a run leaves them out of an earlier import", async () => {
+    const source = path.join(workspace, "skills/other");
+    await fs.cp(skillDir, source, { recursive: true });
+    await fs.rename(path.join(source, "references"), path.join(workspace, "shared"));
+    await fs.symlink("../../shared", path.join(source, "references"));
+    actor = admin();
+    for (const target of [source, path.join(source, "SKILL.md")]) {
+      const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source: target });
+      expect(response.status).toBe(422);
+      expect(response.body.error).toContain("contains links: references");
+    }
+    await db.update(companySkills).set({ sourceLocator: source, metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+    expect(Object.keys((await runSkill()).read)).toEqual(["SKILL.md"]);
+    expect(left.join()).toContain("references (it is a link)");
+    expect((await view("references/note.md")).status).toBe(422);
+    await fs.rm(path.join(source, "references"));
+    await fs.rename(path.join(workspace, "shared"), path.join(source, "references"));
+    expect((await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source })).status).toBe(201);
+  });
+
+  it.each(["project_scan", "local_path"])("edits, deletes and prepares a %s skill with one database connection", async (sourceKind) => {
+    await db.update(companySkills).set({ metadata: sourceKind === "local_path" ? { sourceKind } : { sourceKind, workspaceCwd: workspace } }).where(eq(companySkills.id, skillId));
+    const single = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const service = companySkillService(single);
+      await service.updateFile(companyId, skillId, "references/note.md", "edited\n");
+      await service.deleteFile(companyId, skillId, { path: "references", target: "folder" });
+      expect((await service.listRuntimeSkillEntries(companyId, {})).length).toBeGreaterThan(0);
+      expect(await fs.readdir(skillDir)).toEqual(["SKILL.md"]);
+    } finally {
+      await single.$client.end({ timeout: 1 });
+    }
+  }, 30_000);
+
+  it("uses the saved text of a local skill outside every project when only sandboxes may run", async () => {
+    await db.update(companySkills).set({ sourceLocator: outside, metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+    const reset = setHostProcessRestriction(() => true);
+    try {
+      expect((await view("references/note.md")).status).toBe(422);
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+    } finally {
+      reset();
+    }
+  });
+
+  it("does not change a local skill outside every project", async () => {
+    await replace(path.join(outside, "references/note.md"), path.join(outside, "note.md"));
+    await db.update(companySkills).set({ sourceLocator: outside, metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+    expect((await view("references/note.md")).body.content).toBe(`${OUTSIDE}\n`);
+  });
+});
