@@ -682,7 +682,12 @@ describe("runDatabaseBackup abort handling", () => {
   });
 });
 
-describeEmbeddedPostgres("runDatabaseBackup with a signal", () => {
+describe("runDatabaseBackup with a signal", () => {
+  async function skipWithoutEmbeddedPostgres(skip: (note?: string) => void): Promise<void> {
+    const support = await getEmbeddedPostgresTestSupport();
+    if (!support.supported) skip(support.reason ?? "Embedded PostgreSQL is not supported");
+  }
+
   async function seedTable(connectionString: string, table: string, rows: number): Promise<void> {
     const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
     try {
@@ -744,7 +749,8 @@ describeEmbeddedPostgres("runDatabaseBackup with a signal", () => {
 
   it(
     "still completes normally when the signal is never aborted",
-    async () => {
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
       const connectionString = await createTempDatabase();
       const backupDir = createTempDir("paperclip-db-backup-signal-ok-");
       await seedTable(connectionString, "signal_ok", 10);
@@ -767,7 +773,8 @@ describeEmbeddedPostgres("runDatabaseBackup with a signal", () => {
 
   it(
     "rejects the javascript engine when the signal aborts after the backup starts",
-    async () => {
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
       const connectionString = await createTempDatabase();
       const backupDir = createTempDir("paperclip-db-backup-abort-js-");
       await seedTable(connectionString, "abort_js", 500);
@@ -791,7 +798,8 @@ describeEmbeddedPostgres("runDatabaseBackup with a signal", () => {
 
   it(
     "does not fall back to the javascript engine when pg_dump is aborted in auto mode",
-    async () => {
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
       const connectionString = await createTempDatabase();
       const backupDir = createTempDir("paperclip-db-backup-abort-auto-");
       await seedTable(connectionString, "abort_auto", 500);
@@ -817,7 +825,8 @@ describeEmbeddedPostgres("runDatabaseBackup with a signal", () => {
 
   it(
     "terminates the pg_dump child when the signal aborts mid-dump",
-    async () => {
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
       const connectionString = await createTempDatabase();
       const backupDir = createTempDir("paperclip-db-backup-abort-kill-");
       const { startedFile, terminatedFile } = useStallingPgDump();
@@ -851,7 +860,8 @@ describeEmbeddedPostgres("runDatabaseBackup with a signal", () => {
 
   it(
     "does not spawn pg_dump when the signal aborts before the dump starts",
-    async () => {
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
       const connectionString = await createTempDatabase();
       const backupDir = createTempDir("paperclip-db-backup-abort-prespawn-");
       const { startedFile } = useStallingPgDump();
