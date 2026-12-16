@@ -1066,7 +1066,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5", credentialProvider: "anthropic" as const, method: "subscription" as const },
     { provider: "acpx", acpxAgent: "grok", model: "grok-4.7", credentialProvider: "xai" as const, method: "subscription" as const },
     { provider: "opencode", model: "openrouter/deepseek/deepseek-v4-flash-0731", credentialProvider: "openrouter" as const, method: "api_key" as const },
-  ])("admits managed $provider/$acpxAgent on an ephemeral server without changing credential lifecycle", async profile => {
+  ])("admits managed $provider/$acpxAgent on an ephemeral server, one turn at a time", async profile => {
     vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
     const { input, run, issue } = await fixture();
     const { credentialProvider, method, ...providerConfig } = profile;
@@ -1086,9 +1086,9 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     const selected = await selectHeartbeatRuntime(db, input);
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
     expect(selected.nativeExecution.provider.kind).toBe(profile.provider);
-    expect(selected.nativeExecution.session.lifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
+    expect(selected.nativeExecution.session.lifecyclePolicy).toEqual({ mode: "per_turn", idleTimeoutMs: null });
     expect((await read(run.id)).runnerProfileJson).toMatchObject({
-      nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } },
+      nativeExecutionInput: { session: { lifecyclePolicy: { mode: "per_turn" } } },
     });
     expect(await coordinators(run.id)).toHaveLength(1);
   });

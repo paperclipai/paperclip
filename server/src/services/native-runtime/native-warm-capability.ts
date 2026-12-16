@@ -72,54 +72,45 @@ export function requiresPerTurnNativeSessionForConfig(adapterConfig: unknown, co
 }
 
 /**
- * Managed AI warm-session support per harness:
- * - Codex supports warm sessions for any managed account.
- * - Copilot carries a GitHub token in its fenced session environment, not a
- *   temporary auth file; credential generation changes retire the warm owner.
- * - Google Antigravity supports warm sessions with Google API-key and Google
- *   sign-in credentials: credential-identity / `GEMINI_API_KEY` changes retire
- *   the warm owner (flushing any OAuth refresh on close) and re-stage its
- *   fenced native home on the next attach.
+ * Google Antigravity has a proven warm session only on a plugin task host that
+ * declares it. Everywhere else a new run uses one turn at a time, whatever
+ * lifecycle is saved.
+ */
+export function requiresPerTurnOutsideTaskHost(profile: WarmProviderSelection): boolean {
+  return profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity";
+}
+
+export function requiresPerTurnOutsideTaskHostForConfig(adapterConfig: unknown): boolean {
+  const profile = resolveWarmProviderSelection(adapterConfig) ?? resolveDeclaredWarmProviderSelection(adapterConfig);
+  return profile !== null && requiresPerTurnOutsideTaskHost(profile);
+}
+
+/**
+ * Harnesses whose warm session is proven with a managed AI account outside a
+ * plugin task host. Add one only with successful warm follow-up runs.
+ * Copilot carries a token in its fenced session environment, not a temporary
+ * auth file; a credential generation change retires the exact warm owner.
  */
 export function supportsManagedNativeWarmSession(
   profile: WarmProviderSelection,
   attribution: { provider: string; method: string } | undefined,
 ): boolean {
-  const validMethod = attribution?.method === "api_key" || attribution?.method === "subscription";
-  if (profile.backend === "codex_app_server") return true;
-  if (profile.backend === "opencode_server") return attribution === undefined || validMethod;
-  if (profile.backend !== "acpx_runtime") return false;
-  if (profile.acpxAgent === "copilot") {
-    return attribution?.provider === "github" && attribution.method === "api_key";
-  }
-  if (profile.acpxAgent === "antigravity") {
-    return attribution === undefined || (attribution.provider === "google" && validMethod);
-  }
-  if (profile.acpxAgent === "claude") {
-    return attribution === undefined || (attribution.provider === "anthropic" && validMethod);
-  }
-  if (profile.acpxAgent === "grok") {
-    return attribution === undefined || (attribution.provider === "xai" && validMethod);
-  }
-  return false;
+  return profile.backend === "codex_app_server" ||
+    (profile.backend === "acpx_runtime" && profile.acpxAgent === "copilot" &&
+      attribution?.provider === "github" && attribution.method === "api_key");
 }
 
 /**
  * Harnesses measured to start a follow-up turn faster on a live runner
  * (doc/plans/2026-11-07-warm-follow-up-ttft.md, doc/plans/2026-11-08-large-workspace-speed.md).
- * Locally, ACPX harnesses like Claude and Grok relaunch their provider process on every
- * follow-up turn, so warm does not shorten their follow-up. Antigravity keeps
- * its `agy acp` process alive across turns (avoiding cold boot and
- * `session/resume` continuity breaks both locally and on remote sandboxes). On
- * a remote sandbox the dominant cost is a new sandbox and a full workspace
- * upload, so Claude and Grok gain from warm there too.
+ * Locally, ACPX harnesses (Claude) relaunch their provider process on every
+ * follow-up turn, so warm does not shorten their follow-up. On a remote sandbox
+ * the dominant cost is a new sandbox and a full workspace upload, so Claude
+ * gains from warm there too.
  */
 export function defaultsToWarmFollowUp(profile: WarmProviderSelection, target: "local" | "remote_sandbox"): boolean {
   if (profile.backend === "codex_app_server" || profile.backend === "opencode_server") return true;
-  if (profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity") return true;
-  return target === "remote_sandbox"
-    && profile.backend === "acpx_runtime"
-    && (profile.acpxAgent === "claude" || profile.acpxAgent === "grok");
+  return target === "remote_sandbox" && profile.backend === "acpx_runtime" && profile.acpxAgent === "claude";
 }
 
 /**
