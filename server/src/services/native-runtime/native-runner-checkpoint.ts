@@ -96,14 +96,25 @@ export async function validateNativeRunnerCheckpointOwner(
   const activeOwner = owner.leaseOwner !== null && current.leaseOwner === owner.leaseOwner
     && current.leaseExpiresAt !== null && current.leaseExpiresAt > new Date(owned.now);
   if (!activeOwner) {
-    await assertNativeSourceCheckpointConsumer(tx, owner);
-    const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
-      .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId)));
-    const [successor] = task?.executionRunId && task.executionRunId !== owner.runId
-      ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
-          eq(nativeRunFinalizations.runId, task.executionRunId), eq(nativeRunFinalizations.companyId, owner.companyId),
-          eq(nativeRunFinalizations.issueId, owner.issueId), eq(nativeRunFinalizations.controllerBootId, owner.bootId),
-          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`))) : [];
+    const [, [task]] = await Promise.all([
+      assertNativeSourceCheckpointConsumer(tx, owner),
+      tx.select({
+        executionRunId: issues.executionRunId,
+        successorRunId: nativeRunFinalizations.runId,
+      })
+        .from(issues)
+        .leftJoin(nativeRunFinalizations, and(
+          eq(nativeRunFinalizations.runId, issues.executionRunId),
+          eq(nativeRunFinalizations.companyId, owner.companyId),
+          eq(nativeRunFinalizations.issueId, owner.issueId),
+          eq(nativeRunFinalizations.controllerBootId, owner.bootId),
+          gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
+        ))
+        .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId))),
+    ]);
+    const successor = task?.executionRunId && task.executionRunId !== owner.runId && task.successorRunId
+      ? { runId: task.successorRunId }
+      : undefined;
     const [preparingSuccessor] = !successor && task?.executionRunId && task.executionRunId !== owner.runId
       ? await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, task.executionRunId), eq(heartbeatRuns.companyId, owner.companyId),
@@ -214,11 +225,13 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
 export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner) {
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
+  let leaseExpiredOrSettled = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw new Error("native_runner_checkpoint_binding_mismatch");
     const changed = encryptParts(owner, checkpoint.changedRecords);
-    if (changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0 && !checkpoint.changedRecords.has("header")
-      && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
+    const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
+    if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+      && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
       const [saved] = await persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
         owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
         JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))]);
@@ -226,13 +239,14 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         previousWork = new Set(checkpoint.workCommandIds);
         return;
       }
+      leaseExpiredOrSettled = true;
     }
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {
         await lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]);
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
-      await assertNativeRunnerCheckpointOwner(tx, owner, checkpoint.workCommandIds.some(id => !previousWork.has(id)));
+      await assertNativeRunnerCheckpointOwner(tx, owner, hasNewWork);
       if (checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header")) {
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
