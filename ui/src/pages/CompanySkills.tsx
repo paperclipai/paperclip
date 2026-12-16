@@ -2806,6 +2806,7 @@ export function SkillDetailPage({
   selectedPath,
   file,
   fileLoading,
+  fileError,
   viewMode,
   editMode,
   draft,
@@ -2848,6 +2849,7 @@ export function SkillDetailPage({
   selectedPath: string;
   file: CompanySkillFileDetail | null | undefined;
   fileLoading: boolean;
+  fileError?: string | null;
   viewMode: "preview" | "code";
   editMode: boolean;
   draft: string;
@@ -3047,7 +3049,7 @@ export function SkillDetailPage({
           {fileLoading ? (
             <PageSkeleton variant="detail" />
           ) : !file ? (
-            <div className="text-sm text-muted-foreground">Select a file to inspect.</div>
+            <div className="text-sm text-muted-foreground">{fileError ?? "Select a file to inspect."}</div>
           ) : file.encoding === "base64" ? <SkillBinaryFile file={file} /> : editMode && file.editable ? (
             file.markdown ? (
               <MarkdownEditor value={draft} onChange={setDraft} bordered={false} className="min-h-(--sz-520px)" />
@@ -4327,7 +4329,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             : []),
     ]);
   }, [activeDetail, collectionView, isStudioNew, routeSkillToken, setBreadcrumbs, skillFoldersQuery.data, studioForkFromId]);
-  const activeFile = fileQuery.data ?? displayedFile;
+  const activeFile = fileQuery.data ?? (fileQuery.isError ? null : displayedFile);
 
   function routeForSkill(skill: CompanySkillRouteSubject, path?: string | null) {
     return skillRoute(skill, withRouteSkill(installedSkills, skill), path);
@@ -5542,6 +5544,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           selectedPath={selectedPath}
           file={activeFile}
           fileLoading={fileQuery.isLoading && !activeFile}
+          fileError={fileQuery.error?.message ?? null}
           viewMode={viewMode}
           editMode={editMode}
           draft={draft}
