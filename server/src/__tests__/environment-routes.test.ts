@@ -2397,7 +2397,7 @@ describe("environment routes", () => {
         provider: "fake-plugin",
         image: "fake:test",
         timeoutMs: 600_000,
-        bridgeRequestTimeoutMs: 630_000,
+        bridgeRequestTimeoutMs: "630000",
         reuseLease: false,
       },
     };
