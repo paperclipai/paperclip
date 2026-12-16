@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   trackSkillAgentSynced,
   trackSkillCatalogInstalled,
@@ -20,6 +23,42 @@ import { resolveCatalogSkillReference } from "./skills-catalog.js";
 
 const SAFE_CATALOG_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const PAPERCLIP_BUNDLED_KEY_PREFIX = "paperclipai/paperclip/";
+const BUNDLED_SKILLS_RELATIVE_CANDIDATES = [
+  "../../../skills",
+  "../../skills",
+  "../../../../skills",
+];
+
+let cachedTrustedBundledRuntimeSkillSlugs: ReadonlySet<string> | null = null;
+
+function getTrustedBundledRuntimeSkillSlugs(): ReadonlySet<string> {
+  if (cachedTrustedBundledRuntimeSkillSlugs) return cachedTrustedBundledRuntimeSkillSlugs;
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const slugs = new Set<string>();
+  for (const relativeCandidate of BUNDLED_SKILLS_RELATIVE_CANDIDATES) {
+    const candidateRoot = path.resolve(moduleDir, relativeCandidate);
+    try {
+      const entries = fs.readdirSync(candidateRoot, { withFileTypes: true });
+      const found: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const safeSlug = asSafeCatalogSlug(entry.name);
+        if (!safeSlug) continue;
+        if (fs.existsSync(path.join(candidateRoot, entry.name, "SKILL.md"))) {
+          found.push(safeSlug);
+        }
+      }
+      if (found.length > 0) {
+        for (const slug of found) slugs.add(slug);
+        break;
+      }
+    } catch {
+      // Candidate directory not present in this layout; try next.
+    }
+  }
+  cachedTrustedBundledRuntimeSkillSlugs = slugs;
+  return slugs;
+}
 
 export type SkillTelemetryActorInput =
   | { actorType?: string | null; agentId?: string | null; userId?: string | null }
@@ -51,11 +90,12 @@ function asSafeCatalogSlug(value: unknown): string | undefined {
  * Resolves a telemetry-safe slug ONLY for verified first-party Paperclip skills:
  * 1. Skills installed from `@paperclipai/skills-catalog` (`sourceType === "catalog"`
  *    whose `metadata.catalogId` or `key` resolves in the bundled catalog manifest).
- * 2. Server-protected Paperclip bundled runtime skills (`metadata.sourceKind === "paperclip_bundled"`
- *    under `paperclipai/paperclip/`).
+ * 2. Bundled Paperclip runtime skills whose `paperclipai/paperclip/<slug>` key matches
+ *    a skill actually shipped in Paperclip's own `skills/` directory (never trusting
+ *    import-supplied metadata alone).
  *
  * Returns `undefined` for all user-authored, forked, local, GitHub, URL, skills.sh,
- * and MCP skills so customer skill names never leave the installation.
+ * spoofed, and MCP skills so customer skill names never leave the installation.
  */
 export function resolveFirstPartyCatalogSkillSlug(
   skill: SkillTelemetrySubject,
@@ -76,13 +116,15 @@ export function resolveFirstPartyCatalogSkillSlug(
     }
   }
   if (
-    metadata?.sourceKind === "paperclip_bundled" &&
     typeof skill.key === "string" &&
     skill.key.startsWith(PAPERCLIP_BUNDLED_KEY_PREFIX)
   ) {
     const remainder = skill.key.slice(PAPERCLIP_BUNDLED_KEY_PREFIX.length);
     if (!remainder.includes("/")) {
-      return asSafeCatalogSlug(remainder);
+      const safeSlug = asSafeCatalogSlug(remainder);
+      if (safeSlug && getTrustedBundledRuntimeSkillSlugs().has(safeSlug)) {
+        return safeSlug;
+      }
     }
   }
   return undefined;

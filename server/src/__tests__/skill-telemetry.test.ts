@@ -74,6 +74,14 @@ describe("skill-telemetry service", () => {
 
       expect(
         resolveFirstPartyCatalogSkillSlug({
+          sourceType: "managed",
+          key: "paperclipai/paperclip/private-customer-playbook",
+          metadata: { sourceKind: "paperclip_bundled" },
+        }),
+      ).toBeUndefined();
+
+      expect(
+        resolveFirstPartyCatalogSkillSlug({
           sourceType: "catalog",
           key: "acme/fake-catalog-skill",
           metadata: { catalogId: "acme:fake:not-in-catalog" },
