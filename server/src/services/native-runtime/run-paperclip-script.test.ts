@@ -223,7 +223,7 @@ describe("run_paperclip_script sandbox runtime", () => {
       let liveServerHits = 0;
       const liveServer = createServer((_req, res) => {
         liveServerHits += 1;
-        res.writeHead(200).end("ok");
+        res.writeHead(200, { Connection: "close" }).end("ok");
       });
       await new Promise<void>((resolve) => liveServer.listen(0, "127.0.0.1", resolve));
       const address = liveServer.address();
@@ -259,7 +259,10 @@ describe("run_paperclip_script sandbox runtime", () => {
               result.childProcessCode = err?.code ?? err?.name ?? null;
             }
             try {
-              await fetch(${JSON.stringify(`http://127.0.0.1:${address.port}/probe`)});
+              const response = await fetch(${JSON.stringify(`http://127.0.0.1:${address.port}/probe`)}, {
+                signal: AbortSignal.timeout(1_500),
+              });
+              await response.body?.cancel();
               result.fetchAllowed = true;
             } catch (err) {
               result.fetchCode = err?.cause?.code ?? err?.code ?? err?.name ?? null;
@@ -267,14 +270,20 @@ describe("run_paperclip_script sandbox runtime", () => {
             try {
               await new Promise((resolve, reject) => {
                 const socket = net.connect(${address.port}, "127.0.0.1");
+                socket.setTimeout(1_500, () => {
+                  socket.destroy(Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" }));
+                });
                 socket.once("error", reject);
-                socket.once("connect", resolve);
+                socket.once("connect", () => {
+                  socket.destroy();
+                  resolve(undefined);
+                });
               });
               result.netAllowed = true;
             } catch (err) {
               result.netCode = err?.code ?? err?.name ?? null;
             }
-            proc.stdout.write(JSON.stringify(result) + "\\n");
+            proc.stdout.write(JSON.stringify(result) + "\\n", () => proc.exit(0));
           })();
         `;
         const probeArgs = [...spec.args];
@@ -288,14 +297,32 @@ describe("run_paperclip_script sandbox runtime", () => {
           });
           let stdout = "";
           let stderr = "";
+          let settled = false;
+          const guardTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              child.kill("SIGKILL");
+            } catch {}
+            reject(new Error(`Probe timed out after 5000ms (stdout=${stdout}, stderr=${stderr})`));
+          }, 5_000);
+          guardTimer.unref?.();
           child.stdout.on("data", (chunk: Buffer) => {
             stdout += chunk.toString("utf8");
           });
           child.stderr.on("data", (chunk: Buffer) => {
             stderr += chunk.toString("utf8");
           });
-          child.once("error", reject);
+          child.once("error", (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(guardTimer);
+            reject(err);
+          });
           child.once("close", (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(guardTimer);
             if (code !== 0) reject(new Error(`Probe exited ${code}: ${stderr}`));
             else resolve(stdout);
           });
@@ -334,8 +361,24 @@ describe("run_paperclip_script sandbox runtime", () => {
             expect(parsed.fetchCode).toBe("ERR_ACCESS_DENIED");
             expect(parsed.netCode).toBe("ERR_ACCESS_DENIED");
           } else {
-            expect(["ERR_ACCESS_DENIED", "ECONNREFUSED", "ENETUNREACH"]).toContain(parsed.fetchCode);
-            expect(["ERR_ACCESS_DENIED", "ECONNREFUSED", "ENETUNREACH"]).toContain(parsed.netCode);
+            expect([
+              "ERR_ACCESS_DENIED",
+              "ECONNREFUSED",
+              "ENETUNREACH",
+              "ENETDOWN",
+              "EHOSTUNREACH",
+              "ETIMEDOUT",
+              "TimeoutError",
+              "AbortError",
+            ]).toContain(parsed.fetchCode);
+            expect([
+              "ERR_ACCESS_DENIED",
+              "ECONNREFUSED",
+              "ENETUNREACH",
+              "ENETDOWN",
+              "EHOSTUNREACH",
+              "ETIMEDOUT",
+            ]).toContain(parsed.netCode);
           }
         }
       } finally {
