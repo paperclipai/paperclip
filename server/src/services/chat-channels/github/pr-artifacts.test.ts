@@ -65,24 +65,32 @@ describe("GitHub PR artifacts helpers", () => {
       '<html><body><img src="data:image/jpeg;base64,/9j/4AAQSkZJRg==" />',
       "<thinking>internal chain of thought</thinking>",
       "<p>password: super-secret-value</p><h2>Findings</h2><p>No issues</p>",
+      "<p>password: `alpha>bravo-charlie`</p>",
       "<p>password: <code>inline-code-secret</code></p>",
+      '<p>password: <a href="https://example.com/p?tok=1">anchor-secret</a></p>',
       "<p>api_key = <strong>inline-strong-key</strong></p>",
-      "<h3>Thinking</h3><p>scratch reasoning</p><h3>Visible</h3><p>kept</p>",
+      "<h2>Thinking</h2><h3>Sub</h3><p>scratch reasoning</p><h2>Visible</h2><p>kept</p>",
       "<p>api_key: my-api-key-12345</p>",
       "<p>leaked: ghp_123456789012345678901234567890123456</p>",
-      "<p>db: postgres://user:pass@host:5432/db</p>",
+      '<a href="postgres://user:pass@host:5432/db">db-link</a>',
       '<a href="https://example.com/report?sig=secret-token#frag">link</a>',
       '<a href="data:text/html;base64,PHNjcmlwdD4=">bad-data</a></body></html>',
     ].join("\n");
     const sanitized = sanitizeGitHubPullRequestArtifactBody("html", html);
     expect(sanitized).toContain('src="data:image/jpeg;base64,/9j/4AAQSkZJRg=="');
     expect(sanitized).toContain("<p>password: [REDACTED]</p><h2>Findings</h2><p>No issues</p>");
+    expect(sanitized).toContain("<p>password: [REDACTED]</p>");
+    expect(sanitized).not.toContain("bravo-charlie");
     expect(sanitized).toContain("<p>password: <code>[REDACTED]</code></p>");
-    expect(sanitized).toContain("<p>api_key = ");
+    expect(sanitized).toContain('<p>password: <a href="https://example.com/p">[REDACTED]</a></p>');
+    expect(sanitized).toContain("<p>api_key = <strong>[REDACTED]</strong></p>");
     expect(sanitized).not.toContain("inline-code-secret");
+    expect(sanitized).not.toContain("anchor-secret");
     expect(sanitized).not.toContain("inline-strong-key");
     expect(sanitized).not.toContain("scratch reasoning");
-    expect(sanitized).toContain("<h3>Visible</h3><p>kept</p>");
+    expect(sanitized).not.toContain("<h3>Sub</h3>");
+    expect(sanitized).toContain("<h2>Visible</h2><p>kept</p>");
+    expect(sanitized).toContain('<a href="[REDACTED]">db-link</a>');
     expect(sanitized).not.toContain("internal chain of thought");
     expect(sanitized).not.toContain("super-secret-value");
     expect(sanitized).not.toContain("my-api-key-12345");
