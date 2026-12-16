@@ -179,6 +179,7 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
           { path: "references/v8.md", kind: "reference" },
         ],
       });
+      expect("inlineFileInventory" in res.body.currentVersion).toBe(false);
       expect(res.body.existingForks).toHaveLength(5);
       const divergedByForkId = new Map(
         res.body.existingForks.map((fork: { id: string; diverged: boolean }) => [fork.id, fork.diverged]),
@@ -221,6 +222,7 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
         { path: "SKILL.md", kind: "skill" },
         { path: "references/v8.md", kind: "reference" },
       ]);
+      expect("inlineFileInventory" in res.body[0]).toBe(false);
       expect(res.body[7].fileInventory).toEqual([
         { path: "SKILL.md", kind: "skill" },
         { path: "references/v1.md", kind: "reference" },

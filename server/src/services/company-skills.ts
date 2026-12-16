@@ -4133,7 +4133,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     skillId: string,
     versionId: string,
   ): Promise<{ row: StoredSkillVersion; summary: CompanySkillVersionSummary } | null> {
-    const [row] = await db
+    const [selected] = await db
       .select({ ...skillVersionMetadataColumns, inlineFileInventory: inlineVersionFileInventorySql })
       .from(companySkillVersions)
       .where(and(
@@ -4141,11 +4141,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         eq(companySkillVersions.companySkillId, skillId),
         eq(companySkillVersions.id, versionId),
       ));
-    if (!row) return null;
+    if (!selected) return null;
+    const { inlineFileInventory, ...row } = selected;
     if (!row.packageSnapshotId) {
       return {
         row,
-        summary: { ...toCompanySkillVersion(row), fileInventory: row.inlineFileInventory ?? [] },
+        summary: { ...toCompanySkillVersion(row), fileInventory: inlineFileInventory ?? [] },
       };
     }
     return { row, summary: await versionSummary(row) };
@@ -4411,9 +4412,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const packageVersionIdsToPrefetch = rows
       .filter((row) => Boolean(row.packageSnapshotId) && !row.packageFileMap)
       .map((row) => row.id);
-    const summarizeRow = async (row: (typeof rows)[number]): Promise<CompanySkillVersionSummary> => {
+    const summarizeRow = async (selected: (typeof rows)[number]): Promise<CompanySkillVersionSummary> => {
+      const { inlineFileInventory, ...row } = selected;
       if (!row.packageSnapshotId) {
-        return { ...toCompanySkillVersion(row), fileInventory: row.inlineFileInventory ?? [] };
+        return { ...toCompanySkillVersion(row), fileInventory: inlineFileInventory ?? [] };
       }
       if (row.packageFileMap) {
         return {
