@@ -80,22 +80,49 @@ export async function slackAuthorizationRevision(
     db
       .select(getTableColumns(toolPolicies))
       .from(toolPolicies)
-      .where(eq(toolPolicies.companyId, companyId)),
+      .where(
+        and(
+          eq(toolPolicies.companyId, companyId),
+          sql`(${toolPolicies.selectors}->>'connectionId' is null or ${toolPolicies.selectors}->>'connectionId' = ${connectionId})`,
+          sql`(${toolPolicies.selectors}->>'agentId' is null or ${toolPolicies.selectors}->>'agentId' = ${agentId})`,
+        ),
+      ),
     db
       .select(getTableColumns(toolProfiles))
       .from(toolProfiles)
-      .where(eq(toolProfiles.companyId, companyId)),
+      .where(
+        and(
+          eq(toolProfiles.companyId, companyId),
+          sql`exists (
+            select 1 from ${toolProfileBindings}
+            where ${toolProfileBindings.companyId} = ${companyId}
+              and ${toolProfileBindings.profileId} = ${toolProfiles.id}
+              and (${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})
+          )`,
+        ),
+      ),
     db
       .select(getTableColumns(toolProfileEntries))
       .from(toolProfileEntries)
-      .where(eq(toolProfileEntries.companyId, companyId)),
+      .where(
+        and(
+          eq(toolProfileEntries.companyId, companyId),
+          sql`(${toolProfileEntries.connectionId} is null or ${toolProfileEntries.connectionId} = ${connectionId})`,
+          sql`exists (
+            select 1 from ${toolProfileBindings}
+            where ${toolProfileBindings.companyId} = ${companyId}
+              and ${toolProfileBindings.profileId} = ${toolProfileEntries.profileId}
+              and (${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})
+          )`,
+        ),
+      ),
     db
       .select(getTableColumns(toolProfileBindings))
       .from(toolProfileBindings)
       .where(
         and(
           eq(toolProfileBindings.companyId, companyId),
-          eq(toolProfileBindings.targetId, agentId),
+          sql`(${toolProfileBindings.targetType} <> 'agent' or ${toolProfileBindings.targetId} = ${agentId})`,
         ),
       ),
   ];
