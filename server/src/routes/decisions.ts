@@ -39,6 +39,13 @@ const statsQuerySchema = z.object({
   originAgentId: z.string().guid().optional(),
   since: z.coerce.date().optional(),
 }).strict();
+const listQuerySchema = z.object({
+  status: z.enum(["open", "decided", "expired", "cancelled"]).optional(),
+  bundleId: z.string().guid().optional(),
+  targetIssueId: z.string().guid().optional(),
+  originAgentId: z.string().guid().optional(),
+  limit: z.coerce.number().int().positive().max(100).optional(),
+});
 
 function agentContext(req: Parameters<typeof getActorInfo>[0]) {
   if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId) return null;
@@ -148,7 +155,7 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
   });
   router.get("/companies/:companyId/decisions", async (req, res) => {
     const companyId = req.params.companyId as string; assertBoard(req); assertCompanyAccess(req, companyId);
-    const query = z.object({ status: z.enum(["open", "decided", "expired", "cancelled"]).optional(), bundleId: z.string().guid().optional(), targetIssueId: z.string().guid().optional(), originAgentId: z.string().guid().optional(), limit: z.coerce.number().int().positive().max(100).optional() }).safeParse(req.query);
+    const query = listQuerySchema.safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "Invalid decision filters", details: query.error.flatten() }); return; }
     res.json(await svc.list(companyId, query.data));
   });

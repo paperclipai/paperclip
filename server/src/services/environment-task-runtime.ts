@@ -569,10 +569,14 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     if (marked.length !== 1) throw new Error("Plugin warm task attachment lost authority");
   }
   async function recordTaskStop(result: Extract<ReturnType<typeof parseEnvironmentTaskResult>, {kind:"status" | "copilot_metadata"}>) {
+    const receipt = result.kind === "status" && result.executionStopped === true
+      ? remoteTerminationReceipt(lease, { providerLeaseId: taskId, state: "stopped" })
+      : undefined;
     await db.update(environmentLeases).set({
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskExecutionStopped: true,
         runnerTaskSessionRetained: result.kind === "status" && result.sessionStateAvailable === true,
-        ...(result.kind === "status" && result.preparationStopped === true ? { runnerTaskPreparationStopped: true } : {}) })}::jsonb`,
+        ...(result.kind === "status" && result.preparationStopped === true ? { runnerTaskPreparationStopped: true } : {}),
+        ...(receipt ? { remoteExecutionTermination: receipt } : {}) })}::jsonb`,
     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.providerLeaseId, taskId)));
   }

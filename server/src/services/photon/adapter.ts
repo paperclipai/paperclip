@@ -614,6 +614,7 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       replyTo?: string;
       replaceMessageId?: string;
       retryUnknown?: boolean;
+      resolvePreviewUrl?: (url: string) => Promise<string>;
       assertCurrent(): Promise<void>;
     },
   ): Promise<{ id: string; messageIds: string[] }> {
@@ -689,15 +690,83 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       !options.replaceMessageId &&
       parts.length === 1 &&
       isStandalonePhotonRichLinkText(parts[0]!);
+    const previewUrls = options.replaceMessageId
+      ? []
+      : extractPhotonLinkPreviewUrls(text);
+    const urlsToResolve = singleStandaloneLink
+      ? [parts[0]!]
+      : previewUrls;
+    let resolvedPreviewMap: Record<string, string> = {};
+    if (options.resolvePreviewUrl && urlsToResolve.length > 0) {
+      const previewSourceDigest = createHash("sha256")
+        .update(JSON.stringify(urlsToResolve))
+        .digest("hex");
+      const previewLinksKey = `rendered-preview-links:${publicationId}`;
+      const existingLinks = await this.state.read<{
+        schema: 1;
+        sourceDigest: string;
+        urls: Record<string, string>;
+      }>(previewLinksKey);
+      if (existingLinks) {
+        if (existingLinks.sourceDigest !== previewSourceDigest) {
+          throw new Error("Photon publication payload changed after preparation");
+        }
+        resolvedPreviewMap = existingLinks.urls;
+      } else {
+        const hasLegacySendRecord = Boolean(
+          await this.state.read<SendRecord>(
+            singleStandaloneLink
+              ? `send:${publicationId}:text-0`
+              : `send:${publicationId}:link-0`,
+          ),
+        );
+        const resolved: Record<string, string> = {};
+        if (!hasLegacySendRecord) {
+          for (const candidate of urlsToResolve) {
+            try {
+              const substituted = await options.resolvePreviewUrl(candidate);
+              if (substituted && substituted !== candidate) {
+                resolved[candidate] = substituted;
+              }
+            } catch {
+            }
+          }
+        }
+        const pinnedLinks = await this.state.update<{
+          schema: 1;
+          sourceDigest: string;
+          urls: Record<string, string>;
+        }>(previewLinksKey, (current) => {
+          if (current) {
+            if (current.sourceDigest !== previewSourceDigest) {
+              throw new Error(
+                "Photon publication payload changed after preparation",
+              );
+            }
+            return current;
+          }
+          return {
+            schema: 1,
+            sourceDigest: previewSourceDigest,
+            urls: resolved,
+          };
+        });
+        resolvedPreviewMap = pinnedLinks.urls;
+      }
+    }
     let lastId: string | undefined;
     const messageIds: string[] = [];
     for (let index = 0; index < parts.length; index++) {
+      const partText =
+        singleStandaloneLink && index === 0
+          ? (resolvedPreviewMap[parts[0]!] ?? parts[0]!)
+          : parts[index]!;
       lastId = await this.sendPart(
         publicationId,
         `text-${index}`,
         {
           chatGuid: chat.guid,
-          text: parts[index],
+          text: partText,
           replyTo: options.replyTo,
           replaceMessageId: options.replaceMessageId,
         },
@@ -708,16 +777,14 @@ export class PhotonChatAdapter implements Adapter<PhotonThread, PhotonMessage> {
       );
       messageIds.push(lastId);
     }
-    const previewUrls = options.replaceMessageId
-      ? []
-      : extractPhotonLinkPreviewUrls(text);
     for (let index = 0; index < previewUrls.length; index++) {
+      const previewUrl = resolvedPreviewMap[previewUrls[index]!] ?? previewUrls[index]!;
       lastId = await this.sendPart(
         publicationId,
         `link-${index}`,
         {
           chatGuid: chat.guid,
-          text: previewUrls[index],
+          text: previewUrl,
           replyTo: options.replyTo,
         },
         undefined,

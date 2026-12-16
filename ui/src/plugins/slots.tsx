@@ -45,21 +45,10 @@ import { queryViewKind } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
 import { rememberPluginModuleUrl } from "@/lib/plugin-module-origins";
 import { cn } from "@/lib/utils";
-import {
-  PluginBridgeContext,
-  type PluginHostContext,
-} from "./bridge";
+import { PluginBridgeContext } from "./bridge";
+import { slotContextToHostContext, type PluginSlotContext } from "./slotContext";
 
-export type PluginSlotContext = {
-  companyId?: string | null;
-  companyPrefix?: string | null;
-  projectId?: string | null;
-  entityId?: string | null;
-  entityType?: PluginUiSlotEntityType | null;
-  /** Parent entity ID for nested slots (e.g. comment annotations within an issue). */
-  parentEntityId?: string | null;
-  projectRef?: string | null;
-};
+export type { PluginSlotContext };
 
 export type ResolvedPluginSlot = PluginUiSlotDeclaration & {
   pluginId: string;
@@ -113,6 +102,7 @@ export type RegisteredPluginComponent =
 type SlotFilters = {
   slotTypes: PluginUiSlotType[];
   taskSidePanel?: boolean;
+  chatEmbed?: boolean;
   entityType?: PluginUiSlotEntityType | null;
   companyId?: string | null;
   enabled?: boolean;
@@ -683,6 +673,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       for (const slot of contribution.slots) {
         if (!allowedTypes.has(slot.type)) continue;
         if (filters.taskSidePanel && !slot.taskSidePanel) continue;
+        if (filters.chatEmbed && !slot.chatEmbed) continue;
         if (requiresEntityType(slot.type)) {
           if (!filters.entityType) continue;
           if (!slot.entityTypes?.includes(filters.entityType)) continue;
@@ -705,7 +696,7 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       return a.displayName.localeCompare(b.displayName);
     });
     return rows;
-  }, [data, filters.entityType, filters.taskSidePanel, slotTypesKey]);
+  }, [data, filters.chatEmbed, filters.entityType, filters.taskSidePanel, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
@@ -808,28 +799,6 @@ type PluginSlotMountProps = {
   /** Preserve required host navigation if an optional component is unavailable. */
   fallback?: ReactNode;
 };
-
-/**
- * Maps the slot's `PluginSlotContext` to a `PluginHostContext` for the bridge.
- *
- * The bridge hooks need the full host context shape; the slot context carries
- * the subset available from the rendering location.
- */
-function slotContextToHostContext(
-  pluginSlotContext: PluginSlotContext,
-  userId: string | null,
-): PluginHostContext {
-  return {
-    companyId: pluginSlotContext.companyId ?? null,
-    companyPrefix: pluginSlotContext.companyPrefix ?? null,
-    projectId: pluginSlotContext.projectId ?? (pluginSlotContext.entityType === "project" ? pluginSlotContext.entityId ?? null : null),
-    entityId: pluginSlotContext.entityId ?? null,
-    entityType: pluginSlotContext.entityType ?? null,
-    parentEntityId: pluginSlotContext.parentEntityId ?? null,
-    userId,
-    renderEnvironment: null,
-  };
-}
 
 /**
  * Wrapper component that sets the active bridge context around plugin renders.

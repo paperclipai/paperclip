@@ -1,12 +1,13 @@
 import { JsonRpcCallError, environmentResumeErrorData } from "@paperclipai/plugin-sdk";
 import { collectRunFailureDiagnostics } from "../services/run-failure-diagnostics.js";
-import { readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
+import { findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "../services/environment-provider-unavailable-error.js";
 import { PluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import { createSandboxOrphanCleanupSpool } from "../services/sandbox-orphan-cleanup-spool.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -2114,6 +2115,45 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       expect(released[0]?.lease.status).toBe("released");
     } finally {
     }
+  });
+
+  // Staging run fc7ccb71: the SSH host did not answer the workspace probe and
+  // the local ssh client exited 255. The probe ran before any agent work.
+  it("retries an SSH host that cannot be reached during lease acquisition as a provider outage", async () => {
+    const closedPort = await new Promise<number>((resolve, reject) => {
+      const server = createServer();
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address();
+        server.close(() => typeof address === "object" && address ? resolve(address.port) : reject(new Error("no port")));
+      });
+    });
+    const { companyId, agentId, environment, runId } = await seedEnvironment({
+      driver: "ssh",
+      name: "Offline SSH host",
+      config: {
+        host: "127.0.0.1",
+        port: closedPort,
+        username: "paperclip",
+        remoteWorkspacePath: "/srv/paperclip/workspace",
+        privateKey: null,
+        knownHosts: null,
+        strictHostKeyChecking: false,
+      },
+    });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const error = await orchestrator.acquireLease({ companyId, environment, issueId: null, agentId,
+      heartbeatRunId: runId, persistedExecutionWorkspace: null, executionWorkspaceSettings: null, adapterType: null })
+      .then(() => { throw new Error("expected the offline SSH host to refuse the lease"); }, (err: unknown) => err);
+
+    expect(error).toMatchObject({ code: "lease_acquire_failed", driver: "ssh" });
+    expect((error as Error).message).toContain("Connection refused");
+    expect(findEnvironmentProviderUnavailableError(error)).toMatchObject({
+      errorCode: "CONNECTION_FAILED",
+      providerFailure: { provider: "ssh", phase: "startup", retryability: "transient", providerCode: "CONNECTION_FAILED" },
+    });
+    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id)))
+      .toHaveLength(0);
   });
 
   it("acquires and releases a fake sandbox run lease through the runtime seam", async () => {

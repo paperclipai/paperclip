@@ -10,7 +10,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import type { CompanyStatus, CompanyStopStatus, PauseReason } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { logActivity } from "./activity-log.js";
@@ -191,7 +191,12 @@ export async function getCompanyStopStatus(db: Db, companyId: string): Promise<C
 export async function emergencyStopCompany(
   db: Db,
   companyId: string,
-  input: { reason?: string | null; actor: CompanyActivityActor },
+  input: {
+    reason?: string | null;
+    actor: CompanyActivityActor;
+    /** Set when the caller was not checked for the archive role. Stopping an archived company restores it. */
+    refuseIfArchived?: boolean;
+  },
   deps: EmergencyStopDependencies = {},
 ): Promise<CompanyStopStatus> {
   const now = new Date();
@@ -207,6 +212,9 @@ export async function emergencyStopCompany(
       .where(eq(companies.id, companyId))
       .for("update");
     if (!existing) throw notFound("Company not found");
+    if (input.refuseIfArchived && existing.status === "archived") {
+      throw conflict("This organization was archived. Reload and try again.", { code: "company_archived" });
+    }
 
     await notifyRunDispatch(tx, { companyId });
     await notifyGitHubCompanyChange(tx, companyId);

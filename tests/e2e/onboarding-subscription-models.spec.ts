@@ -37,14 +37,20 @@ async function setup(page: Page, provider: "Claude" | "OpenAI", initialOutcome: 
     const rows = await response.json();
     await route.fulfill({ response, json: rows.map((row: any) => ({ ...row, defaultRunner: "legacy", supportedRunners: ["legacy"] })) });
   });
+  const connectionId = randomUUID();
+  const grantId = randomUUID();
+  const sessionId = randomUUID();
   await page.route(`**/companies/${company.id}/ai-connections`, route => route.fulfill({ json: {
     currentUserId: "local-board", canManageConnections: true, connections: accounts,
   } }));
   await page.route(`**/companies/${company.id}/ai-connections/default`, route => route.fulfill({ json: { ok: true } }));
   await page.route("**/ai-connections/local/attempts", route => {
     newSignIns.push(route.request().postDataJSON());
-    return route.fulfill({ json: { sessionId: "unexpected-login", expiresAt: "2099-01-01T00:00:00Z" } });
+    return route.fulfill({ status: 201, json: { sessionId, expiresAt: "2099-01-01T00:00:00Z" } });
   });
+  await page.route("**/ai-connections/local/check", route => route.fulfill({ json: { status: "ready" } }));
+  await page.route("**/ai-connections/local/attempts/*", route => route.fulfill({ json: { ok: true } }));
+  await page.route("**/ai-connections/local", route => route.fulfill({ json: { connectionId, grantId } }));
   await page.route("**/tool-connections/*", route => {
     if (route.request().method() !== "DELETE") return route.continue();
     removals.push(route.request().url());
@@ -101,12 +107,13 @@ for (const scenario of [
     await expect(page.getByRole("button", { name: "Back", exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Connect", exact: true })).toBeEnabled();
     await expect(page.getByRole("button", { name: /Use another subscription|Remove this connection|Sign in to another account|Change provider/ })).toHaveCount(0);
+    const signInsBeforeRetry = fixture.newSignIns.length;
     fixture.setOutcome("pass");
     await page.getByRole("button", { name: "Connect", exact: true }).click();
     await expect.poll(() => fixture.hires.length).toBe(1);
     expect(fixture.probes).toHaveLength(2);
     expect(fixture.hires[0]).toMatchObject({ name: "Recovery lead" });
-    expect(fixture.newSignIns).toHaveLength(0);
+    expect(fixture.newSignIns).toHaveLength(signInsBeforeRetry);
     expect(fixture.removals).toHaveLength(0);
   });
 }
