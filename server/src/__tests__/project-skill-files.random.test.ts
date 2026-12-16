@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  copySkillFolderEntry, listSkillFolder, readSkillFolderFile, removeFromSkillFolder, skillFolderInProject, walkSkillFolder,
+  copySkillFolderEntry, isWrittenInProject, listSkillFolder, readSkillFolderFile, removeFromSkillFolder, skillFolderInProject, walkSkillFolder,
   writeSkillFolderFile, type SkillFolder,
 } from "../services/project-skill-files.js";
 
@@ -90,6 +90,11 @@ describe("skills in random layouts of projects, nested projects and links", () =
       const root = nested.length ? random.pick(nested) : random.chance(0.25) ? await somePath() : random.pick(folders.slice(1));
       roots.push(await usesOwnLink(root) ? await real.realpath(root) : root);
     }
+    if (random.chance(0.4)) {
+      const location = path.join(base, "l0");
+      await link(location, await real.realpath(random.pick(roots)));
+      links.push(location);
+    }
     let directory = await somePath();
     for (let attempt = 0; attempt < 6 && random.chance(0.85); attempt += 1) {
       const resolved = await realOrNull(directory);
@@ -100,6 +105,17 @@ describe("skills in random layouts of projects, nested projects and links", () =
     const realRoots = [...new Set(await Promise.all(roots.map((root) => real.realpath(root))))];
     const resolvedSkill = await realOrNull(directory);
     const owner = realRoots.filter((root) => resolvedSkill && within(root, resolvedSkill)).sort((x, y) => y.length - x.length)[0] ?? null;
+    if (!isTopLevel && !roots.some((root) => within(root, directory))) {
+      let current = base;
+      let isThroughLink = false;
+      for (const part of path.relative(base, directory).split("/")) {
+        const at = path.join(current, part);
+        if (realRoots.some((root) => within(root, current))) break;
+        isThroughLink ||= links.includes(at);
+        current = await real.realpath(at);
+      }
+      if (isThroughLink) expect(await isWrittenInProject(directory, roots), `saved under a link outside the projects: ${JSON.stringify({ seed, directory, roots })}`).toBe(false);
+    }
     const changeFrom = random.chance(0.15) ? null : random.pick(realRoots);
     const onPath: string[] = [];
     const changes = async () => {

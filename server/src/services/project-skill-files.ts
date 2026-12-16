@@ -8,7 +8,7 @@ import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process
 import { unprocessable } from "../errors.js";
 
 export type ProjectFolder = { root: FolderRoot; relative: string };
-export type SkillFolder = { directory: string; project: ProjectFolder | null };
+export type SkillFolder = { directory: string; project: ProjectFolder | null; realDirectory?: string };
 export type LeftOutSkillFile = { path: string; reason: "outside" | "link" | "changed" };
 
 const toPortable = (value: string) => value.split(path.sep).join("/");
@@ -47,12 +47,14 @@ async function findProject(directory: string, roots: string[], links: FolderLink
   let start: string | null = null;
   let innermost = "";
   let first: { index: number; tail: string[] } | null = null;
-  let [hasLinks, hasLinksInProject] = [false, false];
+  let [hasLinks, hasLinksBeforeProject, hasLinksInProject] = [false, false, false];
+  const isInConfiguredFolder = roots.some((root) => isInside(path.resolve(root), written));
+  const isWrittenInProject = () => first?.tail.length === 0 && (!hasLinksBeforeProject || isInConfiguredFolder);
   const isInProject = (location: string) => [...places].some((place) => isInside(place, location));
   const portable = (folder: string) => toPortable(path.relative(start!, folder));
-  const found = (relative: string): FoundProject => ({ hasLinks, isWrittenInProject: first?.tail.length === 0,
+  const found = (relative: string): FoundProject => ({ hasLinks, isWrittenInProject: isWrittenInProject(),
     project: { root: { path: start!, limit: portable(innermost) }, relative } });
-  const refused = (): FoundProject => ({ hasLinks, isWrittenInProject: first?.tail.length === 0, project: outsideEveryProject(written) });
+  const refused = (): FoundProject => ({ hasLinks, isWrittenInProject: isWrittenInProject(), project: outsideEveryProject(written) });
   let current = path.parse(written).root;
   if (starts.has(current)) [start, innermost, first] = [current, current, { index: -1, tail: [] }];
   for await (const { kind, location, index } of followPath(written)) {
@@ -65,7 +67,7 @@ async function findProject(directory: string, roots: string[], links: FolderLink
     }
     current = location;
     if (start === null) {
-      if (starts.has(location)) start = innermost = location;
+      if (starts.has(location)) [start, innermost, hasLinksBeforeProject] = [location, location, hasLinks];
     } else if (places.has(location) && isInside(innermost, location)) innermost = location;
     if (kind === "missing" && hasLinksInProject) return refused();
     if (start === null || (kind !== "landed" && kind !== "end")) continue;
@@ -91,9 +93,11 @@ function outsideEveryProject(directory: string): ProjectFolder {
 export async function skillFolderInProject(
   directory: string, roots: string[], options: { links: FolderLinks; mustBeKnown: boolean },
 ): Promise<SkillFolder> {
-  const { project, hasLinks } = await findProject(directory, roots, options.links);
+  const { project, hasLinks, isWrittenInProject } = await findProject(directory, roots, options.links);
   const isRefused = !project && (options.mustBeKnown || hasLinks || await hostProcessesRestricted());
-  return { directory, project: isRefused ? outsideEveryProject(directory) : project };
+  const isAlias = options.links === "inside" && !isWrittenInProject && project !== null && project.relative !== "..";
+  return { directory, project: isRefused ? outsideEveryProject(directory) : project,
+    ...(isAlias ? { realDirectory: path.join(typeof project.root === "string" ? project.root : project.root.path, project.relative) } : {}) };
 }
 
 export function skillFileLinkError(error: unknown): unknown {

@@ -3311,6 +3311,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return localSkillFolder(skill.companyId, directory, roots);
   }
 
+  async function keepRealDirectory(skill: Pick<CompanySkill, "id" | "companyId" | "sourceLocator">, folder: SkillFolder, database: DbOrTransaction): Promise<void> {
+    if (!folder.realDirectory || !skill.sourceLocator) return;
+    await database.update(companySkills).set({ sourceLocator: folder.realDirectory })
+      .where(and(eq(companySkills.companyId, skill.companyId), eq(companySkills.id, skill.id), eq(companySkills.sourceLocator, skill.sourceLocator)));
+  }
+
   async function assertLocalImportSourceAllowed(companyId: string, source: string) {
     const sourceRealPath = await fs.realpath(path.resolve(source)).catch(() => null);
     if (!sourceRealPath) {
@@ -3747,10 +3753,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const nextTrustLevel = nextInventory ? deriveTrustLevel(nextInventory) : skill.trustLevel;
         const inventoryChanged = nextInventory ? !inventoryEntriesEqual(skill.fileInventory, nextInventory) : false;
         const metadataChanged = !stableJsonEqual(metadata ?? {}, skill.metadata ?? {});
-        if (inventoryChanged || metadataChanged || nextTrustLevel !== skill.trustLevel) {
+        const realDirectory = nextInventory ? folder?.realDirectory : undefined;
+        if (inventoryChanged || metadataChanged || realDirectory || nextTrustLevel !== skill.trustLevel) {
           await db
             .update(companySkills)
             .set({
+              ...(realDirectory ? { sourceLocator: realDirectory } : {}),
               ...(nextInventory ? { fileInventory: serializeFileInventory(nextInventory) } : {}),
               trustLevel: nextTrustLevel,
               metadata,
@@ -4586,7 +4594,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     const out: CompanySkillVersionFileInventoryEntry[] = [];
     for (const entry of skill.fileInventory) {
-      const detail = await readLoadedSkillFile(skill, entry.path, roots);
+      const detail = await readLoadedSkillFile(skill, entry.path, roots, db);
       if (!detail) continue;
       out.push({
         path: detail.path,
@@ -5356,10 +5364,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     if (!skill) return null;
 
-    return readLoadedSkillFile(skill, relativePath, projectRootsOnce(companyId, db));
+    return readLoadedSkillFile(skill, relativePath, projectRootsOnce(companyId, db), db);
   }
 
-  async function readLoadedSkillFile(skill: CompanySkill, relativePath: string, roots: () => Promise<string[]>): Promise<CompanySkillFileDetail> {
+  async function readLoadedSkillFile(skill: CompanySkill, relativePath: string, roots: () => Promise<string[]>, database: DbOrTransaction): Promise<CompanySkillFileDetail> {
     const normalizedPath = normalizePortablePath(relativePath || "SKILL.md");
     if (skill.currentVersionId && (skill.sourceType !== "local_path" || skill.metadata?.skillSourceId || skill.metadata?.sourceKind === "paperclip_bundled")) {
       const version = await readVersionMetadata(skill.companyId, skill.id, skill.currentVersionId);
@@ -5390,6 +5398,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         return null;
       }) : null;
       if (disk) {
+        await keepRealDirectory(skill, folder!, database);
         const file = snapshotFile(normalizedPath, fileEntry.kind, disk.bytes, Boolean(disk.mode & 0o111));
         return { ...file, skillId: skill.id, versionId: skill.currentVersionId, language: file.encoding === "base64" ? null : inferLanguageFromPath(normalizedPath),
           markdown: file.encoding !== "base64" && isMarkdownPath(normalizedPath), editable: source.editable && file.encoding !== "base64" };
@@ -5723,7 +5732,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         }
 
         const updated = await getById(companyId, skillId, tx);
-        const detail = updated ? await readLoadedSkillFile(updated, normalizedPath, projectRootsOnce(companyId, tx)) : null;
+        const detail = updated ? await readLoadedSkillFile(updated, normalizedPath, projectRootsOnce(companyId, tx), tx) : null;
         if (!detail) throw notFound("Skill file not found");
         await format.afterUpdate?.(updated?.currentVersionId ?? null);
         return detail;
@@ -6855,7 +6864,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const roots = projectRootsOnce(companyId, db);
     for (const entry of skill.fileInventory) {
       const normalizedPath = normalizePortablePath(entry.path);
-      const detail = await readLoadedSkillFile(skill, normalizedPath, roots);
+      const detail = await readLoadedSkillFile(skill, normalizedPath, roots, db);
       const content = detail?.content ?? (normalizedPath === "SKILL.md" ? skill.markdown : null);
       if (content === null) throw unprocessable("Declared skill file is unavailable");
       const resolved = resolveVersionSnapshotPath(skillDir, entry.path);
@@ -6992,7 +7001,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const cache = runtimeSkillCacheSpec(resolveManagedSkillsRoot(companyId), skill);
       if (cache) {
         const cachedSource = await resolveRuntimeSkillCache(cache,
-          async (relativePath) => (await readLoadedSkillFile(skill, relativePath, roots)).content,
+          async (relativePath) => (await readLoadedSkillFile(skill, relativePath, roots, db)).content,
           options.materializeMissing !== false,
           async () => (await getById(companyId, skill.id))?.key === skill.key);
         return cachedSource
@@ -7126,6 +7135,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         && skill.metadata?.sourceKind !== "paperclip_bundled"
         ? await skillFolder(skill, roots) : null;
       const installedDirectory = installedFolder && await isUsableSkillFolder(installedFolder) ? installedFolder.directory : null;
+      if (installedDirectory) await keepRealDirectory(skill, installedFolder!, db);
       const isFolderOutside = installedFolder !== null && !installedDirectory && await isSkillPathOutside(installedFolder);
       if (isFolderOutside) await options.onFilesLeftOut?.(describeLeftOutSkillFolder(skill.name));
       const installedVersion = installedDirectory && skill.currentVersionId
