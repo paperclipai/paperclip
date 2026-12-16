@@ -207,6 +207,12 @@ type CatalogScopeMetadata = { companyId: string; agentIds: Set<string>; hasUntag
 type SharedCatalogEntry = CatalogScopeMetadata & { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
 type RetainedCatalogEntry = CatalogScopeMetadata & { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
 type PendingCatalogEntry = { meta: CatalogScopeMetadata; promise: Promise<AssignedCatalog> };
+type DigestCatalogIndexEntry = CatalogScopeMetadata & {
+  catalogKey: string;
+  identity: string;
+  reviewPublicationTools: ReadonlySet<string>;
+  expiresAt: number;
+};
 type LoggedCatalogWarningEntry = { loggedAt: number; companyId?: string; gatewayPublicId: string; agentIds: Set<string>; hasUntaggedAgent: boolean };
 export type AssignedMcpToolsCacheInvalidationScope = { companyId?: string; agentId?: string; gatewayPublicId?: string };
 
@@ -223,6 +229,7 @@ const MAX_COMPANY_GENERATION_ENTRIES = 2_048;
 const sharedCatalogs = new Map<string, SharedCatalogEntry>();
 const retainedCatalogs = new Map<string, RetainedCatalogEntry>();
 const pendingCatalogs = new Map<string, PendingCatalogEntry>();
+const assignedCatalogByDigest = new Map<string, DigestCatalogIndexEntry>();
 const loggedCatalogWarnings = new Map<string, LoggedCatalogWarningEntry>();
 let nextCatalogGeneration = 0;
 let globalCatalogGeneration = 0;
@@ -308,6 +315,7 @@ function applyLocalAssignedMcpToolsInvalidation(scope?: AssignedMcpToolsCacheInv
   for (const [key, entry] of retainedCatalogs) if (matchesCatalogInvalidationScope(entry, scope)) forgetRetainedCatalog(key);
   for (const [key, entry] of sharedCatalogs) if (matchesCatalogInvalidationScope(entry, scope)) forgetSharedCatalog(key);
   for (const [key, entry] of pendingCatalogs) if (matchesCatalogInvalidationScope(entry.meta, scope)) pendingCatalogs.delete(key);
+  for (const [key, entry] of assignedCatalogByDigest) if (matchesCatalogInvalidationScope(entry, scope)) assignedCatalogByDigest.delete(key);
   for (const [key, entry] of loggedCatalogWarnings) if (matchesCatalogInvalidationScope(entry, scope)) loggedCatalogWarnings.delete(key);
 }
 
@@ -647,14 +655,165 @@ async function resolveAssignedCatalog(
   return { catalog, key, ...createSessionRelease(key, holder) };
 }
 
+function digestCatalogKey(companyId: string, gatewayPublicId: string, expectedAssignmentDigest: string): string {
+  return JSON.stringify([companyId, gatewayPublicId, expectedAssignmentDigest]);
+}
+
+function recordDigestCatalogIndex(input: {
+  companyId: string;
+  agentId?: string;
+  gatewayPublicId: string;
+  expectedAssignmentDigest: string;
+  catalogKey: string;
+  identity: string;
+  reviewPublicationTools: ReadonlySet<string>;
+  generation: number;
+}): void {
+  const key = digestCatalogKey(input.companyId, input.gatewayPublicId, input.expectedAssignmentDigest);
+  assignedCatalogByDigest.delete(key);
+  assignedCatalogByDigest.set(key, {
+    companyId: input.companyId,
+    agentIds: input.agentId ? new Set([input.agentId]) : new Set(),
+    hasUntaggedAgent: !input.agentId,
+    gatewayPublicIds: new Set([input.gatewayPublicId]),
+    hasUntaggedGateway: false,
+    generation: input.generation,
+    catalogKey: input.catalogKey,
+    identity: input.identity,
+    reviewPublicationTools: input.reviewPublicationTools,
+    expiresAt: Date.now() + ASSIGNED_CATALOG_RETAIN_TTL_MS,
+  });
+  for (const oldest of assignedCatalogByDigest.keys()) {
+    if (assignedCatalogByDigest.size <= ASSIGNED_CATALOG_CACHE_ENTRIES) break;
+    assignedCatalogByDigest.delete(oldest);
+  }
+}
+
+async function tryAcquireCachedCatalogByDigest(input: {
+  gateway: ToolGatewayService;
+  gatewayPublicId: string;
+  bearerToken: string;
+  companyId?: string;
+  agentId?: string;
+  expectedAssignmentDigest?: string;
+  refreshTools?: boolean;
+  startGeneration: number;
+}): Promise<
+  | {
+      hit: true;
+      catalog: AssignedCatalog;
+      key: string;
+      release: (retain: AssignedCatalog) => void;
+      drop: () => void;
+      reviewPublicationTools: ReadonlySet<string>;
+    }
+  | { hit: false; missReason: string }
+> {
+  if (!input.companyId) return { hit: false, missReason: "no_company_id" };
+  const expectedDigest = input.expectedAssignmentDigest?.trim();
+  if (!expectedDigest) return { hit: false, missReason: "no_assignment_digest" };
+  if (input.refreshTools) return { hit: false, missReason: "refresh_tools" };
+  if (typeof input.gateway.validateNamedGatewayToken !== "function") {
+    return { hit: false, missReason: "no_token_validator" };
+  }
+  const digestKey = digestCatalogKey(input.companyId, input.gatewayPublicId, expectedDigest);
+  const digestEntry = assignedCatalogByDigest.get(digestKey);
+  if (!digestEntry) return { hit: false, missReason: "no_digest_entry" };
+  const now = Date.now();
+  if (digestEntry.expiresAt <= now) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "digest_entry_expired" };
+  }
+  if (digestEntry.generation !== input.startGeneration) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "generation_mismatch" };
+  }
+  const hasLiveCatalog =
+    sharedAssignedCatalog(digestEntry.catalogKey, digestEntry.identity) !== undefined ||
+    retainedCatalogs.get(digestEntry.catalogKey)?.catalog.identity === digestEntry.identity;
+  if (!hasLiveCatalog) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "catalog_evicted" };
+  }
+
+  // Validate the new run's bearer token & assignment digest in DB before reusing
+  // the compiled catalog. Auth failures (401/403) propagate fail-closed.
+  const valid = await input.gateway.validateNamedGatewayToken({
+    gatewayPublicId: input.gatewayPublicId,
+    bearerToken: input.bearerToken,
+    expectedAssignmentDigest: expectedDigest,
+  });
+  if (!valid) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "token_digest_mismatch" };
+  }
+  if (currentAssignedCatalogGeneration(input.companyId) !== input.startGeneration) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "generation_fenced" };
+  }
+
+  const meta: CatalogScopeMetadata = {
+    companyId: input.companyId,
+    agentIds: input.agentId ? new Set([input.agentId]) : new Set(),
+    hasUntaggedAgent: !input.agentId,
+    gatewayPublicIds: new Set([input.gatewayPublicId]),
+    hasUntaggedGateway: false,
+    generation: input.startGeneration,
+  };
+  let catalog = sharedAssignedCatalog(digestEntry.catalogKey, digestEntry.identity);
+  if (!catalog) {
+    const retained = takeRetainedCatalog(digestEntry.catalogKey, digestEntry.identity);
+    if (retained) {
+      catalog = retained.catalog;
+      meta.hasUntaggedAgent = mergeScopeIds(meta.agentIds, retained.agentIds, meta.hasUntaggedAgent, retained.hasUntaggedAgent);
+      meta.hasUntaggedGateway = mergeScopeIds(meta.gatewayPublicIds, retained.gatewayPublicIds, meta.hasUntaggedGateway, retained.hasUntaggedGateway);
+      shareAssignedCatalog(digestEntry.catalogKey, catalog, meta);
+    }
+  }
+  if (!catalog) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "catalog_evicted_after_validate" };
+  }
+  const holder = sharedCatalogs.get(digestEntry.catalogKey);
+  if (!holder || holder.catalog.deref() !== catalog) {
+    assignedCatalogByDigest.delete(digestKey);
+    return { hit: false, missReason: "catalog_holder_missing" };
+  }
+  recordCatalogScopeTarget(holder, input.agentId, input.gatewayPublicId);
+  holder.holders += 1;
+  digestEntry.expiresAt = Date.now() + ASSIGNED_CATALOG_RETAIN_TTL_MS;
+  assignedCatalogByDigest.delete(digestKey);
+  assignedCatalogByDigest.set(digestKey, digestEntry);
+  return {
+    hit: true,
+    catalog,
+    key: digestEntry.catalogKey,
+    ...createSessionRelease(digestEntry.catalogKey, holder),
+    reviewPublicationTools: digestEntry.reviewPublicationTools,
+  };
+}
+
 async function loadAssignedCatalog(input: {
   gateway: ToolGatewayService;
   gatewayPublicId: string;
   bearerToken: string;
   companyId?: string;
   agentId?: string;
+  expectedAssignmentDigest?: string;
+  refreshTools?: boolean;
 }) {
   const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
+  const cached = await tryAcquireCachedCatalogByDigest({ ...input, startGeneration });
+  if (cached.hit) {
+    return {
+      catalog: cached.catalog,
+      key: cached.key,
+      release: cached.release,
+      drop: cached.drop,
+      reviewPublicationTools: cached.reviewPublicationTools,
+      cacheMeta: { cacheHit: true as const },
+    };
+  }
   const listed = await measureRunPhase("assigned_mcp.list_tools", () => input.gateway.listToolsForNamedGateway({
     gatewayPublicId: input.gatewayPublicId,
     bearerToken: input.bearerToken,
@@ -712,10 +871,29 @@ async function loadAssignedCatalog(input: {
       listing,
     ),
   );
-  return { ...resolved, reviewPublicationTools };
+  const expectedDigest = input.expectedAssignmentDigest?.trim();
+  if (
+    input.companyId &&
+    expectedDigest &&
+    resolved.key &&
+    currentAssignedCatalogGeneration(input.companyId) === startGeneration
+  ) {
+    recordDigestCatalogIndex({
+      companyId: input.companyId,
+      agentId: input.agentId,
+      gatewayPublicId: input.gatewayPublicId,
+      expectedAssignmentDigest: expectedDigest,
+      catalogKey: resolved.key,
+      identity: resolved.catalog.identity,
+      reviewPublicationTools,
+      generation: startGeneration,
+    });
+  }
+  return { ...resolved, reviewPublicationTools, cacheMeta: { cacheHit: false as const, missReason: cached.missReason } };
 }
 
 export interface AssignedMcpTools {
+  readonly cacheMeta?: { readonly cacheHit: boolean; readonly missReason?: string };
   definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
   has(name: string): boolean;
   execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
@@ -734,11 +912,13 @@ export async function createAssignedMcpTools(input: {
   bearerToken: string;
   companyId?: string;
   agentId?: string;
+  expectedAssignmentDigest?: string;
+  refreshTools?: boolean;
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
-  const { catalog, key: catalogKey, release, drop, reviewPublicationTools } = await loadAssignedCatalog(input);
+  const { catalog, key: catalogKey, release, drop, reviewPublicationTools, cacheMeta } = await loadAssignedCatalog(input);
   const { tools, unavailable, unchecked } = catalog;
   if (
     (unavailable.length > 0 || unchecked.length > 0) &&
@@ -853,6 +1033,7 @@ export async function createAssignedMcpTools(input: {
     }
 
     const boundAssigned: AssignedMcpTools = {
+      cacheMeta: bound.ownsCatalog ? cacheMeta : { cacheHit: true },
       definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[] {
         const direct = [...((input.workMode ?? "standard") === "standard" ? catalog.definitions : catalog.readDefinitions)] as ToolDefinition[];
         if (input.delivery !== "on_demand" && unchecked.length === 0 && overlong.length === 0 && (!fits || fits(direct))) return direct;

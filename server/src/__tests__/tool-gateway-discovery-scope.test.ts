@@ -27,6 +27,7 @@ import {
   invalidateToolDiscoveryScope,
   withToolDiscoveryScope,
 } from "../services/tool-gateway.js";
+import { createAssignedMcpTools } from "../services/native-runtime/assigned-mcp-tools.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { githubBotToolsForSession, syncGitHubBotTools } from "../services/chat-github-tools.js";
 import {
@@ -664,5 +665,134 @@ async function createMcpConnectionWithTools(
         expectedAssignmentDigest: digest,
       }),
     ).rejects.toMatchObject({ status: expect.any(Number) });
+  });
+
+  it("skips full 120-tool discovery across fresh runs with rotated tokens via digest-indexed assigned-MCP catalog cache", async () => {
+    const f = await createCompanyAgentRun(db, "AssignedMcpDigestCache");
+    const connections = [];
+    for (let i = 0; i < 6; i += 1) {
+      connections.push(
+        await createMcpConnectionWithTools(db, {
+          companyId: f.company.id,
+          agentId: f.agent.id,
+          index: i,
+          toolCount: 20,
+        }),
+      );
+    }
+    const [profile] = await db
+      .select()
+      .from(toolProfiles)
+      .where(eq(toolProfiles.profileKey, `app:${connections[0]!.connection.id}`));
+    expect(profile).toBeDefined();
+    const digest = "b".repeat(64);
+    await db
+      .update(toolProfiles)
+      .set({
+        metadata: {
+          source: "paperclip_runner",
+          agentId: f.agent.id,
+          assignmentDigest: digest,
+        },
+      })
+      .where(eq(toolProfiles.id, profile!.id));
+
+    const gateway = createToolGatewayService(db);
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Digest Cache Gateway",
+        profileId: profile!.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+      },
+    });
+    await db
+      .update(toolMcpGateways)
+      .set({ metadata: { agentId: f.agent.id, nativeRuntimeAssignmentDigest: digest } })
+      .where(eq(toolMcpGateways.id, named.id));
+
+    const [run2] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        invocationSource: "assignment",
+        status: "running",
+        responsibleUserId: f.userId,
+        contextSnapshot: { issueId: f.issue.id },
+      })
+      .returning();
+
+    const tok1 = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Run 1 Token",
+        subjectType: "heartbeat_run",
+        subjectId: f.run.id,
+        clientLabel: "Run 1",
+        ownerNote: "",
+      },
+    });
+    const tok2 = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Run 2 Token",
+        subjectType: "heartbeat_run",
+        subjectId: run2!.id,
+        clientLabel: "Run 2",
+        ownerNote: "",
+      },
+    });
+
+    const coldStart = performance.now();
+    const first = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok1.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      expectedAssignmentDigest: digest,
+    });
+    const coldMs = performance.now() - coldStart;
+    expect(first.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    const firstDefs = first.definitions();
+    expect(firstDefs.length).toBeGreaterThan(0);
+    first.close();
+
+    // Fresh runner (after first.close()) with rotated tok2 hits the digest-indexed cache.
+    const warmStart = performance.now();
+    const second = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      expectedAssignmentDigest: digest,
+    });
+    const warmMs = performance.now() - warmStart;
+    expect(second.cacheMeta).toEqual({ cacheHit: true });
+    expect(second.definitions().length).toBe(firstDefs.length);
+    second.close();
+
+    console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);
+
+    // Revoking tok2 fails closed even when the catalog is warm in cache.
+    await db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.id, tok2.id));
+    await expect(
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: tok2.token,
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
   });
 });
