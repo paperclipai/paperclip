@@ -6294,7 +6294,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   --routine-actions-width: calc(var(--spacing) * 20);
   --routine-select-width: calc(var(--spacing) * 6);
 }
-.routine-table { min-width: max-content; }
+.routine-table { width: 100%; min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
 
 /* Animated connecting card for managed Slack setup. */

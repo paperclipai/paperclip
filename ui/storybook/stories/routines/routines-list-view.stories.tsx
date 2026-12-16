@@ -12,9 +12,9 @@ function RoutineListPage({ classic = false }: { classic?: boolean }) {
   return <main className="design-proposal-theme p-6"><a className="sr-only" data-testid="routine-view-location" href={`${location.pathname}${location.search}`}>Current routine view</a><Routes><Route path="/PAP/routines" element={classic ? <ClassicRoutines /> : <Routines />} /></Routes></main>;
 }
 const routines = [
-  { ...baseRoutine, id: "weekly-review", title: "Weekly project review", projectId: storybookProjects[0].id, responsibleUserId: "user-board", lastRun: { triggeredAt: "2026-11-17T08:00:00Z", status: "completed" } },
-  { ...baseRoutine, id: "nightly-triage", title: "Nightly task triage", assigneeAgentId: storybookAgents[1].id, projectId: storybookProjects[1].id, responsibleUserId: "person-alex", status: "paused", lastRun: null },
-  { ...baseRoutine, id: "daily-summary", title: "Daily company summary", projectId: storybookProjects[0].id, responsibleUserId: "person-alex", lastRun: null },
+  { ...baseRoutine, id: "weekly-review", title: "Weekly project review", folderId: "folder-review", projectId: storybookProjects[0].id, responsibleUserId: "user-board", lastRun: { triggeredAt: "2026-11-17T08:00:00Z", status: "completed" } },
+  { ...baseRoutine, id: "nightly-triage", title: "Nightly task triage and long operational reliability escalation summary", folderId: "folder-ops", assigneeAgentId: storybookAgents[1].id, projectId: storybookProjects[1].id, responsibleUserId: "person-alex", status: "paused", lastRun: null },
+  { ...baseRoutine, id: "daily-summary", title: "Daily company summary", folderId: null, projectId: storybookProjects[0].id, responsibleUserId: "person-alex", lastRun: null },
 ];
 const meta = {
   id: "routines-list-view",
@@ -29,7 +29,10 @@ const meta = {
     return prepareFixtureApi([
       { path: "/api/workspace-preferences/me", read: () => ({ userId: "user-board", coordinatorWorkspaceEnabled: false, updatedAt: null }) },
       { path: "/api/companies/company-storybook/routines", read: () => routines },
-      { path: "/api/companies/company-storybook/folders", read: () => ({ folders: parameters.withFolders ? [{ id: "folder-review", name: "Reviews", kind: "routine", parentId: null, position: 0, itemCount: 0 }] : [], allCount: routines.length, unfiledCount: routines.length }) },
+      { path: "/api/companies/company-storybook/folders", read: () => ({ folders: parameters.withFolders ? [
+        { id: "folder-review", name: "Reviews", color: "indigo", kind: "routine", parentId: null, position: 0, itemCount: 1 },
+        { id: "folder-ops", name: "Operations", color: "emerald", kind: "routine", parentId: null, position: 1, itemCount: 1 },
+      ] : [], allCount: routines.length, unfiledCount: parameters.withFolders ? 1 : routines.length }) },
       { path: "/api/companies/company-storybook/user-directory", read: () => ({ users: [
         { principalId: "user-board", status: "active", user: { name: "Taylor Morgan", email: "taylor@example.test", image: null } },
         { principalId: "person-alex", status: "active", user: { name: "Alex Chen", email: "alex@example.test", image: null } },
@@ -40,6 +43,7 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 export const Default: Story = {};
+export const GroupedByFolder: Story = { parameters: { withFolders: true } };
 export const LinkedFilters: Story = { parameters: { initialEntries: [`/PAP/routines?projects=${storybookProjects[0].id}&responsibleUsers=person-alex&statuses=active`] } };
 export const Classic: Story = { args: { classic: true } };
 export const ClassicSelection: Story = { args: { classic: true }, parameters: { withFolders: true } };
