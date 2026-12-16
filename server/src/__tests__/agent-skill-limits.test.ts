@@ -158,37 +158,46 @@ describe("agent-skill-limits", () => {
     });
   });
 
-  it("ignores .git, node_modules, and Python caches in external instructionsRootPath and supports exported instructionFiles", async () => {
+  it("ignores .git, node_modules, and Python caches in both instructionsRootPath and skill directories, and allows clearing all skills", async () => {
     const externalDir = await makeSkillDir({
       "AGENTS.md": "# Valid instructions\n",
       ".git/objects/pack.bin": Buffer.from([0x00, 0x01, 0x02, 0x03]),
       "node_modules/pkg/large.bin": Buffer.alloc(2 * 1024 * 1024, 0),
       "__pycache__/mod.pyc": Buffer.from([0x00, 0xff]),
     });
-    const skillDir = await makeSkillDir({
+    const skillDirWithIgnored = await makeSkillDir({
       "SKILL.md": "# Small skill\n",
+      ".git/index": Buffer.from([0x00, 0x01]),
+      "node_modules/dep/huge.bin": Buffer.alloc(2 * 1024 * 1024, 0),
     });
 
     const okWithIgnoredDirs = await validateAgentSkillLimits({
       adapterType: "paperclip_runner",
       adapterConfig: { provider: "cursor_cloud", instructionsRootPath: externalDir },
       desiredSkills: ["org/small-skill"],
-      runtimeSkillEntries: [{ key: "org/small-skill", source: skillDir }],
+      runtimeSkillEntries: [{ key: "org/small-skill", source: skillDirWithIgnored }],
     });
     expect(okWithIgnoredDirs).toEqual({ ok: true });
 
-    const exceededWithExportedFiles = await validateAgentSkillLimits({
+    const exceededWithInlinePrompt = await validateAgentSkillLimits({
       adapterType: "paperclip_runner",
-      adapterConfig: { provider: "cursor_cloud" },
+      adapterConfig: { provider: "cursor_cloud", promptTemplate: "a".repeat(1024 * 1024) },
       desiredSkills: ["org/small-skill"],
-      runtimeSkillEntries: [{ key: "org/small-skill", source: skillDir }],
-      instructionFiles: { "AGENTS.md": "a".repeat(1024 * 1024) },
+      runtimeSkillEntries: [{ key: "org/small-skill", source: skillDirWithIgnored }],
     });
-    expect(exceededWithExportedFiles).toMatchObject({
+    expect(exceededWithInlinePrompt).toMatchObject({
       ok: false,
       code: "agent_skill_limit_exceeded",
       provider: "cursor_cloud",
       limit: 1024 * 1024,
     });
+
+    const clearAllOk = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud", promptTemplate: "a".repeat(2 * 1024 * 1024) },
+      desiredSkills: [],
+      runtimeSkillEntries: [],
+    });
+    expect(clearAllOk).toEqual({ ok: true });
   });
 });

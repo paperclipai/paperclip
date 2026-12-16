@@ -4,7 +4,7 @@ import { resolveLoginEnvironmentTarget } from "../services/login-environment.js"
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
-import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
+import { validateAgentSkillLimits } from "../services/agent-skill-limits.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
@@ -4161,24 +4161,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (!desiredSkills || !desiredSkillEntries || !runtimeSkillEntries) {
         throw unprocessable("Skill sync requires desiredSkills.");
       }
-      let exportedInstructionFiles: Record<string, string> | null = null;
-      if (providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
-        try {
-          const exported = await instructions.exportFiles({
-            ...agent,
-            adapterConfig: nextAdapterConfig,
-          });
-          exportedInstructionFiles = exported?.files ?? null;
-        } catch {
-          exportedInstructionFiles = null;
-        }
-      }
       const limitCheck = await validateAgentSkillLimits({
         adapterType: agent.adapterType,
         adapterConfig: nextAdapterConfig,
         desiredSkills,
         runtimeSkillEntries,
-        instructionFiles: exportedInstructionFiles,
       });
       if (!limitCheck.ok) {
         res.status(422).json({
