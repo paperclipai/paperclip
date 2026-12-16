@@ -466,6 +466,8 @@ const HOST_OWNED_SANDBOX_FLAGS = [
   "streamRunLogs",
   "runnerLifecycleMode",
   "runnerIdleTimeoutMs",
+  "timeoutMs",
+  "bridgeRequestTimeoutMs",
 ] as const;
 
 function applyHostOwnedSandboxFlags(
