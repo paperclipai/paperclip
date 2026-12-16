@@ -563,7 +563,6 @@ export async function loadConsolidatedReviewAttentionFacts(
   if (loadActiveWakes || loadRunLinkedToolWakes) {
     ctes.push(sql`_review_tool_action_keys as materialized (
           select
-            tool_action_requests.id as "actionRequestId",
             'tool-action-response:' || tool_action_requests.id::text as "idempotencyKey"
           from tool_action_requests
           where tool_action_requests.company_id = ${companyId}
@@ -580,32 +579,33 @@ export async function loadConsolidatedReviewAttentionFacts(
     ? sql`(select coalesce(json_agg(t), '[]'::json) from _active_runs t)`
     : emptyJson;
 
+  const fallbackWakeIssueIdExpr = sql`coalesce(
+    ${agentWakeupRequests.payload} ->> 'taskId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+  )`;
+  const wakeIssueIdExpr = sql`coalesce(${agentWakeupRequests.payload} ->> 'issueId', ${fallbackWakeIssueIdExpr})`;
+  const activeWakeColumns = (issueIdExpr: SQL) => sql`
+    ${agentWakeupRequests.id} as "id",
+    ${agentWakeupRequests.companyId} as "companyId",
+    ${issueIdExpr} as "issueId",
+    ${agentWakeupRequests.agentId} as "agentId",
+    ${agentWakeupRequests.status} as "status",
+    ${agentWakeupRequests.reason} as "reason",
+    ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+    ${agentWakeupRequests.runId} as "runId",
+    ${agentWakeupRequests.requestedAt} as "createdAt"`;
+
   const activeWakesExpr = loadActiveWakes
     ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select distinct on (w."id")
-              w."id",
-              w."companyId",
-              w."issueId",
-              w."agentId",
-              w."status",
-              w."reason",
-              w."idempotencyKey",
-              w."runId",
-              w."createdAt"
+              w."id", w."companyId", w."issueId", w."agentId", w."status",
+              w."reason", w."idempotencyKey", w."runId", w."createdAt"
             from (
               (
-                select
-                  ${agentWakeupRequests.id} as "id",
-                  ${agentWakeupRequests.companyId} as "companyId",
-                  ${agentWakeupRequests.payload} ->> 'issueId' as "issueId",
-                  ${agentWakeupRequests.agentId} as "agentId",
-                  ${agentWakeupRequests.status} as "status",
-                  ${agentWakeupRequests.reason} as "reason",
-                  ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
-                  ${agentWakeupRequests.runId} as "runId",
-                  ${agentWakeupRequests.requestedAt} as "createdAt"
+                select ${activeWakeColumns(sql`${agentWakeupRequests.payload} ->> 'issueId'`)}
                 from ${agentWakeupRequests}
                 where ${agentWakeupRequests.companyId} = ${companyId}
                   and ${activeWakeupRequestStatusCondition()}
@@ -613,47 +613,16 @@ export async function loadConsolidatedReviewAttentionFacts(
               )
               union all
               (
-                select
-                  ${agentWakeupRequests.id} as "id",
-                  ${agentWakeupRequests.companyId} as "companyId",
-                  coalesce(
-                    ${agentWakeupRequests.payload} ->> 'taskId',
-                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-                  ) as "issueId",
-                  ${agentWakeupRequests.agentId} as "agentId",
-                  ${agentWakeupRequests.status} as "status",
-                  ${agentWakeupRequests.reason} as "reason",
-                  ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
-                  ${agentWakeupRequests.runId} as "runId",
-                  ${agentWakeupRequests.requestedAt} as "createdAt"
+                select ${activeWakeColumns(fallbackWakeIssueIdExpr)}
                 from ${agentWakeupRequests}
                 where ${agentWakeupRequests.companyId} = ${companyId}
                   and ${activeWakeupRequestStatusCondition()}
                   and (${agentWakeupRequests.payload} ->> 'issueId') is null
-                  and coalesce(
-                    ${agentWakeupRequests.payload} ->> 'taskId',
-                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-                  ) = any(${sql.param(targetReviewIds)}::text[])
+                  and ${fallbackWakeIssueIdExpr} = any(${sql.param(targetReviewIds)}::text[])
               )
               union all
               (
-                select
-                  ${agentWakeupRequests.id} as "id",
-                  ${agentWakeupRequests.companyId} as "companyId",
-                  coalesce(
-                    ${agentWakeupRequests.payload} ->> 'issueId',
-                    ${agentWakeupRequests.payload} ->> 'taskId',
-                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-                  ) as "issueId",
-                  ${agentWakeupRequests.agentId} as "agentId",
-                  ${agentWakeupRequests.status} as "status",
-                  ${agentWakeupRequests.reason} as "reason",
-                  ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
-                  ${agentWakeupRequests.runId} as "runId",
-                  ${agentWakeupRequests.requestedAt} as "createdAt"
+                select ${activeWakeColumns(wakeIssueIdExpr)}
                 from _review_tool_action_keys
                 inner join ${agentWakeupRequests}
                   on ${agentWakeupRequests.companyId} = ${companyId}
