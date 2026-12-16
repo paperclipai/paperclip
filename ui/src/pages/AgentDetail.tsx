@@ -281,7 +281,7 @@ function setsEqual<T>(left: Set<T>, right: Set<T>) {
   return true;
 }
 
-function runMetrics(run: HeartbeatRun) {
+export function runMetrics(run: HeartbeatRun) {
   const usage = (run.usageJson ?? null) as Record<string, unknown> | null;
   const result = (run.resultJson ?? null) as Record<string, unknown> | null;
   const usageUnavailable = hasUnavailableProviderAccounting(result);
@@ -293,8 +293,7 @@ function runMetrics(run: HeartbeatRun) {
     "cached_input_tokens",
     "cache_read_input_tokens",
   );
-  const cost =
-    visibleRunCostUsd(usage, result);
+  const cost = visibleRunCostUsd(usage, result);
   const provider = asNonEmptyString(usage?.provider) ?? null;
   const model = asNonEmptyString(usage?.model) ?? null;
   return {
@@ -378,8 +377,7 @@ export function AgentDetail() {
               ? "configuration"
               : activeView;
   const needsOverviewData = activeView === "overview";
-  const needsRunData = activeView === "run-detail";
-  const shouldLoadHeartbeats = needsOverviewData || needsRunData;
+  const shouldLoadHeartbeats = needsOverviewData || activeView === "run-detail";
   const [configDirty, setConfigDirty] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const [configSaveVersion, setConfigSaveVersion] = useState(0);
@@ -516,7 +514,6 @@ export function AgentDetail() {
     agentDetailHeartbeatsQueryOptions({
       companyId: resolvedCompanyId,
       agentId: agent?.id,
-      needsRunData,
       enabled: shouldLoadHeartbeats,
     }),
   );
