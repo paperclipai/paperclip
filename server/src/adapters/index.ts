@@ -4,6 +4,7 @@ export {
   refreshAdapterModels,
   listServerAdapters,
   adapterStartsNoHostProcess,
+  adapterNeedsNoManagedSandbox,
   findServerAdapter,
   findActiveServerAdapter,
   detectAdapterModel,

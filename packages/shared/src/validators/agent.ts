@@ -192,7 +192,7 @@ export const qualifyAgentRunnerSchema = z.object({
 
 export const updateAgentInstructionsPathSchema = z.object({
   path: z.string().trim().min(1).nullable(),
-  adapterConfigKey: z.enum(["instructionsFilePath", "agentsMdPath"]).optional(),
+  adapterConfigKey: z.string().trim().min(1).optional(),
 });
 
 export type UpdateAgentInstructionsPath = z.infer<typeof updateAgentInstructionsPathSchema>;

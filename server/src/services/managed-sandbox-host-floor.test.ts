@@ -15,7 +15,7 @@ import {
   permittedHostFolder,
   setManagedSandboxFloorSettings,
 } from "./managed-sandbox-host-floor.js";
-import { adapterStartsNoHostProcess } from "../adapters/registry.js";
+import { adapterNeedsNoManagedSandbox, adapterStartsNoHostProcess } from "../adapters/registry.js";
 const mockIsCloudManagedInstance = vi.hoisted(() => vi.fn());
 vi.mock("./cloud-instance.js", () => ({ isCloudManagedInstance: mockIsCloudManagedInstance }));
 
@@ -66,15 +66,16 @@ describe("managed sandbox requirement", () => {
 
 describe("managedSandboxFloorActiveForAdapter", () => {
   const restricted = { getExperimental: async () => ({ enableManagedSandboxOnly: true }) };
-  it("exempts the shipped outbound adapters from the test-path sandbox gate and keeps host adapters gated", async () => {
-    for (const type of ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", "headless"]) {
-      expect(adapterStartsNoHostProcess(type), type).toBe(true);
-      expect(await managedSandboxFloorActiveForAdapter(restricted, { startsNoHostProcess: adapterStartsNoHostProcess(type) }), type).toBe(false);
+  it("exempts outbound adapters that need no managed sandbox and keeps host and Computer adapters gated", async () => {
+    for (const type of ["http", "openclaw_gateway", "hermes_gateway", "headless"]) {
+      expect(adapterNeedsNoManagedSandbox(type), type).toBe(true);
+      expect(await managedSandboxFloorActiveForAdapter(restricted, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(type) }), type).toBe(false);
     }
-    for (const type of ["process", "claude_local", "codex_local", "acpx_local"]) {
-      expect(adapterStartsNoHostProcess(type), type).toBe(false);
-      expect(await managedSandboxFloorActiveForAdapter(restricted, { startsNoHostProcess: adapterStartsNoHostProcess(type) }), type).toBe(true);
+    for (const type of ["cursor_cloud", "process", "claude_local", "codex_local", "acpx_local"]) {
+      expect(adapterNeedsNoManagedSandbox(type), type).toBe(false);
+      expect(await managedSandboxFloorActiveForAdapter(restricted, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(type) }), type).toBe(true);
     }
+    expect(adapterStartsNoHostProcess("cursor_cloud")).toBe(true);
   });
 });
 

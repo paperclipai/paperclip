@@ -201,6 +201,24 @@ describe("agent instructions service", () => {
       expect(await fs.readFile(path.join(externalRoot, "AGENTS.md"), "utf8")).toBe(marker);
     });
 
+    it("never reads a saved outside instructionsFilePath on export, absolute or relative to cwd", async () => {
+      const externalRoot = await makeTempDir("paperclip-outside-file-");
+      cleanupDirs.add(externalRoot);
+      await fs.writeFile(path.join(externalRoot, "AGENTS.md"), marker, "utf8");
+      const svc = agentInstructionsService();
+
+      const absolute = makeAgent({ instructionsFilePath: path.join(externalRoot, "AGENTS.md") });
+      const absoluteExport = await svc.exportFiles(absolute);
+      expect(JSON.stringify(absoluteExport)).not.toContain(marker);
+      expect(JSON.stringify(absoluteExport)).not.toContain(externalRoot);
+      expect(JSON.stringify(await svc.exportFiles(absolute, { rejectSymlinks: true }))).not.toContain(marker);
+
+      const relative = makeAgent({ instructionsFilePath: "AGENTS.md", cwd: externalRoot });
+      expect(JSON.stringify(await svc.exportFiles(relative))).not.toContain(marker);
+
+      expect(await fs.readFile(path.join(externalRoot, "AGENTS.md"), "utf8")).toBe(marker);
+    });
+
     it("blocks a company-folder symlink that escapes to the outside", async () => {
       const outside = await makeTempDir("paperclip-outside-symlink-target-");
       cleanupDirs.add(outside);
@@ -209,6 +227,19 @@ describe("agent instructions service", () => {
       const escape = path.join(companyRoot(), "escape");
       await fs.symlink(outside, escape);
       const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: escape, instructionsEntryFile: "AGENTS.md" });
+      const bundle = await agentInstructionsService().getBundle(agent);
+      expect(bundle.rootPath).toBeNull();
+      expect(JSON.stringify(bundle)).not.toContain(marker);
+    });
+
+    it("blocks a not-yet-created child under a company-folder symlink that escapes outside", async () => {
+      const outside = await makeTempDir("paperclip-outside-symlink-missing-");
+      cleanupDirs.add(outside);
+      await fs.writeFile(path.join(outside, "AGENTS.md"), marker, "utf8");
+      await fs.mkdir(companyRoot(), { recursive: true });
+      const escape = path.join(companyRoot(), "escape-missing");
+      await fs.symlink(outside, escape);
+      const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: path.join(escape, "nested"), instructionsEntryFile: "AGENTS.md" });
       const bundle = await agentInstructionsService().getBundle(agent);
       expect(bundle.rootPath).toBeNull();
       expect(JSON.stringify(bundle)).not.toContain(marker);

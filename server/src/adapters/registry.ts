@@ -955,6 +955,7 @@ const kimiLocalAdapter: ServerAdapterModule = {
 
 const hermesGatewayAdapter: ServerAdapterModule = {
   ...createHermesGatewayServerAdapter({ network: gatewayAdapterNetwork }),
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
 };
 
@@ -966,6 +967,7 @@ const hermesLocalAdapter: ServerAdapterModule = {
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
   startsNoHostProcess: openclawGatewayStartsNoHostProcess,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
   execute: (ctx) => openclawGatewayExecute(ctx, gatewayAdapterNetwork()),
   testEnvironment: (ctx) => openclawGatewayTestEnvironment(ctx, gatewayAdapterNetwork()),
@@ -1020,6 +1022,7 @@ const piLocalAdapter: ServerAdapterModule = {
 const headlessAdapter: ServerAdapterModule = {
   type: "headless",
   startsNoHostProcess: true,
+  needsNoManagedSandbox: true,
   runtimeToolDelivery: "invocation_context",
   execute: async (ctx) => {
     ctx.onDispatch?.();
@@ -1084,6 +1087,11 @@ registerBuiltInAdapters();
 export function adapterStartsNoHostProcess(type: string): boolean {
   const adapter = findActiveServerAdapter(type);
   return adapter !== null && shippedAdapters.has(adapter) && adapter.startsNoHostProcess === true;
+}
+
+export function adapterNeedsNoManagedSandbox(type: string): boolean {
+  const adapter = findActiveServerAdapter(type);
+  return adapter !== null && shippedAdapters.has(adapter) && adapter.needsNoManagedSandbox === true;
 }
 
 // ---------------------------------------------------------------------------

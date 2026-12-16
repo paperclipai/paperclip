@@ -518,6 +518,7 @@ export interface ServerAdapterModule {
   supportsToolRefreshOnResume?: boolean | ((config: Record<string, unknown>) => boolean);
   supportsLocalAgentJwt?: boolean;
   startsNoHostProcess?: true;
+  needsNoManagedSandbox?: true;
   /** How this adapter receives Paperclip's run-scoped control tools. */
   runtimeToolDelivery?: AdapterRuntimeToolDelivery;
   models?: AdapterModel[];

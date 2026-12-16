@@ -12,7 +12,7 @@ import {
   deriveBundleState,
   resolveManagedInstructionsRoot,
 } from "./agent-instructions.js";
-import { hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
+import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
 
 export async function permittedInstructionsConfig(
   agent: AgentLike,
@@ -21,17 +21,7 @@ export async function permittedInstructionsConfig(
   const configured = [config[FILE_KEY], config[ROOT_KEY]].map(asString).filter((value): value is string => Boolean(value));
   if (configured.length === 0 || !(await hostCommandsRestricted())) return { config, omitted: false, blocked: false };
   const root = resolveManagedInstructionsRoot(agent);
-  const realRoot = await fs.realpath(root).catch(() => root);
-  const inside = (base: string, candidate: string) => {
-    const relative = path.relative(base, candidate);
-    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-  };
-  const within = async (base: string, realBase: string, candidate: string) => {
-    if (!path.isAbsolute(candidate) || !inside(base, path.resolve(candidate))) return false;
-    const real = await fs.realpath(candidate).catch(() => null);
-    return real === null || inside(realBase, real);
-  };
-  const managed = (candidate: string) => within(root, realRoot, candidate);
+  const managed = async (candidate: string) => (await canonicalRelativeWithin(candidate, root)) !== null;
   if ((await Promise.all(configured.map(managed))).every(Boolean)) return { config, omitted: false, blocked: false };
   const next = { ...config };
   const state = deriveBundleState({ ...agent, adapterConfig: config });
@@ -40,8 +30,7 @@ export async function permittedInstructionsConfig(
     return { config: { ...next, [ROOT_KEY]: root, [FILE_KEY]: entry }, omitted: false, blocked: false };
   }
   const companyRoot = path.resolve(resolvePaperclipInstanceRoot(), "companies", agent.companyId);
-  const realCompanyRoot = await fs.realpath(companyRoot).catch(() => companyRoot);
-  if ((await Promise.all(configured.map((candidate) => within(companyRoot, realCompanyRoot, candidate)))).every(Boolean)) {
+  if ((await Promise.all(configured.map((candidate) => canonicalRelativeWithin(candidate, companyRoot).then((relative) => relative !== null)))).every(Boolean)) {
     return { config, omitted: false, blocked: false };
   }
   for (const key of [MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY]) delete next[key];

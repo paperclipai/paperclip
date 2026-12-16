@@ -64,7 +64,7 @@ export const runnerApiReference: Record<string, { section: string; description?:
       {
         "body": {
           "path": "/absolute/path/to/AGENTS.md",
-          "adapterConfigKey": "instructionsFilePath"
+          "adapterConfigKey": "adapterSpecificPathField"
         }
       }
     ]

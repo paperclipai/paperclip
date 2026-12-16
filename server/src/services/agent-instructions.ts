@@ -7,27 +7,16 @@ import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRev
 import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstructionBytes } from "./agent-instruction-files.js";
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
+import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
 
 export const MANAGED_INSTRUCTIONS_STORAGE_MESSAGE = "This instance keeps agent instructions in managed storage.";
-
-function instructionsRootInsideBase(base: string, candidate: string): boolean {
-  const relative = path.relative(base, candidate);
-  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-}
-
-async function instructionsRootWithinRealpath(base: string, candidate: string): Promise<boolean> {
-  if (!path.isAbsolute(candidate) || !instructionsRootInsideBase(path.resolve(base), path.resolve(candidate))) return false;
-  const realBase = await fs.realpath(base).catch(() => base);
-  const real = await fs.realpath(candidate).catch(() => null);
-  return real === null || instructionsRootInsideBase(realBase, real);
-}
 
 export async function permittedInstructionsRoot(agent: AgentLike, rootPath: string | null): Promise<boolean> {
   if (!rootPath || !(await hostCommandsRestricted())) return true;
   const managedRoot = resolveManagedInstructionsRoot(agent);
   const companyRoot = path.resolve(resolvePaperclipInstanceRoot(), "companies", agent.companyId);
-  return (await instructionsRootWithinRealpath(managedRoot, rootPath)) || (await instructionsRootWithinRealpath(companyRoot, rootPath));
+  return (await canonicalRelativeWithin(rootPath, managedRoot)) !== null
+    || (await canonicalRelativeWithin(rootPath, companyRoot)) !== null;
 }
 
 const ENTRY_FILE_DEFAULT = "AGENTS.md";
@@ -272,7 +261,9 @@ async function readLegacyInstructions(agent: AgentLike, config: Record<string, u
   if (instructionsFilePath) {
     try {
       const resolvedPath = resolveLegacyInstructionsPath(instructionsFilePath, config);
-      return await fs.readFile(resolvedPath, "utf8");
+      if (await permittedInstructionsRoot(agent, path.dirname(resolvedPath))) {
+        return await fs.readFile(resolvedPath, "utf8");
+      }
     } catch {
       // Fall back to promptTemplate below.
     }

@@ -32,9 +32,9 @@ export async function managedSandboxFloorActive(
 
 export async function managedSandboxFloorActiveForAdapter(
   instanceSettings: ManagedSandboxFloorSettings,
-  opts: { startsNoHostProcess: boolean },
+  opts: { needsNoManagedSandbox: boolean },
 ): Promise<boolean> {
-  if (opts.startsNoHostProcess) return false;
+  if (opts.needsNoManagedSandbox) return false;
   return managedSandboxFloorActive(instanceSettings);
 }
 
@@ -107,20 +107,23 @@ async function canonicalFolder(folder: string): Promise<string> {
   }
 }
 
+export async function canonicalRelativeWithin(candidate: string, root: string): Promise<string | null> {
+  if (!path.isAbsolute(candidate)) return null;
+  const actual = await canonicalFolder(candidate).catch(() => null);
+  const canonicalRoot = await canonicalFolder(root).catch(() => null);
+  if (actual === null || canonicalRoot === null) return null;
+  const relative = path.relative(canonicalRoot, actual);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : null;
+}
+
 export async function permittedHostFolder(
   folder: string | null,
   owner: { companyId: string; agentId?: string | null },
 ): Promise<string | null> {
   if (!folder || !(await hostCommandsRestricted())) return folder;
-  const actual = await canonicalFolder(folder).catch(() => null);
-  if (!actual) return null;
-  const contains = async (root: string) => {
-    const relative = path.relative(await canonicalFolder(root), actual);
-    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : null;
-  };
-  if (owner.agentId && await contains(resolveDefaultAgentWorkspaceDir(owner.agentId)) !== null) return folder;
+  if (owner.agentId && await canonicalRelativeWithin(folder, resolveDefaultAgentWorkspaceDir(owner.agentId)) !== null) return folder;
   for (const kind of MANAGED_COMPANY_FOLDERS) {
-    if (await contains(path.join(resolvePaperclipInstanceRoot(), kind, owner.companyId))) return folder;
+    if (await canonicalRelativeWithin(folder, path.join(resolvePaperclipInstanceRoot(), kind, owner.companyId))) return folder;
   }
   return null;
 }
