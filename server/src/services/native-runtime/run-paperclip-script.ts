@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { HttpError, unprocessable } from "../../errors.js";
+import { HttpError, forbidden, unprocessable } from "../../errors.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import {
   CHILD_BOOTSTRAP_SOURCE,
@@ -24,6 +24,7 @@ const SCRIPT_MAX_STDOUT_LINE_BYTES = 2 * 1024 * 1024;
 const SCRIPT_MAX_STDERR_BYTES = 16 * 1024;
 const SCRIPT_MAX_CHILD_RSS_BYTES = 256 * 1024 * 1024;
 const SCRIPT_RSS_POLL_INTERVAL_MS = 50;
+const SCRIPT_STOP_POLL_INTERVAL_MS = 500;
 const BWRAP_PATH = "/usr/bin/bwrap";
 const BWRAP_PROBE_TIMEOUT_MS = 2_000;
 
@@ -124,6 +125,8 @@ export interface ExecutePaperclipScriptInput {
     signal: AbortSignal;
   }) => Promise<unknown>;
   checkNotStopped?: () => Promise<void>;
+  signal?: AbortSignal;
+  stopPollIntervalMs?: number;
   tools: readonly ScriptAvailableTool[];
   input: RunPaperclipScriptInput;
 }
@@ -445,6 +448,9 @@ async function readProcVmRssBytes(pid: number): Promise<number> {
 export async function executePaperclipScript(
   context: ExecutePaperclipScriptInput,
 ): Promise<ScriptExecutionEnvelope> {
+  if (context.signal?.aborted) {
+    throw forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled.");
+  }
   const startedAt = Date.now();
   const launch = await buildScriptChildLaunchSpec();
   const frameToken = randomBytes(24).toString("hex");
@@ -480,12 +486,21 @@ export async function executePaperclipScript(
 
   return new Promise<ScriptExecutionEnvelope>((resolve, reject) => {
     let rssMonitor: ReturnType<typeof setInterval> | null = null;
+    let stopPollTimer: ReturnType<typeof setInterval> | null = null;
+    const onExternalAbort = () => {
+      fail(forbidden("paperclip_runner_script_run_stopped: Run closed or cancelled."));
+    };
     const cleanup = (killChild: boolean) => {
       clearTimeout(timeoutTimer);
       if (rssMonitor) {
         clearInterval(rssMonitor);
         rssMonitor = null;
       }
+      if (stopPollTimer) {
+        clearInterval(stopPollTimer);
+        stopPollTimer = null;
+      }
+      context.signal?.removeEventListener("abort", onExternalAbort);
       if (!abortController.signal.aborted) {
         abortController.abort(new Error("Script execution terminated"));
       }
@@ -534,6 +549,32 @@ export async function executePaperclipScript(
         ),
       );
     }, context.input.timeoutMs);
+
+    if (context.signal) {
+      if (context.signal.aborted) {
+        onExternalAbort();
+        return;
+      }
+      context.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    if (context.checkNotStopped) {
+      let checkingStop = false;
+      const pollMs = Math.max(25, context.stopPollIntervalMs ?? SCRIPT_STOP_POLL_INTERVAL_MS);
+      stopPollTimer = setInterval(() => {
+        if (checkingStop || terminating || settled) return;
+        checkingStop = true;
+        void context
+          .checkNotStopped?.()
+          .catch((stopError) => {
+            fail(stopError instanceof Error ? stopError : new Error(String(stopError)));
+          })
+          .finally(() => {
+            checkingStop = false;
+          });
+      }, pollMs);
+      stopPollTimer.unref();
+    }
 
     if (process.platform === "linux" && child.pid) {
       const rootPid = child.pid;

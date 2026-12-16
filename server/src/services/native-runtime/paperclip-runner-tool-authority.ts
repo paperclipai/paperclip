@@ -431,7 +431,17 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
-  close() { this.#fullContextSnapshot = null; this.#fullContextCoverage.clear(); this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); }
+  #scriptAbortController = new AbortController();
+  close() {
+    this.#fullContextSnapshot = null;
+    this.#fullContextCoverage.clear();
+    this.#taskAttachmentCache.close();
+    this.#skillLibraryCache.close();
+    if (!this.#scriptAbortController.signal.aborted) {
+      this.#scriptAbortController.abort(new Error("Authority closed"));
+    }
+    this.binding.assignedMcpTools?.close?.();
+  }
 
   async scheduleToolCallLoopContinuation(loop: ToolCallLoopError): Promise<boolean> {
     const review = this.binding.nativeReview;
@@ -687,9 +697,12 @@ export class PaperclipRunnerToolAuthority {
     }
   }
 
-  async #recoverRead(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]) {
+  async #recoverRead(
+    call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0],
+    executeCall: () => Promise<unknown> = () => this.execute(call),
+  ) {
     try {
-      const result = await this.execute(call);
+      const result = await executeCall();
       return record(result).outcome === "failed" ? { result, isError: true } : { result };
     } catch (error) {
       // A known read failure is a tool outcome, not a failed transport. Keep
@@ -733,6 +746,13 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
+    return this.#execute(call);
+  }
+
+  async #execute(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceScriptReadOnly?: boolean },
+  ): Promise<unknown> {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
@@ -741,7 +761,9 @@ export class PaperclipRunnerToolAuthority {
     }
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
-    if (call.tool === RUN_PAPERCLIP_SCRIPT) return this.#runPaperclipScript(call);
+    if (call.tool === RUN_PAPERCLIP_SCRIPT) {
+      return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });
+    }
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
       const authorize = async () => {
         const current = await this.#boundContext({ tool: call.tool });
@@ -4337,11 +4359,16 @@ export class PaperclipRunnerToolAuthority {
       return null;
     }
     const effectiveReadOnly = Boolean(input.data.readOnly) || issue.workMode !== "standard";
-    if (effectiveReadOnly) return this.#recoverRead(call);
+    if (effectiveReadOnly) {
+      return this.#recoverRead(call, () => this.#execute(call, { forceScriptReadOnly: true }));
+    }
     return null;
   }
 
-  async #runPaperclipScript(call: { tool: string; callId: string; arguments: unknown }): Promise<unknown> {
+  async #runPaperclipScript(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceReadOnly?: boolean },
+  ): Promise<unknown> {
     const parsed = runPaperclipScriptSchema.safeParse(call.arguments);
     if (!parsed.success) {
       throw badRequest("Invalid run_paperclip_script arguments", { issues: parsed.error.issues });
@@ -4351,7 +4378,10 @@ export class PaperclipRunnerToolAuthority {
     if (nativeRunHasStopRequest(initial.run.resultJson)) {
       throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
     }
-    const effectiveReadOnly = Boolean(input.readOnly) || initial.issue.workMode !== "standard";
+    const effectiveReadOnly =
+      options?.forceReadOnly === true ||
+      Boolean(input.readOnly) ||
+      initial.issue.workMode !== "standard";
     const idempotencyKey = input.idempotencyKey?.trim();
     const callKey = toolCallKey(call.callId);
     const idempotencyReceiptKey = idempotencyKey ? `idempotency:${idempotencyKey}` : null;
@@ -4443,6 +4473,7 @@ export class PaperclipRunnerToolAuthority {
       envelope = await executePaperclipScript({
         input,
         tools: availableTools,
+        signal: this.#scriptAbortController.signal,
         checkNotStopped: async () => {
           const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
           if (nativeRunHasStopRequest(current.run.resultJson)) {

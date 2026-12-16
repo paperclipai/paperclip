@@ -871,6 +871,38 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(timeoutErr?.message).toContain("paperclip_runner_script_timeout");
       expect(startedWrites).toBeLessThanOrEqual(8);
       expect(settledWrites).toBe(startedWrites);
+
+      // 4. External AbortSignal kills a pure-CPU while (true) {} script promptly without waiting for timeout.
+      const externalAbort = new AbortController();
+      const abortStart = Date.now();
+      setTimeout(() => externalAbort.abort(), 120);
+      const abortErr = await executePaperclipScript({
+        tools: baseTools(),
+        signal: externalAbort.signal,
+        input: { code: "while (true) {}", timeoutMs: 30_000 },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(abortErr?.message).toContain("paperclip_runner_script_run_stopped");
+      expect(Date.now() - abortStart).toBeLessThan(2_000);
+
+      // 5. Background stop polling kills a pure-CPU while (true) {} script even when no inner tool is called.
+      let pollCount = 0;
+      const pollStart = Date.now();
+      const pollErr = await executePaperclipScript({
+        tools: baseTools(),
+        stopPollIntervalMs: 40,
+        input: { code: "while (true) {}", timeoutMs: 30_000 },
+        checkNotStopped: async () => {
+          pollCount += 1;
+          if (pollCount >= 3) {
+            throw new Error("paperclip_runner_script_run_stopped: Run stopped during tight loop");
+          }
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(pollErr?.message).toContain("paperclip_runner_script_run_stopped");
+      expect(pollCount).toBeGreaterThanOrEqual(3);
+      expect(Date.now() - pollStart).toBeLessThan(2_000);
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );

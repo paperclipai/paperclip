@@ -3658,7 +3658,70 @@ describe("PaperclipRunnerToolAuthority", () => {
       }).then(() => null, (err: Error) => err);
       expect(midFlipDenied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
       expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
+
+      // Recovery keeps initial planning/ask readOnly fixed across replay even if issue switches to standard between context reads.
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
+      let recoverySelectCount = 0;
+      const wrapSelectChain = (q: any): any =>
+        new Proxy(q, {
+          get(targetQ, key) {
+            if (key === "where") {
+              return async (...whereArgs: unknown[]) => {
+                await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+                return targetQ.where(...whereArgs);
+              };
+            }
+            const val = Reflect.get(targetQ, key, targetQ);
+            return typeof val === "function"
+              ? (...fnArgs: unknown[]) => wrapSelectChain(val.apply(targetQ, fnArgs))
+              : val;
+          },
+        });
+      const flippedRecoveryDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "select") {
+            return (...args: unknown[]) => {
+              recoverySelectCount += 1;
+              const query = (target.select as (...a: unknown[]) => unknown)(...args);
+              return recoverySelectCount === 2 ? wrapSelectChain(query) : query;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const raceRecoveryAuthority = new PaperclipRunnerToolAuthority(flippedRecoveryDb as typeof db, {
+        ...baseBinding,
+        workMode: "planning",
+      });
+      const raceRecovered = await raceRecoveryAuthority.recover({
+        tool: "run_paperclip_script",
+        callId: "script-ro-race-recover",
+        arguments: {
+          code: 'return await paperclip.create_task({ idempotencyKey: "race-never", title: "Race Never" });',
+        },
+      });
+      expect(raceRecovered).toMatchObject({
+        isError: true,
+        result: {
+          success: false,
+          contentItems: [{ type: "inputText", text: expect.stringMatching(/^paperclip_runner_script_readonly_denied:/) }],
+        },
+      });
+      expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+
+      // authority.close() immediately kills an active while (true) {} child without waiting for timeout.
+      const closeAuthority = new PaperclipRunnerToolAuthority(db, baseBinding);
+      const closeStart = Date.now();
+      setTimeout(() => closeAuthority.close(), 120);
+      await expect(
+        closeAuthority.execute({
+          tool: "run_paperclip_script",
+          callId: "script-close-abort",
+          arguments: { readOnly: true, code: "while (true) {}", timeoutMs: 30_000 },
+        }),
+      ).rejects.toThrow("paperclip_runner_script_run_stopped");
+      expect(Date.now() - closeStart).toBeLessThan(2_500);
 
       // Stop signal halts script before inner dispatch (both upfront and mid-script).
       const [beforeStopRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
