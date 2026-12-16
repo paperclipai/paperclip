@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
@@ -420,6 +420,8 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
   });
 
   it("deduplicates sequential useAttentionBadge and useAttentionViewFeed mounts within staleTime without blocking explicit invalidations", async () => {
+    let nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+    const dateNowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
     const dedupClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     fixture.list.mockResolvedValue({
       companyId: "company",
@@ -450,32 +452,40 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       return <span data-feed-count>{feed.data?.items.length ?? 0}</span>;
     }
 
-    // 1. Sidebar badge mounts first and fetches the mine feed once.
-    await act(async () => {
-      root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={false} /></QueryClientProvider>);
-    });
-    await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("2"));
-    expect(fixture.list).toHaveBeenCalledTimes(1);
+    try {
+      // 1. Sidebar badge mounts first and fetches the mine feed once.
+      await act(async () => {
+        root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={false} /></QueryClientProvider>);
+      });
+      await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("2"));
+      expect(fixture.list).toHaveBeenCalledTimes(1);
 
-    // 2. Decisions feed mounts sequentially right after -> reuses fresh cache with 0 extra fetches.
-    await act(async () => {
-      root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={true} /></QueryClientProvider>);
-    });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    expect(container.querySelector("[data-feed-count]")?.textContent).toBe("2");
-    expect(fixture.list).toHaveBeenCalledTimes(1);
+      // 2. Decisions feed mounts sequentially right after -> reuses fresh cache with 0 extra fetches.
+      await act(async () => {
+        root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={true} /></QueryClientProvider>);
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      expect(container.querySelector("[data-feed-count]")?.textContent).toBe("2");
+      expect(fixture.list).toHaveBeenCalledTimes(1);
 
-    // 3. Window focus does not trigger a redundant full-feed refetch.
-    await act(async () => {
-      window.dispatchEvent(new Event("focus"));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(fixture.list).toHaveBeenCalledTimes(1);
+      // 3. Advance past staleTime (15s) and trigger a TanStack Query focus transition:
+      //    refetchOnWindowFocus: false keeps the request count at 1 even when stale.
+      nowMs += 20_000;
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(fixture.list).toHaveBeenCalledTimes(1);
 
-    // 4. Explicit invalidation (e.g. WebSocket live event or mutation) refreshes immediately.
-    await act(async () => {
-      await dedupClient.invalidateQueries({ queryKey: queryKeys.attention("company") });
-    });
-    await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(2));
+      // 4. Explicit invalidation (e.g. WebSocket live event or mutation) refreshes immediately.
+      await act(async () => {
+        await dedupClient.invalidateQueries({ queryKey: queryKeys.attention("company") });
+      });
+      await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(2));
+    } finally {
+      focusManager.setFocused(undefined);
+      dateNowSpy.mockRestore();
+    }
   });
 });
