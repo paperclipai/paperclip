@@ -4088,7 +4088,7 @@ const BLOCKER_ATTENTION_ACTIVE_RUN_STATUSES = ["queued", "running"];
 // Literal SQL subset of the `agent_wakeup_requests` active-wake partial index
 // predicate so PostgreSQL can prove index eligibility under generic prepared plans.
 function blockerAttentionActiveWakeStatusCondition() {
-  return sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`;
+  return sql`${agentWakeupRequests.status} = 'queued'`;
 }
 const BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES = ["pending"];
 const BLOCKER_ATTENTION_PENDING_APPROVAL_STATUSES = [

@@ -243,6 +243,35 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("does not cover a blocked parent through a wake refused by the execution blocker", async () => {
+    const { companyId, agentId } = await createCompany("PBR");
+    const parentId = await insertIssue({ companyId, identifier: "PBR-1", title: "Parent", status: "blocked" });
+    const childId = await insertIssue({
+      companyId,
+      identifier: "PBR-2",
+      title: "Deferred child",
+      status: "todo",
+      parentId,
+      assigneeAgentId: agentId,
+    });
+    await block({ companyId, blockerIssueId: childId, blockedIssueId: parentId });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "deferred_issue_execution",
+      payload: { issueId: childId },
+    });
+
+    const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
+
+    expect(parent?.blockerAttention).toMatchObject({
+      state: "needs_attention",
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
+    });
+  });
+
   it("classifies a blocked parent whose children are all done as covered while its own children-completed run is queued", async () => {
     const { companyId, agentId } = await createCompany("PBS");
     const parentId = await insertIssue({
