@@ -413,7 +413,8 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     // untrusted document a generic connection does. Both go through the gate.
     return {
       provider: app.slug,
-      scopes: method.defaults?.scopesHint ?? enteredText("scopes")?.split(/\s+/) ?? [],
+      // Entered scopes exist only for a plugin method, where they win over the hint.
+      scopes: enteredText("scopes")?.split(/\s+/) ?? method.defaults?.scopesHint ?? [],
       authorizationUrl: assertOAuthEndpointUrl(
         "authorization",
         authorizationUrl,
