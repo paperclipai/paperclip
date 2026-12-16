@@ -9996,6 +9996,6 @@ mod frame_save_batching_tests;
 #[path = "tests/provider_assigned_tool_validation.rs"]
 mod assigned_tool_validation_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "tests/opencode_warm_park.rs"]
 mod opencode_warm_park_tests;
