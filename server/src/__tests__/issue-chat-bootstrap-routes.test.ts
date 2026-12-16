@@ -377,7 +377,15 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       }
       process.stdout.write(`${JSON.stringify([...counts].sort((a, b) => b[1] - a[1]), null, 1)}\n`);
     }
-    expect(statements.length / 10).toBeLessThan(7);
+    const statementShapeCounts = new Map<string, number>();
+    for (const statement of statements) {
+      const key = statement.replace(/\s+/g, " ").slice(0, 140);
+      statementShapeCounts.set(key, (statementShapeCounts.get(key) ?? 0) + 1);
+    }
+    expect(statements.length / 10).toBeLessThanOrEqual(3);
+    expect(Math.max(...statementShapeCounts.values())).toBeLessThanOrEqual(2);
+    expect(statements.filter((statement) => /\bfrom "issue_comments"/i.test(statement)).length).toBeLessThanOrEqual(2);
+    expect(statements.filter((statement) => /\bfrom "instance_settings"/i.test(statement)).length).toBeLessThanOrEqual(1);
     expect(statements.some((statement) => /\bcost_events\b/i.test(statement))).toBe(false);
     expect(statements.some((statement) => /^\s*(insert|update|delete)\b/i.test(statement))).toBe(false);
 
@@ -801,7 +809,7 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     }
 
     const oldSecretA = `hist-secret-a-${randomUUID()}`, legacySecretB = `legacy-secret-b-${randomUUID()}`;
-    const oldRunA = randomUUID(), legacyRunB = randomUUID();
+    const oldRunA = randomUUID(), legacyRunB = randomUUID(), withheldRunC = randomUUID();
     await ctx.db.insert(heartbeatRuns).values([
       {
         id: oldRunA, companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
@@ -812,6 +820,18 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         id: legacyRunB, companyId: f.companyId, agentId: tasks[1]!.agentId, issueId: null,
         status: "succeeded", runtimeMode: "legacy", contextSnapshot: { paperclipIssue: { id: tasks[1]!.issueId } },
         createdAt: new Date("2026-10-02T00:00:00.000Z"), finishedAt: new Date("2026-10-02T00:05:00.000Z"),
+      },
+      {
+        id: withheldRunC, companyId: f.companyId, agentId: tasks[2]!.agentId, issueId: tasks[2]!.issueId,
+        status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: tasks[2]!.issueId },
+        resultJson: {
+          nativeResult: {
+            schema: "paperclip.run_result.v1",
+            reportedWorkDisposition: "completed",
+            summary: "Projected historical summary from native result",
+          },
+        },
+        createdAt: new Date("2026-10-03T00:00:00.000Z"), finishedAt: new Date("2026-10-03T00:05:00.000Z"),
       },
       ...Array.from({ length: 6 }, (_, idx) => ({
         id: randomUUID(), companyId: f.companyId, agentId: tasks[0]!.agentId, issueId: tasks[0]!.issueId,
@@ -828,8 +848,26 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
         authorAgentId: tasks[0]!.agentId, body: `Output leaked ${oldSecretA} in recent comment`, createdAt: new Date("2026-11-09T11:30:00.000Z"),
       },
       {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[0]!.issueId, authorType: "user",
+        authorUserId: f.userId, body: "Deleted draft with secret",
+        deletedAt: new Date("2026-11-09T11:30:30.000Z"), deletedByType: "user", deletedByUserId: f.userId,
+        createdAt: new Date("2026-11-09T11:30:20.000Z"),
+      },
+      {
         id: randomUUID(), companyId: f.companyId, issueId: tasks[1]!.issueId, authorType: "agent",
         authorAgentId: tasks[1]!.agentId, body: `Legacy leaked ${legacySecretB} in conversation`, createdAt: new Date("2026-11-09T11:31:00.000Z"),
+      },
+      {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[2]!.issueId, authorType: "agent",
+        authorAgentId: tasks[2]!.agentId, createdByRunId: withheldRunC,
+        body: "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).",
+        createdAt: new Date("2026-11-09T11:32:00.000Z"),
+      },
+      {
+        id: randomUUID(), companyId: f.companyId, issueId: tasks[3]!.issueId,
+        authorUserId: "local-board", authorAgentId: null, createdByRunId: tasks[3]!.runId,
+        body: "Legacy board-sentinel comment from run",
+        createdAt: new Date("2026-11-09T11:33:00.000Z"),
       },
     ]);
 
@@ -915,6 +953,8 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       expect(item, `individual endpoints parity task ${index}`).toEqual({ ref: task.issueId, ...expected });
     }
 
+    expect(batch10.statements.filter((s) => /^select\b[\s\S]*\bfrom "issue_comments"/i.test(s)).length).toBeLessThanOrEqual(2);
+    expect(batch10.statements.filter((s) => /\bfrom "instance_settings"/i.test(s)).length).toBeLessThanOrEqual(1);
     expect(batch10.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /antigravity\.swarm|swarm_requested/i.test(s) || (/from "activity_log"/i.test(s) && /"actor_id",\s*"details"\s*->>\s*'commentId'/i.test(s)))).toHaveLength(1);
     expect(batch10.statements.filter((s) => /issue\.queued_comment_steered/i.test(s) || /select distinct on.*commentId/i.test(s))).toHaveLength(1);

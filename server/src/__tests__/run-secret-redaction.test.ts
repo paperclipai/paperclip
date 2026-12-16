@@ -90,6 +90,49 @@ describe("registered run secret redaction", () => {
     expect(result.createdAt).toBeInstanceOf(Date);
     expect(result.createdAt.toISOString()).toBe("2026-08-06T12:00:00.000Z");
   });
+
+  it("returns clean objects and arrays by reference without cloning when no secret values apply", () => {
+    const cleanChild = { summary: "ok", tags: ["alpha", "beta"] };
+    const cleanRun = {
+      id: "run-clean",
+      status: "succeeded",
+      createdAt: new Date("2026-08-06T12:00:00.000Z"),
+      usageJson: { inputTokens: 120, outputTokens: 45 },
+      contextSnapshot: { issueId: "issue-1", wakeReason: "issue_assigned" },
+      resultJson: cleanChild,
+    };
+
+    expect(redactRegisteredSecretValues(cleanRun, [])).toBe(cleanRun);
+    expect(redactRegisteredSecretValues(cleanRun, [""], "Unused Connection")).toBe(cleanRun);
+
+    const dirtyInput = {
+      cleanChild,
+      nested: [
+        cleanChild,
+        {
+          keep: "yes",
+          paperclipSecretRedactions: [{ fingerprintSha256: "fp" }],
+          paperclipOutputSecretRedactions: [{ fingerprintSha256: "out-fp" }],
+          nativeControllerRecovery: { token: "internal" },
+          nativeTaskSessionPublication: { token: "internal" },
+          legacyProcessSettlement: { pid: 99 },
+          credentialAccess: { connectionName: "hidden", secret: "raw" },
+        },
+      ],
+    };
+    const snapshotBefore = structuredClone({
+      nestedSecondKeys: Object.keys(dirtyInput.nested[1]!).sort(),
+    });
+    const sanitized = redactRegisteredSecretValues(dirtyInput, [], "Authorized Connection");
+    expect(sanitized).not.toBe(dirtyInput);
+    expect(sanitized.cleanChild).toBe(cleanChild);
+    expect(sanitized.nested[0]).toBe(cleanChild);
+    expect(sanitized.nested[1]).toEqual({
+      keep: "yes",
+      credentialAccess: { connectionName: "Authorized Connection" },
+    });
+    expect(Object.keys(dirtyInput.nested[1]!).sort()).toEqual(snapshotBefore.nestedSecondKeys);
+  });
 });
 
 const { resolveVersion, createSecret } = vi.hoisted(() => ({
@@ -188,6 +231,7 @@ describe("batched run secret redaction", () => {
     const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
     expect(predicate.sql).toContain("jsonb_typeof");
     expect(predicate.sql).toContain("jsonb_array_length");
+    expect(predicate.sql.toLowerCase()).toContain("union");
 
     expect(redact("issue-a", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
       body: `${REDACTED_EVENT_VALUE} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
@@ -207,6 +251,7 @@ describe("batched run secret redaction", () => {
     const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
     expect(predicate.sql).toContain("jsonb_typeof");
     expect(predicate.sql).toContain("jsonb_array_length");
+    expect(predicate.sql.toLowerCase()).toContain("union");
   });
 });
 

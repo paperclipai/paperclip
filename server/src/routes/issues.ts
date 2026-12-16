@@ -37,7 +37,11 @@ import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-fa
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
-import { readIssueChatBootstrapItems } from "../services/issue-chat-bootstrap.js";
+import {
+  readIssueChatBootstrapItems,
+  readRecentCommentWindowsForIssues,
+  runTasksWithConcurrency,
+} from "../services/issue-chat-bootstrap.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
@@ -9001,41 +9005,87 @@ export function issueRoutes(
     }
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     const issueIds = readableIssues.map((issue) => issue.id);
+    const conversationIssueIds = new Set(
+      readableIssues.filter((issue) => Boolean(issue.conversationAgentId)).map((issue) => issue.id),
+    );
     const interactionsSvc = issueThreadInteractionService(db);
-    const presencePromise = issueRunPresence.presenceForIssues(companyId, readableIssues);
-    const precomputedExecutionProjections = presencePromise.then((byIssue) => {
-      const merged = new Map<
+
+    let presenceByIssue!: Awaited<ReturnType<typeof issueRunPresence.presenceForIssues>>;
+    let resolvePresenceProjections!: (
+      projections: Map<
         string,
         Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
-      >();
-      for (const presence of byIssue.values()) {
-        for (const [runId, projection] of presence.executionProjections) {
-          merged.set(runId, projection);
-        }
-      }
-      return merged;
+      >,
+    ) => void;
+    let rejectPresenceProjections!: (reason?: unknown) => void;
+    const precomputedExecutionProjections = new Promise<
+      Map<
+        string,
+        Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
+      >
+    >((resolve, reject) => {
+      resolvePresenceProjections = resolve;
+      rejectPresenceProjections = reject;
     });
+    // Prevent unhandled rejection warning if another branch throws before runsForIssues awaits this promise.
+    precomputedExecutionProjections.catch(() => {});
+
+    const readBatchedPresence = async () => {
+      try {
+        presenceByIssue = await issueRunPresence.presenceForIssues(companyId, readableIssues);
+        const merged = new Map<
+          string,
+          Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
+        >();
+        for (const presence of presenceByIssue.values()) {
+          for (const [runId, projection] of presence.executionProjections) {
+            merged.set(runId, projection);
+          }
+        }
+        resolvePresenceProjections(merged);
+      } catch (err) {
+        rejectPresenceProjections(err);
+        throw err;
+      }
+    };
 
     const readBatchedCommentsAndFacts = async () => {
-      const commentWindowsByIssue = new Map<string, Awaited<ReturnType<typeof svc.listRecentCommentWindow>>>();
-      let nextIssueIdx = 0;
-      const windowWorkers = Array.from({ length: Math.min(concurrency, readableIssues.length) }, async () => {
-        while (nextIssueIdx < readableIssues.length) {
-          const issue = readableIssues[nextIssueIdx++]!;
-          commentWindowsByIssue.set(issue.id, await svc.listRecentCommentWindow(issue));
-        }
-      });
-      await Promise.all(windowWorkers);
+      const commentWindowsByIssue = await readRecentCommentWindowsForIssues(db, companyId, readableIssues);
 
       const swarmCandidateIssueIds: string[] = [];
+      const swarmCandidateActorIds = new Set<string>();
+      let minSwarmCandidateMs: number | null = null;
       const redactionIssueIds: string[] = [];
       const commentIdsByIssue = new Map<string, string[]>();
+      const minCreatedAtByIssue = new Map<string, Date>();
+      const inputFactsFloorSlackMs = 60_000;
+
       for (const issue of readableIssues) {
         const window = commentWindowsByIssue.get(issue.id)!;
         if (window.comments.length > 0) {
           redactionIssueIds.push(issue.id);
-          if (window.comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId))) {
+          let minIssueCommentMs: number | null = null;
+          let issueHasSwarmCandidate = false;
+          for (const comment of window.comments) {
+            const commentMs = comment.createdAt instanceof Date
+              ? comment.createdAt.getTime()
+              : Date.parse(String(comment.createdAt));
+            if (Number.isFinite(commentMs)) {
+              minIssueCommentMs = minIssueCommentMs === null ? commentMs : Math.min(minIssueCommentMs, commentMs);
+            }
+            if (comment.authorUserId && !comment.authorAgentId) {
+              issueHasSwarmCandidate = true;
+              swarmCandidateActorIds.add(comment.authorUserId);
+              if (Number.isFinite(commentMs)) {
+                minSwarmCandidateMs = minSwarmCandidateMs === null ? commentMs : Math.min(minSwarmCandidateMs, commentMs);
+              }
+            }
+          }
+          if (issueHasSwarmCandidate) {
             swarmCandidateIssueIds.push(issue.id);
+          }
+          if (minIssueCommentMs !== null) {
+            minCreatedAtByIssue.set(issue.id, new Date(minIssueCommentMs - inputFactsFloorSlackMs));
           }
         }
         commentIdsByIssue.set(
@@ -9045,9 +9095,12 @@ export function issueRoutes(
       }
 
       const [swarmMarkersByIssue, redactForIssueInBatch, inputFactsByIssue] = await Promise.all([
-        loadAntigravitySwarmCommentMarkersForIssues(db, companyId, swarmCandidateIssueIds),
+        loadAntigravitySwarmCommentMarkersForIssues(db, companyId, swarmCandidateIssueIds, {
+          actorIds: [...swarmCandidateActorIds],
+          minCreatedAt: minSwarmCandidateMs !== null ? new Date(minSwarmCandidateMs - inputFactsFloorSlackMs) : null,
+        }),
         runRedactions.prepareRedactorForIssues(companyId, redactionIssueIds),
-        activitySvc.inputFactsForIssues(companyId, commentIdsByIssue),
+        activitySvc.inputFactsForIssues(companyId, commentIdsByIssue, { minCreatedAtByIssue }),
       ]);
 
       const emptyMarkers: ReadonlySet<string> = new Set<string>();
@@ -9096,29 +9149,48 @@ export function issueRoutes(
       return namedByIssue;
     };
 
-    const [
-      documentPayloadsByIssue,
-      workProductsByIssue,
-      attachmentsByIssue,
-      rawInteractionsByIssue,
-      presenceByIssue,
-      channelPathsByChannelId,
-      { recentCommentsByIssue, inputFactsByIssue },
-      recentActivityByIssue,
-      recentRunsByIssue,
-    ] = await Promise.all([
-      documentsSvc.getIssueDocumentPayloads(companyId, readableIssues),
-      workProductsSvc.listForIssues(companyId, issueIds),
-      svc.listAttachmentsForIssues(companyId, issueIds),
-      interactionsSvc.listForIssues(companyId, readableIssues),
-      presencePromise,
-      resolveVisibleChannelPathsForIssues(req, companyId, readableIssues),
-      readBatchedCommentsAndFacts(),
-      readBatchedRecentActivity(),
-      activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
-        skipLivenessBackfill: true,
-        precomputedExecutionProjections,
-      }),
+    let documentPayloadsByIssue!: Awaited<ReturnType<typeof documentsSvc.getIssueDocumentPayloads>>;
+    let workProductsByIssue!: Awaited<ReturnType<typeof workProductsSvc.listForIssues>>;
+    let attachmentsByIssue!: Awaited<ReturnType<typeof svc.listAttachmentsForIssues>>;
+    let rawInteractionsByIssue!: Awaited<ReturnType<typeof interactionsSvc.listForIssues>>;
+    let channelPathsByChannelId!: Awaited<ReturnType<typeof resolveVisibleChannelPathsForIssues>>;
+    let recentCommentsByIssue!: Map<string, Awaited<ReturnType<typeof readRecentComments>>>;
+    let inputFactsByIssue!: Awaited<ReturnType<typeof activitySvc.inputFactsForIssues>>;
+    let recentActivityByIssue!: Awaited<ReturnType<typeof readBatchedRecentActivity>>;
+    let recentRunsByIssue!: Awaited<ReturnType<typeof activitySvc.runsForIssues>>;
+
+    await runTasksWithConcurrency(concurrency, [
+      readBatchedPresence,
+      async () => {
+        const commentsAndFacts = await readBatchedCommentsAndFacts();
+        recentCommentsByIssue = commentsAndFacts.recentCommentsByIssue;
+        inputFactsByIssue = commentsAndFacts.inputFactsByIssue;
+      },
+      async () => {
+        recentActivityByIssue = await readBatchedRecentActivity();
+      },
+      async () => {
+        recentRunsByIssue = await activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
+          skipLivenessBackfill: true,
+          precomputedExecutionProjections,
+          conversationIssueIds,
+        });
+      },
+      async () => {
+        documentPayloadsByIssue = await documentsSvc.getIssueDocumentPayloads(companyId, readableIssues);
+      },
+      async () => {
+        workProductsByIssue = await workProductsSvc.listForIssues(companyId, issueIds);
+      },
+      async () => {
+        attachmentsByIssue = await svc.listAttachmentsForIssues(companyId, issueIds);
+      },
+      async () => {
+        rawInteractionsByIssue = await interactionsSvc.listForIssues(companyId, readableIssues);
+      },
+      async () => {
+        channelPathsByChannelId = await resolveVisibleChannelPathsForIssues(req, companyId, readableIssues);
+      },
     ]);
     let googleInteractionIds: Set<string> | null = null;
     if (isCloudSupportSession(req.actor)) {
