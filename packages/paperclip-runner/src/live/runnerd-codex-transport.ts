@@ -5435,8 +5435,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_resume_reconciliation_expired");
       }
     }
+    const measureAttachStep = <T>(name: string, fn: () => Promise<T>): Promise<T> =>
+      this.options.measureOperation ? this.options.measureOperation(name, fn) : fn();
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
-    await this.#awaitWarmRunAttachmentReady();
+    await measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
     if (retainingSource && !core.semanticToolResultsSettled()) {
       throw new NativeRunnerSourceReconciliationRequiredError("semantic");
     }
@@ -5539,13 +5541,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // provider process. Pi must use the same absolute cold-admission budget
       // as startup/recovery even though its Runner authority remains warm.
       // Other providers retain the ordinary command bound.
-      await this.#waitCommand(
+      await measureAttachStep("runner.attach.command", () => this.#waitCommand(
         "run.attach",
         commandId,
         this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
           : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline),
         true,
-      );
+      ));
       const attached = core.getCommand(commandId);
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
@@ -5553,23 +5555,34 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
+      let previousReleasePromise: Promise<unknown> | null = null;
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
-        const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
-        const artifact = this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact
-          ?? approvedRunnerArtifact(this.options.runnerBinary ?? defaultCapabilityRunnerdBinary());
-        const statePoll = createPollBackoff({ maxDelayMs: 100 });
-        for (;;) {
-          this.#assertStartupOpen();
-          const physical = await this.options.readRunnerState();
-          const proof = inspectWarmRunTransition({ controlPlaneState: core.store.state, runnerState: physical,
-            expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
-          if (proof && recoveryIdentityMatches(proof.runnerIdentity, desired)) {
-            await previousRelease?.(); previousReleased = true; break;
+        await measureAttachStep("runner.attach.physical_proof", async () => {
+          const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
+          const artifact = this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact
+            ?? approvedRunnerArtifact(this.options.runnerBinary ?? defaultCapabilityRunnerdBinary());
+          const statePoll = createPollBackoff({ maxDelayMs: 25 });
+          for (;;) {
+            this.#assertStartupOpen();
+            const physical = await this.options.readRunnerState!();
+            const proof = inspectWarmRunTransition({ controlPlaneState: core.store.state, runnerState: physical,
+              expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+            if (proof && recoveryIdentityMatches(proof.runnerIdentity, desired)) {
+              // Runner has physically rotated to `desired` and is already listening
+              // on `desired`'s route. Close the superseded route in parallel with
+              // activating the new route instead of serially blocking activation.
+              if (previousRelease) {
+                previousReleasePromise = Promise.resolve().then(() => previousRelease());
+                void previousReleasePromise.catch(() => undefined);
+              }
+              previousReleased = true;
+              break;
+            }
+            if (Date.now() >= deadline || await this.#runnerHasExited()) throw new Error("native_runner_warm_transition_activation_pending");
+            await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
           }
-          if (Date.now() >= deadline || await this.#runnerHasExited()) throw new Error("native_runner_warm_transition_activation_pending");
-          await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
-        }
+        });
       }
       await registration?.activate?.();
       if (registration?.failure) {
@@ -5580,32 +5593,35 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         });
       }
       await this.#awaitRegistrationReady(registration?.ready);
-      const activationDeadline = Math.min(
-        Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
-      const activationPoll = createPollBackoff({ maxDelayMs: 25 });
-      while (
-        !recoveryIdentityMatches(core.store.state.identity, desired) ||
-        core.store.state.warmTransition !== undefined ||
-        core.activeRunnerConnectionCount() === 0
-      ) {
-        this.#assertStartupOpen();
-        if (
-          Date.now() >= activationDeadline ||
-          (await this.#runnerHasExited())
+      await measureAttachStep("runner.attach.activation_wait", async () => {
+        const activationDeadline = Math.min(
+          Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
+        const activationPoll = createPollBackoff({ maxDelayMs: 10 });
+        while (
+          !recoveryIdentityMatches(core.store.state.identity, desired) ||
+          core.store.state.warmTransition !== undefined ||
+          core.activeRunnerConnectionCount() === 0
         ) {
-          throw new Error("native_runner_warm_transition_activation_pending");
+          this.#assertStartupOpen();
+          if (
+            Date.now() >= activationDeadline ||
+            (await this.#runnerHasExited())
+          ) {
+            throw new Error("native_runner_warm_transition_activation_pending");
+          }
+          await waitPollDelay(activationPoll.nextDelayMs(activationDeadline - Date.now()));
         }
-        await waitPollDelay(activationPoll.nextDelayMs(activationDeadline - Date.now()));
-      }
-      this.#assertStartupOpen();
-      if (retainingSource) await core.flushCheckpoint();
+        this.#assertStartupOpen();
+        if (retainingSource) await core.flushCheckpoint();
+      });
       this.#eventIdentity = structuredClone(desired);
       this.#retainedSourceIdentity = null;
       this.#eventSourceSeq = 0;
       this.#deferredTurnStartEvents = [];
       this.#durableTurnId = desired.turnId;
       this.#wakePump();
-      if (!previousReleased) await previousRelease?.();
+      if (previousReleasePromise) await previousReleasePromise;
+      else if (!previousReleased) await previousRelease?.();
       previousReleased = true;
       this.#controlPlaneRelease = registration?.release ?? null;
       this.#controlPlaneCheckpoint = registration?.checkpoint ?? null;

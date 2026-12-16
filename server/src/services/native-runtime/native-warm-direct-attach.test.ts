@@ -186,10 +186,13 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(false);
   });
 
-  it("fails closed when assigned MCP token, workMode, pinnedMcpDigest, or skills change", () => {
+  it("allows per-run MCP token rotation via rebind while failing closed when gateway URL, workMode, pinnedMcpDigest, or skills change", () => {
     const profile = ALL_FIVE_HARNESSES[2]; // claude
     const fixture = makePluginFastPathFixture(profile);
 
+    // Every heartbeat_run mints a fresh PAPERCLIP_NATIVE_MCP_TOKEN. Token
+    // rotation must keep the catalog key stable so tryFastPathWarmAttach can
+    // validate and rebind the new run's token without re-discovering 100+ tools.
     const rotatedTokenKey = computeWarmAssignedMcpKey({
       companyId: "company-1",
       workMode: "standard",
@@ -199,8 +202,20 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       pinnedSkillKeys: ["paperclip", "github"],
       runnerEnvironment: { ...fixture.runnerEnvironment, PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v2" },
     });
-    expect(rotatedTokenKey).not.toBe(fixture.assignedMcpKey);
-    expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: rotatedTokenKey })).toBe(false);
+    expect(rotatedTokenKey).toBe(fixture.assignedMcpKey);
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: rotatedTokenKey })).toBe(true);
+
+    const changedGatewayUrlKey = computeWarmAssignedMcpKey({
+      companyId: "company-1",
+      workMode: "standard",
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      pinnedMcpDigest: "sha256:mcp-v1",
+      pinnedSkillKeys: ["paperclip", "github"],
+      runnerEnvironment: { ...fixture.runnerEnvironment, PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_other" },
+    });
+    expect(changedGatewayUrlKey).not.toBe(fixture.assignedMcpKey);
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: changedGatewayUrlKey })).toBe(false);
 
     const planningModeKey = computeWarmAssignedMcpKey({
       companyId: "company-1",
