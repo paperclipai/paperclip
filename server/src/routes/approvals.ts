@@ -377,11 +377,6 @@ export function approvalRoutes(
     return false;
   }
 
-  // An agent that requests board approval is escalating out of an issue it is already working on,
-  // and it cannot repair a missing link afterwards: POST /api/issues/:id/approvals turns away every
-  // agent without the ceo role or canCreateAgents. An unlinked agent approval therefore renders in
-  // no issue thread and stays invisible for good. Board and user actors keep the optional link --
-  // the CLI catalog-team install fallback requests one with no issue in scope.
   function assertBoardApprovalIsIssueLinked(req: Request, res: any, type: unknown, issueIds: string[]) {
     if (type !== "request_board_approval") return true;
     if (req.actor.type !== "agent") return true;
