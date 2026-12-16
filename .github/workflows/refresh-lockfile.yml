@@ -21,7 +21,7 @@ jobs:
     # other branch or workflow can mint a token that bypasses master rules.
     environment: lockfile-refresh
     permissions:
-      actions: read
+      actions: write
       contents: write
       pull-requests: write
     env:
@@ -34,6 +34,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -130,7 +132,7 @@ jobs:
           fi
 
       - name: Prepare lockfile commit
-        id: prepare-lockfile-commit
+        id: prepare
         # Only the upstream repository has the lockfile bot that can merge this PR.
         # In a fork this job only checks that the lockfiles resolve.
         if: github.repository == 'paperclipai/paperclip'
@@ -178,12 +180,14 @@ jobs:
 
       - name: Create or update pull request
         id: upsert-pr
-        if: github.repository == 'paperclipai/paperclip' && steps.prepare-lockfile-commit.outputs.head_sha != ''
+        if: github.repository == 'paperclipai/paperclip' && steps.prepare.outputs.head_sha != ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.bot-token.outputs.token }}
           REPO_OWNER: ${{ github.repository_owner }}
+          PREPARED_HEAD_SHA: ${{ steps.prepare.outputs.head_sha }}
         run: |
           BRANCH="chore/refresh-lockfile"
+          reused=false
 
           # Only reuse an open PR from this repository owner, not a fork with the same branch name.
           pr_url="$(
@@ -250,10 +254,26 @@ jobs:
             echo "Created new PR: $pr_url"
           else
             echo "PR already exists: $pr_url"
+            current_head="$(
+              gh pr view "$pr_url" --repo "$REPO_OWNER/$repository" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo ''
+            )"
+            if [ "$current_head" = "${PREPARED_HEAD_SHA}" ]; then
+              reused=true
+            fi
           fi
           git push --force origin "$BRANCH"
           echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
-          echo "head_sha=${{ steps.prepare-lockfile-commit.outputs.head_sha }}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${PREPARED_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "reused=$reused" >> "$GITHUB_OUTPUT"
+
+      - name: Retry eligible refresh policy
+        if: steps.release-age.outputs.eligible == 'true' && steps.upsert-pr.outputs.reused == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.upsert-pr.outputs.head_sha }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/${{ github.run_id }}/rerun" \
+            -f "head_sha=${HEAD_SHA}" > /dev/null
 
       # Resolution picks the newest matching version for any added or widened
       # dependency. The gate verifies every added version on npm and enforces
