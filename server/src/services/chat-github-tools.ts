@@ -450,20 +450,25 @@ export async function githubBotConnectionIdsForRun(
   companyId: string,
   agentId: string,
   runId: string,
+  knownIssueId?: string | null,
 ): Promise<Set<string>> {
-  const [run] = await db
-    .select({
-      issueId: boundRunIssueIdSql(),
-    })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, agentId),
-        eq(heartbeatRuns.id, runId),
-      ),
-    );
-  const issueId = run?.issueId;
+  const issueId =
+    knownIssueId !== undefined
+      ? knownIssueId
+      : (
+          await db
+            .select({
+              issueId: boundRunIssueIdSql(),
+            })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.agentId, agentId),
+                eq(heartbeatRuns.id, runId),
+              ),
+            )
+        )[0]?.issueId;
   if (typeof issueId !== "string") return new Set();
   const rows = await db
     .select({
