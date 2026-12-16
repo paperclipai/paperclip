@@ -16,6 +16,7 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetCommandEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
@@ -229,6 +230,7 @@ export async function testEnvironment(
       });
     }
     const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env }));
+    const commandEnv = adapterExecutionTargetCommandEnv(target, preparedRuntimeConfig.env, runtimeEnv);
 
     const cwdInvalid = checks.some((check) => check.code === "opencode_cwd_invalid");
     if (cwdInvalid) {
@@ -249,7 +251,7 @@ export async function testEnvironment(
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, commandEnv);
         checks.push({
           code: "opencode_command_resolvable",
           level: "info",
@@ -426,7 +428,7 @@ export async function testEnvironment(
           args,
           {
             cwd: runtimeCwd,
-            env: runtimeEnv,
+            env: commandEnv,
             timeoutSec: helloProbeTimeoutSec,
             graceSec: 5,
             stdin: "Respond with hello.",

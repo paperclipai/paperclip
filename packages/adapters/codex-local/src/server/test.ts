@@ -9,6 +9,7 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetCommandEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -355,6 +356,7 @@ export async function testEnvironment(
     if (typeof value === "string") env[key] = value;
   }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const commandEnv = adapterExecutionTargetCommandEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
@@ -365,7 +367,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, commandEnv);
     checks.push({
       code: "codex_command_resolvable",
       level: "info",

@@ -1,5 +1,5 @@
 import { currentControllerProcess } from "../controller-process-identity.js";
-import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
+import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
@@ -11743,6 +11743,9 @@ export async function executePaperclipNativeSession(input: {
     },
   ) => Promise<unknown>;
 }): Promise<AdapterExecutionResult> {
+  if (input.runnerExecutionTarget?.kind === "remote" && input.runnerEnvironment === undefined && input.execution.provider.kind !== "cursor_cloud") {
+    input = { ...input, runnerEnvironment: buildNativeProviderEnvironment({}) };
+  }
   const agentKeyId = input.runnerEnvironment?.PAPERCLIP_AGENT_KEY_ID;
   if (agentKeyId) {
     // Recovered pre-upgrade inputs also need the current public identity marker
@@ -20967,6 +20970,7 @@ async function createRunnerdBackendWithinSessionClaim(
         }
       : undefined;
 
+  const inheritControllerNetworkSettings = !(await hostProcessesRestricted());
   const remoteProcessLauncher =
     remoteTarget && remoteCommandRunner && remoteBinary && remoteStateDirectory
       ? createRemoteRunnerProcessLauncher({
@@ -21392,6 +21396,7 @@ async function createRunnerdBackendWithinSessionClaim(
           providerPackAuthorityDigest: expectedProviderPackManifest!.digest,
         } : {}),
         stateDirectory: root,
+        inheritControllerNetworkSettings,
         runnerBinary: controllerRunnerBinary,
         runnerArtifact: input.controllerPersistence?.runnerArtifact ?? providerPackAuthority?.runnerArtifact,
         recoverSemanticToolInput: call => {

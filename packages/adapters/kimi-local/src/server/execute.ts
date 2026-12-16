@@ -14,6 +14,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetCommandEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -314,18 +315,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
+  const commandEnv = adapterExecutionTargetCommandEnv(executionTarget, buildKimiHeadlessEnv(env), runtimeEnv);
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: ctx.runtimeCommandSpec?.installCommand,
     detectCommand: ctx.runtimeCommandSpec?.detectCommand,
     cwd,
-    env: runtimeEnv,
+    env: commandEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, commandEnv, {
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });

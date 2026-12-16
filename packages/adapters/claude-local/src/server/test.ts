@@ -12,6 +12,7 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetCommandEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -154,9 +155,10 @@ export async function testEnvironment(
       })),
     );
     const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+    const commandEnv = adapterExecutionTargetCommandEnv(target, env, runtimeEnv);
     let localRuntimeCommand: string | null = null;
     try {
-      await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+      await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, commandEnv);
       if (!targetIsRemote) {
         localRuntimeCommand = await resolveAdapterExecutionTargetCommandForLogs(
           command,

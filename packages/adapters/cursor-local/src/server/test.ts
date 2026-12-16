@@ -11,6 +11,7 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetCommandEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -165,8 +166,9 @@ export async function testEnvironment(
   command = finalSandboxCommand.command;
   env = finalSandboxCommand.env;
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const commandEnv = adapterExecutionTargetCommandEnv(target, env, runtimeEnv);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, commandEnv);
     checks.push({
       code: "cursor_command_resolvable",
       level: "info",

@@ -1,3 +1,4 @@
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { notifyStatusCardIssueChange } from "../services/status-card-notifications.js";
 import { removePluginWorkspace } from "../services/plugin-workspaces.js";
 import { assertSupportSessionMayMintCredentials, withoutGoogleOperationsForSupportSession } from "../services/cloud-support-session.js";
@@ -781,7 +782,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
             ], {
               cwd: baseWorkspaceCwd,
               env: {
-                ...process.env,
+                ...withoutServerEnvironmentMarker(process.env),
                 PAPERCLIP_SEED_EXPECTED_COMPANY_ID: existing.companyId,
                 PAPERCLIP_WORKSPACE_BASE_CWD: baseWorkspaceCwd,
                 PAPERCLIP_PROJECT_WORKSPACE_ID: existing.projectWorkspaceId ?? "",

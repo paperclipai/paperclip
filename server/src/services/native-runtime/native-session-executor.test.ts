@@ -1,3 +1,4 @@
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
@@ -206,6 +207,7 @@ type BackendFactoryOptions = {
 };
 
 type RunnerTransportOptions = {
+  inheritControllerNetworkSettings?: boolean;
   authorityRunId?: string;
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
   onCredentialsUpdated?: (event: PrpEvent) => Promise<void>;
@@ -3756,6 +3758,13 @@ describe("remote provider pack manifest", () => {
             ? { opencodeCommand: `/opt/paperclip-runner/provider-pack/${admitted.payload.artifacts.opencodeExecutable.path}`,
               opencodeCommandSha256: admitted.payload.artifacts.opencodeExecutable.sha256 }
             : { acpxSidecarSha256: (admitted.payload.artifacts as Record<string, { sha256: string }>).acpxSidecar.sha256 }) });
+        for (const restricted of [true, false]) {
+          const restore = setHostProcessRestriction(() => restricted);
+          await createRunnerdBackend({ ...recoveryInput, runnerExecutionTarget: settledTarget as never,
+            controllerPersistence: { bootId: "replacement-controller", runnerArtifact: artifact } }).finally(restore);
+          state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+          expect((state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions).inheritControllerNetworkSettings).toBe(!restricted);
+        }
         if (opencode) {
           // Staging failure after an upgrade: the run first launched OpenCode
           // from its admitted artifact root. The relaunched Runner replays that

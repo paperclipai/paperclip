@@ -1,3 +1,4 @@
+import { SERVER_ENVIRONMENT_MARKER_KEY } from "./remote-command-environment.js";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -5057,6 +5058,7 @@ export async function runChildProcess(
     for (const key of SERVICE_MANAGER_VARS) {
       delete rawMerged[key];
     }
+    delete rawMerged[SERVER_ENVIRONMENT_MARKER_KEY];
 
     const mergedEnv = ensurePathInEnv(rawMerged);
     if (opts.localProcessSandbox?.homeDir) {
