@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { issues, heartbeatRuns } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   canActorReadExecutionWorkspace,
   issuePrivacyMode,
@@ -10,6 +10,19 @@ import {
   type authorizationService,
 } from "./authorization.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { preparedStatement } from "./prepared-statements.js";
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+const heartbeatRunPrivacyExistingIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(and(eq(issues.companyId, sql.placeholder("companyId")), sql`${issues.id} = ANY(${sql.placeholder("ids")}::uuid[])`))
+    .prepare("heartbeat_run_privacy_existing_issues"),
+);
 
 type RunIssueBinding = {
   companyId: string;
@@ -115,20 +128,23 @@ export async function getHeartbeatRunReadDecisions(
         const readable = await retryIdempotentDatabaseOperation(() => db
           .select({ id: issues.id })
           .from(issues)
-          .where(and(eq(issues.companyId, verifiedCompanyId!), inArray(issues.id, chunk), readCondition)));
+          .where(and(eq(issues.companyId, verifiedCompanyId!), sql`${issues.id} = ANY(${sql.param(chunk)}::uuid[])`, readCondition)));
         for (const { id } of readable) allowedIds.add(id);
       }
       return bindings.map(run => run.scopeKind === "company" || Boolean(run.issueId && allowedIds.has(run.issueId)));
     }
+    const usePrepared = supportsPreparedStatements(db);
     const resources: Parameters<typeof decideReads>[1] = [];
     for (const [companyId, issueIds] of issuesByCompany) {
       const ids = [...issueIds];
       for (let offset = 0; offset < ids.length; offset += 500) {
         const chunk = ids.slice(offset, offset + 500);
-        const existing = await retryIdempotentDatabaseOperation(() => db
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk))));
+        const existing = await retryIdempotentDatabaseOperation(() => (usePrepared
+          ? heartbeatRunPrivacyExistingIssuesStatement(db).execute({ companyId, ids: chunk })
+          : db
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.companyId, companyId), inArray(issues.id, chunk)))));
         for (const { id: issueId } of existing) resources.push({
           type: "issue", companyId, issueId, projectId: null, parentIssueId: null,
           assigneeAgentId: null, assigneeUserId: null,

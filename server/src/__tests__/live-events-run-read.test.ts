@@ -297,6 +297,8 @@ describe("live-event run read boundaries", () => {
         .toEqual(Array.from({ length: 100 }, (_, index) => index + 1));
       expect(first.delivered.filter(message => message.type === "heartbeat.run.event")).toHaveLength(100);
       expect(first.queries.length).toBeLessThanOrEqual(40);
+      expect(first.queries.filter((query) => /from "heartbeat_runs"\s+left join "issues"/i.test(query)).length).toBe(0);
+      expect(first.queries.filter((query) => query.includes('from "projects" where "projects"."id"')).length).toBe(0);
       await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
       expect((await burst(20)).delivered).toEqual([]);
     } finally {
