@@ -60,6 +60,7 @@ const FIXED = [
   "server/src/services/native-runtime/native-workspace-owner-stop-proof.ts",
   "server/src/services/native-runtime/off-loop-file-work.ts",
   "server/src/services/native-runtime/remote-runner-recovery-diagnostics.ts",
+  "server/src/services/native-runtime/run-paperclip-script.ts",
   "server/src/services/nested-clone-migration.ts",
   "server/src/services/nested-repository-worktrees.ts",
   "server/src/services/persisted-workspace-source.ts",

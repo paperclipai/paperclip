@@ -166,3 +166,34 @@ it.each(["merged", "closed"])("refreshes GitHub after a run finishes with unchan
   await waitFor(() => expect(pullRequestNeedsReview(observed.data![0])).toBe(false));
   expect(observed.data?.[0].metadata?.state).toBe(state);
 });
+
+it("uses a primitive id:updatedAt provider query key and skips provider refresh on manual refetch when disabled", async () => {
+  const pr = product("pr-stable");
+  saved = [pr];
+  providerRefreshEnabled = false;
+  await render();
+  await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["pr-stable"]));
+  expect(requests).toHaveLength(0);
+
+  await act(async () => { await observed.refetch(); });
+  expect(requests).toHaveLength(0);
+
+  providerRefreshEnabled = true;
+  await render();
+  await waitFor(() => expect(requests).toHaveLength(1));
+  const activeProviderQueries = client.getQueryCache().findAll({
+    queryKey: queryKeys.issues.workProductPullRequestRefresh(issueId),
+    type: "active",
+  });
+  expect(activeProviderQueries).toHaveLength(1);
+  expect(activeProviderQueries[0].queryKey).toEqual([
+    ...queryKeys.issues.workProductPullRequestRefresh(issueId),
+    ["pr-stable:2026-10-06T12:00:00.000Z"],
+  ]);
+
+  // A stored refetch with cloned PR objects carrying the same id + updatedAt keeps the same key and does not restart GitHub.
+  saved = [{ ...pr, metadata: { localOnly: true } }];
+  await liveUpdate();
+  await waitFor(() => expect(observed.data?.[0].metadata?.localOnly).toBe(true));
+  expect(requests).toHaveLength(1);
+});

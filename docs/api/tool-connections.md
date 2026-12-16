@@ -166,11 +166,13 @@ Errors: `404` when the connection does not exist or is not accessible, and `422`
 ```
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}
 GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=summary
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=connections
 ```
 
-The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId`.
+The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId` (or the compact connection-only projection when `view=connections`).
 
-`view` is optional (`full` or `summary`, default `full`):
+`view` is optional (`full`, `summary`, or `connections`, default `full`):
 
 - `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
-- `summary` (`?view=summary`): returns scalar `ToolCatalogEntry` metadata (`id`, `companyId`, `applicationId`, `connectionId`, `entryKind`, `name`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`, `status`, `addedAt`, `version`, `versionHash`, `schemaHash`, review/quarantine fields, and timestamps) with lightweight defaults (`description: null`, `inputSchema: {}`, `outputSchema: null`, `annotations: {}`, `icons: null`) so UI callers avoid transferring large tool schemas.
+- `summary` (`?view=summary`): returns compact `ToolCatalogSummaryEntry` rows (`id`, `connectionId`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`) and stripped profile `entries`/`bindings` so Permissions UI callers avoid transferring large tool schemas.
+- `connections` (`?view=connections`): skips per-tool catalog hydration and returns only four fields — `agentId`, `profileIds` (effective active profile IDs), `allowedConnectionIds` (sorted distinct connection IDs with at least one allowed active tool under the effective profile rules and install boundaries), and `installedConnections` — for surfaces such as Agent Identity widgets that do not render individual tools.

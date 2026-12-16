@@ -2,7 +2,9 @@ import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import type { ToolCatalogEntry, ToolProfileEffectiveSummary } from "@paperclipai/shared";
 import {
+  profileEffectiveConnectionsCatalogColumns,
   profileEffectiveSummaryCatalogColumns,
+  projectEffectiveToolProfileConnections,
   projectEffectiveToolProfileSummary,
   toSummaryCatalogEntry,
 } from "./projection.js";
@@ -209,5 +211,96 @@ describe("tool profile effective summary projection", () => {
     // Top-level entries retains connection-level include entries for AgentToolsTab
     expect(projected.entries).toEqual([connectionIncludeEntry]);
     expect(projected.allowedToolNames).toHaveLength(1200);
+  });
+
+  it("projects connections view with >95% JSON payload reduction over summary on 1,500 tools", () => {
+    const companyId = "00000000-0000-4000-8000-000000000001";
+    const agentId = "00000000-0000-4000-8000-000000000002";
+    const applicationId = "00000000-0000-4000-8000-000000000003";
+    const connectionIds = [
+      "00000000-0000-4000-8000-000000000010",
+      "00000000-0000-4000-8000-000000000011",
+      "00000000-0000-4000-8000-000000000012",
+    ];
+    const profileId = "00000000-0000-4000-8000-000000000005";
+    const now = new Date("2026-01-15T00:00:00.000Z");
+
+    expect(Object.keys(profileEffectiveConnectionsCatalogColumns).sort()).toEqual([
+      "applicationId",
+      "connectionId",
+      "id",
+      "riskLevel",
+      "toolName",
+    ]);
+
+    const fullTools = Array.from({ length: 1500 }, (_, i) =>
+      makeFullCatalogEntry(i, companyId, applicationId, connectionIds[i % connectionIds.length]!),
+    );
+    const summaryTools = fullTools.map((tool) =>
+      toSummaryCatalogEntry({
+        id: tool.id,
+        connectionId: tool.connectionId,
+        toolName: tool.toolName,
+        title: tool.title,
+        riskLevel: tool.riskLevel,
+        isReadOnly: tool.isReadOnly,
+        isWrite: tool.isWrite,
+        isDestructive: tool.isDestructive,
+      }),
+    );
+    const summaryView = projectEffectiveToolProfileSummary({
+      agentId,
+      profiles: [
+        {
+          id: profileId,
+          companyId,
+          profileKey: "default",
+          name: "Default",
+          description: null,
+          status: "active",
+          defaultAction: "allow",
+          newToolsReviewedAt: null,
+          metadata: null,
+          createdAt: now,
+          updatedAt: now,
+          newToolsPendingCount: 0,
+          entries: [],
+          bindings: [],
+          summary: {
+            accessMode: "all_except",
+            allowedToolCount: fullTools.length,
+            allowedApplicationCount: 1,
+            excludedToolCount: 0,
+            totalToolCount: fullTools.length,
+            assignmentCount: 1,
+            appliesToAgentCount: 4,
+            isCompanyDefault: true,
+          },
+        },
+      ],
+      entries: [],
+      bindings: [],
+      allowedTools: summaryTools,
+      allowedToolNames: fullTools.map((tool) => tool.toolName),
+      installedConnections: [],
+    });
+
+    const connectionsView = projectEffectiveToolProfileConnections({
+      agentId,
+      profileIds: [profileId],
+      allowedCatalogIds: new Set(fullTools.map((tool) => tool.id)),
+      eligibleCatalog: fullTools.map((tool) => ({ id: tool.id, connectionId: tool.connectionId })),
+      installedConnections: [],
+    });
+
+    const summaryJson = JSON.stringify(summaryView);
+    const connectionsJson = JSON.stringify(connectionsView);
+    expect(connectionsJson.length).toBeLessThan(summaryJson.length * 0.05);
+    expect(connectionsView).toEqual({
+      agentId,
+      profileIds: [profileId],
+      allowedConnectionIds: [...connectionIds].sort((a, b) => a.localeCompare(b)),
+      installedConnections: [],
+    });
   });
 });

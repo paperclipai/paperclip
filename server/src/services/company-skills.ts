@@ -544,6 +544,41 @@ const bundledSkillTemplatesInFlight = new Map<string, Promise<ImportedSkill[]>>(
 const bundledSkillReleaseSnapshotsCache = new Map<string, BundledSkillReleaseSnapshot[]>();
 const bundledSkillReleaseSnapshotsInFlight = new Map<string, Promise<BundledSkillReleaseSnapshot[]>>();
 
+const paperclipCoreSkillIdCache = (() => {
+  const idByDb = new WeakMap<object, Map<string, string>>();
+  return {
+    get(database: object, companyId: string): string | null {
+      const byCompany = idByDb.get(database);
+      const skillId = byCompany?.get(companyId) ?? null;
+      if (skillId && byCompany) {
+        byCompany.delete(companyId);
+        byCompany.set(companyId, skillId);
+      }
+      return skillId;
+    },
+    set(database: object, companyId: string, skillId: string | null): void {
+      if (!skillId) {
+        idByDb.get(database)?.delete(companyId);
+        return;
+      }
+      let byCompany = idByDb.get(database);
+      if (!byCompany) {
+        byCompany = new Map();
+        idByDb.set(database, byCompany);
+      }
+      byCompany.delete(companyId);
+      byCompany.set(companyId, skillId);
+      while (byCompany.size > MAX_FRESH_SKILL_INVENTORY_COMPANIES) {
+        const oldest = byCompany.keys().next().value;
+        if (oldest !== undefined) byCompany.delete(oldest);
+      }
+    },
+    invalidate(database: object, companyId: string): void {
+      idByDb.get(database)?.delete(companyId);
+    },
+  };
+})();
+
 function isSkillInventoryFresh(database: object, companyId: string, now = Date.now()): boolean {
   return localSourceReconcileFreshness.isFresh(database, companyId, now);
 }
@@ -554,6 +589,7 @@ function markSkillInventoryFresh(database: object, companyId: string, now = Date
 
 export function invalidateCompanySkillInventoryFreshness(database: object, companyId: string): void {
   localSourceReconcileFreshness.invalidate(database, companyId);
+  paperclipCoreSkillIdCache.invalidate(database, companyId);
   invalidateSkillRequestCache(database, companyId);
 }
 
@@ -3158,9 +3194,9 @@ function toCompanySkillListItem(skill: CompanySkillListRow, attachedAgentCount: 
 async function listLastEditorsBySkillId(
   db: Db,
   companyId: string,
-  skillIds: string[],
+  skillIds?: string[],
 ): Promise<Map<string, CompanySkillLastEditor | null>> {
-  if (skillIds.length === 0) return new Map();
+  if (skillIds && skillIds.length === 0) return new Map();
   const rows = await db
     .selectDistinctOn([companySkillVersions.companySkillId], {
       companySkillId: companySkillVersions.companySkillId,
@@ -3181,7 +3217,7 @@ async function listLastEditorsBySkillId(
     )
     .where(and(
       eq(companySkillVersions.companyId, companyId),
-      inArray(companySkillVersions.companySkillId, skillIds),
+      skillIds ? inArray(companySkillVersions.companySkillId, skillIds) : undefined,
     ))
     .orderBy(
       companySkillVersions.companySkillId,
@@ -3769,7 +3805,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
 
     const refreshPromise = (async () => {
-      const [companyExists, inventoryRows, folderViews, templates, releaseSnapshots] = await Promise.all([
+      const cachedPaperclipSkillId = paperclipCoreSkillIdCache.get(db, companyId);
+      const cachedReleaseSnapshots = bundledSkillReleaseSnapshotsCache.get(process.cwd()) ?? null;
+      const runSpeculativeReleaseVerify = Boolean(
+        cachedPaperclipSkillId && cachedReleaseSnapshots && cachedReleaseSnapshots.length > 0,
+      );
+      const [companyExists, inventoryRows, folderViews, templates, releaseSnapshots, speculativeReleaseResult] = await Promise.all([
         db
           .select({ id: companies.id })
           .from(companies)
@@ -3790,6 +3831,21 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         folderSvc.listViews(companyId, "skill"),
         readBundledSkillTemplates(),
         readBundledSkillReleaseSnapshots(),
+        runSpeculativeReleaseVerify
+          ? verifyExistingBundledSkillReleases({
+              db,
+              companyId,
+              skillId: cachedPaperclipSkillId!,
+              releases: cachedReleaseSnapshots!.map((release) => ({
+                releaseId: release.id,
+                expectedInventoryHash: release.registryHash,
+                validateInventory: (existing) => assertBundledSkillReleaseInventory(release.id, release.registryHash, existing),
+              })),
+            }).then(
+              (verifiedReleaseIds) => ({ ok: true as const, verifiedReleaseIds }),
+              (error) => ({ ok: false as const, error }),
+            )
+          : Promise.resolve(null),
       ]);
       if (!companyExists) {
         throw notFound("Company not found");
@@ -3799,8 +3855,24 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       );
       const bundledResult = await measureRunPhase("skills.inventory.bundled", () =>
         ensureBundledSkills(companyId, { templates, existingKeysWithVersion }));
-      await measureRunPhase("skills.inventory.releases", () =>
-        ensureBundledSkillReleases(companyId, bundledResult.paperclipSkillId, releaseSnapshots));
+      paperclipCoreSkillIdCache.set(db, companyId, bundledResult.paperclipSkillId);
+      await measureRunPhase("skills.inventory.releases", async () => {
+        if (
+          !bundledResult.mutated
+          && bundledResult.paperclipSkillId
+          && bundledResult.paperclipSkillId === cachedPaperclipSkillId
+          && cachedReleaseSnapshots === releaseSnapshots
+          && speculativeReleaseResult
+        ) {
+          if (!speculativeReleaseResult.ok) {
+            throw speculativeReleaseResult.error;
+          }
+          if (speculativeReleaseResult.verifiedReleaseIds.size === releaseSnapshots.length) {
+            return;
+          }
+        }
+        await ensureBundledSkillReleases(companyId, bundledResult.paperclipSkillId, releaseSnapshots);
+      });
       await measureRunPhase("skills.inventory.folders", async () => {
         const folderCheck = bundledFolderAssignments(inventoryRows);
         if (bundledResult.mutated || folderSvc.bundledCategoriesNeedReconciliation(folderViews, folderCheck.usedFolderIds, folderCheck.assignments)) {
@@ -3863,7 +3935,29 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await measureRunPhase("skills.inventory.wait", () => existingRefresh);
       refreshDurationMs += performance.now() - waitStart;
     }
-    const [allSkillRows, initialFolderViews, agentRows, visibleSourceIds, templates, releaseSnapshots] = await Promise.all([
+    const wantLastEditor = Boolean(query.include?.includes("lastEditor"));
+    const hasNarrowingFilter = Boolean(
+      query.q?.trim()
+      || query.folderId
+      || query.scope
+      || (query.categories?.length ?? 0) > 0,
+    );
+    const cachedPaperclipSkillId = paperclipCoreSkillIdCache.get(db, companyId);
+    const cachedReleaseSnapshots = bundledSkillReleaseSnapshotsCache.get(process.cwd()) ?? null;
+    const runSpeculativeReleaseVerify = Boolean(
+      cachedPaperclipSkillId && cachedReleaseSnapshots && cachedReleaseSnapshots.length > 0,
+    );
+    const runSpeculativeLastEditors = wantLastEditor && !hasNarrowingFilter;
+    const [
+      allSkillRows,
+      initialFolderViews,
+      agentRows,
+      visibleSourceIds,
+      templates,
+      releaseSnapshots,
+      speculativeReleaseResult,
+      speculativeLastEditors,
+    ] = await Promise.all([
       db
         .select(selectCompanySkillListColumns())
         .from(companySkills)
@@ -3879,6 +3973,24 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       visibility().visibleSourceIds(companyId),
       readBundledSkillTemplates(),
       readBundledSkillReleaseSnapshots(),
+      runSpeculativeReleaseVerify
+        ? verifyExistingBundledSkillReleases({
+            db,
+            companyId,
+            skillId: cachedPaperclipSkillId!,
+            releases: cachedReleaseSnapshots!.map((release) => ({
+              releaseId: release.id,
+              expectedInventoryHash: release.registryHash,
+              validateInventory: (existing) => assertBundledSkillReleaseInventory(release.id, release.registryHash, existing),
+            })),
+          }).then(
+            (verifiedReleaseIds) => ({ ok: true as const, verifiedReleaseIds }),
+            (error) => ({ ok: false as const, error }),
+          )
+        : Promise.resolve(null),
+      runSpeculativeLastEditors
+        ? listLastEditorsBySkillId(db, companyId)
+        : Promise.resolve(null),
     ]);
 
     const inventorySummary = allSkillRows.map((row) => ({
@@ -3903,6 +4015,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     let effectiveSkillRows = allSkillRows;
     let folderViews = initialFolderViews;
     let releasesVerified = false;
+    let localMutated = false;
     let preloadedLastEditors: Map<string, CompanySkillLastEditor | null> | null = null;
 
     if (needsStructuralRepair) {
@@ -3921,7 +4034,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     } else if (needsLocalSourceReconcile) {
       const reconcileStart = performance.now();
       const preloadedCounts = countAttachedAgentsBySkillKey(allSkillRows, agentRows);
-      const localMutated = await reconcileLocalPathSkillSources(companyId, undefined, {
+      localMutated = await reconcileLocalPathSkillSources(companyId, undefined, {
         localRows: allSkillRows.filter((row) => row.sourceType === "local_path"),
         usedSkillKeys: new Set(preloadedCounts.keys()),
       });
@@ -3987,22 +4100,42 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       return left.name.localeCompare(right.name) || left.key.localeCompare(right.key);
     });
 
-    const wantLastEditor = Boolean(query.include?.includes("lastEditor"));
-    const paperclipSkillId = existingKeysWithVersion.get("paperclipai/paperclip/paperclip")?.id ?? null;
+    const paperclipSkillId = effectiveSkillRows.find((row) => row.key === "paperclipai/paperclip/paperclip")?.id ?? null;
+    paperclipCoreSkillIdCache.set(db, companyId, paperclipSkillId);
     if (!releasesVerified && paperclipSkillId && releaseSnapshots.length > 0) {
-      const [verifiedReleaseIds, lastEditors] = await Promise.all([
-        verifyExistingBundledSkillReleases({
-          db,
-          companyId,
-          skillId: paperclipSkillId,
-          releases: releaseSnapshots.map((release) => ({
-            releaseId: release.id,
-            expectedInventoryHash: release.registryHash,
-            validateInventory: (existing) => assertBundledSkillReleaseInventory(release.id, release.registryHash, existing),
-          })),
-        }),
-        wantLastEditor ? listLastEditorsBySkillId(db, companyId, items.map((item) => item.id)) : Promise.resolve(null),
-      ]);
+      let verifiedReleaseIds: Set<string>;
+      let lastEditors = !needsStructuralRepair && !localMutated ? speculativeLastEditors : null;
+      if (
+        speculativeReleaseResult
+        && cachedPaperclipSkillId === paperclipSkillId
+        && cachedReleaseSnapshots === releaseSnapshots
+      ) {
+        if (!speculativeReleaseResult.ok) {
+          throw speculativeReleaseResult.error;
+        }
+        verifiedReleaseIds = speculativeReleaseResult.verifiedReleaseIds;
+        if (wantLastEditor && !lastEditors) {
+          lastEditors = await listLastEditorsBySkillId(db, companyId, items.map((item) => item.id));
+        }
+      } else {
+        const [verified, loadedLastEditors] = await Promise.all([
+          verifyExistingBundledSkillReleases({
+            db,
+            companyId,
+            skillId: paperclipSkillId,
+            releases: releaseSnapshots.map((release) => ({
+              releaseId: release.id,
+              expectedInventoryHash: release.registryHash,
+              validateInventory: (existing) => assertBundledSkillReleaseInventory(release.id, release.registryHash, existing),
+            })),
+          }),
+          wantLastEditor && !lastEditors
+            ? listLastEditorsBySkillId(db, companyId, items.map((item) => item.id))
+            : Promise.resolve(lastEditors),
+        ]);
+        verifiedReleaseIds = verified;
+        lastEditors = loadedLastEditors;
+      }
       if (verifiedReleaseIds.size < releaseSnapshots.length) {
         const releaseRepairStart = performance.now();
         await ensureBundledSkillReleases(companyId, paperclipSkillId, releaseSnapshots);
@@ -4011,6 +4144,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       } else {
         preloadedLastEditors = lastEditors;
       }
+    } else if (wantLastEditor && !needsStructuralRepair && !localMutated && speculativeLastEditors) {
+      preloadedLastEditors = speculativeLastEditors;
     }
 
     if (!inventoryFresh) {
