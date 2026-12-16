@@ -145,32 +145,98 @@ describe("useTakeoverScrollScrub", () => {
     const { thread, scroller, takeover, body } = mountWithGeometry();
     expect(thread?.dataset.takeoverScrollScrub).toBe("true");
 
-    // Scroll up 120px (50% of 240px desktop scrub range)
+    // Scroll up 120px (50% of 240px desktop scrub range) -> visible controls stay interactive
     act(() => {
       scroller!.scrollTop = 1080;
       scroller!.dispatchEvent(new Event("scroll"));
     });
     expect(body.style.maxHeight).toBe("170px");
     expect(Number.parseFloat(body.style.opacity)).toBeCloseTo(0.3, 1);
+    expect(body.style.pointerEvents).toBe("auto");
+    expect(body.inert).toBe(false);
     expect(takeover.dataset.scrubbedCompact).toBe("false");
 
-    // Scroll up past 85% (240px) -> compact header bar
+    // Scroll up past 85% (240px) -> compact header bar and hidden body becomes inert
     act(() => {
       scroller!.scrollTop = 960;
       scroller!.dispatchEvent(new Event("scroll"));
     });
     expect(body.style.maxHeight).toBe("0px");
     expect(body.style.opacity).toBe("0");
+    expect(body.style.pointerEvents).toBe("none");
+    expect(body.inert).toBe(true);
     expect(takeover.dataset.scrubbedCompact).toBe("true");
 
-    // Scroll back down to bottom -> clears inline styles so natural height is restored
+    // Scroll back down to bottom -> clears inline styles and restores interactivity
     act(() => {
       scroller!.scrollTop = 1200;
       scroller!.dispatchEvent(new Event("scroll"));
     });
     expect(body.style.maxHeight).toBe("");
     expect(body.style.opacity).toBe("");
+    expect(body.inert).toBe(false);
     expect(takeover.dataset.scrubbedCompact).toBe("false");
+  });
+
+  it("lets tall scrollable desktop takeover cards scroll internally before forwarding wheel to the thread", () => {
+    const { scroller, takeover } = mountWithGeometry();
+    takeover.style.overflowY = "auto";
+    mockGeometry(takeover, { clientHeight: 300, scrollHeight: 520, height: 300 });
+    takeover.scrollTop = 0;
+
+    // Wheeling down when the card itself has remaining scroll should NOT be intercepted
+    const wheelDown = new WheelEvent("wheel", { deltaY: 60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      takeover.dispatchEvent(wheelDown);
+    });
+    expect(wheelDown.defaultPrevented).toBe(false);
+    expect(scroller!.scrollTop).toBe(1200);
+
+    // Wheeling up when the card is already at scrollTop=0 forwards to the thread scroller
+    const wheelUp = new WheelEvent("wheel", { deltaY: -60, deltaMode: 0, bubbles: true, cancelable: true });
+    act(() => {
+      takeover.dispatchEvent(wheelUp);
+    });
+    expect(wheelUp.defaultPrevented).toBe(true);
+    expect(scroller!.scrollTop).toBe(1140);
+  });
+
+  it("preserves scrubbed compact state when a new takeover mounts while already scrolled up", () => {
+    function SwitchTakeoverHarness() {
+      const [key, setKey] = useState("takeover-a");
+      return (
+        <>
+          <button type="button" data-testid="switch-takeover" onClick={() => setKey("takeover-b")}>
+            Switch
+          </button>
+          <ScrubHarness takeoverKey={key} />
+        </>
+      );
+    }
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(<SwitchTakeoverHarness />);
+    });
+    const scroller = container.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]')!;
+    const takeover = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover"]')!;
+    const body = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-takeover-body"]')!;
+    mockGeometry(scroller, { clientHeight: 600, scrollHeight: 1800, height: 600 });
+    mockGeometry(body, { clientHeight: 340, scrollHeight: 340, height: 340 });
+
+    // Scroll far up away from the bottom
+    act(() => {
+      scroller.scrollTop = 800;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    expect(takeover.dataset.scrubbedCompact).toBe("true");
+
+    // Switch to a new takeover while still scrolled up -> immediately scrubs compact without another scroll
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="switch-takeover"]')!.click();
+    });
+    expect(takeover.dataset.scrubbedCompact).toBe("true");
+    expect(body.inert).toBe(true);
   });
 
   it("uses a tighter 180px scrub range on mobile and forwards touch drag from the card to the scroller", () => {

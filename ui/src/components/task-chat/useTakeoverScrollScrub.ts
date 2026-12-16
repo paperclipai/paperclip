@@ -10,8 +10,56 @@ const UNPIN_DISTANCE_PX = 44;
 const BOTTOM_RESET_PX = 12;
 const TOUCH_DRAG_SLOP_PX = 4;
 
+interface ScrubSpacingTokens {
+  padYExpanded: number;
+  padXExpanded: number;
+  padYCompact: number;
+  padXCompact: number;
+  headerMbExpanded: number;
+}
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+function lerp(start: number, end: number, t: number): number {
+  return start + (end - start) * t;
+}
+
+function resolveCssLengthPx(element: HTMLElement, tokenName: string, fallbackPx: number): number {
+  const probe = document.createElement("div");
+  probe.style.position = "absolute";
+  probe.style.visibility = "hidden";
+  probe.style.pointerEvents = "none";
+  probe.style.height = `var(${tokenName})`;
+  element.appendChild(probe);
+  const px = Number.parseFloat(window.getComputedStyle(probe).height);
+  probe.remove();
+  return Number.isFinite(px) && px > 0 ? px : fallbackPx;
+}
+
+function readScrubSpacingTokens(takeoverEl: HTMLElement, headerEl: HTMLElement | null): ScrubSpacingTokens {
+  const cardStyle = window.getComputedStyle(takeoverEl);
+  const headerStyle = headerEl ? window.getComputedStyle(headerEl) : null;
+  const computedPadY = Number.parseFloat(cardStyle.paddingTop) || 0;
+  const computedPadX = Number.parseFloat(cardStyle.paddingLeft) || 0;
+  const computedHeaderMb = headerStyle && headerStyle.position !== "absolute"
+    ? Number.parseFloat(headerStyle.marginBottom) || 0
+    : 0;
+
+  const padYExpanded = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-expanded", computedPadY);
+  const padXExpanded = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-expanded", computedPadX);
+  const padYCompact = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-y-compact", Math.round(padYExpanded * 0.55));
+  const padXCompact = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-x-compact", Math.round(padXExpanded * 0.78));
+  const headerMbExpanded = resolveCssLengthPx(takeoverEl, "--tc-takeover-header-mb-expanded", computedHeaderMb);
+
+  return {
+    padYExpanded,
+    padXExpanded,
+    padYCompact,
+    padXCompact,
+    headerMbExpanded,
+  };
 }
 
 function wheelDeltaPx(event: WheelEvent, scroller: HTMLElement): number {
@@ -23,13 +71,19 @@ function wheelDeltaPx(event: WheelEvent, scroller: HTMLElement): number {
   return event.deltaY * unit;
 }
 
-function findAbsorbingInnerScroller(
+/**
+ * Finds the nearest scrollable element from `start` up through and including
+ * `boundary` that can still scroll in `deltaY`'s direction. Including
+ * `boundary` ensures tall desktop takeover cards (`overflow-y-auto` on the
+ * takeover section itself) scroll internally before forwarding to the thread.
+ */
+function findAbsorbingScroller(
   start: EventTarget | null,
   boundary: HTMLElement,
   deltaY: number,
 ): HTMLElement | null {
   let node = start instanceof HTMLElement ? start : null;
-  while (node && node !== boundary) {
+  while (node) {
     const style = window.getComputedStyle(node);
     const canScrollY =
       (style.overflowY === "auto" || style.overflowY === "scroll") &&
@@ -41,6 +95,7 @@ function findAbsorbingInnerScroller(
         return node;
       }
     }
+    if (node === boundary) break;
     node = node.parentElement;
   }
   return null;
@@ -62,7 +117,7 @@ export interface UseTakeoverScrollScrubResult {
   scrubbedCompact: boolean;
   /** Expands a scrubbed-compact card in place without jumping the thread scroll position. */
   expandFromScrub: () => void;
-  /** Scrolls the thread up by one scrub range to tuck the card, or collapses manually if no scroller exists. */
+  /** Scrolls the thread up by one scrub range to tuck the card, or returns false if no scroller exists. */
   collapseOrScrubAway: () => boolean;
 }
 
@@ -94,6 +149,7 @@ export function useTakeoverScrollScrub({
   const naturalBodyHeightRef = useRef(0);
   const restingDockHeightRef = useRef(0);
   const progressRef = useRef(0);
+  const spacingTokensRef = useRef<ScrubSpacingTokens | null>(null);
   const scrollerRef = useRef<HTMLElement | null>(null);
   const threadRef = useRef<HTMLElement | null>(null);
   const dockRef = useRef<HTMLElement | null>(null);
@@ -116,6 +172,7 @@ export function useTakeoverScrollScrub({
       bodyEl.style.opacity = "";
       bodyEl.style.pointerEvents = "";
       bodyEl.style.overflow = "";
+      bodyEl.inert = false;
     }
   }, [takeoverRef, headerRef, bodyRef]);
 
@@ -161,9 +218,11 @@ export function useTakeoverScrollScrub({
         takeoverEl.style.padding = "";
         if (headerEl) headerEl.style.marginBottom = "";
       } else {
-        const padY = Math.round(18 - p * 8);
-        const padX = Math.round(18 - p * 4);
-        const headerMb = Math.round(12 * (1 - p));
+        const tokens = spacingTokensRef.current ?? readScrubSpacingTokens(takeoverEl, headerEl);
+        spacingTokensRef.current = tokens;
+        const padY = Math.round(lerp(tokens.padYExpanded, tokens.padYCompact, p));
+        const padX = Math.round(lerp(tokens.padXExpanded, tokens.padXCompact, p));
+        const headerMb = Math.round(lerp(tokens.headerMbExpanded, 0, p));
         takeoverEl.style.padding = `${padY}px ${padX}px`;
         if (headerEl && window.getComputedStyle(headerEl).position !== "absolute") {
           headerEl.style.marginBottom = `${headerMb}px`;
@@ -172,7 +231,10 @@ export function useTakeoverScrollScrub({
       bodyEl.style.maxHeight = `${bodyMax}px`;
       bodyEl.style.opacity = `${bodyOpacity}`;
       bodyEl.style.overflow = "hidden";
-      bodyEl.style.pointerEvents = p > 0.35 ? "none" : "auto";
+      // Keep visible controls interactive until the card reaches compact mode,
+      // then make the hidden body inert so keyboard focus cannot enter it.
+      bodyEl.style.pointerEvents = nextCompact ? "none" : "auto";
+      bodyEl.inert = nextCompact;
 
       if (nextCompact !== scrubbedCompactRef.current) {
         scrubbedCompactRef.current = nextCompact;
@@ -182,17 +244,6 @@ export function useTakeoverScrollScrub({
     },
     [takeoverRef, headerRef, bodyRef, clearInlineScrubStyles, updateLiveDockHeight],
   );
-
-  // Reset per-takeover measurements when a new takeover mounts
-  useEffect(() => {
-    pinnedExpandedRef.current = false;
-    scrubbedCompactRef.current = false;
-    naturalBodyHeightRef.current = 0;
-    restingDockHeightRef.current = 0;
-    progressRef.current = 0;
-    setScrubbedCompact(false);
-    clearInlineScrubStyles();
-  }, [takeoverKey, clearInlineScrubStyles]);
 
   // Clear inline scrub styles if the user manually collapses or takeover hides
   useEffect(() => {
@@ -207,6 +258,17 @@ export function useTakeoverScrollScrub({
 
   // Activate overlay dock mode on the enclosing thread and wire scroll/wheel/touch listeners
   useLayoutEffect(() => {
+    // Reset per-takeover state BEFORE measuring and syncing scroll position so a new
+    // takeover mounting while scrolled up immediately starts at its scrubbed size.
+    pinnedExpandedRef.current = false;
+    scrubbedCompactRef.current = false;
+    naturalBodyHeightRef.current = 0;
+    restingDockHeightRef.current = 0;
+    progressRef.current = 0;
+    spacingTokensRef.current = null;
+    setScrubbedCompact(false);
+    clearInlineScrubStyles();
+
     if (!active) return;
     const takeoverEl = takeoverRef.current;
     if (!takeoverEl) return;
@@ -219,6 +281,7 @@ export function useTakeoverScrollScrub({
     threadRef.current = thread;
     dockRef.current = dock;
     scrollerRef.current = scroller;
+    spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
 
     const measureResting = () => {
       if (optsRef.current.manualCollapsed || progressRef.current > 0.01) return;
@@ -290,13 +353,13 @@ export function useTakeoverScrollScrub({
       if (event.ctrlKey || event.defaultPrevented) return;
       const deltaPx = wheelDeltaPx(event, scroller);
       if (deltaPx === 0) return;
-      if (findAbsorbingInnerScroller(event.target, takeoverEl, deltaPx)) return;
+      if (findAbsorbingScroller(event.target, takeoverEl, deltaPx)) return;
       event.preventDefault();
       scroller.scrollTop += deltaPx;
     };
 
     // Touch drag passthrough for mobile: dragging down on the takeover card
-    // when its body is at scrollTop === 0 scrolls the thread up and scrubs the card.
+    // when neither it nor its body can scroll further scrolls the thread up and scrubs the card.
     let touchActive = false;
     let touchStartX = 0;
     let touchStartY = 0;
@@ -332,7 +395,7 @@ export function useTakeoverScrollScrub({
         if (totalDy < TOUCH_DRAG_SLOP_PX || totalDy <= totalDx) return;
         // Finger moving down (stepY > 0) scrolls content UP (negative scrollTop delta).
         const scrollDelta = -stepY;
-        if (findAbsorbingInnerScroller(touchTarget, takeoverEl, scrollDelta)) {
+        if (findAbsorbingScroller(touchTarget, takeoverEl, scrollDelta)) {
           touchActive = false;
           return;
         }
@@ -387,7 +450,7 @@ export function useTakeoverScrollScrub({
       dockRef.current = null;
       scrollerRef.current = null;
     };
-  }, [active, takeoverKey, takeoverRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
+  }, [active, takeoverKey, takeoverRef, headerRef, bodyRef, applyProgress, clearInlineScrubStyles, updateLiveDockHeight]);
 
   const expandFromScrub = useCallback(() => {
     pinnedExpandedRef.current = true;
