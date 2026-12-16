@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
+import { assets, issueAttachments, type Db } from "@paperclipai/db";
 import { githubCommitSchema } from "@paperclipai/shared";
-import { HttpError } from "../../../errors.js";
+import { HttpError, forbidden, unprocessable } from "../../../errors.js";
+import { getStorageService } from "../../../storage/index.js";
 import {
   MAX_CHAT_PUBLICATION_TEXT_INPUT_LENGTH,
   MAX_HTML_ARTIFACT_INPUT_LENGTH,
@@ -63,13 +67,26 @@ export const publishGitHubArtifactInputSchema = z
       .refine(
         (value) => value.trim().length > 0 && !value.includes("\u0000"),
         "Artifact body must be non-empty UTF-8 text without NUL bytes",
-      ),
+      )
+      .optional(),
+    attachmentId: z.string().uuid().optional(),
     reviewedCommit: githubCommitSchema,
     idempotencyKey: z.string().min(1).max(160),
   })
   .strict()
   .superRefine((value, ctx) => {
+    const hasBody = value.body !== undefined;
+    const hasAttachment = value.attachmentId !== undefined;
+    if (hasBody === hasAttachment) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["body"],
+        message: "Provide exactly one of body or attachmentId",
+      });
+      return;
+    }
     if (
+      value.body !== undefined &&
       value.format === "markdown" &&
       value.body.length > GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH
     ) {
@@ -308,19 +325,151 @@ export async function readGitHubPullRequestArtifacts(
   };
 }
 
+export const GITHUB_PR_ARTIFACT_ATTACHMENT_READ_TIMEOUT_MS = 15_000;
+
+export async function resolveGitHubArtifactBodyFromAttachment(
+  db: Db,
+  params: {
+    companyId: string;
+    issueId: string;
+    attachmentId: string;
+    format: GitHubPullRequestArtifactFormat;
+    timeoutMs?: number;
+  },
+  storage = getStorageService(),
+): Promise<string> {
+  const maxLength =
+    params.format === "markdown"
+      ? GITHUB_PR_ARTIFACT_MARKDOWN_MAX_LENGTH
+      : GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH;
+  const maxBytes = maxLength * 4;
+  const timeoutMs =
+    params.timeoutMs ?? GITHUB_PR_ARTIFACT_ATTACHMENT_READ_TIMEOUT_MS;
+  const [attachment] = await db
+    .select({ asset: assets })
+    .from(issueAttachments)
+    .innerJoin(
+      assets,
+      and(
+        eq(assets.id, issueAttachments.assetId),
+        eq(assets.companyId, params.companyId),
+      ),
+    )
+    .where(
+      and(
+        eq(issueAttachments.id, params.attachmentId),
+        eq(issueAttachments.companyId, params.companyId),
+        eq(issueAttachments.issueId, params.issueId),
+      ),
+    );
+  if (!attachment) {
+    throw forbidden("Artifact attachment must belong to this task");
+  }
+  if (attachment.asset.byteSize > maxBytes) {
+    throw new HttpError(
+      400,
+      `Artifact attachment exceeds the ${params.format} size limit`,
+    );
+  }
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let storedStream: { destroy: (err?: Error) => void } | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = unprocessable(
+        "Artifact attachment read timed out. Retry this operation.",
+        { code: "github_bot_temporarily_unavailable", retryable: true },
+      );
+      storedStream?.destroy(err);
+      reject(err);
+    }, timeoutMs);
+  });
+
+  const readBytes = async (): Promise<Buffer> => {
+    const stored = await storage.getObject(
+      params.companyId,
+      attachment.asset.objectKey,
+    );
+    storedStream = stored.stream;
+    if (timedOut) {
+      stored.stream.destroy();
+      throw unprocessable(
+        "Artifact attachment read timed out. Retry this operation.",
+        { code: "github_bot_temporarily_unavailable", retryable: true },
+      );
+    }
+    const chunks: Buffer[] = [];
+    let count = 0;
+    try {
+      for await (const chunk of stored.stream) {
+        const buf = Buffer.from(chunk);
+        count += buf.length;
+        if (count > maxBytes) {
+          throw new HttpError(
+            400,
+            `Artifact attachment exceeds the ${params.format} size limit`,
+          );
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      stored.stream.destroy();
+    }
+    return Buffer.concat(chunks);
+  };
+
+  let bytes: Buffer;
+  try {
+    bytes = await Promise.race([readBytes(), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (
+    createHash("sha256").update(bytes).digest("hex") !==
+    attachment.asset.sha256
+  ) {
+    throw forbidden("Artifact attachment changed before publication");
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new HttpError(400, "Artifact attachment must be valid UTF-8 text");
+  }
+  if (text.trim().length === 0 || text.includes("\u0000")) {
+    throw new HttpError(
+      400,
+      "Artifact attachment must be non-empty UTF-8 text without NUL bytes",
+    );
+  }
+  if (text.length > maxLength) {
+    throw new HttpError(
+      400,
+      `${params.format === "markdown" ? "Markdown" : "HTML"} artifact body must be at most ${maxLength} characters`,
+    );
+  }
+  return text;
+}
+
 export async function publishGitHubPullRequestArtifact(
   api: GitHubArtifactApiClient,
   params: {
     repository: string;
     pullNumber: number;
     input: PublishGitHubArtifactInput;
+    resolvedBody?: string;
   },
 ) {
-  const { repository, pullNumber, input } = params;
+  const { repository, pullNumber, input, resolvedBody } = params;
+  const rawBody = resolvedBody ?? input.body;
+  if (rawBody === undefined) {
+    throw new HttpError(400, "Artifact body is missing");
+  }
   const providerType = GITHUB_PR_ARTIFACT_FORMAT_TO_PROVIDER[input.format];
   const safeBody = sanitizeGitHubPullRequestArtifactBody(
     input.format,
-    input.body,
+    rawBody,
   );
   const published = await api.request<RawGitHubPullRequestArtifact>(
     `/pulls/${pullNumber}/artifacts/${encodeURIComponent(input.name)}`,
