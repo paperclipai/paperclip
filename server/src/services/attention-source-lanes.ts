@@ -15,6 +15,7 @@ import {
   joinRequests,
 } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
@@ -49,6 +50,8 @@ import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-res
 import { BLOCKER_ATTENTION_MAX_NODES, issueService } from "./issues.js";
 
 export const PENDING_INTERACTION_STATUSES = ["pending"] as const;
+const _assertSinglePendingInteractionStatus: readonly ["pending"] = PENDING_INTERACTION_STATUSES;
+void _assertSinglePendingInteractionStatus;
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 export type BlockedAttentionIssue = IssueSubjectRow & {
@@ -197,7 +200,7 @@ function loadInteractionLane(options: AttentionSourceLaneOptions) {
       .from(issueThreadInteractions)
       .where(and(
         eq(issueThreadInteractions.companyId, companyId),
-        inArray(issueThreadInteractions.status, [...PENDING_INTERACTION_STATUSES]),
+        sql`${issueThreadInteractions.status} = 'pending'`,
         ne(issueThreadInteractions.kind, "suggest_routine"),
         ne(issueThreadInteractions.kind, "propose_responsibility_bar"),
         ne(issueThreadInteractions.kind, "propose_automation"),
@@ -209,7 +212,7 @@ function loadInteractionLane(options: AttentionSourceLaneOptions) {
           activeIssueInteractionCondition(),
         ),
         sql`not exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
-        questionIssueIds ? inArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
+        questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
         questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
