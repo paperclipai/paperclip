@@ -23,7 +23,6 @@ import {
   type AgentPermissionUpdate,
 } from "../api/agents";
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
-import { companySkillsApi } from "../api/companySkills";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
@@ -161,8 +160,11 @@ import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
+  agentOverviewCompanySkillsCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
   selectAgentOverviewRecentIssues,
+  selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
@@ -533,17 +535,19 @@ export function AgentDetail() {
     enabled: !!resolvedCompanyId && needsOverviewData,
   });
 
-  const { data: skillSnapshot } = useQuery({
-    queryKey: queryKeys.agents.skills(resolvedAgentId ?? "__none__"),
-    queryFn: () => agentsApi.skills(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedCompanyId && resolvedAgentId && needsOverviewData),
-  });
+  const { data: skillSnapshot } = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: overviewCompanySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(resolvedCompanyId ?? "__none__"),
-    queryFn: () => companySkillsApi.list(resolvedCompanyId!),
-    enabled: Boolean(resolvedCompanyId && needsOverviewData),
-  });
+  const { data: overviewCompanySkills } = useQuery(
+    agentOverviewCompanySkillsCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
 
   const assignedIssues = useMemo(
     () => selectAgentOverviewRecentIssues(allIssues),
@@ -577,10 +581,10 @@ export function AgentDetail() {
     }
   };
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
-  const overviewSkillNames = useMemo(() => {
-    const namesByKey = new Map((overviewCompanySkills ?? []).map((skill) => [skill.key, skill.name]));
-    return (skillSnapshot?.desiredSkills ?? []).map((key) => namesByKey.get(key) ?? key);
-  }, [overviewCompanySkills, skillSnapshot?.desiredSkills]);
+  const overviewSkillNames = useMemo(
+    () => selectAgentOverviewSkillNames(skillSnapshot, overviewCompanySkills),
+    [overviewCompanySkills, skillSnapshot],
+  );
   const mobileLiveRun = useMemo(
     () => (heartbeats ?? []).find((r) => r.status === "running" || r.status === "queued") ?? null,
     [heartbeats],
