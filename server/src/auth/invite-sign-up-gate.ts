@@ -90,23 +90,27 @@ export async function assertInviteSignUpAllowed(
 }
 
 export function inviteSignUpAuthOptions(db: Db) {
+  const admissions = new WeakMap<Headers, string>();
   return {
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
         if (ctx.path !== "/sign-up/email") return;
-        await assertInviteSignUpAllowed(db, { mode: "invite", headers: ctx.headers });
+        const token = normalizeInviteSignUpToken(ctx.headers?.get(INVITE_SIGN_UP_TOKEN_HEADER));
+        const invite = token ? await loadInviteBySignUpToken(db, token) : null;
+        if (!ctx.headers || !invite || !evaluateInviteSignUp({ mode: "invite", token, invite }).allowed) {
+          throw inviteSignUpRejectedError();
+        }
+        admissions.set(ctx.headers, invite.id);
       }),
     },
     databaseHooks: {
       user: {
         create: {
           before: async (user: Record<string, unknown>, ctx: { headers?: Headers } | null) => {
-            const token = normalizeInviteSignUpToken(ctx?.headers?.get(INVITE_SIGN_UP_TOKEN_HEADER));
-            const invite = token ? await loadInviteBySignUpToken(db, token) : null;
-            if (!evaluateInviteSignUp({ mode: "invite", token, invite }).allowed || !invite) {
-              throw inviteSignUpRejectedError();
-            }
-            return { data: { ...user, registrationInviteId: invite.id } };
+            const id = ctx?.headers && admissions.get(ctx.headers);
+            if (!ctx?.headers || !id) throw inviteSignUpRejectedError();
+            admissions.delete(ctx.headers);
+            return { data: { ...user, registrationInviteId: id } };
           },
         },
       },
