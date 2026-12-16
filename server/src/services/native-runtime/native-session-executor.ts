@@ -1029,7 +1029,11 @@ export function explainFastPathWarmSessionAttach(input: {
   if (input.hasRemoteWarmRecovery) return "remote_warm_recovery";
   if (input.hasRestartRecovery) return "restart_recovery";
   if (input.refreshTools === true) return "refresh_tools";
-  if (input.toolRefreshOnResume === true) return "tool_refresh_on_resume";
+  // Note: `toolRefreshOnResume` is a static harness capability flag (true for
+  // Codex/Claude), not a per-run refresh request. Explicit refresh requests are
+  // gated by `input.refreshTools === true` above, and any actual MCP/assignment
+  // change between turns is gated by `state.assignedMcpKey !== input.currentAssignedMcpKey`
+  // below (plus generation-fenced `rebindForRun` + live `validateNamedGatewayToken`).
   if (input.executionSchema === "paperclip.native-execution-input.v6" || input.executionSchema === "paperclip.native-execution-input.v8") {
     return "unsupported_execution_schema";
   }
@@ -19000,7 +19004,7 @@ async function createRunnerdBackendWithinSessionClaim(
           agentId: input.execution.binding.agentId,
           issueId: input.execution.binding.issueId,
           expectedAssignmentDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
-          refreshTools: input.refreshTools === true || input.toolRefreshOnResume === true,
+          refreshTools: input.refreshTools === true,
           workMode: input.execution.task.workMode,
           ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         }),

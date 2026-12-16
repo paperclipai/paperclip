@@ -401,7 +401,7 @@ async function loadAssignedCatalog(input: {
         startGeneration,
       });
       if (acquired) {
-        return { ...acquired, cacheMeta: { cacheHit: true as const } };
+        return { ...acquired, generation: startGeneration, cacheMeta: { cacheHit: true as const } };
       }
       missReason = currentAssignedCatalogGeneration(input.companyId!) !== startGeneration
         ? "generation_fenced"
@@ -489,7 +489,7 @@ async function loadAssignedCatalog(input: {
       generation: startGeneration,
     });
   }
-  return { ...resolved, reviewPublicationTools, cacheMeta: { cacheHit: false as const, missReason } };
+  return { ...resolved, generation: startGeneration, reviewPublicationTools, cacheMeta: { cacheHit: false as const, missReason } };
 }
 
 export interface AssignedMcpTools {
@@ -519,7 +519,7 @@ export async function createAssignedMcpTools(input: {
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
 }) {
-  const { catalog, key: catalogKey, release, drop, reviewPublicationTools, cacheMeta } = await loadAssignedCatalog(input);
+  const { catalog, key: catalogKey, release, drop, generation: catalogGeneration, reviewPublicationTools, cacheMeta } = await loadAssignedCatalog(input);
   const { tools, unavailable, unchecked } = catalog;
   if (
     (unavailable.length > 0 || unchecked.length > 0) &&
@@ -711,12 +711,18 @@ export async function createAssignedMcpTools(input: {
       }): Promise<AssignedMcpTools | null> {
         if (typeof input.gateway.validateNamedGatewayToken !== "function") return null;
         if (!next.expectedAssignmentDigest?.trim()) return null;
+        if (input.companyId && currentAssignedCatalogGeneration(input.companyId) !== catalogGeneration) {
+          return null;
+        }
         const valid = await input.gateway.validateNamedGatewayToken({
           gatewayPublicId: next.gatewayPublicId,
           bearerToken: next.bearerToken,
           expectedAssignmentDigest: next.expectedAssignmentDigest,
         });
         if (!valid) return null;
+        if (input.companyId && currentAssignedCatalogGeneration(input.companyId) !== catalogGeneration) {
+          return null;
+        }
         return buildBoundAssignedTools({
           gatewayPublicId: next.gatewayPublicId,
           bearerToken: next.bearerToken,

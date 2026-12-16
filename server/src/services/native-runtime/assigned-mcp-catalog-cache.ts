@@ -257,13 +257,22 @@ function retainAssignedCatalog(key: string, catalog: AssignedCatalog, meta: Cata
     if (retainedCatalogs.get(key)?.timer === timer) forgetRetainedCatalog(key);
   }, ASSIGNED_CATALOG_RETAIN_TTL_MS);
   timer.unref?.();
+  const expiresAt = now + ASSIGNED_CATALOG_RETAIN_TTL_MS;
   retainedCatalogs.set(key, {
     bytes: catalog.bytes,
     catalog,
-    expiresAt: now + ASSIGNED_CATALOG_RETAIN_TTL_MS,
+    expiresAt,
     timer,
     ...cloneScopeMetadata(meta),
   });
+  // Align any digest-index pointers for this catalog to the retention deadline
+  // set at session close so turns lasting longer than ASSIGNED_CATALOG_RETAIN_TTL_MS
+  // still get the full post-close retention window.
+  for (const digestEntry of assignedCatalogByDigest.values()) {
+    if (digestEntry.catalogKey === key && digestEntry.identity === catalog.identity) {
+      digestEntry.expiresAt = expiresAt;
+    }
+  }
   retainedCatalogBytes += catalog.bytes;
   for (const oldest of retainedCatalogs.keys()) {
     if (retainedCatalogs.size <= ASSIGNED_CATALOG_RETAIN_ENTRIES && retainedCatalogBytes <= ASSIGNED_CATALOG_RETAIN_BYTES) break;
@@ -463,20 +472,22 @@ export function lookupDigestCatalogCandidate(input: {
   const digestKey = digestCatalogKey(input.companyId, input.gatewayPublicId, issueId, expectedDigest);
   const entry = assignedCatalogByDigest.get(digestKey);
   if (!entry) return { hit: false, missReason: "no_digest_entry" };
-  if (entry.expiresAt <= Date.now()) {
-    assignedCatalogByDigest.delete(digestKey);
-    return { hit: false, missReason: "digest_entry_expired" };
-  }
   if (entry.generation !== input.startGeneration) {
     assignedCatalogByDigest.delete(digestKey);
     return { hit: false, missReason: "generation_mismatch" };
   }
-  const hasLiveCatalog =
-    sharedAssignedCatalog(entry.catalogKey, entry.identity) !== undefined ||
-    retainedCatalogs.get(entry.catalogKey)?.catalog.identity === entry.identity;
-  if (!hasLiveCatalog) {
-    assignedCatalogByDigest.delete(digestKey);
-    return { hit: false, missReason: "catalog_evicted" };
+  const isSharedLive = sharedAssignedCatalog(entry.catalogKey, entry.identity) !== undefined;
+  if (!isSharedLive) {
+    pruneRetainedCatalogs();
+    const retained = retainedCatalogs.get(entry.catalogKey);
+    if (!retained || retained.catalog.identity !== entry.identity) {
+      assignedCatalogByDigest.delete(digestKey);
+      return { hit: false, missReason: "catalog_evicted" };
+    }
+    if (entry.expiresAt <= Date.now()) {
+      assignedCatalogByDigest.delete(digestKey);
+      return { hit: false, missReason: "digest_entry_expired" };
+    }
   }
   return { hit: true, digestKey, expectedDigest, entry };
 }
