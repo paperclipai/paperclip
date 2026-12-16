@@ -1,0 +1,372 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  CompanyRecord,
+  RecordColumn,
+  RecordHydratedAttachment,
+} from "@paperclipai/shared";
+import { RecordBoardView } from "@/components/records/RecordBoardView";
+import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
+import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPreviewDialog";
+import { RecordFilesCell } from "@/components/records/RecordTableView";
+
+vi.mock("@/components/MarkdownEditor", () => ({
+  MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div>,
+}));
+
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({
+    children,
+    resolveImageSrc,
+    onImageClick,
+  }: {
+    children: string;
+    resolveImageSrc?: (src: string) => string | null;
+    onImageClick?: (src: string) => void;
+  }) => {
+    const matches = Array.from(children.matchAll(/!\[([^\]]*)\]\(([^)]+)\)/g));
+    return (
+      <div data-testid="mock-markdown-body">
+        {matches.map((match, idx) => {
+          const alt = match[1] ?? "";
+          const rawSrc = match[2] ?? "";
+          const finalSrc = (resolveImageSrc ? resolveImageSrc(rawSrc) : null) ?? rawSrc;
+          return (
+            <img
+              key={`${rawSrc}-${idx}`}
+              src={finalSrc}
+              alt={alt}
+              data-markdown-image="true"
+              onClick={() => onImageClick?.(finalSrc)}
+            />
+          );
+        })}
+      </div>
+    );
+  },
+}));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const LOCAL_IMG_1: RecordHydratedAttachment = {
+  id: "att-1",
+  assetId: "asset-1",
+  columnId: "col-files",
+  filename: "hero-banner.png",
+  contentType: "image/png",
+  byteSize: 512_000,
+  mediaKind: "image",
+  contentPath: "/api/assets/asset-1/content",
+  createdAt: "2026-12-16T00:00:00.000Z",
+};
+
+const LOCAL_IMG_2: RecordHydratedAttachment = {
+  id: "att-2",
+  assetId: "asset-2",
+  columnId: "col-files",
+  filename: "detail-shot.png",
+  contentType: "image/png",
+  byteSize: 420_000,
+  mediaKind: "image",
+  contentPath: "/api/attachments/asset-2/content",
+  createdAt: "2026-12-16T00:01:00.000Z",
+};
+
+const EXTERNAL_IMG: RecordHydratedAttachment = {
+  id: "att-ext",
+  assetId: "asset-ext",
+  columnId: "col-files",
+  filename: "external-preview.png",
+  contentType: "image/png",
+  byteSize: 120_000,
+  mediaKind: "image",
+  contentPath: "https://cdn.example.com/images/external-preview.png",
+  createdAt: "2026-12-16T00:02:00.000Z",
+};
+
+const FILES_COLUMN: RecordColumn = {
+  id: "col-files",
+  companyId: "company-1",
+  databaseId: "db-1",
+  key: "files",
+  name: "Files",
+  kind: "files",
+  description: null,
+  required: false,
+  position: 0,
+  config: { multiple: true },
+  relationTargetDatabaseId: null,
+  relationTargetDatabasePath: null,
+  pairedColumnId: null,
+  isCanonicalEdgeOwner: false,
+  archivedAt: null,
+  createdAt: "2026-12-16T00:00:00.000Z",
+  updatedAt: "2026-12-16T00:00:00.000Z",
+};
+
+const STATUS_COLUMN: RecordColumn = {
+  id: "col-status",
+  companyId: "company-1",
+  databaseId: "db-1",
+  key: "status",
+  name: "Status",
+  kind: "status",
+  description: null,
+  required: false,
+  position: 1,
+  config: {
+    options: [{ id: "opt-open", key: "open", label: "Open" }],
+  },
+  relationTargetDatabaseId: null,
+  relationTargetDatabasePath: null,
+  pairedColumnId: null,
+  isCanonicalEdgeOwner: false,
+  archivedAt: null,
+  createdAt: "2026-12-16T00:00:00.000Z",
+  updatedAt: "2026-12-16T00:00:00.000Z",
+};
+
+function buildRecord(attachments: RecordHydratedAttachment[]): CompanyRecord {
+  return {
+    id: "rec-1",
+    companyId: "company-1",
+    databaseId: "db-1",
+    recordKey: "launch-assets",
+    naturalKeyHash: null,
+    documentId: null,
+    title: "Launch Assets",
+    properties: { files: attachments, status: "open" },
+    rawValues: {
+      "col-files": attachments.map((a) => a.assetId),
+      "col-status": "open",
+    },
+    attachmentsByColumnId: { "col-files": attachments },
+    externalRef: null,
+    generation: 1,
+    position: 0,
+    createdByUserId: "user-1",
+    createdByAgentId: null,
+    updatedByUserId: "user-1",
+    updatedByAgentId: null,
+    archivedAt: null,
+    createdAt: "2026-12-16T00:00:00.000Z",
+    updatedAt: "2026-12-16T00:00:00.000Z",
+  };
+}
+
+describe("Records image thumbnail sizing", () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it("uses ?size=96 for RecordFilesCell detail thumbnails and leaves external URLs unresized", async () => {
+    const record = buildRecord([LOCAL_IMG_1, EXTERNAL_IMG]);
+
+    await act(async () => {
+      root!.render(
+        <RecordFilesCell record={record} column={FILES_COLUMN} variant="detail" />,
+      );
+    });
+
+    const imgs = Array.from(container.querySelectorAll("img"));
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=96");
+    expect(imgs[0]?.getAttribute("loading")).toBe("lazy");
+    expect(imgs[0]?.getAttribute("decoding")).toBe("async");
+    expect(imgs[1]?.getAttribute("src")).toBe(EXTERNAL_IMG.contentPath);
+  });
+
+  it("uses ?size=32 for RecordFilesCell table cell inline icons", async () => {
+    const record = buildRecord([LOCAL_IMG_1, LOCAL_IMG_2]);
+
+    await act(async () => {
+      root!.render(<RecordFilesCell record={record} column={FILES_COLUMN} />);
+    });
+
+    const imgs = Array.from(container.querySelectorAll("img"));
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=32");
+    expect(imgs[0]?.getAttribute("loading")).toBe("lazy");
+    expect(imgs[0]?.getAttribute("decoding")).toBe("async");
+    expect(imgs[1]?.getAttribute("src")).toBe("/api/attachments/asset-2/content?size=32");
+  });
+
+  it("uses ?size=512 for board card cover images and ?size=32 for board card chip icons", async () => {
+    const record = buildRecord([LOCAL_IMG_1, LOCAL_IMG_2]);
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <RecordBoardView
+            records={[record]}
+            columns={[FILES_COLUMN]}
+            allColumns={[FILES_COLUMN, STATUS_COLUMN]}
+            groupByColumn={STATUS_COLUMN}
+            viewSettings={{ cardPreview: "files" }}
+            onOpenRecord={vi.fn()}
+            onMoveRecord={vi.fn()}
+          />
+        </MemoryRouter>,
+      );
+    });
+
+    const coverImg = container.querySelector<HTMLImageElement>('img[alt="hero-banner.png"]');
+    expect(coverImg).not.toBeNull();
+    expect(coverImg?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=512");
+    expect(coverImg?.getAttribute("loading")).toBe("lazy");
+    expect(coverImg?.getAttribute("decoding")).toBe("async");
+
+    const chipImgs = Array.from(container.querySelectorAll<HTMLImageElement>('img[alt=""]'));
+    expect(chipImgs).toHaveLength(2);
+    expect(chipImgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=32");
+    expect(chipImgs[0]?.getAttribute("loading")).toBe("lazy");
+    expect(chipImgs[0]?.getAttribute("decoding")).toBe("async");
+    expect(chipImgs[1]?.getAttribute("src")).toBe("/api/attachments/asset-2/content?size=32");
+  });
+
+  it("uses ?size=512 for RecordDocumentSection inline & markdown images while keeping downloads and lightbox full-res", async () => {
+    const embeddedAtt: RecordHydratedAttachment = {
+      ...LOCAL_IMG_1,
+      id: "note-1",
+      assetId: "embedded-1",
+      columnId: null,
+      filename: "embedded-chart.png",
+      contentPath: "/api/assets/embedded-1/content",
+    };
+    const attachedAtt: RecordHydratedAttachment = {
+      ...LOCAL_IMG_2,
+      id: "note-2",
+      assetId: "attached-2",
+      columnId: null,
+      filename: "attached-mockup.png",
+      contentPath: "/api/assets/attached-2/content",
+    };
+
+    await act(async () => {
+      root!.render(
+        <RecordDocumentSection
+          recordId="rec-1"
+          body={
+            "![chart](/api/assets/embedded-1/content)\n\n" +
+            "![ext](https://cdn.example.com/photo.png)\n\n" +
+            "![untracked](/api/assets/untracked-9/content)"
+          }
+          document={null}
+          attachments={[embeddedAtt, attachedAtt]}
+          onSaveBody={vi.fn()}
+        />,
+      );
+    });
+
+    // Inline markdown images resolve to ?size=512 for local assets, unchanged for external URLs
+    const mdChart = container.querySelector<HTMLImageElement>('img[alt="chart"]');
+    expect(mdChart?.getAttribute("src")).toBe("/api/assets/embedded-1/content?size=512");
+
+    const mdExt = container.querySelector<HTMLImageElement>('img[alt="ext"]');
+    expect(mdExt?.getAttribute("src")).toBe("https://cdn.example.com/photo.png");
+
+    // Inline attached image figure below prose uses ?size=512 + lazy/async
+    const inlineFigureImg = container.querySelector<HTMLImageElement>(
+      'img[alt="attached-mockup.png"]',
+    );
+    expect(inlineFigureImg?.getAttribute("src")).toBe("/api/assets/attached-2/content?size=512");
+    expect(inlineFigureImg?.getAttribute("loading")).toBe("lazy");
+    expect(inlineFigureImg?.getAttribute("decoding")).toBe("async");
+
+    // Download link for inline attached image remains unresized
+    const downloadLink = container.querySelector<HTMLAnchorElement>(
+      'a[aria-label="Download attached-mockup.png"]',
+    );
+    expect(downloadLink?.getAttribute("href")).toBe("/api/assets/attached-2/content");
+
+    // Clicking the sized markdown image STILL matches the original attachment & opens full-res lightbox
+    await act(async () => {
+      mdChart!.click();
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector("[data-gallery-counter]")?.textContent).toBe("1 / 2");
+    expect(dialog!.textContent).toContain("embedded-chart.png");
+    const mainLightboxImg = dialog!.querySelector<HTMLImageElement>(
+      'img[alt="embedded-chart.png"]',
+    );
+    expect(mainLightboxImg?.getAttribute("src")).toBe("/api/assets/embedded-1/content");
+
+    // Close dialog and click untracked local markdown image -> fallback opens unresized full-res URL
+    const closeBtn = Array.from(dialog!.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Close",
+    );
+    await act(async () => {
+      closeBtn!.click();
+    });
+
+    const mdUntracked = container.querySelector<HTMLImageElement>('img[alt="untracked"]');
+    expect(mdUntracked?.getAttribute("src")).toBe("/api/assets/untracked-9/content?size=512");
+    await act(async () => {
+      mdUntracked!.click();
+    });
+
+    const untrackedDialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]');
+    expect(untrackedDialog).not.toBeNull();
+    const untrackedMainImg = untrackedDialog!.querySelector<HTMLImageElement>("img");
+    expect(untrackedMainImg?.getAttribute("src")).toBe("/api/assets/untracked-9/content");
+  });
+
+  it("uses ?size=128 for RecordMediaPreviewDialog filmstrip thumbnails while keeping main stage and links full-res", async () => {
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={[LOCAL_IMG_1, LOCAL_IMG_2, EXTERNAL_IMG]}
+          initialIndex={0}
+          open
+          onOpenChange={vi.fn()}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]');
+    expect(dialog).not.toBeNull();
+
+    // Main stage lightbox image is full-res (unresized)
+    const mainImg = dialog!.querySelector<HTMLImageElement>('img[alt="hero-banner.png"]');
+    expect(mainImg?.getAttribute("src")).toBe("/api/assets/asset-1/content");
+
+    // Filmstrip thumbnails use ?size=128 for local URLs and keep external URLs unchanged
+    const strip = dialog!.querySelector('[aria-label="Gallery files"]');
+    expect(strip).not.toBeNull();
+    const stripImgs = Array.from(strip!.querySelectorAll("img"));
+    expect(stripImgs).toHaveLength(3);
+    expect(stripImgs[0]?.getAttribute("src")).toBe("/api/assets/asset-1/content?size=128");
+    expect(stripImgs[0]?.getAttribute("loading")).toBe("lazy");
+    expect(stripImgs[0]?.getAttribute("decoding")).toBe("async");
+    expect(stripImgs[1]?.getAttribute("src")).toBe("/api/attachments/asset-2/content?size=128");
+    expect(stripImgs[2]?.getAttribute("src")).toBe(EXTERNAL_IMG.contentPath);
+
+    // Open and Download links remain full-res (unresized)
+    const links = Array.from(dialog!.querySelectorAll<HTMLAnchorElement>("a"));
+    const openLink = links.find((a) => a.textContent?.includes("Open"));
+    const downloadLink = links.find((a) => a.textContent?.includes("Download"));
+    expect(openLink?.getAttribute("href")).toBe("/api/assets/asset-1/content");
+    expect(downloadLink?.getAttribute("href")).toBe("/api/assets/asset-1/content");
+  });
+});

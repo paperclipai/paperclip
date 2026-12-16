@@ -27,3 +27,26 @@ export function withArtifactThumbnailSize(
   params.set("size", String(resolveAssetThumbnailSize(requestedPx)));
   return `${pathname}?${params.toString()}${hash}`;
 }
+
+/**
+ * Remove `?size=...` from local `/api/attachments/<id>/content` or
+ * `/api/assets/<id>/content` URLs so lightbox lookups and full-resolution
+ * previews resolve back to the canonical unresized content path.
+ * External URLs and non-content paths are returned unchanged.
+ */
+export function stripArtifactThumbnailSize(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed.startsWith("/api/")) return url;
+  const hashIndex = trimmed.indexOf("#");
+  const hash = hashIndex === -1 ? "" : trimmed.slice(hashIndex);
+  const beforeHash = hashIndex === -1 ? trimmed : trimmed.slice(0, hashIndex);
+  const queryIndex = beforeHash.indexOf("?");
+  if (queryIndex === -1) return url;
+  const pathname = beforeHash.slice(0, queryIndex);
+  if (!LOCAL_THUMBNAIL_CONTENT_PATH_PATTERN.test(pathname)) return url;
+  const params = new URLSearchParams(beforeHash.slice(queryIndex + 1));
+  if (!params.has("size")) return url;
+  params.delete("size");
+  const remaining = params.toString();
+  return `${pathname}${remaining ? `?${remaining}` : ""}${hash}`;
+}
