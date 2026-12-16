@@ -1232,52 +1232,56 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
     expect(queries.length).toBeLessThanOrEqual(3);
 
+    const baseOp = allRunOps.find((op) => op.id === fixture.operationId) ?? allRunOps[0]!;
     const deletedRunId = randomUUID();
     const otherCompanyId = randomUUID();
     const allowedSecondaryOp = {
-      ...allRunOps[0]!,
+      ...baseOp,
       id: randomUUID(),
       executionWorkspaceId: secondWorkspace!.id,
       metadata: { _runPrivacySources: { [allowedCompanyRun!.id]: true } },
     };
-    const mixedBatch = [
-      allRunOps[0]!,
+    const sameCompanyBatch = [
+      baseOp,
       allowedSecondaryOp,
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         metadata: { _runPrivacySources: { [secretRun!.id]: true } },
       },
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         metadata: { _issuePrivacySources: { [secretIssue!.id]: true } },
       },
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         metadata: { _runPrivacySources: { [deletedRunId]: true } },
       },
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         metadata: { _issuePrivacySources: { "not-a-uuid": true } },
       },
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         executionWorkspaceId: secretWorkspace!.id,
       },
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         issueId: null,
         heartbeatRunId: null,
         executionWorkspaceId: null,
         metadata: null,
       },
+    ];
+    const mixedBatch = [
+      ...sameCompanyBatch,
       {
-        ...allRunOps[0]!,
+        ...baseOp,
         id: randomUUID(),
         companyId: otherCompanyId,
       },
@@ -1298,7 +1302,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       mixedBatch,
       { verifiedRun },
     )).map((op) => op.id);
-    expect(expectedIds).toEqual([allRunOps[0]!.id, allowedSecondaryOp.id]);
+    expect(expectedIds).toEqual([baseOp.id, allowedSecondaryOp.id]);
     expect(actualIds).toEqual(expectedIds);
     expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
 
@@ -1309,20 +1313,37 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       companyIds: [fixture.companyId],
       isInstanceAdmin: false,
     };
+    const [publicIssue] = await db.insert(issues).values({
+      companyId: fixture.companyId,
+      title: "Board Readable Issue",
+      assigneeAgentId: fixture.ownerAgentId,
+    }).returning();
+    const boardPublicOp = {
+      ...baseOp,
+      id: randomUUID(),
+      issueId: publicIssue!.id,
+      heartbeatRunId: allowedCompanyRun!.id,
+      executionWorkspaceId: null,
+      metadata: null,
+    };
+    const boardSecretOp = {
+      ...baseOp,
+      id: randomUUID(),
+      issueId: secretIssue!.id,
+      heartbeatRunId: allowedCompanyRun!.id,
+      executionWorkspaceId: null,
+      metadata: null,
+    };
+    queries.length = 0;
     const boardActual = (await filterReadableWorkspaceOperations(
-      db,
-      access,
+      observedDb,
+      authorizationService(observedDb),
       boardActor,
-      mixedBatch,
+      [boardPublicOp, boardSecretOp],
       { verifiedCompanyScopeReadId: fixture.companyId },
     )).map((op) => op.id);
-    const boardExpected: string[] = [];
-    for (const op of mixedBatch) {
-      if (await canActorReadWorkspaceOperation(db, access, boardActor, op)) {
-        boardExpected.push(op.id);
-      }
-    }
-    expect(boardActual).toEqual(boardExpected);
+    expect(boardActual).toEqual([boardPublicOp.id]);
+    expect(queries.some((q) => q.startsWith('select "id" from "issues" where') && q.includes("= ANY("))).toBe(true);
 
     queries.length = 0;
     const app = createApp(fixture.companyId, fixture.grantedAgentId, observedDb);
