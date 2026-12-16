@@ -607,6 +607,37 @@ describeDatabase("effective tool assignments", () => {
     releaseAgentVerify();
     const settled = await pending;
     expect(settled.profiles).toEqual([]);
+
+    // 5) Direct install service overlap proof when agentVerified is omitted:
+    //    returns installed connections for a valid agent and rejects foreign/missing agents without leaking rows
+    const { toolConnectionInstalls } = await import("@paperclipai/db");
+    const { createConnectionInstalls } = await import("../services/tool-access/connections/installs.js");
+    const { notFound } = await import("../errors.js");
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id,
+      connectionId: f.connection.id,
+      targetType: "company",
+      targetId: f.company.id,
+    });
+    const installsService = createConnectionInstalls(db, {
+      now: () => new Date(),
+      getConnectionRow: async () => f.connection,
+      assertOptionalAgent: async (companyId, agentId, label) => {
+        if (!agentId) return;
+        const [found] = await db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
+          .limit(1);
+        if (!found) throw notFound(`${label} not found`);
+      },
+    });
+    const validInstalls = await installsService.resolveInstalledConnectionsForAgent(f.company.id, f.agent.id);
+    expect(validInstalls).toHaveLength(1);
+    expect(validInstalls[0]!.id).toBe(f.connection.id);
+    await expect(
+      installsService.resolveInstalledConnectionsForAgent(f.company.id, randomUUID()),
+    ).rejects.toThrow("Tool connection install agent not found");
   });
 
   it("replays pinned 0550_lovely_morgan_stark.sql concurrently and selects both new indexes sort-free under force_generic_plan", async () => {

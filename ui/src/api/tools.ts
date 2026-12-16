@@ -75,102 +75,6 @@ import type {
   ToolAppMetadataPreflightResult,
 } from "@paperclipai/shared";
 import { api, detachInflightGet, type RequestOptions } from "./client";
-import { BROWSER_DATA_OWNER_KEY } from "@/lib/account-browser-data";
-import { connectivity } from "@/lib/connectivity";
-
-// Short window (< LiveUpdatesProvider's 1,000 ms minimum reconnect backoff)
-// coalesces back-to-back initial mount + route_sync refetches without blocking
-// real disconnect/reconnect refreshes.
-const EFFECTIVE_PROFILES_COALESCE_WINDOW_MS = 750;
-const MAX_RECENT_EFFECTIVE_PROFILES_ENTRIES = 16;
-
-interface RecentEffectiveProfilesEntry {
-  promise: Promise<ToolProfileEffectiveSummary>;
-  expiresAt: number | null;
-  cleanupTimer: ReturnType<typeof setTimeout> | null;
-}
-
-const recentEffectiveProfilesByKey = new Map<string, RecentEffectiveProfilesEntry>();
-
-function deleteRecentEffectiveProfilesEntry(key: string): void {
-  const existing = recentEffectiveProfilesByKey.get(key);
-  if (!existing) return;
-  if (existing.cleanupTimer !== null) {
-    clearTimeout(existing.cleanupTimer);
-    existing.cleanupTimer = null;
-  }
-  recentEffectiveProfilesByKey.delete(key);
-}
-
-function pruneRecentEffectiveProfilesEntries(now: number): void {
-  for (const [key, entry] of recentEffectiveProfilesByKey) {
-    if (entry.expiresAt !== null && entry.expiresAt <= now) {
-      deleteRecentEffectiveProfilesEntry(key);
-    }
-  }
-  while (recentEffectiveProfilesByKey.size >= MAX_RECENT_EFFECTIVE_PROFILES_ENTRIES) {
-    const oldestKey = recentEffectiveProfilesByKey.keys().next().value;
-    if (oldestKey === undefined) break;
-    deleteRecentEffectiveProfilesEntry(oldestKey);
-  }
-}
-
-function currentEffectiveProfilesOwnerKey(): string {
-  if (typeof window === "undefined") return "";
-  try {
-    return (
-      window.sessionStorage?.getItem(BROWSER_DATA_OWNER_KEY) ??
-      window.localStorage?.getItem(BROWSER_DATA_OWNER_KEY) ??
-      ""
-    );
-  } catch {
-    return "";
-  }
-}
-
-export function clearEffectiveProfilesForAgentCache(): void {
-  for (const entry of recentEffectiveProfilesByKey.values()) {
-    if (entry.cleanupTimer !== null) clearTimeout(entry.cleanupTimer);
-  }
-  recentEffectiveProfilesByKey.clear();
-}
-
-export function __recentEffectiveProfilesCacheSizeForTests(): number {
-  return recentEffectiveProfilesByKey.size;
-}
-
-connectivity.onRecover(clearEffectiveProfilesForAgentCache);
-connectivity.subscribe(() => {
-  if (connectivity.getSnapshot().status !== "online") {
-    clearEffectiveProfilesForAgentCache();
-  }
-});
-if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-  window.addEventListener("online", clearEffectiveProfilesForAgentCache);
-  window.addEventListener("offline", clearEffectiveProfilesForAgentCache);
-}
-if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
-  document.addEventListener("visibilitychange", clearEffectiveProfilesForAgentCache);
-}
-
-const mutatingApi = {
-  post: <T>(path: string, body: unknown, options?: RequestOptions) => {
-    clearEffectiveProfilesForAgentCache();
-    return api.post<T>(path, body, options).finally(clearEffectiveProfilesForAgentCache);
-  },
-  put: <T>(path: string, body: unknown, options?: RequestOptions) => {
-    clearEffectiveProfilesForAgentCache();
-    return api.put<T>(path, body, options).finally(clearEffectiveProfilesForAgentCache);
-  },
-  patch: <T>(path: string, body: unknown, options?: RequestOptions) => {
-    clearEffectiveProfilesForAgentCache();
-    return api.patch<T>(path, body, options).finally(clearEffectiveProfilesForAgentCache);
-  },
-  delete: <T>(path: string, bodyOrOptions?: unknown, options?: RequestOptions) => {
-    clearEffectiveProfilesForAgentCache();
-    return api.delete<T>(path, bodyOrOptions, options).finally(clearEffectiveProfilesForAgentCache);
-  },
-};
 
 /**
  * Tools & Access API client (Phase 6, PAP-10389).
@@ -424,14 +328,14 @@ export const toolsApi = {
     );
   },
   connectApp: (companyId: string, input: ConnectToolApp) =>
-    mutatingApi.post<ConnectToolAppResult>(`/companies/${companyId}/tools/apps/connect`, input),
+    api.post<ConnectToolAppResult>(`/companies/${companyId}/tools/apps/connect`, input),
   probeGenericMcp: (companyId: string, input: { link: string }) =>
     api.post<import("@paperclipai/shared").GenericMcpProbeResult>(
       `/companies/${companyId}/tools/apps/probe-mcp`,
       input,
     ),
   createMachineSignIn: (companyId: string, input: import("@paperclipai/shared").CreateMachineSignIn) =>
-    mutatingApi.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/companies/${companyId}/tools/machine-sign-in`, input),
+    api.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/companies/${companyId}/tools/machine-sign-in`, input),
   getAwsSetup: (connectionId: string, accessLevel?: "read_only" | "full") =>
     api.get<import("@paperclipai/shared").AwsConnectionSetup>(
       `/tool-connections/${connectionId}/aws-setup${accessLevel ? `?accessLevel=${accessLevel}` : ""}`,
@@ -439,11 +343,11 @@ export const toolsApi = {
   getMachineSignIn: (connectionId: string) =>
     api.get<import("@paperclipai/shared").MachineSignInStatus>(`/tool-connections/${connectionId}/machine-sign-in`),
   testMachineSignIn: (connectionId: string, input: import("@paperclipai/shared").TestMachineSignIn) =>
-    mutatingApi.post<ConnectToolAppResult>(`/tool-connections/${connectionId}/machine-sign-in/test`, input),
+    api.post<ConnectToolAppResult>(`/tool-connections/${connectionId}/machine-sign-in/test`, input),
   rotateMachineSignIn: (connectionId: string, input: import("@paperclipai/shared").RotateMachineSignIn) =>
-    mutatingApi.post<import("@paperclipai/shared").MachineSignInSetupResult & { completed: boolean }>(`/tool-connections/${connectionId}/machine-sign-in/rotate`, input),
+    api.post<import("@paperclipai/shared").MachineSignInSetupResult & { completed: boolean }>(`/tool-connections/${connectionId}/machine-sign-in/rotate`, input),
   completeMachineSignInRotation: (connectionId: string) =>
-    mutatingApi.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/tool-connections/${connectionId}/machine-sign-in/rotate/complete`, {}),
+    api.post<import("@paperclipai/shared").MachineSignInSetupResult>(`/tool-connections/${connectionId}/machine-sign-in/rotate/complete`, {}),
   startOAuth: (
     connectionId: string,
     input: {
@@ -458,13 +362,13 @@ export const toolsApi = {
     connectionId: string,
     input: { input: string; state?: string },
   ) =>
-    mutatingApi.post<ConnectToolAppResult>(`/tools/oauth/${connectionId}/complete-code`, input),
+    api.post<ConnectToolAppResult>(`/tools/oauth/${connectionId}/complete-code`, input),
   finalizeOAuthAccess: (
     companyId: string,
     connectionId: string,
     input: { grantKind: ConnectionGrantKind },
   ) =>
-    mutatingApi.post<FinishToolAppResult>(
+    api.post<FinishToolAppResult>(
       `/companies/${companyId}/tools/apps/${connectionId}/finalize-oauth-access`,
       input,
     ),
@@ -475,7 +379,7 @@ export const toolsApi = {
     agentInstructions?: import("@paperclipai/shared").ConnectionAgentInstructions | null;
     access: "all_agents" | { agentIds: string[] };
   }) =>
-    mutatingApi.post<FinishToolAppResult>(
+    api.post<FinishToolAppResult>(
       `/companies/${companyId}/tools/apps/${connectionId}/finish`,
       input,
     ),
@@ -487,11 +391,11 @@ export const toolsApi = {
     options ? api.get<ToolApplicationsResponse>(`/companies/${companyId}/tools/applications`, options)
       : api.get<ToolApplicationsResponse>(`/companies/${companyId}/tools/applications`),
   createApplication: (companyId: string, input: CreateToolApplicationInput) =>
-    mutatingApi.post<ToolApplication>(`/companies/${companyId}/tools/applications`, input),
+    api.post<ToolApplication>(`/companies/${companyId}/tools/applications`, input),
   updateApplication: (applicationId: string, input: UpdateToolApplicationInput) =>
-    mutatingApi.patch<ToolApplication>(`/tool-applications/${applicationId}`, input),
+    api.patch<ToolApplication>(`/tool-applications/${applicationId}`, input),
   deleteApplication: (applicationId: string) =>
-    mutatingApi.delete<ToolApplication>(`/tool-applications/${applicationId}`),
+    api.delete<ToolApplication>(`/tool-applications/${applicationId}`),
 
   // --- Connections ---
   listConnections: (companyId: string, options?: RequestOptions) =>
@@ -510,7 +414,7 @@ export const toolsApi = {
     connectionId: string,
     installs: Array<{ targetType: "company" | "agent"; targetId: string }>,
   ) =>
-    mutatingApi.put<ToolConnectionInstallSnapshot>(
+    api.put<ToolConnectionInstallSnapshot>(
       `/tool-connections/${connectionId}/installs`,
       { installs },
     ),
@@ -520,7 +424,7 @@ export const toolsApi = {
   listConnectionGrants: (connectionId: string, options?: RequestOptions) =>
     api.get<ConnectionGrantsResponse>(`/tool-connections/${connectionId}/grants`, { timeoutMs: 15_000, ...options }),
   createConnectionGrantDelegation: (connectionId: string, grantId: string, agentId: string) =>
-    mutatingApi.post<ConnectionGrantDelegation>(
+    api.post<ConnectionGrantDelegation>(
       `/tool-connections/${connectionId}/grants/${grantId}/delegations`,
       { agentId },
     ),
@@ -528,20 +432,20 @@ export const toolsApi = {
     connectionId: string,
     grantId: string,
     delegationId: string,
-  ) => mutatingApi.delete<ConnectionGrantDelegation>(
+  ) => api.delete<ConnectionGrantDelegation>(
     `/tool-connections/${connectionId}/grants/${grantId}/delegations/${delegationId}`,
   ),
   revokeConnectionGrant: (connectionId: string, grantId: string) =>
-    mutatingApi.delete<ConnectionGrantRevocationResult>(`/tool-connections/${connectionId}/grants/${grantId}`),
+    api.delete<ConnectionGrantRevocationResult>(`/tool-connections/${connectionId}/grants/${grantId}`),
   // An empty `memberUserIds` is the canonical "all organization members".
   // Replacement is atomic server-side, so this never partially widens access.
   replaceConnectionGrantMembers: (connectionId: string, grantId: string, memberUserIds: string[]) =>
-    mutatingApi.put<ConnectionGrant>(
+    api.put<ConnectionGrant>(
       `/tool-connections/${connectionId}/grants/${grantId}/members`,
       { memberUserIds },
     ),
   replaceDedicatedAccountAgents: (connectionId: string, grantId: string, agentIds: string[]) =>
-    mutatingApi.put<{ grantId: string; agentIds: string[] }>(
+    api.put<{ grantId: string; agentIds: string[] }>(
       `/tool-connections/${connectionId}/grants/${grantId}/shared-agents`,
       { agentIds },
     ),
@@ -560,33 +464,33 @@ export const toolsApi = {
       input,
     ),
   createConnection: (companyId: string, input: CreateToolConnectionInput) =>
-    mutatingApi.post<ToolConnection>(`/companies/${companyId}/tools/connections`, input),
+    api.post<ToolConnection>(`/companies/${companyId}/tools/connections`, input),
   updateConnection: (connectionId: string, input: UpdateToolConnectionInput) =>
-    mutatingApi.patch<ToolConnection>(`/tool-connections/${connectionId}`, input),
+    api.patch<ToolConnection>(`/tool-connections/${connectionId}`, input),
   configureRailwaySsh: (connectionId: string, input: ConfigureRailwaySsh) =>
-    mutatingApi.post<RailwaySshSetup | null>(`/tool-connections/${connectionId}/railway/ssh`, input),
+    api.post<RailwaySshSetup | null>(`/tool-connections/${connectionId}/railway/ssh`, input),
   // Removal is a credential-revoking teardown (PAP-17119), so the response
   // carries the cleanup receipt alongside the archived connection.
   archiveConnection: (connectionId: string, options: { deleteStoredContent?: boolean } = {}) =>
-    mutatingApi.delete<ToolConnection & { removal: ToolConnectionRemovalSummary; contentDeletion?: ToolConnectionContentDeletion }>(
+    api.delete<ToolConnection & { removal: ToolConnectionRemovalSummary; contentDeletion?: ToolConnectionContentDeletion }>(
       `/tool-connections/${connectionId}${options.deleteStoredContent ? "?deleteStoredContent=true" : ""}`,
     ),
   cancelFirstSignIn: (connectionId: string) =>
-    mutatingApi.post<{ abandoned: boolean; connection: ToolConnection }>(`/tool-connections/${connectionId}/sign-in/cancel`, {}),
+    api.post<{ abandoned: boolean; connection: ToolConnection }>(`/tool-connections/${connectionId}/sign-in/cancel`, {}),
   getStoredContent: (connectionId: string) =>
     api.get<ToolConnectionStoredContent>(`/tool-connections/${connectionId}/stored-content`),
   deleteStoredContent: (connectionId: string) =>
-    mutatingApi.post<{ deletion: ToolConnectionContentDeletion }>(`/tool-connections/${connectionId}/stored-content/deletion`, {}),
+    api.post<{ deletion: ToolConnectionContentDeletion }>(`/tool-connections/${connectionId}/stored-content/deletion`, {}),
   getStoredContentDeletion: (connectionId: string) =>
     api.get<{ deletion: ToolConnectionContentDeletion | null }>(`/tool-connections/${connectionId}/stored-content/deletion`),
   checkConnectionHealth: (connectionId: string) =>
-    mutatingApi.post<ToolConnectionHealthCheckResult>(`/tool-connections/${connectionId}/health-check`, {}),
+    api.post<ToolConnectionHealthCheckResult>(`/tool-connections/${connectionId}/health-check`, {}),
   reconnectConnection: (connectionId: string, credentialValues: Record<string, string>) =>
-    mutatingApi.post<ToolConnectionHealthCheckResult>(`/tool-connections/${connectionId}/reconnect`, {
+    api.post<ToolConnectionHealthCheckResult>(`/tool-connections/${connectionId}/reconnect`, {
       credentialValues,
     }),
   refreshCatalog: (connectionId: string) =>
-    mutatingApi.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
+    api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
   listProviderToolIcons: (companyId: string) =>
     api.get<ProviderToolIconsResponse>(`/companies/${companyId}/tool-icons`),
   listCatalog: (connectionId: string) =>
@@ -604,7 +508,7 @@ export const toolsApi = {
       `/tool-connections/${connectionId}/test-agents/${agentId}/access`,
     ),
   setupComposioApp: (connectionId: string, toolkit: string, input: ComposioAppSetupInput) =>
-    mutatingApi.post<ComposioAppSetupResult>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/setup`, input),
+    api.post<ComposioAppSetupResult>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/setup`, input),
   listAggregatorApps: (connectionId: string, options?: RequestOptions) => {
     const path = `/tool-connections/${connectionId}/aggregator/apps`;
     // React Query already deduplicates within a viewing-user key. Path-only
@@ -612,14 +516,14 @@ export const toolsApi = {
     detachInflightGet(path);
     return api.get<AggregatorAppsResponse>(path, { ...options, cache: "no-store" });
   },
-  syncAggregatorApps: (connectionId: string, force = false) => mutatingApi.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/sync`, { force }),
-  refreshAggregatorApps: (connectionId: string, toolkits: string[] = []) => mutatingApi.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/refresh`, { toolkits }),
-  configureArcadeDiscovery: (connectionId: string, input: ArcadeDiscoverySetupInput) => mutatingApi.put<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/discovery`, input),
+  syncAggregatorApps: (connectionId: string, force = false) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/sync`, { force }),
+  refreshAggregatorApps: (connectionId: string, toolkits: string[] = []) => api.post<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/apps/refresh`, { toolkits }),
+  configureArcadeDiscovery: (connectionId: string, input: ArcadeDiscoverySetupInput) => api.put<AggregatorAppsResponse>(`/tool-connections/${connectionId}/aggregator/discovery`, input),
   listComposioApps: (connectionId: string) => api.get<ComposioAppsResponse>(`/tool-connections/${connectionId}/composio/apps`),
-  syncComposioApps: (connectionId: string, force = false) => mutatingApi.post<ComposioAppsResponse>(`/tool-connections/${connectionId}/composio/apps/sync`, { force }),
-  refreshComposioApps: (connectionId: string, toolkits: string[]) => mutatingApi.post<ComposioAppsResponse>(`/tool-connections/${connectionId}/composio/apps/refresh`, { toolkits }),
+  syncComposioApps: (connectionId: string, force = false) => api.post<ComposioAppsResponse>(`/tool-connections/${connectionId}/composio/apps/sync`, { force }),
+  refreshComposioApps: (connectionId: string, toolkits: string[]) => api.post<ComposioAppsResponse>(`/tool-connections/${connectionId}/composio/apps/refresh`, { toolkits }),
   manageComposioAppAccount: (connectionId: string, toolkit: string, input: ComposioAppAccountInput) =>
-    mutatingApi.post<ComposioAppSetupResult & { apps: ComposioAppSnapshot[] }>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/accounts`, input),
+    api.post<ComposioAppSetupResult & { apps: ComposioAppSnapshot[] }>(`/tool-connections/${connectionId}/composio/apps/${encodeURIComponent(toolkit)}/accounts`, input),
   runTestCall: (
     connectionId: string,
     input: { agentId: string; toolName: string; parameters?: Record<string, unknown> },
@@ -637,9 +541,9 @@ export const toolsApi = {
   listStdioTemplates: (companyId: string) =>
     api.get<StdioTemplatesResponse>(`/companies/${companyId}/tools/stdio-templates`),
   createStdioTemplate: (companyId: string, input: CreateStdioTemplateInput) =>
-    mutatingApi.post<StdioTemplateSummary>(`/companies/${companyId}/tools/stdio-templates`, input),
+    api.post<StdioTemplateSummary>(`/companies/${companyId}/tools/stdio-templates`, input),
   disableStdioTemplate: (companyId: string, templateId: string, reason?: string | null) =>
-    mutatingApi.post<StdioTemplateSummary>(
+    api.post<StdioTemplateSummary>(
       `/companies/${companyId}/tools/stdio-templates/${encodeURIComponent(templateId)}/disable`,
       { reason: reason ?? null },
     ),
@@ -654,70 +558,34 @@ export const toolsApi = {
   getProfileNewTools: (profileId: string) =>
     api.get<ToolProfileNewToolsReview>(`/tool-profiles/${profileId}/new-tools`),
   reviewProfileNewTools: (profileId: string, input: ReviewNewToolsInput) =>
-    mutatingApi.post<ToolProfileNewToolsReviewResult>(`/tool-profiles/${profileId}/new-tools/review`, input),
+    api.post<ToolProfileNewToolsReviewResult>(`/tool-profiles/${profileId}/new-tools/review`, input),
   createProfile: (companyId: string, input: CreateToolProfileInput) =>
-    mutatingApi.post<ToolProfileWithDetails>(`/companies/${companyId}/tools/profiles`, input),
+    api.post<ToolProfileWithDetails>(`/companies/${companyId}/tools/profiles`, input),
   updateProfile: (profileId: string, input: UpdateToolProfileInput) =>
-    mutatingApi.patch<ToolProfileWithDetails>(`/tool-profiles/${profileId}`, input),
+    api.patch<ToolProfileWithDetails>(`/tool-profiles/${profileId}`, input),
   duplicateProfile: (
     profileId: string,
     input: { name: string; includeAssignments?: boolean },
-  ) => mutatingApi.post<ToolProfileWithDetails>(`/tool-profiles/${profileId}/duplicate`, input),
+  ) => api.post<ToolProfileWithDetails>(`/tool-profiles/${profileId}/duplicate`, input),
   deleteProfile: (
     profileId: string,
     input: { force?: boolean; reassignToProfileId?: string } = {},
-  ) => mutatingApi.delete<{ deleted: true }>(`/tool-profiles/${profileId}`, input),
+  ) => api.delete<{ deleted: true }>(`/tool-profiles/${profileId}`, input),
   addProfileEntry: (profileId: string, input: ToolProfileEntryInput) =>
-    mutatingApi.post<ToolProfileEntry>(`/tool-profiles/${profileId}/entries`, input),
+    api.post<ToolProfileEntry>(`/tool-profiles/${profileId}/entries`, input),
   updateProfileEntry: (entryId: string, input: Partial<ToolProfileEntryInput>) =>
-    mutatingApi.patch<ToolProfileEntry>(`/tool-profile-entries/${entryId}`, input),
+    api.patch<ToolProfileEntry>(`/tool-profile-entries/${entryId}`, input),
   deleteProfileEntry: (entryId: string) =>
-    mutatingApi.delete<ToolProfileEntry>(`/tool-profile-entries/${entryId}`),
+    api.delete<ToolProfileEntry>(`/tool-profile-entries/${entryId}`),
   bindProfile: (companyId: string, profileId: string, input: ToolProfileBindingInput) =>
-    mutatingApi.post<ToolProfileBinding>(`/companies/${companyId}/tools/profiles/${profileId}/bind`, input),
+    api.post<ToolProfileBinding>(`/companies/${companyId}/tools/profiles/${profileId}/bind`, input),
   unbindProfile: (companyId: string, profileId: string, input: UnbindToolProfileInput) =>
-    mutatingApi.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
-  getEffectiveProfilesForAgent: (companyId: string, agentId: string, options?: RequestOptions) => {
-    const path = `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`;
-    if (options?.fresh || options?.signal || connectivity.getSnapshot().status !== "online") {
-      return api.get<ToolProfileEffectiveSummary>(path, options);
-    }
-    const now = Date.now();
-    pruneRecentEffectiveProfilesEntries(now);
-    const key = `${currentEffectiveProfilesOwnerKey()}:${companyId}:${agentId}`;
-    const existing = recentEffectiveProfilesByKey.get(key);
-    if (existing && (existing.expiresAt === null || existing.expiresAt > now)) {
-      return existing.promise;
-    }
-    const entry: RecentEffectiveProfilesEntry = {
-      promise: Promise.resolve(undefined as never),
-      expiresAt: null,
-      cleanupTimer: null,
-    };
-    entry.promise = api.get<ToolProfileEffectiveSummary>(path, options).then(
-      (value) => {
-        if (recentEffectiveProfilesByKey.get(key) === entry) {
-          entry.expiresAt = Date.now() + EFFECTIVE_PROFILES_COALESCE_WINDOW_MS;
-          const timer = setTimeout(() => {
-            if (recentEffectiveProfilesByKey.get(key) === entry) {
-              deleteRecentEffectiveProfilesEntry(key);
-            }
-          }, EFFECTIVE_PROFILES_COALESCE_WINDOW_MS);
-          (timer as { unref?: () => void }).unref?.();
-          entry.cleanupTimer = timer;
-        }
-        return value;
-      },
-      (error) => {
-        if (recentEffectiveProfilesByKey.get(key) === entry) {
-          deleteRecentEffectiveProfilesEntry(key);
-        }
-        throw error;
-      },
-    );
-    recentEffectiveProfilesByKey.set(key, entry);
-    return entry.promise;
-  },
+    api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
+  getEffectiveProfilesForAgent: (companyId: string, agentId: string, options?: RequestOptions) =>
+    api.get<ToolProfileEffectiveSummary>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
+      options,
+    ),
 
   // --- Runtime ---
   listRuntimeSlots: (companyId: string) =>

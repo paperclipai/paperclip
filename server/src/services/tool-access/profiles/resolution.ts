@@ -155,29 +155,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         .where(eq(agents.companyId, companyId));
       return companyAgents.map((agent) => agent.id);
     }
-    const otherAgentIds = [
-      ...new Set(
-        bindings
-          .filter(
-            (binding) =>
-              binding.targetType === "agent" && binding.targetId !== verifiedAgentId,
-          )
-          .map((binding) => binding.targetId),
-      ),
-    ];
-    if (otherAgentIds.length === 0) {
-      return [verifiedAgentId];
-    }
-    const verifiedOthers = await db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(
-        and(
-          eq(agents.companyId, companyId),
-          inArray(agents.id, otherAgentIds),
-        ),
-      );
-    return [verifiedAgentId, ...verifiedOthers.map((agent) => agent.id)];
+    return [verifiedAgentId];
   }
 
   async function resolveEffectiveProfiles<TEntry extends ProfileCatalogEntry, TAllowedTool>(
