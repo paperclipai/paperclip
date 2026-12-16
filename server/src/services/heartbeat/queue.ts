@@ -275,6 +275,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   refreshRunAdmission?: () => Promise<void> | null;
   canStartNewExternalBotWork: (agent: typeof agents.$inferSelect) => Promise<boolean>;
   executeRun: (runId: string) => Promise<void>;
+  onClaimedRunPrefetch?: (run: typeof heartbeatRuns.$inferSelect, agent: typeof agents.$inferSelect) => void;
   releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
@@ -502,6 +503,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     cancelActiveForAgentInternal,
     listCompanyAgentOrgRows,
     executeRun,
+    onClaimedRunPrefetch,
     canStartNewExternalBotWork,
     activeRunExecutionPromises,
     activeWakeupPromises,
@@ -2926,12 +2928,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // Start each run as soon as it is claimed. The claim committed a legacy
         // controller lease that only the run's own execution renews; waiting
         // for the rest of a slow batch to be claimed let that lease lapse.
-        startClaimedRun(claimed);
+        startClaimedRun(claimed, agent);
       }
       return claimedRuns;
     }
 
-    function startClaimedRun(claimedRun: typeof heartbeatRuns.$inferSelect) {
+    function startClaimedRun(
+      claimedRun: typeof heartbeatRuns.$inferSelect,
+      claimedAgent: typeof agents.$inferSelect,
+    ) {
+      onClaimedRunPrefetch?.(claimedRun, claimedAgent);
       const execution = outsideAgentDispatch(() => executeRun(claimedRun.id)).catch((err) => {
         logger.error(
           { err, runId: claimedRun.id },

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { AiConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
+import { logger } from "../../middleware/logger.js";
 import type { agentIdentityService } from "../agent-identity.js";
 import type { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import type { companySkillService } from "../company-skills.js";
@@ -64,10 +65,12 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   runtimeConfig: Record<string, unknown>;
   agentIdentity: ResolvedAgentIdentity | undefined;
   observability: AgentObservabilityLaunchConfig | undefined;
+  observabilityEnabled?: boolean;
   connectionInstructions: ConnectionInstructionsSnapshot | null;
   connectorSkillInstructions: string | null;
   mcpAppContext: unknown;
   skillSnapshotPatch: Record<string, unknown> | null;
+  resolvedSkillVersions?: Record<string, string | null> | null;
   shadowedSkills: Array<{ key: string; shadowedBy: string }>;
   identityRedactorValues: string[];
   hasAiBinding: boolean;
@@ -85,6 +88,31 @@ export function formatWarmTurnPrepareCacheKey(key: WarmTurnPrepareCacheKey): str
   return `${key.companyId}:${key.agentId}:${key.issueId}`;
 }
 
+function normalizeEnvironmentForDigest(env: unknown): unknown {
+  if (!env || typeof env !== "object") return env ?? null;
+  const record = env as Record<string, unknown>;
+  return {
+    id: record.id ?? null,
+    driver: record.driver ?? null,
+    status: record.status ?? null,
+    config: record.config ?? null,
+    envVars: record.envVars ?? null,
+    metadata: record.metadata ?? null,
+  };
+}
+
+export function canonicalSkillVersionsKey(versions: Record<string, string | null> | null | undefined): string {
+  if (!versions) return "";
+  const sorted = Object.entries(versions).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(sorted);
+}
+
+function canonicalShadowedSkillsKey(shadowed: ReadonlyArray<{ key: string; shadowedBy: string }> | undefined): string {
+  if (!shadowed || shadowed.length === 0) return "";
+  const sorted = [...shadowed].sort((a, b) => `${a.key}:${a.shadowedBy}`.localeCompare(`${b.key}:${b.shadowedBy}`));
+  return JSON.stringify(sorted);
+}
+
 export function computeWarmTurnPrepareInputDigest(input: {
   responsibleUserId: string | null;
   selectedEnvironmentId: string | null;
@@ -97,44 +125,64 @@ export function computeWarmTurnPrepareInputDigest(input: {
   requestedExecutionWorkspaceMode: string;
   projectEnv: unknown;
 }): string {
-  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  return createHash("sha256").update(JSON.stringify({
+    ...input,
+    selectedEnvironmentForConfig: normalizeEnvironmentForDigest(input.selectedEnvironmentForConfig),
+  })).digest("hex");
 }
 
 function asString(value: unknown): string {
   return typeof value === "string" ? value : value == null ? "" : String(value);
 }
 
+const FINGERPRINT_KEYS: ReadonlyArray<keyof WarmTurnPrepareRevisionFingerprint> = [
+  "agentConfigDigest",
+  "agentConfigRev",
+  "skillsRev",
+  "skillPoliciesRev",
+  "skillSourcesRev",
+  "projectAccessRev",
+  "secretsRev",
+  "toolConnectionsRev",
+  "connectionGrantsRev",
+  "connectionGrantAccessRev",
+  "toolProfileBindingsRev",
+  "toolAuthPoliciesRev",
+  "toolMcpSkillsRev",
+  "companyMembershipsRev",
+  "chatEndpointsRev",
+  "instructionHeadRev",
+  "instanceSettingsRev",
+  "issueConfigRev",
+  "observabilityRev",
+  "mcpAppViewsRev",
+  "environmentRev",
+  "pluginSettingsRev",
+];
+
+export function diffFingerprints(
+  a: WarmTurnPrepareRevisionFingerprint,
+  b: WarmTurnPrepareRevisionFingerprint,
+): string[] {
+  const changed: string[] = [];
+  for (const key of FINGERPRINT_KEYS) {
+    if (a[key] !== b[key]) changed.push(key);
+  }
+  return changed;
+}
+
 export function fingerprintsEqual(
   a: WarmTurnPrepareRevisionFingerprint,
   b: WarmTurnPrepareRevisionFingerprint,
 ): boolean {
-  return (
-    a.agentConfigDigest === b.agentConfigDigest &&
-    a.agentConfigRev === b.agentConfigRev &&
-    a.skillsRev === b.skillsRev &&
-    a.skillPoliciesRev === b.skillPoliciesRev &&
-    a.skillSourcesRev === b.skillSourcesRev &&
-    a.projectAccessRev === b.projectAccessRev &&
-    a.secretsRev === b.secretsRev &&
-    a.toolConnectionsRev === b.toolConnectionsRev &&
-    a.connectionGrantsRev === b.connectionGrantsRev &&
-    a.connectionGrantAccessRev === b.connectionGrantAccessRev &&
-    a.toolProfileBindingsRev === b.toolProfileBindingsRev &&
-    a.toolAuthPoliciesRev === b.toolAuthPoliciesRev &&
-    a.toolMcpSkillsRev === b.toolMcpSkillsRev &&
-    a.companyMembershipsRev === b.companyMembershipsRev &&
-    a.chatEndpointsRev === b.chatEndpointsRev &&
-    a.instructionHeadRev === b.instructionHeadRev &&
-    a.instanceSettingsRev === b.instanceSettingsRev &&
-    a.issueConfigRev === b.issueConfigRev &&
-    a.observabilityRev === b.observabilityRev &&
-    a.mcpAppViewsRev === b.mcpAppViewsRev &&
-    a.environmentRev === b.environmentRev &&
-    a.pluginSettingsRev === b.pluginSettingsRev
-  );
+  return diffFingerprints(a, b).length === 0;
 }
 
-export async function readWarmTurnPrepareRevisionFingerprint(
+export type WarmTurnFingerprintReadResult =
+  | { ok: true; fingerprint: WarmTurnPrepareRevisionFingerprint; wakeCommentSkillMentions: number }
+  | { ok: false; reason: "empty_row" | "agent_inactive" | "missing_agent_or_issue" | "sql_error"; errorMessage?: string; errorCode?: string };
+
+export async function readWarmTurnPrepareRevisionFingerprintDetailed(
   db: Db,
   params: {
     companyId: string;
@@ -143,7 +191,7 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     selectedEnvironmentId?: string | null;
     wakeCommentIds?: readonly string[];
   },
-): Promise<{ fingerprint: WarmTurnPrepareRevisionFingerprint; wakeCommentSkillMentions: number } | null> {
+): Promise<WarmTurnFingerprintReadResult> {
   try {
     const wakeCommentIds = (params.wakeCommentIds ?? []).filter(
       (id) => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id),
@@ -152,7 +200,7 @@ export async function readWarmTurnPrepareRevisionFingerprint(
       ? sql`(SELECT count(*)::int FROM issue_comments WHERE company_id = ${params.companyId}::uuid AND issue_id = ${params.issueId}::uuid AND id IN (${sql.join(wakeCommentIds.map((id) => sql`${id}::uuid`), sql`, `)}) AND body LIKE '%skill://%')`
       : sql`0::int`;
     const environmentExpr = params.selectedEnvironmentId && /^[0-9a-f-]{36}$/i.test(params.selectedEnvironmentId)
-      ? sql`(SELECT coalesce(status, '') || ':' || coalesce(updated_at::text, '') FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
+      ? sql`(SELECT coalesce(status, '') || ':' || coalesce(driver, '') || ':' || md5(coalesce(config::text, '') || ':' || coalesce(env_vars::text, '') || ':' || coalesce(metadata::text, '')) FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
       : sql`''::text`;
 
     const rows = await db.execute<Record<string, unknown>>(sql`
@@ -172,7 +220,7 @@ export async function readWarmTurnPrepareRevisionFingerprint(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_skills WHERE company_id = ${params.companyId}::uuid) AS tool_mcp_skills_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(md5(string_agg(principal_type || ':' || principal_id || ':' || status || ':' || coalesce(membership_role, ''), ',' ORDER BY id)), '') FROM company_memberships WHERE company_id = ${params.companyId}::uuid) AS company_memberships_rev,
-        (SELECT coalesce(md5(string_agg(id::text || ':' || connection_id::text || ':' || provider || ':' || status || ':' || assigned_agent_id::text || ':' || coalesce(sponsor_user_id, '') || ':' || publication_mode || ':' || external_execution_policy || ':' || communication_instructions || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid) AS chat_endpoints_rev,
+        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid) AS chat_endpoints_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
         (SELECT coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
@@ -183,10 +231,14 @@ export async function readWarmTurnPrepareRevisionFingerprint(
         ${wakeMentionsExpr} AS wake_comment_skill_mentions
     `);
     const row = Array.isArray(rows) ? rows[0] : (rows as { rows?: Record<string, unknown>[] })?.rows?.[0];
-    if (!row) return null;
+    if (!row) return { ok: false, reason: "empty_row" };
     const agentStatus = typeof row.agent_status === "string" ? row.agent_status : null;
-    if (!agentStatus || agentStatus === "paused" || agentStatus === "terminated") return null;
-    if (row.agent_config_digest == null || row.issue_config_rev == null) return null;
+    if (!agentStatus || agentStatus === "paused" || agentStatus === "terminated") {
+      return { ok: false, reason: "agent_inactive" };
+    }
+    if (row.agent_config_digest == null || row.issue_config_rev == null) {
+      return { ok: false, reason: "missing_agent_or_issue" };
+    }
     const fingerprint: WarmTurnPrepareRevisionFingerprint = {
       agentConfigDigest: asString(row.agent_config_digest),
       agentConfigRev: asString(row.agent_config_rev),
@@ -213,12 +265,35 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     };
     const wakeCommentSkillMentions = Number(row.wake_comment_skill_mentions ?? 0);
     return {
+      ok: true,
       fingerprint,
       wakeCommentSkillMentions: Number.isFinite(wakeCommentSkillMentions) ? wakeCommentSkillMentions : 1,
     };
-  } catch {
-    return null;
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errorCode = error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+    logger.warn(
+      { companyId: params.companyId, agentId: params.agentId, issueId: params.issueId, errorCode, errorMessage },
+      "WarmTurnPrepareCache fingerprint query failed",
+    );
+    return { ok: false, reason: "sql_error", errorMessage, errorCode };
   }
+}
+
+export async function readWarmTurnPrepareRevisionFingerprint(
+  db: Db,
+  params: {
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    selectedEnvironmentId?: string | null;
+    wakeCommentIds?: readonly string[];
+  },
+): Promise<{ fingerprint: WarmTurnPrepareRevisionFingerprint; wakeCommentSkillMentions: number } | null> {
+  const result = await readWarmTurnPrepareRevisionFingerprintDetailed(db, params);
+  return result.ok ? { fingerprint: result.fingerprint, wakeCommentSkillMentions: result.wakeCommentSkillMentions } : null;
 }
 
 export function cloneWarmTurnExecutionConfigurationSnapshot(
@@ -241,10 +316,27 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     connectionInstructions: snapshot.connectionInstructions ? { ...snapshot.connectionInstructions } : null,
     mcpAppContext: structuredClone(snapshot.mcpAppContext),
     skillSnapshotPatch: snapshot.skillSnapshotPatch ? structuredClone(snapshot.skillSnapshotPatch) : null,
+    resolvedSkillVersions: snapshot.resolvedSkillVersions ? { ...snapshot.resolvedSkillVersions } : null,
     shadowedSkills: snapshot.shadowedSkills.map((entry) => ({ ...entry })),
     identityRedactorValues: [...snapshot.identityRedactorValues],
   };
 }
+
+export type WarmTurnPrepareCacheLookupResult =
+  | { hit: true; snapshot: WarmTurnExecutionConfigurationSnapshot }
+  | {
+      hit: false;
+      reason:
+        | "no_entry"
+        | "ttl_expired"
+        | "input_digest_changed"
+        | "skill_versions_changed"
+        | "fingerprint_read_failed"
+        | "wake_comment_skill_mentions"
+        | "fingerprint_changed";
+      changedFields?: string[];
+      detail?: string;
+    };
 
 export class WarmTurnPrepareCache {
   private readonly entries = new Map<string, CacheEntry>();
@@ -287,40 +379,82 @@ export class WarmTurnPrepareCache {
     });
   }
 
+  async getValidatedDetailed(
+    db: Db,
+    key: WarmTurnPrepareCacheKey,
+    inputDigest: string,
+    options?: {
+      wakeCommentIds?: readonly string[];
+      selectedEnvironmentId?: string | null;
+      storedSkillVersions?: Record<string, string | null> | null;
+      savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
+    },
+  ): Promise<WarmTurnPrepareCacheLookupResult> {
+    const formatted = formatWarmTurnPrepareCacheKey(key);
+    const entry = this.entries.get(formatted);
+    if (!entry) return { hit: false, reason: "no_entry" };
+    if (this.now() - entry.cachedAtMs > this.ttlMs) {
+      this.entries.delete(formatted);
+      return { hit: false, reason: "ttl_expired" };
+    }
+    if (entry.inputDigest !== inputDigest) {
+      this.entries.delete(formatted);
+      return { hit: false, reason: "input_digest_changed" };
+    }
+    if (options?.storedSkillVersions) {
+      const cachedVersions = entry.snapshot.resolvedSkillVersions;
+      if (
+        !cachedVersions ||
+        canonicalSkillVersionsKey(options.storedSkillVersions) !== canonicalSkillVersionsKey(cachedVersions) ||
+        canonicalShadowedSkillsKey(options.savedShadowedSkills) !== canonicalShadowedSkillsKey(entry.snapshot.shadowedSkills)
+      ) {
+        this.entries.delete(formatted);
+        return { hit: false, reason: "skill_versions_changed" };
+      }
+    }
+    const validation = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      ...key,
+      selectedEnvironmentId: options?.selectedEnvironmentId,
+      wakeCommentIds: options?.wakeCommentIds,
+    });
+    if (!validation.ok) {
+      this.entries.delete(formatted);
+      return {
+        hit: false,
+        reason: "fingerprint_read_failed",
+        detail: validation.errorCode ? `${validation.reason}:${validation.errorCode}` : validation.reason,
+      };
+    }
+    if (validation.wakeCommentSkillMentions > 0) {
+      this.entries.delete(formatted);
+      return { hit: false, reason: "wake_comment_skill_mentions" };
+    }
+    const changedFields = diffFingerprints(entry.fingerprint, validation.fingerprint);
+    if (changedFields.length > 0) {
+      this.entries.delete(formatted);
+      return { hit: false, reason: "fingerprint_changed", changedFields };
+    }
+    this.entries.delete(formatted);
+    this.entries.set(formatted, entry);
+    return { hit: true, snapshot: cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot) };
+  }
+
   async getValidated(
     db: Db,
     key: WarmTurnPrepareCacheKey,
     inputDigest: string,
     wakeCommentIds?: readonly string[],
     selectedEnvironmentId?: string | null,
+    storedSkillVersions?: Record<string, string | null> | null,
+    savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>,
   ): Promise<WarmTurnExecutionConfigurationSnapshot | null> {
-    const formatted = formatWarmTurnPrepareCacheKey(key);
-    const entry = this.entries.get(formatted);
-    if (!entry) return null;
-    if (this.now() - entry.cachedAtMs > this.ttlMs) {
-      this.entries.delete(formatted);
-      return null;
-    }
-    if (entry.inputDigest !== inputDigest) {
-      this.entries.delete(formatted);
-      return null;
-    }
-    const validation = await readWarmTurnPrepareRevisionFingerprint(db, {
-      ...key,
-      selectedEnvironmentId,
+    const result = await this.getValidatedDetailed(db, key, inputDigest, {
       wakeCommentIds,
+      selectedEnvironmentId,
+      storedSkillVersions,
+      savedShadowedSkills,
     });
-    if (
-      !validation ||
-      validation.wakeCommentSkillMentions > 0 ||
-      !fingerprintsEqual(entry.fingerprint, validation.fingerprint)
-    ) {
-      this.entries.delete(formatted);
-      return null;
-    }
-    this.entries.delete(formatted);
-    this.entries.set(formatted, entry);
-    return cloneWarmTurnExecutionConfigurationSnapshot(entry.snapshot);
+    return result.hit ? result.snapshot : null;
   }
 
   invalidate(key: WarmTurnPrepareCacheKey): void {
@@ -348,10 +482,99 @@ export class WarmTurnPrepareCache {
 
 export const defaultWarmTurnPrepareCache = new WarmTurnPrepareCache();
 
+export function getWarmTurnPrepareCacheIneligibilityReason(input: {
+  issueId: string | null;
+  context: Record<string, unknown>;
+  hasStoredSkillVersions?: boolean;
+  storedSkillVersionsInvalid?: boolean;
+  agentStatus: string;
+  trustPresetKind?: string;
+  pinnedSkillTest: unknown;
+  persistedNativeExecutionInput: unknown;
+  adoptingLiveRunner?: boolean;
+  acceptedPlanContinuationWake: boolean;
+  routineId: string | null;
+  usesCloudTrialInference: boolean;
+}): string | null {
+  if (!input.issueId) return "no_issue_id";
+  if (input.agentStatus === "paused" || input.agentStatus === "terminated") return `agent_status:${input.agentStatus}`;
+  if (input.trustPresetKind && input.trustPresetKind !== "standard") return `trust_preset:${input.trustPresetKind}`;
+  if (input.context.forceFreshSession === true) return "force_fresh_session";
+  if (input.context.refreshTools === true || input.context.paperclipRefreshTools === true) return "refresh_tools";
+  if (input.storedSkillVersionsInvalid === true) return "stored_skill_versions_invalid";
+  if (input.pinnedSkillTest) return "pinned_skill_test";
+  if (input.persistedNativeExecutionInput) return "persisted_native_execution_input";
+  if (input.adoptingLiveRunner) return "adopting_live_runner";
+  if (input.acceptedPlanContinuationWake) return "accepted_plan_continuation_wake";
+  if (input.routineId) return "routine_run";
+  if (input.usesCloudTrialInference) return "cloud_trial_inference";
+  return null;
+}
+
+export function recordWarmPrepareCacheLookupTelemetry(params: {
+  runId: string;
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  startedAtMs: number;
+  endedAtMs: number;
+  outcome: "hit" | "miss";
+  reason: string;
+  changedFields?: string[];
+  detail?: string;
+}): {
+  name: string;
+  parentName: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  attributes: Record<string, string>;
+} {
+  logger.info(
+    {
+      runId: params.runId,
+      companyId: params.companyId,
+      agentId: params.agentId,
+      issueId: params.issueId,
+      outcome: params.outcome,
+      reason: params.reason,
+      ...(params.changedFields?.length ? { changedFields: params.changedFields } : {}),
+      ...(params.detail ? { detail: params.detail } : {}),
+      elapsedMs: params.endedAtMs - params.startedAtMs,
+    },
+    params.outcome === "hit" ? "WarmTurnPrepareCache hit" : "WarmTurnPrepareCache miss",
+  );
+  return {
+    name: "warm_prepare_cache",
+    parentName: "task.prepare",
+    startedAtMs: params.startedAtMs,
+    endedAtMs: params.endedAtMs,
+    attributes: {
+      outcome: params.outcome,
+      reason: params.reason,
+      ...(params.changedFields?.length ? { changedFields: params.changedFields.join(",") } : {}),
+      ...(params.detail ? { detail: params.detail } : {}),
+    },
+  };
+}
+
+export function resolveWarmPrepareCacheStoreSkipReason(
+  beforeFp: WarmTurnFingerprintReadResult | null,
+  afterFp: WarmTurnFingerprintReadResult | null,
+): string {
+  if (!beforeFp) return "before_fp_missing";
+  if (!beforeFp.ok) return `before_fp_failed:${beforeFp.reason}`;
+  if (beforeFp.wakeCommentSkillMentions > 0) return "wake_comment_skill_mentions";
+  if (!afterFp) return "after_fp_missing";
+  if (!afterFp.ok) return `after_fp_failed:${afterFp.reason}`;
+  if (afterFp.wakeCommentSkillMentions > 0) return "wake_comment_skill_mentions";
+  return "before_after_fingerprint_changed";
+}
+
 export function isWarmTurnPrepareCacheEligible(input: {
   issueId: string | null;
   context: Record<string, unknown>;
   hasStoredSkillVersions?: boolean;
+  storedSkillVersionsInvalid?: boolean;
   agentStatus: string;
   trustPresetKind?: string;
   pinnedSkillTest: unknown;
@@ -361,16 +584,5 @@ export function isWarmTurnPrepareCacheEligible(input: {
   routineId: string | null;
   usesCloudTrialInference: boolean;
 }): boolean {
-  if (!input.issueId) return false;
-  if (input.agentStatus === "paused" || input.agentStatus === "terminated") return false;
-  if (input.trustPresetKind && input.trustPresetKind !== "standard") return false;
-  if (input.context.forceFreshSession === true) return false;
-  if (input.context.refreshTools === true || input.context.paperclipRefreshTools === true) return false;
-  if (input.hasStoredSkillVersions === true || Object.prototype.hasOwnProperty.call(input.context, "skillVersions")) return false;
-  if (input.pinnedSkillTest) return false;
-  if (input.persistedNativeExecutionInput || input.adoptingLiveRunner) return false;
-  if (input.acceptedPlanContinuationWake) return false;
-  if (input.routineId) return false;
-  if (input.usesCloudTrialInference) return false;
-  return true;
+  return getWarmTurnPrepareCacheIneligibilityReason(input) === null;
 }
