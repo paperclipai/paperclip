@@ -149,6 +149,7 @@ import { AgentAllowedConnectors } from "./agent-detail/AgentAllowedConnectors";
 import { AgentAuditTab } from "./AgentAuditTab";
 import { AgentDirectReports } from "./agent-detail/AgentDirectReports";
 import { instructionFileDateLabel } from "./agent-detail/instruction-file-date";
+import { indexInstructionFiles } from "./agent-detail/instruction-file-index";
 import { AgentConfigSaveBar } from "./agent-detail/AgentConfigSaveBar";
 import { markdownFileName } from "./agent-detail/markdown-file-name";
 import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
@@ -2058,9 +2059,9 @@ export function PromptsTab({
   const currentMode = bundleDraft?.mode ?? persistedMode;
   const currentEntryFile = bundleDraft?.entryFile ?? bundle?.entryFile ?? "AGENTS.md";
   const currentRootPath = bundleDraft?.rootPath ?? persistedRootPath;
-  const fileOptions = useMemo(
-    () => bundle?.files.map((file) => file.path) ?? [],
-    [bundle],
+  const { paths: fileOptions, filesByPath } = useMemo(
+    () => indexInstructionFiles(bundle?.files),
+    [bundle?.files],
   );
   const bundleMatchesDraft = Boolean(
     bundle &&
@@ -2089,7 +2090,7 @@ export function PromptsTab({
   }, [editingFileName]);
   const supportsInlineMediaPreview = persistedMode === "managed";
   const selectedFileExists = bundleMatchesDraft && fileOptions.includes(selectedOrEntryFile);
-  const selectedFileSummary = bundle?.files.find((file) => file.path === selectedOrEntryFile) ?? null;
+  const selectedFileSummary = filesByPath.get(selectedOrEntryFile) ?? null;
   const preliminaryFileKind = classifyInstructionFile({
     path: selectedOrEntryFile,
     binary: selectedFileSummary?.binary,
@@ -2236,7 +2237,7 @@ export function PromptsTab({
   });
 
   const deleteFile = useMutation({
-    mutationFn: (relativePath: string) => agentsApi.deleteInstructionsFile(agent.id, relativePath, companyId, bundle?.files.find(file => file.path === relativePath)?.contentHash),
+    mutationFn: (relativePath: string) => agentsApi.deleteInstructionsFile(agent.id, relativePath, companyId, filesByPath.get(relativePath)?.contentHash),
     onMutate: () => {
       editorInteractedRef.current = false;
       setAwaitingRefresh(true);
@@ -2372,23 +2373,16 @@ export function PromptsTab({
       isSvgInstructionFile(selectedOrEntryFile) &&
       !selectedFileBinary &&
       (selectedFileDetail !== undefined || !selectedFileExists));
-  const fileContentHashByPath = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const file of bundle?.files ?? []) {
-      if (file.contentHash) map.set(file.path, file.contentHash);
-    }
-    return map;
-  }, [bundle?.files]);
-  const selectedFileContentHash = selectedFileDetail?.contentHash ?? selectedFileSummary?.contentHash;
+  const selectedFileContentHash =
+    selectedFileSummary?.contentHash ?? selectedFileDetail?.contentHash;
   const resolveRelativeAssetUrl = useCallback(
-    (relativePath: string) => {
-      const version =
-        relativePath === selectedOrEntryFile
-          ? selectedFileContentHash
-          : fileContentHashByPath.get(relativePath);
-      return agentsApi.rawInstructionsFile(agent.id, relativePath, companyId, version);
-    },
-    [agent.id, companyId, fileContentHashByPath, selectedFileContentHash, selectedOrEntryFile],
+    (relativePath: string) => agentsApi.rawInstructionsFile(
+      agent.id,
+      relativePath,
+      companyId,
+      filesByPath.get(relativePath)?.contentHash,
+    ),
+    [agent.id, companyId, filesByPath],
   );
   const bundleDirty = Boolean(
     bundleDraft &&
@@ -2749,7 +2743,7 @@ export function PromptsTab({
             wrapLabels={false}
             fileRowClassName={(node) => cn("agent-instruction-file-row font-mono", pendingFiles.includes(node.path) && "agent-instruction-file-pending italic text-muted-foreground/60")}
             renderFileExtra={(node) => {
-              const file = bundle?.files.find((entry) => entry.path === node.path);
+              const file = filesByPath.get(node.path);
               if (!file) return null;
               if (file.deprecated) {
                 return (

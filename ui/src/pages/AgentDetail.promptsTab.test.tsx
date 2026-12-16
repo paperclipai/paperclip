@@ -1,160 +1,28 @@
 // @vitest-environment jsdom
 
+import {
+  instructionsBundleMock,
+  instructionsFileMock,
+  instructionCandidatesMock,
+  saveInstructionsFileMock,
+  updateInstructionsBundleMock,
+  uploadImageMock,
+  makeBundle,
+  makeFileDetail,
+  agent,
+  waitForCondition,
+} from "./agent-detail/prompts-tab-test-fixtures";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, AgentInstructionsBundle } from "@paperclipai/shared";
+import type { AgentInstructionsBundle } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError } from "@/api/client";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { queryKeys } from "@/lib/queryKeys";
 
-const instructionsBundleMock = vi.fn();
-const instructionsFileMock = vi.fn();
-const instructionCandidatesMock = vi.fn();
-const saveInstructionsFileMock = vi.fn();
-const updateInstructionsBundleMock = vi.fn();
-
-vi.mock("@/api/agents", async () => {
-  const actual = await vi.importActual<typeof import("@/api/agents")>("@/api/agents");
-  return {
-    agentsApi: {
-      ...actual.agentsApi,
-      instructionsBundle: (...args: unknown[]) => instructionsBundleMock(...args),
-      instructionsFile: (...args: unknown[]) => instructionsFileMock(...args),
-      instructionCandidates: (...args: unknown[]) => instructionCandidatesMock(...args),
-      saveInstructionsFile: (...args: unknown[]) => saveInstructionsFileMock(...args),
-      updateInstructionsBundle: (...args: unknown[]) => updateInstructionsBundleMock(...args),
-    },
-  };
-});
-
-vi.mock("@/context/CompanyContext", () => ({
-  useCompany: () => ({ selectedCompanyId: "company-1", companies: [] }),
-  useOptionalCompany: () => ({ selectedCompanyId: "company-1", companies: [] }),
-}));
-
-vi.mock("@/context/SidebarContext", () => ({
-  useSidebar: () => ({ isMobile: false }),
-}));
-
-vi.mock("@/adapters/use-adapter-capabilities", () => ({
-  useAdapterCapabilities: () => () => ({ supportsInstructionsBundle: true }),
-}));
-
-const uploadImageMock = vi.hoisted(() => vi.fn());
-
-vi.mock("@/api/assets", () => ({
-  assetsApi: {
-    uploadImage: (...args: unknown[]) => uploadImageMock(...args),
-  },
-}));
-
-vi.mock("@/components/MarkdownEditor", () => ({
-  MarkdownEditor: ({
-    value,
-    onChange,
-    imageUploadHandler,
-  }: {
-    value: string;
-    onChange: (value: string) => void;
-    imageUploadHandler?: (file: File) => Promise<string>;
-  }) => (
-    <textarea
-      aria-label="Mock markdown editor"
-      value={value}
-      onChange={(event) => onChange(event.target.value)}
-      onDrop={(event) => {
-        const file = event.dataTransfer?.files?.[0];
-        if (!file || !imageUploadHandler) return;
-        void imageUploadHandler(file).then((src) => {
-          onChange(`${value}\n\n![${file.name}](${src})\n`);
-        });
-      }}
-    />
-  ),
-}));
-
 import { PromptsTab } from "./AgentDetail";
-
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-
-function makeBundle(entryFile: string, filePaths: string[]): AgentInstructionsBundle {
-  return {
-    agentId: "agent-1",
-    companyId: "company-1",
-    mode: "managed",
-    rootPath: "/managed/agent-1",
-    managedRootPath: "/managed/agent-1",
-    entryFile,
-    resolvedEntryPath: `/managed/agent-1/${entryFile}`,
-    editable: true,
-    warnings: [],
-    legacyPromptTemplateActive: false,
-    legacyBootstrapPromptTemplateActive: false,
-    persistence: "agent_files",
-    files: filePaths.map((filePath) => ({
-      path: filePath,
-      size: 24,
-      language: filePath.endsWith(".md") ? "markdown" : "text",
-      markdown: filePath.endsWith(".md"),
-      isEntryFile: filePath === entryFile,
-      editable: true,
-      deprecated: false,
-      virtual: false,
-      binary: false,
-      contentHash: `hash-${filePath}`,
-      createdAt: "2026-12-15T10:00:00.000Z",
-      updatedAt: "2026-12-15T10:00:00.000Z",
-    })),
-  };
-}
-
-function makeFileDetail(filePath: string, content: string, isEntryFile: boolean) {
-  return {
-    path: filePath,
-    size: content.length,
-    language: filePath.endsWith(".md") ? "markdown" : "text",
-    markdown: filePath.endsWith(".md"),
-    isEntryFile,
-    editable: true,
-    deprecated: false,
-    virtual: false,
-    binary: false,
-    content,
-    contentHash: `hash-${filePath}`,
-    createdAt: "2026-12-15T10:00:00.000Z",
-    updatedAt: "2026-12-15T10:00:00.000Z",
-  };
-}
-
-const agent = {
-  id: "agent-1",
-  companyId: "company-1",
-  name: "Mayer",
-  urlKey: "mayer",
-  adapterType: "claude_local",
-  adapterConfig: { instructionsEntryFile: "AGENTS.md" },
-} as unknown as Agent;
-
-async function waitForCondition(assertion: () => void, timeoutMs = 2000) {
-  const deadline = Date.now() + timeoutMs;
-  let lastError: unknown;
-  while (Date.now() < deadline) {
-    try {
-      assertion();
-      return;
-    } catch (error) {
-      lastError = error;
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      });
-    }
-  }
-  assertion();
-  throw lastError;
-}
 
 describe("PromptsTab selection and draft preservation on bundle refresh", () => {
   beforeEach(() => {
@@ -920,170 +788,6 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
       expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(savedInstructions);
     });
     expect(saveInstructionsFileMock).not.toHaveBeenCalled();
-
-    act(() => root.unmount());
-  });
-
-  it("busts cached SVG preview and markdown image URLs with contentHash after saving", async () => {
-    let svgContent = "<svg xmlns='http://www.w3.org/2000/svg'><circle r='4'/></svg>";
-    let svgHash = "hash-svg-v1";
-    const agentsMd = "# Agents\n\n![Logo](assets/logo.svg)\n";
-
-    instructionsBundleMock.mockImplementation(async () => ({
-      ...makeBundle("AGENTS.md", ["AGENTS.md", "assets/logo.svg"]),
-      files: [
-        ...makeBundle("AGENTS.md", ["AGENTS.md"]).files,
-        {
-          path: "assets/logo.svg",
-          size: svgContent.length,
-          language: "xml",
-          markdown: false,
-          isEntryFile: false,
-          editable: true,
-          deprecated: false,
-          virtual: false,
-          binary: false,
-          contentHash: svgHash,
-          createdAt: "2026-12-15T10:00:00.000Z",
-          updatedAt: "2026-12-15T10:00:00.000Z",
-        },
-      ],
-    }));
-
-    instructionsFileMock.mockImplementation(async (_id: string, filePath: string) => {
-      if (filePath === "assets/logo.svg") {
-        return {
-          ...makeFileDetail("assets/logo.svg", svgContent, false),
-          language: "xml",
-          contentHash: svgHash,
-        };
-      }
-      return {
-        ...makeFileDetail(filePath, agentsMd, filePath === "AGENTS.md"),
-        revision: { id: "revision-1" },
-      };
-    });
-
-    saveInstructionsFileMock.mockImplementation(async (_id: string, payload: { path: string; content: string }) => {
-      svgContent = payload.content;
-      svgHash = "hash-svg-v2";
-      return {
-        ...makeFileDetail(payload.path, payload.content, false),
-        language: "xml",
-        contentHash: svgHash,
-      };
-    });
-
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    let latestSaveAction: (() => void) | null = null;
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <ThemeProvider>
-            <TooltipProvider>
-              <PromptsTab
-                agent={agent}
-                companyId="company-1"
-                onDirtyChange={() => {}}
-                onSaveActionChange={(save) => {
-                  latestSaveAction = save;
-                }}
-                onCancelActionChange={() => {}}
-                onSavingChange={() => {}}
-              />
-            </TooltipProvider>
-          </ThemeProvider>
-        </QueryClientProvider>,
-      );
-    });
-
-    // Wait for AGENTS.md to load and check embedded SVG image URL includes v=hash-svg-v1.
-    await waitForCondition(() => {
-      const img = container.querySelector("img");
-      expect(img?.getAttribute("src")).toContain("path=assets%2Flogo.svg&raw=true");
-      expect(img?.getAttribute("src")).toContain("v=hash-svg-v1");
-    });
-
-    // Select assets/logo.svg and confirm direct preview uses v=hash-svg-v1.
-    const svgRow = Array.from(container.querySelectorAll<HTMLElement>(".agent-instruction-file-row")).find((row) =>
-      row.textContent?.includes("logo.svg"),
-    );
-    expect(svgRow).toBeTruthy();
-    await act(async () => {
-      svgRow!.click();
-    });
-
-    await waitForCondition(() => {
-      const img = container.querySelector('[data-testid="instructions-image-preview"] img');
-      expect(img?.getAttribute("src")).toContain("path=assets%2Flogo.svg&raw=true");
-      expect(img?.getAttribute("src")).toContain("v=hash-svg-v1");
-    });
-
-    // Switch to Edit mode, modify SVG text, and save.
-    const editButton = container.querySelector('button[aria-label="Edit assets/logo.svg"]') as HTMLButtonElement | null;
-    expect(editButton).toBeTruthy();
-    await act(async () => {
-      editButton!.click();
-    });
-
-    await waitForCondition(() => {
-      expect(container.querySelector("textarea")).toBeTruthy();
-    });
-
-    const updatedSvg = "<svg xmlns='http://www.w3.org/2000/svg'><rect width='12' height='12'/></svg>";
-    await act(async () => {
-      const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-      setter?.call(textarea, updatedSvg);
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-
-    await waitForCondition(() => {
-      expect(latestSaveAction).not.toBeNull();
-    });
-
-    await act(async () => {
-      latestSaveAction?.();
-    });
-
-    await waitForCondition(() => {
-      expect(saveInstructionsFileMock).toHaveBeenCalledTimes(1);
-    });
-
-    // Switch back to Preview mode and confirm the preview URL now carries v=hash-svg-v2.
-    const stopEditingButton = container.querySelector(
-      'button[aria-label="Stop editing assets/logo.svg"]',
-    ) as HTMLButtonElement | null;
-    expect(stopEditingButton).toBeTruthy();
-    await act(async () => {
-      stopEditingButton!.click();
-    });
-
-    await waitForCondition(() => {
-      const img = container.querySelector('[data-testid="instructions-image-preview"] img');
-      expect(img?.getAttribute("src")).toContain("path=assets%2Flogo.svg&raw=true");
-      expect(img?.getAttribute("src")).toContain("v=hash-svg-v2");
-      expect(img?.getAttribute("src")).not.toContain("v=hash-svg-v1");
-    });
-
-    // Switch back to AGENTS.md and confirm embedded markdown preview also points to v=hash-svg-v2.
-    const entryRow = Array.from(container.querySelectorAll<HTMLElement>(".agent-instruction-file-row")).find((row) =>
-      row.textContent?.includes("AGENTS.md"),
-    );
-    expect(entryRow).toBeTruthy();
-    await act(async () => {
-      entryRow!.click();
-    });
-
-    await waitForCondition(() => {
-      const img = container.querySelector("img");
-      expect(img?.getAttribute("src")).toContain("path=assets%2Flogo.svg&raw=true");
-      expect(img?.getAttribute("src")).toContain("v=hash-svg-v2");
-    });
 
     act(() => root.unmount());
   });

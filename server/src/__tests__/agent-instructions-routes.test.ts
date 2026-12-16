@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { boardActor, makeAgent, makeReflectionCoachAgent, requestApp } from "./helpers/agent-instructions-route-fixtures.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { unprocessable } from "../errors.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
@@ -96,16 +97,6 @@ vi.mock("../adapters/index.js", () => ({
   listAdapterModels: vi.fn(),
 }));
 
-function boardActor() {
-  return {
-    type: "board",
-    userId: "local-board",
-    companyIds: ["company-1"],
-    source: "local_implicit",
-    isInstanceAdmin: false,
-  };
-}
-
 const routeModules = hoistModuleGraph(() => {
   vi.doUnmock("../routes/agents.js");
   vi.doUnmock("../routes/authz.js");
@@ -128,67 +119,6 @@ async function createApp(actor: Record<string, unknown> = boardActor(), db: Reco
   app.use("/api", routeModules.value.agentRoutes(db as any));
   app.use(routeModules.value.errorHandler);
   return app;
-}
-
-async function requestApp(
-  app: express.Express,
-  buildRequest: (baseUrl: string) => request.Test,
-) {
-  const { createServer } = await vi.importActual<typeof import("node:http")>("node:http");
-  const server = createServer(app);
-  try {
-    await new Promise<void>((resolve) => {
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Expected HTTP server to listen on a TCP port");
-    }
-    return await buildRequest(`http://127.0.0.1:${address.port}`);
-  } finally {
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => {
-          if (error) reject(error);
-          else resolve();
-        });
-      });
-    }
-  }
-}
-
-function makeAgent() {
-  return {
-    id: "11111111-1111-4111-8111-111111111111",
-    companyId: "company-1",
-    name: "Agent",
-    role: "engineer",
-    title: "Engineer",
-    status: "active",
-    reportsTo: null,
-    capabilities: null,
-    adapterType: "codex_local",
-    adapterConfig: {},
-    runtimeConfig: {},
-    defaultEnvironmentId: null,
-    permissions: null,
-    updatedAt: new Date(),
-  };
-}
-
-function makeReflectionCoachAgent(overrides: Record<string, unknown> = {}) {
-  return {
-    ...makeAgent(),
-    id: "22222222-2222-4222-8222-222222222222",
-    name: "Reflection Coach",
-    metadata: {
-      paperclipBuiltInAgent: {
-        key: "reflection-coach",
-        featureKeys: ["reflection-coach"],
-      },
-    },
-    ...overrides,
-  };
 }
 
 describe("agent instructions bundle routes", () => {
@@ -800,7 +730,6 @@ describe("agent instructions bundle routes", () => {
     expect(svgRes.headers["content-disposition"]).toContain('inline; filename="logo.svg"');
     expect(svgRes.headers["cache-control"]).toBe("private, no-store");
 
-    // Versioned raw requests allow short private caching and stream updated bytes for a new version hash.
     const svgV2Bytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><rect width='8' height='8'/></svg>", "utf8");
     mockDownloadAgentFile.mockResolvedValueOnce({ size: svgV2Bytes.length, stream: Readable.from([svgV2Bytes]) });
     const versionedSvgRes = await requestApp(await createApp(), url => request(url)
