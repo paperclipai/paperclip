@@ -174,6 +174,28 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     }
   }
 
+  async function resolveEligibleAccess<TEntry extends ProfileCatalogMatch>(input: {
+    companyId: string;
+    agentId: string;
+    activeProfiles: Array<Pick<typeof toolProfiles.$inferSelect, "id" | "defaultAction">>;
+    entries: Array<ProfileEntryMatch & { profileId: string; effect: string }>;
+    catalog: TEntry[];
+    installedConnections: ToolConnection[];
+  }) {
+    const eligibleCatalog = await filterCatalogByConnectionInstalls(
+      input.companyId,
+      input.agentId,
+      input.catalog,
+      input.installedConnections,
+    );
+    const { allowedCatalogIds, allowedToolNames } = resolveCatalogAccess(
+      input.activeProfiles,
+      input.entries,
+      eligibleCatalog,
+    );
+    return { eligibleCatalog, allowedCatalogIds, allowedToolNames };
+  }
+
   async function resolveEffectiveProfiles<TEntry extends ProfileCatalogEntry, TAllowedTool>(
     companyId: string,
     agentId: string,
@@ -227,8 +249,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       list.push(binding);
       bindingsByProfile.set(binding.profileId, list);
     }
-    const eligibleCatalog = await filterCatalogByConnectionInstalls(companyId, agentId, catalog, installedConnections);
-    const { allowedCatalogIds, allowedToolNames } = resolveCatalogAccess(activeProfiles, entries, eligibleCatalog);
+    const { eligibleCatalog, allowedCatalogIds, allowedToolNames } = await resolveEligibleAccess({
+      companyId,
+      agentId,
+      activeProfiles,
+      entries,
+      catalog,
+      installedConnections,
+    });
     const getCatalogById = createCatalogById(eligibleCatalog);
     const details: ToolProfileWithDetails[] = activeProfiles.map((profile) =>
       buildProfileDetails({
@@ -269,13 +297,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     ]);
     const entries = catalog.length === 0 ? [] : await db.select({
       profileId: toolProfileEntries.profileId,
-      effect: toolProfileEntries.effect,
-      selectorType: toolProfileEntries.selectorType,
-      applicationId: toolProfileEntries.applicationId,
-      connectionId: toolProfileEntries.connectionId,
-      catalogEntryId: toolProfileEntries.catalogEntryId,
-      toolName: toolProfileEntries.toolName,
-      riskLevel: toolProfileEntries.riskLevel,
+      ...profileSummaryEntryColumns,
     }).from(toolProfileEntries).where(and(
       eq(toolProfileEntries.companyId, companyId), inArray(toolProfileEntries.profileId, activeProfiles.map(profile => profile.id)),
       or(
@@ -286,8 +308,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         and(eq(toolProfileEntries.selectorType, "risk_level"), catalogValuesContain(toolProfileEntries.riskLevel, catalog.map(entry => entry.riskLevel))),
       ),
     ));
-    const eligibleCatalog = await filterCatalogByConnectionInstalls(companyId, agentId, catalog, installedConnections);
-    const { allowedCatalogIds } = resolveCatalogAccess(activeProfiles, entries, eligibleCatalog);
+    const { eligibleCatalog, allowedCatalogIds } = await resolveEligibleAccess({
+      companyId,
+      agentId,
+      activeProfiles,
+      entries,
+      catalog,
+      installedConnections,
+    });
     return {
       allowedConnectionIds: [...new Set(eligibleCatalog.filter(entry => allowedCatalogIds.has(entry.id)).map(entry => entry.connectionId))],
       installedConnections,
@@ -344,17 +372,14 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
         ),
       installedConnectionsPromise,
     ]);
-    const eligibleCatalog = await filterCatalogByConnectionInstalls(
+    const { eligibleCatalog, allowedCatalogIds } = await resolveEligibleAccess({
       companyId,
       agentId,
-      catalog,
-      installedConnections,
-    );
-    const { allowedCatalogIds } = resolveCatalogAccess(
       activeProfiles,
       entries,
-      eligibleCatalog,
-    );
+      catalog,
+      installedConnections,
+    });
     return projectEffectiveToolProfileConnections({
       agentId,
       profileIds: activeProfileIds,

@@ -2112,24 +2112,20 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
     });
-    // Refresh only the specific routine history query that owns this issue
-    // (by routine_execution originId or because the issue is already listed
-    // in its cached pages), leaving routine history untouched on unrelated
-    // company-wide issue updates.
-    const originRoutineId = readString(details?.originKind) === "routine_execution"
-      ? readString(details?.originId)
-      : null;
-    const cachedRoutineHistories = queryClient.getQueriesData<{ pages?: Array<Array<{ id?: string }>> }>({
-      queryKey: ["routines", "history", companyId],
-    });
-    for (const [historyKey, data] of cachedRoutineHistories) {
-      const keyRoutineId = typeof historyKey[3] === "string" ? historyKey[3] : null;
-      const matchesOrigin = Boolean(originRoutineId && keyRoutineId === originRoutineId);
-      const containsIssue = Boolean(
-        entityId && data?.pages?.some((page) => Array.isArray(page) && page.some((row) => row?.id === entityId)),
-      );
-      if (matchesOrigin || containsIssue) {
-        queryClient.invalidateQueries({ queryKey: historyKey, exact: true });
+    // Refresh only cached routine history queries that already list this issue,
+    // leaving routine history untouched on unrelated company-wide issue updates
+    // (new runs invalidate ["routines"] via routine_run events).
+    if (entityId && typeof queryClient.getQueriesData === "function") {
+      const cachedRoutineHistories = queryClient.getQueriesData<{ pages?: Array<Array<{ id?: string }>> }>({
+        queryKey: queryKeys.routines.historyPrefix(companyId),
+      });
+      for (const [historyKey, data] of cachedRoutineHistories) {
+        const containsIssue = Boolean(
+          data?.pages?.some((page) => Array.isArray(page) && page.some((row) => row?.id === entityId)),
+        );
+        if (containsIssue) {
+          queryClient.invalidateQueries({ queryKey: historyKey, exact: true });
+        }
       }
     }
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {

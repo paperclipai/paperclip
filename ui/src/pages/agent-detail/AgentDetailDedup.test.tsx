@@ -275,7 +275,7 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(historyKey)),
     ).toBe(true);
 
-    // 3. issue.created for a new task with originKind=routine_execution and matching originId DOES invalidate it
+    // 3. routine_run activity event invalidates ["routines"] (covering routineHistoryQueryKey)
     invalidateSpy.mockClear();
     __liveUpdatesTestUtils.handleLiveEvent(
       queryClient,
@@ -287,10 +287,10 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
         type: "activity.logged",
         createdAt: new Date().toISOString(),
         payload: {
-          entityType: "issue",
-          entityId: "issue-routine-task-2",
-          action: "issue.created",
-          details: { originKind: "routine_execution", originId: routineId },
+          entityType: "routine_run",
+          entityId: "run-1",
+          action: "routine.run_triggered",
+          details: {},
         },
       },
       pushToast,
@@ -298,7 +298,7 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       currentActor,
     );
     expect(
-      invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(historyKey)),
+      invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(["routines"])),
     ).toBe(true);
   });
 

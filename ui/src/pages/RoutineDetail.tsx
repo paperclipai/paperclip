@@ -57,7 +57,7 @@ import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecen
 export const ROUTINE_HISTORY_PAGE_SIZE = 20;
 
 export function routineHistoryQueryKey(companyId: string, routineId: string) {
-  return ["routines", "history", companyId, routineId] as const;
+  return queryKeys.routines.history(companyId, routineId);
 }
 
 /** `/routines/:routineId` and its two sub-views; every older section address redirects here. */
