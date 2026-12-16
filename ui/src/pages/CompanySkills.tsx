@@ -4361,7 +4361,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
       pushToast({
         tone: "success",
         title: "Skills imported",
-        body: `${result.imported.length} skill${result.imported.length === 1 ? "" : "s"} added.`,
+        body: `${result.imported.length} skill${result.imported.length === 1 ? "" : "s"} added to the library. Agents can discover them on demand — pin on an agent only if always-on.`,
       });
       if (result.warnings[0]) {
         pushToast({ tone: "warn", title: "Import warnings", body: result.warnings[0] });
@@ -4694,8 +4694,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         title: result.action === "created" ? "Skill installed" : result.action === "updated" ? "Skill updated" : "Skill is up to date",
         body: result.action === "created"
           ? enabledCount > 0
-            ? `${result.skill.name} — enabled for ${enabledCount} agent${enabledCount === 1 ? "" : "s"}.`
-            : `${result.skill.name} is in the library but not enabled for any agent yet. Use "Add to agent" to enable it.`
+            ? `${result.skill.name} — pinned always-on for ${enabledCount} agent${enabledCount === 1 ? "" : "s"} and available on demand in the library.`
+            : `${result.skill.name} is in the library and available on demand. Pin it on an agent only if it should be always-on.`
           : result.skill.name,
       });
       if (enableFailures > 0) {

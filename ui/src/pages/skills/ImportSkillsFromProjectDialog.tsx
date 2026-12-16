@@ -35,6 +35,8 @@ import { useToastActions } from "../../context/ToastContext";
 import { queryKeys } from "../../lib/queryKeys";
 import { skillStudioRoute } from "../../lib/company-skill-routes";
 import { Button } from "@/components/ui/button";
+import { InlineBanner } from "@/components/InlineBanner";
+import { RECOMMENDED_MAX_PINNED_SKILLS } from "../agent-skills/AgentSkillsTab";
 import {
   Dialog,
   DialogContent,
@@ -1057,6 +1059,13 @@ function SelectStep({
           />
         </div>
       </div>
+      {selection.size > RECOMMENDED_MAX_PINNED_SKILLS && (
+        <div className="shrink-0 border-b border-border/60 px-5 py-2.5">
+          <InlineBanner tone="warning" compact>
+            {selection.size} skills selected. Imported skills are available on demand in the library — keep always-on pinned skills per agent to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+          </InlineBanner>
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {groups.length === 0 ? (
           <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">

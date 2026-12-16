@@ -19,6 +19,8 @@ import { QueryErrorState, useQueryView } from '@/components/QueryView';
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from '@/components/ui/command';
 import { appSourceConnectHref } from './apps/app-connect-policy';
 import { Button } from '@/components/ui/button';
+import { InlineBanner } from '@/components/InlineBanner';
+import { RECOMMENDED_MAX_PINNED_SKILLS } from './agent-skills/AgentSkillsTab';
 import { Input } from '@/components/ui/input';
 import { RadioCardGroup } from '@/components/ui/radio-card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -372,6 +374,11 @@ function SourceDialog({ companyId, source, onClose, onSaved }: {
           {candidates[0] && <Button variant="outline" size="sm" onClick={() => setPreview({ skill: candidates[0]!, repository: true })}><FileText className="size-4" />View {repositoryPackage?.files.length ?? 0} {repositoryPackage?.files.length === 1 ? 'file' : 'files'}</Button>}
         </> : null}
         {selectionTree}
+        {selectedCount > RECOMMENDED_MAX_PINNED_SKILLS ? (
+          <InlineBanner tone="warning" compact>
+            {selectedCount} skills selected. Imported skills are available on demand in the library — if you assign them to an agent later, keep always-on pinned skills to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+          </InlineBanner>
+        ) : null}
         <SkillImportWarnings warnings={warnings} />
       </div>}
       {error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}{' '}<Link onClick={rememberReturn} to={connectHref} className="underline">Connect a GitHub account</Link></p>}

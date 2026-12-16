@@ -1,0 +1,125 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  PROVIDER_SKILL_LIMITS,
+  RECOMMENDED_MAX_PINNED_SKILLS,
+  validateAgentSkillLimits,
+} from "../services/agent-skill-limits.js";
+
+const tempDirs: string[] = [];
+
+async function makeSkillDir(files: Record<string, string | Buffer>): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "paperclip-skill-limit-"));
+  tempDirs.push(dir);
+  for (const [relativePath, content] of Object.entries(files)) {
+    await writeFile(path.join(dir, relativePath), content);
+  }
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe("agent-skill-limits", () => {
+  it("exports the verified provider caps and recommended soft budget", () => {
+    expect(RECOMMENDED_MAX_PINNED_SKILLS).toBe(10);
+    expect(PROVIDER_SKILL_LIMITS.aws_agentcore.maxSkills).toBe(49);
+    expect(PROVIDER_SKILL_LIMITS.claude_managed.maxSkills).toBe(499);
+    expect(PROVIDER_SKILL_LIMITS.claude_managed.maxTotalBytes).toBe(32 * 1024 * 1024);
+    expect(PROVIDER_SKILL_LIMITS.cursor_cloud.maxTotalFiles).toBe(1024);
+    expect(PROVIDER_SKILL_LIMITS.cursor_cloud.maxTotalBytes).toBe(1024 * 1024);
+    expect(PROVIDER_SKILL_LIMITS.cursor_cloud.requireUtf8Text).toBe(true);
+  });
+
+  it("rejects aws_agentcore agents above 49 skills and allows 49 skills", async () => {
+    const keys49 = Array.from({ length: 49 }, (_, i) => `org/skill-${i + 1}`);
+    const ok = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "aws_agentcore" },
+      desiredSkills: keys49,
+      runtimeSkillEntries: [],
+    });
+    expect(ok).toEqual({ ok: true });
+
+    const keys50 = [...keys49, "org/skill-50"];
+    const exceeded = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "aws_agentcore" },
+      desiredSkills: keys50,
+      runtimeSkillEntries: [],
+    });
+    expect(exceeded).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "aws_agentcore",
+      limit: 49,
+      current: 50,
+    });
+  });
+
+  it("rejects claude_managed agents above 499 skills", async () => {
+    const keys500 = Array.from({ length: 500 }, (_, i) => `org/skill-${i + 1}`);
+    const exceeded = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "claude_managed" },
+      desiredSkills: keys500,
+      runtimeSkillEntries: [],
+    });
+    expect(exceeded).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "claude_managed",
+      limit: 499,
+      current: 500,
+    });
+  });
+
+  it("rejects cursor_cloud skills containing binary files or exceeding 1 MiB", async () => {
+    const binaryDir = await makeSkillDir({
+      "SKILL.md": "# Binary skill\n",
+      "asset.bin": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]),
+    });
+    const binaryResult = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud" },
+      desiredSkills: ["org/binary-skill"],
+      runtimeSkillEntries: [{ key: "org/binary-skill", source: binaryDir }],
+    });
+    expect(binaryResult).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "cursor_cloud",
+      limit: "utf8_text",
+    });
+
+    const largeDir = await makeSkillDir({
+      "SKILL.md": "a".repeat(1024 * 1024 + 64),
+    });
+    const largeResult = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud" },
+      desiredSkills: ["org/large-skill"],
+      runtimeSkillEntries: [{ key: "org/large-skill", source: largeDir }],
+    });
+    expect(largeResult).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "cursor_cloud",
+      limit: 1024 * 1024,
+    });
+  });
+
+  it("allows legacy non-runner adapters without enforcing native provider caps", async () => {
+    const keys60 = Array.from({ length: 60 }, (_, i) => `org/skill-${i + 1}`);
+    const result = await validateAgentSkillLimits({
+      adapterType: "claude_local",
+      adapterConfig: { provider: "aws_agentcore" },
+      desiredSkills: keys60,
+      runtimeSkillEntries: [],
+    });
+    expect(result).toEqual({ ok: true });
+  });
+});
