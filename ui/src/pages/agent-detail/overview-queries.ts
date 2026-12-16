@@ -48,29 +48,23 @@ export function agentOverviewRecentIssuesQueryOptions(input: {
 export function agentDetailHeartbeatsQueryOptions(input: {
   companyId: string | null | undefined;
   agentId: string | null | undefined;
-  needsRunData: boolean;
   enabled: boolean;
   listHeartbeats?: typeof heartbeatsApi.list;
 }) {
   const listHeartbeats = input.listHeartbeats ?? heartbeatsApi.list;
-  const summaryOnly = !input.needsRunData;
   const baseKey = queryKeys.heartbeats(input.companyId ?? "__none__", input.agentId ?? undefined);
   return {
-    queryKey: summaryOnly ? ([...baseKey, "summary"] as const) : baseKey,
+    queryKey: [...baseKey, "summary"] as const,
     queryFn: () =>
       listHeartbeats(
         input.companyId!,
         input.agentId ?? undefined,
         HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
-        summaryOnly ? { summary: true } : {},
+        { summary: true },
       ),
     enabled: Boolean(input.companyId && input.agentId && input.enabled),
-    ...(summaryOnly
-      ? {
-          staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
-          refetchOnWindowFocus: false as const,
-        }
-      : {}),
+    staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
   };
 }
 

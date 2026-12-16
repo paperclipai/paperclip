@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
+import { QueryClient } from "@tanstack/react-query";
+import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipai/shared";
 import { queryKeys } from "../lib/queryKeys";
+import { runMetrics } from "./AgentDetail";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
@@ -38,48 +40,173 @@ describe("AgentDetail overview query bounds", () => {
     expect(OVERVIEW_RECENT_TASKS_LIMIT).toBe(5);
   });
 
-  it("uses summary=true with overview freshness settings on overview, and preserves default freshness on run-detail", async () => {
-    const listHeartbeats = vi.fn().mockResolvedValue([]);
+  it("always uses summary=true with shared freshness settings so Overview -> Run Detail reuses cache with zero non-summary fetches", async () => {
+    const summaryRow = {
+      id: "run-1",
+      companyId: "company-1",
+      agentId: "agent-1",
+      status: "succeeded",
+      usageJson: null,
+      resultJson: null,
+      inputTokens: "1200",
+      outputTokens: "350",
+      cachedInputTokens: "400",
+      totalTokens: null,
+      costUsd: "0.0125",
+    } as unknown as HeartbeatRun;
+    const listHeartbeats = vi.fn().mockResolvedValue([summaryRow]);
+    const getRunDetail = vi.fn().mockResolvedValue({
+      ...summaryRow,
+      usageJson: { inputTokens: 1200, outputTokens: 350, cachedInputTokens: 400, provider: "anthropic", model: "claude-sonnet-4-6" },
+      resultJson: { summary: "Done", costUsd: 0.0125 },
+      sessionIdBefore: "sess-1",
+      sessionIdAfter: "sess-1",
+      logRef: "log-1",
+    });
 
     const overviewOptions = agentDetailHeartbeatsQueryOptions({
       companyId: "company-1",
       agentId: "agent-1",
-      needsRunData: false,
       enabled: true,
       listHeartbeats,
     });
+    const runDetailOptions = agentDetailHeartbeatsQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      enabled: true,
+      listHeartbeats,
+    });
+
     expect(overviewOptions.queryKey).toEqual([
       ...queryKeys.heartbeats("company-1", "agent-1"),
       "summary",
     ]);
+    expect(runDetailOptions.queryKey).toEqual(overviewOptions.queryKey);
     expect(overviewOptions.staleTime).toBeGreaterThan(0);
     expect(overviewOptions.refetchOnWindowFocus).toBe(false);
-    await overviewOptions.queryFn();
+    expect(runDetailOptions.staleTime).toBe(overviewOptions.staleTime);
+    expect(runDetailOptions.refetchOnWindowFocus).toBe(false);
+
+    // Simulate Overview warming the list cache, then navigating to Run Detail
+    const queryClient = new QueryClient();
+    const overviewRuns = await queryClient.ensureQueryData(overviewOptions);
+    const runDetailRuns = await queryClient.ensureQueryData(runDetailOptions);
+    const hydratedRun = await queryClient.ensureQueryData({
+      queryKey: queryKeys.runDetail("run-1"),
+      queryFn: () => getRunDetail("run-1"),
+    });
+
+    expect(overviewRuns).toEqual([summaryRow]);
+    expect(runDetailRuns).toEqual([summaryRow]);
+    expect(listHeartbeats).toHaveBeenCalledTimes(1);
     expect(listHeartbeats).toHaveBeenCalledWith(
       "company-1",
       "agent-1",
       HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
       { summary: true },
     );
+    expect(getRunDetail).toHaveBeenCalledTimes(1);
+    expect(getRunDetail).toHaveBeenCalledWith("run-1");
+    expect(hydratedRun.logRef).toBe("log-1");
+    expect(hydratedRun.sessionIdAfter).toBe("sess-1");
+  });
 
-    listHeartbeats.mockClear();
-    const runDetailOptions = agentDetailHeartbeatsQueryOptions({
-      companyId: "company-1",
-      agentId: "agent-1",
-      needsRunData: true,
-      enabled: true,
-      listHeartbeats,
+  it("computes runMetrics from top-level summary scalars when usageJson/resultJson are null", () => {
+    const numericSummaryRun = {
+      id: "run-summary-num",
+      usageJson: null,
+      resultJson: null,
+      inputTokens: 1500,
+      outputTokens: 500,
+      cachedInputTokens: 250,
+      totalTokens: 2250,
+      costUsd: 0.0425,
+    } as unknown as HeartbeatRun;
+
+    expect(runMetrics(numericSummaryRun)).toEqual({
+      usageUnavailable: false,
+      input: 1500,
+      output: 500,
+      cached: 250,
+      cost: 0.0425,
+      totalTokens: 2250,
+      provider: null,
+      model: null,
     });
-    expect(runDetailOptions.queryKey).toEqual(queryKeys.heartbeats("company-1", "agent-1"));
-    expect("staleTime" in runDetailOptions).toBe(false);
-    expect("refetchOnWindowFocus" in runDetailOptions).toBe(false);
-    await runDetailOptions.queryFn();
-    expect(listHeartbeats).toHaveBeenCalledWith(
-      "company-1",
-      "agent-1",
-      HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
-      {},
-    );
+
+    // Postgres ::numeric columns serialize as strings over JSON, and totalTokens may be null
+    const stringSummaryRun = {
+      id: "run-summary-str",
+      usageJson: null,
+      resultJson: null,
+      inputTokens: "1200",
+      outputTokens: "300",
+      cachedInputTokens: "400",
+      totalTokens: null,
+      costUsd: "0.0175",
+    } as unknown as HeartbeatRun;
+
+    expect(runMetrics(stringSummaryRun)).toEqual({
+      usageUnavailable: false,
+      input: 1200,
+      output: 300,
+      cached: 400,
+      cost: 0.0175,
+      totalTokens: 1500,
+      provider: null,
+      model: null,
+    });
+
+    // Hydrated run with usageJson/resultJson preserves subscription_included and unavailable accounting
+    const subscriptionRun = {
+      id: "run-sub",
+      usageJson: {
+        inputTokens: 800,
+        outputTokens: 200,
+        cachedInputTokens: 100,
+        billingType: "subscription_included",
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+      },
+      resultJson: { costUsd: 0.09 },
+      costUsd: 0.09,
+    } as unknown as HeartbeatRun;
+
+    expect(runMetrics(subscriptionRun)).toEqual({
+      usageUnavailable: false,
+      input: 800,
+      output: 200,
+      cached: 100,
+      cost: 0,
+      totalTokens: 1100,
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+    });
+
+    const unavailableRun = {
+      id: "run-unavail",
+      usageJson: null,
+      resultJson: {
+        providerAccounting: {
+          externallyBilled: true,
+          usage: null,
+          cost: null,
+        },
+      },
+      inputTokens: 999,
+      costUsd: 0.5,
+    } as unknown as HeartbeatRun;
+
+    expect(runMetrics(unavailableRun)).toEqual({
+      usageUnavailable: true,
+      input: null,
+      output: null,
+      cached: null,
+      cost: null,
+      totalTokens: null,
+      provider: null,
+      model: null,
+    });
   });
 
   it("preserves server canonical activity ordering even when a newer-activity task has an older updatedAt", () => {
