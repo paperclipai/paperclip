@@ -202,6 +202,31 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       return { companyId, owner, recipient, issueId, interactionId, contextSnapshot };
     }
 
+    it.each([
+      ["human_only", "request_confirmation", false],
+      ["human_only", "request_checkbox_confirmation", false],
+      ["not_creator", "request_confirmation", false],
+      ["human_only", "ask_user_questions", true],
+    ] as const)("rechecks the issue review policy (%s) for %s", async (reviewPolicy, kind, allowed) => {
+      const f = await addressedQuestion();
+      const requester = reviewPolicy === "not_creator" ? f.recipient : f.owner;
+      await db.update(issues).set({ reviewPolicy }).where(eq(issues.id, f.issueId));
+      await db.update(issueThreadInteractions).set({ kind, createdByAgentId: requester, effectiveResolverPolicy: "anyone" })
+        .where(eq(issueThreadInteractions.id, f.interactionId));
+      await db.insert(activityLog).values({
+        companyId: f.companyId, actorType: "agent", actorId: requester, action: "issue.updated",
+        entityType: "issue", entityId: f.issueId, details: {
+          status: "in_review", _previous: { status: "in_progress" }, reviewInteractionId: f.interactionId,
+        },
+      });
+      const runId = await seedRun({ companyId: f.companyId, agentId: f.recipient,
+        contextSnapshot: { ...f.contextSnapshot, interactionKind: kind } });
+      expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+        companyId: f.companyId, runId, now: new Date(), expectedStatus: "queued",
+      })).toMatchObject(allowed ? { outcome: "not_stale" } :
+        { outcome: "cancelled", errorCode: "interaction_not_actionable" });
+    });
+
     it("rechecks the recipient after a provider change and before a queued retry starts", async () => {
       const f = await addressedQuestion();
       const adapter = createPostgresRunDispatchAdapter(db);

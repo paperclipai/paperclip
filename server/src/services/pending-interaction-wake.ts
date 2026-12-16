@@ -1,6 +1,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { issues, issueThreadInteractions } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { resolvePendingReviewInteractionRestriction } from "./issue-review-policy.js";
 import { issueReadSqlCondition } from "./authorization.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 
@@ -18,7 +19,17 @@ export async function pendingInteractionWake(db: Parameters<typeof issueReadSqlC
       typeof context.interactionKind !== "string" || context.interactionStatus != null) return "stale";
 
   const readable = await issueReadSqlCondition(db, { type: "agent", companyId, agentId });
-  const [row] = await db.select({ card: issueThreadInteractions })
+  const [row] = await db.select({
+    card: issueThreadInteractions,
+    issue: {
+      id: issues.id,
+      companyId: issues.companyId,
+      status: issues.status,
+      reviewPolicy: issues.reviewPolicy,
+      createdByAgentId: issues.createdByAgentId,
+      createdByUserId: issues.createdByUserId,
+    },
+  })
     .from(issueThreadInteractions)
     .innerJoin(issues, and(eq(issues.id, issueThreadInteractions.issueId), eq(issues.companyId, companyId)))
     .where(and(
@@ -33,10 +44,12 @@ export async function pendingInteractionWake(db: Parameters<typeof issueReadSqlC
       readable,
     )).limit(1);
   if (!row) return "stale";
-  const { card } = row;
+  const { card, issue } = row;
+  const review = await resolvePendingReviewInteractionRestriction(db, issue, card);
   return issueThreadInteractionAttentionAgentAllowed({
     agentId,
     interaction: card,
+    additionalRestriction: review?.restriction,
     governedAction: card.kind === "request_confirmation" && card.payload != null && "toolAction" in card.payload,
   }) ? "verified" : "stale";
 }
