@@ -668,6 +668,14 @@ describe("instance settings routes", () => {
 
     afterEach(() => { vi.unstubAllEnvs(); });
 
+    it("blocks mixed admin writes when the operator hides registration", async () => {
+      vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.general.registration");
+      const app = createApp(admin, undefined, undefined, false, config);
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ registration: { mode: "invite", locked: false } });
+      await request(app).patch(path).send({ registrationMode: "open", censorUsernameInLogs: true }).expect(403);
+      expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+    });
+
     it("audits an instance admin change in the transaction and returns the effective mode", async () => {
       const app = createApp(admin, undefined, undefined, false, config);
       const general = { registration: { mode: "invite", locked: false } };

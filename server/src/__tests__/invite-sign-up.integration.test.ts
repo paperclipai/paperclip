@@ -298,16 +298,22 @@ describeEmbeddedPostgres("invite-only sign-up", () => {
     const { token } = await createInvite();
     const single = createDb(database!.connectionString, { maxConnections: 1 });
     const { createBetterAuthHandler, createBetterAuthInstance } = await import("../auth/better-auth.js");
-    const auth = createBetterAuthInstance(single, testConfig("invite"), [ORIGIN]);
+    const { writeRegistrationMode } = await import("../services/registration-settings.js");
+    const auth = createBetterAuthInstance(single, { ...testConfig("open"), authSignUpManaged: false }, [ORIGIN]);
     const app = express();
     app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
     try {
+      await writeRegistrationMode(db, "open");
+      await request(app).post("/api/auth/sign-up/email").set("origin", ORIGIN).timeout(5000)
+        .send({ email: "single-open@example.com", password: PASSWORD, name: "Open" }).expect(200);
+      await writeRegistrationMode(db, "invite");
       const res = await request(app).post("/api/auth/sign-up/email").set("origin", ORIGIN)
         .set(TOKEN_HEADER, token).timeout(5000)
         .send({ email: "single-connection@example.com", password: PASSWORD, name: "Invitee" });
       expect(res.status).toBe(200);
     } finally {
       await single.$client.end({ timeout: 1 });
+      await writeRegistrationMode(db, "open");
     }
   });
 

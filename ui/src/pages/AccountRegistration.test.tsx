@@ -52,6 +52,11 @@ function choose(label: string) {
 }
 
 describe("Account registration", () => {
+  it("hides controls when the operator hides registration", () => {
+    client.setQueryData(queryKeys.health, { deploymentMode: "authenticated", hiddenSettings: ["instance.general.registration"] });
+    expect(renderSettings()).not.toContain("Account registration");
+  });
+
   it("hides controls when the server omits registration", () => {
     client.setQueryData(queryKeys.instance.generalSettings, {});
     expect(renderSettings()).not.toContain("Account registration");
