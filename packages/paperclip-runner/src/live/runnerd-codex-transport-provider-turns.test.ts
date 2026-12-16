@@ -9,6 +9,7 @@ import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-pla
 import * as durableControlPlane from "../control-plane/durable-prp-control-plane.js";
 import {
   createCapabilityRunnerdCodexTransport,
+  createRunnerdTurnStartCursor,
   rehydrateRunnerdItemNotification,
   rehydrateRunnerdTurnNotification,
 } from "./runnerd-codex-transport.js";
@@ -154,3 +155,40 @@ it("binds the finish call of a provider turn whose start was acknowledged before
   expect(notificationTurns(notifications)).toEqual([["turn/started", "provider-1", "provider"]]);
   expect(toolCalls).toEqual([expect.objectContaining({ turnId: "provider-1", tool: "paperclip_finish", callId: "exec-provider-finish" })]);
 }, 20_000);
+
+const loggedEvent = (sourceSeq: number, eventType: string, payload: Record<string, unknown>, runId = "run-1") =>
+  ({ sourceSeq, eventType, envelope: { runId, payload: { eventType, payload } } });
+
+it.each([
+  ["Codex, OpenCode, Cursor Cloud and managed agents", (id: string) => ({ provider: "codex", providerTurnId: id })],
+  ["ACPX agents (Claude, Grok, Copilot, Antigravity, Cursor)", (id: string) => providerTurnStart(id)],
+  ["external agents", (id: string) => ({ provider: "dot", providerTurnId: id, turnId: id })],
+  ["a turn id without a provider turn id", (id: string) => ({ turnId: id })],
+  ["a nested turn id", (id: string) => ({ turn: { id } })],
+] as const)("does not wait when the log has the active turn's start from %s", (_source, start) => {
+  const earlier = loggedEvent(1, "turn.started", start("turn-1"));
+  const cursor = createRunnerdTurnStartCursor("run-1", "turn-2", "turn-1");
+  expect(cursor.behind([earlier])).toBe(true);
+  expect(cursor.behind([earlier, loggedEvent(2, "turn.started", start("turn-2"))])).toBe(false);
+  expect(createRunnerdTurnStartCursor("run-1", "turn-1", "turn-1").behind([earlier])).toBe(false);
+});
+
+it("does not wait when the controller already has the active turn or knows no turn", () => {
+  const earlier = loggedEvent(1, "turn.started", providerTurnStart("turn-1"));
+  expect(createRunnerdTurnStartCursor("run-1", "turn-2", "turn-2").behind([earlier])).toBe(false);
+  expect(createRunnerdTurnStartCursor("run-2", "turn-2", "").behind([earlier])).toBe(false);
+  expect(createRunnerdTurnStartCursor("run-1", "turn-2", "").behind([])).toBe(false);
+});
+
+it("reads each replayed event once while it waits for the active turn's start", () => {
+  let reads = 0;
+  const events = [loggedEvent(1, "turn.started", providerTurnStart("turn-1"))];
+  const cursor = createRunnerdTurnStartCursor("run-1", "turn-2", "turn-1");
+  for (let sourceSeq = 2; sourceSeq <= 10_000; sourceSeq += 1) {
+    const event = loggedEvent(sourceSeq, "item.delta", {});
+    events.push(Object.defineProperty(event, "eventType", { get: () => { reads += 1; return "item.delta"; } }));
+    expect(cursor.behind(events)).toBe(true);
+  }
+  expect(reads).toBe(9_999);
+  expect(cursor.behind([...events, loggedEvent(10_001, "turn.started", providerTurnStart("turn-2"))])).toBe(false);
+});

@@ -1023,22 +1023,30 @@ function runnerdPriorTurnTerminals(
 
 const SNAPSHOT_TURN_START_STALL_MS = 5_000;
 
-function runnerdEventLogBehindTurn(
-  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
-  runId: string | undefined,
-  activeTurnId: string,
-  boundTurnId: string,
-): boolean {
+export function createRunnerdTurnStartCursor(runId: string | undefined, activeTurnId: string, boundTurnId: string) {
+  let scannedSourceSeq = 0;
   let latestStartedTurnId = "";
-  for (const event of events) {
-    if (event.eventType !== "turn.started" || event.envelope.runId !== runId) continue;
-    const payload = record(record(event.envelope.payload).payload);
-    const turnId = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
-    if (turnId === activeTurnId) return false;
-    if (turnId) latestStartedTurnId = turnId;
-  }
-  const knownTurnId = latestStartedTurnId || boundTurnId;
-  return knownTurnId !== "" && knownTurnId !== activeTurnId;
+  return {
+    behind(events: readonly Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "eventType" | "envelope">[]): boolean {
+      if (boundTurnId === activeTurnId || latestStartedTurnId === activeTurnId) return false;
+      let newestStartedTurnId = "";
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]!;
+        if (event.sourceSeq <= scannedSourceSeq) break;
+        if (event.eventType !== "turn.started" || event.envelope.runId !== runId) continue;
+        const payload = record(record(event.envelope.payload).payload);
+        const turnId = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+        if (turnId === activeTurnId) {
+          latestStartedTurnId = activeTurnId;
+          return false;
+        }
+        newestStartedTurnId ||= turnId;
+      }
+      scannedSourceSeq = Math.max(scannedSourceSeq, events.at(-1)?.sourceSeq ?? 0);
+      latestStartedTurnId = newestStartedTurnId || latestStartedTurnId;
+      return (latestStartedTurnId || boundTurnId) !== "";
+    },
+  };
 }
 
 const RUNNERD_TURN_TERMINAL_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled"]);
@@ -5079,24 +5087,18 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
   }
 
-  #unstartedSnapshotTurnId: string | null = null;
-
   async #awaitSnapshotTurnStart(activeTurnId: string): Promise<void> {
     const core = this.#core;
-    if (core === null || this.#unstartedSnapshotTurnId === activeTurnId) return;
-    const behind = () => runnerdEventLogBehindTurn(
-      core.store.state.committedEvents, core.store.state.identity.runId, activeTurnId, this.#turnId);
+    if (core === null) return;
+    const turnStarts = createRunnerdTurnStartCursor(core.store.state.identity.runId, activeTurnId, this.#turnId);
     const startedAt = Date.now();
     const lastDeadline = startedAt + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
-    while (this.#core === core && behind()) {
+    while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const progressAt = Math.max(startedAt, core.committedEventProgressAt() ?? 0);
       const remainingMs = Math.min(progressAt + SNAPSHOT_TURN_START_STALL_MS, lastDeadline) - Date.now();
-      if (remainingMs <= 0) {
-        this.#unstartedSnapshotTurnId = activeTurnId;
-        return;
-      }
+      if (remainingMs <= 0) return;
       await this.#waitForStateChange(Math.min(remainingMs, 250));
     }
   }
