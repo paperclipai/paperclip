@@ -198,13 +198,13 @@ export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransactio
 
 const ROUTINE_CHECKPOINT_SAVE_SQL = `
   with locked_owner as (
-    select lease_expires_at, result_id from native_run_finalizations
+    select lease_owner, lease_expires_at, result_id from native_run_finalizations
     where company_id = $1::uuid and issue_id = $2::uuid and run_id = $3::uuid and controller_boot_id = $4::text
-      and controller_generation = $5::integer and lease_owner = $6::text
+      and controller_generation = $5::integer
     for update
   ), owner as (
     select 1 from locked_owner
-    where lease_expires_at > clock_timestamp()
+    where ( lease_expires_at > clock_timestamp() and lease_owner = $6::text )
        or (
          $9::boolean = false
          and result_id is not null

@@ -9409,28 +9409,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  readonly #stateChangeWaiters = new Set<() => void>();
+  readonly #stateChangeWaiters = createStateChangeWaiterSet();
 
   #notifyStateChangeWaiters(): void {
-    if (this.#stateChangeWaiters.size === 0) return;
-    for (const wake of [...this.#stateChangeWaiters]) wake();
+    this.#stateChangeWaiters.notify();
   }
 
   #waitForStateChange(maxDelayMs: number): Promise<void> {
-    const delay = Math.max(0, maxDelayMs);
-    if (delay === 0) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.#stateChangeWaiters.delete(done);
-        resolve();
-      };
-      const timer = setTimeout(done, delay);
-      this.#stateChangeWaiters.add(done);
-    });
+    return this.#stateChangeWaiters.wait(maxDelayMs);
   }
 
   #followCommittedEvents(core: DurablePrpControlPlane): void {
@@ -10478,6 +10464,33 @@ export class RunnerStallLedger {
 /** Shared polling path keeps startup cancellation separate from owned cleanup commands. */
 const RUNNER_ANSWERED_RESULT_STALL_MS = 30_000;
 export const RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS = 300_000;
+
+export function createStateChangeWaiterSet() {
+  const waiters = new Set<() => void>();
+  return {
+    get size() { return waiters.size; },
+    notify(): void {
+      if (waiters.size === 0) return;
+      for (const wake of [...waiters]) wake();
+    },
+    wait(maxDelayMs: number): Promise<void> {
+      const delay = Math.max(0, maxDelayMs);
+      if (delay === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          waiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        waiters.add(done);
+      });
+    },
+  };
+}
 
 export async function waitForRunnerCommand(input: {
   type: string;

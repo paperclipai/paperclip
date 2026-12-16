@@ -191,7 +191,7 @@ const support = await getEmbeddedPostgresTestSupport();
       canonicalSha256: "b".repeat(64),
     }).returning();
     await db.update(issues).set({ executionRunId: successorRunId }).where(eq(issues.id, f.issueId));
-    await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000), resultId: result!.id })
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, resultId: result!.id })
       .where(eq(nativeRunFinalizations.runId, f.runId));
 
     const statements = await sentStatements(() =>
