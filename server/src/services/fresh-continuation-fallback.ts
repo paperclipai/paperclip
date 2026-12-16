@@ -19,6 +19,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { issueService } from "./issues.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
+import { confirmedWindowsAdapterExit } from "./windows-adapter-exit.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
@@ -329,7 +330,9 @@ async function localWriterState(tx: Db, run: typeof heartbeatRuns.$inferSelect):
   // space, start time), so a recycled PID is never mistaken for the old writer.
   const proof = await proveRunProcessGone(run, "fresh_continuation");
   if (proof?.verdict === "alive") return "alive";
-  if (proof?.verdict === "unprovable" || await hasPendingRunCleanup(tx, run.companyId, run.id)) return "unproven";
+  if (proof?.verdict === "unprovable" &&
+      (proof.reason !== "unknown_process_space" || !confirmedWindowsAdapterExit(run))) return "unproven";
+  if (await hasPendingRunCleanup(tx, run.companyId, run.id)) return "unproven";
   return "ended";
 }
 

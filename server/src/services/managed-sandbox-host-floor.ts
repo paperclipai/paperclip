@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { forbidden, unprocessable } from "../errors.js";
 import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { COMPACT_SEED_DIRECTORY } from "./git-workspace-paths.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 
 export const MANAGED_SANDBOX_HOST_FOLDER_MESSAGE =
@@ -89,7 +90,7 @@ export async function assertManagedSandboxAllowsHostWorkspaceCommand(
 }
 
 const MANAGED_COMPANY_FOLDERS = [
-  "projects", "isolated-workspaces", "isolated-workspace-attempts", "isolated-repository-sources",
+  "projects", "isolated-workspaces", "isolated-workspace-attempts", COMPACT_SEED_DIRECTORY, "isolated-repository-sources",
 ] as const;
 
 async function canonicalFolder(folder: string): Promise<string> {
