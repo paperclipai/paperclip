@@ -1,9 +1,10 @@
-import { type SyntheticEvent, useEffect, useRef, useState } from "react";
+import { type Ref, type SyntheticEvent, useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, Paperclip, Play } from "lucide-react";
 import type { CompanyArtifact } from "@/api/artifacts";
 import { Link } from "@/lib/router";
 import { cn, formatDate } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { useNearViewport } from "./v1/ArtifactPrint";
 
 interface ArtifactCardProps {
   artifact: CompanyArtifact;
@@ -14,9 +15,9 @@ interface ArtifactCardProps {
  * aspect ratio is what keeps image / video / text / placeholder cards from
  * shifting layout as previews load (or fail to load).
  */
-function PreviewFrame({ children, className }: { children: React.ReactNode; className?: string }) {
+function PreviewFrame({ children, className, frameRef }: { children: React.ReactNode; className?: string; frameRef?: Ref<HTMLDivElement> }) {
   return (
-    <div className={cn("relative aspect-video w-full overflow-hidden bg-accent/20", className)}>
+    <div ref={frameRef} className={cn("relative aspect-video w-full overflow-hidden bg-accent/20", className)}>
       {children}
     </div>
   );
@@ -46,6 +47,7 @@ function ImagePreview({ artifact }: { artifact: PreviewArtifact }) {
         src={artifact.contentPath}
         alt={artifact.title}
         loading="lazy"
+        decoding="async"
         className="h-full w-full object-cover"
         onError={() => setErrored(true)}
       />
@@ -58,6 +60,8 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   const [frameReady, setFrameReady] = useState(false);
   const thumbnailSeekRequested = useRef(false);
   const frameReadyFallbackTimer = useRef<number | null>(null);
+  const canLoadVideo = !errored && Boolean(artifact.contentPath);
+  const [frameRef, videoNear] = useNearViewport<HTMLDivElement>(canLoadVideo);
   useEffect(() => {
     return () => {
       if (frameReadyFallbackTimer.current !== null) {
@@ -65,7 +69,7 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
       }
     };
   }, []);
-  if (errored || !artifact.contentPath) {
+  if (!canLoadVideo || !artifact.contentPath) {
     return (
       <PreviewFrame className="flex items-center justify-center bg-black/80">
         <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white/15">
@@ -112,18 +116,18 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
   };
 
   return (
-    <PreviewFrame className="bg-black">
+    <PreviewFrame frameRef={frameRef} className="bg-black">
       <video
-        src={artifact.contentPath}
-        preload="metadata"
+        src={videoNear ? artifact.contentPath : undefined}
+        preload={videoNear ? "metadata" : "none"}
         muted
         playsInline
         data-frame-ready={frameReady ? "true" : "false"}
         className={cn("h-full w-full object-contain transition-opacity", frameReady ? "opacity-100" : "opacity-0")}
-        onLoadedMetadata={loadThumbnailFrame}
-        onLoadedData={handleLoadedData}
-        onSeeked={markFrameReady}
-        onError={() => setErrored(true)}
+        onLoadedMetadata={videoNear ? loadThumbnailFrame : undefined}
+        onLoadedData={videoNear ? handleLoadedData : undefined}
+        onSeeked={videoNear ? markFrameReady : undefined}
+        onError={videoNear ? () => setErrored(true) : undefined}
       />
       <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
         <div className="flex h-11 w-11 items-center justify-center rounded-full bg-black/55">
