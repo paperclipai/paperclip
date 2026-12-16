@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { queryKeys } from "@/lib/queryKeys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { attentionApi } from "@/api/attention";
@@ -8,6 +8,13 @@ import { useCoordinatorWorkspaceEnabled } from "./useCoordinatorWorkspaceEnabled
 import type { SharedAttentionSummaryCounts } from "./useAttentionViews";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
+
+/** Fresh window for reusing cached summary counts across sidebar unmount/remount
+ * navigation (e.g. Agents -> Overview -> Identity -> Apps -> Chats) even when
+ * an off-surface background event marked the inactive summary invalidated.
+ * Direct user mutations invalidate active observers immediately, and feed/task
+ * reads re-seed the summary cache with fresh counts. */
+export const SUMMARY_NAVIGATION_REUSE_MS = 15_000;
 
 /** Navigation never starts a full-feed read. Reuse it on pages that own one;
  * elsewhere (including `/decisions/queues/:key`, which uses a queue-specific
@@ -22,27 +29,54 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     queryFn: () => attentionApi.list(companyId!, { all: true, view: "mine" }), enabled: false });
   const summary = useQuery<SharedAttentionSummaryCounts>({ queryKey: coordinatorAttentionSummaryQueryKey(companyId!, userId),
     queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !feedPage && !taskPage,
-    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS });
+    staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
+    refetchOnWindowFocus: false,
+    refetchOnMount: (query) =>
+      query.state.data === undefined || Date.now() - query.state.dataUpdatedAt >= SUMMARY_NAVIGATION_REUSE_MS });
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });
   // These are three projections of the same company/person count. Keep the
   // newest known count during route changes, including an explicit fresh zero.
   // Server generation time wins over a delayed older response arriving later.
   const queryClient = useQueryClient();
+  useEffect(() => {
+    if (!canRead || !companyId || !userId || !tasks.data) return;
+    const summaryKey = coordinatorAttentionSummaryQueryKey(companyId, userId);
+    const existing = queryClient.getQueryData<SharedAttentionSummaryCounts>(summaryKey);
+    const incomingTime = Date.parse(tasks.data.generatedAt ?? "") || 0;
+    const existingTime = Date.parse(existing?.generatedAt ?? "") || 0;
+    if (existing && incomingTime <= existingTime) return;
+    const { taskIds: _taskIds, ...sharedSummary } = tasks.data;
+    queryClient.setQueryData<SharedAttentionSummaryCounts>(
+      summaryKey,
+      sharedSummary,
+      { updatedAt: tasks.dataUpdatedAt || Date.now() },
+    );
+  }, [canRead, companyId, userId, tasks.data, tasks.dataUpdatedAt, queryClient]);
+
   const snapshots = feedPage ? [attention, tasks, summary] : taskPage ? [tasks, attention, summary] : [summary, attention, tasks];
   const latest = snapshots.filter(snapshot => snapshot.data !== undefined)
     .sort((a, b) => ((Date.parse(b.data?.generatedAt ?? "") || 0) - (Date.parse(a.data?.generatedAt ?? "") || 0))
       || b.dataUpdatedAt - a.dataUpdatedAt)[0]?.data;
   const nextSnoozeAt = latest?.nextSnoozeAt;
+  const latestGeneratedAt = latest?.generatedAt;
+  const firedSnoozeKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!canRead || !companyId || !nextSnoozeAt) return;
     // One deadline per viewer. A hidden tab catches up on focus.
     const due = Date.parse(nextSnoozeAt);
     if (!Number.isFinite(due)) return;
+    const generatedAtMs = Date.parse(latestGeneratedAt ?? "") || 0;
+    // If the server already computed this snapshot at or after `nextSnoozeAt`,
+    // do not immediately re-invalidate on mount.
+    if (generatedAtMs > 0 && due <= generatedAtMs) return;
+    const snoozeKey = `${companyId}:${nextSnoozeAt}`;
+    if (firedSnoozeKeyRef.current === snoozeKey) return;
     let timer: number;
     const schedule = () => {
       const remaining = due - Date.now();
       if (remaining <= 0) {
+        firedSnoozeKeyRef.current = snoozeKey;
         void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
       } else {
         timer = window.setTimeout(schedule, Math.min(remaining, 2_147_483_647));
@@ -50,6 +84,6 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     };
     schedule();
     return () => window.clearTimeout(timer);
-  }, [canRead, companyId, nextSnoozeAt, queryClient]);
+  }, [canRead, companyId, nextSnoozeAt, latestGeneratedAt, queryClient]);
   return canRead ? latest?.deskBadgeCount ?? 0 : 0;
 }

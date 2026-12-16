@@ -486,14 +486,35 @@ export async function loadConsolidatedReviewAttentionFacts(
   },
 ) {
   const emptyJson = sql<unknown>`'[]'::json`;
-  const loadActiveRuns = options.loadActiveRuns !== false;
-  const loadActiveWakes = options.loadActiveWakes !== false;
-  const loadRunLinkedToolWakes = options.loadRunLinkedToolWakes !== false;
-  const loadInteractions = options.loadInteractions !== false;
-  const loadLivenessEscalations = options.loadLivenessEscalations !== false;
+  const hasTargets = targetReviewIds.length > 0;
+  const loadIssues = options.loadIssues && hasTargets;
+  const loadActiveRuns = options.loadActiveRuns !== false && hasTargets;
+  const loadActiveWakes = options.loadActiveWakes !== false && hasTargets;
+  const loadRunLinkedToolWakes = options.loadRunLinkedToolWakes !== false && hasTargets;
+  const loadInteractions = options.loadInteractions !== false && hasTargets;
+  const loadApprovals = options.loadApprovals && hasTargets;
+  const loadRecoveryActions = options.loadRecoveryActions && hasTargets;
+  const loadLivenessEscalations = options.loadLivenessEscalations !== false && hasTargets;
+  const hasKnownUsers = !loadIssues && Boolean(options.knownUserIds && options.knownUserIds.length > 0);
+
+  if (!hasTargets && !options.loadAgents && !hasKnownUsers) {
+    return {
+      reviewIssues: [],
+      activeRuns: [],
+      activeWakes: [],
+      undeliveredToolDeliveries: [],
+      runLinkedToolWakes: [],
+      agents: [],
+      interactions: [],
+      approvals: [],
+      recoveryActions: [],
+      recoveryIssues: [],
+      users: [],
+    };
+  }
 
   const ctes: SQL[] = [];
-  if (options.loadIssues) {
+  if (loadIssues) {
     ctes.push(sql`_review_issues as materialized (
           select
             ${issues.id} as "id",
@@ -539,9 +560,19 @@ export async function loadConsolidatedReviewAttentionFacts(
             and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = any(${sql.param(targetReviewIds)}::text[])
         )`);
   }
+  if (loadActiveWakes || loadRunLinkedToolWakes) {
+    ctes.push(sql`_review_tool_action_keys as materialized (
+          select
+            tool_action_requests.id as "actionRequestId",
+            'tool-action-response:' || tool_action_requests.id::text as "idempotencyKey"
+          from tool_action_requests
+          where tool_action_requests.company_id = ${companyId}
+            and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+        )`);
+  }
   const withClause = ctes.length > 0 ? sql`with ${sql.join(ctes, sql`, `)}` : sql``;
 
-  const reviewIssuesExpr = options.loadIssues
+  const reviewIssuesExpr = loadIssues
     ? sql`(select coalesce(json_agg(t), '[]'::json) from _review_issues t)`
     : emptyJson;
 
@@ -553,24 +584,86 @@ export async function loadConsolidatedReviewAttentionFacts(
     ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
-            select
-              ${agentWakeupRequests.id} as "id",
-              ${agentWakeupRequests.companyId} as "companyId",
-              coalesce(
-                ${agentWakeupRequests.payload} ->> 'issueId',
-                ${agentWakeupRequests.payload} ->> 'taskId',
-                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
-                ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
-              ) as "issueId",
-              ${agentWakeupRequests.agentId} as "agentId",
-              ${agentWakeupRequests.status} as "status",
-              ${agentWakeupRequests.reason} as "reason",
-              ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
-              ${agentWakeupRequests.runId} as "runId",
-              ${agentWakeupRequests.requestedAt} as "createdAt"
-            from ${agentWakeupRequests}
-            where ${agentWakeupRequests.companyId} = ${companyId}
-              and ${activeWakeupRequestStatusCondition()}
+            select distinct on (w."id")
+              w."id",
+              w."companyId",
+              w."issueId",
+              w."agentId",
+              w."status",
+              w."reason",
+              w."idempotencyKey",
+              w."runId",
+              w."createdAt"
+            from (
+              (
+                select
+                  ${agentWakeupRequests.id} as "id",
+                  ${agentWakeupRequests.companyId} as "companyId",
+                  ${agentWakeupRequests.payload} ->> 'issueId' as "issueId",
+                  ${agentWakeupRequests.agentId} as "agentId",
+                  ${agentWakeupRequests.status} as "status",
+                  ${agentWakeupRequests.reason} as "reason",
+                  ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+                  ${agentWakeupRequests.runId} as "runId",
+                  ${agentWakeupRequests.requestedAt} as "createdAt"
+                from ${agentWakeupRequests}
+                where ${agentWakeupRequests.companyId} = ${companyId}
+                  and ${activeWakeupRequestStatusCondition()}
+                  and (${agentWakeupRequests.payload} ->> 'issueId') = any(${sql.param(targetReviewIds)}::text[])
+              )
+              union all
+              (
+                select
+                  ${agentWakeupRequests.id} as "id",
+                  ${agentWakeupRequests.companyId} as "companyId",
+                  coalesce(
+                    ${agentWakeupRequests.payload} ->> 'taskId',
+                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+                  ) as "issueId",
+                  ${agentWakeupRequests.agentId} as "agentId",
+                  ${agentWakeupRequests.status} as "status",
+                  ${agentWakeupRequests.reason} as "reason",
+                  ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+                  ${agentWakeupRequests.runId} as "runId",
+                  ${agentWakeupRequests.requestedAt} as "createdAt"
+                from ${agentWakeupRequests}
+                where ${agentWakeupRequests.companyId} = ${companyId}
+                  and ${activeWakeupRequestStatusCondition()}
+                  and (${agentWakeupRequests.payload} ->> 'issueId') is null
+                  and coalesce(
+                    ${agentWakeupRequests.payload} ->> 'taskId',
+                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+                  ) = any(${sql.param(targetReviewIds)}::text[])
+              )
+              union all
+              (
+                select
+                  ${agentWakeupRequests.id} as "id",
+                  ${agentWakeupRequests.companyId} as "companyId",
+                  coalesce(
+                    ${agentWakeupRequests.payload} ->> 'issueId',
+                    ${agentWakeupRequests.payload} ->> 'taskId',
+                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId',
+                    ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'taskId'
+                  ) as "issueId",
+                  ${agentWakeupRequests.agentId} as "agentId",
+                  ${agentWakeupRequests.status} as "status",
+                  ${agentWakeupRequests.reason} as "reason",
+                  ${agentWakeupRequests.idempotencyKey} as "idempotencyKey",
+                  ${agentWakeupRequests.runId} as "runId",
+                  ${agentWakeupRequests.requestedAt} as "createdAt"
+                from _review_tool_action_keys
+                inner join ${agentWakeupRequests}
+                  on ${agentWakeupRequests.companyId} = ${companyId}
+                  and ${agentWakeupRequests.idempotencyKey} = _review_tool_action_keys."idempotencyKey"
+                  and ${agentWakeupRequests.idempotencyKey} LIKE 'tool-action-response:%'
+                  and ${agentWakeupRequests.status} NOT IN ('skipped', 'failed', 'cancelled')
+                  and ${activeWakeupRequestStatusCondition()}
+              )
+            ) w
+            order by w."id"
           ) t
         )`
     : emptyJson;
@@ -583,16 +676,18 @@ export async function loadConsolidatedReviewAttentionFacts(
               agent_wakeup_requests.id as "id",
               agent_wakeup_requests.run_id as "runId",
               agent_wakeup_requests.idempotency_key as "idempotencyKey"
-            from agent_wakeup_requests
+            from _review_tool_action_keys
+            inner join agent_wakeup_requests
+              on agent_wakeup_requests.company_id = ${companyId}
+              and agent_wakeup_requests.idempotency_key = _review_tool_action_keys."idempotencyKey"
+              and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+              and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+              and agent_wakeup_requests.run_id is not null
             inner join heartbeat_runs
               on heartbeat_runs.id = agent_wakeup_requests.run_id
               and heartbeat_runs.company_id = ${companyId}
               and heartbeat_runs.status IN ('queued', 'running', 'scheduled_retry')
               and heartbeat_runs.status <> 'scheduled_retry'
-            where agent_wakeup_requests.company_id = ${companyId}
-              and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
-              and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
-              and agent_wakeup_requests.run_id is not null
           ) t
         )`
     : emptyJson;
@@ -639,7 +734,7 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`
     : emptyJson;
 
-  const approvalsExpr = options.loadApprovals
+  const approvalsExpr = loadApprovals
     ? sql`(
         select coalesce(json_agg(t), '[]'::json)
         from (
@@ -659,7 +754,7 @@ export async function loadConsolidatedReviewAttentionFacts(
       )`
     : emptyJson;
 
-  const recoveryActionsExpr = options.loadRecoveryActions
+  const recoveryActionsExpr = loadRecoveryActions
     ? sql`(
         select coalesce(json_agg(t), '[]'::json)
         from (
@@ -694,7 +789,9 @@ export async function loadConsolidatedReviewAttentionFacts(
       and ${issues.status} NOT IN ('done', 'cancelled')
   `;
 
-  const recoveryIssuesExpr = loadLivenessEscalations
+  const recoveryIssuesExpr = !hasTargets
+    ? emptyJson
+    : loadLivenessEscalations
     ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
@@ -719,7 +816,7 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`
     : sql`(select coalesce(json_agg(t), '[]'::json) from (${strandedRecoverySelect}) t)`;
 
-  const usersExpr = options.loadIssues
+  const usersExpr = loadIssues
     ? sql`(
         select coalesce(json_agg(t), '[]'::json)
         from (
@@ -749,27 +846,8 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`
       : emptyJson;
 
-  const [bundle] = await dbOrTx
-    .select({
-      reviewIssues: sql<unknown>`_bundle."reviewIssues"`,
-      activeRuns: sql<unknown>`_bundle."activeRuns"`,
-      activeWakes: sql<unknown>`_bundle."activeWakes"`,
-      undeliveredToolDeliveries: sql<unknown>`_bundle."undeliveredToolDeliveries"`,
-      runLinkedToolWakes: sql<unknown>`_bundle."runLinkedToolWakes"`,
-      agents: sql<unknown>`_bundle."agents"`,
-      interactions: sql<unknown>`_bundle."interactions"`,
-      approvals: sql<unknown>`_bundle."approvals"`,
-      recoveryActions: sql<unknown>`_bundle."recoveryActions"`,
-      recoveryIssues: sql<unknown>`_bundle."recoveryIssues"`,
-      users: sql<unknown>`_bundle."users"`,
-    })
-    .from(sql`(
-      ${withClause}
-      select
-        ${reviewIssuesExpr} as "reviewIssues",
-        ${activeRunsExpr} as "activeRuns",
-        ${activeWakesExpr} as "activeWakes",
-        (
+  const undeliveredToolDeliveriesExpr = hasTargets
+    ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select
@@ -798,7 +876,30 @@ export async function loadConsolidatedReviewAttentionFacts(
               and issue_thread_interactions.status <> 'pending'
               and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
           ) t
-        ) as "undeliveredToolDeliveries",
+        )`
+    : emptyJson;
+
+  const [bundle] = await dbOrTx
+    .select({
+      reviewIssues: sql<unknown>`_bundle."reviewIssues"`,
+      activeRuns: sql<unknown>`_bundle."activeRuns"`,
+      activeWakes: sql<unknown>`_bundle."activeWakes"`,
+      undeliveredToolDeliveries: sql<unknown>`_bundle."undeliveredToolDeliveries"`,
+      runLinkedToolWakes: sql<unknown>`_bundle."runLinkedToolWakes"`,
+      agents: sql<unknown>`_bundle."agents"`,
+      interactions: sql<unknown>`_bundle."interactions"`,
+      approvals: sql<unknown>`_bundle."approvals"`,
+      recoveryActions: sql<unknown>`_bundle."recoveryActions"`,
+      recoveryIssues: sql<unknown>`_bundle."recoveryIssues"`,
+      users: sql<unknown>`_bundle."users"`,
+    })
+    .from(sql`(
+      ${withClause}
+      select
+        ${reviewIssuesExpr} as "reviewIssues",
+        ${activeRunsExpr} as "activeRuns",
+        ${activeWakesExpr} as "activeWakes",
+        ${undeliveredToolDeliveriesExpr} as "undeliveredToolDeliveries",
         ${runLinkedToolWakesExpr} as "runLinkedToolWakes",
         ${agentsExpr} as "agents",
         ${interactionsExpr} as "interactions",

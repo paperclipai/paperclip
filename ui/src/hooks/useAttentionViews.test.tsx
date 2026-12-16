@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
+import { coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
 import { useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
 
@@ -203,5 +203,85 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     });
     await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("4"));
     expect(fixture.summary).toHaveBeenCalledTimes(1);
+  });
+
+  it("avoids duplicate /attention/summary refetches across sidebar unmount/remount navigation, task-index handoff, and past nextSnoozeAt while keeping active mutations immediate", async () => {
+    const navClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:05:00.000Z",
+      totalCount: 5,
+      deskBadgeCount: 4,
+      waitingCount: 0,
+      // Snooze timestamp at or before server generatedAt must NOT trigger an immediate 2nd fetch.
+      nextSnoozeAt: "2026-12-15T12:04:59.000Z",
+      viewCounts: { mine: 4, unassigned: 1, company: 0, archived: 0, all: 5 },
+      countsBySourceKind: {},
+    });
+
+    function BadgeOnly() {
+      const badge = useCoordinatorAttentionCount("company", true);
+      return <span data-badge>{badge}</span>;
+    }
+
+    // 1. Cold mount on Overview fetches /attention/summary exactly once (even with past nextSnoozeAt).
+    fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={navClient}><BadgeOnly key="nav-1" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("4"));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(fixture.summary).toHaveBeenCalledTimes(1);
+
+    // 2. Unmount sidebar (e.g. navigating to Agents/Apps contextual sidebar), background live event invalidates inactive summary,
+    //    then remount on Overview/Chats within 15s -> reuses fresh summary with 0 duplicate requests!
+    await act(async () => {
+      root.render(<QueryClientProvider client={navClient}><div /></QueryClientProvider>);
+    });
+    await act(async () => {
+      await navClient.invalidateQueries({ queryKey: queryKeys.attention("company") }, { cancelRefetch: false });
+    });
+    fixture.location = { pathname: "/DEMO/chats", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={navClient}><BadgeOnly key="nav-2" /></QueryClientProvider>);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector("[data-badge]")?.textContent).toBe("4");
+    expect(fixture.summary).toHaveBeenCalledTimes(1);
+
+    // 3. Direct mutation / active invalidation while mounted STILL refetches immediately!
+    await act(async () => {
+      await navClient.invalidateQueries({ queryKey: queryKeys.attention("company") });
+    });
+    await vi.waitFor(() => expect(fixture.summary).toHaveBeenCalledTimes(2));
+
+    // 4. Leaving /issues?view=needs_attention seeds summary from fresh task-index data with 0 /attention/summary calls.
+    const tasksClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fixture.summary.mockClear();
+    tasksClient.setQueryData(coordinatorAttentionTasksQueryKey("company", "scott"), {
+      companyId: "company",
+      generatedAt: "2026-12-15T12:10:00.000Z",
+      totalCount: 2,
+      deskBadgeCount: 2,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 2, unassigned: 0, company: 0, archived: 0, all: 2 },
+      countsBySourceKind: {},
+      taskIds: ["task-1"],
+    });
+    fixture.location = { pathname: "/DEMO/issues", search: "?view=needs_attention" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={tasksClient}><BadgeOnly key="tasks-1" /></QueryClientProvider>);
+    });
+    expect(container.querySelector("[data-badge]")?.textContent).toBe("2");
+    expect(fixture.summary).not.toHaveBeenCalled();
+
+    fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={tasksClient}><BadgeOnly key="tasks-2" /></QueryClientProvider>);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector("[data-badge]")?.textContent).toBe("2");
+    expect(fixture.summary).not.toHaveBeenCalled();
   });
 });
