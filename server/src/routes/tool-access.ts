@@ -2617,7 +2617,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   async function composioAppManager(req: Request, res: Response) {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return null;
     if (!await isToolConnectionManager(req, connection.companyId)) throw forbidden("Only a connection manager can configure apps and grant agent access");
     return connection;
@@ -2627,7 +2627,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const connection = await composioAppManager(req, res);
     if (!connection) return;
     res.set("Cache-Control", "private, no-store");
-    res.json(await svc.listAggregatorApps(connection.id, { ...connectionRequestActor(req), }));
+    res.json(await svc.listAggregatorApps(connection, { ...connectionRequestActor(req) }, { alreadyAuthorized: true }));
   });
   router.post("/tool-connections/:connectionId/aggregator/apps/sync", managementGuard("connections:configure", "POST /tool-connections/:connectionId/aggregator/apps/sync", { personal: true }), validate(aggregatorAppsSyncSchema), async (req, res) => {
     const connection = await composioAppManager(req, res);
@@ -2648,7 +2648,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/composio/apps", managementGuard("connections:read", "GET /tool-connections/:connectionId/composio/apps", { personal: true }), async (req, res) => {
     const connection = await composioAppManager(req, res);
     if (!connection) return;
-    res.json(await svc.listComposioApps(connection.id, { ...connectionRequestActor(req), }));
+    res.json(await svc.listComposioApps(connection, { ...connectionRequestActor(req) }, { alreadyAuthorized: true }));
   });
 
   router.post("/tool-connections/:connectionId/composio/apps/sync", managementGuard("connections:configure", "POST /tool-connections/:connectionId/composio/apps/sync", { personal: true }), validate(composioAppsSyncSchema), async (req, res) => {

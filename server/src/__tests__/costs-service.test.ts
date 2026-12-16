@@ -813,9 +813,32 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       );
       expect(summary.pendingRunCount).toBe(1);
       expect(queries).toHaveLength(1);
+      expect(queries[0]!.query.toLowerCase()).not.toContain("cross join lateral");
       const planNodes = await explainGenericPlan(planDb, queries[0]!);
       expect(planNodes.some((node) => node.index === "heartbeat_runs_cost_data_quality_idx")).toBe(true);
+      expect(planNodes.some((node) => node.index === "companies_pkey")).toBe(true);
       expect(planNodes.some((node) => node.type === "Seq Scan" && node.relation === "heartbeat_runs")).toBe(false);
+
+      const windowRange = {
+        from: new Date("2026-06-01T00:00:00.000Z"),
+        to: now,
+      };
+      const coalescedSummary = await captureClientQueries(planDb, () =>
+        Promise.all([
+          costService(planDb).summary(companyId, windowRange),
+          costService(planDb).summary(companyId, windowRange),
+        ]),
+      );
+      expect(coalescedSummary.queries).toHaveLength(1);
+      expect(coalescedSummary.result[0]).toEqual(coalescedSummary.result[1]);
+
+      const coalescedFinance = await captureClientQueries(planDb, () =>
+        Promise.all([
+          financeService(planDb).byBiller(companyId, windowRange),
+          financeService(planDb).byKind(companyId, windowRange),
+        ]),
+      );
+      expect(coalescedFinance.queries).toHaveLength(1);
     } finally {
       await planDb.$client.end();
     }

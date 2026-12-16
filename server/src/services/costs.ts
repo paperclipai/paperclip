@@ -16,6 +16,25 @@ export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
+const inflightCostReads = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function coalesceInflightCostRead<T>(db: Db, key: string, load: () => Promise<T>): Promise<T> {
+  const bucket = inflightCostReads.get(db) ?? new Map<string, Promise<unknown>>();
+  if (!inflightCostReads.has(db)) inflightCostReads.set(db, bucket);
+  const existing = bucket.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const promise = load().finally(() => {
+    if (bucket.get(key) === promise) bucket.delete(key);
+  });
+  bucket.set(key, promise);
+  return promise;
+}
+
+function costWindowKey(method: string, companyId: string, rawRange: CostDateRange | undefined, resolved: CostDateRange): string {
+  const fromToken = resolved.from?.toISOString() ?? "all";
+  const toToken = rawRange ? (resolved.to?.toISOString() ?? "open") : "mtd";
+  return `${method}:${companyId}:${fromToken}:${toToken}`;
+}
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
 // provider-qualified model IDs and already excluded cache reads. Normalize each
@@ -144,96 +163,105 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
       if (data.idempotencyKey?.startsWith("heartbeat:")) throw unprocessable("The heartbeat idempotency namespace is reserved for run receipts");
       const event = await withOperationAccountingTransaction(db, companyId, (tx, publications) => createCostEventInTransaction(tx, companyId, data, publications, actor));
+      inflightCostReads.get(db)?.clear();
       return event;
     },
 
     summary: async (companyId: string, range?: CostDateRange) => {
       const resolvedRange = resolveCostDateRange(range);
-      const eventFrom = resolvedRange?.from
-        ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
-        : sql``;
-      const eventTo = resolvedRange?.to
-        ? sql`and ${costEvents.occurredAt} <= ${resolvedRange.to.toISOString()}::timestamptz`
-        : sql``;
-      const runFrom = resolvedRange?.from
-        ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) >= ${resolvedRange.from.toISOString()}::timestamptz`
-        : sql``;
-      const runTo = resolvedRange?.to
-        ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) <= ${resolvedRange.to.toISOString()}::timestamptz`
-        : sql``;
+      return coalesceInflightCostRead(db, costWindowKey("summary", companyId, range, resolvedRange), async () => {
+        const eventFrom = resolvedRange?.from
+          ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
+          : sql``;
+        const eventTo = resolvedRange?.to
+          ? sql`and ${costEvents.occurredAt} <= ${resolvedRange.to.toISOString()}::timestamptz`
+          : sql``;
+        const runFrom = resolvedRange?.from
+          ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) >= ${resolvedRange.from.toISOString()}::timestamptz`
+          : sql``;
+        const runTo = resolvedRange?.to
+          ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) <= ${resolvedRange.to.toISOString()}::timestamptz`
+          : sql``;
 
-      const rows = await db.execute<{
-        budgetMonthlyCents: number;
-        eventCount: number;
-        estimatedEventCount: number;
-        unknownBillingEventCount: number;
-        unpricedEventCount: number;
-        total: number;
-        totalExact: string;
-        pendingRunCount: number;
-      }>(sql`
-        select
-          ${companies.budgetMonthlyCents} as "budgetMonthlyCents",
-          e.event_count as "eventCount",
-          e.estimated_event_count as "estimatedEventCount",
-          e.unknown_billing_event_count as "unknownBillingEventCount",
-          e.unpriced_event_count as "unpricedEventCount",
-          e.total_numeric::double precision as "total",
-          e.total_numeric::text as "totalExact",
-          p.pending_run_count as "pendingRunCount"
-        from ${companies}
-        cross join lateral (
+        const rows = await db.execute<{
+          budgetMonthlyCents: number;
+          eventCount: number;
+          estimatedEventCount: number;
+          unknownBillingEventCount: number;
+          unpricedEventCount: number;
+          total: number;
+          totalExact: string;
+          pendingRunCount: number;
+        }>(sql`
+          with company_row as (
+            select ${companies.budgetMonthlyCents} as budget_monthly_cents
+            from ${companies}
+            where ${companies.id} = ${companyId}
+          ),
+          event_totals as (
+            select
+              count(*)::int as event_count,
+              count(*) filter (where ${costEvents.costStatus} = 'estimated')::int as estimated_event_count,
+              count(*) filter (where ${costEvents.billingType} = 'unknown')::int as unknown_billing_event_count,
+              count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int as unpriced_event_count,
+              coalesce(sum(${costEvents.costCents}), 0) as total_numeric
+            from ${costEvents}
+            where ${costEvents.companyId} = ${companyId}
+              ${eventFrom}
+              ${eventTo}
+          ),
+          pending_runs as (
+            select count(*)::int as pending_run_count
+            from ${heartbeatRuns}
+            where ${heartbeatRuns.companyId} = ${companyId}
+              and ${heartbeatRuns.costAccountingPending} = true
+              and ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+              ${runFrom}
+              ${runTo}
+          )
           select
-            count(*)::int as event_count,
-            count(*) filter (where ${costEvents.costStatus} = 'estimated')::int as estimated_event_count,
-            count(*) filter (where ${costEvents.billingType} = 'unknown')::int as unknown_billing_event_count,
-            count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int as unpriced_event_count,
-            coalesce(sum(${costEvents.costCents}), 0) as total_numeric
-          from ${costEvents}
-          where ${costEvents.companyId} = ${companies.id}
-            ${eventFrom}
-            ${eventTo}
-        ) e
-        cross join lateral (
-          select count(*)::int as pending_run_count
-          from ${heartbeatRuns}
-          where ${heartbeatRuns.companyId} = ${companies.id}
-            and ${heartbeatRuns.costAccountingPending} = true
-            and ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
-            ${runFrom}
-            ${runTo}
-        ) p
-        where ${companies.id} = ${companyId}
-      `);
+            c.budget_monthly_cents as "budgetMonthlyCents",
+            e.event_count as "eventCount",
+            e.estimated_event_count as "estimatedEventCount",
+            e.unknown_billing_event_count as "unknownBillingEventCount",
+            e.unpriced_event_count as "unpricedEventCount",
+            e.total_numeric::double precision as "total",
+            e.total_numeric::text as "totalExact",
+            p.pending_run_count as "pendingRunCount"
+          from company_row c
+          cross join event_totals e
+          cross join pending_runs p
+        `);
 
-      const row = Array.from(rows)[0];
-      if (!row) throw notFound("Company not found");
+        const row = Array.from(rows)[0];
+        if (!row) throw notFound("Company not found");
 
-      const eventCount = Number(row.eventCount);
-      const unpricedEventCount = Number(row.unpricedEventCount);
-      const unknownBillingEventCount = Number(row.unknownBillingEventCount);
-      const estimatedEventCount = Number(row.estimatedEventCount);
-      const pendingRunCount = Number(row.pendingRunCount);
-      const budgetCents = Number(row.budgetMonthlyCents);
-      const spendCents = Number(row.total);
-      const utilization =
-        budgetCents > 0
-          ? (spendCents / budgetCents) * 100
-          : 0;
+        const eventCount = Number(row.eventCount);
+        const unpricedEventCount = Number(row.unpricedEventCount);
+        const unknownBillingEventCount = Number(row.unknownBillingEventCount);
+        const estimatedEventCount = Number(row.estimatedEventCount);
+        const pendingRunCount = Number(row.pendingRunCount);
+        const budgetCents = Number(row.budgetMonthlyCents);
+        const spendCents = Number(row.total);
+        const utilization =
+          budgetCents > 0
+            ? (spendCents / budgetCents) * 100
+            : 0;
 
-      return {
-        companyId,
-        eventCount,
-        unpricedEventCount,
-        unknownBillingEventCount,
-        estimatedEventCount,
-        pendingRunCount,
-        pricingComplete: unpricedEventCount === 0 && pendingRunCount === 0,
-        spendCents,
-        spendCentsExact: normalizeCents(row.totalExact),
-        budgetCents,
-        utilizationPercent: Number(utilization.toFixed(2)),
-      };
+        return {
+          companyId,
+          eventCount,
+          unpricedEventCount,
+          unknownBillingEventCount,
+          estimatedEventCount,
+          pendingRunCount,
+          pricingComplete: unpricedEventCount === 0 && pendingRunCount === 0,
+          spendCents,
+          spendCentsExact: normalizeCents(row.totalExact),
+          budgetCents,
+          utilizationPercent: Number(utilization.toFixed(2)),
+        };
+      });
     },
 
     issueTreeSummary: async (
@@ -381,6 +409,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byUser: async (companyId: string, range?: CostDateRange): Promise<CostByUserReport> => {
       const bounds = resolveCostDateRange(range);
+      return coalesceInflightCostRead(db, costWindowKey("byUser", companyId, range, bounds), async () => {
       const eventFrom = bounds.from
         ? sql`and ${costEvents.occurredAt} >= ${bounds.from.toISOString()}::timestamptz`
         : sql``;
@@ -543,10 +572,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         });
       }
       return { activeUserCount, rows };
+      });
     },
 
-    byAgent: async (companyId: string, range?: CostDateRange) => {
-      range = resolveCostDateRange(range);
+    byAgent: async (companyId: string, rawRange?: CostDateRange) => {
+      const range = resolveCostDateRange(rawRange);
+      return coalesceInflightCostRead(db, costWindowKey("byAgent", companyId, rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -623,10 +654,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
         return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined };
       });
+      });
     },
 
-    byProvider: async (companyId: string, range?: CostDateRange) => {
-      range = resolveCostDateRange(range);
+    byProvider: async (companyId: string, rawRange?: CostDateRange) => {
+      const range = resolveCostDateRange(rawRange);
+      return coalesceInflightCostRead(db, costWindowKey("byProvider", companyId, rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -660,10 +693,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(and(...conditions))
         .groupBy(costEvents.provider, costEvents.biller, costEvents.billingType, costEvents.model)
         .orderBy(desc(sumAsNumber(costEvents.costCents)));
+      });
     },
 
-    byBiller: async (companyId: string, range?: CostDateRange) => {
-      range = resolveCostDateRange(range);
+    byBiller: async (companyId: string, rawRange?: CostDateRange) => {
+      const range = resolveCostDateRange(rawRange);
+      return coalesceInflightCostRead(db, costWindowKey("byBiller", companyId, rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -696,6 +731,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(and(...conditions))
         .groupBy(costEvents.biller)
         .orderBy(desc(sumAsNumber(costEvents.costCents)));
+      });
     },
 
     /**
@@ -703,7 +739,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
      * last 5 hours, last 24 hours, last 7 days.
      * purely internal consumption data, no external rate-limit sources.
      */
-    windowSpend: async (companyId: string) => {
+    windowSpend: async (companyId: string) => coalesceInflightCostRead(db, `windowSpend:${companyId}`, async () => {
       const windows = [
         { label: "5h", hours: 5 },
         { label: "24h", hours: 24 },
@@ -750,10 +786,11 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       );
 
       return results.flat();
-    },
+    }),
 
-    byAgentModel: async (companyId: string, range?: CostDateRange) => {
-      range = resolveCostDateRange(range);
+    byAgentModel: async (companyId: string, rawRange?: CostDateRange) => {
+      const range = resolveCostDateRange(rawRange);
+      return coalesceInflightCostRead(db, costWindowKey("byAgentModel", companyId, rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -810,10 +847,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
         return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined };
       });
+      });
     },
 
     byProject: async (companyId: string, range?: CostDateRange) => {
       const resolvedRange = resolveCostDateRange(range);
+      return coalesceInflightCostRead(db, costWindowKey("byProject", companyId, range, resolvedRange), async () => {
       const eventFrom = resolvedRange?.from
         ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
         : sql``;
@@ -939,6 +978,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         cachedInputTokens: Number(row.cachedInputTokens),
         outputTokens: Number(row.outputTokens),
       }));
+      });
     },
   };
 }

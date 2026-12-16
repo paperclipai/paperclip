@@ -377,51 +377,6 @@ export function Costs({
     onSuccess: invalidateBudgetViews,
   });
 
-  const { data: spendData, isLoading: spendLoading, error: spendError } = useQuery({
-    queryKey: queryKeys.costs(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: async ({ signal }) => {
-      const [summary, byAgent, byProject, byAgentModel] = await Promise.all([
-        costsApi.summary(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
-      ]);
-      return { summary, byAgent, byProject, byAgentModel };
-    },
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const { data: userSpendData, error: userSpendError } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
-    queryFn: ({ signal }) => costsApi.byUser(companyId, from || undefined, to || undefined, { signal }),
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
-  const { data: financeData, isLoading: financeLoading, error: financeError } = useQuery({
-    queryKey: [
-      queryKeys.financeSummary(companyId, reportQueryFrom, reportQueryTo),
-      queryKeys.financeByBiller(companyId, reportQueryFrom, reportQueryTo),
-      queryKeys.financeByKind(companyId, reportQueryFrom, reportQueryTo),
-      queryKeys.financeEvents(companyId, reportQueryFrom, reportQueryTo, 18),
-    ],
-    queryFn: async ({ signal }) => {
-      const [summary, byBiller, byKind, events] = await Promise.all([
-        costsApi.financeSummary(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.financeByBiller(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.financeByKind(companyId, from || undefined, to || undefined, { signal }),
-        costsApi.financeEvents(companyId, from || undefined, to || undefined, 18, { signal }),
-      ]);
-      return { summary, byBiller, byKind, events };
-    },
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
-    refetchInterval: 30_000,
-    staleTime: 10_000,
-  });
-
   const [expandedAgents, setExpandedAgents] = useState<Set<string | null>>(new Set());
   useEffect(() => {
     setExpandedAgents(new Set());
@@ -436,9 +391,79 @@ export function Costs({
     });
   }
 
+  const { data: costSummary, isLoading: costSummaryLoading, error: costSummaryError } = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "summary"],
+    queryFn: ({ signal }) => costsApi.summary(companyId, from || undefined, to || undefined, { signal }),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+
+  const { data: costOverview, isLoading: costOverviewLoading, error: costOverviewError } = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "overview"],
+    queryFn: async ({ signal }) => {
+      const [byAgent, byProject] = await Promise.all([
+        costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
+      ]);
+      return { byAgent, byProject };
+    },
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+
+  const { data: agentModelList, isLoading: agentModelLoading } = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
+    queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
+    enabled:
+      !!selectedCompanyId &&
+      customReady &&
+      showSummaryChrome &&
+      activeMainTab === "overview" &&
+      expandedAgents.size > 0,
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+
+  const { data: userSpendData, error: userSpendError } = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
+    queryFn: ({ signal }) => costsApi.byUser(companyId, from || undefined, to || undefined, { signal }),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+
+  const { data: financeSummary, isLoading: financeSummaryLoading, error: financeSummaryError } = useQuery({
+    queryKey: queryKeys.financeSummary(companyId, reportQueryFrom, reportQueryTo),
+    queryFn: ({ signal }) => costsApi.financeSummary(companyId, from || undefined, to || undefined, { signal }),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome,
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+
+  const { data: financeBreakdown, isLoading: financeBreakdownLoading, error: financeBreakdownError } = useQuery({
+    queryKey: [
+      queryKeys.financeByBiller(companyId, reportQueryFrom, reportQueryTo),
+      queryKeys.financeByKind(companyId, reportQueryFrom, reportQueryTo),
+      queryKeys.financeEvents(companyId, reportQueryFrom, reportQueryTo, 18),
+    ],
+    queryFn: async ({ signal }) => {
+      const [byBiller, byKind, events] = await Promise.all([
+        costsApi.financeByBiller(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.financeByKind(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.financeEvents(companyId, from || undefined, to || undefined, 18, { signal }),
+      ]);
+      return { byBiller, byKind, events };
+    },
+    enabled: !!selectedCompanyId && customReady && activeMainTab === "finance",
+    refetchInterval: 30_000,
+    staleTime: 10_000,
+  });
+
   const agentModelRows = useMemo(() => {
     const map = new Map<string | null, CostByAgentModel[]>();
-    for (const row of spendData?.byAgentModel ?? []) {
+    for (const row of agentModelList ?? []) {
       const rows = map.get(row.agentId) ?? [];
       rows.push(row);
       map.set(row.agentId, rows);
@@ -447,7 +472,7 @@ export function Costs({
       map.set(agentId, rows.slice().sort((a, b) => b.costCents - a.costCents));
     }
     return map;
-  }, [spendData?.byAgentModel]);
+  }, [agentModelList]);
 
   const { data: providerData, error: providerError } = useQuery({
     queryKey: queryKeys.usageByProvider(companyId, reportQueryFrom, reportQueryTo),
@@ -582,7 +607,7 @@ export function Costs({
   const deficitNotchByProvider = useMemo(() => {
     const map = new Map<string, boolean>();
     if (preset !== "mtd") return map;
-    const budget = spendData?.summary.budgetCents ?? 0;
+    const budget = costSummary?.budgetCents ?? 0;
     if (budget <= 0) return map;
     const now = new Date();
     const daysElapsed = now.getUTCDate();
@@ -593,7 +618,7 @@ export function Costs({
       map.set(providerKey, providerCostCents + burnRate * (daysInMonth - daysElapsed) > budget);
     }
     return map;
-  }, [preset, spendData, byProvider]);
+  }, [preset, costSummary?.budgetCents, byProvider]);
 
   const providers = useMemo(() => Array.from(byProvider.keys()), [byProvider]);
   const billers = useMemo(() => Array.from(byBiller.keys()), [byBiller]);
@@ -674,7 +699,7 @@ export function Costs({
     ];
   }, [byBiller]);
 
-  const topFinanceEvents = (financeData?.events ?? []) as FinanceEvent[];
+  const topFinanceEvents = (financeBreakdown?.events ?? []) as FinanceEvent[];
   const budgetPolicies = budgetData?.policies ?? [];
   const activeBudgetIncidents = budgetData?.activeIncidents ?? [];
   const budgetPoliciesByScope = useMemo(() => ({
@@ -692,8 +717,16 @@ export function Costs({
   }
 
   const showCustomPrompt = preset === "custom" && !customReady;
-  const showOverviewLoading = spendLoading && customReady;
-  const overviewError = !spendData && spendError;
+  const showOverviewLoading = (costSummaryLoading || costOverviewLoading) && customReady;
+  const overviewError = Boolean((!costSummary && costSummaryError) || (!costOverview && costOverviewError));
+  const hasStaleSpendError = Boolean(
+    (costSummary && costSummaryError) ||
+    (activeMainTab === "overview" && costOverview && costOverviewError),
+  );
+  const hasStaleFinanceError = Boolean(
+    (financeSummary && financeSummaryError) ||
+    (activeMainTab === "finance" && financeBreakdown && financeBreakdownError),
+  );
   return (
     <div className="min-w-0 max-w-full space-y-6">
       {scopedAgentError && (
@@ -748,7 +781,7 @@ export function Costs({
             </div>
           ) : null}
 
-          {financeData?.summary.currencies?.some((row) => row.currency !== "USD") && (
+          {financeSummary?.currencies?.some((row) => row.currency !== "USD") && (
             <p role="status" className="text-sm text-muted-foreground">
               Finance headline totals are USD only. Other currencies are listed separately; no exchange-rate conversion is applied.
             </p>
@@ -767,34 +800,34 @@ export function Costs({
             <MetricTile
               label="Budget"
               value={activeBudgetIncidents.length > 0 ? String(activeBudgetIncidents.length) : (
-                spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
-                  ? preset === "mtd" ? `${spendData.summary.utilizationPercent}%` : formatCents(spendData.summary.budgetCents)
+                costSummary?.budgetCents && costSummary.budgetCents > 0
+                  ? preset === "mtd" ? `${costSummary.utilizationPercent}%` : formatCents(costSummary.budgetCents)
                   : "Open"
               )}
               subtitle={
                 activeBudgetIncidents.length > 0
                   ? `${budgetData?.pausedAgentCount ?? 0} agents paused · ${budgetData?.pausedProjectCount ?? 0} projects paused`
-                  : spendData?.summary.budgetCents && spendData.summary.budgetCents > 0
-                    ? preset === "mtd" ? `${formatCents(spendData.summary.spendCents)} of ${formatCents(spendData.summary.budgetCents)} this month` : "Monthly limit"
+                  : costSummary?.budgetCents && costSummary.budgetCents > 0
+                    ? preset === "mtd" ? `${formatCents(costSummary.spendCents)} of ${formatCents(costSummary.budgetCents)} this month` : "Monthly limit"
                     : "No monthly cap configured"
               }
               icon={Coins}
             />
             <MetricTile
               label="Recorded charges"
-              value={financeData ? formatCents(financeData.summary.netCents) : "—"}
-              subtitle={financeData ? (
+              value={financeSummary ? formatCents(financeSummary.netCents) : "—"}
+              subtitle={financeSummary ? (
                 <>
-                  <span className="block whitespace-nowrap">{formatCents(financeData.summary.debitCents)} debits</span>
-                  <span className="block whitespace-nowrap">{formatCents(financeData.summary.creditCents)} credits</span>
+                  <span className="block whitespace-nowrap">{formatCents(financeSummary.debitCents)} debits</span>
+                  <span className="block whitespace-nowrap">{formatCents(financeSummary.creditCents)} credits</span>
                 </>
               ) : "Financial data unavailable"}
               icon={ReceiptText}
             />
             <MetricTile
               label="Finance events"
-              value={financeData ? String(financeData.summary.eventCount) : "—"}
-              subtitle={financeData ? `${formatCents(financeData.summary.estimatedDebitCents)} estimated in range` : "Financial data unavailable"}
+              value={financeSummary ? String(financeSummary.eventCount) : "—"}
+              subtitle={financeSummary ? `${formatCents(financeSummary.estimatedDebitCents)} estimated in range` : "Financial data unavailable"}
               icon={ArrowUpRight}
             />
           </div>
@@ -809,11 +842,11 @@ export function Costs({
                 discoverSubscriptions.mutate({ id: companyId, manual: true });
               }}>Retry account check</Button>}
           </div>}
-          {activeMainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
+          {activeMainTab === "overview" && costSummary && (costSummary.unpricedEventCount > 0 || costSummary.pendingRunCount > 0 || (costSummary.unknownBillingEventCount ?? 0) > 0) && (
             <CostDataQualityNotice key={`${companyId}:${reportQueryFrom}:${reportQueryTo}`} companyId={companyId}
               from={from || undefined} to={to || undefined} reportKey={queryKeys.costs(companyId, reportQueryFrom, reportQueryTo)}
-              unpricedCount={spendData.summary.unpricedEventCount} pendingCount={spendData.summary.pendingRunCount}
-              unknownBillingCount={spendData.summary.unknownBillingEventCount ?? 0} />
+              unpricedCount={costSummary.unpricedEventCount} pendingCount={costSummary.pendingRunCount}
+              unknownBillingCount={costSummary.unknownBillingEventCount ?? 0} />
           )}
         </div>
       ) : null}
@@ -823,7 +856,7 @@ export function Costs({
           Budget data could not be loaded. Please try again shortly.
         </p>
       ) : null}
-      {((spendData && spendError) || (financeData && financeError) || (budgetData && budgetError) || providerError || billerError || weekError || weekBillerError || windowError) ? (
+      {(hasStaleSpendError || hasStaleFinanceError || (budgetData && budgetError) || providerError || billerError || weekError || weekBillerError || windowError) ? (
         <p role="status" className="text-sm text-muted-foreground">
           Showing the last loaded data. Updates will resume automatically.
         </p>
@@ -863,13 +896,13 @@ export function Costs({
                       <CardTitle className="text-base">By agent</CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-2 px-5">
-                      {(spendData?.byAgent.length ?? 0) === 0 ? (
+                      {(costOverview?.byAgent.length ?? 0) === 0 ? (
                         <p className="text-sm text-muted-foreground">No cost events yet.</p>
                       ) : (
-                        spendData?.byAgent.map((row) => {
+                        costOverview?.byAgent.map((row) => {
                           const modelRows = agentModelRows.get(row.agentId) ?? [];
                           const isExpanded = expandedAgents.has(row.agentId);
-                          const hasBreakdown = modelRows.length > 0;
+                          const hasBreakdown = agentModelList ? modelRows.length > 0 : row.eventCount > 0;
                           return (
                             <div key={row.agentId ?? "services"} role="group" aria-label={`${row.agentName ?? row.agentId ?? "Paperclip services"} costs`} className="border border-border px-4 py-3">
                               <div
@@ -939,6 +972,10 @@ export function Costs({
                                     );
                                   })}
                                 </div>
+                              ) : isExpanded && agentModelLoading ? (
+                                <div className="mt-3 border-l border-border pl-4 text-xs text-muted-foreground">
+                                  Loading model breakdown…
+                                </div>
                               ) : null}
                             </div>
                           );
@@ -960,10 +997,10 @@ export function Costs({
                       <CardTitle className="text-base">By project</CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-2 px-5">
-                      {(spendData?.byProject.length ?? 0) === 0 ? (
+                      {(costOverview?.byProject.length ?? 0) === 0 ? (
                         <p className="text-sm text-muted-foreground">No project-attributed run costs yet.</p>
                       ) : (
-                        spendData?.byProject.map((row, index) => (
+                        costOverview?.byProject.map((row, index) => (
                           <div
                             key={row.projectId ?? `unattributed-${index}`}
                             className="flex items-center justify-between gap-3 border border-border px-3 py-2 text-sm"
@@ -1014,17 +1051,17 @@ export function Costs({
                 </div>
               ) : null}
 
-              {financeData ? (
+              {financeSummary ? (
                 <FinanceSummaryCard
-                  debitCents={financeData.summary.debitCents}
-                  creditCents={financeData.summary.creditCents}
-                  netCents={financeData.summary.netCents}
-                  estimatedDebitCents={financeData.summary.estimatedDebitCents}
-                  eventCount={financeData.summary.eventCount}
+                  debitCents={financeSummary.debitCents}
+                  creditCents={financeSummary.creditCents}
+                  netCents={financeSummary.netCents}
+                  estimatedDebitCents={financeSummary.estimatedDebitCents}
+                  eventCount={financeSummary.eventCount}
                 />
               ) : (
                 <p role="status" className="text-sm text-muted-foreground">
-                  {financeLoading ? "Loading financial events…" : "Financial events could not be loaded. Please try again shortly."}
+                  {financeSummaryLoading ? "Loading financial events…" : "Financial events could not be loaded. Please try again shortly."}
                 </p>
               )}
             </>
@@ -1210,9 +1247,9 @@ export function Costs({
                           key={provider}
                           provider={provider}
                           rows={byProvider.get(provider) ?? []}
-                          budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
+                          budgetMonthlyCents={costSummary?.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                          totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
+                          totalCompanySpendCents={costSummary?.spendCents ?? 0}
                           weekSpendCents={weekSpendByProvider.get(provider) ?? 0}
                           windowRows={windowSpendByProvider.get(provider) ?? []}
                           showDeficitNotch={deficitNotchByProvider.get(provider) ?? false}
@@ -1233,9 +1270,9 @@ export function Costs({
                     <ProviderQuotaCard
                       provider={provider}
                       rows={byProvider.get(provider) ?? []}
-                      budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
+                      budgetMonthlyCents={costSummary?.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                      totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
+                      totalCompanySpendCents={costSummary?.spendCents ?? 0}
                       weekSpendCents={weekSpendByProvider.get(provider) ?? 0}
                       windowRows={windowSpendByProvider.get(provider) ?? []}
                       showDeficitNotch={deficitNotchByProvider.get(provider) ?? false}
@@ -1275,9 +1312,9 @@ export function Costs({
                             key={biller}
                             row={row}
                             weekSpendCents={weekSpendByBiller.get(biller) ?? 0}
-                            budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
+                            budgetMonthlyCents={costSummary?.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                            totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
+                            totalCompanySpendCents={costSummary?.spendCents ?? 0}
                             providerRows={providerRows}
                           />
                         );
@@ -1295,9 +1332,9 @@ export function Costs({
                       <BillerSpendCard
                         row={row}
                         weekSpendCents={weekSpendByBiller.get(biller) ?? 0}
-                        budgetMonthlyCents={spendData?.summary.budgetCents ?? 0}
+                        budgetMonthlyCents={costSummary?.budgetCents ?? 0}
                           showBudgetUtilization={preset === "mtd"}
-                        totalCompanySpendCents={spendData?.summary.spendCents ?? 0}
+                        totalCompanySpendCents={costSummary?.spendCents ?? 0}
                         providerRows={providerRows}
                       />
                     </TabsContent>
@@ -1309,22 +1346,22 @@ export function Costs({
         </TabsContent>
 
         <TabsContent value="finance" className="mt-4 min-w-0 max-w-full space-y-4">
-          {financeData?.summary.providerReportedCentsExact !== undefined && <p className="text-sm text-muted-foreground">Provider API cost reports: {formatCents(financeData.summary.providerReportedCents ?? 0)}. Report totals overlap invoices and run estimates and are shown separately from recorded charges.</p>}
+          {financeSummary?.providerReportedCentsExact !== undefined && <p className="text-sm text-muted-foreground">Provider API cost reports: {formatCents(financeSummary.providerReportedCents ?? 0)}. Report totals overlap invoices and run estimates and are shown separately from recorded charges.</p>}
 
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
-          ) : financeLoading ? (
+          ) : (financeSummaryLoading || financeBreakdownLoading) && (!financeSummary || !financeBreakdown) ? (
             <PageSkeleton variant="costs" />
-          ) : financeError && !financeData ? (
+          ) : (!financeSummary && financeSummaryError) || (!financeBreakdown && financeBreakdownError) ? (
             <p className="text-sm text-destructive">Financial events could not be loaded. Please try again shortly.</p>
           ) : (
             <>
               <FinanceSummaryCard
-                debitCents={financeData?.summary.debitCents ?? 0}
-                creditCents={financeData?.summary.creditCents ?? 0}
-                netCents={financeData?.summary.netCents ?? 0}
-                estimatedDebitCents={financeData?.summary.estimatedDebitCents ?? 0}
-                eventCount={financeData?.summary.eventCount ?? 0}
+                debitCents={financeSummary?.debitCents ?? 0}
+                creditCents={financeSummary?.creditCents ?? 0}
+                netCents={financeSummary?.netCents ?? 0}
+                estimatedDebitCents={financeSummary?.estimatedDebitCents ?? 0}
+                eventCount={financeSummary?.eventCount ?? 0}
               />
 
               <div className="grid min-w-0 gap-4 xl:grid-cols-(--gtc-33)">
@@ -1335,17 +1372,17 @@ export function Costs({
                       <CardDescription>Account-level financial events grouped by who charged or credited them.</CardDescription>
                     </CardHeader>
                     <CardContent className="grid gap-4 px-5 pb-5 pt-2 md:grid-cols-2">
-                      {(financeData?.byBiller.length ?? 0) === 0 ? (
+                      {(financeBreakdown?.byBiller.length ?? 0) === 0 ? (
                         <p className="text-sm text-muted-foreground">No finance events yet.</p>
                       ) : (
-                        financeData?.byBiller.map((row) => <FinanceBillerCard key={`${row.biller}:${row.currency}`} row={row} />)
+                        financeBreakdown?.byBiller.map((row) => <FinanceBillerCard key={`${row.biller}:${row.currency}`} row={row} />)
                       )}
                     </CardContent>
                   </Card>
                   <FinanceTimelineCard rows={topFinanceEvents} />
                 </div>
 
-                <FinanceKindCard rows={financeData?.byKind ?? []} />
+                <FinanceKindCard rows={financeBreakdown?.byKind ?? []} />
               </div>
             </>
           )}
