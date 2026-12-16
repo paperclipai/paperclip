@@ -386,6 +386,20 @@ describe("ProjectDetail board and repository query performance", () => {
       ([, filters]) => (filters as { q?: string } | undefined)?.q === "acme1",
     );
     expect(searchCalls.length).toBeGreaterThan(0);
+
+    // Switching to Board view while searching must NOT fire 8 displayStatus requests.
+    api.listCompactIssues.mockClear();
+    const boardButton = container.querySelector<HTMLButtonElement>('button[aria-label="Board view"]');
+    expect(boardButton).not.toBeNull();
+    await act(async () => {
+      boardButton!.click();
+    });
+    await flush();
+
+    const displayStatusCalls = api.listCompactIssues.mock.calls.filter(
+      ([, filters]) => typeof (filters as { displayStatus?: string } | undefined)?.displayStatus === "string",
+    );
+    expect(displayStatusCalls).toHaveLength(0);
   });
 
   it("does not request project-repositories when viewing the Budget tab", async () => {

@@ -4668,11 +4668,12 @@ export function toolAccessService(
       }
     }
 
-    if (!requiredIds?.length) {
-      const existingInflight = cache.inflight.get(cacheKey);
-      if (existingInflight) {
-        return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
-      }
+    const inflightKey = requiredIds?.length
+      ? `${cacheKey}:req:${[...new Set(requiredIds)].sort().join(",")}`
+      : cacheKey;
+    const existingInflight = cache.inflight.get(inflightKey);
+    if (existingInflight) {
+      return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
     }
 
     const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
@@ -4696,15 +4697,13 @@ export function toolAccessService(
       return result;
     });
 
-    const inflightEntry = !requiredIds?.length ? { companyId, promise: pending } : null;
-    if (inflightEntry) {
-      cache.inflight.set(cacheKey, inflightEntry);
-    }
+    const inflightEntry = { companyId, promise: pending };
+    cache.inflight.set(inflightKey, inflightEntry);
     try {
       return cloneGitHubRepositoryCatalogResult(await pending);
     } finally {
-      if (inflightEntry && cache.inflight.get(cacheKey) === inflightEntry) {
-        cache.inflight.delete(cacheKey);
+      if (cache.inflight.get(inflightKey) === inflightEntry) {
+        cache.inflight.delete(inflightKey);
       }
     }
   };
