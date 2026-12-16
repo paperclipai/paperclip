@@ -420,7 +420,8 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(resizedMeta.width).toBe(128);
     expect(resizedMeta.height).toBe(96);
 
-    // Matching If-None-Match must NOT return 304 and must NOT serve from the server LRU.
+    // Matching If-None-Match must NOT return 304 (preserving private, no-store),
+    // while the bounded server thumbnail LRU avoids repeated storage reads and sharp work.
     const secondRes = await request(app)
       .get("/api/assets/record-img-1/content?size=128")
       .set("If-None-Match", `"${recordAsset.sha256}-s128"`)
@@ -429,9 +430,9 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     const secondMeta = await sharp(Buffer.from(secondRes.body)).metadata();
     expect(secondMeta.width).toBe(128);
     expect(secondMeta.height).toBe(96);
-    expect(storage.getObject).toHaveBeenCalledTimes(2);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
 
-    // Without ?size=, full-resolution original is returned.
+    // Without ?size=, full-resolution original is returned directly from storage.
     const fullRes = await request(app)
       .get("/api/assets/record-img-1/content")
       .expect(200);
@@ -439,12 +440,13 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     const fullMeta = await sharp(Buffer.from(fullRes.body)).metadata();
     expect(fullMeta.width).toBe(1024);
     expect(fullMeta.height).toBe(768);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
 
-    // Access checks remain enforced before resizing or serving bytes.
+    // Access checks remain enforced before serving even a warm cached thumbnail.
     canActorReadAssetContentMock.mockResolvedValueOnce(false);
     await request(app)
       .get("/api/assets/record-img-1/content?size=128")
       .expect(404);
-    expect(storage.getObject).toHaveBeenCalledTimes(3);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
   });
 });

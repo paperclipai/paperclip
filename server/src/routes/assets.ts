@@ -516,7 +516,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
                 body: resized.body,
                 contentType: resized.contentType,
                 cacheable:
-                  cacheableBrandingOrAvatarAsset
+                  (cacheableBrandingOrAvatarAsset || (resizableRecordAsset && validSha256Etag))
                   && sourceMatchesPersistedSize
                   && resized.body.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
               };
