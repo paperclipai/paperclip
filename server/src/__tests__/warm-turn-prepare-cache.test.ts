@@ -14,6 +14,7 @@ import {
   companyMemberships,
   companySecrets,
   createDb,
+  executionWorkspaces,
   heartbeatRuns,
   issueComments,
   issues,
@@ -115,6 +116,8 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       agentOverride?: typeof agents.$inferSelect;
       aiBinding?: { provider: "openai"; method: "api_key"; mode: "responsible_user" };
       onFailureSecretsResolved?: (resolveSecrets: () => string[]) => void;
+      existingExecutionWorkspace?: { id: string } | null;
+      sourceWorkspaceConfig?: Record<string, unknown>;
     },
   ) {
     const [agent] = overrides?.agentOverride
@@ -144,7 +147,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
         pinnedSkillTest: null,
       },
       config: {
-        sourceWorkspaceConfig: agent!.adapterConfig as Record<string, unknown>,
+        sourceWorkspaceConfig: overrides?.sourceWorkspaceConfig ?? (agent!.adapterConfig as Record<string, unknown>),
         aiBinding: overrides?.aiBinding,
       },
       policy: {
@@ -156,6 +159,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       environment: {
         selectedEnvironmentId: null,
         selectedEnvironmentForConfig: null,
+        existingExecutionWorkspace: overrides?.existingExecutionWorkspace ?? null,
         resolvedInstanceSettings: await instanceSettingsService(db).get(),
         persistedNativeExecutionInput: null,
       },
@@ -545,5 +549,80 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     await db.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.companyId, f.companyId));
     await runPrepare(f, cache);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("hits WarmTurnPrepareCache on T2 after T1 creates an execution workspace and updates issue/agent lifecycle fields", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const githubSpy = vi.spyOn(gitCredentials, "resolveManagedGitHubIdentitySelection");
+
+    const turn1 = await runPrepare(f, cache, { existingExecutionWorkspace: null });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+    githubSpy.mockClear();
+
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: f.companyId,
+      projectId: f.projectId,
+      sourceIssueId: f.issueId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "t1-created-workspace",
+      status: "active",
+      cwd: "/tmp/t1-workspace",
+    }).returning();
+    await db.update(issues).set({
+      executionWorkspaceId: workspace!.id,
+      status: "in_progress",
+      executionRunId: turn1.run.id,
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(issues.id, f.issueId));
+    await db.update(agents).set({
+      status: "running",
+      lastHeartbeatAt: new Date(Date.now() + 5_000),
+      updatedAt: new Date(Date.now() + 5_000),
+    }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({
+      status: "idle",
+      lastHeartbeatAt: new Date(Date.now() + 6_000),
+      updatedAt: new Date(Date.now() + 6_000),
+    }).where(eq(agents.id, f.agentId));
+    const [replyComment] = await db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      authorUserId: f.userId,
+      body: "Follow-up message on turn 2",
+    }).returning();
+
+    const turn2 = await runPrepare(f, cache, {
+      existingExecutionWorkspace: { id: workspace!.id },
+      context: { executionWorkspaceId: workspace!.id, wakeCommentId: replyComment!.id },
+    });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(githubSpy).not.toHaveBeenCalled();
+    console.log(JSON.stringify({
+      metric: "warm_turn_prepare_cache_t1_t2_lifecycle_hit",
+      coldMs: Math.round(turn1.elapsedMs),
+      warmMs: Math.round(turn2.elapsedMs),
+    }));
+
+    const turn3 = await runPrepare(f, cache, {
+      existingExecutionWorkspace: { id: workspace!.id },
+      context: { executionWorkspaceId: workspace!.id },
+      sourceWorkspaceConfig: {
+        provider: "codex",
+        model: "agent-model",
+        cwd: "/tmp/changed-workspace-cwd",
+        paperclipSkillSync: { desiredSkills: [] },
+      },
+    });
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(githubSpy).toHaveBeenCalledTimes(1);
   });
 });
