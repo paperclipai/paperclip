@@ -2254,7 +2254,7 @@ describe("company skill mutation permissions", () => {
 
       const res = await request(await createApp(boardActor()))
         .post("/api/companies/company-1/skill-sources/discover")
-        .send({ source: "https://github.com/acme/skills" });
+        .send({ repositoryUrl: "https://github.com/acme/skills" });
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(track).toHaveBeenCalledWith("skill.source_action", {
@@ -2292,8 +2292,8 @@ describe("company skill mutation permissions", () => {
         warnings: [],
       });
       const createdRes = await request(app)
-        .post("/api/companies/company-1/skills/install-from-catalog")
-        .send({ catalogRef: catalogSkill.id });
+        .post("/api/companies/company-1/skills/install-catalog")
+        .send({ catalogSkillId: catalogSkill.id, slug: catalogSkill.slug });
       expect(createdRes.status).toBe(201);
       expect(track).toHaveBeenCalledWith("skill.catalog_installed", {
         actor_kind: "user",
@@ -2311,8 +2311,8 @@ describe("company skill mutation permissions", () => {
         warnings: [],
       });
       const updatedRes = await request(app)
-        .post("/api/companies/company-1/skills/install-from-catalog")
-        .send({ catalogRef: catalogSkill.id });
+        .post("/api/companies/company-1/skills/install-catalog")
+        .send({ catalogSkillId: catalogSkill.id, slug: catalogSkill.slug });
       expect(updatedRes.status).toBe(200);
       expect(track).toHaveBeenCalledWith("skill.catalog_installed", {
         actor_kind: "user",
@@ -2330,8 +2330,8 @@ describe("company skill mutation permissions", () => {
         warnings: [],
       });
       const unchangedRes = await request(app)
-        .post("/api/companies/company-1/skills/install-from-catalog")
-        .send({ catalogRef: catalogSkill.id });
+        .post("/api/companies/company-1/skills/install-catalog")
+        .send({ catalogSkillId: catalogSkill.id, slug: catalogSkill.slug });
       expect(unchangedRes.status).toBe(200);
       expect(track).not.toHaveBeenCalledWith("skill.catalog_installed", expect.anything());
     });
@@ -2347,6 +2347,10 @@ describe("company skill mutation permissions", () => {
         key: "paperclipai/bundled/docs/doc-maintenance",
         sourceType: "catalog",
         metadata: { catalogId: "paperclipai:bundled:docs:doc-maintenance" },
+      });
+      mockCatalogService.resolveCatalogSkillReference.mockReturnValueOnce({
+        skill: { slug: "doc-maintenance" },
+        ambiguous: false,
       });
       const starRes = await request(app).post("/api/companies/company-1/skills/skill-1/star");
       expect(starRes.status).toBe(200);
