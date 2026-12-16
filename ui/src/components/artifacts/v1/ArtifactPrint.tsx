@@ -50,14 +50,8 @@ export function usePreviewFailure(source: string | null): [boolean, () => void] 
   return [source !== null && failedSource === source, onError];
 }
 
-/** Preload video thumbnails slightly before they enter the viewport. */
 const VIDEO_VIEWPORT_MARGIN = "200px";
 
-/**
- * Reports whether an element has come within `VIDEO_VIEWPORT_MARGIN` of the
- * viewport. Falls back to `true` when `IntersectionObserver` is unavailable
- * (e.g. SSR or headless environments without it) so media still renders.
- */
 export function useNearViewport<T extends Element>(enabled = true): [RefObject<T | null>, boolean] {
   const ref = useRef<T | null>(null);
   const [near, setNear] = useState(() => typeof IntersectionObserver !== "function");
@@ -114,7 +108,6 @@ export function ArtifactPrint({
       style={{ width: print.width, height: print.height, borderWidth: print.border, ...style }}
     >
       {needsVideoPreview ? (
-        // No poster: the print shows the video's own first frame once near the viewport.
         <video
           src={videoNear ? (subject.videoUrl ?? undefined) : undefined}
           className="absolute inset-0 h-full w-full object-cover object-top"

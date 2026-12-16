@@ -196,18 +196,15 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       expect(records[0]?.options?.rootMargin).toBe("200px");
       expect(records[0]?.observed).toHaveLength(1);
 
-      // Non-intersecting update keeps video unloaded.
       trigger(records[0]!, false);
       expect(video?.getAttribute("src")).toBeNull();
       expect(video?.getAttribute("preload")).toBe("none");
 
-      // Intersecting attaches src and metadata preload, and disconnects observer.
       trigger(records[0]!, true);
       expect(video?.getAttribute("src")).toBe("/api/attachments/vid-1/content");
       expect(video?.getAttribute("preload")).toBe("metadata");
       expect(records[0]?.disconnect).toHaveBeenCalled();
 
-      // Unmounting an off-viewport print disconnects cleanly.
       act(() => {
         root.render(<ArtifactPrint key="second" subject={subject} />);
       });
@@ -300,13 +297,11 @@ describe("Artifact media lazy loading and video viewport gating", () => {
         set: setCurrentTime,
       });
 
-      // Off-viewport video must not seek even if loadedmetadata were dispatched.
       act(() => {
         video!.dispatchEvent(new Event("loadedmetadata"));
       });
       expect(setCurrentTime).not.toHaveBeenCalled();
 
-      // Intersecting activates src/preload and enables thumbnail seek on loadedmetadata.
       trigger(records[0]!, true);
       expect(video?.getAttribute("src")).toBe("/api/attachments/vid-3/content");
       expect(video?.getAttribute("preload")).toBe("metadata");
@@ -322,7 +317,6 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       });
       expect(video?.getAttribute("data-frame-ready")).toBe("true");
 
-      // Unmounting an off-viewport card disconnects its observer cleanly.
       act(() => {
         root.render(
           <ArtifactCard
