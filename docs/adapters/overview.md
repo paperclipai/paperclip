@@ -78,8 +78,9 @@ passes these settings from the server process:
 
 A setting from the agent, project or environment takes precedence. Paperclip does not
 pass a registry URL that contains a username or a password. Configure that registry on
-the environment or the agent. When an instance allows only managed sandboxes, Paperclip
-passes none of these settings.
+the environment or the agent. A proxy URL that contains a login is passed as it is. To use
+a different proxy, set it on the environment or the agent. When an instance allows only
+managed sandboxes, Paperclip passes none of these settings.
 
 ### Hermes local vs gateway
 

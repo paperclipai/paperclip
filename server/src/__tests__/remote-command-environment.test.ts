@@ -100,7 +100,7 @@ describe("the stand-in programs for these tests", () => {
 
   it.each(["sandbox", "ssh"] as const)("are the only ones a command can find on %s, even with a standard PATH", async (transport) => {
     await fixture.preinstall();
-    for (const env of [{}, { PATH: defaultPathForPlatform() }]) {
+    for (const env of [{}, { PATH: defaultPathForPlatform() }] as Record<string, string>[]) {
       const result = await runAdapterExecutionTargetShellCommand("run-1", fixture.targets[transport] as never, script,
         { cwd: fixture.remoteCwd, env, timeoutSec: 20, graceSec: 1 });
       const found = result.stdout.split("\n").filter(Boolean);
@@ -128,7 +128,7 @@ describe("server settings used as a fallback for a run", () => {
     ["claude_local", "cli", false, false, HEADER_SET], ["claude_local", "cli", true, false, HEADER_SET],
     ["claude_local", "acp", false, false, HEADER_SET], ["claude_local", "acp", true, false, HEADER_SET],
     ["codex_local", "acp", false, true, "as before"], ["codex_local", "acp", true, false, "because only managed sandboxes are allowed"],
-  ] as const)("%s (%s) with restricted %s receives them: %s, %s", async (type, engine, restricted, received) => {
+  ] as const)("%s (%s) with restricted %s receives them: %s, %s", async (type, engine, restricted, received, _reason) => {
     await fixture.preinstall();
     Object.assign(process.env, { ANTHROPIC_BASE_URL: "https://openrouter.ai/api", ANTHROPIC_CUSTOM_HEADERS: `X-Server: ${SERVER_VALUE}`, OPENAI_API_KEY: SERVER_VALUE });
     const runConfig = config(type, engine, "sandbox");
