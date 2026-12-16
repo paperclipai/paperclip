@@ -205,6 +205,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     return { type: "system" as const };
   }
 
+  async function loadSkillForTelemetry(companyId: string, skillId: string) {
+    try {
+      return await svc.getById(companyId, skillId);
+    } catch {
+      return null;
+    }
+  }
+
   async function skillPolicyPrincipal(req: Request, companyId: string, database: Db = db): Promise<SkillPolicyPrincipal> {
     if (req.actor.type === "agent" && req.actor.agentId) {
       return companySkillPolicyService(database).resolveAgentPrincipal(companyId, req.actor.agentId);
@@ -437,7 +445,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     res.vary("Accept");
     if (!req.get("Accept")?.includes("application/x-ndjson")) {
       const discovery = await sourceOperation(req, companyId, context => sourceSvc.discover(req.body, context));
-      emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_discovered", skillCount: discovery.entries?.length });
+      emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_discovered", skillCount: discovery.candidates.length });
       res.json(discovery);
       return;
     }
@@ -465,7 +473,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     };
     try {
       const discovery = await sourceOperation(req, companyId, context => sourceSvc.discover(req.body, context, { signal: controller.signal, onProgress: send }));
-      emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_discovered", skillCount: discovery.entries?.length });
+      emitSkillSourceAction({ companyId, actor: getActorInfo(req), action: "source_discovered", skillCount: discovery.candidates.length });
       await send({ type: "complete", discovery });
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -1077,7 +1085,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           label: result.label,
         },
       });
-      emitSkillUpdated({ companyId, actor, changeKind: "version_published" });
+      emitSkillUpdated({ companyId, actor, changeKind: "version_published", skill: await loadSkillForTelemetry(companyId, skillId) });
       res.status(201).json(result);
     },
   );
@@ -1100,7 +1108,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: skillId,
       details: { starCount: result.starCount },
     });
-    emitSkillUpdated({ companyId, actor, changeKind: "starred" });
+    emitSkillUpdated({ companyId, actor, changeKind: "starred", skill: await loadSkillForTelemetry(companyId, skillId) });
     res.json(result);
   });
 
@@ -1122,7 +1130,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: skillId,
       details: { starCount: result.starCount },
     });
-    emitSkillUpdated({ companyId, actor, changeKind: "unstarred" });
+    emitSkillUpdated({ companyId, actor, changeKind: "unstarred", skill: await loadSkillForTelemetry(companyId, skillId) });
     res.json(result);
   });
 
@@ -1247,7 +1255,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         entityId: result.id,
         details: { skillId, parentCommentId: result.parentCommentId },
       });
-      emitSkillUpdated({ companyId, actor, changeKind: "comment_created" });
+      emitSkillUpdated({ companyId, actor, changeKind: "comment_created", skill: await loadSkillForTelemetry(companyId, skillId) });
       res.status(201).json(result);
     },
   );
@@ -1297,7 +1305,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       entityId: result.id,
       details: { skillId },
     });
-    emitSkillUpdated({ companyId, actor, changeKind: "comment_deleted" });
+    emitSkillUpdated({ companyId, actor, changeKind: "comment_deleted", skill: await loadSkillForTelemetry(companyId, skillId) });
     res.json(result);
   });
 
@@ -1787,12 +1795,14 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           warningCount: result.warnings.length,
         },
       });
-      emitSkillCatalogInstalled({
-        companyId,
-        actor,
-        catalogSkill: result.catalogSkill,
-        isUpdate: result.action !== "created",
-      });
+      if (result.action !== "unchanged") {
+        emitSkillCatalogInstalled({
+          companyId,
+          actor,
+          catalogSkill: result.catalogSkill,
+          isUpdate: result.action === "updated",
+        });
+      }
 
       res.status(result.action === "created" ? 201 : 200).json(result);
     },
@@ -1924,7 +1934,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           scanVersion: result.scanVersion,
         },
       });
-      emitSkillUpdated({ companyId, actor, changeKind: "audited" });
+      emitSkillUpdated({ companyId, actor, changeKind: "audited", skill: await loadSkillForTelemetry(companyId, skillId) });
 
       res.json(result);
     },

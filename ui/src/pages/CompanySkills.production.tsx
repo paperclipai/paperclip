@@ -4126,10 +4126,24 @@ export function CompanySkills() {
     });
   }, [isDiscovery, discoveryTab, Boolean(selectedCatalogRef), detailTab]);
 
+  const lastSkillsFilterSignatureRef = useRef<string | null>(null);
+
   useEffect(() => {
-    const hasQuery = discoverySearch.trim().length > 0;
+    const trimmedQuery = discoverySearch.trim();
+    const hasQuery = trimmedQuery.length > 0;
     const hasCategoryFilter = Boolean(discoveryCategory);
-    if (!hasQuery && !hasCategoryFilter && sourceFilter === "all") return;
+    const filterSignature = JSON.stringify([
+      trimmedQuery,
+      discoveryCategory ?? "",
+      sourceFilter,
+      discoverySort,
+    ]);
+    if (lastSkillsFilterSignatureRef.current === null) {
+      lastSkillsFilterSignatureRef.current = filterSignature;
+      return;
+    }
+    if (lastSkillsFilterSignatureRef.current === filterSignature) return;
+    lastSkillsFilterSignatureRef.current = filterSignature;
     const timer = window.setTimeout(() => {
       trackSkillsStoreFiltered({
         surface: discoveryTab,

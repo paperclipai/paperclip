@@ -798,7 +798,7 @@ export class PaperclipRunnerToolAuthority {
         const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
         const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
         if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
-          const readKey = typeof (readResult as { key?: unknown }).key === "string" ? (readResult as { key: string }).key : null;
+          const readKey = typeof (readResult as { skill?: unknown }).skill === "string" ? (readResult as { skill: string }).skill : null;
           const matchedSkill = readKey ? permittedByKey.get(readKey) : undefined;
           emitSkillUsed({
             companyId: this.binding.companyId,

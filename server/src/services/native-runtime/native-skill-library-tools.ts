@@ -157,7 +157,13 @@ export async function executeSkillLibraryTool(input: {
       instruction: "Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions." };
   });
   await skillAccessService(input.db, await input.authorize()).assertSkill(input.companyId, skill.id);
-  if (args.offset === 0 && args.fileOffset === 0 && !("outcome" in result && result.outcome === "failed")) {
+  if (
+    args.offset === 0
+    && args.fileOffset === 0
+    && result != null
+    && typeof result === "object"
+    && !("outcome" in result && (result as { outcome?: unknown }).outcome === "failed")
+  ) {
     emitSkillUsed({
       companyId: input.companyId,
       action: "load_library",
