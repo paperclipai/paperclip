@@ -378,7 +378,8 @@ function buildTestConfig(overrides: Record<string, unknown> = {}) {
   };
 }
 
-vi.mock("node:http", () => ({
+vi.mock("node:http", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:http")>()),
   createServer: vi.fn(() => fakeServer),
 }));
 

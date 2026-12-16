@@ -322,7 +322,7 @@ async function loadReviewLane(
       .from(issues)
       .where(and(
         eq(issues.companyId, companyId),
-        eq(issues.status, "in_review"),
+        sql`${issues.status} = 'in_review'`,
         scopedExecutionIssueCondition(idleExternalChatIssueIds),
         readCondition,
       ))
