@@ -1872,19 +1872,24 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           ? await resolveUserDisplayLabels(readDb, mentionAuthorIds)
           : new Map<string, string>();
         const mentionIssueIds = [...new Set(mentionRows.map((row) => row.issueId))];
-        const redactMentionComment = mentionIssueIds.length > 0
-          ? await createRunSecretRedactionRegistry(db).prepareRedactorForIssues(companyId, mentionIssueIds)
-          : null;
-        const mentionInputs = buildMentionAttentionItems({
-          companyId,
-          prefix,
-          userId: mentionUserId,
-          comments: mentionRows.map((row) => ({
-            ...row,
-            body: redactMentionComment ? redactMentionComment(row.issueId, row.body) : row.body,
-            authorUserLabel: row.authorUserId ? mentionAuthorLabels.get(row.authorUserId) ?? null : null,
-          })),
-        });
+        let mentionInputs: ReturnType<typeof buildMentionAttentionItems> = [];
+        try {
+          const redactMentionComment = mentionIssueIds.length > 0
+            ? await createRunSecretRedactionRegistry(db).prepareRedactorForIssues(companyId, mentionIssueIds)
+            : (issueId: string, value: string) => value;
+          mentionInputs = buildMentionAttentionItems({
+            companyId,
+            prefix,
+            userId: mentionUserId,
+            comments: mentionRows.map((row) => ({
+              ...row,
+              body: redactMentionComment(row.issueId, row.body),
+              authorUserLabel: row.authorUserId ? mentionAuthorLabels.get(row.authorUserId) ?? null : null,
+            })),
+          });
+        } catch {
+          mentionInputs = [];
+        }
         for (const input of mentionInputs) {
           const item = createItem(input);
           add(item, {

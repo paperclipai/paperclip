@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   approvals,
@@ -43,6 +43,7 @@ import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs
 import { agentService } from "../services/agents.js";
 import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import * as runSecretRedactionModule from "../services/run-secret-redaction.js";
 
 import {
   createAttentionServiceHarness,
@@ -1046,5 +1047,31 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     const keys = feed.items.filter((item) => item.sourceKind === "mention").map((item) => item.dedupKey);
 
     expect(keys).toContain(`mention:${real.id}`);
+  });
+  it("keeps the feed available when the mention redactor cannot be built", async () => {
+    const { companyId, workerId } = await seedCompany("ATF");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATF-1",
+      title: "Redactor failure",
+      status: "todo",
+    });
+    await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      authorAgentId: workerId,
+      body: "hi [@b](user://board-user)",
+    });
+    const spy = vi.spyOn(runSecretRedactionModule, "createRunSecretRedactionRegistry").mockReturnValue({
+      prepareRedactorForIssues: async () => {
+        throw new Error("secret provider unavailable");
+      },
+    } as never);
+    try {
+      const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+      expect(feed.items.some((item) => item.sourceKind === "mention")).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
