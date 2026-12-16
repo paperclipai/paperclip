@@ -64,7 +64,7 @@ import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-obse
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { runContentDeleted } from "./tool-access/connections/run-session-reset.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { applyConcurrentWorkspaceNoteToContext, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
+import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmentPreparation, selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim } from "./native-runtime/native-execution-lease.js";
@@ -3053,25 +3053,22 @@ export function heartbeatService(
         }));
         return { ...selection, sourceWorkspaceConfig };
       };
-      const [taskContextRes, ledgerScopeRes, workspaceSelectionRes] = await Promise.allSettled([
-        timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+      const preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
+        context,
+        prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
           run, agent,
           task: { issueRef, issueContext, context, taskSession },
           policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
           services: { issuesSvc, getPinnedSkillTestContext },
         })),
-        persistLedgerScope(),
-        selectWorkspace(),
-      ]);
-      if (taskContextRes.status === "rejected") throw taskContextRes.reason;
-      if (ledgerScopeRes.status === "rejected") throw ledgerScopeRes.reason;
-      if (workspaceSelectionRes.status === "rejected") throw workspaceSelectionRes.reason;
+        persistLedgerScope,
+        selectWorkspace,
+      });
       const {
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-      } = taskContextRes.value;
-      const runLedgerScope = ledgerScopeRes.value;
-      let workspaceSelection = workspaceSelectionRes.value;
-      applyConcurrentWorkspaceNoteToContext(context, workspaceSelection.concurrentWorkspaceNote);
+      } = preparedTaskAndEnvironment.taskContext;
+      const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
+      let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
       if (workspaceSelection.detachedCrossStorageReview) {
         requestedExecutionWorkspaceMode = "isolated_workspace";
       }

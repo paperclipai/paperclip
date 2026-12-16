@@ -164,7 +164,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
-    const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
+    const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
         ? buildExecutionContinuation({
             db,
@@ -177,13 +177,16 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
           })
-        : Promise.resolve(null),
+        : Promise.resolve(null);
+    const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
+      executionContinuationPromise,
       buildPaperclipWakePayload({
         db,
         companyId: agent.companyId,
         agentId: agent.id,
         runId: run.id,
         contextSnapshot: continuationContext,
+        executionContinuationPromise,
         wakeCommentRows: wakeCommentsRead.value,
         continuationSummary: continuationSummaryValue,
         issueSummary: issueRef

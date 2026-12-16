@@ -2443,6 +2443,7 @@ export async function buildPaperclipWakePayload(input: {
   agentId?: string | null;
   runId?: string | null;
   contextSnapshot: Record<string, unknown>;
+  executionContinuationPromise?: Promise<unknown>;
   wakeCommentRows?: Awaited<ReturnType<typeof readHeartbeatWakeComments>>;
   continuationSummary?: {
     key: string;
@@ -2893,10 +2894,13 @@ export async function buildPaperclipWakePayload(input: {
     issueId,
     contextSnapshot: input.contextSnapshot,
   });
+  const resolvedExecutionContinuation = input.executionContinuationPromise
+    ? await input.executionContinuationPromise
+    : (input.contextSnapshot.executionContinuation ?? null);
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
     addressedInteraction,
-    executionContinuation: input.contextSnapshot.executionContinuation ?? null,
+    executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
     attachmentOmissions,
     externalChatProvider,

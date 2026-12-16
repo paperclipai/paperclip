@@ -148,6 +148,42 @@ export function applyConcurrentWorkspaceNoteToContext(
   }
 }
 
+export async function executeParallelTaskAndEnvironmentPreparation<
+  TTaskContext,
+  TLedgerScope,
+  TWorkspaceSelection extends { concurrentWorkspaceNote?: string | null },
+>(input: {
+  context: Record<string, unknown>;
+  prepareTaskContext: () => Promise<TTaskContext>;
+  persistLedgerScope: () => Promise<TLedgerScope>;
+  selectWorkspace: () => Promise<TWorkspaceSelection>;
+}): Promise<{
+  taskContext: TTaskContext;
+  ledgerScope: TLedgerScope;
+  workspaceSelection: TWorkspaceSelection;
+}> {
+  const [taskContextRes, ledgerScopeRes, workspaceSelectionRes] =
+    await Promise.allSettled([
+      input.prepareTaskContext(),
+      input.persistLedgerScope(),
+      input.selectWorkspace(),
+    ]);
+  if (taskContextRes.status === "rejected") throw taskContextRes.reason;
+  if (ledgerScopeRes.status === "rejected") throw ledgerScopeRes.reason;
+  if (workspaceSelectionRes.status === "rejected") {
+    throw workspaceSelectionRes.reason;
+  }
+  applyConcurrentWorkspaceNoteToContext(
+    input.context,
+    workspaceSelectionRes.value.concurrentWorkspaceNote,
+  );
+  return {
+    taskContext: taskContextRes.value,
+    ledgerScope: ledgerScopeRes.value,
+    workspaceSelection: workspaceSelectionRes.value,
+  };
+}
+
 export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnvironmentSelectionInput) {
   let concurrentWorkspaceNote: string | null = null;
   const { run, agent } = input;

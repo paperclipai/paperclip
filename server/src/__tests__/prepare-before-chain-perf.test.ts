@@ -20,7 +20,11 @@ import {
 } from "@paperclipai/db";
 import { eq, inArray } from "drizzle-orm";
 import { heartbeatService } from "../services/heartbeat.js";
-import { applyConcurrentWorkspaceNoteToContext } from "../services/heartbeat/environment-selection.js";
+import {
+  applyConcurrentWorkspaceNoteToContext,
+  executeParallelTaskAndEnvironmentPreparation,
+} from "../services/heartbeat/environment-selection.js";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
 import { issueService } from "../services/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -231,5 +235,160 @@ describe.skipIf(!support.supported)("prepare_before_environment chain optimizati
       status: "in_progress",
       checkoutRunId: run!.id,
     });
+  });
+
+  it("overlaps task_context, ledger_scope, and environment_selection via controlled barriers and preserves the holder note", async () => {
+    const context: Record<string, unknown> = {};
+    let releaseTaskContext!: () => void;
+    let releaseLedgerScope!: () => void;
+    let releaseSelectWorkspace!: () => void;
+    const taskContextBarrier = new Promise<void>((resolve) => {
+      releaseTaskContext = resolve;
+    });
+    const ledgerScopeBarrier = new Promise<void>((resolve) => {
+      releaseLedgerScope = resolve;
+    });
+    const selectWorkspaceBarrier = new Promise<void>((resolve) => {
+      releaseSelectWorkspace = resolve;
+    });
+
+    const entered: string[] = [];
+    const holderNote = "shared workspace is concurrently held by run holder-1 (issue ABC-1)";
+    const checkAllEntered = () => {
+      if (entered.length === 3) {
+        releaseTaskContext();
+        releaseLedgerScope();
+        releaseSelectWorkspace();
+      }
+    };
+
+    const result = await executeParallelTaskAndEnvironmentPreparation({
+      context,
+      prepareTaskContext: async () => {
+        entered.push("task_context");
+        checkAllEntered();
+        await taskContextBarrier;
+        context.paperclipTaskMarkdown = "fresh task markdown";
+        context.paperclipTaskMarkdownAssignment = "fresh assignment markdown";
+        context.paperclipTaskMarkdownCompact = "fresh compact markdown";
+        context.paperclipTaskMarkdownAssignmentCompact = "fresh compact assignment";
+        return { ok: true };
+      },
+      persistLedgerScope: async () => {
+        entered.push("ledger_scope");
+        checkAllEntered();
+        await ledgerScopeBarrier;
+        return { scope: "company" };
+      },
+      selectWorkspace: async () => {
+        entered.push("environment_selection");
+        checkAllEntered();
+        await selectWorkspaceBarrier;
+        return { concurrentWorkspaceNote: holderNote };
+      },
+    });
+
+    expect(new Set(entered)).toEqual(new Set(["task_context", "ledger_scope", "environment_selection"]));
+    expect(result.taskContext).toEqual({ ok: true });
+    expect(result.ledgerScope).toEqual({ scope: "company" });
+    expect(result.workspaceSelection.concurrentWorkspaceNote).toBe(holderNote);
+    expect(context.paperclipTaskMarkdown).toBe(`fresh task markdown\n${holderNote}`);
+    expect(context.paperclipTaskMarkdownAssignment).toBe(`fresh assignment markdown\n${holderNote}`);
+    expect(context.paperclipTaskMarkdownCompact).toBe(`fresh compact markdown\n${holderNote}`);
+    expect(context.paperclipTaskMarkdownAssignmentCompact).toBe(`fresh compact assignment\n${holderNote}`);
+  });
+
+  it("waits for pending sibling preparation branches to settle before rejecting on partial failure", async () => {
+    const context: Record<string, unknown> = {};
+    let releaseTaskContext!: () => void;
+    let releaseLedgerScope!: () => void;
+    const taskContextGate = new Promise<void>((resolve) => {
+      releaseTaskContext = resolve;
+    });
+    const ledgerScopeGate = new Promise<void>((resolve) => {
+      releaseLedgerScope = resolve;
+    });
+    let taskContextFinished = false;
+    let ledgerScopeFinished = false;
+    let rejectedEarly = false;
+
+    const prepPromise = executeParallelTaskAndEnvironmentPreparation({
+      context,
+      prepareTaskContext: async () => {
+        await taskContextGate;
+        taskContextFinished = true;
+        return { ok: true };
+      },
+      persistLedgerScope: async () => {
+        await ledgerScopeGate;
+        ledgerScopeFinished = true;
+        return { scope: "company" };
+      },
+      selectWorkspace: async () => {
+        throw new Error("workspace-selection-failed");
+      },
+    }).catch((error) => {
+      if (!taskContextFinished || !ledgerScopeFinished) {
+        rejectedEarly = true;
+      }
+      throw error;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(taskContextFinished).toBe(false);
+    expect(ledgerScopeFinished).toBe(false);
+    expect(rejectedEarly).toBe(false);
+
+    releaseTaskContext();
+    releaseLedgerScope();
+
+    await expect(prepPromise).rejects.toThrow("workspace-selection-failed");
+    expect(taskContextFinished).toBe(true);
+    expect(ledgerScopeFinished).toBe(true);
+    expect(rejectedEarly).toBe(false);
+  });
+
+  it("attaches async executionContinuation into buildPaperclipWakePayload before returning", async () => {
+    const fixture = await seedFixture();
+    const expectedContinuation = {
+      version: 1,
+      recentActions: ["verified answer"],
+      interruptedRunGuidance: "resume from checkpoint",
+    };
+    let resolveContinuation!: (value: unknown) => void;
+    const executionContinuationPromise = new Promise<unknown>((resolve) => {
+      resolveContinuation = resolve;
+    });
+
+    const payloadPromise = buildPaperclipWakePayload({
+      db,
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      runId: fixture.runId,
+      contextSnapshot: {
+        issueId: fixture.issueId,
+        wakeCommentId: fixture.commentId,
+        wakeReason: "issue_assigned",
+      },
+      executionContinuationPromise,
+      issueSummary: {
+        id: fixture.issueId,
+        identifier: "PBC-1",
+        title: "Prepare chain task",
+        description: "Test description",
+        status: "todo",
+        priority: "medium",
+        workMode: "task",
+        projectId: null,
+      },
+    });
+
+    await Promise.resolve();
+    resolveContinuation(expectedContinuation);
+
+    const payload = await payloadPromise;
+    expect(payload).not.toBeNull();
+    expect(payload?.executionContinuation).toEqual(expectedContinuation);
   });
 });
