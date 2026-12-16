@@ -139,6 +139,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       const session = { ...f.session, runId: next.id };
       await f.service.execute(session, "update_comment", { body: "Checking the failure", idempotencyKey: "failure-progress" });
       const replyId = [...f.responseComments.keys()].find(id => id !== mainId)!;
+      await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, next.id));
 
       await githubResponseCommentService(db, f.providerFetch).failRun({ companyId: f.companyId,
         endpointId: f.endpoint.id, issueId: f.conversation.issueId!, runId: next.id,
