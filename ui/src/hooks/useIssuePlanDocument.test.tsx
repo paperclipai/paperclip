@@ -24,7 +24,7 @@ let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 function View({ issueId = issue.id }: { issueId?: string }) {
   const result = useIssuePlanDocument(issueId);
-  return <div data-loading={result.isLoading} data-error={result.isError}>{result.data?.body ?? "No plan"}</div>;
+  return <div data-loading={result.isLoading} data-error={result.isError} data-null={result.data === null}>{result.data?.body ?? "No plan"}</div>;
 }
 async function mount(issueId = issue.id) {
   await act(async () => root.render(<QueryClientProvider client={client}><View issueId={issueId} /></QueryClientProvider>));
@@ -128,4 +128,37 @@ it("does not seed another task's plan or fetch draft conversations", async () =>
   vi.mocked(issuesApi.getDocument).mockClear();
   await mount("chat:draft");
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+it("skips a cold 404 plan fetch when live cached documentSummaries or documents lack plan, and refetches on document invalidation", async () => {
+  client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "notes" }] });
+  await mount();
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.textContent).toBe("No plan");
+
+  // Live document event invalidates documents(issue.id) -> must refetch and reveal newly created plan.
+  await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.documents(issue.id) }); });
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
+it("skips a cold 404 plan fetch when live cached documents list has no plan key", async () => {
+  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  await mount();
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+});
+it("still fetches the plan when documents list lacks plan but fresh detail documentSummaries contains plan", async () => {
+  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "plan" }] });
+  await mount();
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
 });

@@ -20,7 +20,7 @@ vi.mock("../api/auth", () => ({
   authApi: { getSession: sessionRead },
 }));
 vi.mock("../api/health", () => ({ healthApi: { get: healthRead } }));
-import { LiveUpdatesProvider, useHasCompanyLiveConnection, useTaskRunLiveUpdates } from "./LiveUpdatesProvider";
+import { LiveUpdatesProvider, useHasCompanyLiveConnection, useTaskRunLiveUpdates, useTranscriptLiveStream } from "./LiveUpdatesProvider";
 import { CONNECTED_ACTIVE_RUN_REFETCH_MS, liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { taskBrowsersQueryKey } from "../lib/task-browsers-refresh";
 import { taskBrowsersRefetchInterval } from "../hooks/useTaskBrowsers";
@@ -111,9 +111,22 @@ describe("LiveUpdatesProvider connection recovery", () => {
     }
   }
 
-  it.each([false, true])("discovers a run started in the resync gap after acknowledgement (older read pending=%s)", async pending => {
+  it.each([
+    { pending: false, withInterests: false },
+    { pending: false, withInterests: true },
+    { pending: true, withInterests: false },
+    { pending: true, withInterests: true },
+  ])("reconciles once after live.resync acknowledgement (older read pending=$pending, interests=$withInterests)", async ({ pending, withInterests }) => {
     vi.stubGlobal("WebSocket", Socket);
-    await renderPolling();
+    const noop = () => {};
+    function ResyncFixture() {
+      useTranscriptLiveStream(withInterests ? ["run-1"] : [], { companyId: "company-1", enabled: withInterests }, noop);
+      return <IdleRuns companyId="company-1" />;
+    }
+    await act(async () => root.render(
+      <QueryClientProvider client={client}><LiveUpdatesProvider><ResyncFixture /></LiveUpdatesProvider></QueryClientProvider>,
+    ));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
     const socket = Socket.instances[0];
     const deliver = async (type: string, extras: Record<string, unknown> = {}) => {
       await act(async () => socket.onmessage?.({ data: JSON.stringify({ type, version: 1, ...extras }) }));
@@ -124,18 +137,28 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     pollRead.mockClear();
     let release!: (value: unknown) => void;
-    if (pending) pollRead.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    await deliver("live.resync", { revision: socket.sent.at(-1)!.revision });
-    expect(pollRead).toHaveBeenCalledOnce();
+    if (pending) {
+      pollRead.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      await act(async () => { void client.invalidateQueries({ queryKey: ["company-1", "idle-run-fixture"] }); });
+      expect(pollRead).toHaveBeenCalledTimes(1);
+    }
+    const resyncRevision = socket.sent.at(-1)!.revision;
+    await deliver("live.resync", { revision: resyncRevision });
+    // Resync defers query invalidation until live.subscribed ACKs the replacement revision.
+    expect(pollRead).toHaveBeenCalledTimes(pending ? 1 : 0);
+    // Duplicate/stale live.resync for the same revision triggers no extra refetch.
+    await deliver("live.resync", { revision: resyncRevision });
+    expect(pollRead).toHaveBeenCalledTimes(pending ? 1 : 0);
+
     const next = [{ id: "new-run", status: "running" }];
     pollRead.mockResolvedValue(next);
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     if (pending) {
-      expect(pollRead).toHaveBeenCalledOnce();
+      expect(pollRead).toHaveBeenCalledTimes(1);
       await act(async () => release([]));
       await act(async () => vi.advanceTimersByTimeAsync(1));
     }
-    expect(pollRead).toHaveBeenCalledTimes(2);
+    expect(pollRead).toHaveBeenCalledTimes(pending ? 2 : 1);
     expect(client.getQueryData(["company-1", "idle-run-fixture"])).toEqual(next);
   });
 
@@ -152,6 +175,7 @@ describe("LiveUpdatesProvider connection recovery", () => {
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     let release!: (value: unknown) => void;
     pollRead.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await act(async () => { void client.invalidateQueries({ queryKey: ["company-1", "idle-run-fixture"] }); });
     await deliver("live.resync", { revision: socket.sent.at(-1)!.revision });
     await deliver("live.subscribed", { revision: socket.sent.at(-1)!.revision });
     if (change === "unmount") await act(async () => root.unmount());

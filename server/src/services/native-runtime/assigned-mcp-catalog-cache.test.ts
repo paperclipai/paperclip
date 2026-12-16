@@ -197,7 +197,8 @@ describe("assigned-MCP digest-indexed catalog cache", () => {
     vi.useRealTimers();
   });
 
-  it("aligns digest-index expiry to post-close retention so long turns (>60s) still hit on Turn 2, and fences rebindForRun on invalidation", async () => {
+  it("aligns digest-index expiry to post-close retention (5m TTL) so long turns and 2m idle gaps still hit on Turn 2, and fences rebindForRun on invalidation", async () => {
+    expect(ASSIGNED_CATALOG_RETAIN_TTL_MS).toBe(300_000);
     vi.useFakeTimers();
     const company = `company-long-turn-${Date.now()}`;
     const issue = "issue-long-turn";
@@ -231,8 +232,8 @@ describe("assigned-MCP digest-indexed catalog cache", () => {
     vi.advanceTimersByTime(ASSIGNED_CATALOG_RETAIN_TTL_MS + 10_000);
     turn1.close();
 
-    // Turn 2 arrives 10s after Turn 1 closed — still within the 60s post-close retention window -> HIT!
-    vi.advanceTimersByTime(10_000);
+    // Turn 2 arrives 2 minutes after Turn 1 closed — still within the 5-minute post-close retention window -> HIT!
+    vi.advanceTimersByTime(120_000);
     const turn2 = await createAssignedMcpTools({
       ...f,
       gateway,

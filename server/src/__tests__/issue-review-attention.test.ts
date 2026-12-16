@@ -31,6 +31,7 @@ import {
 } from "../services/attention-read-timing.js";
 import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
 import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
+import { loadConsolidatedReviewAttentionFacts } from "../services/issue-review-attention-queries.js";
 import { issueService } from "../services/issues.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -1461,5 +1462,183 @@ describeEmbeddedPostgres("issue review attention", () => {
       expect(q).not.toMatch(/\blimit\s+\$\d+/i);
       expect(q).toMatch(/\blimit\s+\d+\b/i);
     }
+  });
+
+  it("short-circuits empty targetReviewIds and scopes activeWakes and runLinkedToolWakes to candidate review issues", async () => {
+    const { companyId, agentId } = await seed();
+    const targetReviewId = randomUUID();
+    const targetFallbackWakeReviewId = randomUUID();
+    const targetToolReviewId = randomUUID();
+    const unrelatedIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: targetReviewId, companyId, title: "Target review", status: "in_review", assigneeAgentId: agentId },
+      { id: targetFallbackWakeReviewId, companyId, title: "Target fallback wake review", status: "in_review", assigneeAgentId: agentId },
+      { id: targetToolReviewId, companyId, title: "Target tool review", status: "in_review", assigneeAgentId: agentId },
+      { id: unrelatedIssueId, companyId, title: "Unrelated issue", status: "in_progress", assigneeAgentId: agentId },
+    ]);
+
+    const targetInvocationId = randomUUID();
+    const unrelatedInvocationId = randomUUID();
+    const targetActiveToolRequestId = randomUUID();
+    const targetRunLinkedToolRequestId = randomUUID();
+    const unrelatedToolRequestId = randomUUID();
+    const targetRunId = randomUUID();
+    const unrelatedRunId = randomUUID();
+
+    await db.insert(toolInvocations).values([
+      {
+        id: targetInvocationId,
+        companyId,
+        toolName: "review.action",
+        issueId: targetToolReviewId,
+        agentId,
+        approvalState: "approved",
+        status: "pending",
+      },
+      {
+        id: unrelatedInvocationId,
+        companyId,
+        toolName: "other.action",
+        issueId: unrelatedIssueId,
+        agentId,
+        approvalState: "approved",
+        status: "pending",
+      },
+    ]);
+    await db.insert(toolActionRequests).values([
+      {
+        id: targetActiveToolRequestId,
+        companyId,
+        invocationId: targetInvocationId,
+        issueId: targetToolReviewId,
+        requestedByAgentId: agentId,
+        canonicalArgumentsHash: "hash-target-active",
+        canonicalArgumentsSummary: { type: "object" } as never,
+      },
+      {
+        id: targetRunLinkedToolRequestId,
+        companyId,
+        invocationId: targetInvocationId,
+        issueId: targetToolReviewId,
+        requestedByAgentId: agentId,
+        canonicalArgumentsHash: "hash-target-run-linked",
+        canonicalArgumentsSummary: { type: "object" } as never,
+      },
+      {
+        id: unrelatedToolRequestId,
+        companyId,
+        invocationId: unrelatedInvocationId,
+        issueId: unrelatedIssueId,
+        requestedByAgentId: agentId,
+        canonicalArgumentsHash: "hash-unrelated",
+        canonicalArgumentsSummary: { type: "object" } as never,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      { id: targetRunId, companyId, agentId, invocationSource: "on_demand", status: "running" },
+      { id: unrelatedRunId, companyId, agentId, invocationSource: "on_demand", status: "running" },
+    ]);
+
+    const targetDirectWakeId = randomUUID();
+    const targetFallbackWakeId = randomUUID();
+    const targetToolActiveWakeId = randomUUID();
+    const targetRunLinkedToolWakeId = randomUUID();
+    const unrelatedActiveWakeId = randomUUID();
+    const unrelatedRunLinkedToolWakeId = randomUUID();
+
+    await db.insert(agentWakeupRequests).values([
+      {
+        id: targetDirectWakeId,
+        companyId,
+        agentId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: targetReviewId },
+      },
+      {
+        id: targetFallbackWakeId,
+        companyId,
+        agentId,
+        source: "assignment",
+        status: "queued",
+        payload: { _paperclipWakeContext: { issueId: targetFallbackWakeReviewId } },
+      },
+      {
+        id: targetToolActiveWakeId,
+        companyId,
+        agentId,
+        source: "assignment",
+        status: "queued",
+        idempotencyKey: `tool-action-response:${targetActiveToolRequestId}`,
+        payload: {},
+      },
+      {
+        id: unrelatedActiveWakeId,
+        companyId,
+        agentId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: unrelatedIssueId },
+      },
+      {
+        id: targetRunLinkedToolWakeId,
+        companyId,
+        agentId,
+        source: "assignment",
+        status: "completed",
+        runId: targetRunId,
+        idempotencyKey: `tool-action-response:${targetRunLinkedToolRequestId}`,
+        payload: {},
+      },
+      {
+        id: unrelatedRunLinkedToolWakeId,
+        companyId,
+        agentId,
+        source: "assignment",
+        status: "completed",
+        runId: unrelatedRunId,
+        idempotencyKey: `tool-action-response:${unrelatedToolRequestId}`,
+        payload: {},
+      },
+    ]);
+
+    // 1. Empty targetReviewIds with no agents/users requested executes 0 SQL statements.
+    const origUnsafe = (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe;
+    let sqlCount = 0;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      sqlCount += 1;
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    try {
+      const emptyResult = await loadConsolidatedReviewAttentionFacts(db, companyId, [], {
+        loadIssues: true,
+        loadAgents: false,
+        loadApprovals: true,
+        loadRecoveryActions: true,
+      });
+      expect(sqlCount).toBe(0);
+      expect(emptyResult.activeWakes).toEqual([]);
+      expect(emptyResult.runLinkedToolWakes).toEqual([]);
+    } finally {
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = origUnsafe;
+    }
+
+    // 2. Non-empty targetReviewIds returns ONLY wakes and run-linked tool wakes for candidate review issues.
+    const scoped = await loadConsolidatedReviewAttentionFacts(
+      db,
+      companyId,
+      [targetReviewId, targetFallbackWakeReviewId, targetToolReviewId],
+      {
+        loadIssues: true,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+      },
+    );
+    expect(scoped.activeWakes.map((row) => row.id).sort()).toEqual(
+      [targetDirectWakeId, targetFallbackWakeId, targetToolActiveWakeId].sort(),
+    );
+    expect(scoped.runLinkedToolWakes.map((row) => row.id)).toEqual([targetRunLinkedToolWakeId]);
   });
 });

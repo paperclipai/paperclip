@@ -39,7 +39,7 @@ import { nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
-import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
+import { createConnectionToolDefinitionResolver } from "./connectors/paperclip-defined-tools.js";
 import { composeConnectionInstructions } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
@@ -2330,44 +2330,67 @@ export function createToolGatewayService(
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
   }>): ToolGatewayDescriptor[] {
-    const baseNames = eligibleRows.map(
-      ({ catalogEntry, connection, application }) => {
-        const toolSlug = slugSegment(catalogEntry.toolName, CONNECTED_TOOL_SLUG_FALLBACK);
-        return `${connectionToolNamespace({
-          connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
-          config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
-        })}:${toolSlug}`;
-      },
-    );
-    const baseNameCounts = baseNames.reduce<Map<string, number>>(
-      (counts, name) => {
-        counts.set(name, (counts.get(name) ?? 0) + 1);
-        return counts;
-      },
-      new Map(),
-    );
+    const connectionMetaById = new Map<string, {
+      namespace: string;
+      exposable: boolean;
+      onDemandTools: boolean;
+      resolveDefinition: ReturnType<typeof createConnectionToolDefinitionResolver>;
+    }>();
+    const getConnectionMeta = (
+      connection: typeof toolConnections.$inferSelect,
+      application: typeof toolApplications.$inferSelect,
+    ) => {
+      let meta = connectionMetaById.get(connection.id);
+      if (!meta) {
+        meta = {
+          namespace: connectionToolNamespace({
+            connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
+            config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
+          }),
+          exposable:
+            connection.transport === "mcp_remote"
+            || connection.transport === "local_stdio"
+            || connection.transport === "plugin"
+            || isBrowserUseConnection(connection)
+            || Boolean(nativeProviderCatalogFor(connection))
+            || Boolean(restConnectorFor(connection)),
+          onDemandTools: readOnDemandToolsEnabled(connection),
+          resolveDefinition: createConnectionToolDefinitionResolver(connection),
+        };
+        connectionMetaById.set(connection.id, meta);
+      }
+      return meta;
+    };
+
+    const baseNames = new Array<string>(eligibleRows.length);
+    const baseNameCounts = new Map<string, number>();
+    for (let index = 0; index < eligibleRows.length; index += 1) {
+      const { catalogEntry, connection, application } = eligibleRows[index]!;
+      const toolSlug = slugSegment(catalogEntry.toolName, CONNECTED_TOOL_SLUG_FALLBACK);
+      const baseName = `${getConnectionMeta(connection, application).namespace}:${toolSlug}`;
+      baseNames[index] = baseName;
+      baseNameCounts.set(baseName, (baseNameCounts.get(baseName) ?? 0) + 1);
+    }
 
     return eligibleRows.map(
       ({ catalogEntry, connection, application }, index) => {
-        if (
-          connection.transport !== "mcp_remote" &&
-          connection.transport !== "local_stdio" && connection.transport !== "plugin" && !isBrowserUseConnection(connection) && !nativeProviderCatalogFor(connection) && !restConnectorFor(connection)
-        ) {
+        const meta = getConnectionMeta(connection, application);
+        if (!meta.exposable) {
           throw new Error(
             `Non-MCP connection ${connection.id} cannot be exposed through the MCP gateway`,
           );
         }
         const baseName = baseNames[index]!;
-        const unboundedGatewayToolName =
-          baseNameCounts.get(baseName)! > 1
-            ? `${baseName}-${shortStableId(catalogEntry.id)}`
-            : baseName;
+        const hasDuplicateBaseName = baseNameCounts.get(baseName)! > 1;
+        const unboundedGatewayToolName = hasDuplicateBaseName
+          ? `${baseName}-${shortStableId(catalogEntry.id)}`
+          : baseName;
         const gatewayToolName = boundedMcpToolName(unboundedGatewayToolName, [
           connection.id, application.id, catalogEntry.toolName,
-          ...(baseNameCounts.get(baseName)! > 1 ? [catalogEntry.id] : []),
+          ...(hasDuplicateBaseName ? [catalogEntry.id] : []),
         ]);
         const applicationKey = application.applicationKey ?? null;
-        const currentDefinition = currentConnectionToolDefinition(connection, catalogEntry.toolName);
+        const currentDefinition = meta.resolveDefinition(catalogEntry.toolName);
         const inputSchema = projectedConnectionToolInputSchema(
           connection,
           currentDefinition?.inputSchema ?? catalogEntry.inputSchema ?? {},
@@ -2377,7 +2400,7 @@ export function createToolGatewayService(
         const annotations = currentDefinition?.annotations ?? catalogEntry.annotations ?? {};
         const description = currentDefinition?.description ?? catalogEntry.description;
         const risk = riskFromCatalogEntry(catalogEntry);
-        const onDemandTools = readOnDemandToolsEnabled(connection);
+        const onDemandTools = meta.onDemandTools;
         const providerMetadata: ConnectedMcpGatewayMetadata = {
           applicationId: application.id,
           applicationKey,
@@ -7635,7 +7658,7 @@ export function createToolGatewayService(
       { agentId: input.agentId },
       // Each provider question is independent: a new one must never expire
       // another that is still waiting, which would read as a decline.
-      { supersedePendingSiblingInteractions: false },
+      { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
     );
   }
 
