@@ -1,8 +1,6 @@
 export const applicationNodeWorkflows = [
   ".github/workflows/pr-trusted.yml",
   ".github/workflows/release-verify.yml",
-  ".github/workflows/docker.yml",
-  ".github/workflows/docker-merge-group.yml",
   ".github/workflows/macos-runner-runtime.yml",
 ];
 
