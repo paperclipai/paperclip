@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import sharp from "sharp";
 import type { GetObjectResult, StorageService } from "../storage/types.js";
 
 export const MAX_CACHEABLE_ASSET_BYTES = 256 * 1024;
@@ -8,6 +9,14 @@ export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS = 16;
 export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
+const ASSET_ETAG_TOKEN_PATTERN = /^[a-f0-9]{64}(?:-s\d+)?$/;
+const RESIZABLE_RASTER_CONTENT_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+]);
+const MAX_RESIZABLE_INPUT_PIXELS = 16_777_216;
 
 /**
  * Only server-owned company logo (`<companyId>/assets/companies/...`), agent
@@ -19,6 +28,60 @@ const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
  */
 export function hasValidAssetSha256Etag(sha256: string | null | undefined): sha256 is string {
   return typeof sha256 === "string" && SHA256_HEX_ETAG_PATTERN.test(sha256);
+}
+
+export function hasValidAssetEtagToken(token: string | null | undefined): token is string {
+  return typeof token === "string" && ASSET_ETAG_TOKEN_PATTERN.test(token);
+}
+
+export function formatAssetEtagToken(sha256: string, thumbnailSize?: number | null): string {
+  return thumbnailSize ? `${sha256}-s${thumbnailSize}` : sha256;
+}
+
+export function isResizableRasterContentType(contentType: string | null | undefined): boolean {
+  if (typeof contentType !== "string") return false;
+  const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return RESIZABLE_RASTER_CONTENT_TYPES.has(mediaType);
+}
+
+export async function tryResizeRasterAssetImage(
+  source: Buffer,
+  contentType: string,
+  targetSize: number,
+): Promise<{ body: Buffer; contentType: string } | null> {
+  const mediaType = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (!RESIZABLE_RASTER_CONTENT_TYPES.has(mediaType)) return null;
+  const outputContentType = mediaType === "image/jpg" ? "image/jpeg" : mediaType;
+  try {
+    const image = sharp(source, { limitInputPixels: MAX_RESIZABLE_INPUT_PIXELS });
+    const metadata = await image.metadata();
+    if (!["png", "jpeg", "webp"].includes(metadata.format ?? "")) return null;
+    if ((metadata.pages ?? 1) > 1) return null;
+    if (
+      metadata.width
+      && metadata.height
+      && metadata.width <= targetSize
+      && metadata.height <= targetSize
+      && (!metadata.orientation || metadata.orientation === 1)
+      && source.byteLength <= MAX_CACHEABLE_ASSET_BYTES
+    ) {
+      return { body: source, contentType: outputContentType };
+    }
+    const pipeline = image
+      .rotate()
+      .resize(targetSize, targetSize, { fit: "inside", withoutEnlargement: true });
+    let body: Buffer;
+    if (outputContentType === "image/jpeg") {
+      body = await pipeline.jpeg({ quality: 85 }).toBuffer();
+    } else if (outputContentType === "image/webp") {
+      body = await pipeline.webp({ quality: 85 }).toBuffer();
+    } else {
+      body = await pipeline.png({ compressionLevel: 9 }).toBuffer();
+    }
+    return { body, contentType: outputContentType };
+  } catch {
+    return null;
+  }
 }
 
 export function isCacheableAssetObjectKey(objectKey: string | null | undefined): boolean {
@@ -43,9 +106,9 @@ export function isCacheableAssetObjectKey(objectKey: string | null | undefined):
  */
 export function matchesIfNoneMatch(
   headerValue: string | string[] | undefined,
-  expectedSha256: string,
+  expectedEtagToken: string,
 ): boolean {
-  if (!headerValue || !hasValidAssetSha256Etag(expectedSha256)) return false;
+  if (!headerValue || !hasValidAssetEtagToken(expectedEtagToken)) return false;
   const raw = Array.isArray(headerValue) ? headerValue.join(",") : headerValue;
   if (raw.trim() === "*") return true;
 
@@ -80,7 +143,7 @@ export function matchesIfNoneMatch(
     i = closeQuote + 1;
     while (i < len && (raw[i] === " " || raw[i] === "\t")) i += 1;
     if (i >= len || raw[i] === ",") {
-      if (candidate === expectedSha256) return true;
+      if (candidate === expectedEtagToken) return true;
     } else {
       while (i < len && raw[i] !== ",") i += 1;
     }
@@ -254,6 +317,32 @@ function readBoundedStreamOrOverflow(
   });
 }
 
+export async function readBoundedStreamBuffer(
+  stream: Readable,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const result = await readBoundedStreamOrOverflow(stream, maxBytes, signal);
+  if (result.kind === "overflow") {
+    result.stream.destroy();
+    throw new AssetCacheBypassError();
+  }
+  return result.body;
+}
+
+export interface ComputedAssetContent {
+  body: Buffer;
+  contentType?: string;
+  cacheable?: boolean;
+}
+
+export interface ComputedAssetResult {
+  kind: "buffer";
+  body: Buffer;
+  contentType?: string;
+  cached: boolean;
+}
+
 export interface AssetContentCacheOptions {
   maxEntryBytes?: number;
   maxTotalBytes?: number;
@@ -274,6 +363,11 @@ export interface AssetContentCache {
     loader: (signal: AbortSignal) => Promise<GetObjectResult>,
     options?: AssetContentCacheLoadOptions,
   ): Promise<LoadedAssetResult>;
+  getOrCompute(
+    key: string,
+    loader: (signal: AbortSignal) => Promise<ComputedAssetContent>,
+    options?: AssetContentCacheLoadOptions,
+  ): Promise<ComputedAssetResult>;
   readonly totalBytes: number;
   readonly inFlightBytes: number;
   readonly size: number;
@@ -520,6 +614,105 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     return entry;
   }
 
+  function startSharedCompute(
+    key: string,
+    loader: (signal: AbortSignal) => Promise<ComputedAssetContent>,
+  ): InFlightLoadEntry {
+    const reservedBytes = Math.min(maxEntryBytes, maxInFlightBytes);
+    if (
+      maxInFlightLoads <= 0
+      || activeBackgroundLoads >= maxInFlightLoads
+      || currentInFlightBytes + reservedBytes > maxInFlightBytes
+    ) {
+      throw new AssetCacheBypassError();
+    }
+
+    if (currentInFlightBytes + reservedBytes > maxTotalBytes) {
+      throw new AssetCacheBypassError();
+    }
+    evictUntilFits(reservedBytes);
+    if (currentTotalBytes + currentInFlightBytes + reservedBytes > maxTotalBytes) {
+      throw new AssetCacheBypassError();
+    }
+
+    activeBackgroundLoads += 1;
+    currentInFlightBytes += reservedBytes;
+    let reservationReleased = false;
+    const releaseReservation = () => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      activeBackgroundLoads = Math.max(0, activeBackgroundLoads - 1);
+      currentInFlightBytes = Math.max(0, currentInFlightBytes - reservedBytes);
+    };
+
+    const sharedController = new AbortController();
+    let settled = false;
+    let rejectAbortRace!: (reason: Error) => void;
+    const abortRacePromise = new Promise<InternalSharedOutcome>((_resolve, reject) => {
+      rejectAbortRace = reject;
+    });
+
+    const entry: InFlightLoadEntry = {
+      outcomePromise: null as unknown as Promise<InternalSharedOutcome>,
+      activeWaiters: 0,
+      abortSharedLoad: (reason: Error) => {
+        if (settled) return;
+        if (inFlight.get(key) === entry) {
+          inFlight.delete(key);
+        }
+        if (!sharedController.signal.aborted) {
+          sharedController.abort(reason);
+        }
+        rejectAbortRace(reason);
+      },
+    };
+
+    const timeoutTimer =
+      loadTimeoutMs > 0
+        ? setTimeout(() => {
+          entry.abortSharedLoad(new Error(`Asset cache load timed out after ${loadTimeoutMs}ms`));
+        }, loadTimeoutMs)
+        : null;
+    timeoutTimer?.unref?.();
+
+    const workPromise = (async (): Promise<InternalSharedOutcome> => {
+      try {
+        const computed = await loader(sharedController.signal);
+        if (sharedController.signal.aborted) {
+          throw sharedController.signal.reason instanceof Error
+            ? sharedController.signal.reason
+            : new AssetCacheClientAbortedError();
+        }
+        releaseReservation();
+        const isCacheableBody =
+          computed.cacheable !== false
+          && computed.body.byteLength > 0
+          && computed.body.byteLength <= maxEntryBytes;
+        if (isCacheableBody) {
+          const inserted = set(key, { body: computed.body, contentType: computed.contentType });
+          return { kind: "buffer", body: computed.body, contentType: computed.contentType, cached: inserted };
+        }
+        return { kind: "buffer", body: computed.body, contentType: computed.contentType, cached: false };
+      } finally {
+        settled = true;
+        releaseReservation();
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+        if (inFlight.get(key) === entry) {
+          inFlight.delete(key);
+        }
+      }
+    })();
+
+    void workPromise.catch(() => {});
+
+    const racedOutcomePromise = Promise.race([workPromise, abortRacePromise]);
+    void racedOutcomePromise.catch(() => {});
+
+    entry.outcomePromise = racedOutcomePromise;
+    inFlight.set(key, entry);
+    return entry;
+  }
+
   function unwrapOutcome(outcome: InternalSharedOutcome): LoadedAssetResult {
     if (outcome.kind === "buffer") {
       return outcome;
@@ -536,35 +729,10 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     };
   }
 
-  function getOrLoad(
-    key: string,
-    expectedByteSize: number,
-    loader: (signal: AbortSignal) => Promise<GetObjectResult>,
-    loadOptions?: AssetContentCacheLoadOptions,
+  function awaitSharedEntry(
+    entry: InFlightLoadEntry,
+    callerSignal?: AbortSignal,
   ): Promise<LoadedAssetResult> {
-    const callerSignal = loadOptions?.signal;
-    if (callerSignal?.aborted) {
-      return Promise.reject(new AssetCacheClientAbortedError());
-    }
-
-    const cached = get(key);
-    if (cached) {
-      return Promise.resolve({
-        kind: "buffer",
-        body: cached.body,
-        contentType: cached.contentType,
-        cached: true,
-      });
-    }
-
-    let entry = inFlight.get(key);
-    if (!entry) {
-      try {
-        entry = startSharedLoad(key, expectedByteSize, loader);
-      } catch (err) {
-        return Promise.reject(err);
-      }
-    }
     entry.activeWaiters += 1;
 
     if (!callerSignal) {
@@ -619,9 +787,73 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     });
   }
 
+  function getOrLoad(
+    key: string,
+    expectedByteSize: number,
+    loader: (signal: AbortSignal) => Promise<GetObjectResult>,
+    loadOptions?: AssetContentCacheLoadOptions,
+  ): Promise<LoadedAssetResult> {
+    const callerSignal = loadOptions?.signal;
+    if (callerSignal?.aborted) {
+      return Promise.reject(new AssetCacheClientAbortedError());
+    }
+
+    const cached = get(key);
+    if (cached) {
+      return Promise.resolve({
+        kind: "buffer",
+        body: cached.body,
+        contentType: cached.contentType,
+        cached: true,
+      });
+    }
+
+    let entry = inFlight.get(key);
+    if (!entry) {
+      try {
+        entry = startSharedLoad(key, expectedByteSize, loader);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return awaitSharedEntry(entry, callerSignal);
+  }
+
+  async function getOrCompute(
+    key: string,
+    loader: (signal: AbortSignal) => Promise<ComputedAssetContent>,
+    loadOptions?: AssetContentCacheLoadOptions,
+  ): Promise<ComputedAssetResult> {
+    const callerSignal = loadOptions?.signal;
+    if (callerSignal?.aborted) {
+      throw new AssetCacheClientAbortedError();
+    }
+
+    const cached = get(key);
+    if (cached) {
+      return {
+        kind: "buffer",
+        body: cached.body,
+        contentType: cached.contentType,
+        cached: true,
+      };
+    }
+
+    let entry = inFlight.get(key);
+    if (!entry) {
+      entry = startSharedCompute(key, loader);
+    }
+    const result = await awaitSharedEntry(entry, callerSignal);
+    if (result.kind !== "buffer") {
+      throw new AssetCacheBypassError();
+    }
+    return result;
+  }
+
   return {
     get,
     getOrLoad,
+    getOrCompute,
     get totalBytes() {
       return currentTotalBytes;
     },

@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { AGENT_PALETTE_IDS, agentAppearanceSchema, appearanceForPalette, legacyAgentAppearance, randomAgentAppearance, resolveAgentAppearance, agentAvatarUrl } from "./agent-appearance.js";
+import {
+  AGENT_PALETTE_IDS,
+  agentAppearanceSchema,
+  appearanceForPalette,
+  legacyAgentAppearance,
+  randomAgentAppearance,
+  resolveAgentAppearance,
+  agentAvatarUrl,
+  resolveAssetThumbnailSize,
+  withAssetThumbnailSize,
+} from "./agent-appearance.js";
 import { renderAgentSvg } from "./cliplab/static.js";
 
 describe("agent appearance", () => {
@@ -14,11 +24,25 @@ describe("agent appearance", () => {
     expect(legacyAgentAppearance("agent-1")).toEqual(legacyAgentAppearance("agent-1"));
     expect(agentAvatarUrl(appearance, 24, 2)).toBe("/api/agent-avatars/cap-v1/deep-tide/rest.png?size=24&scale=2");
   });
-  it("uses a private asset URL for custom avatars while retaining the fallback palette", () => {
+  it("uses a sized private asset URL for custom avatars while retaining the fallback palette", () => {
     const appearance = { ...appearanceForPalette("deep-tide"), customAvatarAssetId: "22222222-2222-4222-8222-222222222222" };
     expect(resolveAgentAppearance(appearance)).toEqual(appearance);
-    expect(agentAvatarUrl(appearance, 128, 2, "rest", false, "transparent", "portrait")).toBe("/api/assets/22222222-2222-4222-8222-222222222222/content");
+    expect(agentAvatarUrl(appearance, 24, 1)).toBe("/api/assets/22222222-2222-4222-8222-222222222222/content?size=32");
+    expect(agentAvatarUrl(appearance, 24, 2)).toBe("/api/assets/22222222-2222-4222-8222-222222222222/content?size=48");
+    expect(agentAvatarUrl(appearance, 128, 2, "rest", false, "transparent", "portrait")).toBe("/api/assets/22222222-2222-4222-8222-222222222222/content?size=256");
+    expect(agentAvatarUrl(appearance, 512, 2)).toBe("/api/assets/22222222-2222-4222-8222-222222222222/content?size=512");
     expect(agentAppearanceSchema.safeParse({ ...appearance, customAvatarAssetId: "https://example.test/image" }).success).toBe(false);
+  });
+  it("snaps asset thumbnail sizes to allowlisted buckets and only tags unsized local asset content URLs", () => {
+    expect(resolveAssetThumbnailSize(16)).toBe(32);
+    expect(resolveAssetThumbnailSize(53)).toBe(64);
+    expect(resolveAssetThumbnailSize(128)).toBe(128);
+    expect(resolveAssetThumbnailSize(2048)).toBe(512);
+    expect(withAssetThumbnailSize("/api/assets/asset-1/content", 53)).toBe("/api/assets/asset-1/content?size=64");
+    expect(withAssetThumbnailSize("/api/assets/asset-1/content?foo=1", 80)).toBe("/api/assets/asset-1/content?foo=1&size=96");
+    expect(withAssetThumbnailSize("/api/assets/asset-1/content?size=128", 64)).toBe("/api/assets/asset-1/content?size=128");
+    expect(withAssetThumbnailSize("https://cdn.example.test/logo.png", 64)).toBe("https://cdn.example.test/logo.png");
+    expect(withAssetThumbnailSize("data:image/png;base64,abc", 64)).toBe("data:image/png;base64,abc");
   });
   it("renders without a browser and preserves logical-size detail at high density", () => {
     const appearance = appearanceForPalette("bubblegum-sky");

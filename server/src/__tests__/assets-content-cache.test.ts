@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { PassThrough, Readable } from "node:stream";
 import express from "express";
+import sharp from "sharp";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
@@ -807,5 +808,168 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
 
     await request(app).get("/api/assets/stale-size-logo/content").expect(500);
     expect(storage.getObject).toHaveBeenCalledTimes(2);
+  });
+
+  it("resizes large >1 MiB raster avatars via ?size=, snaps arbitrary sizes to allowlisted buckets, caches thumbnails in LRU, and serves 304 before storage", async () => {
+    // Generate a deterministic >1 MiB high-res RGBA PNG (640x640 noisy pixels so PNG stays >1 MiB).
+    const width = 640;
+    const height = 640;
+    const raw = Buffer.allocUnsafe(width * height * 4);
+    let seed = 0x12345678;
+    for (let i = 0; i < raw.length; i += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      raw[i] = seed & 0xff;
+      raw[i + 1] = (seed >>> 8) & 0xff;
+      raw[i + 2] = (seed >>> 16) & 0xff;
+      raw[i + 3] = 200; // non-opaque alpha to verify alpha preservation
+    }
+    const largePng = await sharp(raw, { raw: { width, height, channels: 4 } })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    expect(largePng.byteLength).toBeGreaterThan(1024 * 1024);
+
+    const sha = sha256Hex(largePng);
+    const asset = makeAsset({
+      id: "large-avatar",
+      objectKey: "company-1/agent-avatars/agent-1/2026/12/16/avatar.png",
+      contentType: "image/png",
+      byteSize: largePng.byteLength,
+      sha256: sha,
+      originalFilename: "avatar.png",
+    });
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockResolvedValue(asset);
+    vi.mocked(storage.getObject).mockImplementation(async () => ({
+      stream: Readable.from(largePng),
+      contentType: "image/png",
+      contentLength: largePng.byteLength,
+    }));
+
+    const app = await buildApp(storage);
+
+    // 1. Request ?size=64 -> downscales to <=64x64, preserves alpha, much smaller payload, size-qualified ETag.
+    const first = await request(app).get("/api/assets/large-avatar/content?size=64").expect(200);
+    expect(first.headers["etag"]).toBe(`"${sha}-s64"`);
+    expect(first.headers["cache-control"]).toBe("private, no-cache");
+    expect(first.headers["content-type"]).toBe("image/png");
+    const firstBody = Buffer.from(first.body);
+    expect(firstBody.byteLength).toBeLessThan(64 * 1024);
+    const meta = await sharp(firstBody).metadata();
+    expect(meta).toMatchObject({ format: "png", width: 64, height: 64, hasAlpha: true });
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 2. Second ?size=64 hits the LRU cache -> 0 additional storage reads.
+    const cachedHit = await request(app).get("/api/assets/large-avatar/content?size=64").expect(200);
+    expect(cachedHit.headers["etag"]).toBe(`"${sha}-s64"`);
+    expect(Buffer.from(cachedHit.body)).toEqual(firstBody);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 3. Arbitrary ?size=53 snaps upward to bucket 64 -> reuses the SAME LRU entry (0 extra storage reads).
+    const snapped = await request(app).get("/api/assets/large-avatar/content?size=53").expect(200);
+    expect(snapped.headers["etag"]).toBe(`"${sha}-s64"`);
+    expect(Buffer.from(snapped.body)).toEqual(firstBody);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 4. Conditional If-None-Match with size-qualified ETag returns 304 before storage.
+    const notModified = await request(app)
+      .get("/api/assets/large-avatar/content?size=64")
+      .set("If-None-Match", `"${sha}-s64"`)
+      .expect(304);
+    expect(notModified.headers["etag"]).toBe(`"${sha}-s64"`);
+    expect(notModified.headers["cache-control"]).toBe("private, no-cache");
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 5. Raw ETag must NOT falsely match a resized ?size=64 request.
+    const rawEtagOnThumb = await request(app)
+      .get("/api/assets/large-avatar/content?size=64")
+      .set("If-None-Match", `"${sha}"`)
+      .expect(200);
+    expect(rawEtagOnThumb.headers["etag"]).toBe(`"${sha}-s64"`);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 6. Invalid ?size= returns 400 without touching storage.
+    await request(app).get("/api/assets/large-avatar/content?size=abc").expect(400);
+    await request(app).get("/api/assets/large-avatar/content?size=0").expect(400);
+    await request(app).get("/api/assets/large-avatar/content?size=-32").expect(400);
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // 7. Omitting ?size= returns raw original unresized bytes and raw ETag.
+    const rawRes = await request(app).get("/api/assets/large-avatar/content").expect(200);
+    expect(rawRes.headers["etag"]).toBe(`"${sha}"`);
+    expect(Buffer.from(rawRes.body).byteLength).toBe(largePng.byteLength);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves non-avatar assets and SVG logos untouched on ?size=, enforces authz before ?size=, and falls back safely on malformed raster bytes", async () => {
+    const validPng = await sharp({
+      create: { width: 200, height: 200, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const privateIssueAsset = makeAsset({
+      id: "issue-img",
+      objectKey: "company-1/issues/11111111-1111-4111-8111-111111111111/screenshot.png",
+      byteSize: validPng.byteLength,
+      sha256: sha256Hex(validPng),
+    });
+
+    const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><circle r='4'/></svg>");
+    const svgLogo = makeAsset({
+      id: "svg-logo",
+      objectKey: "company-1/assets/companies/logo.svg",
+      contentType: "image/svg+xml",
+      originalFilename: "logo.svg",
+      byteSize: svgBytes.byteLength,
+      sha256: sha256Hex(svgBytes),
+    });
+
+    const dummyBytes = Buffer.from("fake-png-bytes-not-a-real-image");
+    const corruptAvatar = makeAsset({
+      id: "corrupt-avatar",
+      objectKey: "company-1/assets/profiles/user-1/2026/12/16/avatar.png",
+      contentType: "image/png",
+      byteSize: dummyBytes.byteLength,
+      sha256: sha256Hex(dummyBytes),
+    });
+
+    const byId = new Map([
+      ["issue-img", { asset: privateIssueAsset, bytes: validPng }],
+      ["svg-logo", { asset: svgLogo, bytes: svgBytes }],
+      ["corrupt-avatar", { asset: corruptAvatar, bytes: dummyBytes }],
+    ]);
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockImplementation(async (id: string) => byId.get(id)?.asset ?? null);
+    vi.mocked(storage.getObject).mockImplementation(async (_companyId, objectKey) => {
+      const found = Array.from(byId.values()).find((item) => item.asset.objectKey === objectKey)!;
+      return {
+        stream: Readable.from(found.bytes),
+        contentType: found.asset.contentType,
+        contentLength: found.bytes.byteLength,
+      };
+    });
+
+    const app = await buildApp(storage);
+
+    // Non-avatar issue attachment ignores ?size=, stays private, no-store, unresized.
+    const issueRes = await request(app).get("/api/assets/issue-img/content?size=64").expect(200);
+    expect(issueRes.headers["cache-control"]).toBe("private, no-store");
+    expect(issueRes.headers["etag"]).toBe(`"${privateIssueAsset.sha256}"`);
+    expect(Buffer.from(issueRes.body)).toEqual(validPng);
+
+    // SVG company logo ignores ?size=, preserves sandbox CSP and original SVG bytes.
+    const svgRes = await request(app).get("/api/assets/svg-logo/content?size=128").expect(200);
+    expect(svgRes.headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
+    expect(svgRes.headers["etag"]).toBe(`"${svgLogo.sha256}"`);
+    expect(Buffer.from(svgRes.body)).toEqual(svgBytes);
+
+    // Malformed raster bytes fall back safely to original bytes without 500.
+    const corruptRes = await request(app).get("/api/assets/corrupt-avatar/content?size=64").expect(200);
+    expect(Buffer.from(corruptRes.body)).toEqual(dummyBytes);
+
+    // Revoked actor gets 404 even with invalid ?size= or matching If-None-Match.
+    canActorReadAssetContentMock.mockResolvedValueOnce(false);
+    await request(app).get("/api/assets/corrupt-avatar/content?size=invalid").expect(404);
   });
 });
