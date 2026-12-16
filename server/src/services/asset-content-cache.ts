@@ -122,18 +122,38 @@ export class AssetCacheClientAbortedError extends Error {
   }
 }
 
-function createPrefixAndRemainderStream(prefixChunks: Buffer[], remainder: Readable): Readable {
+function createHandoffStream(prefixChunks: Buffer[], remainder: Readable): Readable {
+  let bufferedError: Error | null = null;
+  let consumingRemainder = false;
+  const onRemainderError = (err: Error) => {
+    if (!consumingRemainder) {
+      bufferedError = err;
+    }
+  };
+  remainder.on("error", onRemainderError);
+
   const combined = Readable.from(
     (async function* () {
+      if (bufferedError) {
+        throw bufferedError;
+      }
       for (const chunk of prefixChunks) {
+        if (bufferedError) {
+          throw bufferedError;
+        }
         yield chunk;
       }
+      if (bufferedError) {
+        throw bufferedError;
+      }
+      consumingRemainder = true;
       for await (const chunk of remainder) {
         yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       }
     })(),
   );
   combined.on("close", () => {
+    remainder.removeListener("error", onRemainderError);
     if (!remainder.destroyed) {
       remainder.destroy();
     }
@@ -198,7 +218,7 @@ function readBoundedStreamOrOverflow(
         chunks.push(buf);
         resolve({
           kind: "overflow",
-          stream: createPrefixAndRemainderStream(chunks, stream),
+          stream: createHandoffStream(chunks, stream),
         });
         return;
       }
@@ -451,7 +471,11 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
           object.contentLength !== undefined
           && (object.contentLength > maxEntryBytes || object.contentLength !== expectedByteSize)
         ) {
-          return makeStreamOutcome(object.stream, object.contentType, object.contentLength);
+          return makeStreamOutcome(
+            createHandoffStream([], object.stream),
+            object.contentType,
+            object.contentLength,
+          );
         }
 
         const readResult = await readBoundedStreamOrOverflow(

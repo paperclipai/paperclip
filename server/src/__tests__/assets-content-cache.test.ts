@@ -762,5 +762,24 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     expect(Buffer.from(res.body)).toEqual(actualOversize);
     // Zero double-fetch: storage.getObject was called exactly once.
     expect(storage.getObject).toHaveBeenCalledTimes(1);
+
+    // Immediate nextTick source error right after crossing reservedBytes must surface as HTTP 500 without crashing via unhandled 'error'.
+    vi.mocked(storage.getObject).mockImplementationOnce(async () => {
+      const failingChunked = new PassThrough();
+      queueMicrotask(() => {
+        failingChunked.write(actualOversize.subarray(0, 512));
+        failingChunked.write(actualOversize.subarray(512, 2048)); // crosses reservedBytes (1024), triggering handoff
+        process.nextTick(() => {
+          failingChunked.destroy(new Error("immediate post-overflow socket reset"));
+        });
+      });
+      return {
+        stream: failingChunked,
+        contentType: "image/png",
+      };
+    });
+
+    await request(app).get("/api/assets/stale-size-logo/content").expect(500);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
   });
 });
