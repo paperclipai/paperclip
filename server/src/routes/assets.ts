@@ -412,6 +412,12 @@ export function assetRoutes(db: Db, storage: StorageService) {
     return { ok: true, size: resolveAssetThumbnailSize(parsed) };
   }
 
+  function isRecordAssetObjectKey(objectKey: string | null | undefined): boolean {
+    if (typeof objectKey !== "string" || !objectKey) return false;
+    const parts = objectKey.split("/");
+    return Boolean(parts[0]) && parts[1] === "assets" && parts[2] === "records" && Boolean(parts[3]) && parts.length >= 5;
+  }
+
   router.get("/assets/:assetId/content", async (req, res, next) => {
     const assetId = req.params.assetId as string;
     const asset = await getAccessibleResource(req, res, svc.getById(assetId), "Asset not found");
@@ -431,8 +437,9 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const validSha256Etag = hasValidAssetSha256Etag(asset.sha256);
     const cacheableBrandingOrAvatarAsset =
       validSha256Etag && isCacheableAssetObjectKey(asset.objectKey);
+    const resizableRecordAsset = isRecordAssetObjectKey(asset.objectKey);
     const effectiveThumbnailSize =
-      cacheableBrandingOrAvatarAsset
+      (cacheableBrandingOrAvatarAsset || resizableRecordAsset)
       && parsedSize.size !== null
       && isResizableRasterContentType(asset.contentType)
       && asset.byteSize > 0
@@ -473,7 +480,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     if (effectiveThumbnailSize !== null) {
-      const cacheKey = `${asset.companyId}:${asset.id}:${asset.sha256}:s${effectiveThumbnailSize}`;
+      const cacheKey = `${asset.companyId}:${asset.id}:${validSha256Etag ? asset.sha256 : "no-sha"}:s${effectiveThumbnailSize}`;
       const requestAbort = new AbortController();
       const onClose = () => {
         if (!res.writableEnded) {
@@ -508,13 +515,19 @@ export function assetRoutes(db: Db, storage: StorageService) {
               return {
                 body: resized.body,
                 contentType: resized.contentType,
-                cacheable: sourceMatchesPersistedSize && resized.body.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
+                cacheable:
+                  (cacheableBrandingOrAvatarAsset || (resizableRecordAsset && validSha256Etag))
+                  && sourceMatchesPersistedSize
+                  && resized.body.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
               };
             }
             return {
               body: sourceBuffer,
               contentType: sourceContentType,
-              cacheable: sourceMatchesPersistedSize && sourceBuffer.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
+              cacheable:
+                cacheableBrandingOrAvatarAsset
+                && sourceMatchesPersistedSize
+                && sourceBuffer.byteLength <= MAX_CACHEABLE_ASSET_BYTES,
             };
           },
           { signal: requestAbort.signal },
@@ -527,7 +540,8 @@ export function assetRoutes(db: Db, storage: StorageService) {
           responseContentType,
           contentLength: loaded.body.byteLength,
           allowPrivateRevalidation:
-            loaded.cached || (cacheableBrandingOrAvatarAsset && loaded.body.byteLength === asset.byteSize),
+            cacheableBrandingOrAvatarAsset
+            && (loaded.cached || loaded.body.byteLength === asset.byteSize),
         });
         if (req.method === "HEAD") {
           res.end();
