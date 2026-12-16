@@ -90,32 +90,35 @@ export async function assertInviteSignUpAllowed(
 }
 
 export function inviteSignUpAuthOptions(db: Db, readMode?: () => Promise<AuthSignUpMode>) {
-  async function needsInvite() {
-    const mode = readMode ? await readMode() : "invite";
-    if (mode === "disabled") {
-      throw APIError.from("FORBIDDEN", { code: "EMAIL_PASSWORD_SIGN_UP_DISABLED", message: "Registration is disabled." });
-    }
-    return mode === "invite";
-  }
-
+  const admissions = new WeakMap<Headers, string | null>();
   return {
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
-        if (ctx.path !== "/sign-up/email" || !(await needsInvite())) return;
-        await assertInviteSignUpAllowed(db, { mode: "invite", headers: ctx.headers });
+        if (ctx.path !== "/sign-up/email") return;
+        const mode = readMode ? await readMode() : "invite";
+        if (mode === "disabled") {
+          throw APIError.from("FORBIDDEN", { code: "EMAIL_PASSWORD_SIGN_UP_DISABLED", message: "Registration is disabled." });
+        }
+        if (mode === "open" && ctx.headers) {
+          admissions.set(ctx.headers, null);
+          return;
+        }
+        const token = normalizeInviteSignUpToken(ctx.headers?.get(INVITE_SIGN_UP_TOKEN_HEADER));
+        const invite = token ? await loadInviteBySignUpToken(db, token) : null;
+        if (!ctx.headers || !invite || !evaluateInviteSignUp({ mode: "invite", token, invite }).allowed) {
+          throw inviteSignUpRejectedError();
+        }
+        admissions.set(ctx.headers, invite.id);
       }),
     },
     databaseHooks: {
       user: {
         create: {
           before: async (user: Record<string, unknown>, ctx: { headers?: Headers } | null) => {
-            if (!(await needsInvite())) return { data: user };
-            const token = normalizeInviteSignUpToken(ctx?.headers?.get(INVITE_SIGN_UP_TOKEN_HEADER));
-            const invite = token ? await loadInviteBySignUpToken(db, token) : null;
-            if (!evaluateInviteSignUp({ mode: "invite", token, invite }).allowed || !invite) {
-              throw inviteSignUpRejectedError();
-            }
-            return { data: { ...user, registrationInviteId: invite.id } };
+            const id = ctx?.headers && admissions.get(ctx.headers);
+            if (!ctx?.headers || id === undefined) throw inviteSignUpRejectedError();
+            admissions.delete(ctx.headers);
+            return { data: id === null ? user : { ...user, registrationInviteId: id } };
           },
         },
       },

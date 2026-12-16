@@ -167,11 +167,11 @@ describe("inviteSignUpAuthOptions user-creation backstop", () => {
     ).rejects.toMatchObject({ statusCode: 403 });
   });
 
-  it("allows a user created by a request with a valid token", async () => {
+  it("rejects even a valid header when the request hook did not issue admission", async () => {
     const { db } = dbReturning([makeInvite()]);
     const before = inviteSignUpAuthOptions(db).databaseHooks.user.create.before;
     await expect(
       before(user, { headers: new Headers({ [INVITE_SIGN_UP_TOKEN_HEADER]: TOKEN }) }),
-    ).resolves.toEqual({ data: { ...user, registrationInviteId: makeInvite().id } });
+    ).rejects.toMatchObject({ statusCode: 403 });
   });
 });

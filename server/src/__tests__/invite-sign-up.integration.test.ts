@@ -284,6 +284,31 @@ describeEmbeddedPostgres("invite-only sign-up", () => {
     expect(replay.body.status).toBe("approved");
     expect(await membership()).toEqual(beforeMembership);
     expect(await grants()).toEqual(beforeGrants);
+
+    await db.delete(companyMemberships).where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId)));
+    const fresh = await createInvite({ defaultsPayload: { human: { role: "operator" } } });
+    const rejoin = await request(apps.get("invite")!).post(`/api/invites/${fresh.token}/accept`)
+      .set("origin", ORIGIN).set("cookie", cookie).send({ requestType: "human" });
+    expect(rejoin.status).toBe(202);
+    expect(rejoin.body.id).not.toBe(replay.body.id);
+    expect(await membership()).toMatchObject([{ status: "active", membershipRole: "operator" }]);
+  });
+
+  it("registers with one available database connection", async () => {
+    const { token } = await createInvite();
+    const single = createDb(database!.connectionString, { maxConnections: 1 });
+    const { createBetterAuthHandler, createBetterAuthInstance } = await import("../auth/better-auth.js");
+    const auth = createBetterAuthInstance(single, testConfig("invite"), [ORIGIN]);
+    const app = express();
+    app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
+    try {
+      const res = await request(app).post("/api/auth/sign-up/email").set("origin", ORIGIN)
+        .set(TOKEN_HEADER, token).timeout(5000)
+        .send({ email: "single-connection@example.com", password: PASSWORD, name: "Invitee" });
+      expect(res.status).toBe(200);
+    } finally {
+      await single.$client.end({ timeout: 1 });
+    }
   });
 
   it("claims an invite once before acceptance and recovers through sign-in", async () => {
@@ -454,7 +479,7 @@ describeEmbeddedPostgres("invite-only sign-up", () => {
     expect(roles[0].role).toBe("instance_admin");
   });
 
-  it("the user-creation hook alone blocks sign-up without a token", async () => {
+  it("rejects creation without a verified request hook even when a token is supplied", async () => {
     const { inviteSignUpAuthOptions } = await import("../auth/invite-sign-up-gate.js");
     const auth = betterAuth({
       baseURL: ORIGIN,
@@ -482,11 +507,12 @@ describeEmbeddedPostgres("invite-only sign-up", () => {
     expect(await userExists("backstop@example.com")).toBe(false);
 
     const { token } = await createInvite();
-    const allowed = await request(app)
+    const unverified = await request(app)
       .post("/api/auth/sign-up/email")
       .set("origin", ORIGIN)
       .set(TOKEN_HEADER, token)
       .send({ email: "backstop@example.com", password: PASSWORD, name: "Backstop" });
-    expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
+    expect(unverified.status).toBe(403);
+    expect(await userExists("backstop@example.com")).toBe(false);
   });
 });

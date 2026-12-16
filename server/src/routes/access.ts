@@ -4007,7 +4007,8 @@ export function accessRoutes(
                 .where(
                   and(
                     eq(joinRequests.companyId, companyId),
-                    eq(joinRequests.requestType, "human")
+                    eq(joinRequests.requestType, "human"),
+                    eq(joinRequests.status, "pending_approval")
                   )
                 )
                 .orderBy(desc(joinRequests.createdAt)),
