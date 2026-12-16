@@ -52,10 +52,12 @@ const EditorAutocompleteContext = createContext<EditorAutocompleteContextValue>(
   requestSlashCommands: () => {},
 });
 
+const AUTOCOMPLETE_STALE_TIME_MS = 5 * 60_000;
+
 /**
- * Slash-command options for Markdown editors. The company skills and routines
- * lists are large, and most pages have no editor, so the provider reads them
- * only after the first editor mounts. Once read they stay current through the
+ * Slash-command options for Markdown editors. Most pages have no editor, so
+ * the provider reads skills and lightweight routine autocomplete items only
+ * after the first editor mounts. Once read they stay current through the
  * live-update invalidations for skills and routines.
  */
 export function EditorAutocompleteProvider({ children }: { children: ReactNode }) {
@@ -68,13 +70,17 @@ export function EditorAutocompleteProvider({ children }: { children: ReactNode }
       : ["company-skills", "__none__"],
     queryFn: () => companySkillsApi.list(selectedCompanyId!),
     enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
   const { data: routines = [] } = useQuery({
     queryKey: selectedCompanyId
-      ? queryKeys.routines.list(selectedCompanyId)
-      : ["routines", "__none__", "__all-projects__"],
-    queryFn: () => routinesApi.list(selectedCompanyId!),
+      ? [...queryKeys.routines.list(selectedCompanyId), "autocomplete"]
+      : ["routines", "__none__", "__all-projects__", "autocomplete"],
+    queryFn: () => routinesApi.listAutocomplete(selectedCompanyId!),
     enabled: requested && Boolean(selectedCompanyId),
+    staleTime: AUTOCOMPLETE_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
   });
 
   const value = useMemo<EditorAutocompleteContextValue>(() => ({
