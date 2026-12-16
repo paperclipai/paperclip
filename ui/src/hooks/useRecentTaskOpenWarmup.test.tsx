@@ -456,6 +456,17 @@ describe("useRecentTaskOpenWarmup", () => {
     });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 45_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AppShell navigationKey="/ACME/projects/proj-1/tasks" showList={false} />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
   });
 
   it("retries a failed sidebar Recents warmup on the next navigation within five minutes", async () => {

@@ -451,4 +451,49 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       name: "After Save",
     });
   });
+
+  it("propagates UUID invalidation staleness to slug aliases without firing a duplicate fetch on paired save invalidations", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const agent = makeAgent({ companyId, name: "Initial" });
+    mockAgentsApi.get
+      .mockResolvedValueOnce(agent)
+      .mockResolvedValueOnce({ ...agent, name: "Saved" });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function ActiveSlugObserver() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(agent.urlKey, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId),
+        staleTime: 30_000,
+      });
+      return <div data-agent-name={detail.data?.name ?? ""} />;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ActiveSlugObserver />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey) });
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("[data-agent-name]")?.getAttribute("data-agent-name")).toBe("Saved");
+  });
 });

@@ -6,6 +6,7 @@ import {
   scheduleBackgroundIssueChatBootstrap,
 } from "@/lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame } from "@/lib/issueChatBootstrapCache";
+import { queryKeys } from "@/lib/queryKeys";
 import { useWarmTaskDetailCode } from "./useWarmTaskDetailCode";
 
 export type RecentTaskOpenWarmupTask = { id: string; identifier: string | null };
@@ -23,6 +24,21 @@ function countFreshRecentTasks(
     }
   }
   return count;
+}
+
+function hasWarmupSeededSince(
+  queryClient: QueryClient,
+  tasks: readonly RecentTaskOpenWarmupTask[],
+  since: number,
+) {
+  for (const task of tasks) {
+    const refs = task.identifier ? [task.id, task.identifier] : [task.id];
+    for (const ref of refs) {
+      const updatedAt = queryClient.getQueryState([...queryKeys.issues.detail(ref), "core"])?.dataUpdatedAt ?? 0;
+      if (updatedAt >= since) return true;
+    }
+  }
+  return false;
 }
 
 export function useRecentTaskOpenWarmup({
@@ -49,8 +65,8 @@ export function useRecentTaskOpenWarmup({
     queryClient: QueryClient;
     at: number;
     dispatched: boolean;
-    freshBeforeDispatch: number;
-    targetCount: number;
+    allFreshBeforeDispatch: boolean;
+    succeeded: boolean;
   } | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
 
@@ -69,9 +85,9 @@ export function useRecentTaskOpenWarmup({
       prev.scopeKey === scopeKey &&
       now - prev.at < CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS
     ) {
-      if (!prev.dispatched) return;
-      const freshNow = countFreshRecentTasks(queryClient, latestTasks.current.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS), now);
-      if (prev.freshBeforeDispatch >= prev.targetCount || freshNow > prev.freshBeforeDispatch) {
+      if (!prev.dispatched || prev.allFreshBeforeDispatch || prev.succeeded) return;
+      if (hasWarmupSeededSince(queryClient, latestTasks.current.slice(0, ISSUE_CHAT_BOOTSTRAP_MAX_IDS), prev.at)) {
+        prev.succeeded = true;
         return;
       }
     }
@@ -81,8 +97,8 @@ export function useRecentTaskOpenWarmup({
       queryClient,
       at: now,
       dispatched: false,
-      freshBeforeDispatch: 0,
-      targetCount: 0,
+      allFreshBeforeDispatch: false,
+      succeeded: false,
     };
     scheduledRef.current = record;
     cleanupRef.current = scheduleBackgroundIssueChatBootstrap(queryClient, {
@@ -93,8 +109,8 @@ export function useRecentTaskOpenWarmup({
         const dispatchNow = Date.now();
         record.dispatched = true;
         record.at = dispatchNow;
-        record.targetCount = currentTargets.length;
-        record.freshBeforeDispatch = countFreshRecentTasks(queryClient, currentTargets, dispatchNow);
+        record.allFreshBeforeDispatch =
+          countFreshRecentTasks(queryClient, currentTargets, dispatchNow) >= currentTargets.length;
         return currentTargets;
       },
     });

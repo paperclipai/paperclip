@@ -54,7 +54,10 @@ function registerAgentSlugAlias(queryClient: QueryClient, agentId: string, urlKe
     propagating = true;
     try {
       for (const slug of knownSlugs) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(slug) });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.agents.detail(slug),
+          refetchType: "none",
+        });
       }
     } finally {
       propagating = false;
