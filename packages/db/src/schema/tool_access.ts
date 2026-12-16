@@ -1156,6 +1156,9 @@ export const toolCallEvents = pgTable(
     index("tool_call_events_gateway_idx").on(table.companyId, table.gatewayId),
     index("tool_call_events_gateway_token_idx").on(table.gatewayTokenId).where(sql`${table.gatewayTokenId} is not null`).concurrently(),
     index("tool_call_events_connection_error_idx").on(table.connectionId, table.createdAt).where(sql`${table.errorMessage} is not null`),
+    index("tool_call_events_company_connection_created_idx")
+      .on(table.companyId, table.connectionId, table.createdAt.desc().nullsFirst())
+      .concurrently(),
   ],
 );
 

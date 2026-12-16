@@ -1,11 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import type { AttentionItem } from "@paperclipai/shared";
 import { ArrowUpRight } from "lucide-react";
-import { api, detachInflightGet } from "@/api/client";
 import { Link } from "@/lib/router";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
 import { Button } from "@/components/ui/button";
+import {
+  COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
+  getViewerScopedChatProjection,
+} from "./CoordinatorChatTaskHandoffs";
 
 const EMPTY_QUESTIONS: AttentionItem[] = [];
 
@@ -16,10 +19,10 @@ export function useCoordinatorChatPendingQuestions(issueId: string | null, conve
   const query = useQuery({
     queryKey: ["issues", "pending-questions", issueId, userId],
     enabled: active,
+    staleTime: COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS,
     queryFn: ({ signal }) => {
       const path = `/issues/${issueId}/pending-questions`;
-      detachInflightGet(path);
-      return api.get<AttentionItem[]>(path, { signal, cache: "no-store" });
+      return getViewerScopedChatProjection<AttentionItem[]>(path, userId!, signal);
     },
     });
   const accessUnavailable = !!query.error && "status" in query.error && [401, 403, 404].includes(Number(query.error.status));
