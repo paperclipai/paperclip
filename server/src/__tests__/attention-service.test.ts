@@ -24,6 +24,7 @@ import {
   invites,
   issueApprovals,
   issueAttachments,
+  issueComments,
   issueDocuments,
   issueRecoveryActions,
   issueRelations,
@@ -889,5 +890,90 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     const failures = feed.items.filter((item) => item.sourceKind === "failed_run");
     expect(failures.map((item) => item.subject.id).sort()).toEqual([failedId, timedOutId].sort());
     expect(failures.find((item) => item.subject.id === timedOutId)?.relatedIssue?.id).toBe(taskId);
+  });
+
+  it("surfaces issue comments that mention the viewer as mention items", async () => {
+    const { companyId, workerId } = await seedCompany("ATM");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATM-1",
+      title: "Mention target",
+      status: "todo",
+    });
+    const [comment] = await db
+      .insert(issueComments)
+      .values({
+        companyId,
+        issueId,
+        authorAgentId: workerId,
+        body: "Hey [@board](user://board-user), review this.",
+      })
+      .returning({ id: issueComments.id });
+    await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      authorUserId: "board-user",
+      body: "Note to self [@me](user://board-user).",
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const items = feed.items.filter((item) => item.dedupKey === `mention:${comment.id}`);
+
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      sourceKind: "mention",
+      severity: "low",
+      whyNow: "Worker mentioned you in a comment.",
+    });
+    expect(items[0]?.subject).toMatchObject({ kind: "issue", id: issueId, identifier: "ATM-1" });
+    expect(items[0]?.detail).toMatchObject({ kind: "mention", commentId: comment.id });
+
+    const otherFeed = await attentionService(db).list(companyId, { userId: "other-user" });
+    expect(otherFeed.items.some((item) => item.sourceKind === "mention")).toBe(false);
+  });
+
+  it("bounds mention comments by lookback, deletion, issue visibility and the like prefilter", async () => {
+    const { companyId, workerId } = await seedCompany("ATB");
+    const visibleIssueId = await insertIssue({
+      companyId,
+      identifier: "ATB-1",
+      title: "Visible mention target",
+      status: "todo",
+    });
+    const hiddenIssueId = await insertIssue({
+      companyId,
+      identifier: "ATB-2",
+      title: "Hidden mention target",
+      status: "todo",
+    });
+    await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, hiddenIssueId));
+
+    const old = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    const inserted = [];
+    for (const row of [
+      { issueId: visibleIssueId, body: "recent [@b](user://user_x)" },
+      { issueId: visibleIssueId, body: "old [@b](user://user_x)", createdAt: old, updatedAt: old },
+      { issueId: visibleIssueId, body: "deleted [@b](user://user_x)", deletedAt: new Date() },
+      { issueId: hiddenIssueId, body: "hidden [@b](user://user_x)" },
+      { issueId: visibleIssueId, body: "other [@b](user://userAx)" },
+      { issueId: visibleIssueId, body: "alt [@b](user:///user_x)" },
+    ]) {
+      const [comment] = await db
+        .insert(issueComments)
+        .values({ companyId, authorAgentId: workerId, ...row })
+        .returning({ id: issueComments.id, body: issueComments.body });
+      inserted.push(comment);
+    }
+
+    const feed = await attentionService(db).list(companyId, { userId: "user_x" });
+    const mentionKeys = feed.items
+      .filter((item) => item.sourceKind === "mention")
+      .map((item) => item.dedupKey)
+      .sort();
+    const expected = inserted
+      .filter((row) => row.body.startsWith("recent") || row.body.startsWith("alt"))
+      .map((row) => `mention:${row.id}`)
+      .sort();
+    expect(mentionKeys).toEqual(expected);
   });
 });

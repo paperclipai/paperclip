@@ -543,4 +543,24 @@ describeEmbeddedPostgres("decision queue routes", () => {
       .expect(404);
     expect(unauthorized.body).toEqual(missing.body);
   });
+
+  it("gates a mention queue item on the issue's visibility", async () => {
+    const { companyId, issueId } = await seed();
+    const hiddenId = randomUUID();
+    await db.insert(issues).values({
+      id: hiddenId,
+      companyId,
+      identifier: "DQC-2",
+      title: "Hidden target",
+      status: "todo",
+      hiddenAt: new Date(),
+    });
+    const board = app(boardActor(companyId));
+    await request(board).post(`/api/companies/${companyId}/decision-queues`)
+      .send({ key: "mentions", title: "Mentions" }).expect(201);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: issueId }).expect(201);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: hiddenId }).expect(404);
+  });
 });
