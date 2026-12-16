@@ -352,10 +352,6 @@ function sanitizeHtmlUrls(input: string): string {
 }
 
 function sanitizeHtmlTag(tag: string): string {
-  if (tag.startsWith("<!--") && tag.endsWith("-->")) {
-    const inner = tag.slice(4, -3);
-    return `<!--${sanitizeCredentialText(sanitizeHtmlUrls(inner))}-->`;
-  }
   return tag.replace(
     HTML_ATTR_RE,
     (
@@ -388,7 +384,6 @@ export function projectSafeHtmlArtifactPublication(input: string): string {
   }
   let output = input.replace(/<\|[^|\r\n]{1,80}\|>/g, "");
   for (const pattern of HIDDEN_BLOCKS) {
-    if (pattern.source === "<!--[\\s\\S]*?-->") continue;
     output = output.replace(pattern, "");
   }
   output = stripHtmlHiddenSections(output);

@@ -73,7 +73,7 @@ describe("GitHub PR artifacts helpers", () => {
       "<p>api_key: my-api-key-12345</p>",
       "<p>leaked: ghp_123456789012345678901234567890123456</p>",
       '<a href="postgres://user:pass@host:5432/db">db-link</a>',
-      "<!-- password: comment-secret -->",
+      "<!-- <b>markup</b> password: comment-secret -->",
       "<div data-token=ghp_123456789012345678901234567890123456>ok</div>",
       '<a href="https://example.com/report?sig=secret-token#frag">link</a>',
       '<a href="data:text/html;base64,PHNjcmlwdD4=">bad-data</a></body></html>',
@@ -93,8 +93,8 @@ describe("GitHub PR artifacts helpers", () => {
     expect(sanitized).not.toContain("<h3>Sub</h3>");
     expect(sanitized).toContain("<h2>Visible</h2><p>kept</p>");
     expect(sanitized).toContain('<a href="[REDACTED]">db-link</a>');
-    expect(sanitized).toContain("<!-- password: [REDACTED] -->");
     expect(sanitized).not.toContain("comment-secret");
+    expect(sanitized).not.toContain("<!--");
     expect(sanitized).not.toContain("ghp_123456789012345678901234567890123456");
     expect(sanitized).toContain(">ok</div>");
     expect(sanitized).not.toContain("internal chain of thought");
