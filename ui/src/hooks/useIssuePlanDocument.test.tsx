@@ -8,7 +8,7 @@ import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { fetchIssueDetail, seedIssueDetailCache } from "@/lib/issueDetailCache";
 import { queryKeys } from "@/lib/queryKeys";
-import { useIssuePlanDocument, type UseIssuePlanDocumentOptions } from "./useIssuePlanDocument";
+import { useIssuePlanDocument } from "./useIssuePlanDocument";
 
 vi.mock("@/api/issues", () => ({ issuesApi: { get: vi.fn(), getDocument: vi.fn() } }));
 const issue = {
@@ -22,12 +22,12 @@ const planKey = [...queryKeys.issues.documents(issue.id), "plan"];
 let client: QueryClient;
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
-function View({ issueId = issue.id, options }: { issueId?: string; options?: UseIssuePlanDocumentOptions }) {
-  const result = useIssuePlanDocument(issueId, options);
+function View({ issueId = issue.id }: { issueId?: string }) {
+  const result = useIssuePlanDocument(issueId);
   return <div data-loading={result.isLoading} data-error={result.isError} data-null={result.data === null}>{result.data?.body ?? "No plan"}</div>;
 }
-async function mount(issueId = issue.id, options?: UseIssuePlanDocumentOptions) {
-  await act(async () => root.render(<QueryClientProvider client={client}><View issueId={issueId} options={options} /></QueryClientProvider>));
+async function mount(issueId = issue.id) {
+  await act(async () => root.render(<QueryClientProvider client={client}><View issueId={issueId} /></QueryClientProvider>));
 }
 async function fetchDetail(value: IssueDocument | null | undefined) {
   vi.mocked(issuesApi.get).mockResolvedValue({ ...issue, planDocument: value });
@@ -129,25 +129,27 @@ it("does not seed another task's plan or fetch draft conversations", async () =>
   await mount("chat:draft");
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
 });
-it("skips plan fetch when disabled (e.g. conversationMode) or documentSummaries lacks plan, and re-enables when plan appears", async () => {
-  await mount(issue.id, { enabled: false });
+it("skips a cold 404 plan fetch when live cached documentSummaries or documents lack plan, and refetches on document invalidation", async () => {
+  client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "notes" }] });
+  await mount();
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
-
-  await mount(issue.id, { documentSummaries: [{ key: "notes" }] });
-  expect(issuesApi.getDocument).not.toHaveBeenCalled();
-  expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
   expect(host.textContent).toBe("No plan");
 
-  // Once a plan document summary arrives via live invalidation, the query fetches it.
-  await mount(issue.id, { documentSummaries: [{ key: "notes" }, { key: "plan" }] });
+  // Live document event invalidates documents(issue.id) -> must refetch and reveal newly created plan.
+  await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.issues.documents(issue.id) }); });
   await vi.waitFor(() => {
     expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
     expect(host.textContent).toBe("Saved plan");
   });
-
-  // If the plan summary is later removed, data returns null without issuing a 404 fetch.
-  vi.mocked(issuesApi.getDocument).mockClear();
-  await mount(issue.id, { documentSummaries: [{ key: "notes" }] });
+});
+it("skips a cold 404 plan fetch when live cached documents list has no plan key", async () => {
+  client.setQueryData(queryKeys.issues.documents(issue.id), [{ key: "notes" }]);
+  await mount();
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
-  expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
 });

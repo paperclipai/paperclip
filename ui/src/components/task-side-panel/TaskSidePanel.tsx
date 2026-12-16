@@ -332,10 +332,7 @@ function TaskSidePanelForScope({
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
-  const { data: planDocument } = useIssuePlanDocument(issue.id, {
-    enabled: !conversationAgentId && !issue.conversationAgentId,
-    documentSummaries: issue.documentSummaries,
-  });
+  const { data: planDocument } = useIssuePlanDocument(issue.id);
   const restoredRef = useRef(
     readTaskSidePanelState(accountScope, issue.companyId, issue.id, fileTabsEnabled),
   );

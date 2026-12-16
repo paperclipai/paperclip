@@ -2,40 +2,18 @@ import { createHash } from "node:crypto";
 import { Router, type Response } from "express";
 import { z } from "zod";
 import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
-import { renderAgentSvg } from "@paperclipai/shared/cliplab/static";
 import { AvatarAdmissionError, avatarCacheKey, createAgentAvatarService, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import { logger } from "../middleware/logger.js";
 
-const AVATAR_PNG_ENCODING_VERSION = "png-cl2-af0";
-const MAX_PRESET_ETAG_CACHE_ENTRIES = 2048;
-const presetEtagCache = new Map<string, string>();
+const AVATAR_ETAG_VERSION = "cap-v1-png-cl2-af0";
 
 function presetAvatarEtag(request: AgentAvatarRequest): string {
-  const cacheKey = avatarCacheKey(request);
-  const cached = presetEtagCache.get(cacheKey);
-  if (cached) return cached;
-  const svg = renderAgentSvg(
-    request.appearance,
-    request.size,
-    request.scale,
-    request.pose,
-    request.muted,
-    request.view,
-  );
   const sha256 = createHash("sha256")
-    .update(AVATAR_PNG_ENCODING_VERSION)
+    .update(AVATAR_ETAG_VERSION)
     .update("\0")
-    .update(request.background ?? "transparent")
-    .update("\0")
-    .update(svg)
+    .update(avatarCacheKey(request))
     .digest("hex");
-  const etag = `"${sha256}"`;
-  if (presetEtagCache.size >= MAX_PRESET_ETAG_CACHE_ENTRIES) {
-    const oldest = presetEtagCache.keys().next().value;
-    if (oldest !== undefined) presetEtagCache.delete(oldest);
-  }
-  presetEtagCache.set(cacheKey, etag);
-  return etag;
+  return `"${sha256}"`;
 }
 
 function setAvatarSuccessHeaders(res: Response, etag: string): void {
