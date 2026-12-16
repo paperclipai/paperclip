@@ -17,12 +17,14 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  projectAccessMembers,
   projects,
 } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as gitCredentials from "../services/git-credentials.js";
+import * as assignedMcpTools from "../services/native-runtime/assigned-mcp-tools.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -322,18 +324,13 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
 
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
     await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
     connectorSpy.mockClear();
 
-    const failingDb = {
-      execute: vi.fn().mockRejectedValue(new Error("transient db failure")),
-    } as unknown as typeof db;
-    const failedValidation = await cache.getValidated(
-      failingDb,
-      { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, executionWorkspaceId: null },
-      "any-digest",
-      [],
-    );
-    expect(failedValidation).toBeNull();
+    const executeSpy = vi.spyOn(db, "execute").mockRejectedValueOnce(new Error("transient db failure"));
+    await runPrepare(f, cache);
+    expect(executeSpy).toHaveBeenCalled();
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
   });
 
   it("isolates cache entries across companies, agents, and issues", async () => {
@@ -432,5 +429,89 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     await runPrepare(f, cache, { context: { skillVersions: {} } });
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(0);
+  });
+
+  it("stays warm across heartbeat status and updatedAt transitions between chat turns", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+
+    await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+
+    await db.update(agents).set({
+      status: "running",
+      lastHeartbeatAt: new Date(Date.now() + 1_000),
+      updatedAt: new Date(Date.now() + 1_000),
+    }).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({
+      status: "idle",
+      lastHeartbeatAt: new Date(Date.now() + 2_000),
+      updatedAt: new Date(Date.now() + 2_000),
+    }).where(eq(agents.id, f.agentId));
+
+    await runPrepare(f, cache);
+    expect(connectorSpy).not.toHaveBeenCalled();
+  });
+
+  it("restores connectionInstructions on warm hit and overwrites caller-supplied values", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const expectedSnapshot = { text: "## Connection instructions\nUse Slack carefully.", digest: "digest-123" };
+    vi.spyOn(assignedMcpTools, "resolveAssignedConnectionInstructionsForRun").mockResolvedValue(expectedSnapshot);
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+
+    const turn1 = await runPrepare(f, cache);
+    expect(turn1.context.connectionInstructions).toEqual(expectedSnapshot);
+    expect((turn1.context.paperclipWake as Record<string, unknown>).connectionInstructions).toBeNull();
+    connectorSpy.mockClear();
+
+    const turn2 = await runPrepare(f, cache, {
+      context: {
+        connectionInstructions: { text: "spoofed", digest: "spoofed" },
+        paperclipWake: { connectionInstructions: { text: "spoofed", digest: "spoofed" } },
+      },
+    });
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(turn2.context.connectionInstructions).toEqual(expectedSnapshot);
+    expect((turn2.context.paperclipWake as Record<string, unknown>).connectionInstructions).toBeNull();
+
+    await db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, f.agentId));
+    const processTurn1 = await runPrepare(f, cache);
+    expect(processTurn1.context.connectionInstructions).toEqual(expectedSnapshot);
+    expect((processTurn1.context.paperclipWake as Record<string, unknown>).connectionInstructions).toEqual(expectedSnapshot);
+    connectorSpy.mockClear();
+
+    const processTurn2 = await runPrepare(f, cache, {
+      context: {
+        connectionInstructions: { text: "spoofed", digest: "spoofed" },
+        paperclipWake: { connectionInstructions: { text: "spoofed", digest: "spoofed" } },
+      },
+    });
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(processTurn2.context.connectionInstructions).toEqual(expectedSnapshot);
+    expect((processTurn2.context.paperclipWake as Record<string, unknown>).connectionInstructions).toEqual(expectedSnapshot);
+  });
+
+  it("invalidates warm cache when agent is removed from projectAccessMembers", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+
+    const [membership] = await db.insert(projectAccessMembers).values({
+      companyId: f.companyId,
+      projectId: f.projectId,
+      subjectType: "agent",
+      subjectId: f.agentId,
+    }).returning();
+
+    await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    connectorSpy.mockClear();
+
+    await db.delete(projectAccessMembers).where(eq(projectAccessMembers.id, membership!.id));
+    await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
   });
 });

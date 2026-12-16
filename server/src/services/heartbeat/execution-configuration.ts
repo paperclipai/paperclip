@@ -311,6 +311,12 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         connectorSkillInstructions: cached.connectorSkillInstructions,
         mcpAppContext: cached.mcpAppContext,
       };
+      cached.runtimeConfig = await prepareConnectionInstructionDelivery({
+        resolve: async () => cached.connectionInstructions,
+        context,
+        config: cached.runtimeConfig,
+        native: agent.adapterType === "paperclip_runner",
+      });
       if (cached.skillSnapshotPatch) {
         Object.assign(context, cached.skillSnapshotPatch);
       }
@@ -347,7 +353,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   }
   const skillActor: AuthorizationActor = { type: "agent", agentId: agent.id, companyId: agent.companyId,
     runId: run.id, source: "agent_jwt", onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
-  const [observabilityResult, mentionedSkills, githubIdentity, warmFingerprintResult] = await Promise.allSettled([
+  const [observabilityResult, mentionedSkills, githubIdentity] = await Promise.allSettled([
     agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
       .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid")),
     preconfiguredHome || pinnedSkillTest ? Promise.resolve([]) : time("configuration_mentions", () => resolveRunScopedMentionedSkillKeys({
@@ -360,9 +366,6 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
-    warmEligible && warmCacheKey
-      ? readWarmTurnPrepareRevisionFingerprint(db, { ...warmCacheKey, selectedEnvironmentId, wakeCommentIds })
-      : Promise.resolve(null),
   ]);
   const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"
     ? observabilityResult.value
@@ -790,7 +793,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     preAiSecretKeys &&
     preAiIdentityRedactorValues
   ) {
-    const fp = warmFingerprintResult.status === "fulfilled" ? warmFingerprintResult.value : null;
+    const fp = await readWarmTurnPrepareRevisionFingerprint(db, {
+      ...warmCacheKey,
+      selectedEnvironmentId,
+      wakeCommentIds,
+    });
     if (fp && fp.wakeCommentSkillMentions === 0) {
       let cachedRuntimeConfig = runtimeConfig;
       if (managedAiRuntime) {
@@ -827,6 +834,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
         observability,
+        connectionInstructions: preparedInstructions.value,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
         skillSnapshotPatch: pendingSkillSnapshotPatch,

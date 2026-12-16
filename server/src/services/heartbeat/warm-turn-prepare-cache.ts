@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import type { AiConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import type { agentIdentityService } from "../agent-identity.js";
 import type { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import type { companySkillService } from "../company-skills.js";
@@ -27,11 +27,12 @@ export interface WarmTurnPrepareCacheKey {
 }
 
 export interface WarmTurnPrepareRevisionFingerprint {
-  agentStatus: string;
-  agentUpdatedAt: string;
+  agentConfigDigest: string;
   agentConfigRev: string;
   skillsRev: string;
   skillPoliciesRev: string;
+  skillSourcesRev: string;
+  projectAccessRev: string;
   secretsRev: string;
   toolConnectionsRev: string;
   connectionGrantsRev: string;
@@ -61,6 +62,7 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   runtimeConfig: Record<string, unknown>;
   agentIdentity: ResolvedAgentIdentity | undefined;
   observability: AgentObservabilityLaunchConfig | undefined;
+  connectionInstructions: ConnectionInstructionsSnapshot | null;
   connectorSkillInstructions: string | null;
   mcpAppContext: unknown;
   skillSnapshotPatch: Record<string, unknown> | null;
@@ -105,11 +107,12 @@ export function fingerprintsEqual(
   b: WarmTurnPrepareRevisionFingerprint,
 ): boolean {
   return (
-    a.agentStatus === b.agentStatus &&
-    a.agentUpdatedAt === b.agentUpdatedAt &&
+    a.agentConfigDigest === b.agentConfigDigest &&
     a.agentConfigRev === b.agentConfigRev &&
     a.skillsRev === b.skillsRev &&
     a.skillPoliciesRev === b.skillPoliciesRev &&
+    a.skillSourcesRev === b.skillSourcesRev &&
+    a.projectAccessRev === b.projectAccessRev &&
     a.secretsRev === b.secretsRev &&
     a.toolConnectionsRev === b.toolConnectionsRev &&
     a.connectionGrantsRev === b.connectionGrantsRev &&
@@ -154,10 +157,12 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     const rows = await db.execute<Record<string, unknown>>(sql`
       SELECT
         (SELECT status FROM agents WHERE id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS agent_status,
-        (SELECT coalesce(updated_at::text, '') FROM agents WHERE id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS agent_updated_at,
+        (SELECT md5(coalesce(name, '') || ':' || coalesce(role, '') || ':' || coalesce(title, '') || ':' || coalesce(adapter_type, '') || ':' || coalesce(adapter_config::text, '') || ':' || coalesce(runtime_config::text, '') || ':' || coalesce(default_environment_id::text, '') || ':' || coalesce(permissions::text, '') || ':' || coalesce(metadata::text, '') || ':' || coalesce(lifecycle_state, '') || ':' || coalesce(lifecycle_holds::text, '')) FROM agents WHERE id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS agent_config_digest,
         (SELECT coalesce(max(created_at)::text, '') || ':' || count(*)::text FROM agent_config_revisions WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS agent_config_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skills WHERE company_id = ${params.companyId}::uuid) AS skills_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skill_policies WHERE company_id = ${params.companyId}::uuid) AS skill_policies_rev,
+        (SELECT coalesce(md5(string_agg(id::text || ':' || access_scope || ':' || enabled::text || ':' || revision::text || ':' || coalesce(removed_at::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_skill_sources WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || project_id::text || ':' || coalesce(source_id::text, '') || ':' || active::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM project_skill_sources WHERE company_id = ${params.companyId}::uuid) AS skill_sources_rev,
+        (SELECT coalesce(md5(string_agg(project_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY project_id, subject_type, subject_id)), '') || ':' || count(*)::text FROM project_access_members WHERE company_id = ${params.companyId}::uuid) AS project_access_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(max(latest_version)::text, '0') FROM company_secrets WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM connection_grants WHERE company_id = ${params.companyId}::uuid) AS connection_grants_rev,
@@ -177,13 +182,14 @@ export async function readWarmTurnPrepareRevisionFingerprint(
     if (!row) return null;
     const agentStatus = typeof row.agent_status === "string" ? row.agent_status : null;
     if (!agentStatus || agentStatus === "paused" || agentStatus === "terminated") return null;
-    if (row.issue_config_rev == null) return null;
+    if (row.agent_config_digest == null || row.issue_config_rev == null) return null;
     const fingerprint: WarmTurnPrepareRevisionFingerprint = {
-      agentStatus,
-      agentUpdatedAt: asString(row.agent_updated_at),
+      agentConfigDigest: asString(row.agent_config_digest),
       agentConfigRev: asString(row.agent_config_rev),
       skillsRev: asString(row.skills_rev),
       skillPoliciesRev: asString(row.skill_policies_rev),
+      skillSourcesRev: asString(row.skill_sources_rev),
+      projectAccessRev: asString(row.project_access_rev),
       secretsRev: asString(row.secrets_rev),
       toolConnectionsRev: asString(row.tool_connections_rev),
       connectionGrantsRev: asString(row.connection_grants_rev),
@@ -225,6 +231,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     runtimeConfig: structuredClone(snapshot.runtimeConfig),
     agentIdentity: snapshot.agentIdentity ? { ...snapshot.agentIdentity } : undefined,
     observability: snapshot.observability ? structuredClone(snapshot.observability) : undefined,
+    connectionInstructions: snapshot.connectionInstructions ? { ...snapshot.connectionInstructions } : null,
     mcpAppContext: structuredClone(snapshot.mcpAppContext),
     skillSnapshotPatch: snapshot.skillSnapshotPatch ? structuredClone(snapshot.skillSnapshotPatch) : null,
     shadowedSkills: snapshot.shadowedSkills.map((entry) => ({ ...entry })),
