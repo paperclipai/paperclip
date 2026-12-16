@@ -34,6 +34,7 @@ import { logActivity } from "./activity-log.js";
 import type { AuthorizationActor } from "./authorization.js";
 import {
   canReadDecisionSource,
+  parseMentionSourceId,
   type DecisionMutationActor,
 } from "./decision-queues.js";
 
@@ -365,13 +366,17 @@ export function decisionRetentionService(
       return;
     }
     if (input.sourceKind === "mention") {
+      const parsed = parseMentionSourceId(input.sourceId);
+      if (!parsed || !input.actor.userId || parsed.userId !== input.actor.userId) {
+        throw notFound("Attention source not found");
+      }
       const [comment] = await database.select().from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId),
-        eq(issueComments.id, input.sourceId),
+        eq(issueComments.id, parsed.commentId),
         isNull(issueComments.deletedAt),
       )).for("update");
       if (!comment) throw notFound("Attention source not found");
-      if (!input.actor.userId || !extractUserMentionIds(comment.body).includes(input.actor.userId)) {
+      if (!extractUserMentionIds(comment.body).includes(parsed.userId)) {
         throw notFound("Attention source not found");
       }
       if (!await existingState()) {
@@ -381,7 +386,7 @@ export function decisionRetentionService(
         if (!visible) throw notFound("Attention source not found");
       }
       await decisionRetentionService(database).syncItems(input.companyId, [{
-        sourceKind: input.sourceKind, subject: { id: comment.id }, activityAt: comment.updatedAt.toISOString(),
+        sourceKind: input.sourceKind, subject: { id: input.sourceId }, activityAt: comment.updatedAt.toISOString(),
       }]);
       return;
     }

@@ -919,7 +919,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
-    const items = feed.items.filter((item) => item.dedupKey === `mention:${comment.id}`);
+    const items = feed.items.filter((item) => item.dedupKey === `mention:${comment.id}:board-user`);
 
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({
@@ -929,7 +929,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     });
     expect(items[0]?.subject).toMatchObject({
       kind: "mention",
-      id: comment.id,
+      id: `${comment.id}:board-user`,
       identifier: "ATM-1",
       metadata: { issueId, commentId: comment.id },
     });
@@ -980,7 +980,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       .sort();
     const expected = inserted
       .filter((row) => row.body.startsWith("recent") || row.body.startsWith("alt"))
-      .map((row) => `mention:${row.id}`)
+      .map((row) => `mention:${row.id}:user_x`)
       .sort();
     expect(mentionKeys).toEqual(expected);
   });
@@ -1011,7 +1011,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     }).returning({ id: issueComments.id });
 
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
-    const item = feed.items.find((entry) => entry.dedupKey === `mention:${comment.id}`);
+    const item = feed.items.find((entry) => entry.dedupKey === `mention:${comment.id}:board-user`);
     const excerpt = (item?.detail as { commentExcerpt?: string } | undefined)?.commentExcerpt ?? "";
 
     expect(excerpt).not.toContain(secret);
@@ -1046,7 +1046,7 @@ describeAttentionEmbeddedPostgres("attention service", () => {
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
     const keys = feed.items.filter((item) => item.sourceKind === "mention").map((item) => item.dedupKey);
 
-    expect(keys).toContain(`mention:${real.id}`);
+    expect(keys).toContain(`mention:${real.id}:board-user`);
   });
   it("keeps the feed available when the mention redactor cannot be built", async () => {
     const { companyId, workerId } = await seedCompany("ATF");
