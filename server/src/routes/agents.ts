@@ -4175,8 +4175,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const effectiveRuntimeSkillEntries = limitCheckConfig
         ? (limitCheckConfig.paperclipRuntimeSkills as typeof runtimeSkillEntries)
         : runtimeSkillEntries;
+      const actor = getActorInfo(req);
       let connectionInstructionsText: string | null = null;
       if (desiredSkills.length > 0 && providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
+        const savingUserId = actor.actorType === "user" && actor.actorId ? actor.actorId : null;
+        const grantScopeCondition = savingUserId
+          ? sql`(${connectionGrants.kind} = 'organization' OR (${connectionGrants.kind} = 'agent' AND ${connectionGrants.subjectAgentId} = ${agent.id}) OR (${connectionGrants.kind} = 'user' AND ${connectionGrants.subjectUserId} = ${savingUserId}) OR EXISTS (SELECT 1 FROM connection_grant_delegations d WHERE d.company_id = ${connectionGrants.companyId} AND d.grant_id = ${connectionGrants.id} AND d.agent_id = ${agent.id}))`
+          : sql`(${connectionGrants.kind} = 'organization' OR (${connectionGrants.kind} = 'agent' AND ${connectionGrants.subjectAgentId} = ${agent.id}) OR EXISTS (SELECT 1 FROM connection_grant_delegations d WHERE d.company_id = ${connectionGrants.companyId} AND d.grant_id = ${connectionGrants.id} AND d.agent_id = ${agent.id}))`;
         const eligibleRows = await db
           .select({
             connection: toolConnections,
@@ -4197,7 +4202,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
               eq(connectionGrants.companyId, toolConnections.companyId),
               eq(connectionGrants.connectionId, toolConnections.id),
               eq(connectionGrants.status, "active"),
-              sql`(${connectionGrants.kind} = 'organization' OR (${connectionGrants.kind} = 'agent' AND ${connectionGrants.subjectAgentId} = ${agent.id}) OR EXISTS (SELECT 1 FROM connection_grant_delegations d WHERE d.company_id = ${connectionGrants.companyId} AND d.grant_id = ${connectionGrants.id} AND d.agent_id = ${agent.id}))`,
+              grantScopeCondition,
             ),
           )
           .where(
@@ -4236,7 +4241,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         });
         return;
       }
-      const actor = getActorInfo(req);
       const updated = await svc.update(agent.id, {
         adapterConfig: nextAdapterConfig,
       }, {
