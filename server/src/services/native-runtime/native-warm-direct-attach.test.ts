@@ -1,12 +1,45 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import * as runtimeApi from "../../runtime-api.js";
+import * as antigravityConnectionPolicy from "./antigravity-connection-policy.js";
+import * as antigravityRelease from "./antigravity-release.js";
+import { antigravityExecution } from "./antigravity.test-fixture.js";
+import * as assignedMcpModule from "./assigned-mcp-tools.js";
+import * as controllerRecovery from "./native-controller-recovery.js";
+import * as pluginCredentialsModule from "./plugin-runner-credentials.js";
+import * as pluginTaskRuntime from "./plugin-runner-task.js";
 import {
   canFastPathWarmSessionAttach,
   computeWarmAssignedMcpKey,
   computeWarmPluginCredentialKey,
   createTransferableAssignedMcpHandle,
-  SessionAuthorityEpoch,
+  executePaperclipNativeSession,
+  scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
-import type { NativeExecutionInput } from "@paperclipai/paperclip-runner";
+
+const mockRunnerState = vi.hoisted(() => ({
+  execute: vi.fn(),
+}));
+
+vi.mock("../../vendor/paperclip-runner/index.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>();
+  return {
+    ...actual,
+    executeNativeSession: (...args: unknown[]) => mockRunnerState.execute(...args),
+  };
+});
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
+});
 
 type HarnessProfile = {
   label: "antigravity" | "codex" | "claude" | "opencode" | "grok";
@@ -195,7 +228,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: changedSkillsKey })).toBe(false);
   });
 
-  it("fails closed when plugin credential identity, account identity, leaseId, configured env, or projectIds change", () => {
+  it("fails closed when plugin credential identity, account identity, leaseId, configured env, or openRouterProxy change", () => {
     const profile = ALL_FIVE_HARNESSES[0]; // antigravity
     const fixture = makePluginFastPathFixture(profile);
 
@@ -272,6 +305,37 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(canFastPathWarmSessionAttach(fixture.input)).toBe(false);
   });
 
+  it("fails closed for non-plugin warm sessions that use managed AI credential home or writeback", () => {
+    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[1]); // codex
+    const nonPluginBase = {
+      ...fixture.input,
+      currentUsesPluginTask: false,
+      currentPluginTaskId: undefined,
+      currentRetainedPluginTaskOwner: undefined,
+      currentPluginCredentialKey: undefined,
+      currentTargetKind: "local" as const,
+      warmAttachState: {
+        ...fixture.input.warmAttachState,
+        usesPluginTask: false,
+        targetKind: "local" as const,
+        managedAiCredentialHome: "/tmp/codex-home",
+      },
+    };
+    expect(canFastPathWarmSessionAttach(nonPluginBase)).toBe(true);
+    expect(
+      canFastPathWarmSessionAttach({
+        ...nonPluginBase,
+        managedAiCredentialHome: "/tmp/codex-home",
+      }),
+    ).toBe(false);
+    expect(
+      canFastPathWarmSessionAttach({
+        ...nonPluginBase,
+        hasManagedAiCredentialWriteback: true,
+      }),
+    ).toBe(false);
+  });
+
   it("fails closed for non-plugin-task opencode sandboxes with durable artifact storage or missing backup owner", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[3]); // opencode
     const directSandboxInput = {
@@ -314,100 +378,313 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
   });
 });
 
-describe("5-harness warm attach benchmark (Turn 1 cold setup vs Turn 2 direct warm attach)", () => {
-  it("completes warm direct attach in <200ms across all 5 harnesses with zero redundant MCP/definitions/describe/binary calls", async () => {
-    const results: Array<{
-      harness: HarnessProfile["label"];
-      coldBackendSetupMs: number;
-      warmDirectAttachMs: number;
-      warmAttachCallsSkipped: number;
-    }> = [];
-
-    for (const profile of ALL_FIVE_HARNESSES) {
-      const fixture = makePluginFastPathFixture(profile);
-      const describeRpc = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 8));
-        return { taskId: "task-lease-1" };
-      });
-      const discoverAssignedMcp116Tools = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 12));
-        return {
-          tools: Array.from({ length: 116 }, (_, i) => ({ name: `assigned_tool_${i}` })),
-          close: vi.fn(),
-        };
-      });
-      const synthesizeDefinitions = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 5));
-        return Array.from({ length: 120 }, (_, i) => ({ name: `tool_${i}` }));
-      });
-      const registerCredentialHandoff = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 5));
-      });
-      const resolveRunnerBinary = vi.fn(async () => {
-        await new Promise((r) => setTimeout(r, 5));
-        return "/usr/local/bin/paperclip-runnerd";
-      });
-
-      // Turn 1: Cold backend_setup runs all discovery & registration steps
-      const coldStart = performance.now();
-      await describeRpc();
-      const mcp = await discoverAssignedMcp116Tools();
-      const mcpHandle = createTransferableAssignedMcpHandle(mcp);
-      await synthesizeDefinitions();
-      await registerCredentialHandoff();
-      await resolveRunnerBinary();
-      const turn1Authority = {
-        close: () => mcpHandle.forInitialAuthority?.close(),
-        definitions: () => [],
-        execute: vi.fn(),
-        recover: vi.fn(),
+describe("executePaperclipNativeSession direct warm attach consumer", () => {
+  function createLeaseDb(execution: NativeExecutionInput, previous?: NativeExecutionInput) {
+    const coordinator = {
+      runId: execution.binding.runId,
+      companyId: execution.binding.companyId,
+      issueId: execution.binding.issueId,
+      attempt: 0,
+      phase: "observed",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      resultId: null,
+      controllerBootId: null,
+      controllerGeneration: 0,
+      failureDetail: null,
+    };
+    const makeChain = (rows: unknown[]) => {
+      const chain: Record<string, unknown> = {
+        where: () => chain,
+        innerJoin: () => chain,
+        leftJoin: () => chain,
+        orderBy: () => chain,
+        for: () => chain,
+        limit: () => chain,
+        then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(rows).then(resolve, reject),
       };
-      const epoch1 = new SessionAuthorityEpoch("run-1", turn1Authority as never);
-      mcpHandle.claimForWarmSession();
-      const coldBackendSetupMs = performance.now() - coldStart;
+      return chain;
+    };
+    const db = {
+      execute: async () => [],
+      transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
+      select: (fields?: Record<string, unknown>) => ({
+        from: (table: unknown) => {
+          if (table === nativeRunFinalizations) return makeChain([coordinator]);
+          if (table === heartbeatRuns) {
+            if (previous && fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson && !fields?.nativeIssueId) {
+              return makeChain([{
+                status: "succeeded",
+                runnerProfileJson: { nativeExecutionInput: previous },
+              }]);
+            }
+            if (fields?.runId === heartbeatRuns.id || fields?.run === heartbeatRuns) {
+              return makeChain([]);
+            }
+            return makeChain([{
+              id: execution.binding.runId,
+              runId: execution.binding.runId,
+              companyId: execution.binding.companyId,
+              agentId: execution.binding.agentId,
+              nativeIssueId: execution.binding.issueId,
+              nativeSessionId: execution.session.normalizedSessionId,
+              runnerInstanceId: `runner-${execution.binding.issueId.replace(/^issue-/, "")}`,
+              completionContractId: execution.completionContract.id,
+              completionContractSha256: execution.completionContract.sha256,
+              agentStatus: "active",
+              assigneeAgentId: execution.binding.agentId,
+              issueAssigneeAgentId: execution.binding.agentId,
+              issueExecutionRunId: execution.binding.runId,
+              runtimeMode: "native",
+              status: "running",
+              resultJson: {},
+              runnerProfileJson: {},
+              contextSnapshot: null,
+            }]);
+          }
+          if (table === environmentLeases) {
+            return makeChain([{
+              id: "lease-direct-1",
+              companyId: execution.binding.companyId,
+              provider: "unikraft-tasks",
+              providerLeaseId: "task-direct-1",
+              metadata: { runnerTaskSessionRetained: true },
+            }]);
+          }
+          if (table === issues) {
+            return makeChain([{ id: execution.binding.issueId, companyId: execution.binding.companyId, conversationAgentId: null }]);
+          }
+          return makeChain([]);
+        },
+      }),
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: () => ({ returning: async () => [] }),
+          onConflictDoUpdate: () => ({ returning: async () => [] }),
+          returning: async () => [],
+        }),
+      }),
+      update: (table: unknown) => ({
+        set: (values: Record<string, unknown>) => ({
+          where: () => ({
+            returning: async () => {
+              if (table === nativeRunFinalizations) {
+                Object.assign(coordinator, values);
+                return [coordinator];
+              }
+              return [{ id: execution.binding.runId }];
+            },
+          }),
+        }),
+      }),
+    };
+    return db as unknown as Db;
+  }
 
-      // Turn 2: Direct warm attach skips describe, MCP discovery, definitions(), credential handoff, runner binary
-      const warmStart = performance.now();
-      const fastPathEligible = canFastPathWarmSessionAttach(fixture.input);
-      expect(fastPathEligible).toBe(true);
-      const borrowedMcp = mcpHandle.borrow();
-      expect(borrowedMcp).toBeDefined();
-      const turn2Authority = {
-        close: () => borrowedMcp?.close(),
-        definitions: () => [],
-        execute: vi.fn(),
-        recover: vi.fn(),
-      };
-      const epoch2 = new SessionAuthorityEpoch("run-2", turn2Authority as never, undefined, undefined, epoch1);
-      epoch1.revoke();
-      const warmDirectAttachMs = performance.now() - warmStart;
-
-      expect(epoch2.runId).toBe("run-2");
-      expect(() => epoch1.definitions()).toThrow("native_tool_authority_epoch_revoked");
-      expect(mcp.close).not.toHaveBeenCalled();
-
-      // Verify zero redundant calls on Turn 2 (all counts stay at 1 from Turn 1)
-      expect(describeRpc).toHaveBeenCalledTimes(1);
-      expect(discoverAssignedMcp116Tools).toHaveBeenCalledTimes(1);
-      expect(synthesizeDefinitions).toHaveBeenCalledTimes(1);
-      expect(registerCredentialHandoff).toHaveBeenCalledTimes(1);
-      expect(resolveRunnerBinary).toHaveBeenCalledTimes(1);
-
-      // Sub-200ms local warm attach budget
-      expect(warmDirectAttachMs).toBeLessThan(200);
-      expect(warmDirectAttachMs).toBeLessThan(coldBackendSetupMs);
-
-      mcpHandle.releaseWarmSession();
-      expect(mcp.close).toHaveBeenCalledTimes(1);
-
-      results.push({
-        harness: profile.label,
-        coldBackendSetupMs: Number(coldBackendSetupMs.toFixed(2)),
-        warmDirectAttachMs: Number(warmDirectAttachMs.toFixed(2)),
-        warmAttachCallsSkipped: 5,
-      });
+  function createWarmExecution(cwd: string, suffix: string, runId: string): NativeExecutionInput {
+    const base = antigravityExecution({
+      runId,
+      issueId: `issue-${suffix}`,
+      workspaceId: `workspace-${suffix}`,
+      sessionId: `session-${suffix}`,
+    });
+    const instructionsRoot = join(cwd, "instructions");
+    if (!("runtimeContext" in base)) {
+      throw new Error("Expected antigravityExecution fixture to include runtimeContext");
     }
+    return {
+      ...base,
+      workspace: { ...base.workspace, cwd },
+      runtimeContext: {
+        ...base.runtimeContext,
+        instructions: {
+          ...base.runtimeContext.instructions,
+          bundle: {
+            ...base.runtimeContext.instructions.bundle,
+            rootPath: instructionsRoot,
+          },
+        },
+      },
+      session: {
+        ...base.session,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      },
+    } as NativeExecutionInput;
+  }
 
-    expect(results).toHaveLength(5);
+  it("skips MCP discovery and credential prep on Turn 2 warm attach, rebinds per-run authority and GitHub broker, and falls back on refreshTools", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-direct-attach-"));
+    tempDirs.push(root);
+    await mkdir(join(root, "state"), { recursive: true });
+    await mkdir(join(root, "instructions"), { recursive: true });
+    await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
+    vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
+    vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+    vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
+
+    const mcpCloseCalls: ReturnType<typeof vi.fn>[] = [];
+    vi.spyOn(assignedMcpModule, "getAssignedMcpGateway").mockReturnValue({} as never);
+    const createMcpSpy = vi.spyOn(assignedMcpModule, "createAssignedMcpTools").mockImplementation(async () => {
+      const close = vi.fn();
+      mcpCloseCalls.push(close);
+      return {
+        definitions: () => [],
+        has: () => false,
+        execute: async () => ({}),
+        close,
+      } as unknown as Awaited<ReturnType<typeof assignedMcpModule.createAssignedMcpTools>>;
+    });
+    const prepareCredsSpy = vi.spyOn(pluginCredentialsModule, "preparePluginRunnerCredentials");
+
+    const suffix = "direct-attach-consumer";
+    const first = createWarmExecution(root, suffix, `run-${suffix}-1`);
+    const second = createWarmExecution(root, suffix, `run-${suffix}-2`);
+    const third = createWarmExecution(root, suffix, `run-${suffix}-3`);
+    const warmSession = { close: vi.fn(async () => undefined) };
+    const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
+    const rebind = vi.fn();
+    vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation(ownerInput => ({
+      ...createOwner(ownerInput),
+      rebind,
+    }));
+
+    const observedExistingSessions: unknown[] = [];
+    mockRunnerState.execute.mockReset().mockImplementation(async (options: {
+      input: NativeExecutionInput;
+      existingSession?: unknown;
+      onSession?: (session: unknown) => Promise<void>;
+    }) => {
+      observedExistingSessions.push(options.existingSession);
+      const stateRoot = scopedRunnerdStateRoot(options.input);
+      await mkdir(join(stateRoot, "control-plane"), { recursive: true });
+      const identity = {
+        companyId: options.input.binding.companyId,
+        agentId: options.input.binding.agentId,
+        issueId: options.input.binding.issueId,
+        runId: options.input.binding.runId,
+        sessionId: options.input.session.normalizedSessionId,
+        normalizedSessionId: options.input.session.normalizedSessionId,
+        executionWorkspaceId: options.input.binding.executionWorkspaceId,
+        runnerInstanceId: `runner-${suffix}`,
+        environmentLeaseId: "lease-direct-1",
+      };
+      await writeFile(
+        join(stateRoot, "control-plane", "control-plane-state.json"),
+        JSON.stringify({
+          schema: "paperclip.runner.durable.control-plane-state.v1",
+          identity,
+          commands: [{ status: "completed" }],
+          committedEvents: [{ eventType: "run.terminal", envelope: identity }],
+        }),
+        "utf8",
+      );
+      await options.onSession?.(warmSession);
+      return {
+        result: { summary: "done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: `turn-${options.input.binding.runId}`,
+        normalizedSessionId: options.input.session.normalizedSessionId,
+        providerSessionId: "provider-session-1",
+        driverKind: "acpx_runtime",
+        driverVersion: "1",
+        nativeEventCount: 1,
+        highestContiguousSourceSeq: 1,
+        usage: null,
+      };
+    });
+
+    const runnerTask = vi.fn(async (op: { kind: string }) => {
+      if (op.kind === "describe") {
+        return {
+          kind: "description",
+          taskId: "task-direct-1",
+          warmTaskVersion: 1,
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          releaseResumeVersion: 1,
+          executionContextVersion: 1,
+          githubCredentialBrokerVersion: 1,
+          runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+        };
+      }
+      return { kind: "accepted", taskId: "task-direct-1" };
+    });
+
+    const makeTarget = (outcome: "created" | "resumed") => ({
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId: "env-unikraft",
+      remoteCwd: "/workspace",
+      leaseId: "lease-direct-1",
+      sandboxLeaseAcquisition: { outcome, providerLeaseId: "task-direct-1" },
+      runnerTask: runnerTask as never,
+    });
+
+    const baseEnv = {
+      GEMINI_API_KEY: "fixture-gemini-key",
+      PAPERCLIP_NATIVE_MCP_URL: "https://control.paperclip.test/mcp/gateways/gw_123",
+      PAPERCLIP_NATIVE_MCP_NAME: "paperclip",
+      PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v1",
+      PAPERCLIP_GITHUB_BROKER_URL: "https://control.paperclip.test/github",
+    };
+
+    const sharedOptions = {
+      runnerInstanceId: `runner-${suffix}`,
+      useRunnerd: true,
+      runnerIngressAuthorized: true,
+      managedGitHub: true,
+      managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
+      managedAiCredentialIdentity: "grant-google:user-1:gen-1",
+    };
+
+    // Turn 1 (cold): runs full createRunnerdBackend (MCP discovery + credential prep)
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-1" },
+      runnerExecutionTarget: makeTarget("created") as never,
+      db: createLeaseDb(first),
+      execution: first,
+    });
+    expect(createMcpSpy).toHaveBeenCalledTimes(1);
+    expect(prepareCredsSpy).toHaveBeenCalledTimes(1);
+    expect(mcpCloseCalls[0]).not.toHaveBeenCalled();
+
+    // Turn 2 (warm direct attach): skips MCP discovery & credential prep, rebinds fresh runId & GitHub broker
+    const turn2Start = performance.now();
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-2" },
+      runnerExecutionTarget: makeTarget("resumed") as never,
+      db: createLeaseDb(second, first),
+      execution: second,
+    });
+    const turn2Ms = performance.now() - turn2Start;
+
+    expect(observedExistingSessions[1]).toBe(warmSession);
+    expect(createMcpSpy).toHaveBeenCalledTimes(1);
+    expect(prepareCredsSpy).toHaveBeenCalledTimes(1);
+    expect(rebind).toHaveBeenCalledTimes(1);
+    expect(rebind.mock.calls[0]?.[0]).toMatchObject({
+      authorityRunId: second.binding.runId,
+      githubBroker: { url: "https://control.paperclip.test/github", token: "gh-tok-2" },
+    });
+    // Shared MCP catalog must NOT have been closed when Turn 1's authority epoch was revoked
+    expect(mcpCloseCalls[0]).not.toHaveBeenCalled();
+    expect(turn2Ms).toBeLessThan(200);
+
+    // Turn 3 (fail-closed fallback on refreshTools): runs full createRunnerdBackend again and releases old MCP handle
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      refreshTools: true,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-3" },
+      runnerExecutionTarget: makeTarget("resumed") as never,
+      db: createLeaseDb(third, second),
+      execution: third,
+    });
+    expect(createMcpSpy).toHaveBeenCalledTimes(2);
+    expect(prepareCredsSpy).toHaveBeenCalledTimes(2);
+    expect(mcpCloseCalls[0]).toHaveBeenCalledTimes(1);
   });
 });

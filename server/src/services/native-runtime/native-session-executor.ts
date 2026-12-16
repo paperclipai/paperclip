@@ -918,7 +918,7 @@ export function computeWarmPluginCredentialKey(input: {
 type WarmAttachReusableState = {
   assignedMcpKey: string;
   assignedMcpHandle: WarmAttachAssignedMcpHandle;
-  descriptor: ReturnType<NativeSessionBackend["descriptor"]>;
+  descriptor: () => ReturnType<NativeSessionBackend["descriptor"]>;
   providerKind: NativeExecutionInput["provider"]["kind"];
   providerAgent?: string;
   targetKind: "local" | "remote";
@@ -975,6 +975,7 @@ export function canFastPathWarmSessionAttach(input: {
   requiresHarnessBackupOwner: boolean;
   currentBootId?: string;
   managedAiCredentialHome?: string;
+  hasManagedAiCredentialWriteback?: boolean;
   warmAttachState?: {
     assignedMcpKey: string;
     providerKind: NativeExecutionInput["provider"]["kind"];
@@ -1039,8 +1040,8 @@ export function canFastPathWarmSessionAttach(input: {
       return false;
     }
   }
-  if (!input.currentUsesPluginTask && input.managedAiCredentialHome !== undefined) {
-    if (state.managedAiCredentialHome !== input.managedAiCredentialHome) return false;
+  if (!input.currentUsesPluginTask && (input.managedAiCredentialHome !== undefined || input.hasManagedAiCredentialWriteback === true)) {
+    return false;
   }
   return true;
 }
@@ -13629,7 +13630,7 @@ async function executePaperclipNativeSessionAttempt(
       if (entry) entry.preparingRunId = undefined;
       const taskTarget=input.runnerExecutionTarget;
       if ((entry?.pluginTaskId || remoteWarmRecovery?.releasedSource) && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask) {
-        const cachedEntryDescription = entry && !entry.released
+        const cachedEntryDescription = !executionContext && entry && !entry.released
           && entry.warmAttachState?.pluginTaskDescription?.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
           ? entry.warmAttachState?.pluginTaskDescription : undefined;
         const priorDescription = pluginTaskDescription?.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
@@ -13988,6 +13989,7 @@ async function executePaperclipNativeSessionAttempt(
           requiresHarnessBackupOwner,
           currentBootId: controller.bootId,
           managedAiCredentialHome: input.managedAiCredentialHome,
+          hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
           warmAttachState: warmState,
         }) ||
         !warmState
@@ -14162,7 +14164,7 @@ async function executePaperclipNativeSessionAttempt(
         sessionHarnessBackupOwners.set(authorityEpoch, warmState.harnessBackupOwner);
       }
       return {
-        descriptor: () => warmState.descriptor,
+        descriptor: () => warmState.descriptor(),
         openSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_open_session")),
         recoverSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_recover_session")),
         bindManagedSession: (session, options) => {
@@ -19391,7 +19393,7 @@ async function createRunnerdBackendWithinSessionClaim(
     const pluginWarmAttachState: WarmAttachReusableState = {
       assignedMcpKey,
       assignedMcpHandle,
-      descriptor: backend.descriptor(),
+      descriptor: () => backend.descriptor(),
       providerKind: input.execution.provider.kind,
       providerAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
       targetKind: target.kind,
@@ -21638,7 +21640,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const standardWarmAttachState: WarmAttachReusableState = {
     assignedMcpKey,
     assignedMcpHandle,
-    descriptor: backend.descriptor(),
+    descriptor: () => backend.descriptor(),
     providerKind: input.execution.provider.kind,
     providerAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
     targetKind: target.kind,
