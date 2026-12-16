@@ -791,9 +791,14 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         { id: number; number: number; type: string; name: string; body: string; commit_oid: string }
       >();
       let putCount = 0;
+      let failOrderedOnce = true;
       f.setSupplementalProviderFetch(async (input, init) => {
         const url = new URL(String(input));
         const method = init?.method ?? "GET";
+        if (method === "PUT" && url.pathname.endsWith("/pulls/418/artifacts/ordered-report") && failOrderedOnce) {
+          failOrderedOnce = false;
+          return Response.json({ message: "Service Unavailable" }, { status: 503, headers: { "retry-after": "60" } });
+        }
         if (method === "PUT" && /\/pulls\/418\/artifacts\/[^/]+$/.test(url.pathname)) {
           putCount++;
           const name = decodeURIComponent(url.pathname.split("/").at(-1)!);
@@ -911,6 +916,55 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         );
       expect(artifactAction).toBeDefined();
       expect(await chatHistoryActionBlocks(db, artifactAction!.id)).toBe(false);
+
+      // A retrying older publication for the same artifact name must not overwrite a newer report.
+      const olderAttempt = await f.service.execute(
+        f.session,
+        "publish_artifact",
+        {
+          name: "ordered-report",
+          format: "markdown",
+          body: "older body",
+          reviewedCommit: f.assessment.reviewedCommit,
+          idempotencyKey: "ordered-v1",
+        },
+        "inv-ordered-1",
+      );
+      expect(olderAttempt).toMatchObject({ status: "failed", receipt: { retryable: true } });
+
+      const newerAttempt = await f.service.execute(
+        f.session,
+        "publish_artifact",
+        {
+          name: "ordered-report",
+          format: "markdown",
+          body: "newer body",
+          reviewedCommit: f.assessment.reviewedCommit,
+          idempotencyKey: "ordered-v2",
+        },
+        "inv-ordered-2",
+      );
+      expect(newerAttempt).toMatchObject({ status: "processed" });
+
+      // Force the older failed action due now and run processPending; it must cancel instead of overwriting.
+      const [olderAction] = await db
+        .select()
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.companyId, f.companyId),
+            eq(chatActions.kind, "github_review_publication"),
+            sql`${chatActions.payload}->>'invocationId' = 'inv-ordered-1'`,
+          ),
+        );
+      await db
+        .update(chatActions)
+        .set({ result: { ...olderAction!.result, retryAt: new Date(0).toISOString() } })
+        .where(eq(chatActions.id, olderAction!.id));
+      await f.service.processPending();
+      const [afterRetry] = await db.select().from(chatActions).where(eq(chatActions.id, olderAction!.id));
+      expect(afterRetry?.status).toBe("cancelled");
+      expect(artifacts.get("ordered-report")?.body).toBe("newer body");
     });
   });
 });

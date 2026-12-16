@@ -48,6 +48,8 @@ const KNOWN_CREDENTIAL_RE =
   /\b(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|gh(?:p|o|u|s|r)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g;
 const LABELED_CREDENTIAL_RE =
   /\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b(\s*(?:=|:)\s*)(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;}\]]+)/gi;
+const HTML_LABELED_CREDENTIAL_RE =
+  /\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b(\s*(?:=|:)\s*)(?!\[REDACTED\])(?:"[^"<>\r\n]*"|'[^'<>\r\n]*'|`[^`<>\r\n]*`|[^\s,;}\]<>]+)/gi;
 const CONNECTION_STRING_RE =
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()]+/gi;
 
@@ -225,12 +227,15 @@ function sanitizeUrls(input: string): string {
   return output.replace(UNSAFE_SCHEME_RE, "[link removed]");
 }
 
-function sanitizeCredentialText(input: string): string {
+function sanitizeCredentialText(
+  input: string,
+  labeledCredentialPattern = LABELED_CREDENTIAL_RE,
+): string {
   return redactSensitiveText(input)
     .replace(PRIVATE_KEY_RE, "[REDACTED]")
     .replace(KNOWN_CREDENTIAL_RE, "[REDACTED]")
     .replace(
-      LABELED_CREDENTIAL_RE,
+      labeledCredentialPattern,
       (_match, label: string, separator: string) =>
         `${label}${separator}[REDACTED]`,
     )
@@ -316,7 +321,7 @@ export function projectSafeHtmlArtifactPublication(input: string): string {
   output = output
     .replace(HTML_UNSAFE_SCHEME_RE, "[link removed]")
     .replace(HTML_NON_IMAGE_DATA_URI_RE, "[link removed]");
-  return sanitizeCredentialText(output);
+  return sanitizeCredentialText(output, HTML_LABELED_CREDENTIAL_RE);
 }
 
 function projectAttachmentIds(

@@ -1458,6 +1458,24 @@ export function githubChatReviewService(
               reviewedCommit: action.payload.reviewedCommit,
               idempotencyKey: action.payload.idempotencyKey,
             });
+            const [newerArtifact] = await db
+              .select({ id: chatActions.id })
+              .from(chatActions)
+              .where(
+                and(
+                  eq(chatActions.companyId, action.companyId),
+                  eq(chatActions.endpointId, action.endpointId),
+                  eq(chatActions.conversationId, action.conversationId!),
+                  eq(chatActions.kind, "github_review_publication"),
+                  sql`${chatActions.id} <> ${action.id}`,
+                  sql`${chatActions.status} <> 'cancelled'`,
+                  sql`${chatActions.payload}->>'operation' = 'publish_artifact'`,
+                  sql`${chatActions.payload}->>'name' = ${parsed.name}`,
+                  sql`(${chatActions.createdAt}, ${chatActions.id}) > (SELECT created_at, id FROM chat_actions WHERE id = ${action.id})`,
+                ),
+              )
+              .limit(1);
+            if (newerArtifact) throw conflict("github_review_superseded");
             await currentHead(parsed.reviewedCommit);
             receipt = await publishGitHubPullRequestArtifact(api, {
               repository: source.repository,

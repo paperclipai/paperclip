@@ -64,7 +64,7 @@ describe("GitHub PR artifacts helpers", () => {
     const html = [
       '<html><body><img src="data:image/jpeg;base64,/9j/4AAQSkZJRg==" />',
       "<thinking>internal chain of thought</thinking>",
-      "<p>password: super-secret-value</p>",
+      "<p>password: super-secret-value</p><h2>Findings</h2><p>No issues</p>",
       "<p>api_key: my-api-key-12345</p>",
       "<p>leaked: ghp_123456789012345678901234567890123456</p>",
       "<p>db: postgres://user:pass@host:5432/db</p>",
@@ -73,6 +73,7 @@ describe("GitHub PR artifacts helpers", () => {
     ].join("\n");
     const sanitized = sanitizeGitHubPullRequestArtifactBody("html", html);
     expect(sanitized).toContain('src="data:image/jpeg;base64,/9j/4AAQSkZJRg=="');
+    expect(sanitized).toContain("<p>password: [REDACTED]</p><h2>Findings</h2><p>No issues</p>");
     expect(sanitized).not.toContain("internal chain of thought");
     expect(sanitized).not.toContain("super-secret-value");
     expect(sanitized).not.toContain("my-api-key-12345");
