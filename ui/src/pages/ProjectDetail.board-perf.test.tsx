@@ -359,6 +359,35 @@ describe("ProjectDetail board and repository query performance", () => {
     expect(displayStatusCalls.length).toBeGreaterThan(0);
   });
 
+  it("keeps server search enabled when the user enters a search query in ProjectDetail", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search tasks"]');
+    expect(searchInput).not.toBeNull();
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(searchInput, "ACME1");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    });
+    await flush();
+
+    const searchCalls = api.listCompactIssues.mock.calls.filter(
+      ([, filters]) => (filters as { q?: string } | undefined)?.q === "acme1",
+    );
+    expect(searchCalls.length).toBeGreaterThan(0);
+  });
+
   it("does not request project-repositories when viewing the Budget tab", async () => {
     route.pathname = "/ACME/projects/platform-core/budget";
 

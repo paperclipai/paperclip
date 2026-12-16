@@ -4491,39 +4491,7 @@ export function toolAccessService(
     userId: string | null,
     localTrusted = false,
     options?: { requiredRepositoryIds: readonly string[] },
-  ): Promise<GitHubRepositoryCatalogResult> => {
-    const cache = getGitHubRepositoryCatalogCache(db);
-    const cacheKey = githubRepositoryCatalogCacheKey(companyId, userId, localTrusted);
-    const nowMs = now().getTime();
-    const requiredIds = options?.requiredRepositoryIds;
-
-    const cached = cache.entries.get(cacheKey);
-    if (cached) {
-      if (cached.expiresAt > nowMs) {
-        const cachedRepoIds = requiredIds?.length
-          ? new Set(cached.value.repositories.map((repository) => repository.id))
-          : null;
-        const satisfiesRequired = !requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id));
-        if (satisfiesRequired) {
-          // Refresh LRU recency on cache hit.
-          cache.entries.delete(cacheKey);
-          cache.entries.set(cacheKey, cached);
-          return cloneGitHubRepositoryCatalogResult(cached.value);
-        }
-      } else {
-        cache.entries.delete(cacheKey);
-      }
-    }
-
-    if (!requiredIds?.length) {
-      const existingInflight = cache.inflight.get(cacheKey);
-      if (existingInflight) {
-        return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
-      }
-    }
-
-    const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
-    const runFetch = () => measureRunPhase("connectors.github.catalog", async () => {
+  ): Promise<GitHubRepositoryCatalogResult> => measureRunPhase("connectors.github.catalog", async () => {
       const [connections, grants, members, memberships] = await Promise.all([
         measureRunPhase("connectors.github.connections", () => db
           .select()
@@ -4671,7 +4639,44 @@ export function toolAccessService(
       };
     });
 
-    const pending = runFetch().then((result) => {
+  const listProjectRepositories = async (
+    companyId: string,
+    userId: string | null,
+    localTrusted = false,
+    options?: { requiredRepositoryIds: readonly string[] },
+  ): Promise<GitHubRepositoryCatalogResult> => {
+    const cache = getGitHubRepositoryCatalogCache(db);
+    const cacheKey = githubRepositoryCatalogCacheKey(companyId, userId, localTrusted);
+    const nowMs = now().getTime();
+    const requiredIds = options?.requiredRepositoryIds;
+
+    const cached = cache.entries.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > nowMs) {
+        const cachedRepoIds = requiredIds?.length
+          ? new Set(cached.value.repositories.map((repository) => repository.id))
+          : null;
+        const satisfiesRequired = !requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id));
+        if (satisfiesRequired) {
+          // Refresh LRU recency on cache hit.
+          cache.entries.delete(cacheKey);
+          cache.entries.set(cacheKey, cached);
+          return cloneGitHubRepositoryCatalogResult(cached.value);
+        }
+      } else {
+        cache.entries.delete(cacheKey);
+      }
+    }
+
+    if (!requiredIds?.length) {
+      const existingInflight = cache.inflight.get(cacheKey);
+      if (existingInflight) {
+        return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
+      }
+    }
+
+    const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
+    const pending = listGitHubRepositories(companyId, userId, localTrusted, options).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
         (cache.companyGenerations.get(companyId) ?? 0) === startGeneration
@@ -4823,7 +4828,7 @@ export function toolAccessService(
 
     reconnectGalleryApp: withPluginApps(async (...args: Parameters<typeof reconnectGalleryApp>) => {
       const result = await reconnectGalleryApp(...args);
-      invalidateGitHubRepositoryCatalog(db, args[0]);
+      invalidateGitHubRepositoryCatalog(db, args[1]);
       return result;
     }),
 
@@ -5228,7 +5233,7 @@ export function toolAccessService(
 
     // Repository discovery uses credential audiences, not connection-management
     // visibility. An administrator cannot browse another user's private repos.
-    listProjectRepositories: listGitHubRepositories,
+    listProjectRepositories,
 
     // Return identifiers, never credentials, so each attempted read can recheck its grant.
     githubReadConnectionIds: async (companyId: string, userId: string | null, localTrusted = false): Promise<string[]> => {
