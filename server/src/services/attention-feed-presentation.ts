@@ -703,14 +703,19 @@ export async function planDocumentMap(
 ) {
   const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
   if (ids.length === 0) return new Map<string, PlanDocumentSummary>();
+  const strippedBacktickFences = sql`regexp_replace(left(${documents.latestBody}, 4096), '\`\`\`.*?\`\`\`', ' ', 'g')`;
+  const strippedClosedFences = sql`regexp_replace(${strippedBacktickFences}, '~~~.*?~~~', ' ', 'g')`;
+  const strippedCutOffBackticks = sql`regexp_replace(${strippedClosedFences}, '\`\`\`.*$', ' ')`;
+  const strippedAllFences = sql`regexp_replace(${strippedCutOffBackticks}, '~~~.*$', ' ')`;
   const rows = await db
     .select({
       issueId: issueDocuments.issueId,
       title: documents.title,
-      // Slice the first 4 KB TOAST prefix, strip closed fenced code blocks and
-      // any trailing block cut off by the slice before taking 1 KB so an opening
-      // code sample over 1 KB neither hides following prose nor leaks raw code.
-      body: sql<string>`left(regexp_replace(regexp_replace(left(${documents.latestBody}, 4096), '(\`\`\`.*?\`\`\`|~~~.*?~~~)', ' ', 'g'), '(\`\`\`|~~~).*$', ' '), 1024)`,
+      // Slice the first 4 KB TOAST prefix, strip closed backtick/tilde fenced
+      // code blocks in separate non-greedy passes (avoiding POSIX `|` greedy
+      // promotion across multiple blocks) and drop any trailing cut-off fence
+      // before taking 1 KB.
+      body: sql<string>`left(${strippedAllFences}, 1024)`,
     })
     .from(issueDocuments)
     .innerJoin(documents, eq(issueDocuments.documentId, documents.id))

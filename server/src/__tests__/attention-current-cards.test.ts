@@ -1016,12 +1016,13 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     const { companyId, workerId } = await seedCompany("IDX");
     const taskId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
 
-    // 1. Seed large plan document (> 40 KB) whose opening includes a 1,500-char fenced code block
-    //    followed by prose explanation, and verify planDocumentMap strips the code block, preserves
-    //    the following explanation, caps wire transfer to 1,024 chars, and avoids joining issues.
+    // 1. Seed large plan document (> 40 KB) whose opening includes two fenced code blocks with
+    //    prose explanation between them, and verify planDocumentMap strips both code blocks without
+    //    swallowing the prose between them, caps wire transfer to 1,024 chars, and avoids joining issues.
     const fencedExample = "```ts\n" + "const exampleStep = `configure_canary_ring`;\n".repeat(35) + "```";
+    const secondFencedExample = "```bash\npnpm deploy --ring=prod\n```\n\n~~~yaml\nreplicas: 3\n~~~";
     expect(fencedExample.length).toBeGreaterThan(1500);
-    const largePlanBody = `# Rollout Plan\n\n${fencedExample}\n\nShip canary traffic first, then ramp to 100%.\n\n${"Detailed verification step. ".repeat(1800)}`;
+    const largePlanBody = `# Rollout Plan\n\n${fencedExample}\n\nShip canary traffic first, then ramp to 100%.\n\n${secondFencedExample}\n\n${"Detailed verification step. ".repeat(1800)}`;
     expect(largePlanBody.length).toBeGreaterThan(40_000);
     const [planDoc] = await db.insert(documents).values({
       companyId,
@@ -1046,6 +1047,8 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(loadedPlan?.title).toBe("Rollout Plan");
     expect(loadedPlan?.body.length).toBe(1024);
     expect(loadedPlan?.body).not.toContain("configure_canary_ring");
+    expect(loadedPlan?.body).not.toContain("pnpm deploy");
+    expect(loadedPlan?.body).not.toContain("replicas: 3");
     expect(loadedPlan?.body).toContain("Ship canary traffic first, then ramp to 100%.");
     expect(planLogged).toHaveLength(1);
     expect(planLogged[0]!.query).not.toContain('"issues"');
