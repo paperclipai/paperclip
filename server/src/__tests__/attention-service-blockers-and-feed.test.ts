@@ -2,16 +2,18 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   approvals,
   assets,
   budgetIncidents,
   budgetPolicies,
   companies,
+  companyMemberships,
   createDb,
   decisionQueueItems,
   decisionQueues,
@@ -33,6 +35,7 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { attentionService } from "../services/attention.js";
@@ -1112,6 +1115,139 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       currentNow += 5_001;
       sqlCount = 0;
       await svc.summary(companyId, { userId: ownerUserId, actor: ownerActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // 7. Real `actorMiddleware` session, local_trusted, cloud_tenant, and board_key actors
+      // (carrying `userName`, `userEmail`, `canManageExperimentalSettings`, `keyCompanyId`, etc.)
+      // hit the warm summary cache on `/attention/summary`, and company-scoped updates/transactions
+      // in `companyId` never evict `other.companyId`!
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: ownerUserId,
+        status: "active",
+        membershipRole: "owner",
+      });
+      const sessionApp = express();
+      sessionApp.use(express.json());
+      sessionApp.use(
+        actorMiddleware(db, {
+          deploymentMode: "authenticated",
+          resolveSession: async () => ({
+            user: { id: ownerUserId, name: "Owner User", email: "owner@example.com" },
+            session: { id: "sess-1", userId: ownerUserId },
+          }),
+        }),
+      );
+      sessionApp.use("/api", attentionRoutes(db));
+      sessionApp.use(errorHandler);
+
+      await request(sessionApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
+      // After initial auth membership cache warm-up, warm `/attention/summary` executes 0 attention SQL queries.
+      sqlCount = 0;
+      await request(sessionApp).get(`/api/companies/${companyId}/attention/summary`).expect(200);
+      expect(sqlCount).toBe(0);
+
+      const cloudTenantActor = {
+        type: "board" as const,
+        source: "cloud_tenant" as const,
+        userId: ownerUserId,
+        userName: "Cloud Owner",
+        userEmail: "owner@example.com",
+        companyIds: [other.companyId],
+        memberships: [{ companyId: other.companyId, membershipRole: "owner", status: "active" }],
+        isInstanceAdmin: false,
+        canManageExperimentalSettings: true,
+      };
+      const boardKeyActor = {
+        type: "board" as const,
+        source: "board_key" as const,
+        userId: ownerUserId,
+        userName: "Board Key Owner",
+        userEmail: "owner@example.com",
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }],
+        isInstanceAdmin: false,
+        ignoreInstanceAdmin: true,
+        keyId: "key-1",
+        keyCompanyId: companyId,
+        keyLockedProfile: null,
+        keyScopes: null,
+      };
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBe(0);
+
+      // Seed a run in `companyId`, re-warm both companies, then run company-scoped `.set().where()`,
+      // `.returning()` by-id update, transaction update, and non-summary `activityLog` insert.
+      const scopedRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: scopedRunId,
+        companyId,
+        agentId: workerId,
+        invocationSource: "on_demand",
+        status: "queued",
+      });
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+
+      // Non-summary table write evicts neither company.
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "user",
+        actorId: ownerUserId,
+        action: "issue.viewed",
+        entityType: "issue",
+        entityId: sharedIssueId,
+      });
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+
+      // Ordinary `.set(...)` without `companyId` in payload, scoped in `.where(...)`, evicts ONLY `companyId`.
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "running", startedAt: new Date(currentNow) })
+        .where(and(eq(heartbeatRuns.id, scopedRunId), eq(heartbeatRuns.companyId, companyId)));
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // Transaction touching `companyId` evicts ONLY `companyId`, leaving `other.companyId` warm.
+      await db.transaction(async (tx) => {
+        await tx
+          .update(heartbeatRuns)
+          .set({ status: "succeeded", finishedAt: new Date(currentNow) })
+          .where(and(eq(heartbeatRuns.id, scopedRunId), eq(heartbeatRuns.companyId, companyId)));
+      });
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
+      expect(sqlCount).toBeGreaterThan(0);
+
+      // By-id `.update(...).where(eq(issues.id, ...)).returning()` extracts `companyId` from returned row.
+      await db
+        .update(issues)
+        .set({ title: "Shared question updated" })
+        .where(eq(issues.id, sharedIssueId))
+        .returning();
+      sqlCount = 0;
+      await svc.summary(other.companyId, { userId: ownerUserId, actor: cloudTenantActor });
+      expect(sqlCount).toBe(0);
+      sqlCount = 0;
+      await svc.summary(companyId, { userId: ownerUserId, actor: boardKeyActor });
       expect(sqlCount).toBeGreaterThan(0);
     } finally {
       (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
