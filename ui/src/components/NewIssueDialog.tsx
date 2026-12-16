@@ -492,13 +492,17 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const executionWorkspaceDefaultProjectId = useRef<string | null>(null);
   const initializationKeyRef = useRef<string | null>(null);
-  const defaultAssigneePendingRef = useRef(false);
+  const [defaultAssigneeKey, setDefaultAssigneeKey] = useState<string | null>(null);
   const defaultProjectPendingRef = useRef(false);
   // `recovering`: a create restored without its files keeps its key until it is
   // sent or cancelled, whatever the files and fields look like when resubmitted.
   const createRequestRef = useRef<{ fingerprint: string; idempotencyKey: string; recovering?: boolean; payload?: PendingCreate } | null>(null);
   const draftOwner = useDraftOwner();
   const [recoveredCreate, setRecoveredCreate] = useState<PendingSend<PendingCreate> | null>(null);
+  const initializationKey = useMemo(
+    () => `${draftOwner ?? "unknown"}:${effectiveCompanyId ?? ""}:${JSON.stringify(newIssueDefaults)}:${recoveredCreate?.idempotencyKey ?? ""}`,
+    [draftOwner, effectiveCompanyId, newIssueDefaults, recoveredCreate?.idempotencyKey],
+  );
   const recoveryDefaultsRef = useRef<typeof newIssueDefaults | null>(null);
   const visibleRequestKey = useRef<string | null>(null);
   const navigationRequestKey = useRef<string | null>(null);
@@ -555,6 +559,16 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
+    enabled: newIssueOpen,
+  });
+  const {
+    data: generalSettings,
+    error: generalSettingsError,
+    isFetching: generalSettingsFetching,
+    refetch: refetchGeneralSettings,
+  } = useQuery({
+    queryKey: queryKeys.instance.generalSettings,
+    queryFn: instanceSettingsApi.getGeneral,
     enabled: newIssueOpen,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -944,7 +958,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   ]);
 
   function restoreSubmittedDraft(draft: IssueDraft, defaults: typeof newIssueDefaults = {}) {
-    defaultAssigneePendingRef.current = false;
+    setDefaultAssigneeKey(null);
     defaultProjectPendingRef.current = false;
     const nextWorkMode = isIssueWorkMode(draft.workMode) ? draft.workMode : "standard";
     const restoredProjectId = defaults.projectId ?? draft.projectId;
@@ -1002,11 +1016,10 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   useEffect(() => {
     if (!newIssueOpen) {
       initializationKeyRef.current = null;
-      defaultAssigneePendingRef.current = false;
+      setDefaultAssigneeKey(null);
       defaultProjectPendingRef.current = false;
       return;
     }
-    const initializationKey = `${draftOwner ?? "unknown"}:${effectiveCompanyId ?? ""}:${JSON.stringify(newIssueDefaults)}:${recoveredCreate?.idempotencyKey ?? ""}`;
     if (initializationKeyRef.current === initializationKey) return;
     initializationKeyRef.current = initializationKey;
     if (draftTimer.current) {
@@ -1030,11 +1043,12 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
       if (unboundFormDraft.current.title.trim() || unboundFormDraft.current.description.trim()) saveDraft(draftOwner, unboundFormDraft.current);
       else clearDraft(draftOwner);
       unboundFormDraft.current = null;
+      setDefaultAssigneeKey((key) => key === null ? null : initializationKey);
       return;
     }
     const draft = loadDraft(draftOwner);
     defaultProjectPendingRef.current = newIssueDefaults.projectId === undefined && !newIssueDefaults.parentId;
-    defaultAssigneePendingRef.current = !newIssueDefaults.assigneeAgentId && !newIssueDefaults.assigneeUserId;
+    setDefaultAssigneeKey(newIssueDefaults.assigneeAgentId || newIssueDefaults.assigneeUserId ? null : initializationKey);
     setComposerSettings(null);
     setIsPrivate(false);
     createIssue.reset();
@@ -1120,7 +1134,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           ? defaultProjectId || null
           : null;
     }
-  }, [newIssueOpen, newIssueDefaults, orderedProjects, effectiveCompanyId, setIssueText, draftOwner, recoveredCreate]);
+  }, [newIssueOpen, initializationKey, newIssueDefaults, orderedProjects, effectiveCompanyId, setIssueText, draftOwner, recoveredCreate]);
 
   // Cleanup timer on unmount
   useEffect(() => {
@@ -1130,6 +1144,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   }, []);
 
   function reset() {
+    setDefaultAssigneeKey(null);
     unboundFormDraft.current = null;
     setRecoveredCreate(null); visibleRequestKey.current = null;
     setResendError(null);
@@ -1365,19 +1380,25 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
     ],
     [agents, companyMembers?.users, currentUserId],
   );
+  const needsDefaultAssignee = newIssueOpen && Boolean(effectiveCompanyId)
+    && defaultAssigneeKey === initializationKey && !assigneeValue && !recoveredCreate && !visiblePending;
+  const showDefaultAssigneeRetry = needsDefaultAssignee && !generalSettings && !generalSettingsFetching
+    && generalSettingsError && describeError(generalSettingsError).retryable;
   // Resolve once after the directory loads, without resetting text typed while
   // the queries were in flight or replacing an explicit/restored assignee.
   useEffect(() => {
-    if (!newIssueOpen || !effectiveCompanyId || !defaultAssigneePendingRef.current
+    if (!needsDefaultAssignee || !effectiveCompanyId || !generalSettings || generalSettingsFetching
       || !agents || !sessionFetched || !membersFetched || primaryAgent?.loading) return;
-    defaultAssigneePendingRef.current = false;
+    setDefaultAssigneeKey(null);
+    if (generalSettings.automaticDefaultAssignee === false) return;
     const available = new Set(assigneeOptions.map((option) => option.id));
     const recent = getCompanyRecentAssigneeSelectionIds(effectiveCompanyId).find((value) => available.has(value));
     const targets = agents.filter(isAgentTaskTarget);
     const fallback = targets.find((agent) => agent.id === primaryAgent?.primaryAgentId)
       ?? targets.find((agent) => agent.role === "ceo") ?? targets[0];
     setAssigneeValue(recent ?? (fallback ? assigneeValueFromSelection({ assigneeAgentId: fallback.id }) : ""));
-  }, [newIssueOpen, effectiveCompanyId, agents, assigneeOptions, sessionFetched, membersFetched, primaryAgent?.loading, primaryAgent?.primaryAgentId]);
+  }, [needsDefaultAssignee, effectiveCompanyId, generalSettings, generalSettingsFetching, agents,
+    assigneeOptions, sessionFetched, membersFetched, primaryAgent?.loading, primaryAgent?.primaryAgentId]);
   useEffect(() => {
     if (!newIssueOpen || !effectiveCompanyId || !defaultProjectPendingRef.current || !projects) return;
     defaultProjectPendingRef.current = false;
@@ -1532,6 +1553,20 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
           className="min-h-0 overflow-y-auto overscroll-contain"
         >
           {filesStorageError ? <p className="mb-2 text-sm text-destructive" role="alert">{filesStorageError}</p> : null}
+          {showDefaultAssigneeRetry ? (
+            <InlineBanner
+              tone="warning"
+              compact
+              className="mb-2"
+              actions={
+                <Button type="button" size="sm" variant="ghost" onClick={() => void refetchGeneralSettings()}>
+                  Retry
+                </Button>
+              }
+            >
+              <span role="status">Couldn’t load the default assignee. You can pick an assignee or leave the task unassigned.</span>
+            </InlineBanner>
+          ) : null}
           <TaskChatPresentationProvider mode={streamlinedUiEnabled || coordinatorEnabled ? "streamlined" : "production"}>
             <TaskChatComposer
               workMode={workMode}
@@ -1549,7 +1584,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
               assigneeAdapterOverrides={inheritedOverrides}
               onPendingAssigneeChange={(value) => {
                 if (value === null) return;
-                defaultAssigneePendingRef.current = false;
+                setDefaultAssigneeKey(null);
                 setAssigneeValue(value);
                 setComposerSettings(null);
                 setAssigneeModelLane("primary");

@@ -82,6 +82,7 @@ export type HideableCompanySection = (typeof HIDEABLE_COMPANY_SECTIONS)[number];
 export const HIDEABLE_GENERAL_SECTIONS = [
   "instance.general.deploymentStatus",
   "instance.general.censorUsernameInLogs",
+  "instance.general.automaticDefaultAssignee",
   "instance.general.backupRetention",
   "instance.general.feedbackDataSharingPreference",
   "instance.general.signOut",
