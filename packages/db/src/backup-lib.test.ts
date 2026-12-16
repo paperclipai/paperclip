@@ -568,7 +568,6 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     20_000,
   );
 });
-
 describeEmbeddedPostgres("pg_dump timeout separation", () => {
   it(
     "completes pg_dump when dump finishes before totalTimeout but after connectTimeout",
@@ -584,12 +583,14 @@ describeEmbeddedPostgres("pg_dump timeout separation", () => {
             "data" text NOT NULL
           );
         `);
+        // Write ~5 MB so the dump takes >2s but <60s
         const payload = "x".repeat(512);
-        for (let i = 0; i < 50; i += 1) {
+        for (let i = 0; i < 10000; i += 1) {
           await sourceSql`INSERT INTO "public"."timeout_sep_test" ("data") VALUES (${payload})`;
         }
 
-        // connectTimeout = 2s (fast enough), totalTimeout = 60s (plenty of time)
+        // connectTimeout = 2s (unusually tight), totalTimeout = 60s (plenty of time).
+        // If totalTimeout were incorrectly tied to connectTimeout, this would fail.
         const result = await runDatabaseBackup({
           connectionString: sourceConnectionString,
           backupDir,
@@ -601,18 +602,18 @@ describeEmbeddedPostgres("pg_dump timeout separation", () => {
         });
 
         expect(result.backupFile).toMatch(/paperclip-timeout-sep-.*\.sql\.gz$/);
-        expect(result.sizeBytes).toBeGreaterThan(0);
+        expect(result.sizeBytes).toBeGreaterThan(1024);
       } finally {
         await sourceSql.end();
       }
     },
-    30_000,
+    120_000,
   );
 });
 
-describe("pg_dump total timeout kill", () => {
+describeEmbeddedPostgres("pg_dump total timeout kill", () => {
   it(
-    "kills pg_dump that exceeds the total deadline and cleans up the partial file",
+    "kills pg_dump that exceeds the total deadline",
     async () => {
       // Create a fake pg_dump script that sleeps forever (or very long)
       const dumpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-fake-dump-"));
@@ -625,14 +626,17 @@ describe("pg_dump total timeout kill", () => {
       fs.chmodSync(fakePgDump, 0o755);
 
       const backupDir = createTempDir("paperclip-db-backup-kill-");
+      const sourceConnectionString = await createTempDatabase();
       const originalPath = process.env.PAPERCLIP_PG_DUMP_PATH;
       process.env.PAPERCLIP_PG_DUMP_PATH = fakePgDump;
 
       let timedOut = false;
 
       try {
+        // Use the embedded PG connection so the connect check succeeds,
+        // but the actual pg_dump call is replaced by our fake that sleeps.
         await runDatabaseBackup({
-          connectionString: "postgresql://user:pass@localhost/test",
+          connectionString: sourceConnectionString,
           backupDir,
           retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
           filenamePrefix: "paperclip-kill-test",
@@ -652,7 +656,7 @@ describe("pg_dump total timeout kill", () => {
         fs.rmSync(dumpDir, { recursive: true, force: true });
       }
 
-      // The pg_dump should have been killed by the timeout
+      // The pg_dump should have been killed by the total deadline, not the connect timeout
       expect(timedOut).toBe(true);
     },
     15_000,

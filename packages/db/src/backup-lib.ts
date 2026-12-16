@@ -352,19 +352,26 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   const dumpPromise = Promise.race([
     Promise.all([
       pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
       waitForChildExit(child, pgDumpBin),
     ]),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("pg_dump timed out")), opts.totalTimeout * 1000),
-    ),
+    new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(
+        () => reject(new Error("pg_dump timed out")),
+        opts.totalTimeout * 1000,
+      );
+    }),
   ]);
 
   try {
     await dumpPromise;
   } finally {
+    if (timeoutHandle != null) {
+      clearTimeout(timeoutHandle);
+    }
     if (child.exitCode == null) {
       child.kill("SIGTERM");
       try { await waitForChildExit(child, pgDumpBin); } catch { /* ignore */ }
