@@ -999,6 +999,46 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
+  it("keeps user-assigned blockers covered while a run or queued wake is active", async () => {
+    const { companyId, agentId } = await createCompany("BIUW");
+    const runningParentId = await insertIssue({ companyId, identifier: "BIUW-1", title: "Running parent", status: "blocked" });
+    const runningBlockerId = await insertIssue({
+      companyId,
+      identifier: "BIUW-2",
+      title: "Running user-owned blocker",
+      status: "todo",
+      assigneeUserId: "board-user-1",
+    });
+    const queuedParentId = await insertIssue({ companyId, identifier: "BIUW-3", title: "Queued parent", status: "blocked" });
+    const queuedBlockerId = await insertIssue({
+      companyId,
+      identifier: "BIUW-4",
+      title: "Queued user-owned blocker",
+      status: "todo",
+      assigneeUserId: "board-user-1",
+    });
+    await block({ companyId, blockerIssueId: runningBlockerId, blockedIssueId: runningParentId });
+    await block({ companyId, blockerIssueId: queuedBlockerId, blockedIssueId: queuedParentId });
+    await activeRun({ companyId, agentId, issueId: runningBlockerId });
+    const queuedRunId = await activeRun({ companyId, agentId, issueId: queuedBlockerId, status: "queued", current: false });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      runId: queuedRunId,
+      payload: { issueId: queuedBlockerId },
+    });
+
+    const attentionIds = new Set((await svc.list(companyId, { attention: "blocked" })).map((issue) => issue.id));
+    expect(attentionIds.has(runningParentId)).toBe(false);
+    expect(attentionIds.has(queuedParentId)).toBe(false);
+
+    const blockedRows = await svc.list(companyId, { status: "blocked" });
+    expect(blockedRows.find((issue) => issue.id === runningParentId)?.blockerAttention).toMatchObject({ state: "covered" });
+    expect(blockedRows.find((issue) => issue.id === queuedParentId)?.blockerAttention).toMatchObject({ state: "covered" });
+  });
+
   it("surfaces cancelled-blocker attention on an assigned todo source", async () => {
     const { companyId, agentId } = await createCompany("BICX");
     const sourceId = await insertIssue({

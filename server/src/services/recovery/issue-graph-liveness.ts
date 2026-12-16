@@ -713,6 +713,10 @@ export function classifyIssueGraphLiveness(
 
     if (hasExplicitWaitingPath(blocker)) return null;
 
+    if (blocker.status === "in_review") {
+      return reviewFinding(source, blocker, dependencyPath);
+    }
+
     if (input.surfaceUserAssignedBlockers && blocker.assigneeUserId) {
       return finding({
         issue: source,
@@ -725,10 +729,6 @@ export function classifyIssueGraphLiveness(
           `Complete ${issueLabel(blocker)}, reassign it, or remove it from ${issueLabel(source)}'s blockers if it is no longer required.`,
         blockerIssueId: blocker.id,
       });
-    }
-
-    if (blocker.status === "in_review") {
-      return reviewFinding(source, blocker, dependencyPath);
     }
 
     if (blocker.status === "backlog" && blocker.assigneeAgentId) {

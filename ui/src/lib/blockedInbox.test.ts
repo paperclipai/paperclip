@@ -98,6 +98,7 @@ describe("blockedInbox", () => {
       "missing_successful_run_disposition",
       "blocked_chain_stalled",
       "blocked_by_unassigned_issue",
+      "blocked_by_user_assigned_issue",
       "blocked_by_assigned_backlog_issue",
       "blocked_by_cancelled_issue",
       "blocked_by_uninvokable_assignee",
@@ -112,6 +113,7 @@ describe("blockedInbox", () => {
       expect(blockedVariantLabel(variant)).toBeTruthy();
       expect(blockedReasonLabel(reason)).toBeTruthy();
     }
+    expect(blockedReasonLabel("blocked_by_user_assigned_issue")).toBe("User-owned blocker");
   });
 
   it("ranks severity critical first and low last", () => {

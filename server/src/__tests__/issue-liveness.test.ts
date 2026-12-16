@@ -218,6 +218,45 @@ describe("issue graph liveness classifier", () => {
     });
   });
 
+  it("preserves review waits for user-assigned blocker leaves", () => {
+    const reviewBlocker = issue({
+      id: blockerId,
+      identifier: "PAP-1704",
+      title: "User-owned review",
+      status: "in_review",
+      assigneeAgentId: null,
+      assigneeUserId: "board-user-1",
+    });
+    const cases = [
+      {
+        name: "reviewer",
+        issue: {
+          ...reviewBlocker,
+          executionState: {
+            status: "pending",
+            currentParticipant: { type: "user", userId: "reviewer-1" },
+          },
+        },
+      },
+      {
+        name: "external response",
+        issue: reviewBlocker,
+        externalResponseWaits: [{ companyId, issueId: blockerId, status: "pending" }],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const findings = classifyIssueGraphLiveness({
+        issues: [issue(), testCase.issue],
+        relations: blocks,
+        agents: [agent(), manager],
+        externalResponseWaits: testCase.externalResponseWaits,
+        surfaceUserAssignedBlockers: true,
+      });
+      expect(findings, testCase.name).toEqual([]);
+    }
+  });
+
   it("does not flag an assigned backlog blocker that has an explicit waiting path", () => {
     const backlogBlocker = issue({
       id: blockerId,
