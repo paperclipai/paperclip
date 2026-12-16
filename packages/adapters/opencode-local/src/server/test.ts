@@ -16,6 +16,7 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
@@ -177,23 +178,38 @@ export async function testEnvironment(
     }
     if (targetIsRemote) {
       preparedRuntimeWorkspaceLocalDir = await fs.mkdtemp(path.join(os.tmpdir(), `paperclip-opencode-envtest-${runId}-`));
-      const preparedExecutionTargetRuntime = await prepareAdapterExecutionTargetRuntime({
-        runId,
-        target,
-        adapterKey: "opencode",
-        workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
-        workspaceRemoteDir: cwd,
-        installCommand: SANDBOX_INSTALL_COMMAND,
-        detectCommand: command,
-        // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
-        workspaceRestoreRetryDelaysMs: [],
-        assets: localRuntimeConfigHome
-          ? [{
-            key: "xdgConfig",
-            localDir: localRuntimeConfigHome,
-          }]
-          : [],
-      });
+      let preparedExecutionTargetRuntime: Awaited<ReturnType<typeof prepareAdapterExecutionTargetRuntime>>;
+      try {
+        preparedExecutionTargetRuntime = await prepareAdapterExecutionTargetRuntime({
+          runId,
+          target,
+          adapterKey: "opencode",
+          workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
+          workspaceRemoteDir: cwd,
+          installCommand: SANDBOX_INSTALL_COMMAND,
+          detectCommand: command,
+          // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
+          workspaceRestoreRetryDelaysMs: [],
+          assets: localRuntimeConfigHome
+            ? [{
+              key: "xdgConfig",
+              localDir: localRuntimeConfigHome,
+            }]
+            : [],
+        });
+      } catch {
+        // The environment test reports what is wrong with the environment. A
+        // failed upload (for example an SSH connection the host closes) is a
+        // finding, not a server crash. The raw transport text can name hosts
+        // and ports, so the check carries a fixed message.
+        checks.push({
+          code: "opencode_environment_unprepared",
+          level: "error",
+          message: `Could not prepare the probe workspace inside ${targetLabel ?? "the environment"}.`,
+          hint: "Check that the environment is reachable and has free disk space, then retry the test.",
+        });
+        return { adapterType: ctx.adapterType, status: summarizeStatus(checks), checks, testedAt: new Date().toISOString() };
+      }
       restoreWorkspace = async () => {
         await preparedExecutionTargetRuntime.restoreWorkspace().catch(() => {});
         if (preparedRuntimeWorkspaceLocalDir) {
@@ -214,6 +230,7 @@ export async function testEnvironment(
       });
     }
     const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env }));
+    const setupEnv = await adapterExecutionTargetSetupEnv(target, preparedRuntimeConfig.env, runtimeEnv);
 
     const cwdInvalid = checks.some((check) => check.code === "opencode_cwd_invalid");
     if (cwdInvalid) {
@@ -234,7 +251,7 @@ export async function testEnvironment(
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, runtimeTarget, runtimeCwd, setupEnv);
         checks.push({
           code: "opencode_command_resolvable",
           level: "info",
@@ -411,7 +428,7 @@ export async function testEnvironment(
           args,
           {
             cwd: runtimeCwd,
-            env: runtimeEnv,
+            env: setupEnv,
             timeoutSec: helloProbeTimeoutSec,
             graceSec: 5,
             stdin: "Respond with hello.",

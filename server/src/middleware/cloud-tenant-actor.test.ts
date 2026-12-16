@@ -281,7 +281,7 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
     expect(insertedTables.filter((table) => table === companyMemberships)).toHaveLength(3);
   });
 
-  it("coalesces concurrent identical syncs and settings reads while keeping membership reads and stale-admin purges per request", async () => {
+  it("coalesces concurrent identical syncs, settings reads, and membership reads while keeping stale-admin purges per request", async () => {
     let release!: () => void;
     let entered!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
@@ -297,7 +297,7 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
     expect(insertedTables.filter(table => table === companyMemberships)).toHaveLength(1);
     expect(deletedTables.filter(table => table === instanceUserRoles)).toHaveLength(20);
     expect(selectWheres.filter(entry => entry.table === instanceSettings)).toHaveLength(1);
-    expect(selectWheres.filter(entry => entry.table === companyMemberships && !entry.locked)).toHaveLength(20);
+    expect(selectWheres.filter(entry => entry.table === companyMemberships && !entry.locked)).toHaveLength(2);
     expect(selectWheres.filter(entry => entry.table === companyMemberships && entry.locked)).toHaveLength(1);
     expect(actors.every(actor => actor?.memberships?.[0]?.membershipRole === "owner")).toBe(true);
   });
@@ -408,11 +408,108 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
     } finally { clock.mockRestore(); }
   });
 
+  it("marks a Paperclip staff support session only when Cloud says so", async () => {
+    const { db } = createFakeDb();
+    const owner = await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
+    expect(owner!.supportSession).toBeUndefined();
+    const support = await resolveCloudTenantActor(db, fakeReq({ ...VALID_HEADERS, "x-paperclip-cloud-support-session": "1" }));
+    expect(support!.supportSession).toBe(true);
+    expect(support!.source).toBe("cloud_tenant");
+    const other = await resolveCloudTenantActor(db, fakeReq({ ...VALID_HEADERS, "x-paperclip-cloud-support-session": "true" }));
+    expect(other!.supportSession).toBeUndefined();
+    const untrusted = await resolveCloudTenantActor(db, fakeReq({
+      ...VALID_HEADERS, "x-paperclip-cloud-tenant-token": "wrong-token", "x-paperclip-cloud-support-session": "1",
+    }));
+    expect(untrusted).toBeNull();
+  });
+
   it("returns null when the server token is unset", async () => {
     delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
     const { db } = createFakeDb();
     const actor = await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
     expect(actor).toBeNull();
+  });
+
+  describe("per-workspace server credential", () => {
+    const stackHeaders = (overrides: Record<string, string | undefined> = {}) => {
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries({
+        ...VALID_HEADERS,
+        "x-paperclip-cloud-user-id": "user-stack-credential",
+        ...overrides,
+      })) {
+        if (value !== undefined) headers[key] = value;
+      }
+      return headers;
+    };
+    beforeEach(() => {
+      process.env.PAPERCLIP_CLOUD_STACK_ID = "stack-abc";
+      process.env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN = "stack-abc-credential";
+    });
+    afterEach(() => {
+      delete process.env.PAPERCLIP_CLOUD_STACK_ID;
+      delete process.env.PAPERCLIP_CLOUD_TENANT_STACK_TOKEN;
+    });
+
+    it("accepts this workspace's own credential without the shared token", async () => {
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-token": undefined,
+        "x-paperclip-cloud-tenant-stack-token": "stack-abc-credential",
+      })));
+      expect(actor?.userId).toBe("user-stack-credential");
+    });
+
+    it("accepts it once the shared token has been replaced by this workspace's value", async () => {
+      process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "stack-abc-credential";
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-token": "stack-abc-credential",
+      })));
+      expect(actor?.userId).toBe("user-stack-credential");
+    });
+
+    it("keeps accepting the shared token while Cloud still presents it", async () => {
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders()));
+      expect(actor?.userId).toBe("user-stack-credential");
+    });
+
+    it("accepts only the credential issued to this workspace", async () => {
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-token": undefined,
+        "x-paperclip-cloud-tenant-stack-token": "stack-xyz-credential",
+      })));
+      expect(actor).toBeNull();
+    });
+
+    it("pins the stack-id header to this workspace for either credential", async () => {
+      const { db, insertedTables } = createFakeDb();
+      const viaStackCredential = await resolveCloudTenantActor(db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-stack-token": "stack-abc-credential",
+        "x-paperclip-cloud-stack-id": "stack-xyz",
+      })));
+      const viaSharedToken = await resolveCloudTenantActor(db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-stack-id": "stack-xyz",
+      })));
+      expect(viaStackCredential).toBeNull();
+      expect(viaSharedToken).toBeNull();
+      expect(insertedTables).toHaveLength(0);
+    });
+
+    it("requires a configured workspace id before accepting the per-workspace credential", async () => {
+      delete process.env.PAPERCLIP_CLOUD_STACK_ID;
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-token": undefined,
+        "x-paperclip-cloud-tenant-stack-token": "stack-abc-credential",
+      })));
+      expect(actor).toBeNull();
+    });
+
+    it("never treats the shared token as a per-workspace credential", async () => {
+      const actor = await resolveCloudTenantActor(createFakeDb().db, fakeReq(stackHeaders({
+        "x-paperclip-cloud-tenant-token": undefined,
+        "x-paperclip-cloud-tenant-stack-token": "test-server-token",
+      })));
+      expect(actor).toBeNull();
+    });
   });
 
   it("resolves identically from a raw upgrade-request header map via the shim", async () => {
@@ -501,16 +598,11 @@ describe("resolveCloudTenantActor (shared-pool hardening)", () => {
       const { db, selectWheres } = createFakeDb();
       await resolveCloudTenantActor(db, fakeReq(VALID_HEADERS));
       const membershipSelects = selectWheres.filter((entry) => entry.table === companyMemberships);
-      expect(membershipSelects).toHaveLength(2);
-      // One read locks the primary membership before its upsert; the other,
-      // which runs concurrently, loads the user's active memberships for
-      // request authorization. Rows for other users and rows in any
-      // non-active status are excluded by the query itself: the filter binds
-      // exactly this user id and the "active" status — the same condition
-      // the session path applies.
+      expect(membershipSelects).toHaveLength(3);
+      expect(membershipSelects.filter((entry) => entry.locked)).toHaveLength(1);
       const authorizationReads = membershipSelects.filter((entry) => !entry.locked);
-      expect(authorizationReads).toHaveLength(1);
-      expect(authorizationReads[0]!.condition).toEqual(
+      expect(authorizationReads).toHaveLength(2);
+      expect(authorizationReads.map((entry) => entry.condition)).toContainEqual(
         and(
           eq(companyMemberships.principalType, "user"),
           eq(companyMemberships.principalId, "user-123"),

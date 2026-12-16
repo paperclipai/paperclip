@@ -181,6 +181,7 @@ describe("external-objects helpers", () => {
   it("maps provider-controlled icon keys through host-owned icons", () => {
     expect(externalObjectIconForKey("github")?.displayName ?? "").toMatch(/Github/i);
     expect(externalObjectIconForKey("git-pull-request")?.displayName ?? "").toMatch(/GitPullRequest/i);
+    expect(externalObjectIconForKey("git-merge-queue")?.displayName ?? "").toMatch(/GitPullRequestArrow/i);
     expect(externalObjectIconForKey("unknown-provider-icon")).toBeNull();
   });
 

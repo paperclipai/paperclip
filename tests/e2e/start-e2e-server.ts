@@ -88,7 +88,9 @@ function startParallelUiBuild(): { child: ChildProcess; done: Promise<void> } | 
   const child = spawn(process.execPath, UI_BUILD_ARGS, {
     cwd: REPO_ROOT,
     stdio: "inherit",
-    env: process.env,
+    // The server and tests run with NODE_ENV=test, which would bundle React's
+    // development build. Build what the prebuilt CI copy and releases contain.
+    env: { ...process.env, NODE_ENV: "production" },
   });
   const done = new Promise<void>((resolve, reject) => {
     child.once("error", reject);

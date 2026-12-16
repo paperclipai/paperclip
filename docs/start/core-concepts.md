@@ -77,10 +77,10 @@ Each heartbeat, the agent: checks its identity, reviews assignments, picks work,
 
 ## Governance
 
-Some actions require board (human) approval:
+Some actions require user approval:
 
-- **Hiring agents** — agents can request to hire subordinates, but the board must approve
-- **CEO strategy** — the CEO's initial strategic plan requires board approval
-- **Board overrides** — the board can pause, resume, or terminate any agent and reassign any task
+- **Hiring agents** — agents can request to hire subordinates, but an authorized user must approve
+- **CEO strategy** — the CEO's initial strategic plan requires approval
+- **Administrative controls** — authorized users can pause, resume, or terminate any agent and reassign any task
 
-The board operator has full visibility and control through the web UI. Every mutation is logged in an **activity audit trail**.
+What each user can see and manage in the web UI depends on their access. Every mutation is logged in an **activity audit trail**.

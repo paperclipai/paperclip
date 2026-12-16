@@ -9,6 +9,7 @@ import {
   ensurePathInEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -78,6 +79,13 @@ const CODEX_AUTH_REQUIRED_RE =
   /(?:not\s+logged\s+in|login\s+required|authentication\s+required|unauthorized|invalid(?:\s+or\s+missing)?\s+api(?:[_\s-]?key)?|openai[_\s-]?api[_\s-]?key|api[_\s-]?key.*required|please\s+run\s+`?codex\s+login`?)/i;
 
 const PROBE_CLEANUP_WARNING = "[paperclip] Codex probe cleanup incomplete";
+
+/**
+ * The probe runtime could not be staged in the remote environment (for
+ * example, the SSH host closed the connection during the upload). This is an
+ * environment finding for the Test result, not a server failure.
+ */
+class CodexProbeRuntimeUnavailableError extends Error {}
 
 async function prepareCodexHelloProbe(input: {
   runId: string;
@@ -193,38 +201,43 @@ async function prepareCodexHelloProbe(input: {
     preparedRuntimeWorkspaceLocalDir = await fs.mkdtemp(
       path.join(os.tmpdir(), `paperclip-codex-envtest-${input.runId}-`),
     );
-    preparedRuntime = await prepareAdapterExecutionTargetRuntime({
-      privateRuntime: Boolean(input.managedAiConnection),
-      runId: input.runId,
-      target: input.target,
-      adapterKey: "codex",
-      workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
-      // Pass `input.cwd` as the base (not a pre-built per-run subdir).
-      // `prepareRemoteManagedRuntime` itself appends
-      // `.paperclip-runtime/runs/<runId>/workspace` to whatever it gets, so
-      // pre-building a per-run path here would double-nest the run ID.
-      workspaceRemoteDir: input.cwd,
-      installCommand: SANDBOX_INSTALL_COMMAND,
-      detectCommand: input.command,
-      // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
-      workspaceRestoreRetryDelaysMs: [],
-      assets: [
-        {
-          key: "home",
-          localDir: probeHomeLocalDir,
-          followSymlinks: true,
-          restore: input.managedAiConnection
-            ? async ({ assetDir, readFile }) => {
-              await copyBackCodexAuth({
-                readSandboxAuth: () => readFile(path.posix.join(assetDir, "auth.json")),
-                hostAuthPath: path.join(effectiveHome, "auth.json"),
-                log: async () => {},
-              });
-            }
-            : undefined,
-        },
-      ],
-    });
+    try {
+      preparedRuntime = await prepareAdapterExecutionTargetRuntime({
+        privateRuntime: Boolean(input.managedAiConnection),
+        runId: input.runId,
+        target: input.target,
+        adapterKey: "codex",
+        workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
+        // Pass `input.cwd` as the base (not a pre-built per-run subdir).
+        // `prepareRemoteManagedRuntime` itself appends
+        // `.paperclip-runtime/runs/<runId>/workspace` to whatever it gets, so
+        // pre-building a per-run path here would double-nest the run ID.
+        workspaceRemoteDir: input.cwd,
+        installCommand: SANDBOX_INSTALL_COMMAND,
+        detectCommand: input.command,
+        // The probe workspace is a throwaway temp dir; never wait on copy-back retries.
+        workspaceRestoreRetryDelaysMs: [],
+        assets: [
+          {
+            key: "home",
+            localDir: probeHomeLocalDir,
+            followSymlinks: true,
+            restore: input.managedAiConnection
+              ? async ({ assetDir, readFile }) => {
+                await copyBackCodexAuth({
+                  readSandboxAuth: () => readFile(path.posix.join(assetDir, "auth.json")),
+                  hostAuthPath: path.join(effectiveHome, "auth.json"),
+                  log: async () => {},
+                });
+              }
+              : undefined,
+          },
+        ],
+      });
+    } catch (error) {
+      await cleanup();
+      throw new CodexProbeRuntimeUnavailableError("Codex probe runtime could not be staged", { cause: error });
+    }
 
     return {
       command: input.command,
@@ -343,6 +356,7 @@ export async function testEnvironment(
     if (typeof value === "string") env[key] = value;
   }
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
@@ -353,7 +367,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "codex_command_resolvable",
       level: "info",
@@ -490,18 +504,36 @@ export async function testEnvironment(
         : isNonEmpty(hostOpenAiKey)
           ? hostOpenAiKey
           : null;
-      const preparedProbe = await prepareCodexHelloProbe({
-        managedAiConnection: Boolean(config.managedAiConnection),
-        runId,
-        companyId: ctx.companyId,
-        target,
-        targetIsRemote,
-        cwd,
-        command,
-        args,
-        env,
-        probeApiKey,
-      });
+      let preparedProbe: Awaited<ReturnType<typeof prepareCodexHelloProbe>>;
+      try {
+        preparedProbe = await prepareCodexHelloProbe({
+          managedAiConnection: Boolean(config.managedAiConnection),
+          runId,
+          companyId: ctx.companyId,
+          target,
+          targetIsRemote,
+          cwd,
+          command,
+          args,
+          env,
+          probeApiKey,
+        });
+      } catch (error) {
+        if (!(error instanceof CodexProbeRuntimeUnavailableError)) throw error;
+        // The raw transport text can name hosts and ports; keep a fixed message.
+        checks.push({
+          code: "codex_environment_unprepared",
+          level: "error",
+          message: "Could not prepare the Codex probe inside the environment.",
+          hint: "Check that the environment is reachable and has free disk space, then retry the test.",
+        });
+        return {
+          adapterType: ctx.adapterType,
+          status: summarizeStatus(checks),
+          checks,
+          testedAt: new Date().toISOString(),
+        };
+      }
       try {
         const probe = await runAdapterExecutionTargetProcess(
           runId,

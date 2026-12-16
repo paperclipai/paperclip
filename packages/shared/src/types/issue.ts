@@ -134,6 +134,8 @@ export interface IssueLabel {
   id: string;
   companyId: string;
   name: string;
+  labelKey?: string | null;
+  labelValue?: string | null;
   color: string;
   createdAt: Date;
   updatedAt: Date;
@@ -1464,7 +1466,7 @@ export interface PaperclipQuestionSetQuestion {
   initialText?: string;
   options?: PaperclipQuestionSetOption[];
   customAnswer?: {
-    enabled: true;
+    enabled: boolean;
     label?: string;
     placeholder?: string;
   };

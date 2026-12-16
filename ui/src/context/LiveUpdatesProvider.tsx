@@ -1,7 +1,9 @@
 import { LiveTranscriptInterests, DISCONNECTED_TRANSCRIPT_STREAM } from "../lib/live-transcript-interests";
+import { withLocalOperatorSocketToken } from "../lib/local-operator";
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
@@ -70,7 +72,6 @@ import type {
 import type { RunForIssue } from "../api/activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import type { CompanyUserDirectoryResponse } from "../api/access";
-import type { CaseDetail, IssueCaseLink } from "../api/cases";
 import { issuesApi } from "../api/issues";
 import { authApi } from "../api/auth";
 import type { CompanyListResult } from "../api/companies-query";
@@ -200,12 +201,89 @@ export function useTaskRunLiveUpdates(scope: {
       }
     }
   }, [queryClient, scope.issueQueryRef]);
+  const wasConnectedRef = useRef(connected);
+  const prevScopeCompanyIdRef = useRef(scope.companyId);
+  const hadConnectedForCompanyRef = useRef<string | null>(
+    connected && scope.companyId ? scope.companyId : null,
+  );
   useEffect(() => {
     const owner = { active: true };
     refreshOwner.current = owner;
-    if (connected && scope.issueId && scope.assigneeAgentId) refreshRuns();
+    const sameCompanyScope = prevScopeCompanyIdRef.current === scope.companyId;
+    const transitionedToConnected =
+      sameCompanyScope && Boolean(scope.companyId) && !wasConnectedRef.current && connected;
+    const reconnectedAfterDisconnect =
+      transitionedToConnected && hadConnectedForCompanyRef.current === scope.companyId;
+    prevScopeCompanyIdRef.current = scope.companyId;
+    wasConnectedRef.current = connected;
+    if (!scope.companyId) {
+      hadConnectedForCompanyRef.current = null;
+    } else if (connected) {
+      hadConnectedForCompanyRef.current = scope.companyId;
+    }
+    if (connected && scope.issueId && scope.assigneeAgentId) {
+      const hasCompanyLiveRunMismatch = (issueDataUpdatedAt: number) => {
+        if (!scope.companyId) return false;
+        const companyRunsKey = queryKeys.liveRuns(scope.companyId);
+        const companyRunsState = queryClient.getQueryState(companyRunsKey);
+        if (!companyRunsState || companyRunsState.dataUpdatedAt <= issueDataUpdatedAt) {
+          return false;
+        }
+        const companyRuns = companyRunsState.data as LiveRunForIssue[] | undefined;
+        if (!Array.isArray(companyRuns)) return false;
+        const expectedIds = new Set(
+          companyRuns
+            .filter((run) => run.issueId === scope.issueId || run.issueId === scope.issueQueryRef)
+            .map((run) => run.id),
+        );
+        const cachedIssueRuns = queryClient.getQueryData<LiveRunForIssue[]>(
+          queryKeys.issues.liveRuns(scope.issueQueryRef),
+        );
+        if (!Array.isArray(cachedIssueRuns)) return expectedIds.size > 0;
+        const cachedIds = new Set(cachedIssueRuns.map((run) => run.id));
+        if (cachedIds.size !== expectedIds.size) return true;
+        for (const id of expectedIds) {
+          if (!cachedIds.has(id)) return true;
+        }
+        return false;
+      };
+      const hasFreshRunData = (queryKey: readonly unknown[]) => {
+        const state = queryClient.getQueryState(queryKey);
+        if (!state || state.data === undefined || state.isInvalidated) return false;
+        if (isRestoredSavedRead(queryClient, queryKey)) return false;
+        if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
+        return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
+      };
+      if (reconnectedAfterDisconnect) {
+        refreshRuns();
+      } else if (transitionedToConnected) {
+        for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
+          const query = queryClient.getQueryCache().find({ queryKey });
+          if (!query) continue;
+          if (query.state.fetchStatus === "fetching") {
+            void (query.promise ?? queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }))
+              .catch(() => undefined)
+              .then(() => {
+                if (owner.active) return queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+              });
+          } else if (!hasFreshRunData(queryKey) && query.getObserversCount() > 0) {
+            void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+          }
+        }
+      } else {
+        // When navigating within an already-connected SPA session, live events
+        // are already streaming. Avoid queuing a redundant second HTTP refetch
+        // while a read is already in flight or freshly bootstrapped, while still
+        // catching up older caches in case a run started while this task was not visible.
+        for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
+          const query = queryClient.getQueryCache().find({ queryKey });
+          if (!query || query.state.fetchStatus === "fetching" || hasFreshRunData(queryKey)) continue;
+          void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+        }
+      }
+    }
     return () => { owner.active = false; };
-  }, [connected, refreshRuns, scope.companyId, scope.issueId, scope.assigneeAgentId]);
+  }, [connected, queryClient, refreshRuns, scope.companyId, scope.issueId, scope.issueQueryRef, scope.assigneeAgentId]);
   useCompanyLiveEvent((event) => {
     if (event.companyId !== scope.companyId || !scope.issueId ||
       (event.type !== "heartbeat.run.queued" && event.type !== "heartbeat.run.status")) return;
@@ -297,7 +375,7 @@ function resolveActorLabel(
   if (actorType === "system") return "System";
   if (actorType === "user" && actorId) {
     return resolveUserName(queryClient, companyId, actorId) ??
-      (actorId === "board" || actorId === "local-board" ? "Board" : `User ${shortId(actorId)}`);
+      (actorId === "board" || actorId === "local-board" ? "User" : `User ${shortId(actorId)}`);
   }
   return actorType === "plugin" ? "Plugin" : "Unknown actor";
 }
@@ -331,9 +409,9 @@ function resolveIssueQueryRefs(
   details: Record<string, unknown> | null,
 ): string[] {
   const refs = new Set<string>([issueId]);
-  const detailIssue = queryClient.getQueryData<Issue>(
-    queryKeys.issues.detail(issueId),
-  );
+  const detailIssue =
+    queryClient.getQueryData<Issue>(queryKeys.issues.detail(issueId)) ??
+    queryClient.getQueryData<Issue>([...queryKeys.issues.detail(issueId), "core"]);
   const listIssues = queryClient.getQueryData<Issue[]>(queryKeys.issues.list(companyId))
     ?? queryClient.getQueryData<Issue[]>(queryKeys.issues.listIndex(companyId));
   const detailsIdentifier =
@@ -375,6 +453,36 @@ function resolveIssueQueryRefs(
   });
   if (listIssue?.id) refs.add(listIssue.id);
   if (listIssue?.identifier) refs.add(listIssue.identifier);
+
+  if (refs.size < 2 && typeof queryClient.getQueriesData === "function") {
+    for (const [, chats] of queryClient.getQueriesData<Issue[]>({
+      queryKey: ["agent-chats", companyId],
+    })) {
+      const matched = Array.isArray(chats)
+        ? chats.find(
+            (chat) =>
+              chat.id === issueId ||
+              (chat.identifier && chat.identifier === issueId) ||
+              (detailsIdentifier && chat.identifier === detailsIdentifier),
+          )
+        : undefined;
+      if (matched?.id) refs.add(matched.id);
+      if (matched?.identifier) refs.add(matched.identifier);
+    }
+    for (const [, chat] of queryClient.getQueriesData<Issue | null>({
+      queryKey: ["agent-chat", companyId],
+    })) {
+      if (
+        chat &&
+        (chat.id === issueId ||
+          (chat.identifier && chat.identifier === issueId) ||
+          (detailsIdentifier && chat.identifier === detailsIdentifier))
+      ) {
+        if (chat.id) refs.add(chat.id);
+        if (chat.identifier) refs.add(chat.identifier);
+      }
+    }
+  }
 
   return Array.from(refs);
 }
@@ -474,7 +582,10 @@ function resolveVisibleIssueRouteContext(
     if (!conversation) return null;
     issueRef = conversation.id;
   }
-  const issue = queryClient.getQueryData<Issue>(queryKeys.issues.detail(issueRef)) ?? null;
+  const issue =
+    queryClient.getQueryData<Issue>(queryKeys.issues.detail(issueRef)) ??
+    queryClient.getQueryData<Issue>([...queryKeys.issues.detail(issueRef), "core"]) ??
+    null;
   const issueRefs = new Set<string>([issueRef]);
   if (issue?.id) issueRefs.add(issue.id);
   if (issue?.identifier) issueRefs.add(issue.identifier);
@@ -629,6 +740,8 @@ function shouldSuppressRunStatusToastForVisibleIssue(
 }
 
 function runEventMatchesVisibleIssue(context: VisibleIssueRouteContext, payload: Record<string, unknown>): boolean {
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  if (issueId) return context.issueRefs.has(issueId);
   const runId = readString(payload.runId);
   const agentId = readString(payload.agentId);
   return (runId !== null && context.runIds.has(runId)) ||
@@ -694,6 +807,103 @@ function invalidateVisibleIssueRunQueries(
     }
   }
   return true;
+}
+
+function invalidateCachedQueriesOnly(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+) {
+  const existing = queryClient.getQueryCache?.()?.findAll?.({ queryKey }) ?? [];
+  for (const query of existing) {
+    query.invalidate?.();
+  }
+}
+
+function markNonVisibleIssueRunQueriesStale(
+  queryClient: QueryClient,
+  companyId: string,
+  payload: Record<string, unknown>,
+  excludedRefs?: ReadonlySet<string>,
+) {
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  const runId = readString(payload.runId);
+  const agentId = readString(payload.agentId);
+  const status = readString(payload.status);
+  const refs = new Set<string>();
+
+  if (issueId) {
+    for (const ref of resolveIssueQueryRefs(
+      queryClient,
+      companyId,
+      issueId,
+      readRecord(payload.details),
+    )) {
+      if (!excludedRefs?.has(ref)) refs.add(ref);
+    }
+  } else if (typeof queryClient.getQueriesData === "function") {
+    for (const [key, cached] of queryClient.getQueriesData<Issue>({
+      queryKey: ["issues", "detail"],
+    })) {
+      if (!cached) continue;
+      const matchesRun = Boolean(runId && cached.executionRunId === runId);
+      const matchesAgent = Boolean(
+        agentId &&
+          (cached.assigneeAgentId === agentId ||
+            cached.conversationAgentId === agentId),
+      );
+      if (matchesRun || matchesAgent) {
+        if (cached.id && !excludedRefs?.has(cached.id)) refs.add(cached.id);
+        if (cached.identifier && !excludedRefs?.has(cached.identifier)) refs.add(cached.identifier);
+        const keyRef = readString(key[2]);
+        if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+      }
+    }
+    if (agentId) {
+      for (const [, chats] of queryClient.getQueriesData<Issue[]>({
+        queryKey: ["agent-chats", companyId],
+      })) {
+        if (!Array.isArray(chats)) continue;
+        for (const chat of chats) {
+          if (chat.conversationAgentId === agentId) {
+            if (chat.id && !excludedRefs?.has(chat.id)) refs.add(chat.id);
+            if (chat.identifier && !excludedRefs?.has(chat.identifier)) refs.add(chat.identifier);
+          }
+        }
+      }
+    }
+    if (runId) {
+      for (const [key, liveRuns] of queryClient.getQueriesData<LiveRunForIssue[]>({
+        queryKey: ["issues", "live-runs"],
+      })) {
+        if (Array.isArray(liveRuns) && liveRuns.some((run) => run.id === runId)) {
+          const keyRef = readString(key[2]);
+          if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+        }
+      }
+      for (const [key, activeRun] of queryClient.getQueriesData<ActiveRunForIssue | null>({
+        queryKey: ["issues", "active-run"],
+      })) {
+        if (activeRun?.id === runId) {
+          const keyRef = readString(key[2]);
+          if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+        }
+      }
+    }
+  }
+
+  for (const issueRef of refs) {
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.detail(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.runs(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
+    if (status && TERMINAL_RUN_STATUSES.has(status)) {
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
+    }
+  }
 }
 
 interface RunLiveStatusPatch {
@@ -1040,9 +1250,11 @@ const ISSUE_TOAST_ACTIONS = new Set([
  * and again. The pool is kept fresh this way instead:
  *
  * - A created, deleted, hidden, unhidden or renamed task changes what the
- *   picker can offer, so the pool refetches at once. Authenticated sockets
- *   send no `details`; the server sends the closed `taskIdentityChanged`
- *   boolean instead, and full-detail events are classified the same way.
+ *   picker can offer, so the pool schedules a throttled refresh within
+ *   `MENTION_POOL_REFRESH_WINDOW_MS` instead of refetching per event.
+ *   Authenticated sockets send no `details`; the server sends the closed
+ *   `taskIdentityChanged` boolean instead, and full-detail events are
+ *   classified the same way.
  * - Any other event on a task already in the pool moves it to the front in
  *   place. No request is needed: its title and identifier have not changed.
  * - Any other event on a task outside the pool may lift it into the top 100.
@@ -1066,18 +1278,15 @@ function activityChangesTaskIdentity(
   return issueActivityChangesTaskIdentity(action, details);
 }
 
-function refreshMentionPoolForActivity(
+function refreshSingleMentionPoolKey(
   queryClient: QueryClient,
   companyId: string,
+  queryKey: readonly unknown[],
+  refreshKey: string,
   entityId: string | null,
   identityChanged: boolean,
 ) {
-  const queryKey = queryKeys.issues.mentionPool(companyId);
-  if (identityChanged) {
-    queryClient.invalidateQueries({ queryKey });
-    return;
-  }
-  const pool = queryClient.getQueryData<Issue[]>(queryKey);
+  const pool = queryClient.getQueryData<Array<Pick<Issue, "id" | "identifier">>>(queryKey);
   if (!pool) return;
   const cache = queryClient.getQueryCache();
   const query = cache.find({ queryKey, exact: true });
@@ -1085,19 +1294,19 @@ function refreshMentionPoolForActivity(
   // A pending invalidation (for example a rename while the picker was closed)
   // must survive: writing data would clear it and make the old list look fresh.
   if (query.state.isInvalidated) return;
-  const index = entityId
+  const index = !identityChanged && entityId
     ? pool.findIndex((issue) => issue.id === entityId || issue.identifier === entityId)
     : -1;
   if (query.getObserversCount() === 0) {
-    // Nobody shows the picker. A task outside the pool may now belong in it, so
-    // refetch on the next mount; a reorder alone can wait for that mount too.
-    if (index < 0) queryClient.invalidateQueries({ queryKey, refetchType: "none" });
+    // Nobody shows the picker. A task outside the pool or with an identity change
+    // refetches on the next mount; a reorder alone can wait for that mount too.
+    if (identityChanged || index < 0) queryClient.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
     return;
   }
   if (index >= 0) {
     if (index > 0) {
       // Keep the freshness clock: a reorder is not a fetch.
-      queryClient.setQueryData<Issue[]>(
+      queryClient.setQueryData(
         queryKey,
         [pool[index], ...pool.slice(0, index), ...pool.slice(index + 1)],
         { updatedAt: query.state.dataUpdatedAt },
@@ -1110,8 +1319,8 @@ function refreshMentionPoolForActivity(
     refresh = new Map();
     mentionPoolRefreshes.set(cache, refresh);
   }
-  const state = refresh.get(companyId) ?? { lastRequestedAt: 0, timer: null };
-  refresh.set(companyId, state);
+  const state = refresh.get(refreshKey) ?? { lastRequestedAt: 0, timer: null };
+  refresh.set(refreshKey, state);
   if (state.timer !== null) return;
   // Count both the last completed fetch and the last one requested here, so a
   // burst that arrives before the refetch finishes cannot start another.
@@ -1120,8 +1329,19 @@ function refreshMentionPoolForActivity(
   state.timer = setTimeout(() => {
     state.timer = null;
     state.lastRequestedAt = Date.now();
-    queryClient.invalidateQueries({ queryKey });
+    queryClient.invalidateQueries({ queryKey, exact: true });
   }, wait);
+}
+
+function refreshMentionPoolForActivity(
+  queryClient: QueryClient,
+  companyId: string,
+  entityId: string | null,
+  identityChanged: boolean,
+) {
+  const baseKey = queryKeys.issues.mentionPool(companyId);
+  refreshSingleMentionPoolKey(queryClient, companyId, baseKey, companyId, entityId, identityChanged);
+  refreshSingleMentionPoolKey(queryClient, companyId, [...baseKey, "index"], `${companyId}:index`, entityId, identityChanged);
 }
 
 const TASK_INDEX_REFRESH_WINDOW_MS = 30_000;
@@ -1167,11 +1387,6 @@ const ISSUE_DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_restored",
   "issue.document_deleted",
 ]);
-const ISSUE_CASE_WORK_ACTIVITY_ACTIONS = new Set([
-  "issue.updated",
-  "issue.checked_out",
-  "issue.released",
-]);
 const ISSUE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "issue.document_annotation_thread_created",
   "issue.document_annotation_comment_added",
@@ -1189,15 +1404,6 @@ const ROUTINE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
   "routine.document_annotation_thread_resolved",
   "routine.document_annotation_thread_reopened",
   "routine.document_annotation_remapped",
-]);
-const CASE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS = new Set([
-  "case.document_annotation_thread_created",
-  "case.document_annotation_comment_added",
-  "case.document_annotation_comment_reaction_added",
-  "case.document_annotation_comment_reaction_removed",
-  "case.document_annotation_thread_resolved",
-  "case.document_annotation_thread_reopened",
-  "case.document_annotation_remapped",
 ]);
 const AGENT_TOAST_STATUSES = new Set(["error"]);
 const RUN_TOAST_STATUSES = new Set(["failed", "timed_out", "cancelled"]);
@@ -1390,12 +1596,24 @@ function buildRunStatusToast(
 
   const error = readString(payload.error);
   const errorCode = readString(payload.errorCode);
+  if (
+    payload.autoRetryScheduled === true &&
+    (status === "failed" || status === "timed_out")
+  ) {
+    return null;
+  }
   // Interrupt is an intentional conversation control. Its caller gives
   // feedback; the terminal event must not announce a cancelled/failed run.
   if (errorCode === "operator_interrupted") return null;
   if (status === "cancelled" && errorCode === "provider_limit_wait") return null;
-  // Workspace contention is ordinary scheduling, not a failed user action.
-  if (errorCode === "workspace_busy" || errorCode === "agent_directory_busy") return null;
+  if (
+    errorCode === "workspace_busy" ||
+    errorCode === "agent_directory_busy" ||
+    errorCode === "workspace_runtime_updating" ||
+    errorCode === "runner_revision_mismatch"
+  ) {
+    return null;
+  }
   const contextSource = readString(payload.contextSource);
   const triggerDetail = readString(payload.triggerDetail);
   const name = nameOf(agentId) ?? "Agent";
@@ -1725,13 +1943,60 @@ function invalidateActivityQueries(
   }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
+    const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
+    const chatListKey = queryKeys.agentChats.list(companyId, readerId);
+    const matchedChat =
+      entityId && readerId && readerId === currentActor.userId
+        ? (queryClient.getQueryData<Issue[]>(chatListKey)?.find((chat) => chat.id === entityId) ??
+          queryClient
+            .getQueriesData<Issue | null>({ queryKey: ["agent-chat", companyId, readerId] })
+            .map(([, chat]) => chat)
+            .find((chat): chat is Issue => Boolean(chat && chat.id === entityId)) ??
+          null)
+        : null;
+    if (action === "issue.read_marked" && matchedChat && readerId) {
+      const rawLastReadAt = readString(details?.lastReadAt);
+      const confirmedMs = rawLastReadAt ? Date.parse(rawLastReadAt) : Number.NaN;
+      const latestExternalMs = matchedChat.lastExternalCommentAt
+        ? new Date(matchedChat.lastExternalCommentAt).getTime()
+        : Number.NaN;
+      const alreadyMarkedLocally =
+        matchedChat.isUnreadForMe === false && (matchedChat.unreadMessageCount ?? 0) === 0;
+      const receiptCoversLatest =
+        Number.isFinite(confirmedMs) &&
+        (!Number.isFinite(latestExternalMs) || latestExternalMs <= confirmedMs);
+      if (receiptCoversLatest || (!Number.isFinite(confirmedMs) && alreadyMarkedLocally)) {
+        if (Number.isFinite(confirmedMs)) {
+          const patchChat = (chat: Issue): Issue => {
+            const existingTouchMs = chat.myLastTouchAt ? new Date(chat.myLastTouchAt).getTime() : -Infinity;
+            const nextTouchAt = new Date(
+              Number.isFinite(existingTouchMs) && existingTouchMs > confirmedMs ? existingTouchMs : confirmedMs,
+            );
+            return { ...chat, isUnreadForMe: false, unreadMessageCount: 0, myLastTouchAt: nextTouchAt };
+          };
+          queryClient.setQueryData<Issue[]>(chatListKey, (previous) =>
+            previous?.map((chat) => (chat.id === entityId ? patchChat(chat) : chat)),
+          );
+          queryClient.setQueriesData<Issue | null>(
+            { queryKey: ["agent-chat", companyId, readerId] },
+            (previous) => (previous && previous.id === entityId ? patchChat(previous) : previous),
+          );
+        }
+        for (const queryKey of [
+          queryKeys.issues.listMineByMe(companyId),
+          queryKeys.issues.listTouchedByMe(companyId),
+          queryKeys.issues.listUnreadTouchedByMe(companyId),
+          queryKeys.sidebarBadges(companyId),
+        ]) queryClient.invalidateQueries({ queryKey });
+        return;
+      }
+    }
     // Audit views show read receipts, while unread state belongs to one person.
     if (entityId) {
       for (const ref of resolveIssueActivityQueryRefs(queryClient, companyId, entityId, details, options)) {
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
       }
     }
-    const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
     if (readerId && readerId === currentActor.userId) {
       refreshRecentTaskSummaries(queryClient, companyId, entityId, subtaskParents);
       for (const queryKey of [
@@ -1785,7 +2050,7 @@ function invalidateActivityQueries(
         cancelAttention: !options?.calmAttention,
       });
     }
-    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
     const chatTaskPanelsUnchanged = payload.chatTaskPanelsUnchanged === true && entityType === "issue" &&
@@ -1922,28 +2187,6 @@ function invalidateActivityQueries(
       if (action && ISSUE_RELATION_SUMMARY_ACTIVITY_ACTIONS.has(action)) {
         invalidateIssueDetailsEmbeddingRelation(queryClient, [entityId, ...issueRefs]);
       }
-      const taskDocumentsChanged = !!action && ISSUE_DOCUMENT_ACTIVITY_ACTIONS.has(action);
-      const caseWorkChanged = !!action && ISSUE_CASE_WORK_ACTIVITY_ACTIONS.has(action);
-      if (caseWorkChanged) {
-        // A changed task can bring a case into a filtered list that did not
-        // contain it, even when no case detail has been loaded yet.
-        queryClient.invalidateQueries({ queryKey: queryKeys.cases.list(companyId) });
-      }
-      if (taskDocumentsChanged || caseWorkChanged) {
-        const changedTaskRefs = new Set(issueRefs);
-        // Both detail aliases embed primary-task state. Linked tasks affect the
-        // document rollup, including creation of their first document.
-        queryClient.invalidateQueries({
-          queryKey: ["cases", "detail"],
-          predicate: (query) => {
-            const cached = query.state.data as CaseDetail | undefined;
-            return cached?.companyId === companyId && (
-              changedTaskRefs.has(cached.workIssueId ?? "") ||
-              (taskDocumentsChanged && cached.issueLinks?.some((link) => changedTaskRefs.has(link.issueId)) === true)
-            );
-          },
-        });
-      }
       const visibleConversation = !!options?.pathname && action === "issue.updated"
         && (() => {
           const context = resolveVisibleIssueRouteContext(queryClient, options.pathname!, { isForegrounded: options.isForegrounded });
@@ -1962,6 +2205,9 @@ function invalidateActivityQueries(
           const commentId = readString(details?.commentId) ?? readString(payload.commentInputId)
             ?? readString(readRecord(payload.notificationDetails)?.commentId);
           void invalidateCommentInputFacts(queryClient, ref, commentId);
+        }
+        if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
@@ -2193,74 +2439,6 @@ function invalidateActivityQueries(
     return;
   }
 
-  if (entityType === "case") {
-    queryClient.invalidateQueries({
-      queryKey: queryKeys.cases.list(companyId),
-    });
-    if (entityId) {
-      const caseRefs = new Set([entityId]);
-      const issueRefs = new Set<string>();
-      const handoffIssueId = action?.startsWith("case.handoff_")
-        ? readString(payload.issueId) ?? readString(details?.issueId)
-        : null;
-      if (handoffIssueId) issueRefs.add(handoffIssueId);
-      // Detail routes normally use the identifier, while activity carries the UUID.
-      for (const [key, cached] of queryClient.getQueriesData<{ id: string; identifier?: string; workIssueId?: string | null }>({
-        queryKey: ["cases", "detail"],
-      })) {
-        if (cached?.id !== entityId) continue;
-        queryClient.invalidateQueries({ queryKey: key });
-        if (cached.identifier) caseRefs.add(cached.identifier);
-        if (cached.workIssueId) issueRefs.add(cached.workIssueId);
-      }
-      // A task's cases panel can be mounted without ever loading case detail.
-      for (const [key, links] of queryClient.getQueriesData<IssueCaseLink[]>({
-        queryKey: ["cases", "for-issue"],
-      })) {
-        const link = links?.find((candidate) => candidate.case.id === entityId);
-        if (!link) continue;
-        queryClient.invalidateQueries({ queryKey: key });
-        caseRefs.add(link.case.identifier);
-      }
-      const documentChanged = action !== null && [
-        "case.document_revised", "case.document_created", "case.document_updated",
-        "case.document_restored", "case.document_deleted",
-      ].includes(action);
-      const documentKey = readString(details?.key) ?? readString(details?.documentKey);
-      for (const ref of caseRefs) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.cases.detail(ref) });
-        queryClient.invalidateQueries({ queryKey: queryKeys.cases.events(ref) });
-        queryClient.invalidateQueries({ queryKey: queryKeys.cases.handoffs(ref) });
-        if (documentChanged) {
-          queryClient.invalidateQueries({ queryKey: queryKeys.cases.documents(ref) });
-          queryClient.invalidateQueries({
-            queryKey: documentKey ? ["cases", "document", ref, documentKey] : ["cases", "document", ref],
-          });
-          queryClient.invalidateQueries({
-            queryKey: documentKey ? queryKeys.cases.revisions(ref, documentKey) : ["cases", "revisions", ref],
-          });
-        }
-      }
-      for (const ref of issueRefs) {
-        queryClient.invalidateQueries({ queryKey: queryKeys.cases.forIssue(ref) });
-      }
-      if (action && CASE_DOCUMENT_ANNOTATION_ACTIVITY_ACTIONS.has(action)) {
-        const documentKey =
-          readString(details?.key) ?? readString(details?.documentKey);
-        const caseInvalidationOptions = ownActorActivity
-          ? { refetchType: "inactive" as const }
-          : undefined;
-        queryClient.invalidateQueries({
-          queryKey: documentKey
-            ? ["cases", "document-annotations", entityId, documentKey]
-            : ["cases", "document-annotations", entityId],
-          ...caseInvalidationOptions,
-        });
-      }
-    }
-    return;
-  }
-
   if (entityType === "summary_slot") {
     // The Summarizer's authoritative PUT logs `summary_slot.write`; refresh the
     // affected slot + its revisions so the finished summary lands instantly
@@ -2423,11 +2601,21 @@ function handleLiveEvent(
         });
       }
     }
-    invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    const visibleRefs = visibleHandled
+      ? resolveVisibleIssueRouteContext(queryClient, pathname)?.issueRefs
+      : undefined;
+    markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
       if (!unchangedActiveStatus && ["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.attention(expectedCompanyId) }, { cancelRefetch: false });
+        void queryClient.invalidateQueries(
+          {
+            queryKey: queryKeys.attention(expectedCompanyId),
+            predicate: (query) => query.queryKey[2] !== "history",
+          },
+          { cancelRefetch: false },
+        );
       }
       if (TERMINAL_OR_RETRY_RUN_STATUSES.has(runStatus)) {
         const issueId = readString(payload.issueId);
@@ -2443,7 +2631,13 @@ function handleLiveEvent(
 
   if (event.type === "heartbeat.run.progress") {
     invalidateHeartbeatProgressQueries(queryClient, expectedCompanyId, payload);
-    if (!liveStatusPatched) invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    if (!liveStatusPatched) {
+      const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+      const visibleRefs = visibleHandled
+        ? resolveVisibleIssueRouteContext(queryClient, pathname)?.issueRefs
+        : undefined;
+      markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
+    }
     return;
   }
 
@@ -2601,6 +2795,7 @@ export const __liveUpdatesTestUtils = {
   closeSocketQuietly,
   dispatchLiveEventToSubscribers,
   handleLiveEvent,
+  CompanyLiveConnectionContext,
   LiveEventSubscriptionContext,
   applyRunLiveStatusPatchToCaches,
   hydrateVisibleIssueComment,
@@ -2608,6 +2803,7 @@ export const __liveUpdatesTestUtils = {
   invalidateHeartbeatQueries,
   invalidateHeartbeatProgressQueries,
   invalidateVisibleIssueRunQueries,
+  markNonVisibleIssueRunQueriesStale,
   readRunLiveStatusPatchFromPayload,
   resolveLiveCompanyId,
   canUseLiveSession,
@@ -2786,9 +2982,9 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
 
     const connect = () => {
       if (closed) return;
-      const url = buildSameOriginWebSocketUrl(
+      const url = withLocalOperatorSocketToken(buildSameOriginWebSocketUrl(
         `/api/companies/${encodeURIComponent(liveCompanyId)}/events/ws`,
-      );
+      ));
       const nextSocket = tryCreateWebSocket(url);
       if (!nextSocket) {
         startPolling();
