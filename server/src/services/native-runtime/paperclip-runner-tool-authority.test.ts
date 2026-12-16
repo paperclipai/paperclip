@@ -3579,6 +3579,18 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(await authority.recover(pendingCall)).toBeNull();
       await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
       expect(await authority.recover(pendingCall)).toBeNull();
+      await expect(authority.execute(pendingCall)).rejects.toThrow("did not finish");
+      // Retrying completed write receipts after standard -> planning/ask still replays saved results
+      // (both by idempotencyKey and by callId without an idempotencyKey) instead of failing readonly checks.
+      expect(await authority.execute({ ...secretCall, callId: "script-secret-envelope-planning-retry" })).toEqual(
+        secretResult,
+      );
+      expect(await authority.execute(legacyCall)).toEqual({
+        result: { legacy: true },
+        logs: [],
+        logsTruncated: false,
+        stats: { toolCalls: 0, durationMs: 1 },
+      });
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
       await expect(authority.execute(pendingCall)).rejects.toThrow("did not finish");
 

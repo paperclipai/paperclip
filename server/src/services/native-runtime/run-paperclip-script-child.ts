@@ -37,7 +37,9 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const _Proxy = Proxy;
   const _ReflectApply = Reflect.apply;
   const _ReflectConstruct = Reflect.construct;
+  const _ReflectGet = Reflect.get;
   const _SymbolSpecies = Symbol.species;
+  const _SymbolIterator = Symbol.iterator;
   const _WeakMap = WeakMap;
   const _weakMapGet = _WeakMap.prototype.get;
   const _weakMapSet = _WeakMap.prototype.set;
@@ -367,6 +369,114 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     });
   }
 
+  const typedArrayLength = (value) => {
+    if (!value || typeof value !== "object") return null;
+    try {
+      return _ReflectApply(_typedArrayLength, value, []);
+    } catch {
+      return null;
+    }
+  };
+
+  const toStrictNumber = (value) => {
+    if (typeof value === "bigint") {
+      throw new _TypeError("Cannot convert a BigInt value to a number");
+    }
+    return _NumberCast(value);
+  };
+
+  const toBoundedLength = (value) => {
+    if (value === undefined || value === null) return 0;
+    const num = toStrictNumber(value);
+    if (_isNaNNumber(num) || num <= 0) return 0;
+    if (!_isFiniteNumber(num)) return 9007199254740991;
+    return _MathMin(_MathTrunc(num), 9007199254740991);
+  };
+
+  const prepareTypedSourceObject = (source, elemBytes) => {
+    const rawIter = source[_SymbolIterator];
+    if (rawIter !== undefined && rawIter !== null) {
+      if ("length" in source) {
+        assertCanAllocate(toBoundedLength(source.length) * elemBytes);
+      }
+      if ("size" in source) {
+        assertCanAllocate(toBoundedLength(source.size) * elemBytes);
+      }
+      if (typeof rawIter !== "function") {
+        return source;
+      }
+      const wrappedIterMethod = function safeIterator() {
+        const innerIter = _ReflectApply(rawIter, source, []);
+        if (!innerIter || typeof innerIter !== "object") return innerIter;
+        let seen = 0;
+        const origNext = innerIter.next;
+        if (typeof origNext !== "function") return innerIter;
+        const origReturn = innerIter.return;
+        const origThrow = innerIter.throw;
+        return {
+          next() {
+            const step = _ReflectApply(origNext, innerIter, arguments);
+            if (step && !step.done) {
+              seen += 1;
+              assertCanAllocate(seen * elemBytes);
+            }
+            return step;
+          },
+          ...(typeof origReturn === "function"
+            ? {
+                return() {
+                  return _ReflectApply(origReturn, innerIter, arguments);
+                },
+              }
+            : {}),
+          ...(typeof origThrow === "function"
+            ? {
+                throw() {
+                  return _ReflectApply(origThrow, innerIter, arguments);
+                },
+              }
+            : {}),
+          [_SymbolIterator]() {
+            return this;
+          },
+        };
+      };
+      return new _Proxy(source, {
+        get(target, prop) {
+          if (prop === _SymbolIterator) return wrappedIterMethod;
+          return _ReflectGet(target, prop, target);
+        },
+      });
+    }
+    // Array-like path without @@iterator: read length once, verify byte limit, and pin both
+    // length and Symbol.iterator so getters or valueOf cannot cause TOCTOU growth.
+    const boundedLen = toBoundedLength(source.length);
+    assertCanAllocate(boundedLen * elemBytes);
+    return new _Proxy(source, {
+      get(target, prop) {
+        if (prop === _SymbolIterator) return rawIter;
+        if (prop === "length") return boundedLen;
+        return _ReflectGet(target, prop, target);
+      },
+    });
+  };
+
+  const guardTypedFromSource = (source, elemBytes) => {
+    if (typeof source === "string") {
+      assertCanAllocate(source.length * elemBytes);
+      return source;
+    }
+    if (source !== null && typeof source === "object") {
+      const taLen = typedArrayLength(source);
+      if (taLen !== null) {
+        assertCanAllocate(taLen * elemBytes);
+        return source;
+      }
+      return prepareTypedSourceObject(source, elemBytes);
+    }
+    return source;
+  };
+
   for (const name of [
     "Int8Array",
     "Uint8Array",
@@ -399,12 +509,23 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
           return view;
         }
         let constructArgs = argList;
-        if (typeof first === "number") {
-          const len = _NumberCast(first);
+        if (first === undefined) {
+          assertCanAllocate(0);
+        } else if (first === null || typeof first !== "object") {
+          const len = toStrictNumber(first);
           assertCanAllocate(len * elemBytes);
           constructArgs = [len];
-        } else if (first && typeof first === "object" && typeof first.length === "number") {
-          assertCanAllocate(_NumberCast(first.length) * elemBytes);
+        } else {
+          const taLen = typedArrayLength(first);
+          if (taLen !== null) {
+            assertCanAllocate(taLen * elemBytes);
+          } else {
+            const guardedFirst = prepareTypedSourceObject(first, elemBytes);
+            constructArgs = [guardedFirst];
+            for (let i = 1; i < argList.length; i += 1) {
+              _ReflectApply(_arrayPush, constructArgs, [argList[i]]);
+            }
+          }
         }
         const view = _ReflectConstruct(target, constructArgs, effectiveTarget);
         if (view && typeof view === "object") {
@@ -419,11 +540,11 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     const origFrom = NativeTyped.from;
     if (typeof origFrom === "function") {
       WrappedTyped.from = function from() {
-        const source = arguments[0];
-        if (source && typeof source === "object" && typeof source.length === "number") {
-          assertCanAllocate(_NumberCast(source.length) * elemBytes);
+        const callArgs = [guardTypedFromSource(arguments[0], elemBytes)];
+        for (let i = 1; i < arguments.length; i += 1) {
+          _ReflectApply(_arrayPush, callArgs, [arguments[i]]);
         }
-        const view = _ReflectApply(origFrom, this === WrappedTyped ? NativeTyped : this, arguments);
+        const view = _ReflectApply(origFrom, this === WrappedTyped ? NativeTyped : this, callArgs);
         if (view && typeof view === "object") {
           const buf = _ReflectApply(_typedArrayBuffer, view, []);
           if (buf && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
@@ -491,7 +612,19 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       try {
         _defineProperty(_TypedArrayCtor, staticName, {
           value: function typedStaticMethod() {
-            const view = _ReflectApply(origStatic, this, arguments);
+            const selfBytes =
+              this && typeof this.BYTES_PER_ELEMENT === "number" ? this.BYTES_PER_ELEMENT : 1;
+            let callArgs = arguments;
+            if (staticName === "from" && arguments.length > 0) {
+              const guardedArgs = [guardTypedFromSource(arguments[0], selfBytes)];
+              for (let i = 1; i < arguments.length; i += 1) {
+                _ReflectApply(_arrayPush, guardedArgs, [arguments[i]]);
+              }
+              callArgs = guardedArgs;
+            } else if (staticName === "of") {
+              assertCanAllocate(arguments.length * selfBytes);
+            }
+            const view = _ReflectApply(origStatic, this, callArgs);
             if (view && typeof view === "object") {
               try {
                 const buf = _ReflectApply(_typedArrayBuffer, view, []);

@@ -4388,6 +4388,37 @@ export class PaperclipRunnerToolAuthority {
     const canonicalReceiptKey = idempotencyReceiptKey ?? callKey;
     const aliasReceiptKey = idempotencyReceiptKey && idempotencyReceiptKey !== callKey ? callKey : null;
     const digest = scriptInputDigest(input);
+    const findExistingScriptReceipt = (receipts: Record<string, unknown>) => {
+      for (const key of idempotencyReceiptKey ? [idempotencyReceiptKey, callKey] : [callKey]) {
+        const existing = resolveScriptReceiptEntry(receipts, key);
+        if (!existing) continue;
+        if (existing.digest !== digest) {
+          throw badRequest(
+            "paperclip_runner_tool_idempotency_conflict: Script call ID or idempotencyKey was reused with different arguments",
+          );
+        }
+        if (
+          existing.state === "completed" &&
+          (Boolean(existing.encryptedResult) || Object.hasOwn(existing, "result"))
+        ) {
+          return existing;
+        }
+        throw new SemanticToolOutcomeUnknownError(
+          "An earlier attempt of this write script did not finish. Inspect task state before retrying with a new key.",
+        );
+      }
+      return null;
+    };
+
+    // Replay or fail closed on saved write-script receipts before enforcing the current workMode's
+    // read-only gate so switching from standard -> planning/ask still honors prior write receipts.
+    const existingInitialReceipt = findExistingScriptReceipt(
+      record(record(initial.run.resultJson).scriptToolReceipts),
+    );
+    if (existingInitialReceipt) {
+      return await this.#apiReceiptResult(existingInitialReceipt);
+    }
+
     const secretProvider = !effectiveReadOnly ? getSecretProvider("local_encrypted") : null;
 
     if (secretProvider) {
@@ -4401,31 +4432,13 @@ export class PaperclipRunnerToolAuthority {
         if (nativeRunHasStopRequest(context.run.resultJson)) {
           throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
         }
+        const resultJson = record(context.run.resultJson);
+        const receipts = record(resultJson.scriptToolReceipts);
+        const existingLockedReceipt = findExistingScriptReceipt(receipts);
+        if (existingLockedReceipt) return existingLockedReceipt;
         if (context.issue.workMode !== "standard") {
           throw new Error("paperclip_runner_tool_mode_denied");
         }
-        const resultJson = record(context.run.resultJson);
-        const receipts = record(resultJson.scriptToolReceipts);
-        const checkExisting = (key: string) => {
-          const existing = resolveScriptReceiptEntry(receipts, key);
-          if (!existing) return undefined;
-          if (existing.digest !== digest) {
-            throw badRequest("paperclip_runner_tool_idempotency_conflict: Script call ID or idempotencyKey was reused with different arguments");
-          }
-          if (
-            existing.state === "completed" &&
-            (Boolean(existing.encryptedResult) || Object.hasOwn(existing, "result"))
-          ) {
-            return existing;
-          }
-          throw new SemanticToolOutcomeUnknownError(
-            "An earlier attempt of this write script did not finish. Inspect task state before retrying with a new key.",
-          );
-        };
-        const replayByIdempotency = idempotencyReceiptKey ? checkExisting(idempotencyReceiptKey) : undefined;
-        if (replayByIdempotency) return replayByIdempotency;
-        const replayByCall = checkExisting(callKey);
-        if (replayByCall) return replayByCall;
         if (Object.keys(receipts).length >= 1000) {
           throw badRequest("Script execution receipt limit reached");
         }
@@ -4451,12 +4464,6 @@ export class PaperclipRunnerToolAuthority {
         return null;
       });
       if (priorReceipt) return await this.#apiReceiptResult(priorReceipt);
-    } else if (idempotencyReceiptKey) {
-      const receipts = record(record(initial.run.resultJson).scriptToolReceipts);
-      const existing = resolveScriptReceiptEntry(receipts, idempotencyReceiptKey);
-      if (existing && existing.digest !== digest) {
-        throw badRequest("paperclip_runner_tool_idempotency_conflict: idempotencyKey was reused with different arguments");
-      }
     }
 
     const availableTools = this.definitions()

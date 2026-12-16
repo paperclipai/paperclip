@@ -760,6 +760,65 @@ describe("run_paperclip_script sandbox runtime", () => {
         dispatchToolCall: async () => ({}),
       }).then(() => null, (err: Error) => err);
       expect(nullProtoSliceBypass?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      // Array-like string lengths, sparse Arrays, TypedArray.from/%TypedArray%.from, string primitive lengths,
+      // and getter TOCTOU on TypedArray inputs are rejected BEFORE allocating backing memory, while normal
+      // iterable/array-like TypedArray construction continues to work.
+      for (const typedBypassCode of [
+        'return new Uint8Array({ length: "1073741824" }).byteLength;',
+        'return Uint8Array.from({ length: "1073741824" }).byteLength;',
+        'return new Float64Array({ length: "8388609" }).byteLength;',
+        'return new Uint8Array("1073741824").byteLength;',
+        'const sparse = []; sparse.length = 1073741824; return new Uint8Array(sparse).byteLength;',
+        'return Object.getPrototypeOf(Uint8Array).from.call(Uint8Array, { length: "1073741824" }).byteLength;',
+        'return Uint8Array.from("x".repeat(65 * 1024 * 1024)).byteLength;',
+      ]) {
+        const blocked = await executePaperclipScript({
+          tools: baseTools(),
+          input: { code: typedBypassCode, timeoutMs: 10_000 },
+          dispatchToolCall: async () => ({}),
+        }).then(() => null, (err: Error) => err);
+        expect(blocked?.message, typedBypassCode).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+      }
+
+      const getterAndNormalTyped = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            let lenCalls = 0;
+            const evilArrayLike = {
+              0: 42,
+              get length() {
+                lenCalls += 1;
+                return lenCalls === 1 ? 1 : 1073741824;
+              },
+            };
+            const pinned = new Uint8Array(evilArrayLike);
+            const fromArr = Array.from(new Uint8Array([1, 2, 3]));
+            const fromStr = Array.from(Uint8Array.from("abc", (ch) => ch.charCodeAt(0)));
+            const fromSet = Array.from(new Uint8Array(new Set([4, 5])));
+            const fromView = Array.from(new Int16Array(new Uint8Array([6, 7])));
+            return {
+              pinnedLen: pinned.length,
+              pinnedFirst: pinned[0],
+              fromArr,
+              fromStr,
+              fromSet,
+              fromView,
+            };
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(getterAndNormalTyped.result).toEqual({
+        pinnedLen: 1,
+        pinnedFirst: 42,
+        fromArr: [1, 2, 3],
+        fromStr: [97, 98, 99],
+        fromSet: [4, 5],
+        fromView: [6, 7],
+      });
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
