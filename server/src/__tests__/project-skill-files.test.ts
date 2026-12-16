@@ -466,6 +466,36 @@ describe.skipIf(!support.supported)("project skill files", () => {
       expect(saved.map((skill) => [skill.id, skill.key, skill.sourceLocator])).toEqual([[skillId, key, await fs.realpath(skillDir)]]);
     });
 
+    const saveUnderLink = async (sourceLocator: string) => {
+      const key = `local/${createHash("sha256").update(path.join(alias, "example")).digest("hex").slice(0, 10)}/example`;
+      await db.update(companySkills).set({ key, sourceLocator, metadata: { sourceKind: "local_path", skillKey: key } }).where(eq(companySkills.id, skillId));
+    };
+    const importFrom = async (source: string) => {
+      const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source });
+      expect(response.status).toBe(201);
+      return response.body.imported.map(({ id }: { id: string }) => id) as string[];
+    };
+
+    it("updates the same skill when it is imported through the link and then by its real folder", async () => {
+      await saveUnderLink(path.join(alias, "example"));
+      for (const source of [path.join(alias, "example"), skillDir, path.join(skillDir, "SKILL.md"), path.join(alias, "example")]) expect(await importFrom(source)).toEqual([skillId]);
+    });
+
+    it("adds a second skill when the link now leads to another project", async () => {
+      await saveUnderLink(await fs.realpath(skillDir));
+      const second = path.join(path.dirname(workspace), "second");
+      await fs.cp(workspace, second, { recursive: true });
+      await fs.writeFile(path.join(second, "skills/example/SKILL.md"), "---\nname: Example\n---\nsecond project\n");
+      const projectId = (await db.select().from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId)))[0]!.projectId;
+      await db.insert(projectWorkspaces).values({ companyId, projectId, name: "Second", cwd: second });
+      await replace(alias, path.join(second, "skills"));
+      const [added] = await importFrom(path.join(alias, "example"));
+      expect(added).not.toBe(skillId);
+      const [first] = await db.select().from(companySkills).where(eq(companySkills.id, skillId));
+      expect(first!.sourceLocator).toBe(await fs.realpath(skillDir));
+      expect(first!.markdown).not.toContain("second project");
+    });
+
     it("does not use a skill saved under the link when the link leads outside before its first use", async () => {
       await db.update(companySkills).set({ sourceLocator: path.join(alias, "example"), metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
       await fs.mkdir(path.join(outside, "example/references"), { recursive: true });
