@@ -1,3 +1,4 @@
+import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
@@ -2673,7 +2674,7 @@ export function toolAccessService(
           companyId,
           {
             name: `${name} OAuth client secret ${randomUUID().slice(0, 8)}`,
-            key: `tool_app.${randomUUID()}.oauth_client_secret`,
+            key: `${CONNECTION_SECRET_KEY_PREFIX}${randomUUID()}.oauth_client_secret`,
             provider: "local_encrypted",
             value: input.oauthClient.clientSecret,
             description: `OAuth client secret for ${name}.`,
@@ -2784,9 +2785,14 @@ export function toolAccessService(
         personalIdentityUserId || dedicatedAgentId ? [] : credentialSecretRefs;
       if (revivedConnectionPrevious) {
         forgetMcpHttpSessions(revivedConnectionPrevious.id);
-        [connectionRow] = await writeToolConnectionHealthChange(db, revivedConnectionPrevious, tx => tx
+        const previous = revivedConnectionPrevious;
+        [connectionRow] = await writeToolConnectionHealthChange(db, previous, async tx => {
+          const [locked] = await tx.select().from(toolConnections).where(eq(toolConnections.id, previous.id)).for("update");
+          const destinations = await destinationsAfterReconnect(tx, locked ?? previous, config);
+          return tx
           .update(toolConnections)
           .set({
+            credentialDestinations: destinations,
             name,
             authKind: genericAuthKind,
             transport,
@@ -2806,7 +2812,8 @@ export function toolAccessService(
             updatedAt: new Date(),
           })
           .where(eq(toolConnections.id, revivedConnectionPrevious.id))
-          .returning());
+          .returning();
+        });
       } else {
         const connectionId = randomUUID();
         [connectionRow] = await db
@@ -2823,6 +2830,7 @@ export function toolAccessService(
             ),
             connectionKind: "managed",
             ownership: connectionOwnership,
+            credentialDestinations: credentialDestinations(config),
             authKind: genericAuthKind,
             credentialSource,
             externalCredential,
@@ -2893,7 +2901,8 @@ export function toolAccessService(
                 "The personal credential changed during setup. Please try again.",
               );
             previousGrant = currentGrant;
-            [changedGrant] = await db
+            [changedGrant] = await db.transaction(async (tx) => {
+              const [updatedGrant] = await tx
               .update(connectionGrants)
               .set({
                 credentialSecretRefs,
@@ -2910,16 +2919,21 @@ export function toolAccessService(
                 ),
               )
               .returning();
+              await lockConnectionAddress(tx, connectionRow!);
+              return [updatedGrant!];
+            });
             if (!changedGrant)
               throw conflict(
                 "The personal credential changed during setup. Please try again.",
               );
           } else {
-            [changedGrant] = await db
+            [changedGrant] = await db.transaction(async (tx) => {
+              await lockConnectionAddress(tx, connectionRow!);
+              return tx
               .insert(connectionGrants)
               .values({
                 companyId,
-                connectionId: connectionRow.id,
+                connectionId: connectionRow!.id,
                 kind: "user",
                 subjectUserId: personalIdentityUserId,
                 credentialSecretRefs,
@@ -2928,6 +2942,7 @@ export function toolAccessService(
                 createdByUserId: personalIdentityUserId,
               })
               .returning();
+            });
             if (!changedGrant)
               throw new Error("Failed to create personal connection grant");
           }
@@ -2964,7 +2979,7 @@ export function toolAccessService(
         if (createsAgentGrantAtConnect) {
           const mutation = await agentGrants.upsertConnectAgentGrant({
             companyId,
-            connectionId: connectionRow.id,
+            connection: connectionRow,
             subjectAgentId: dedicatedAgentId,
             credentialSecretRefs,
             actor,
@@ -3274,6 +3289,7 @@ export function toolAccessService(
                   enabled: revivedConnectionPrevious.enabled,
                   config: revivedConnectionPrevious.config,
                   transportConfig: revivedConnectionPrevious.transportConfig,
+                  credentialDestinations: revivedConnectionPrevious.credentialDestinations,
                   credentialRefs: revivedConnectionPrevious.credentialRefs,
                   credentialSecretRefs:
                     revivedConnectionPrevious.credentialSecretRefs,
@@ -3962,6 +3978,7 @@ export function toolAccessService(
   ): Promise<ToolConnectionHealthCheckResult> {
     await actor?.managementContext?.reauthorize();
     const connection = await getConnectionRow(connectionId, companyId);
+    await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
@@ -4050,9 +4067,7 @@ export function toolAccessService(
       await tx.select({ id: toolApplications.id }).from(toolApplications)
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
         .for("update");
-      await tx.select({ id: toolConnections.id }).from(toolConnections)
-        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)))
-        .for("update");
+      await lockConnectionAddress(tx, connection);
       for (const field of providedFields) {
         const value = input.credentialValues[field.configPath]!.trim();
         if (field.placement === "url" && !remoteUrlCredentialMatchesPublicUrl(String(connection.config.url ?? ""), value)) {
@@ -4208,6 +4223,70 @@ export function toolAccessService(
         ? methodConfig.roleArn : null,
       issuerPublished: Boolean(await workloadIdentityService(db).publicKeySet(companyId)),
     };
+  }
+
+  async function listConnectionsSnapshot(
+    companyId: string,
+    viewerUserId?: string,
+  ): Promise<{ connections: ToolConnection[]; total: number }> {
+    const allRows = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.companyId, companyId))
+      .orderBy(desc(toolConnections.updatedAt));
+    const total = allRows.length;
+    const pluginApps = await pluginAppCatalogFor(db, allRows);
+    const rows = allRows.filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)));
+    const connections = rows.map(toConnection);
+    if (connections.length === 0) return { connections, total };
+    const toolCallConnectionIds = connections
+      .filter((connection) => connection.transport !== "runtime_auth")
+      .map((connection) => connection.id);
+    // Enrich with installs, "last used" tool-call timestamp, and grant health/auth
+    // flags concurrently so independent reads do not serialize round trips.
+    const [installRows, lastUsedRows] = await Promise.all([
+      db
+        .select()
+        .from(toolConnectionInstalls)
+        .where(eq(toolConnectionInstalls.companyId, companyId))
+        .orderBy(
+          asc(toolConnectionInstalls.targetType),
+          asc(toolConnectionInstalls.targetId),
+        ),
+      toolCallConnectionIds.length > 0
+        ? db
+            .select({
+              connectionId: toolCallEvents.connectionId,
+              lastUsedAt: max(toolCallEvents.createdAt),
+            })
+            .from(toolCallEvents)
+            .where(
+              and(
+                eq(toolCallEvents.companyId, companyId),
+                inArray(toolCallEvents.connectionId, toolCallConnectionIds),
+              ),
+            )
+            .groupBy(toolCallEvents.connectionId)
+        : Promise.resolve([]),
+      annotateAiGrantHealth(connections),
+      annotateGitHubAuthorization(connections, viewerUserId),
+      annotateSavedOAuthClientSecret(connections, viewerUserId),
+      firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections),
+    ]);
+    const installsByConnection = new Map<string, ToolConnectionInstall[]>();
+    for (const row of installRows) {
+      const installs = installsByConnection.get(row.connectionId) ?? [];
+      installs.push(toConnectionInstall(row));
+      installsByConnection.set(row.connectionId, installs);
+    }
+    const lastUsedByConnection = new Map(
+      lastUsedRows.map((row) => [row.connectionId, row.lastUsedAt]),
+    );
+    for (const connection of connections) {
+      connection.installs = installsByConnection.get(connection.id) ?? [];
+      connection.lastUsedAt = lastUsedByConnection.get(connection.id) ?? null;
+    }
+    return { connections, total };
   }
 
   return {
@@ -4906,61 +4985,49 @@ export function toolAccessService(
     listConnections: async (
       companyId: string,
       viewerUserId?: string,
-    ): Promise<ToolConnection[]> => {
+    ): Promise<ToolConnection[]> =>
+      (await listConnectionsSnapshot(companyId, viewerUserId)).connections,
+
+    /**
+     * Same connection list plus the exact row count from the same `tool_connections`
+     * query snapshot, so `hiddenCount` cannot drift under concurrent inserts or deletes.
+     */
+    listConnectionsWithTotal: async (
+      companyId: string,
+      viewerUserId?: string,
+    ): Promise<{ connections: ToolConnection[]; total: number }> =>
+      listConnectionsSnapshot(companyId, viewerUserId),
+
+    /**
+     * Narrow connection projection for visibility checks (such as tool-icons),
+     * reading only the fields needed for plugin-availability and draft-owner
+     * filtering without scanning `tool_call_events`, `tool_connection_installs`,
+     * or `connection_grants`.
+     */
+    listConnectionsForVisibility: async (
+      companyId: string,
+    ): Promise<Array<Pick<ToolConnection, "id" | "status" | "createdByUserId" | "transport">>> => {
       const allRows = await db
-        .select()
+        .select({
+          id: toolConnections.id,
+          status: toolConnections.status,
+          createdByUserId: toolConnections.createdByUserId,
+          transport: toolConnections.transport,
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        })
         .from(toolConnections)
         .where(eq(toolConnections.companyId, companyId))
         .orderBy(desc(toolConnections.updatedAt));
       const pluginApps = await pluginAppCatalogFor(db, allRows);
-      const rows = allRows.filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)));
-      const connections = rows.map(toConnection);
-      if (connections.length === 0) return connections;
-      const installRows = await db
-        .select()
-        .from(toolConnectionInstalls)
-        .where(eq(toolConnectionInstalls.companyId, companyId))
-        .orderBy(
-          asc(toolConnectionInstalls.targetType),
-          asc(toolConnectionInstalls.targetId),
-        );
-      const installsByConnection = new Map<string, ToolConnectionInstall[]>();
-      for (const row of installRows) {
-        const installs = installsByConnection.get(row.connectionId) ?? [];
-        installs.push(toConnectionInstall(row));
-        installsByConnection.set(row.connectionId, installs);
-      }
-      for (const connection of connections)
-        connection.installs = installsByConnection.get(connection.id) ?? [];
-      // Enrich with "last used" = most recent tool-call event per connection so the
-      // prosumer Apps list can surface a staleness signal without an N+1 fan-out.
-      const lastUsedRows = await db
-        .select({
-          connectionId: toolCallEvents.connectionId,
-          lastUsedAt: max(toolCallEvents.createdAt),
-        })
-        .from(toolCallEvents)
-        .where(
-          and(
-            eq(toolCallEvents.companyId, companyId),
-            inArray(
-              toolCallEvents.connectionId,
-              connections.map((connection) => connection.id),
-            ),
-          ),
-        )
-        .groupBy(toolCallEvents.connectionId);
-      const lastUsedByConnection = new Map(
-        lastUsedRows.map((row) => [row.connectionId, row.lastUsedAt]),
-      );
-      for (const connection of connections) {
-        connection.lastUsedAt = lastUsedByConnection.get(connection.id) ?? null;
-      }
-      await annotateAiGrantHealth(connections);
-      await annotateGitHubAuthorization(connections, viewerUserId);
-      await annotateSavedOAuthClientSecret(connections, viewerUserId);
-      await firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections);
-      return connections;
+      return allRows
+        .filter((row) => pluginApps.isAvailable(connectionSourceSlug(row)))
+        .map(({ id, status, createdByUserId, transport }) => ({
+          id,
+          status,
+          createdByUserId,
+          transport,
+        }));
     },
 
     /**
@@ -5005,6 +5072,7 @@ export function toolAccessService(
         ...(input.credentialRefs ?? []),
         ...(input.credentialSecretRefs ?? []),
       ]);
+      await assertSecretsIssuedForAddress(db, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
@@ -5040,6 +5108,8 @@ export function toolAccessService(
       const connectionId = randomUUID();
       const binding = actorBinding(actor);
       const row = await writeToolConnectionHealthChange(db, { companyId, id: connectionId }, async tx => {
+        // The check above fails early. This one holds until the references are saved.
+        await assertSecretsIssuedForAddress(tx, companyId, { config }, [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])]);
         const [row] = await tx
           .insert(toolConnections)
           .values({
@@ -5051,6 +5121,7 @@ export function toolAccessService(
             connectionKind: input.connectionKind ?? "managed",
             ownership: input.ownership ?? "customer",
             transport,
+            credentialDestinations: credentialDestinations(config),
             authKind: input.authKind ?? "none",
             credentialPolicy:
               input.credentialPolicy ??
@@ -5080,27 +5151,24 @@ export function toolAccessService(
       return toConnection(row);
     },
 
-    getConnection: async (
-      connectionId: string,
-      companyId?: string,
-      viewerUserId?: string,
-    ): Promise<ToolConnection> => {
+    getConnection: async (connectionId: string, companyId?: string, viewerUserId?: string): Promise<ToolConnection> => {
       const row = await getConnectionRow(connectionId, companyId);
       const connection = toConnection(row);
-      connection.installs = await listConnectionInstalls(
-        connection.id,
-        connection.companyId,
-      );
-      await firstSignInDrafts.annotateFirstSignInPending(
-        row.companyId,
-        [row],
-        [connection],
-      );
-      await annotateAiGrantHealth([connection]);
-      await annotateGitHubAuthorization([connection], viewerUserId);
-      await annotateSavedOAuthClientSecret([connection], viewerUserId);
+      const [installs] = await Promise.all([
+        listConnectionInstalls(connection.id, connection.companyId),
+        firstSignInDrafts.annotateFirstSignInPending(
+          row.companyId,
+          [row],
+          [connection],
+        ),
+        annotateAiGrantHealth([connection]),
+        annotateGitHubAuthorization([connection], viewerUserId),
+        annotateSavedOAuthClientSecret([connection], viewerUserId),
+      ]);
+      connection.installs = installs;
       return connection;
     },
+    getConnectionRow,
     ...connectionGrantsService,
     ...toolActivity,
 
@@ -5145,17 +5213,20 @@ export function toolAccessService(
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
       ]);
       await managementContext?.reauthorize();
-      const write = (database: Db) => database
+      const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
+      const write = async (database: Db) => database
         .update(toolConnections)
         .set({
+          credentialDestinations: await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
+            supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
+            kept: [...(input.credentialRefs ? [] : existing.credentialRefs), ...(input.credentialSecretRefs ? [] : existing.credentialSecretRefs)],
+          }),
           name: input.name ?? existing.name,
           status: input.status ?? existing.status,
           enabled: input.enabled ?? existing.enabled,
           ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
           config,
-          transportConfig: isGoogleSheetsConnectionConfig(config)
-            ? config
-            : (input.transportConfig ?? config),
+          transportConfig,
           credentialRefs: input.credentialRefs ?? existing.credentialRefs,
           credentialSecretRefs:
             input.credentialSecretRefs ?? existing.credentialSecretRefs,

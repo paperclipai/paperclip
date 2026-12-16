@@ -36,6 +36,8 @@ describe("remote-sandbox warm default", () => {
   const supported = { reusableLeaseSupported: true };
   const opencode = { provider: "opencode", model: "openai/gpt-5" };
   const claude = { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" };
+  const grok = { provider: "acpx", acpxAgent: "grok", model: "grok-4" };
+  const cursor = { provider: "acpx", acpxAgent: "cursor", model: "gpt-5" };
 
   it.each([
     ["Codex", { provider: "codex" }, true],
@@ -43,7 +45,8 @@ describe("remote-sandbox warm default", () => {
     ["an omitted provider (Codex)", {}, true],
     ["OpenCode", opencode, true],
     ["ACPX Claude", claude, true],
-    ["an unmeasured ACPX harness", { provider: "acpx", acpxAgent: "grok", model: "grok-4" }, false],
+    ["ACPX Grok", grok, true],
+    ["an unmeasured ACPX harness", cursor, false],
     ["a config the runtime refuses", { provider: "opencode" }, false],
   ] as const)("%s on a provider with reusable leases: warm=%s", (_name, adapterConfig, warm) => {
     const resolved = resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, undefined, supported);
@@ -77,13 +80,17 @@ describe("remote-sandbox warm default", () => {
       "paperclip_runner", { idleTimeoutMs: 900_000 }, undefined, supported)).toBe(600_000);
   });
 
-  // Rule 2: a managed AI account without a warm session gets no default; managed Codex supports one.
-  it("defaults managed AI runs only when the harness supports a managed warm session", () => {
-    expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", claude, undefined, "account:generation", supported)).toBe(inheriting);
-    expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", claude, undefined, "account:generation")).toBe(false);
-    expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", claude, undefined,
+  it("defaults managed AI runs for all 5 supported warm harnesses and keeps unmeasured harnesses per-turn", () => {
+    for (const adapterConfig of [{}, opencode, claude, grok]) {
+      expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation", supported).config.reuseLease).toBe(true);
+      expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation")).toBe(true);
+      expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", adapterConfig, undefined,
+        { ...supported, managedAiCredentialIdentity: "account:generation" })).toBe(300_000);
+    }
+    expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", cursor, undefined, "account:generation", supported)).toBe(inheriting);
+    expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", cursor, undefined, "account:generation")).toBe(false);
+    expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", cursor, undefined,
       { ...supported, managedAiCredentialIdentity: "account:generation" })).toBeUndefined();
-    expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", {}, undefined, "account:generation", supported).config.reuseLease).toBe(true);
   });
 
   it("never applies to plugin tasks or other adapters", () => {

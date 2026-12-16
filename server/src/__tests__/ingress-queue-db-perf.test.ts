@@ -19,6 +19,7 @@ import { healthRoutes } from "../routes/health.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { nativeRestartRecoverySummary } from "../services/native-runtime/native-restart-recovery.js";
+import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -437,8 +438,10 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
     expect(deps.getAgent).toHaveBeenCalledTimes(1);
     // 2. Invokability evaluated from the single listCompanyAgentOrgRows call, not a redundant getAgentInvokability call.
     expect(deps.getAgentInvokability).toHaveBeenCalledTimes(0);
-    // 3. Dependency readiness is checked fresh at claim time (once for batch ordering, once in claimQueuedRun).
-    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
+    // 3. Single-candidate fast path skips redundant batch-sorting dependency & dispatch-history queries,
+    //    keeping only the fresh authoritative claim-time dependency check inside claimQueuedRun.
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(1);
+    expect(queries.some((q) => /origin_chain/i.test(q.query))).toBe(false);
     // 4. Issue execution lock stamped once inside the claim transaction (no redundant post-claim UPDATE issues).
     const issueUpdates = queries.filter((q) => /^\s*update\s+"issues"\s+set/i.test(q.query));
     expect(issueUpdates.length).toBeLessThanOrEqual(1);
@@ -449,5 +452,257 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     expect(updatedIssue?.executionRunId).toBe(runId);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("preserves priority dispatch ordering when multiple runs are queued for the same agent", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const userId = randomUUID();
+    const lowIssueId = randomUUID();
+    const highIssueId = randomUUID();
+    const lowRunId = randomUUID();
+    const highRunId = randomUUID();
+    const now = new Date();
+    const earlier = new Date(now.getTime() - 5_000);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Queue Multi Order Co",
+      issuePrefix: `QMO${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Queue Multi Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+    await db.insert(issues).values([
+      {
+        id: lowIssueId,
+        companyId,
+        title: "Low priority task",
+        status: "todo",
+        priority: "low",
+        assigneeAgentId: agentId,
+        responsibleUserId: userId,
+      },
+      {
+        id: highIssueId,
+        companyId,
+        title: "Critical priority task",
+        status: "todo",
+        priority: "critical",
+        assigneeAgentId: agentId,
+        responsibleUserId: userId,
+      },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        id: lowRunId,
+        companyId,
+        agentId,
+        status: "queued",
+        invocationSource: "assignment",
+        createdAt: earlier,
+        responsibleUserId: userId,
+        contextSnapshot: { issueId: lowIssueId, taskKey: lowIssueId, wakeReason: "issue_assigned" },
+      },
+      {
+        id: highRunId,
+        companyId,
+        agentId,
+        status: "queued",
+        invocationSource: "assignment",
+        createdAt: now,
+        responsibleUserId: userId,
+        contextSnapshot: { issueId: highIssueId, taskKey: highIssueId, wakeReason: "issue_assigned" },
+      },
+    ]);
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent!);
+    deps.issuesSvc.listDependencyReadiness.mockResolvedValue(
+      new Map([
+        [lowIssueId, {
+          issueId: lowIssueId,
+          isDependencyReady: true,
+          blockerIssueIds: [],
+          unresolvedBlockerCount: 0,
+          unresolvedBlockerIssueIds: [],
+          pendingFinalizeBlockerIssueIds: [],
+          allBlockersDone: true,
+        }],
+        [highIssueId, {
+          issueId: highIssueId,
+          isDependencyReady: true,
+          blockerIssueIds: [],
+          unresolvedBlockerCount: 0,
+          unresolvedBlockerIssueIds: [],
+          pendingFinalizeBlockerIssueIds: [],
+          allBlockersDone: true,
+        }],
+      ]),
+    );
+    const queue = createHeartbeatQueue(db, deps);
+    const claimed = await queue.startNextQueuedRunForAgent(agentId);
+
+    // With maxConcurrentRuns=1 and 2 queued runs, the multi-candidate dispatcher must claim
+    // the critical-priority run first even though the low-priority run was queued earlier.
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.id).toBe(highRunId);
+    expect(deps.issuesSvc.listDependencyReadiness).toHaveBeenCalledTimes(2);
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("skips external-bot gate when the agent queue is empty", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Queue Empty Gate Co",
+      issuePrefix: `QEG${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Queue Empty Gate Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue(agent!);
+    const queue = createHeartbeatQueue(db, deps);
+
+    const claimed = await queue.startNextQueuedRunForAgent(agentId);
+    expect(claimed).toEqual([]);
+    expect(deps.canStartNewExternalBotWork).not.toHaveBeenCalled();
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("releases the automatic run brake reservation when the concurrent queued-run row fetch fails or finds no queued row", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const userId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Queue Reservation Release Co",
+      issuePrefix: `QRR${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        id: agentId,
+        companyId,
+        name: "Queue Reservation Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: {},
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      })
+      .returning();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Reservation release test task",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "queued",
+      invocationSource: "assignment",
+      responsibleUserId: userId,
+      contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_assigned" },
+    });
+
+    const originalSelect = db.select.bind(db);
+
+    // Case 1: Concurrent full queued-run row fetch rejects -> reservation must be released and no run started.
+    const releaseOnError = vi.fn().mockResolvedValue(undefined);
+    const reserveErrorSpy = vi
+      .spyOn(automaticRunBrake, "reserveStart")
+      .mockResolvedValueOnce({ held: false, release: releaseOnError });
+    const selectErrorSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
+      if (args.length === 0) {
+        return {
+          from: (table: unknown) => {
+            if (table === heartbeatRuns) {
+              return { where: () => Promise.reject(new Error("simulated queued row fetch failure")) };
+            }
+            return originalSelect().from(table as never);
+          },
+        } as never;
+      }
+      return (originalSelect as (...inner: unknown[]) => unknown)(...args) as never;
+    }) as typeof db.select);
+    try {
+      const deps = createHeartbeatQueueTestDependencies(db);
+      deps.getAgent.mockResolvedValue(agent!);
+      const queue = createHeartbeatQueue(db, deps);
+      await expect(queue.startNextQueuedRunForAgent(agentId)).rejects.toThrow(
+        "simulated queued row fetch failure",
+      );
+      expect(releaseOnError).toHaveBeenCalledTimes(1);
+      expect(deps.executeRun).not.toHaveBeenCalled();
+    } finally {
+      selectErrorSpy.mockRestore();
+      reserveErrorSpy.mockRestore();
+    }
+
+    // Case 2: Concurrent full queued-run row fetch returns empty (run claimed/cancelled concurrently)
+    // -> reservation must be released and no run started.
+    const releaseOnMissing = vi.fn().mockResolvedValue(undefined);
+    const reserveMissingSpy = vi
+      .spyOn(automaticRunBrake, "reserveStart")
+      .mockResolvedValueOnce({ held: false, release: releaseOnMissing });
+    const selectMissingSpy = vi.spyOn(db, "select").mockImplementation(((...args: unknown[]) => {
+      if (args.length === 0) {
+        return {
+          from: (table: unknown) => {
+            if (table === heartbeatRuns) {
+              return { where: () => Promise.resolve([]) };
+            }
+            return originalSelect().from(table as never);
+          },
+        } as never;
+      }
+      return (originalSelect as (...inner: unknown[]) => unknown)(...args) as never;
+    }) as typeof db.select);
+    try {
+      const deps = createHeartbeatQueueTestDependencies(db);
+      deps.getAgent.mockResolvedValue(agent!);
+      const queue = createHeartbeatQueue(db, deps);
+      const claimed = await queue.startNextQueuedRunForAgent(agentId);
+      expect(claimed).toEqual([]);
+      expect(releaseOnMissing).toHaveBeenCalledTimes(1);
+      expect(deps.executeRun).not.toHaveBeenCalled();
+    } finally {
+      selectMissingSpy.mockRestore();
+      reserveMissingSpy.mockRestore();
+    }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

@@ -123,6 +123,7 @@ fn build_metadata() -> serde_json::Value {
         "binaryContractVersion": 2,
         "recoveryIntegrityVersion": 1,
         "acpxRecoveryIntegrityVersion": 1,
+        "opencodeRecoveryIntegrityVersion": 1,
         "durableSessionCapabilities": ["unlimited_runtime", "connection_lease_renewal"],
         "externalProviderCapabilities": ["openai_dot_mcp", "grok_bot_mcp", "muse_external_v1"],
         "nativeExecutionVersion": 1,
@@ -884,6 +885,8 @@ mod tests {
         assert!(metadata.get("codexSourceRecoveryVersion").is_none());
         assert_eq!(metadata["acpxRecoveryIntegrityVersion"], 1);
         assert!(metadata.get("acpxSourceRecoveryVersion").is_none());
+        assert_eq!(metadata["opencodeRecoveryIntegrityVersion"], 1);
+        assert!(metadata.get("opencodeSourceRecoveryVersion").is_none());
         assert!(metadata.get("hostedParkingVersion").is_none());
         assert!(metadata.get("releaseResumeVersion").is_none());
         if cfg!(unix) {

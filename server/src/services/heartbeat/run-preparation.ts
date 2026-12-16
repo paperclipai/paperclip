@@ -87,6 +87,7 @@ import {
   EXTERNAL_CHAT_QUESTION_RESPONSE_KEY,
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
+import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -889,17 +890,19 @@ export async function revokeHeartbeatRunGatewayTokens(input: {
   runId: string;
 }): Promise<void> {
   const now = new Date();
-  await input.db
-    .update(toolMcpGatewayTokens)
-    .set({ revokedAt: now, updatedAt: now })
-    .where(
-      and(
-        eq(toolMcpGatewayTokens.companyId, input.companyId),
-        eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
-        eq(toolMcpGatewayTokens.subjectId, input.runId),
-        isNull(toolMcpGatewayTokens.revokedAt),
-      ),
-    );
+  await withIgnoredHeartbeatRunTokenRevocationInvalidation(async () => {
+    await input.db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(toolMcpGatewayTokens.companyId, input.companyId),
+          eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
+          eq(toolMcpGatewayTokens.subjectId, input.runId),
+          isNull(toolMcpGatewayTokens.revokedAt),
+        ),
+      );
+  });
 }
 
 export async function buildPaperclipRuntimeMcpServers(input: {
@@ -907,36 +910,75 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "name">;
   runId: string;
   expectedAssignmentDigest?: string | null;
+  runIdentity?: {
+    issueId: string | null;
+    responsibleUserId: string | null;
+    activeIdentityContextId: string | null;
+  };
 }): Promise<AdapterRuntimeMcpServer[]> {
   const access = toolAccessService(input.db);
-  const effective = await access.getEffectiveToolAssignmentsForAgent(
-    input.agent.companyId,
-    input.agent.id,
-  );
-  const [runIdentity] = await input.db
-    .select({
-      issueId: boundRunIssueIdSql(),
-      responsibleUserId: heartbeatRuns.responsibleUserId,
-      activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
-    })
-    .from(heartbeatRuns)
-    .where(
-      and(
-        eq(heartbeatRuns.id, input.runId),
-        eq(heartbeatRuns.companyId, input.agent.companyId),
-        eq(heartbeatRuns.agentId, input.agent.id),
-      ),
-    )
-    .limit(1);
-  const resolvedInstalledConnections = runIdentity?.activeIdentityContextId
-    ? effective.installedConnections
-    : await filterResolvedGitHubConnectionsForRun({
-        db: input.db,
-        companyId: input.agent.companyId,
-        agentId: input.agent.id,
-        responsibleUserId: runIdentity?.responsibleUserId ?? null,
-        connections: effective.installedConnections,
-      });
+  const [effective, runIdentity, prefetchedGithubBotConnectionIds] = await Promise.all([
+    access.getEffectiveToolAssignmentsForAgent(
+      input.agent.companyId,
+      input.agent.id,
+    ),
+    input.runIdentity !== undefined
+      ? Promise.resolve(input.runIdentity)
+      : input.db
+          .select({
+            issueId: boundRunIssueIdSql(),
+            responsibleUserId: heartbeatRuns.responsibleUserId,
+            activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
+          })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, input.runId),
+              eq(heartbeatRuns.companyId, input.agent.companyId),
+              eq(heartbeatRuns.agentId, input.agent.id),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null),
+    input.runIdentity !== undefined
+      ? githubBotConnectionIdsForRun(
+          input.db,
+          input.agent.companyId,
+          input.agent.id,
+          input.runId,
+          input.runIdentity.issueId,
+        )
+      : Promise.resolve(null),
+  ]);
+  const [resolvedInstalledConnections, githubBotConnectionIds, spekoConnectionIds] = await Promise.all([
+    runIdentity?.activeIdentityContextId
+      ? Promise.resolve(effective.installedConnections)
+      : filterResolvedGitHubConnectionsForRun({
+          db: input.db,
+          companyId: input.agent.companyId,
+          agentId: input.agent.id,
+          responsibleUserId: runIdentity?.responsibleUserId ?? null,
+          connections: effective.installedConnections,
+        }),
+    prefetchedGithubBotConnectionIds !== null
+      ? Promise.resolve(prefetchedGithubBotConnectionIds)
+      : githubBotConnectionIdsForRun(
+          input.db,
+          input.agent.companyId,
+          input.agent.id,
+          input.runId,
+          runIdentity?.issueId ?? null,
+        ),
+    effective.installedConnections.some((connection) => connection.transport === "voice")
+      ? spekoToolsForSession(input.db, {
+          companyId: input.agent.companyId,
+          agentId: input.agent.id,
+          runId: input.runId,
+          issueId: runIdentity?.issueId ?? null,
+          identityContextId: runIdentity?.activeIdentityContextId,
+        }).then((tools) => new Set(tools.map((tool) => tool.connectionId)))
+      : Promise.resolve(new Set<string>()),
+  ]);
   const permittedConnectionIds = new Set([
     ...effective.entries
       .filter((entry) => entry.effect === "include" && entry.connectionId)
@@ -946,42 +988,6 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   const allInstalledConnectionIds = new Set(
     effective.installedConnections.map((connection) => connection.id),
   );
-  const permittedConnections =
-    permittedConnectionIds.size > 0
-      ? await input.db
-          .select({
-            id: toolConnections.id,
-            name: toolConnections.name,
-            transport: toolConnections.transport,
-            config: toolConnections.config,
-          })
-          .from(toolConnections)
-          .where(
-            and(
-              eq(toolConnections.companyId, input.agent.companyId),
-              inArray(toolConnections.id, [...permittedConnectionIds]),
-            ),
-          )
-      : [];
-  const permittedNotInstalledConnections = permittedConnections
-    .filter(
-      (connection) =>
-        (connection.transport === "mcp_remote" ||
-          connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection)) &&
-        !allInstalledConnectionIds.has(connection.id),
-    )
-    .map(({ id, name }) => ({ id, name }))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const githubBotConnectionIds = await githubBotConnectionIdsForRun(input.db, input.agent.companyId, input.agent.id, input.runId);
-  const spekoConnectionIds = effective.installedConnections.some(connection => connection.transport === "voice")
-    ? new Set((await spekoToolsForSession(input.db, {
-        companyId: input.agent.companyId,
-        agentId: input.agent.id,
-        runId: input.runId,
-        issueId: runIdentity?.issueId ?? null,
-        identityContextId: runIdentity?.activeIdentityContextId,
-      })).map(tool => tool.connectionId))
-    : new Set<string>();
   const assignedConnections = resolvedInstalledConnections.filter(
     (connection) =>
       permittedConnectionIds.has(connection.id) &&
@@ -1009,6 +1015,32 @@ export async function buildPaperclipRuntimeMcpServers(input: {
   );
   const service = createToolGatewayService(input.db);
   if (assignedConnections.length === 0) {
+    const permittedConnections =
+      permittedConnectionIds.size > 0
+        ? await input.db
+            .select({
+              id: toolConnections.id,
+              name: toolConnections.name,
+              transport: toolConnections.transport,
+              config: toolConnections.config,
+            })
+            .from(toolConnections)
+            .where(
+              and(
+                eq(toolConnections.companyId, input.agent.companyId),
+                inArray(toolConnections.id, [...permittedConnectionIds]),
+              ),
+            )
+        : [];
+    const permittedNotInstalledConnections = permittedConnections
+      .filter(
+        (connection) =>
+          (connection.transport === "mcp_remote" ||
+            connection.transport === "local_stdio" || connection.transport === "plugin" || isBrowserUseConnection(connection) || restConnectorFor(connection)) &&
+          !allInstalledConnectionIds.has(connection.id),
+      )
+      .map(({ id, name }) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
     await service.recordRuntimeMcpDeliveryDiagnostic({
       companyId: input.agent.companyId,
       agentId: input.agent.id,
@@ -1035,17 +1067,40 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     return [];
   }
   const profileKey = `native:${input.agent.id}:${assignmentDigest}`;
-  const findProfile = () => input.db
-    .select()
-    .from(toolProfiles)
-    .where(
-      and(
-        eq(toolProfiles.companyId, input.agent.companyId),
-        eq(toolProfiles.profileKey, profileKey),
-      ),
-    )
-    .limit(1);
-  let [profile] = await findProfile();
+  const findProfileWithGateways = () =>
+    input.db
+      .select({
+        profile: toolProfiles,
+        gateway: toolMcpGateways,
+      })
+      .from(toolProfiles)
+      .leftJoin(
+        toolMcpGateways,
+        and(
+          eq(toolMcpGateways.companyId, input.agent.companyId),
+          eq(toolMcpGateways.profileId, toolProfiles.id),
+          eq(toolMcpGateways.status, "active"),
+          isNull(toolMcpGateways.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, input.agent.companyId),
+          eq(toolProfiles.profileKey, profileKey),
+        ),
+      );
+  const profileGatewayRows = await findProfileWithGateways();
+  let profile = profileGatewayRows[0]?.profile;
+  let gateway = profileGatewayRows
+    .map((row) => row.gateway)
+    .find(
+      (candidate): candidate is typeof toolMcpGateways.$inferSelect =>
+        candidate !== null &&
+        candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
+        candidate.metadata?.agentId === input.agent.id &&
+        candidate.profileId === profile?.id &&
+        (!candidate.agentId || candidate.agentId === input.agent.id),
+    );
 
   if (!profile) {
     const fullConnectionIds = new Set(
@@ -1098,7 +1153,18 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     } catch (error) {
       if (!isUniqueViolation(error, "tool_profiles_company_key_uq") &&
           !isUniqueViolation(error, "tool_profiles_company_name_uq")) throw error;
-      [profile] = await findProfile();
+      const retryRows = await findProfileWithGateways();
+      profile = retryRows[0]?.profile;
+      gateway = retryRows
+        .map((row) => row.gateway)
+        .find(
+          (candidate): candidate is typeof toolMcpGateways.$inferSelect =>
+            candidate !== null &&
+            candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
+            candidate.metadata?.agentId === input.agent.id &&
+            candidate.profileId === profile?.id &&
+            (!candidate.agentId || candidate.agentId === input.agent.id),
+        );
       if (!profile) throw error;
     }
   }
@@ -1108,24 +1174,27 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     throw new Error("Invalid native runtime profile provenance");
   }
 
-  let [gateway] = (
-    await input.db
-      .select()
-      .from(toolMcpGateways)
-      .where(
-        and(
-          eq(toolMcpGateways.companyId, input.agent.companyId),
-          eq(toolMcpGateways.status, "active"),
-          isNull(toolMcpGateways.archivedAt),
-        ),
-      )
-  ).filter(
-    (candidate) =>
-      candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
-      candidate.metadata?.agentId === input.agent.id &&
-      candidate.profileId === profile!.id &&
-      (!candidate.agentId || candidate.agentId === input.agent.id),
-  );
+  if (!gateway && profileGatewayRows.length === 0) {
+    [gateway] = (
+      await input.db
+        .select()
+        .from(toolMcpGateways)
+        .where(
+          and(
+            eq(toolMcpGateways.companyId, input.agent.companyId),
+            eq(toolMcpGateways.profileId, profile!.id),
+            eq(toolMcpGateways.status, "active"),
+            isNull(toolMcpGateways.archivedAt),
+          ),
+        )
+    ).filter(
+      (candidate) =>
+        candidate.metadata?.nativeRuntimeAssignmentDigest === assignmentDigest &&
+        candidate.metadata?.agentId === input.agent.id &&
+        candidate.profileId === profile!.id &&
+        (!candidate.agentId || candidate.agentId === input.agent.id),
+    );
+  }
   // Gateways created before the agent binding existed have a null agentId, and
   // named-gateway auth only rejects another agent's run token when it is set.
   // The assignment digest includes the agent id, so a reused gateway is this

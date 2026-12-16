@@ -193,7 +193,7 @@ test.describe("Onboarding wizard", () => {
     const source = group.getByRole("radio", { name: /Claude/ });
     await source.focus();
     await page.evaluate(() => document.fonts.ready);
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 10_000)));
 
     const content = [source.locator("img"), source.getByText("Claude", { exact: true })];
     const measureContent = () => Promise.all(content.map((locator) => locator.evaluate((element) => {

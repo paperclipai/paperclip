@@ -17,7 +17,7 @@ import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { companySkillService } from "../services/company-skills.js";
-import { SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY, SKILL_PACKAGE_STORAGE_IO_CONCURRENCY, skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withSkillPackageReadScope } from "../services/skill-package-store.js";
+import { createPackageIoQueue, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY, SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES, SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY, SKILL_PACKAGE_STORAGE_IO_CONCURRENCY, skillPackageStore, skillPackagePaths, skillPackageStorageIoDepth, withPackageIo, withSkillPackageReadScope } from "../services/skill-package-store.js";
 import { skillPackageMaintenance } from "../services/skill-package-maintenance.js";
 import { skillPackageManifest, validateSkillPackageManifest, writeSkillPackageArchive, extractSkillPackageArchive,
   verifySkillPackageDirectory } from "../services/skill-package-files.js";
@@ -796,32 +796,136 @@ describe.skipIf(!support.supported)("external skill packages", () => {
   });
 
   it("bounds cold response lifetimes while cleanup is waiting without blocking warm preparation", async () => {
-    const fixtures = [await fixture(), await fixture(), await fixture()];
-    let bothEntered!: () => void;
-    const started = new Promise<void>(resolve => { bothEntered = resolve; });
+    const fixtures = await Promise.all(
+      Array.from({ length: SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY + 1 }, () => fixture()),
+    );
+    let allEntered!: () => void;
+    const started = new Promise<void>(resolve => { allEntered = resolve; });
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
     let decoded = 0;
     const trim = vi.spyOn(packageCache, "trimSkillPackageCache").mockImplementation(async () => {
-      if (++decoded === 2) bothEntered();
+      if (++decoded === SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY) allEntered();
       await blocked;
     });
-    const reads = fixtures.slice(0, 2).map(f => f.store.versionFiles(f.skills[0]!.version));
+    const reads = fixtures.slice(0, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY).map(f => f.store.versionFiles(f.skills[0]!.version));
     const storageRead = vi.spyOn(storage, "getObject");
     try {
       await started;
-      reads.push(fixtures[2]!.store.versionFiles(fixtures[2]!.skills[0]!.version));
+      const queuedFixture = fixtures[SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY]!;
+      reads.push(queuedFixture.store.versionFiles(queuedFixture.skills[0]!.version));
       expect((await fixtures[0]!.resolve()).every(entry => entry.sourceStatus === "available")).toBe(true);
-      // Let the third metadata/manifest read settle. Its archive and response
-      // must remain queued while two decoded responses are owned by cleanup.
       await new Promise(resolve => setTimeout(resolve, 50));
-      expect(decoded).toBe(2);
-      const third = (await fixtures[2]!.store.descriptor(fixtures[2]!.companyId, fixtures[2]!.id)).storage!;
-      expect(storageRead.mock.calls.filter(call => call[1] === third.archiveKey)).toHaveLength(0);
+      expect(decoded).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      const queuedStorage = (await queuedFixture.store.descriptor(queuedFixture.companyId, queuedFixture.id)).storage!;
+      expect(storageRead.mock.calls.filter(call => call[1] === queuedStorage.archiveKey)).toHaveLength(0);
       release();
       expect((await Promise.all(reads)).every(files => files[0]!.path === "SKILL.md")).toBe(true);
-      expect(trim).toHaveBeenCalledTimes(3);
+      expect(trim).toHaveBeenCalledTimes(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY + 1);
     } finally { release(); await Promise.allSettled(reads); }
+  });
+
+  it("runs up to SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY cold fills concurrently", async () => {
+    const fixtures = await Promise.all(
+      Array.from({ length: SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY }, () => fixture()),
+    );
+    const archiveKeys = new Set(await Promise.all(
+      fixtures.map(async f => (await f.store.descriptor(f.companyId, f.id)).storage!.archiveKey),
+    ));
+    const originalGet = storage.getObject.bind(storage);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let allEntered!: () => void;
+    const allInFlight = new Promise<void>(resolve => { allEntered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(storage, "getObject").mockImplementation(async (...args) => {
+      if (archiveKeys.has(args[1])) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        if (inFlight === SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY) allEntered();
+        try {
+          await gate;
+          return await originalGet(...args);
+        } finally {
+          inFlight--;
+        }
+      }
+      return originalGet(...args);
+    });
+    const reads = Promise.all(fixtures.map(f => f.store.versionFiles(f.skills[0]!.version)));
+    try {
+      await allInFlight;
+      expect(inFlight).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      expect(maxInFlight).toBe(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      release();
+      const results = await reads;
+      expect(results.every(entries => entries[0]!.path === "SKILL.md")).toBe(true);
+    } finally {
+      release();
+      await reads.catch(() => undefined);
+    }
+  });
+
+  it("caps concurrent cold response memory at SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES without starving waiters", async () => {
+    const halfBudget = SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES / 2;
+    const queue = createPackageIoQueue(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY, SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES);
+    let active = 0;
+    let maxActive = 0;
+    const releases: Array<() => void> = [];
+    const startHold = (bytes: number, signal?: AbortSignal) => withPackageIo(
+      () => new Promise<void>(resolve => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        releases.push(() => { active--; resolve(); });
+      }),
+      signal,
+      queue,
+      null,
+      bytes,
+    );
+
+    const large1 = startHold(halfBudget + 1024);
+    await vi.waitFor(() => expect(active).toBe(1));
+
+    const abortHead = new AbortController();
+    const blockedHead = startHold(halfBudget, abortHead.signal);
+    const smallFollower = startHold(1024);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(active).toBe(1);
+    expect(queue.waiting).toHaveLength(2);
+
+    abortHead.abort(new Error("cancelled"));
+    await expect(blockedHead).rejects.toThrow("cancelled");
+    await vi.waitFor(() => expect(active).toBe(2));
+    expect(queue.activeBytes).toBe(halfBudget + 2048);
+    expect(queue.waiting).toHaveLength(0);
+
+    while (releases.length > 0) releases.shift()!();
+    await Promise.all([large1, smallFollower]);
+
+    maxActive = 0;
+    const fill1 = startHold(halfBudget);
+    const fill2 = startHold(halfBudget);
+    await vi.waitFor(() => expect(active).toBe(2));
+
+    const small1 = startHold(1024);
+    const small2 = startHold(1024);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(active).toBe(2);
+    expect(maxActive).toBe(2);
+    expect(queue.activeBytes).toBe(SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES);
+    expect(queue.waiting).toHaveLength(2);
+
+    releases.shift()!();
+    await vi.waitFor(() => expect(active).toBe(3));
+    expect(queue.activeBytes).toBe(halfBudget + 2048);
+
+    while (releases.length > 0) releases.shift()!();
+    await Promise.all([fill1, fill2, small1, small2]);
+    expect(queue.active).toBe(0);
+    expect(queue.activeBytes).toBe(0);
+    expect(queue.waiting).toHaveLength(0);
   });
 
   it.each(["manifest", "files"] as const)("does not load queued legacy bodies for %s reads", async kind => {
