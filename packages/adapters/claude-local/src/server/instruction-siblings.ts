@@ -4,7 +4,6 @@ import path from "node:path";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 
 export interface InstructionSiblingFile {
-  /** POSIX-style path relative to the directory that holds the entry instructions file. */
   relativePath: string;
   contents: string;
 }
@@ -13,26 +12,13 @@ export const INSTRUCTION_SIBLING_LIMITS = {
   maxFiles: 64,
   maxFileBytes: 256 * 1024,
   maxTotalBytes: 1024 * 1024,
-  /** Directory entries processed across the whole walk, hidden ones included. Each directory is still listed in full. */
   maxEntriesVisited: 2048,
 } as const;
 
-/** Name the prompt bundle gives to the entry instructions file. Siblings must not replace it. */
 export const BUNDLE_ENTRY_FILE_NAME = "agent-instructions.md";
 
 const byCodeUnit = (left: string, right: string) => (left < right ? -1 : 1);
 
-/**
- * Collect the Markdown files that sit next to an agent's entry instructions file,
- * so they can travel to a remote execution target together with the entry file.
- * Reads regular `.md` files (extension matched case-insensitively). Silently skips
- * hidden entries, other files and the entry file itself. Skips, with a warning, symlinked
- * `.md` files, files over `maxFileBytes`, unreadable files and directories, and a top-level
- * file with the reserved bundle entry name. Descends at most
- * `maxDepth` directory levels. Stops the whole walk at `maxFiles`, `maxTotalBytes`
- * or `maxEntriesVisited`. Entries are walked and returned in code-unit order, so the
- * selected files and the prompt bundle key do not depend on the host locale.
- */
 export async function readInstructionSiblingFiles(input: {
   entryFilePath: string;
   maxDepth: number;
@@ -71,7 +57,7 @@ export async function readInstructionSiblingFiles(input: {
         );
         return;
       }
-      if (entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
       const relativePath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
         if (depth < maxDepth) await walk(relativePath, depth + 1);

@@ -67,6 +67,28 @@ describe("readInstructionSiblingFiles", () => {
     expect(twoLevels.map((file) => file.relativePath)).toEqual(["memory/deep/old.md", "memory/notes.md"]);
   });
 
+  it("does not enter node_modules, so dependencies cannot use up the scan limits", async () => {
+    const dir = await makeInstructionsDir();
+    const { maxFiles } = INSTRUCTION_SIBLING_LIMITS;
+    for (const modulesDir of ["node_modules", path.join("memory", "node_modules")]) {
+      await mkdir(path.join(dir, modulesDir), { recursive: true });
+      for (let index = 0; index <= maxFiles; index += 1) {
+        await writeFile(path.join(dir, modulesDir, `package-${index}.md`), "dependency\n", "utf8");
+      }
+    }
+    await writeFile(path.join(dir, "memory", "notes.md"), "notes\n", "utf8");
+    await writeFile(path.join(dir, "zz-late.md"), "late\n", "utf8");
+
+    const files = await readInstructionSiblingFiles({
+      entryFilePath: path.join(dir, "AGENTS.md"),
+      maxDepth: 4,
+      onLog,
+    });
+
+    expect(files.map((file) => file.relativePath)).toEqual(["memory/notes.md", "zz-late.md"]);
+    expect(onLog).not.toHaveBeenCalled();
+  });
+
   it("does not follow symlinks out of the instructions directory and reports a skipped one", async () => {
     const dir = await makeInstructionsDir();
     const outside = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-outside-"));

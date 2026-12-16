@@ -101,7 +101,6 @@ async function buildClaudePromptBundleKey(input: {
   } else {
     hash.update("instructions:none\n");
   }
-  // Absent for local runs, so their bundle keys, and the sessions saved under them, do not change.
   for (const sibling of input.siblingFiles) {
     hash.update(`instructions-sibling:${sibling.relativePath}\n`);
     hash.update(sibling.contents);
@@ -144,7 +143,6 @@ export async function prepareClaudePromptBundle(input: {
   companyId: string;
   skills: SkillEntry[];
   instructionsContents: string | null;
-  /** Files that sit next to the entry instructions file and must travel with it to a remote target. */
   siblingFiles?: InstructionSiblingFile[];
   onLog: AdapterExecutionContext["onLog"];
 }): Promise<ClaudePromptBundle> {

@@ -546,7 +546,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
     }
   }
-  // A remote target cannot read the server's instructions directory, so send the sibling files along.
   const instructionSiblingFiles = executionTargetIsRemote && instructionsFilePath && combinedInstructionsContents
     ? await readInstructionSiblingFiles({
         entryFilePath: instructionsFilePath,
