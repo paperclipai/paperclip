@@ -345,11 +345,16 @@ describeEmbeddedPostgres("activity service", () => {
     const failedId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: failedId, companyId, agentId, issueId, runtimeMode: "legacy", status: "failed",
       errorCode: "adapter_failed", invocationSource: "assignment", contextSnapshot: { issueId }, finishedAt: new Date() });
-    const runs = await activityService(db).runsForIssue(companyId, issueId, null, undefined, undefined, { skipLivenessBackfill: true });
-    const marked = (id: string) => runs.find(run => run.runId === id)?.systemCancellationWithoutExecution;
-    expect(marked(stale)).toBe(true);
-    expect(marked(withMessage)).toBe(false);
-    expect(marked(failedId)).toBe(false);
+    const service = activityService(db);
+    const options = { skipLivenessBackfill: true };
+    const runs = await service.runsForIssue(companyId, issueId, null, undefined, undefined, options);
+    const batch = await service.runsForIssues(companyId, [issueId], null, 3, options);
+    for (const result of [runs, batch.get(issueId)]) {
+      const marked = (id: string) => result?.find(run => run.runId === id)?.systemCancellationWithoutExecution;
+      expect(marked(stale)).toBe(true);
+      expect(marked(withMessage)).toBe(false);
+      expect(marked(failedId)).toBe(false);
+    }
   });
 
   it("tells the task view whether a failed /swarm needs the person before Retry, and nothing more", async () => {
