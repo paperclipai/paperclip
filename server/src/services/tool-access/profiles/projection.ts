@@ -1,5 +1,20 @@
 import { toolApplications, toolCatalogEntries, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolCatalogSummaryEntry, ToolConnection, ToolProfile, ToolProfileBinding, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummaryView, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import {
+  connectionInstructionContext,
+  connectionInstructionsConfig,
+  getConnectableAppDefinition,
+  isRetiredComposioConnection,
+  type ToolCatalogSummaryEntry,
+  type ToolConnection,
+  type ToolProfile,
+  type ToolProfileBinding,
+  type ToolProfileEffectiveConnectionsView,
+  type ToolProfileEffectiveSummaryView,
+  type ToolProfileEntry,
+  type ToolProfileNewToolReviewItem,
+  type ToolProfileSummary,
+  type ToolProfileWithDetails,
+} from "@paperclipai/shared";
 
 export function toProfile(row: typeof toolProfiles.$inferSelect): ToolProfile {
   return {
@@ -122,18 +137,98 @@ export const profileEffectiveConnectionsCatalogColumns = {
   riskLevel: toolCatalogEntries.riskLevel,
 };
 
+export type EffectiveConnectionSummary = ToolConnection;
+
+export interface EffectiveConnectionSummaryInput
+  extends Omit<
+    ToolConnection,
+    | "transportConfig"
+    | "config"
+    | "credentialSecretRefs"
+    | "credentialRefs"
+    | "externalCredential"
+    | "healthMessage"
+    | "lastError"
+    | "installs"
+  > {
+  config?: Record<string, unknown> | null;
+  transportConfig?: Record<string, unknown> | null;
+}
+
+function sanitizeEffectiveConnectionInstructionConfig(
+  input: Pick<EffectiveConnectionSummaryInput, "agentInstructions" | "config" | "transportConfig">,
+): Record<string, unknown> {
+  if (!input.agentInstructions) return {};
+  const merged = connectionInstructionsConfig(input);
+  const sourceTemplateKey =
+    typeof merged.sourceTemplateKey === "string" && merged.sourceTemplateKey.length > 0
+      ? merged.sourceTemplateKey
+      : undefined;
+  const connectionMethodKey =
+    typeof merged.connectionMethodKey === "string" && merged.connectionMethodKey.length > 0
+      ? merged.connectionMethodKey
+      : undefined;
+  const app = getConnectableAppDefinition(sourceTemplateKey ?? "");
+  const context = connectionInstructionContext(app, merged);
+  const sanitized: Record<string, unknown> = {};
+  if (sourceTemplateKey) sanitized.sourceTemplateKey = sourceTemplateKey;
+  if (connectionMethodKey) sanitized.connectionMethodKey = connectionMethodKey;
+  if (context !== null && Object.keys(context).length > 0) {
+    sanitized.methodConfig = context;
+  }
+  return sanitized;
+}
+
+export function projectEffectiveConnectionSummary(
+  input: EffectiveConnectionSummaryInput,
+): ToolConnection {
+  const retired = isRetiredComposioConnection({
+    transport: input.transport,
+    config: input.config,
+  });
+  return {
+    id: input.id,
+    companyId: input.companyId,
+    applicationId: input.applicationId,
+    name: input.name,
+    uid: input.uid,
+    connectionKind: input.connectionKind,
+    connectionPurpose: input.connectionPurpose,
+    ownership: input.ownership,
+    transport: input.transport,
+    authKind: input.authKind,
+    credentialSource: input.credentialSource,
+    credentialPolicy: input.credentialPolicy,
+    status: input.status ?? "draft",
+    enabled: Boolean(input.enabled) && !retired,
+    agentInstructions: input.agentInstructions ?? null,
+    config: sanitizeEffectiveConnectionInstructionConfig(input),
+    transportConfig: {},
+    credentialSecretRefs: [],
+    healthStatus: retired ? "error" : input.healthStatus,
+    healthCheckedAt: input.healthCheckedAt,
+    lastError: null,
+    createdByAgentId: input.createdByAgentId,
+    createdByUserId: input.createdByUserId,
+    createdAt: input.createdAt,
+    updatedAt: input.updatedAt,
+  };
+}
+
 export function projectEffectiveToolProfileConnections(input: {
   agentId: string;
   profileIds: string[];
-  allowedCatalogIds: ReadonlySet<string>;
-  eligibleCatalog: ReadonlyArray<Pick<ProfileCatalogMatch, "id" | "connectionId">>;
+  allowedConnectionIds?: ReadonlyArray<string>;
+  allowedCatalogIds?: ReadonlySet<string>;
+  eligibleCatalog?: ReadonlyArray<Pick<ProfileCatalogMatch, "id" | "connectionId">>;
   installedConnections: ToolConnection[];
 }): ToolProfileEffectiveConnectionsView {
-  const allowedConnectionIds = [...new Set(
-    input.eligibleCatalog
-      .filter((entry) => input.allowedCatalogIds.has(entry.id))
-      .map((entry) => entry.connectionId),
-  )].sort((a, b) => a.localeCompare(b));
+  const rawAllowedConnectionIds = input.allowedConnectionIds
+    ?? (input.eligibleCatalog ?? [])
+      .filter((entry) => input.allowedCatalogIds?.has(entry.id) ?? false)
+      .map((entry) => entry.connectionId);
+  const allowedConnectionIds = [...new Set(rawAllowedConnectionIds)]
+    .sort((a, b) => a.localeCompare(b));
   return {
     agentId: input.agentId,
     profileIds: input.profileIds,
