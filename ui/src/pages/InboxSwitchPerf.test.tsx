@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { applyLiveEventFreeQueryDefaults } from "@/lib/live-reconcile";
 import { queryKeys } from "@/lib/queryKeys";
 import { buildMineRevealSources, mineRevealSourcesQueryKey } from "@/lib/inbox-mine-reveal-sources";
 import { inboxMineContextKey } from "@/hooks/useInboxMineIssues";
@@ -190,7 +191,9 @@ describe("Inbox large-list mount, view switch, and order-commit budgets", () => 
     api.liveRuns.mockResolvedValue([]);
     api.getSession.mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
 
-    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    // Match production QueryClient defaults from ui/src/main.tsx
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+    applyLiveEventFreeQueryDefaults(client);
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -234,7 +237,7 @@ describe("Inbox large-list mount, view switch, and order-commit budgets", () => 
       // post-mount double-render would immediately exceed ROW_COUNT * 2.
       expect(statusIconSpy.mock.calls.length).toBeLessThanOrEqual(ROW_COUNT * 2);
 
-      // Fresh cached auxiliary queries owned by Inbox must not immediately re-fetch on mount
+      // Fresh cached auxiliary queries must not immediately re-fetch on mount under app defaults
       expect(api.getSession).not.toHaveBeenCalled();
       expect(api.approvals).not.toHaveBeenCalled();
       expect(api.joinRequests).not.toHaveBeenCalled();
@@ -242,6 +245,7 @@ describe("Inbox large-list mount, view switch, and order-commit budgets", () => 
       expect(api.projects).not.toHaveBeenCalled();
       expect(api.labels).not.toHaveBeenCalled();
       expect(api.directory).not.toHaveBeenCalled();
+      expect(api.experimentalSettings).not.toHaveBeenCalled();
     } finally {
       statusIconSpy.mockRestore();
     }

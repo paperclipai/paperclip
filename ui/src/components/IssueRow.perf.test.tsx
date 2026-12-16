@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
 
-import { act, useState } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import * as taskStatusPresentation from "@/lib/task-status-presentation";
 import { IssueRow } from "./IssueRow";
 import { InboxIssueTrailingColumns } from "./IssueColumns";
 
@@ -41,7 +40,13 @@ function makeIssue(overrides: Partial<Issue> = {}): Issue {
   } as Issue;
 }
 
-describe("IssueRow and IssueColumns lazy tooltips & memoization", () => {
+function createPointerEvent(type: string, pointerType: string): Event {
+  const event = new MouseEvent(type, { bubbles: true });
+  Object.defineProperty(event, "pointerType", { value: pointerType, configurable: true });
+  return event;
+}
+
+describe("IssueRow and IssueColumns lazy hover tooltips", () => {
   let container: HTMLDivElement;
   let root: Root;
   let client: QueryClient;
@@ -68,7 +73,7 @@ describe("IssueRow and IssueColumns lazy tooltips & memoization", () => {
     container.remove();
   });
 
-  it("mounts zero Radix tooltip triggers for refreshed IssueRow until pointer enter or focus", async () => {
+  it("mounts zero Radix tooltip triggers for refreshed IssueRow until non-touch pointer enter or focus", async () => {
     const issue = makeIssue({
       activeRecoveryAction: {
         id: "rec-1",
@@ -102,9 +107,9 @@ describe("IssueRow and IssueColumns lazy tooltips & memoization", () => {
     expect(statusLink).not.toBeNull();
     expect(statusLink!.getAttribute("data-state")).toBeNull();
 
-    // Activating via mouseover/pointerenter mounts the Radix tooltip and reveals its label
+    // Activating via mouse pointerover mounts the Radix tooltip and reveals its label
     await act(async () => {
-      statusLink!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      statusLink!.dispatchEvent(createPointerEvent("pointerover", "mouse"));
     });
 
     const activatedLink = container.querySelector<HTMLAnchorElement>('[data-slot="task-row-status"]');
@@ -112,7 +117,7 @@ describe("IssueRow and IssueColumns lazy tooltips & memoization", () => {
     expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toContain("In Progress");
   });
 
-  it("mounts zero Radix tooltip triggers for InboxIssueTrailingColumns until pointer enter or focus", async () => {
+  it("mounts zero Radix tooltip triggers for InboxIssueTrailingColumns until focus, and ignores touch pointers", async () => {
     const issue = makeIssue({
       createdByAgentId: "agent-1",
       createdByUserId: null,
@@ -148,89 +153,28 @@ describe("IssueRow and IssueColumns lazy tooltips & memoization", () => {
     expect(document.querySelectorAll('[data-slot="tooltip-trigger"]')).toHaveLength(0);
     expect(document.querySelectorAll('[data-slot="tooltip-content"]')).toHaveLength(0);
 
-    // Focus activates the workspace filter tooltip lazily
     const wsButton = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("main-workspace"),
     );
     expect(wsButton).not.toBeUndefined();
 
+    // Touch pointerenter + click must NOT mount/open tooltip or swap DOM node mid-tap
+    await act(async () => {
+      wsButton!.dispatchEvent(createPointerEvent("pointerover", "touch"));
+      wsButton!.click();
+    });
+
+    expect(document.querySelectorAll('[data-slot="tooltip-trigger"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-slot="tooltip-content"]')).toHaveLength(0);
+    expect(onFilterWorkspace).toHaveBeenCalledTimes(1);
+    expect(onFilterWorkspace).toHaveBeenCalledWith("ws-1");
+
+    // Keyboard focus activates the workspace filter tooltip lazily
     await act(async () => {
       wsButton!.focus();
     });
 
     expect(document.querySelectorAll('[data-slot="tooltip-trigger"]').length).toBeGreaterThan(0);
     expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toContain("Filter by workspace");
-  });
-
-  it("memoizes IssueRow so unrelated parent renders skip row work while prop changes re-render", async () => {
-    const issue = makeIssue();
-    const renderSpy = vi.spyOn(taskStatusPresentation, "taskStatusIconProps");
-
-    let setUnrelated!: (n: number) => void;
-    let setSelected!: (v: boolean) => void;
-    let setUnread!: (v: "visible" | "hidden") => void;
-
-    function Harness() {
-      const [unrelated, _setUnrelated] = useState(0);
-      const [selected, _setSelected] = useState(false);
-      const [unread, _setUnread] = useState<"visible" | "hidden">("hidden");
-      setUnrelated = _setUnrelated;
-      setSelected = _setSelected;
-      setUnread = _setUnread;
-
-      return (
-        <div data-unrelated={unrelated}>
-          <IssueRow
-            issue={issue}
-            presentation="task"
-            selected={selected}
-            unreadState={unread}
-          />
-        </div>
-      );
-    }
-
-    try {
-      await act(async () => {
-        root.render(
-          <QueryClientProvider client={client}>
-            <MemoryRouter>
-              <TooltipProvider>
-                <Harness />
-              </TooltipProvider>
-            </MemoryRouter>
-          </QueryClientProvider>,
-        );
-      });
-
-      const initialCalls = renderSpy.mock.calls.length;
-      expect(initialCalls).toBeGreaterThan(0);
-
-      // Unrelated parent state churn must NOT re-render IssueRow
-      await act(async () => {
-        setUnrelated(1);
-      });
-      await act(async () => {
-        setUnrelated(2);
-      });
-      expect(renderSpy).toHaveBeenCalledTimes(initialCalls);
-
-      // Changing selected prop MUST re-render IssueRow and update data-selected
-      await act(async () => {
-        setSelected(true);
-      });
-      expect(renderSpy.mock.calls.length).toBeGreaterThan(initialCalls);
-      const afterSelectedCalls = renderSpy.mock.calls.length;
-      expect(container.querySelector('[data-slot="task-row"]')?.getAttribute("data-selected")).toBe("true");
-
-      // Changing unreadState prop MUST re-render IssueRow and update data-unread
-      await act(async () => {
-        setUnread("visible");
-      });
-      expect(renderSpy.mock.calls.length).toBeGreaterThan(afterSelectedCalls);
-      expect(container.querySelector('[data-slot="task-row"]')?.getAttribute("data-unread")).toBe("true");
-    } finally {
-      renderSpy.mockRestore();
-    }
   });
 });

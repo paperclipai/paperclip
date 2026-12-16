@@ -890,7 +890,6 @@ function StreamlinedInbox({
   const { data: experimentalSettings, isLoading: isSettingsLoading } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const experimentalSettingsLoaded = experimentalSettings !== undefined;
   const [searchQuery, setSearchQuery] = useState("");
@@ -933,7 +932,6 @@ function StreamlinedInbox({
   const { data: session, isLoading: isSessionLoading } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const canArchiveTaskFromTab = canArchiveFromTab || (isTasksUnread && !!currentUserId);
@@ -960,20 +958,17 @@ function StreamlinedInbox({
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
 
   const { data: projects, isLoading: isProjectsLoading } = useQuery({
     queryKey: queryKeys.projects.list(selectedCompanyId!, { includeArchived: true }),
     queryFn: () => projectsApi.list(selectedCompanyId!, { includeArchived: true }),
     enabled: !!selectedCompanyId,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const { data: labels } = useQuery({
     queryKey: queryKeys.issues.labels(selectedCompanyId!),
     queryFn: () => issuesApi.listLabels(selectedCompanyId!),
     enabled: !!selectedCompanyId,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
@@ -1010,7 +1005,6 @@ function StreamlinedInbox({
     queryFn: ({ signal }) =>
       approvalsApi.list(selectedCompanyId!, undefined, { signal, timeoutMs: INBOX_OPTIONAL_READ_TIMEOUT_MS }),
     enabled: !!selectedCompanyId,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
 
   const {
@@ -1034,8 +1028,7 @@ function StreamlinedInbox({
       }
     },
     enabled: !!selectedCompanyId,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
-    });
+  });
 
   // Saved values stand in while a read is pending or after a transient failure;
   // a refusal (403/404) or a server answer replaces them.
@@ -1214,7 +1207,6 @@ function StreamlinedInbox({
     queryFn: ({ signal }) =>
       accessApi.listUserDirectory(selectedCompanyId!, { signal, timeoutMs: INBOX_OPTIONAL_READ_TIMEOUT_MS }),
     enabled: !!selectedCompanyId,
-    staleTime: INBOX_HOT_PATH_STALE_MS,
   });
   const [archivingIssueIds, setArchivingIssueIds] = useState<Set<string>>(new Set());
   const [undoableArchiveIssueIds, setUndoableArchiveIssueIds] = useState<string[]>([]);
