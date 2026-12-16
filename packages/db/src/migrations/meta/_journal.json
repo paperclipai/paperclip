@@ -3851,6 +3851,13 @@
       "when": 1797401319363,
       "tag": "0551_regular_puck",
       "breakpoints": true
+    },
+    {
+      "idx": 552,
+      "version": "7",
+      "when": 1797431195521,
+      "tag": "0552_strong_justin_hammer",
+      "breakpoints": true
     }
   ]
 }

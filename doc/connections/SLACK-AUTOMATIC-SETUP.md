@@ -99,7 +99,8 @@ off across repeated invitations, reconnects, and inventory refreshes.
 
 A bare @mention starts a normal agent conversation. Paperclip creates the task,
 subscribes to the Slack thread, and starts the agent; later replies in that thread
-continue the same task without another mention. Normal account and channel access
+continue the same task without another mention. The **Replies in channel threads**
+setting can limit this to replies that mention the bot. Normal account and channel access
 rules still apply, and repeated Slack deliveries do not create duplicate tasks.
 
 A native Slack thread keeps the same task in channels and DMs, including after

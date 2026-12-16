@@ -10,6 +10,7 @@ import {
   CHAT_CONCURRENCY_POLICIES,
   CHAT_DELIVERY_STATES,
   CHAT_ENDPOINT_STATUSES,
+  CHAT_THREAD_REPLY_MODES,
   CHAT_EVENT_KINDS,
   CHAT_FILE_TRANSFER_PHASES,
   CHAT_IDENTITY_LINK_STATUSES,
@@ -101,6 +102,7 @@ export const updateChatEndpointSchema = z
     slackSetupMethod: z.enum(["managed", "automatic", "manual", "existing"]).optional(),
     allowDirectMessages: z.boolean().optional(),
     requireAtMention: z.boolean().optional(),
+    threadReplyMode: z.enum(CHAT_THREAD_REPLY_MODES).optional(),
     allowGroupChats: z.boolean().optional(),
     allowUnlinkedPeople: z.boolean().optional(),
   })
@@ -157,6 +159,7 @@ export const replaceChatEndpointResourcesSchema = z
             id: z.string().uuid(),
             enabled: z.boolean().optional(),
             executionDefaults: chatExecutionDefaultsSchema.nullable().optional(),
+            threadReplyMode: z.enum(CHAT_THREAD_REPLY_MODES).nullable().optional(),
           })
           .strict(),
       )

@@ -1,0 +1,3 @@
+ALTER TABLE "chat_endpoint_resources" ADD COLUMN IF NOT EXISTS "thread_reply_mode" text;--> statement-breakpoint
+ALTER TABLE "chat_endpoints" ADD COLUMN IF NOT EXISTS "thread_reply_mode" text DEFAULT 'every_reply' NOT NULL;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "chat_deliveries_thread_message_idx" ON "chat_deliveries" USING btree ("endpoint_id","provider_event_id" collate "C");

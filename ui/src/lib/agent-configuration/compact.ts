@@ -50,6 +50,7 @@ export function compactAgentConfiguration(document: AgentConfigurationDocument):
     const resources = row.resources?.filter(resource => resource.enabled).map(resource => ({
       id: resource.id, enabled: true,
       ...(resource.executionDefaults ? { executionDefaults: resource.executionDefaults } : {}),
+      ...(resource.threadReplyMode ? { threadReplyMode: resource.threadReplyMode } : {}),
     }));
     return { id: row.id, provider: row.provider,
       ...(Object.keys(settings).length ? { settings } : {}), ...(resources?.length ? { resources } : {}),

@@ -211,7 +211,7 @@ Slack app settings include **Require at-mention in channels** directly below
 **Allow direct messages**. It defaults to on for new Slack connections. Existing connections
 keep their saved setting; the setting applies only to channels.
 When enabled, each top-level channel message must explicitly @mention the connected
-bot. Replies in existing channel threads do not require an @mention. Direct messages never require
+bot. The **Replies in channel threads** setting controls replies in existing channel threads. Direct messages never require
 an @mention, but must be enabled with **Allow direct messages** and pass the usual
 sender authorization checks. Top-level DMs remain a linear conversation with
 top-level replies; use a private channel for conversations organized into threads.
@@ -222,3 +222,19 @@ is enabled. Send a new mention to start it again. Unmentioned thread replies and
 DM inputs do not trigger this cancellation.
 This setting does not cancel work that has already started or revoke its Slack
 tool access.
+
+## Choose which thread replies the bot answers
+
+**Replies in channel threads** controls replies after a thread starts:
+
+- **Answer every reply** (default): each reply continues the task.
+- **Answer every reply until a second person writes, then only @mentions**: one person
+  can talk with the bot without mentions. After a second person writes in the thread,
+  each reply from any person must @mention the bot. Messages from bots do not count as
+  a second person.
+- **Answer only @mentions**: each reply must @mention the bot.
+
+Each channel uses the connection setting unless you select a different value for that
+channel under **Allowed Channels**. A change applies to the next message. Other replies
+do not reach the agent, and Paperclip does not keep their text. Direct messages are not
+affected.

@@ -13,7 +13,7 @@ import {
   assertChatExecutionDefaultsAccess,
   normalizeChatExecutionDefaultsForProvider,
 } from "../chat-execution-defaults.js";
-import type { ChatExecutionDefaults, ChatEndpointSetupState } from "@paperclipai/shared";
+import type { ChatExecutionDefaults, ChatEndpointSetupState, ChatThreadReplyMode } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../errors.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { notifyChatDeliveryWork, notifyChatEndpointWork } from "../chat-work-notifications.js";
@@ -187,7 +187,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
 
   async function replaceResources(
     endpointId: string,
-    updates: Array<{ id: string; enabled?: boolean; executionDefaults?: ChatExecutionDefaults | null }>,
+    updates: Array<{ id: string; enabled?: boolean; executionDefaults?: ChatExecutionDefaults | null; threadReplyMode?: ChatThreadReplyMode | null }>,
     actorUserId?: string | null,
     options?: { initialGitHubImport?: boolean; managementContext?: ConnectionManagementContext },
   ) {
@@ -197,7 +197,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
 
   async function updateResourceSelection(
     endpointId: string,
-    updates: Array<{ id: string; enabled?: boolean; executionDefaults?: ChatExecutionDefaults | null }>,
+    updates: Array<{ id: string; enabled?: boolean; executionDefaults?: ChatExecutionDefaults | null; threadReplyMode?: ChatThreadReplyMode | null }>,
     actorUserId?: string | null,
     options?: { initialGitHubImport?: boolean; allGitHubRepositoriesEnabled?: boolean; managementContext?: ConnectionManagementContext },
   ) {
@@ -207,6 +207,8 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
     const bulk = options?.allGitHubRepositoriesEnabled !== undefined;
     if (bulk && initial.endpoint.provider !== "github") throw badRequest("Only GitHub repositories support toggle all");
     if (updates.length === 0 && initial.endpoint.provider !== "github") return;
+    if (initial.endpoint.provider !== "slack" && updates.some((entry) => entry.threadReplyMode !== undefined))
+      throw unprocessable("Thread reply mode only applies to Slack connections");
     if (initial.endpoint.provider === "imessage-photon" && initial.endpoint.botExternalId?.startsWith("photon-project:") && updates.some((entry) => entry.enabled))
       throw unprocessable("Photon shared channels support direct messages only; groups cannot be enabled");
     await withCredentialMutationLease(
@@ -247,6 +249,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
               availability: chatEndpointResources.availability,
               enabled: chatEndpointResources.enabled,
               executionDefaults: chatEndpointResources.executionDefaults,
+              threadReplyMode: chatEndpointResources.threadReplyMode,
             })
             .from(chatEndpointResources)
             .where(
@@ -288,6 +291,10 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
           for (const entry of selectedUpdates) {
             if (entry.enabled !== undefined) finalEnabled.set(entry.id, entry.enabled);
           }
+          const finalThreadReplyMode = new Map(rows.map((row) => [row.id, row.threadReplyMode]));
+          for (const entry of selectedUpdates) {
+            if (entry.threadReplyMode !== undefined) finalThreadReplyMode.set(entry.id, entry.threadReplyMode);
+          }
           const finalDefaults = new Map(rows.map((row) => [row.id, row.executionDefaults]));
           for (const entry of selectedUpdates) {
             if (entry.executionDefaults === undefined) continue;
@@ -304,11 +311,11 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
             finalDefaults.set(entry.id, normalizedDefaults);
           }
           const changes = rows
-            .filter((row) => row.enabled !== finalEnabled.get(row.id) || JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)))
+            .filter((row) => row.enabled !== finalEnabled.get(row.id) || row.threadReplyMode !== finalThreadReplyMode.get(row.id) || JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)))
             .map((row) => ({
               resourceId: row.id,
-              before: { enabled: row.enabled, ...(JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)) ? { executionDefaults: row.executionDefaults } : {}) },
-              after: { enabled: finalEnabled.get(row.id)!, ...(JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)) ? { executionDefaults: finalDefaults.get(row.id) } : {}) },
+              before: { enabled: row.enabled, ...(JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)) ? { executionDefaults: row.executionDefaults } : {}), ...(row.threadReplyMode !== finalThreadReplyMode.get(row.id) ? { threadReplyMode: row.threadReplyMode } : {}) },
+              after: { enabled: finalEnabled.get(row.id)!, ...(JSON.stringify(row.executionDefaults) !== JSON.stringify(finalDefaults.get(row.id)) ? { executionDefaults: finalDefaults.get(row.id) } : {}), ...(row.threadReplyMode !== finalThreadReplyMode.get(row.id) ? { threadReplyMode: finalThreadReplyMode.get(row.id) } : {}) },
             }));
           if (changes.some(change => !change.before.enabled && change.after.enabled)) {
             await notifyChatCompanyAuthorityChange(tx, { companyId: endpoint.companyId });
@@ -331,6 +338,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
               .update(chatEndpointResources)
               .set({
                 enabled: entry.enabled,
+                threadReplyMode: entry.threadReplyMode,
                 ...(entry.executionDefaults !== undefined
                   ? { executionDefaults: normalizeChatExecutionDefaultsForProvider(endpoint.provider, entry.executionDefaults) }
                   : {}),

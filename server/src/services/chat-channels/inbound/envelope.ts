@@ -360,7 +360,12 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
         providerMessageId: message.id,
         providerSentAt: providerSentAt?.toISOString() ?? null,
       },
-      filtering: { contentRetained: false },
+      filtering: {
+        contentRetained: false,
+        ...(endpoint.provider === "slack" && !thread.isDM
+          ? { externalSenderId: normalized.principal.externalId }
+          : {}),
+      },
     };
     return { githubAutomatic, githubIssue, githubManual, providerEventId, surfaceKind, addressed, eventKind, endpointRuntime, nativeInboundAttachments, unavailableTeamsReferences, providerSentAt, providerUrl, normalized, redactedDestinationNormalized };
   }
