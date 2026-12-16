@@ -398,5 +398,13 @@ export const heartbeatRuns = pgTable(
       )
       .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
+    companyAgentCreatedIdIdx: index("heartbeat_runs_company_agent_created_id_idx")
+      .on(
+        table.companyId,
+        table.agentId,
+        table.createdAt.desc().nullsFirst(),
+        table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
   }),
 );
