@@ -173,18 +173,18 @@
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:436",
+      "id": "skill:skills/paperclip/SKILL.md:505",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L436:standalone-decisions",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L505:standalone-decisions",
       "heading": "Standalone Decisions",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:540",
+      "id": "skill:skills/paperclip/SKILL.md:569",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L540:mcp-tool-approval-gates",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L569:mcp-tool-approval-gates",
       "heading": "MCP Tool Approval Gates",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
