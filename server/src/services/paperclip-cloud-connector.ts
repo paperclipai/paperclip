@@ -342,7 +342,7 @@ export function paperclipCloudConnectorConfigFromEnv(
   };
 }
 
-export function createPaperclipCloudConnector(input: {
+function createPaperclipCloudConnectorInternal(input: {
   config: PaperclipCloudConnectorConfig;
   request?: typeof fetch;
   now?: () => number;
@@ -1001,8 +1001,15 @@ export function createPaperclipCloudConnector(input: {
       return acknowledged;
     },
   };
-  readStatusCapabilitiesByConnector.set(connector, readStatusCapabilities);
-  return connector;
+  return { connector, readStatusCapabilities };
+}
+
+export function createPaperclipCloudConnector(input: {
+  config: PaperclipCloudConnectorConfig;
+  request?: typeof fetch;
+  now?: () => number;
+}) {
+  return createPaperclipCloudConnectorInternal(input).connector;
 }
 
 function parseCloudHandoff(value: unknown): { kind: "paperclip_cloud"; session: string } | undefined {
@@ -1086,10 +1093,6 @@ type CapabilityCacheEntry = CapabilityState & {
 
 const capabilityCache = new Map<string, CapabilityCacheEntry>();
 const capabilityInFlight = new Map<string, Promise<CapabilityState>>();
-const readStatusCapabilitiesByConnector = new WeakMap<
-  object,
-  () => Promise<CapabilityState & { confirmed: boolean; transientFailure: boolean }>
->();
 let capabilityCacheGeneration = 0;
 const CONFIRMED_CAPABILITIES_TTL_MS = 60_000;
 const CONFIRMED_CAPABILITIES_MAX_STALE_MS = 10 * 60_000;
@@ -1115,15 +1118,8 @@ function refreshCapabilitiesForKey(
 
   const generation = capabilityCacheGeneration;
   const promise = (async (): Promise<CapabilityState> => {
-    const connector = createPaperclipCloudConnector({ config });
-    const readStatus = readStatusCapabilitiesByConnector.get(connector);
-    const { profiles, mcpOAuthRelay, confirmed, transientFailure } = readStatus
-      ? await readStatus()
-      : {
-          ...(await connector.readCapabilities()),
-          mcpOAuthRelay: lastKnownMcpOAuthRelay.get(key) ?? null,
-          transientFailure: false,
-        };
+    const { readStatusCapabilities } = createPaperclipCloudConnectorInternal({ config });
+    const { profiles, mcpOAuthRelay, confirmed, transientFailure } = await readStatusCapabilities();
     const nowMs = Date.now();
     // An unanswered check keeps its fallback only briefly, so the next gallery
     // read soon asks Cloud again without sending one request per read to a

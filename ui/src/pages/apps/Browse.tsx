@@ -184,6 +184,12 @@ function aggregatorLastCompletedAtMs(data: AggregatorAppsResponse | undefined): 
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+function isAggregatorSyncFresh(completedAtMs: number | undefined, nowMs = Date.now()): boolean {
+  if (completedAtMs === undefined) return false;
+  const elapsed = nowMs - completedAtMs;
+  return elapsed >= 0 && elapsed < AGGREGATOR_SYNC_INTERVAL_MS;
+}
+
 /** Hand-picked for the "New and noteworthy" shelf; the catalog has no added-on date to sort by. */
 const PLUGIN_ADD_OPTIONS: PluginsAddOption[] = [
   { id: "mcp", title: "MCP server URL", description: "A custom or self-hosted MCP server.", href: "/apps/byo" },
@@ -573,10 +579,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       queryFn: async ({ signal }: { signal: AbortSignal }) => {
         const data = await toolsApi.listAggregatorApps(connection.id, { signal });
         const completedAtMs = aggregatorLastCompletedAtMs(data);
-        if (completedAtMs !== undefined && completedAtMs > 0) {
+        const nowMs = Date.now();
+        if (completedAtMs !== undefined && isAggregatorSyncFresh(completedAtMs, nowMs)) {
+          const clampedUpdatedAt = Math.min(completedAtMs, nowMs);
           const existingSyncState = queryClient.getQueryState(syncKey);
-          if (!existingSyncState || existingSyncState.dataUpdatedAt < completedAtMs) {
-            queryClient.setQueryData(syncKey, data, { updatedAt: completedAtMs });
+          if (!existingSyncState || existingSyncState.dataUpdatedAt < clampedUpdatedAt) {
+            queryClient.setQueryData(syncKey, data, { updatedAt: clampedUpdatedAt });
           }
         }
         return data;
@@ -603,17 +611,17 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) => {
     const completedAtMs = aggregatorSyncReadyMeta[index] ?? -1;
     const enabled = completedAtMs >= 0;
+    const nowMs = Date.now();
+    const freshCompletedAtMs = completedAtMs > 0 && isAggregatorSyncFresh(completedAtMs, nowMs)
+      ? Math.min(completedAtMs, nowMs)
+      : undefined;
     const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
     return {
       queryKey: [...accountsKey, "sync"],
       queryFn: async () => {
         const cachedAccounts = queryClient.getQueryData<AggregatorAppsResponse>(accountsKey);
         const latestCompletedAtMs = aggregatorLastCompletedAtMs(cachedAccounts);
-        if (
-          cachedAccounts
-          && latestCompletedAtMs !== undefined
-          && Date.now() - latestCompletedAtMs < AGGREGATOR_SYNC_INTERVAL_MS
-        ) {
+        if (cachedAccounts && isAggregatorSyncFresh(latestCompletedAtMs)) {
           return cachedAccounts;
         }
         const result = await toolsApi.syncAggregatorApps(connection.id);
@@ -621,10 +629,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         return result;
       },
       enabled,
-      initialData: completedAtMs > 0
+      initialData: freshCompletedAtMs !== undefined
         ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
         : undefined,
-      initialDataUpdatedAt: completedAtMs > 0 ? completedAtMs : undefined,
+      initialDataUpdatedAt: freshCompletedAtMs,
       staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
       refetchInterval: AGGREGATOR_SYNC_INTERVAL_MS,
       refetchOnWindowFocus: false as const,

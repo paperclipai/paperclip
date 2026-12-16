@@ -438,6 +438,32 @@ describe("Browse progressive render and aggregator poll stability", () => {
     expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
   });
 
+  it("does not suppress syncAggregatorApps when server lastCompletedAt is ahead of the client clock", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        error: null,
+      },
+    } as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("defers aggregator Connect actions until connectionsQuery resolves so saved Arcade gateways are not skipped", async () => {
     const connectionsDeferred = deferred<{ connections: ToolConnection[] }>();
     vi.mocked(toolsApi.listConnections).mockReturnValueOnce(connectionsDeferred.promise as never);
