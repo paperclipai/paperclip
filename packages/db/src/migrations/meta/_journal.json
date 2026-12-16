@@ -3830,6 +3830,13 @@
       "when": 1797379997175,
       "tag": "0548_abnormal_namor",
       "breakpoints": true
+    },
+    {
+      "idx": 549,
+      "version": "7",
+      "when": 1797385072858,
+      "tag": "0549_mature_corsair",
+      "breakpoints": true
     }
   ]
 }

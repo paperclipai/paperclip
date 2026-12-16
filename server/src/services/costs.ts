@@ -172,17 +172,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         totalExact: string;
         pendingRunCount: number;
       }>(sql`
-        select
-          ${companies.budgetMonthlyCents} as "budgetMonthlyCents",
-          e.event_count as "eventCount",
-          e.estimated_event_count as "estimatedEventCount",
-          e.unknown_billing_event_count as "unknownBillingEventCount",
-          e.unpriced_event_count as "unpricedEventCount",
-          e.total_numeric::double precision as "total",
-          e.total_numeric::text as "totalExact",
-          p.pending_run_count as "pendingRunCount"
-        from ${companies}
-        cross join lateral (
+        with company_row as (
+          select ${companies.budgetMonthlyCents} as budget_monthly_cents
+          from ${companies}
+          where ${companies.id} = ${companyId}
+        ),
+        event_totals as (
           select
             count(*)::int as event_count,
             count(*) filter (where ${costEvents.costStatus} = 'estimated')::int as estimated_event_count,
@@ -190,20 +185,31 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             count(*) filter (where ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included')::int as unpriced_event_count,
             coalesce(sum(${costEvents.costCents}), 0) as total_numeric
           from ${costEvents}
-          where ${costEvents.companyId} = ${companies.id}
+          where ${costEvents.companyId} = ${companyId}
             ${eventFrom}
             ${eventTo}
-        ) e
-        cross join lateral (
+        ),
+        pending_runs as (
           select count(*)::int as pending_run_count
           from ${heartbeatRuns}
-          where ${heartbeatRuns.companyId} = ${companies.id}
+          where ${heartbeatRuns.companyId} = ${companyId}
             and ${heartbeatRuns.costAccountingPending} = true
             and ${heartbeatRuns.status} in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
             ${runFrom}
             ${runTo}
-        ) p
-        where ${companies.id} = ${companyId}
+        )
+        select
+          c.budget_monthly_cents as "budgetMonthlyCents",
+          e.event_count as "eventCount",
+          e.estimated_event_count as "estimatedEventCount",
+          e.unknown_billing_event_count as "unknownBillingEventCount",
+          e.unpriced_event_count as "unpricedEventCount",
+          e.total_numeric::double precision as "total",
+          e.total_numeric::text as "totalExact",
+          p.pending_run_count as "pendingRunCount"
+        from company_row c
+        cross join event_totals e
+        cross join pending_runs p
       `);
 
       const row = Array.from(rows)[0];

@@ -563,6 +563,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
       unreadMessageCount: 0,
     });
     expect(typeof slugRes.body.lastExternalCommentAt).toBe("string");
+    expect(typeof slugRes.body.myLastTouchAt).toBe("string");
 
     const slugPlan = (await explainGeneric(rawSql, slugQueries[0]!)).join("\n");
     expect(slugPlan).toContain("issues_conversation_identity_idx");
@@ -637,6 +638,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
       unreadMessageCount: 3,
     });
     expect(directReadState?.lastExternalCommentAt).toBeInstanceOf(Date);
+    expect(directReadState?.myLastTouchAt).toBeInstanceOf(Date);
 
     await request(app).get(`/api/companies/${companyId}/chats/does-not-exist`).expect(404);
     await request(app).get(`/api/companies/${companyId}/chats/${randomUUID()}`).expect(404);
@@ -668,6 +670,7 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
       isUnreadForMe: false,
       unreadMessageCount: 0,
       lastExternalCommentAt: null,
+      myLastTouchAt: null,
     });
 
     const idempotent = await request(app)

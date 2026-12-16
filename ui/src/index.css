@@ -608,9 +608,13 @@
      this is what keeps the composer pinned near the viewport bottom. */
   --tc-thread-max-h: calc(100dvh - 8rem);
 
+  /* Shared page-shell column cap: keeps primary detail surfaces (task-chat
+     shell and record detail pages) aligned to the same centered column. */
+  --page-shell-max-w: 60rem;
+
   /* Redesigned chat-shell column cap (phase 2c): one token caps the page
      wrapper, thread body, and pinned composer so they widen in lockstep. */
-  --tc-shell-max-w: 60rem;
+  --tc-shell-max-w: var(--page-shell-max-w);
   --sz-66px: 66px;
 
   /* Active-turn status island and its docked plan checklist. */
@@ -1298,7 +1302,7 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 
 .record-page-layout {
-  --record-page-max-w: var(--container-3xl);
+  --record-page-max-w: var(--page-shell-max-w);
 }
 
 .record-page-layout .record-page-column {
@@ -5498,7 +5502,8 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   --streamlined-task-detail-bg: var(--background);
   --side-panel-bg: var(--card);
   --side-panel-streamlined-tab-active-bg: var(--sidebar-accent);
-  --tc-shell-max-w: 58rem;
+  --page-shell-max-w: 58rem;
+  --tc-shell-max-w: var(--page-shell-max-w);
   font-family: var(--font-sans);
 }
 .dark .coordinator-workspace {

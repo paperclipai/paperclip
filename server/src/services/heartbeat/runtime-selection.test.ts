@@ -1052,9 +1052,9 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     const selected = await selectHeartbeatRuntime(db, input);
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
     expect(selected.nativeExecution.provider.kind).toBe(profile.provider);
-    expect(selected.nativeExecution.session.lifecyclePolicy).toEqual({ mode: "per_turn", idleTimeoutMs: null });
+    expect(selected.nativeExecution.session.lifecyclePolicy).toEqual({ mode: "warm", idleTimeoutMs: 300_000 });
     expect((await read(run.id)).runnerProfileJson).toMatchObject({
-      nativeExecutionInput: { session: { lifecyclePolicy: { mode: "per_turn" } } },
+      nativeExecutionInput: { session: { lifecyclePolicy: { mode: "warm" } } },
     });
     expect(await coordinators(run.id)).toHaveLength(1);
   });

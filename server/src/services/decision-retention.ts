@@ -152,10 +152,12 @@ export function decisionRetentionService(
       }
       ids.add(entry.sourceId);
     }
-    for (const [kind, ids] of idsByKind) {
-      const sourceId = ids.size === 1 ? [...ids][0] : undefined;
-      await notifyRetentionWork(tx, kind, { companyId, sourceId });
-    }
+    await Promise.all(
+      [...idsByKind.entries()].map(([kind, ids]) => {
+        const sourceId = ids.size === 1 ? [...ids][0] : undefined;
+        return notifyRetentionWork(tx, kind, { companyId, sourceId });
+      }),
+    );
   }
 
   async function syncItems(companyId: string, items: readonly RetentionSource[]) {
@@ -185,7 +187,7 @@ export function decisionRetentionService(
         eq(decisionRetention.companyId, companyId),
         sourcePredicate,
       ));
-      let rows = await select();
+      let rows = initialRows;
       const existing = new Set(rows.map(row => sourceKey(row.sourceKind, row.sourceId)));
       const missing = unique.filter(item => !existing.has(itemSourceKey(item)));
       if (missing.length) {
@@ -285,6 +287,11 @@ export function decisionRetentionService(
             createdAt: new Date(updated.created_at),
             updatedAt: new Date(updated.updated_at),
           });
+        }
+        if (updatedRows.length < changed.length) {
+          for (const fresh of await select()) {
+            byKey.set(sourceKey(fresh.sourceKind, fresh.sourceId), fresh);
+          }
         }
       }
       return byKey;

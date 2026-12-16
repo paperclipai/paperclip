@@ -733,7 +733,6 @@ describeEmbeddedPostgres("issue review attention", () => {
       stalledReviewId,
       activeRunReviewId,
       queuedWakeReviewId,
-      hiddenInteractionReviewId,
       nearTermMonitorReviewId,
       strandedRecoveryReviewId,
     ].sort());
@@ -748,13 +747,13 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(lanes.reviewAttentionByIssueId.get(stalledReviewId)?.state).toBe("stalled");
     expect(lanes.reviewAttentionByIssueId.get(activeRunReviewId)?.state).toBe("covered");
     expect(lanes.reviewAttentionByIssueId.get(queuedWakeReviewId)?.state).toBe("covered");
-    expect(lanes.reviewAttentionByIssueId.get(hiddenInteractionReviewId)?.state).toBe("covered");
     expect(lanes.reviewAttentionByIssueId.get(nearTermMonitorReviewId)?.state).toBe("covered");
     expect(lanes.reviewAttentionByIssueId.get(strandedRecoveryReviewId)?.state).toBe("covered");
 
     // Also prove full equivalence when calling `listReviewAttention` with ALL
     // `reviewRows` preloaded (including reviews with approvals, recovery actions,
-    // scheduled monitors, human reviewers, and execution participants).
+    // non-feed `suggest_routine` interactions, scheduled monitors, human reviewers,
+    // and execution participants).
     const allPreloaded = await svc.listReviewAttention(companyId, lanes.pre.reviewRows, db, {
       preloaded: {
         reviewIssues: lanes.pre.reviewRows.map((row) => ({
@@ -767,6 +766,7 @@ describeEmbeddedPostgres("issue review attention", () => {
         agents: lanes.pre.preloadedAgents,
         activeRecoveryActions: lanes.pre.activeRecoveryActionFacts,
         pendingOrRevisionApprovals: lanes.pre.pendingOrRevisionApprovalFacts,
+        pendingInteractions: lanes.pre.pendingInteractionFacts,
       },
     });
     const allStandalone = await svc.listReviewAttention(
@@ -777,6 +777,7 @@ describeEmbeddedPostgres("issue review attention", () => {
     for (const id of [
       revisionApprovalReviewId,
       pendingApprovalReviewId,
+      hiddenInteractionReviewId,
       scheduledMonitorReviewId,
       humanReviewerReviewId,
       participantReviewId,
@@ -1143,5 +1144,322 @@ describeEmbeddedPostgres("issue review attention", () => {
     expect(queries[0]!.params).not.toContain("slack");
     expect(queries[0]!.params).not.toContain("waiting");
     expect(queries[0]!.sql).toContain("coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')");
+  });
+
+  it("shares preloaded review and blocker graph facts across loadAttentionSourceLanes without duplicate SQL queries and short-circuits empty external waits", async () => {
+    const { companyId, agentId } = await seed();
+    const pausedAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: pausedAgentId,
+      companyId,
+      name: "Paused Blocker Agent",
+      role: "engineer",
+      status: "paused",
+    });
+
+    // Review lane fixtures: stalled with lastStatusDecisionId (triggers external-wait candidate check),
+    // active run, queued wake, pending interaction, and harness liveness escalation.
+    const stalledExternalCandidateReviewId = await insertReview({
+      companyId,
+      agentId,
+      identifier: "RVA-SF-1",
+      lastStatusDecisionId: randomUUID(),
+    });
+    const activeRunReviewId = await insertReview({ companyId, agentId, identifier: "RVA-SF-2" });
+    const queuedWakeReviewId = await insertReview({ companyId, agentId, identifier: "RVA-SF-3" });
+    const interactionReviewId = await insertReview({ companyId, agentId, identifier: "RVA-SF-4" });
+
+    // Blocked lane fixtures:
+    // 1. Blocked root -> explicit blocker with active executionRunId (covered)
+    // 2. Blocked root -> explicit blocker with queued wake (covered)
+    // 3. Blocked root -> explicit blocker with pending wake_assignee interaction (covered)
+    // 4. Blocked root -> explicit blocker with revision_requested approval (covered)
+    // 5. Blocked root -> explicit blocker with agent-owned active recovery action + live recovery run (covered)
+    // 6. Blocked root -> open child assigned to paused agent + hidden open child (needs attention on visible child)
+    const liveBlockerRunId = randomUUID();
+    const liveRecoveryRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: randomUUID(),
+        companyId,
+        agentId,
+        status: "running",
+        contextSnapshot: { issueId: activeRunReviewId },
+      },
+      {
+        id: liveBlockerRunId,
+        companyId,
+        agentId,
+        status: "running",
+        contextSnapshot: {},
+      },
+    ]);
+
+    const insertTask = async (values: Partial<typeof issues.$inferInsert> & { identifier: string; status: string }) => {
+      const id = randomUUID();
+      await db.insert(issues).values({
+        id,
+        companyId,
+        title: values.identifier,
+        priority: "medium",
+        ...values,
+      });
+      return id;
+    };
+
+    const blockedByRunRootId = await insertTask({ identifier: "RVA-BLK-1", status: "blocked" });
+    const runBlockerId = await insertTask({
+      identifier: "RVA-BLKR-1",
+      status: "todo",
+      assigneeAgentId: agentId,
+      executionRunId: liveBlockerRunId,
+    });
+
+    const blockedByWakeRootId = await insertTask({ identifier: "RVA-BLK-2", status: "blocked" });
+    const wakeBlockerId = await insertTask({
+      identifier: "RVA-BLKR-2",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+
+    const blockedByInteractionRootId = await insertTask({ identifier: "RVA-BLK-3", status: "blocked" });
+    const interactionBlockerId = await insertTask({
+      identifier: "RVA-BLKR-3",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+
+    const blockedByApprovalRootId = await insertTask({ identifier: "RVA-BLK-4", status: "blocked" });
+    const approvalBlockerId = await insertTask({
+      identifier: "RVA-BLKR-4",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+
+    const blockedByRecoveryRootId = await insertTask({ identifier: "RVA-BLK-5", status: "blocked" });
+    const recoveryBlockerId = await insertTask({
+      identifier: "RVA-BLKR-5",
+      status: "todo",
+      assigneeAgentId: agentId,
+    });
+
+    const blockedParentWithPausedChildId = await insertTask({ identifier: "RVA-BLK-6", status: "blocked" });
+    const pausedChildId = await insertTask({
+      identifier: "RVA-CHILD-1",
+      status: "todo",
+      parentId: blockedParentWithPausedChildId,
+      assigneeAgentId: pausedAgentId,
+    });
+    // Hidden in_progress child must NOT make `blockedParentWithPausedChildId` look live!
+    await insertTask({
+      identifier: "RVA-CHILD-HIDDEN",
+      status: "in_progress",
+      parentId: blockedParentWithPausedChildId,
+      assigneeAgentId: agentId,
+      hiddenAt: new Date(),
+    });
+
+    const { issueRelations } = await import("@paperclipai/db");
+    await db.insert(issueRelations).values([
+      { companyId, issueId: runBlockerId, relatedIssueId: blockedByRunRootId, type: "blocks" },
+      { companyId, issueId: wakeBlockerId, relatedIssueId: blockedByWakeRootId, type: "blocks" },
+      { companyId, issueId: interactionBlockerId, relatedIssueId: blockedByInteractionRootId, type: "blocks" },
+      { companyId, issueId: approvalBlockerId, relatedIssueId: blockedByApprovalRootId, type: "blocks" },
+      { companyId, issueId: recoveryBlockerId, relatedIssueId: blockedByRecoveryRootId, type: "blocks" },
+    ]);
+
+    const recoveryActionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({
+      id: recoveryActionId,
+      companyId,
+      sourceIssueId: recoveryBlockerId,
+      kind: "missing_disposition",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: agentId,
+      cause: "blocker_stalled",
+      fingerprint: "shared-facts-recovery",
+      evidence: {},
+      nextAction: "Recover blocker",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: liveRecoveryRunId,
+      companyId,
+      agentId,
+      status: "queued",
+      contextSnapshot: { recoveryActionId },
+    });
+
+    await db.insert(agentWakeupRequests).values([
+      {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_commented",
+        status: "queued",
+        payload: { issueId: queuedWakeReviewId },
+      },
+      {
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_assigned",
+        status: "queued",
+        payload: { issueId: wakeBlockerId },
+      },
+    ]);
+
+    await db.insert(issueThreadInteractions).values([
+      {
+        companyId,
+        issueId: interactionReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, prompt: "Confirm review?" },
+      },
+      {
+        companyId,
+        issueId: interactionBlockerId,
+        kind: "ask_user_questions",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [] },
+      },
+    ]);
+
+    const revApprovalId = randomUUID();
+    await db.insert(approvals).values({
+      id: revApprovalId,
+      companyId,
+      type: "request_board_approval",
+      status: "revision_requested",
+      payload: { title: "Revise blocker" },
+    });
+    await db.insert(issueApprovals).values({
+      companyId,
+      issueId: approvalBlockerId,
+      approvalId: revApprovalId,
+    });
+
+    const executedSql: string[] = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      if (typeof args[0] === "string") executedSql.push(args[0]);
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let lanes: Awaited<ReturnType<typeof loadAttentionSourceLanes>>;
+    try {
+      lanes = await loadAttentionSourceLanes({
+        readDb: db,
+        companyId,
+        readCondition: sql`true`,
+        dismissals: new Map(),
+        timing: createAttentionReadTiming(),
+        summaryOnly: true,
+        countsOnly: true,
+        includeQueues: false,
+        includeApprovals: true,
+        includeAllSources: true,
+        includeJoins: true,
+        openDecisionLimit: 50,
+      });
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    // 1. Exact classification equivalence with standalone listReviewAttention & listBlockerAttentionBatch!
+    const standaloneReviews = await svc.listReviewAttention(
+      companyId,
+      lanes.pre.suspectReviewRows.map((row) => ({ id: row.id, companyId: row.companyId, status: row.status })),
+    );
+    expect(lanes.reviewAttentionByIssueId).toEqual(standaloneReviews);
+    expect(lanes.reviewAttentionByIssueId.get(stalledExternalCandidateReviewId)?.state).toBe("stalled");
+    expect(lanes.reviewAttentionByIssueId.get(activeRunReviewId)?.state).toBe("covered");
+    expect(lanes.reviewAttentionByIssueId.get(queuedWakeReviewId)?.state).toBe("covered");
+
+    const standaloneBlockers = await svc.listBlockerAttentionBatch(companyId, lanes.blockedIssues);
+    for (const root of lanes.blockedIssues) {
+      expect(lanes.blockerAttentionOf(root), root.identifier ?? root.id).toEqual(
+        standaloneBlockers.attention.get(root.id),
+      );
+    }
+    expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByRunRootId)!)).toMatchObject({
+      state: "covered",
+      blockingTreeLive: true,
+    });
+    expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByWakeRootId)!)).toMatchObject({
+      state: "covered",
+      blockingTreeLive: true,
+    });
+    expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByInteractionRootId)!)).toMatchObject({
+      state: "covered",
+      blockingTreeLive: true,
+    });
+    expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByApprovalRootId)!)).toMatchObject({
+      state: "covered",
+      blockingTreeLive: true,
+    });
+    expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedByRecoveryRootId)!)).toMatchObject({
+      state: "covered",
+      blockingTreeLive: true,
+    });
+    expect(lanes.blockerAttentionOf(lanes.blockedIssues.find((b) => b.id === blockedParentWithPausedChildId)!)).toMatchObject({
+      state: "needs_attention",
+      blockingTreeLive: false,
+      terminalBlockerIssueId: pausedChildId,
+    });
+
+    // 2. Assert zero duplicate SQL queries across review liveness and blocker graph!
+    const pendingInteractionQueries = executedSql.filter(
+      (q) =>
+        q.includes('"issue_thread_interactions"') &&
+        q.includes("= 'pending'") &&
+        !q.includes('"tool_action_deliveries"'),
+    );
+    expect(pendingInteractionQueries).toHaveLength(1);
+
+    const recoveryActionQueries = executedSql.filter(
+      (q) => q.includes('from "issue_recovery_actions"') && !q.includes('"issue_recovery_actions" hold'),
+    );
+    expect(recoveryActionQueries).toHaveLength(1);
+
+    // Live runs and active wakes are fetched once in the shared liveness bundle,
+    // never re-queried in `lane_blocker_graph` or `lane_review_liveness`.
+    const sharedLivenessBundleQueries = executedSql.filter((q) => q.includes('_shared."activeRuns"'));
+    expect(sharedLivenessBundleQueries).toHaveLength(1);
+    expect(executedSql.some((q) => q.includes("_active_runs"))).toBe(false);
+    expect(
+      executedSql.some(
+        (q) => q.includes('from "agent_wakeup_requests"') && !q.includes('_shared."activeWakes"'),
+      ),
+    ).toBe(false);
+
+    const issueApprovalsJoinQueries = executedSql.filter(
+      (q) => q.includes('"issue_approvals"') && q.includes("revision_requested"),
+    );
+    expect(issueApprovalsJoinQueries).toHaveLength(1);
+
+    const livenessEscalationQueries = executedSql.filter((q) => q.includes("harness_liveness_escalation"));
+    expect(livenessEscalationQueries).toHaveLength(1);
+
+    const companyAgentsQueries = executedSql.filter(
+      (q) => q.includes('from "agents"') && !q.includes('"agent_runtime_state"'),
+    );
+    expect(companyAgentsQueries).toHaveLength(1);
+
+    // Zero heavy status_decisions + chat_conversations LATERAL queries when 0 active chat endpoints exist!
+    const externalWaitLateralQueries = executedSql.filter((q) => q.includes('"status_decisions"'));
+    expect(externalWaitLateralQueries).toHaveLength(0);
+
+    // Blocker BFS queries inline positive integer LIMIT literals instead of parameterized `limit $N`!
+    const blockerBfsQueries = executedSql.filter(
+      (q) => q.includes('"issue_relations"') || q.includes('"issues"."parent_id" in'),
+    );
+    expect(blockerBfsQueries.length).toBeGreaterThanOrEqual(2);
+    for (const q of blockerBfsQueries) {
+      expect(q).not.toMatch(/\blimit\s+\$\d+/i);
+      expect(q).toMatch(/\blimit\s+\d+\b/i);
+    }
   });
 });

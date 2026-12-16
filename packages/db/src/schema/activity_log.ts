@@ -76,5 +76,9 @@ export const activityLog = pgTable(
       .on(table.companyId, table.agentId, table.entityId)
       .where(sql`${table.entityType} = 'issue' AND ${table.agentId} IS NOT NULL`)
       .concurrently(),
+    companyAttentionTransferredIdx: index("activity_log_company_attention_transferred_idx")
+      .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst())
+      .where(sql`${table.entityType} = 'issue' AND ${table.action} = 'attention.transferred'`)
+      .concurrently(),
   }),
 );
