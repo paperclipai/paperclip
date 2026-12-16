@@ -4110,27 +4110,53 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
 
-    const { config: runtimeConfig } = await secretsSvc.resolveAdapterConfigForRuntime(
-      agent.companyId,
-      agent.adapterConfig,
-      buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
-      { adapterType: agent.adapterType, skipUserSecrets: true },
+    const rawAdapterConfig = agent.adapterConfig as Record<string, unknown>;
+    const preference = readPaperclipSkillSyncPreference(rawAdapterConfig);
+    const hasRequestedVersionPin = preference.desiredSkillEntries.some((entry) => entry.versionId !== null);
+    const [
+      { config: runtimeConfig },
+      runtimeSkillEntries,
+      connectorAssignments,
+    ] = await Promise.all([
+      secretsSvc.resolveAdapterConfigForRuntime(
+        agent.companyId,
+        agent.adapterConfig,
+        buildActorSecretContext(req, { consumerType: "agent", consumerId: agent.id }),
+        { adapterType: agent.adapterType, skipUserSecrets: true },
+      ),
+      (async () => {
+        const betaSkillsEnabled = hasRequestedVersionPin
+          ? (await instanceSettings.getExperimental()).enableBetaSkills === true
+          : false;
+        const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
+          versionPinsEnabled: betaSkillsEnabled,
+        });
+        return typeof companySkills.listReadOnlyRuntimeSkillEntries === "function"
+          ? companySkills.listReadOnlyRuntimeSkillEntries(agent.companyId, { versionSelections })
+          : companySkills.listRuntimeSkillEntries(agent.companyId, {
+              materializeMissing: false,
+              versionSelections,
+            });
+      })(),
+      resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id }),
+    ]);
+    const runtimeSkillConfig = {
+      ...runtimeConfig,
+      paperclipRuntimeSkills: runtimeSkillEntries,
+    };
+    const connectorConfig = await applyConnectorSkills(
+      runtimeSkillConfig,
+      runtimeSkillConfig.paperclipRuntimeSkills,
+      connectorAssignments,
+      { materialize: false },
     );
-    const runtimeSkillConfig = await buildRuntimeSkillConfig(
-      agent.companyId,
-      agent.adapterType,
-      runtimeConfig,
-      { materializeMissing: false },
-    );
-    const connectorAssignments = await resolveConnectorAssignments(db, { companyId: agent.companyId, agentId: agent.id });
-    const connectorConfig = await applyConnectorSkills(runtimeSkillConfig, runtimeSkillConfig.paperclipRuntimeSkills, connectorAssignments);
     const snapshot = await adapter.listSkills({
       agentId: agent.id,
       companyId: agent.companyId,
       adapterType: agent.adapterType,
       config: connectorConfig,
     });
-    res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, agent.adapterConfig as Record<string, unknown>), connectorAssignments));
+    res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, rawAdapterConfig), connectorAssignments));
   });
 
   router.post(
