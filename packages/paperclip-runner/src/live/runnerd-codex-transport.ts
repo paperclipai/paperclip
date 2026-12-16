@@ -5542,6 +5542,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         },
       };
       core.queueCommand("run.attach", payload, commandId, true);
+      // Prefetch the read-only ingress endpoint in parallel with run.attach and
+      // physical_proof so activate() does not pay a serial Launcher connection RPC.
+      registration?.prefetchEndpoint?.();
       // ACPX run attachment checkpoints the old sidecar and starts a fresh
       // provider process. Pi must use the same absolute cold-admission budget
       // as startup/recovery even though its Runner authority remains warm.
@@ -5560,9 +5563,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
-      // Prefetch the read-only ingress endpoint in parallel with physical_proof
-      // so activate() does not pay a serial Launcher connection RPC after proof.
-      registration?.prefetchEndpoint?.();
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
         await measureAttachStep("runner.attach.physical_proof", async () => {
