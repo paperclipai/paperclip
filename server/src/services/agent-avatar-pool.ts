@@ -60,7 +60,13 @@ function resolveWorkerTarget(): { url: URL; isTypeScriptSource: boolean; hasType
 let cachedWorkerTarget: ReturnType<typeof resolveWorkerTarget> | undefined;
 
 /** Lazy, bounded workers isolate geometry/rasterization from the API event loop. */
-export function createAgentAvatarPool(options: AgentAvatarPoolOptions = {}) {
+export function createAgentAvatarPool(
+  concurrencyOrOptions: number | AgentAvatarPoolOptions = {},
+) {
+  const options =
+    typeof concurrencyOrOptions === "number"
+      ? { concurrency: concurrencyOrOptions }
+      : concurrencyOrOptions;
   const concurrency = options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
   const maxQueue = options.maxQueue ?? 64;
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS;
