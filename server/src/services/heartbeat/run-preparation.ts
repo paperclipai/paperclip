@@ -88,6 +88,7 @@ import {
   EXTERNAL_CHAT_QUESTION_RESPONSE_KEY,
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
+import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -890,17 +891,19 @@ export async function revokeHeartbeatRunGatewayTokens(input: {
   runId: string;
 }): Promise<void> {
   const now = new Date();
-  await input.db
-    .update(toolMcpGatewayTokens)
-    .set({ revokedAt: now, updatedAt: now })
-    .where(
-      and(
-        eq(toolMcpGatewayTokens.companyId, input.companyId),
-        eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
-        eq(toolMcpGatewayTokens.subjectId, input.runId),
-        isNull(toolMcpGatewayTokens.revokedAt),
-      ),
-    );
+  await withIgnoredHeartbeatRunTokenRevocationInvalidation(async () => {
+    await input.db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(toolMcpGatewayTokens.companyId, input.companyId),
+          eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
+          eq(toolMcpGatewayTokens.subjectId, input.runId),
+          isNull(toolMcpGatewayTokens.revokedAt),
+        ),
+      );
+  });
 }
 
 export async function buildPaperclipRuntimeMcpServers(input: {

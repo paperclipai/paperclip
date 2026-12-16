@@ -27,7 +27,8 @@ import {
   invalidateToolDiscoveryScope,
   withToolDiscoveryScope,
 } from "../services/tool-gateway.js";
-import { createAssignedMcpTools } from "../services/native-runtime/assigned-mcp-tools.js";
+import { createAssignedMcpTools, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { revokeHeartbeatRunGatewayTokens } from "../services/heartbeat/run-preparation.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { githubBotToolsForSession, syncGitHubBotTools } from "../services/chat-github-tools.js";
 import {
@@ -580,6 +581,7 @@ async function createMcpConnectionWithTools(
     expect(profile).toBeDefined();
 
     const gateway = createToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
     const named = await gateway.createNamedGateway({
       companyId: f.company.id,
       body: {
@@ -698,6 +700,7 @@ async function createMcpConnectionWithTools(
       .where(eq(toolProfiles.id, profile!.id));
 
     const gateway = createToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
     const named = await gateway.createNamedGateway({
       companyId: f.company.id,
       body: {
@@ -754,6 +757,7 @@ async function createMcpConnectionWithTools(
       bearerToken: tok1.token,
       companyId: f.company.id,
       agentId: f.agent.id,
+      issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
     const coldMs = performance.now() - coldStart;
@@ -762,7 +766,28 @@ async function createMcpConnectionWithTools(
     expect(firstDefs.length).toBeGreaterThan(0);
     first.close();
 
-    // Fresh runner (after first.close()) with rotated tok2 hits the digest-indexed cache.
+    // Run real run-end cleanup revoking Run 1's ephemeral heartbeat-run gateway token.
+    // Ephemeral heartbeat-run token cleanup must NOT evict the catalog cache for Run 2,
+    // while revoked tok1 still fails closed 401.
+    await revokeHeartbeatRunGatewayTokens({
+      db,
+      companyId: f.company.id,
+      runId: f.run.id,
+    });
+
+    await expect(
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: tok1.token,
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+
+    // Fresh runner (after first.close() + Run 1 token revocation) with rotated tok2 hits the digest-indexed cache.
     const warmStart = performance.now();
     const second = await createAssignedMcpTools({
       gateway,
@@ -770,12 +795,26 @@ async function createMcpConnectionWithTools(
       bearerToken: tok2.token,
       companyId: f.company.id,
       agentId: f.agent.id,
+      issueId: f.issue.id,
       expectedAssignmentDigest: digest,
     });
     const warmMs = performance.now() - warmStart;
     expect(second.cacheMeta).toEqual({ cacheHit: true });
     expect(second.definitions().length).toBe(firstDefs.length);
     second.close();
+
+    // Different issueId with same company + gateway + digest must NOT reuse f.issue.id's catalog.
+    const otherIssue = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: randomUUID(),
+      expectedAssignmentDigest: digest,
+    });
+    expect(otherIssue.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    otherIssue.close();
 
     console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);
 
@@ -791,6 +830,7 @@ async function createMcpConnectionWithTools(
         bearerToken: tok2.token,
         companyId: f.company.id,
         agentId: f.agent.id,
+        issueId: f.issue.id,
         expectedAssignmentDigest: digest,
       }),
     ).rejects.toMatchObject({ status: 401 });

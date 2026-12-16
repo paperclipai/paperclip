@@ -14109,7 +14109,7 @@ async function executePaperclipNativeSessionAttempt(
         : rawPluginTask;
       if (usesPluginTask) {
         if (!pluginTask || remoteTarget?.transport !== "sandbox" || !warmState.pluginTaskOwner || !warmState.pluginTaskOwnerInputBase || !warmState.pluginTaskDescription) {
-          return null;
+          return missFastPath("plugin_task_state_incomplete");
         }
         if (input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
         const description = warmState.pluginTaskDescription;
@@ -18998,6 +18998,7 @@ async function createRunnerdBackendWithinSessionClaim(
           bearerToken: assignedMcpToken,
           companyId: input.execution.binding.companyId,
           agentId: input.execution.binding.agentId,
+          issueId: input.execution.binding.issueId,
           expectedAssignmentDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
           refreshTools: input.refreshTools === true || input.toolRefreshOnResume === true,
           workMode: input.execution.task.workMode,
