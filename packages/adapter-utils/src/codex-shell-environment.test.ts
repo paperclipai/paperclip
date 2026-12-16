@@ -22,6 +22,17 @@ it("keeps the Windows sandbox profile path local and honors explicit overrides",
   expect(codexWindowsPlatformEnvironment({}, host, "linux", false)).toEqual({});
 });
 
+it("keeps a single usable Windows profile key without putting the profile value in shell policy", () => {
+  const profile = "C:\\Users\\Renée Test\\AppData\\Local";
+  const host = { LocalAppData: " ", localappdata: profile, LOCALAPPDATA: "D:\\other" };
+  const inherited = codexWindowsPlatformEnvironment({}, host, "win32", false);
+  expect(inherited).toEqual({ localappdata: profile });
+  const policy = codexShellEnvironmentKeys(inherited, {}, false);
+  expect(policy.filter((key) => key.toUpperCase() === "LOCALAPPDATA")).toEqual(["localappdata"]);
+  expect(JSON.stringify(policy)).not.toContain("Renée Test");
+  expect(codexWindowsPlatformEnvironment({ LOCALAPPDATA: "" }, host, "win32", false)).toEqual({});
+});
+
 it("admits assigned service secrets by name while retaining unassigned secret exclusions", () => {
   const assigned = { SLACK_BOT_TOKEN: "slack-canary", SERVICE_API_KEY: "key-canary", APP_SECRET: "secret-canary" };
   const names = codexShellEnvironmentKeys({ ...assigned, HOST_API_TOKEN: "host-canary" }, assigned, false);
