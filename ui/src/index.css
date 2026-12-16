@@ -6008,6 +6008,13 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+.agent-instruction-markdown-editor .mdxeditor-toolbar {
+  padding-inline: 0;
+  margin-bottom: calc(var(--spacing) * 3);
+}
+.agent-instruction-markdown-editor .mdxeditor-toolbar > :first-child {
+  margin-inline-start: 0;
+}
 
 .agent-pause-status {
   --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
