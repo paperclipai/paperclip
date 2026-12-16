@@ -79,6 +79,30 @@ async function isMissingRef(cloneCwd: string, ref: string, checkoutError: unknow
   return true;
 }
 
+export async function addRepositoryWhenFolderHasNone(folder: string): Promise<void> {
+  const target = path.join(folder, ".git");
+  const present = () => fs.lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (await present()) return;
+  const staging = await fs.mkdtemp(path.join(path.dirname(folder), ".new-repository-"));
+  try {
+    const git = (...args: string[]) => execFile("git", ["-c", "core.hooksPath=/dev/null", "-C", staging, ...args], {
+      timeout: 30_000,
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    await git("init", "--quiet", "--template=", "--initial-branch=main");
+    await git("-c", "user.name=Paperclip", "-c", "user.email=noreply@paperclip.ing",
+      "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Start");
+    await fs.rename(path.join(staging, ".git"), target).catch(async (error) => {
+      if (!await present()) throw error;
+    });
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
+  }
+}
+
 export async function materializeManagedProjectWorkspace(
   cwd: string,
   input: {
