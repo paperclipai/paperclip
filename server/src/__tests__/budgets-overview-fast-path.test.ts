@@ -1,8 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
+  applyPendingMigrations,
   approvals,
   browserUseRuns,
   browserUseSessions,
@@ -22,6 +25,8 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { budgetService, computeObservedSpends } from "../services/budgets.js";
+import { listCompanyLiveRuns } from "../services/company-live-runs.js";
+import { createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 
@@ -43,6 +48,7 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
 
   afterEach(async () => {
     vi.useRealTimers();
+    await db.delete(activityLog);
     await db.delete(browserUseRuns);
     await db.delete(browserUseSessions);
     await db.delete(connectionGrants);
@@ -214,6 +220,20 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         grantId: grant!.id,
       })
       .returning();
+    await db.$client`
+      INSERT INTO browser_use_sessions (
+        company_id, issue_id, agent_id, connection_id, grant_id, status, error
+      )
+      SELECT
+        ${companyId}::uuid,
+        ${issue!.id}::uuid,
+        ${agentIds[1]!}::uuid,
+        ${connection!.id}::uuid,
+        ${grant!.id}::uuid,
+        'stopped',
+        repeat('closed-session-', 20)
+      FROM generate_series(1, 120)
+    `;
     const invocationId = randomUUID();
     await db.insert(browserUseRuns).values({
       companyId,
@@ -231,6 +251,27 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         },
       },
     });
+    // Seed 250 historical settled browser_use_runs with large TOASTed JSONB payloads
+    await db.$client`
+      INSERT INTO browser_use_runs (
+        company_id, session_id, heartbeat_run_id, invocation_id, provider_run_id,
+        status, events_drained, accounted_cents, result
+      )
+      SELECT
+        ${companyId}::uuid,
+        ${session!.id}::uuid,
+        ${runIds[1]!}::uuid,
+        gen_random_uuid(),
+        gen_random_uuid(),
+        'finished',
+        4,
+        25,
+        jsonb_build_object(
+          'output', repeat('settled-browser-trace-', 750),
+          'paperclipBudgetHold', jsonb_build_object('state', 'released', 'amountCents', '25')
+        )
+      FROM generate_series(1, 250)
+    `;
 
     const deletedAgentId = randomUUID();
     const policyInputs = [
@@ -427,7 +468,7 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
     );
     expect(scopedCompanyOverview.activeIncidents).toEqual(overview.activeIncidents);
 
-    // Generic plan inspection: single-pass MTD scan, company-scoped pending_runs indexes, bounded unpriced_events
+    // Generic plan inspection: single-pass pending_runs, indexed unknown_browser_runs, pre-aggregated rolling totals, <35ms latency
     const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
       out.push(node);
       if (Array.isArray(node.Plans)) {
@@ -441,22 +482,402 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       expect(captured.queries).toHaveLength(1);
       const planNodes = await explainGenericPlan(planDb, captured.queries[0]!);
       expect(planNodes.some((n) => n.index === "heartbeat_runs_cost_accounting_pending_idx")).toBe(false);
-      expect(planNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
-      expect(planNodes.some((n) => n.index === "heartbeat_runs_cost_data_quality_idx")).toBe(true);
+      expect(planNodes.some((n) => (n.loops ?? 0) > 0 && n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
+      expect(planNodes.some((n) => (n.loops ?? 0) > 0 && n.type === "Seq Scan" && n.relation === "browser_use_runs")).toBe(false);
+      expect(planNodes.some((n) => (n.loops ?? 0) > 0 && n.type === "Seq Scan" && n.relation === "browser_use_sessions")).toBe(false);
+      expect(planNodes.some((n) => (n.loops ?? 0) > 0 && n.type === "Seq Scan" && n.relation === "cost_events")).toBe(false);
+      // Single-pass pending_runs on heartbeat_runs_company_cost_pending_idx (no dual UNION ALL scan)
+      expect(
+        planNodes.filter((n) => n.relation === "heartbeat_runs" && n.index === "heartbeat_runs_company_cost_pending_idx"),
+      ).toHaveLength(1);
       expect(
         planNodes.some(
           (n) =>
             n.index === "heartbeat_runs_company_status_last_output_idx" ||
-            n.index === "heartbeat_runs_company_status_process_started_idx" ||
-            n.index === "heartbeat_runs_company_live_ctx_issue_idx",
+            n.index === "heartbeat_runs_company_status_process_started_idx",
         ),
-      ).toBe(true);
+      ).toBe(false);
+      // Partial index on browser_use_runs avoids scanning settled browser history
+      expect(planNodes.some((n) => n.index === "browser_use_runs_company_budget_unknown_idx")).toBe(true);
+      expect(planNodes.some((n) => n.index === "cost_events_company_agent_occurred_idx")).toBe(true);
+      expect(planNodes.some((n) => n.index === "cost_events_company_project_occurred_idx")).toBe(true);
 
       const rawNodes = flattenRawPlan(await explainGenericPlanTree(planDb, captured.queries[0]!));
-      const costEventScans = rawNodes.filter((n) => n["Relation Name"] === "cost_events");
-      const totalCostEventLoops = costEventScans.reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
-      // Must stay O(1) (at most 1 scan per distinct window/scope-kind class, <= 8 total) rather than 50+ per-policy lateral loops
-      expect(totalCostEventLoops).toBeLessThanOrEqual(8);
+      // Raw-row rolling_events CTE must be eliminated
+      expect(rawNodes.some((n) => String(n["Subplan Name"] ?? "").includes("rolling_events"))).toBe(false);
+      const companyWideCostScans = rawNodes.filter((n) => n["Index Name"] === "cost_events_company_occurred_idx");
+      const companyWideCostLoops = companyWideCostScans.reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      // Company-wide cost_events_company_occurred_idx runs once for MTD (company rolling is attempted_runs, not billed_cents)
+      expect(companyWideCostLoops).toBeLessThanOrEqual(1);
+
+      // Warm median execution under force_generic_plan must stay < 35 ms
+      await planDb.$client`SET plan_cache_mode = 'force_generic_plan'`;
+      try {
+        await budgetService(planDb).overview(companyId);
+        const samples: number[] = [];
+        for (let iter = 0; iter < 5; iter += 1) {
+          const started = performance.now();
+          await budgetService(planDb).overview(companyId);
+          samples.push(performance.now() - started);
+        }
+        samples.sort((a, b) => a - b);
+        expect(samples[2]!).toBeLessThan(35);
+      } finally {
+        await planDb.$client`RESET plan_cache_mode`;
+      }
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("specializes company-only vs agent/project-only MTD/rolling rollups and short-circuits zero-token unpriced rows before heartbeat_runs EXISTS", async () => {
+    const fixedNow = new Date("2026-07-20T15:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+
+    const companyId = randomUUID();
+    const agentIds = Array.from({ length: 24 }, () => randomUUID());
+    const projectIds = Array.from({ length: 10 }, () => randomUUID());
+    await db.insert(companies).values({ id: companyId, name: "Specialized Rollup Co", issuePrefix: "SRC" });
+    await db.insert(agents).values(
+      agentIds.map((id, i) => ({
+        id,
+        companyId,
+        name: `Spec Agent ${i}`,
+        role: "engineer",
+        status: "active",
+      })),
+    );
+    await db.insert(projects).values(
+      projectIds.map((id, i) => ({
+        id,
+        companyId,
+        name: `Spec Project ${i}`,
+        status: "in_progress",
+      })),
+    );
+
+    const runIds = Array.from({ length: 300 }, () => randomUUID());
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id, i) => ({
+        id,
+        companyId,
+        agentId: agentIds[i % agentIds.length]!,
+        status: "succeeded",
+        costAccountingPending: false,
+        costAccountedAt: fixedNow,
+        startedAt: new Date(fixedNow.getTime() - (i + 2) * 60_000),
+        finishedAt: new Date(fixedNow.getTime() - (i + 1) * 60_000),
+        usageJson: { ok: true },
+      })),
+    );
+
+    // 2,500 monthly/rolling priced events + 300 zero-token metered `:final` unpriced events
+    await db.$client`
+      INSERT INTO cost_events (
+        company_id, agent_id, project_id, provider, biller, billing_type,
+        cost_status, model, input_tokens, cached_input_tokens, output_tokens, cost_cents, occurred_at
+      )
+      SELECT
+        ${companyId}::uuid,
+        (${agentIds}::uuid[])[1 + (g % ${agentIds.length})],
+        (${projectIds}::uuid[])[1 + (g % ${projectIds.length})],
+        'openai',
+        'openai',
+        'metered_api',
+        'reported',
+        'gpt-5',
+        120,
+        0,
+        60,
+        1 + (g % 25),
+        '2026-07-20T14:00:00.000Z'::timestamptz - ((g % 280) * interval '1 hour')
+      FROM generate_series(1, 2500) g
+    `;
+    for (let i = 0; i < 300; i += 1) {
+      await db.insert(costEvents).values({
+        companyId,
+        agentId: agentIds[i % agentIds.length]!,
+        projectId: projectIds[i % projectIds.length]!,
+        heartbeatRunId: runIds[i]!,
+        idempotencyKey: `heartbeat:${runIds[i]!}:final`,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        costCents: 0,
+        occurredAt: new Date(fixedNow.getTime() - (i + 1) * 60_000),
+      });
+    }
+
+    // Sub-scenario A: company-only MTD policy
+    const [companyOnlyPolicy] = await db
+      .insert(budgetPolicies)
+      .values({
+        companyId,
+        scopeType: "company",
+        scopeId: companyId,
+        metric: "billed_cents",
+        windowKind: "calendar_month_utc",
+        amount: 100_000,
+        unpricedUsagePolicy: "block",
+      })
+      .returning();
+    await db.execute(sql`ANALYZE companies, agents, projects, heartbeat_runs, cost_events, budget_policies`);
+
+    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
+      out.push(node);
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+      }
+      return out;
+    };
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const companyOnlyCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const [companyOnlyRef] = await computeObservedSpends(db, [companyOnlyPolicy!]);
+      expect(companyOnlyCapture.result.policies).toHaveLength(1);
+      expect(companyOnlyCapture.result.policies[0]!.observedAmountExact).toBe(companyOnlyRef!.totalExact);
+      expect(companyOnlyCapture.result.policies[0]!.unpricedEventCount).toBe(0);
+      expect(companyOnlyCapture.result.policies[0]!.unpricedUsageBlocked).toBe(false);
+
+      const companyOnlyTree = await explainGenericPlanTree(planDb, companyOnlyCapture.queries[0]!);
+      const companyOnlyRaw = flattenRawPlan(companyOnlyTree);
+      // Zero-token metered `:final` rows must short-circuit BEFORE probing lost_receipt_run on heartbeat_runs
+      const lostReceiptNodes = companyOnlyRaw.filter((n) => n["Alias"] === "lost_receipt_run");
+      expect(lostReceiptNodes.length).toBeGreaterThan(0);
+      const lostReceiptLoops = lostReceiptNodes.reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      expect(lostReceiptLoops).toBe(0);
+
+      // Company-only MTD branch must NOT execute a MixedAggregate / GROUPING SETS node inside mtd_rollups
+      const mtdCte = companyOnlyRaw.find((n) => String(n["Subplan Name"] ?? "").includes("mtd_rollups"));
+      expect(mtdCte).toBeDefined();
+      const mtdSubtree = flattenRawPlan(mtdCte!);
+      const activeGroupingSets = mtdSubtree.filter(
+        (n) => (n["Node Type"] === "MixedAggregate" || Array.isArray(n["Grouping Sets"])) && Number(n["Actual Loops"] ?? 0) > 0 && Number(n["Actual Rows"] ?? 0) > 0,
+      );
+      expect(activeGroupingSets).toHaveLength(0);
+
+      // Sub-scenario B: replace company MTD with 2 agent MTD + 1 project MTD + 1 agent rolling_24h + 1 project rolling_72h
+      await db.delete(budgetPolicies);
+      const scopedPolicies = await db
+        .insert(budgetPolicies)
+        .values([
+          { companyId, scopeType: "agent", scopeId: agentIds[0]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 5000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "agent", scopeId: agentIds[1]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 5000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "project", scopeId: projectIds[0]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 8000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "agent", scopeId: agentIds[0]!, metric: "billed_cents", windowKind: "rolling_24h", amount: 2000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "project", scopeId: projectIds[1]!, metric: "billed_cents", windowKind: "rolling_72h", amount: 3000, unpricedUsagePolicy: "allow" },
+        ])
+        .returning();
+      await db.execute(sql`ANALYZE budget_policies`);
+
+      const scopedCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const scopedRefs = await computeObservedSpends(db, scopedPolicies);
+      const actualById = new Map(scopedCapture.result.policies.map((p) => [p.policyId, p]));
+      for (const [idx, pol] of scopedPolicies.entries()) {
+        expect(actualById.get(pol.id)?.observedAmountExact).toBe(scopedRefs[idx]!.totalExact);
+      }
+
+      const scopedRaw = flattenRawPlan(await explainGenericPlanTree(planDb, scopedCapture.queries[0]!));
+      // When no company-scoped MTD or rolling policy exists, mtd_rollups and rolling_*_totals must NOT scan cost_events_company_occurred_idx
+      const nonUnpricedCompanyScans = scopedRaw.filter(
+        (n) => n["Index Name"] === "cost_events_company_occurred_idx" && Number(n["Actual Rows"] ?? 0) > 0,
+      );
+      expect(nonUnpricedCompanyScans).toHaveLength(0);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("registers and selects all three consolidated concurrent partial indexes sort-free under force_generic_plan", async () => {
+    const expectedIndexes = [
+      "browser_use_runs_company_budget_unknown_idx",
+      "activity_log_company_attention_transferred_idx",
+      "heartbeat_runs_company_active_status_created_idx",
+    ] as const;
+
+    const journalRaw = await readFile(
+      new URL("../../../packages/db/src/migrations/meta/_journal.json", import.meta.url),
+      "utf8",
+    );
+    const journal = JSON.parse(journalRaw) as { entries: Array<{ idx: number; tag: string }> };
+    const latestEntry = [...journal.entries].sort((a, b) => a.idx - b.idx).at(-1)!;
+    const migrationSql = await readFile(
+      new URL(`../../../packages/db/src/migrations/${latestEntry.tag}.sql`, import.meta.url),
+      "utf8",
+    );
+    const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
+    const journalTables = await db.$client<{ schema_name: string }[]>`
+      SELECT n.nspname AS schema_name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relname = '__drizzle_migrations' AND c.relkind = 'r'
+    `;
+    const schemaName = journalTables[0]!.schema_name === "public" ? "public" : "drizzle";
+    const deleted = await db.$client.unsafe<{ id: number }[]>(
+      `DELETE FROM "${schemaName}"."__drizzle_migrations" WHERE hash = $1 RETURNING id`,
+      [migrationHash],
+    );
+    expect(deleted).toHaveLength(1);
+    await applyPendingMigrations(database.connectionString);
+
+    const indexRows = await db.$client<{ relname: string; indisvalid: boolean; indisready: boolean }[]>`
+      SELECT c.relname, i.indisvalid, i.indisready
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relname = ANY(${[...expectedIndexes]}::text[])
+      ORDER BY c.relname
+    `;
+    expect(indexRows).toHaveLength(expectedIndexes.length);
+    for (const name of expectedIndexes) {
+      expect(indexRows.find((r) => r.relname === name)).toEqual({
+        relname: name,
+        indisvalid: true,
+        indisready: true,
+      });
+    }
+
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Partial Index Co", issuePrefix: "PIC" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Partial Index Agent", adapterType: "paperclip_runner" });
+    const [targetIssue] = await db
+      .insert(issues)
+      .values({ companyId, title: "Transferred attention task", status: "in_review", assigneeAgentId: agentId })
+      .returning();
+
+    // 1. Seed settled heartbeat_runs + 15 running + 15 queued runs (> limit 10) for listCompanyLiveRuns
+    await db.$client`
+      INSERT INTO heartbeat_runs (
+        company_id, agent_id, scope_kind, runtime_mode, status, cost_accounting_pending, created_at, finished_at
+      )
+      SELECT
+        ${companyId}::uuid,
+        ${agentId}::uuid,
+        'company',
+        'legacy',
+        'succeeded',
+        false,
+        now() - ((1600 - g) * interval '1 minute'),
+        now() - ((1600 - g) * interval '1 minute') + interval '5 seconds'
+      FROM generate_series(1, 1500) g
+    `;
+    const activeSeed = Array.from({ length: 30 }, (_, idx) => ({
+      companyId,
+      agentId,
+      scopeKind: "company" as const,
+      runtimeMode: "legacy" as const,
+      status: idx < 15 ? ("queued" as const) : ("running" as const),
+      createdAt: new Date(Date.now() - (40 - idx) * 1_000),
+      startedAt: idx >= 15 ? new Date(Date.now() - (40 - idx) * 1_000) : null,
+    }));
+    const insertedActive = await db.insert(heartbeatRuns).values(activeSeed).returning();
+    const expectedTop10Ids = [...insertedActive]
+      .sort((a, b) => {
+        const rankA = a.status === "running" ? 0 : 1;
+        const rankB = b.status === "running" ? 0 : 1;
+        if (rankA !== rankB) return rankA - rankB;
+        const timeDiff = b.createdAt.getTime() - a.createdAt.getTime();
+        if (timeDiff !== 0) return timeDiff;
+        return b.id.localeCompare(a.id);
+      })
+      .slice(0, 10)
+      .map((r) => r.id);
+
+    // 2. Seed historical activity_log noise + 1 attention.transferred row on targetIssue
+    await db.$client`
+      INSERT INTO activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, created_at, details)
+      SELECT
+        ${companyId}::uuid,
+        'user',
+        'user-1',
+        CASE WHEN g % 4 = 0 THEN 'issue.updated' ELSE 'issue.comment_added' END,
+        'issue',
+        ${targetIssue!.id},
+        now() - ((800 - g) * interval '1 minute'),
+        jsonb_build_object('seq', g)
+      FROM generate_series(1, 600) g
+    `;
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: "user-1",
+      action: "attention.transferred",
+      entityType: "issue",
+      entityId: targetIssue!.id,
+      details: { sourceId: randomUUID(), transferredToUserId: "user-2", transferredByUserId: "user-1" },
+    });
+
+    await db.execute(sql`ANALYZE heartbeat_runs, activity_log, issues, agents, companies`);
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      // Proof A: listCompanyLiveRuns selects heartbeat_runs_company_active_status_created_idx with 0 Sort
+      const liveCapture = await captureClientQueries(planDb, () =>
+        listCompanyLiveRuns(
+          {
+            db: planDb,
+            access: { decideReads: false } as never,
+            heartbeat: {
+              buildRunOutputSilences: async (rows: unknown[]) => rows.map(() => ({ silent: false, silentMs: 0, thresholdMs: 60_000 })),
+              decorateActiveRunStatus: <T>(r: T) => r,
+            } as never,
+            runRedactions: { redactForRuns: async (_cid: string, payload: unknown[]) => payload } as never,
+            executionProjectionsForRuns: (async () => new Map()) as never,
+          },
+          {
+            companyId,
+            actor: { type: "board", userId: "user-1", isInstanceAdmin: true, companyIds: [companyId] },
+            viewerUserId: "user-1",
+            limit: 10,
+            targetRunCount: 0,
+            distinctTasks: false,
+            timing: createLiveRunsReadTiming(),
+          },
+        ),
+      );
+      expect((liveCapture.result as Array<{ id: string }>).map((r) => r.id)).toEqual(expectedTop10Ids);
+      const mainLiveQuery = liveCapture.queries.find((q) => q.query.includes("selected_active"))!;
+      expect(mainLiveQuery).toBeDefined();
+      const livePlan = await explainGenericPlan(planDb, mainLiveQuery);
+      expect(
+        livePlan.some((n) => n.index === "heartbeat_runs_company_active_status_created_idx"),
+        `livePlan=${JSON.stringify(livePlan)}`,
+      ).toBe(true);
+      expect(livePlan.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
+      // Verify selected_active inner scan is completely sort-free
+      expect(
+        livePlan.some((n) => (n.type === "Sort" || n.type === "Incremental Sort") && n.sortKey?.some((k) => k.includes("hr.created_at"))),
+      ).toBe(false);
+
+      // Proof B: activity_log attention.transferred lookup selects activity_log_company_attention_transferred_idx sort-free
+      const transferCapture = await captureClientQueries(planDb, () =>
+        planDb
+          .select({ actorId: activityLog.actorId, createdAt: activityLog.createdAt, details: activityLog.details })
+          .from(activityLog)
+          .where(
+            and(
+              eq(activityLog.companyId, companyId),
+              sql`${activityLog.entityType} = 'issue'`,
+              eq(activityLog.entityId, targetIssue!.id),
+              sql`${activityLog.action} = 'attention.transferred'`,
+            ),
+          )
+          .orderBy(desc(activityLog.createdAt)),
+      );
+      expect(transferCapture.result).toHaveLength(1);
+      const transferPlan = await explainGenericPlan(planDb, transferCapture.queries[0]!);
+      expect(transferPlan.some((n) => n.index === "activity_log_company_attention_transferred_idx")).toBe(true);
+      expect(transferPlan.some((n) => n.type === "Seq Scan" && n.relation === "activity_log")).toBe(false);
+      expect(transferPlan.some((n) => n.type === "Sort" || n.type === "Incremental Sort")).toBe(false);
     } finally {
       await planDb.$client.end();
     }
