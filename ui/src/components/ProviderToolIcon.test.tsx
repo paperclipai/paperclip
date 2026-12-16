@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toolsApi } from "@/api/tools";
+import { queryKeys } from "@/lib/queryKeys";
 import { ProviderToolIconsProvider, useProviderToolIcons } from "./ProviderToolIcon";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -74,7 +75,7 @@ describe("ProviderToolIconsProvider", () => {
 
     // Mark the query stale and simulate a window focus event; refetchOnWindowFocus: false must suppress refetching.
     await act(async () => {
-      await client.invalidateQueries({ queryKey: ["tools", "provider-icons", "company-1"], refetchType: "none" });
+      await client.invalidateQueries({ queryKey: queryKeys.tools.providerIcons("company-1"), refetchType: "none" });
       focusManager.setFocused(false);
       focusManager.setFocused(true);
       await Promise.resolve();
