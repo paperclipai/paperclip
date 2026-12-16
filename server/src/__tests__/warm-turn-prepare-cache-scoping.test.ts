@@ -1,22 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
-  authUsers,
   chatEndpoints,
-  companies,
-  companyMemberships,
   connectionGrantDelegations,
   connectionGrants,
-  createDb,
-  heartbeatRuns,
-  issues,
   projectAccessMembers,
-  projects,
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
@@ -25,33 +15,24 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import * as agentObservability from "../services/agent-observability.js";
-import { companySkillService } from "../services/company-skills.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
-import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import {
   WarmTurnPrepareCache,
   diffFingerprints,
   readWarmTurnPrepareRevisionFingerprintDetailed,
 } from "../services/heartbeat/warm-turn-prepare-cache.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
 import { createNativeRunTrace } from "../services/native-runtime/native-run-trace.js";
-import { secretService } from "../services/secrets.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
+import { createWarmTurnPrepareTestHarness } from "./helpers/warm-turn-prepare-cache-fixture.js";
 
 const embeddedSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbedded = embeddedSupport.supported ? describe : describe.skip;
 
 describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and agent-scoped fingerprints", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let db: ReturnType<typeof createDb>;
-  const oldHome = process.env.PAPERCLIP_HOME;
-  let home: string;
+  let harness: Awaited<ReturnType<typeof createWarmTurnPrepareTestHarness>>;
 
   beforeAll(async () => {
-    database = await startEmbeddedPostgresTestDatabase("warm-turn-prepare-cache-scoping-");
-    db = createDb(database.connectionString);
-    home = await mkdtemp(path.join(tmpdir(), "paperclip-warm-prepare-cache-scoping-"));
-    process.env.PAPERCLIP_HOME = home;
+    harness = await createWarmTurnPrepareTestHarness("warm-turn-prepare-cache-scoping-");
   }, 90_000);
 
   afterEach(() => {
@@ -59,125 +40,11 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
   });
 
   afterAll(async () => {
-    await db?.$client.end({ timeout: 1 });
-    await database?.cleanup();
-    if (oldHome === undefined) delete process.env.PAPERCLIP_HOME;
-    else process.env.PAPERCLIP_HOME = oldHome;
-    if (home) await rm(home, { recursive: true, force: true });
+    await harness?.cleanup();
   });
 
-  async function seedFixture() {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const issueId = randomUUID();
-    const projectId = randomUUID();
-    const userId = `warm-cache-scoping-user-${companyId}`;
-    await db.insert(authUsers).values({
-      id: userId,
-      name: "Warm cache user",
-      email: `${userId}@example.test`,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Warm cache company",
-      issuePrefix: `W${companyId.slice(0, 6).toUpperCase()}`,
-    });
-    await db.insert(companyMemberships).values({
-      companyId,
-      principalId: userId,
-      principalType: "user",
-      status: "active",
-      membershipRole: "member",
-    });
-    await db.insert(projects).values({ id: projectId, companyId, name: "Warm cache project" });
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "Warm cache agent",
-      adapterType: "paperclip_runner",
-      status: "idle",
-      adapterConfig: { provider: "codex", model: "agent-model", paperclipSkillSync: { desiredSkills: [] } },
-      runtimeConfig: {},
-    });
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      projectId,
-      title: "Warm cache fixture",
-      status: "todo",
-      assigneeAgentId: agentId,
-      responsibleUserId: userId,
-      issueNumber: 1,
-    });
-    return { companyId, agentId, issueId, projectId, userId };
-  }
-
-  async function runPrepare(
-    f: Awaited<ReturnType<typeof seedFixture>>,
-    warmPrepareCache: WarmTurnPrepareCache,
-    overrides?: {
-      context?: Record<string, unknown>;
-      appendRunEvent?: ReturnType<typeof vi.fn>;
-    },
-  ) {
-    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    const context: Record<string, unknown> = { issueId: f.issueId, ...(overrides?.context ?? {}) };
-    const [run] = await db.insert(heartbeatRuns).values({
-      companyId: f.companyId,
-      agentId: f.agentId,
-      issueId: f.issueId,
-      scopeKind: "issue",
-      status: "running",
-      contextSnapshot: context,
-    }).returning();
-    const prepared = await prepareHeartbeatExecutionConfiguration(db, {
-      run: run!,
-      agent: agent!,
-      task: {
-        issueId: f.issueId,
-        context,
-        responsibleUserId: f.userId,
-        acceptedPlanContinuationWake: false,
-        acceptedPlanWakeRoutingDecision: null,
-        taskProjectContext: null,
-        routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
-        pinnedSkillTest: null,
-      },
-      config: {
-        sourceWorkspaceConfig: agent!.adapterConfig as Record<string, unknown>,
-        aiBinding: undefined,
-      },
-      policy: {
-        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
-        useIsolatedTaskDirectory: false,
-        requestedExecutionWorkspaceMode: "agent_default",
-        explicitTaskDirectory: false,
-      },
-      environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
-        existingExecutionWorkspace: null,
-        resolvedInstanceSettings: await instanceSettingsService(db).get(),
-        persistedNativeExecutionInput: null,
-      },
-      services: {
-        secretsSvc: secretService(db),
-        companySkills: companySkillService(db),
-        appendRunEvent: (overrides?.appendRunEvent ?? vi.fn(async () => {})) as never,
-        finalizeAiConnectionBusyDeferral: vi.fn(async () => ({}) as never),
-        warmPrepareCache,
-      },
-      onFailureSecretsResolved: vi.fn(),
-      onManagedAiRuntimeAcquired: vi.fn(),
-      onIdentityRedactorPrepared: vi.fn() as never,
-    });
-    return { prepared, run: run!, context };
-  }
-
   it("caches and hits when observability is deterministically unavailable (unsupported_harness) and emits store span", async () => {
-    const f = await seedFixture();
+    const f = await harness.seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
     let obsCalls = 0;
@@ -195,7 +62,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     } as unknown as ReturnType<typeof agentObservability.agentObservabilityService>);
 
     const appendEventT1 = vi.fn(async () => {});
-    const turn1 = await runPrepare(f, cache, { appendRunEvent: appendEventT1 });
+    const turn1 = await harness.runPrepare(f, cache, { appendRunEvent: appendEventT1 });
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(obsCalls).toBe(1);
@@ -211,7 +78,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     connectorSpy.mockClear();
 
     const appendEventT2 = vi.fn(async () => {});
-    const turn2 = await runPrepare(f, cache, { appendRunEvent: appendEventT2 });
+    const turn2 = await harness.runPrepare(f, cache, { appendRunEvent: appendEventT2 });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(obsCalls).toBe(1);
@@ -229,7 +96,8 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
   });
 
   it("ignores unrelated same-company agent profile/access churn while invalidating on own profile changes", async () => {
-    const f = await seedFixture();
+    const f = await harness.seedFixture();
+    const { db } = harness;
     const otherAgentId = randomUUID();
     await db.insert(agents).values({
       id: otherAgentId,
@@ -266,7 +134,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
 
-    const turn1 = await runPrepare(f, cache);
+    const turn1 = await harness.runPrepare(f, cache);
     expect(turn1.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(cache.size).toBe(1);
@@ -289,7 +157,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       subjectType: "agent",
       subjectId: otherAgentId,
     });
-    const turn2 = await runPrepare(f, cache);
+    const turn2 = await harness.runPrepare(f, cache);
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
 
@@ -304,7 +172,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       .update(toolProfiles)
       .set({ updatedAt: new Date(Date.now() + 20_000) })
       .where(eq(toolProfiles.id, ownProfile!.id));
-    const turn3 = await runPrepare(f, cache);
+    const turn3 = await harness.runPrepare(f, cache);
     expect(turn3.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     if (turn3.prepared.prepared) {
@@ -318,9 +186,9 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
   });
 
   it("preserves warm_prepare_cache.store attributes through native-run-trace safeAttributes and emits skipped span on ineligible cold runs", async () => {
-    const f = await seedFixture();
+    const f = await harness.seedFixture();
     const cache = new WarmTurnPrepareCache();
-    const ineligible = await runPrepare(f, cache, { context: { forceFreshSession: true } });
+    const ineligible = await harness.runPrepare(f, cache, { context: { forceFreshSession: true } });
     expect(ineligible.prepared.prepared).toBe(true);
     if (!ineligible.prepared.prepared) return;
 
@@ -367,7 +235,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
   });
 
   it("caches transient unavailable observability in enabled mode and re-resolves live to enabled on warm hit", async () => {
-    const f = await seedFixture();
+    const f = await harness.seedFixture();
     const cache = new WarmTurnPrepareCache();
     const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
     let callCount = 0;
@@ -398,7 +266,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       },
     } as unknown as ReturnType<typeof agentObservability.agentObservabilityService>);
 
-    const turn1 = await runPrepare(f, cache);
+    const turn1 = await harness.runPrepare(f, cache);
     expect(turn1.prepared.prepared).toBe(true);
     expect(callCount).toBe(1);
     expect(cache.size).toBe(1);
@@ -411,7 +279,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     }
     connectorSpy.mockClear();
 
-    const turn2 = await runPrepare(f, cache);
+    const turn2 = await harness.runPrepare(f, cache);
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(callCount).toBe(2);
@@ -420,8 +288,9 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     }
   });
 
-  it("invalidates fingerprint on own-row changes across all narrowed tables and company-wide bindings while ignoring other-agent rows", async () => {
-    const f = await seedFixture();
+  it("invalidates fingerprint on own-row changes across all narrowed tables, company bindings, and unbound managed connection-access profiles", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
     const otherAgentId = randomUUID();
     await db.insert(agents).values({
       id: otherAgentId,
@@ -460,6 +329,12 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       targetType: "company",
       targetId: f.companyId,
     });
+    const [managedAppProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: "Unbound Managed App Profile",
+      profileKey: `app:${conn!.id}`,
+      status: "active",
+    }).returning();
 
     const readFp = async () => {
       const res = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
@@ -495,6 +370,13 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     }).returning();
     expect(diffFingerprints(base, await readFp())).toEqual([]);
 
+    await db
+      .update(toolProfiles)
+      .set({ status: "archived", updatedAt: new Date(Date.now() + 15_000) })
+      .where(eq(toolProfiles.id, managedAppProfile!.id));
+    const afterManagedArchive = await readFp();
+    expect(diffFingerprints(base, afterManagedArchive)).toEqual(["toolAuthPoliciesRev"]);
+
     await db.insert(connectionGrantDelegations).values({
       companyId: f.companyId,
       grantId: grant!.id,
@@ -502,7 +384,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       createdByUserId: f.userId,
     });
     const afterDelegation = await readFp();
-    expect(diffFingerprints(base, afterDelegation)).toEqual(["connectionGrantAccessRev"]);
+    expect(diffFingerprints(afterManagedArchive, afterDelegation)).toEqual(["connectionGrantAccessRev"]);
 
     await db.insert(toolConnectionInstalls).values({
       companyId: f.companyId,

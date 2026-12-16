@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -9,45 +6,35 @@ import {
   agentInstructionHeads,
   agentInstructionRevisions,
   agents,
-  authUsers,
-  companies,
   companyMemberships,
   companySecrets,
-  createDb,
   environments,
   executionWorkspaces,
-  heartbeatRuns,
   issueComments,
   issues,
   projectAccessMembers,
-  projects,
 } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as gitCredentials from "../services/git-credentials.js";
 import * as assignedMcpTools from "../services/native-runtime/assigned-mcp-tools.js";
-import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { WarmTurnPrepareCache, readWarmTurnPrepareRevisionFingerprintDetailed } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import * as agentObservability from "../services/agent-observability.js";
-import { instanceSettingsService } from "../services/instance-settings.js";
 import { secretService } from "../services/secrets.js";
-import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
+import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
+import { createWarmTurnPrepareTestHarness, type WarmTurnPrepareFixture, type WarmTurnPrepareOverrides } from "./helpers/warm-turn-prepare-cache-fixture.js";
 
 const embeddedSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbedded = embeddedSupport.supported ? describe : describe.skip;
 
 describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let db: ReturnType<typeof createDb>;
-  const oldHome = process.env.PAPERCLIP_HOME;
-  let home: string;
+  let harness: Awaited<ReturnType<typeof createWarmTurnPrepareTestHarness>>;
+  let db: Awaited<ReturnType<typeof createWarmTurnPrepareTestHarness>>["db"];
 
   beforeAll(async () => {
-    database = await startEmbeddedPostgresTestDatabase("warm-turn-prepare-cache-");
-    db = createDb(database.connectionString);
-    home = await mkdtemp(path.join(tmpdir(), "paperclip-warm-prepare-cache-"));
-    process.env.PAPERCLIP_HOME = home;
+    harness = await createWarmTurnPrepareTestHarness("warm-turn-prepare-cache-");
+    db = harness.db;
   }, 90_000);
 
   afterEach(() => {
@@ -55,132 +42,12 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
   });
 
   afterAll(async () => {
-    await db?.$client.end({ timeout: 1 });
-    await database?.cleanup();
-    if (oldHome === undefined) delete process.env.PAPERCLIP_HOME;
-    else process.env.PAPERCLIP_HOME = oldHome;
-    if (home) await rm(home, { recursive: true, force: true });
+    await harness?.cleanup();
   });
 
-  async function seedFixture() {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const issueId = randomUUID();
-    const projectId = randomUUID();
-    const userId = `warm-cache-user-${companyId}`;
-    await db.insert(authUsers).values({
-      id: userId,
-      name: "Warm cache user",
-      email: `${userId}@example.test`,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    await db.insert(companies).values({
-      id: companyId,
-      name: "Warm cache company",
-      issuePrefix: `W${companyId.slice(0, 6).toUpperCase()}`,
-    });
-    await db.insert(companyMemberships).values({
-      companyId,
-      principalId: userId,
-      principalType: "user",
-      status: "active",
-      membershipRole: "member",
-    });
-    await db.insert(projects).values({ id: projectId, companyId, name: "Warm cache project" });
-    await db.insert(agents).values({
-      id: agentId,
-      companyId,
-      name: "Warm cache agent",
-      adapterType: "paperclip_runner",
-      status: "idle",
-      adapterConfig: { provider: "codex", model: "agent-model", paperclipSkillSync: { desiredSkills: [] } },
-      runtimeConfig: {},
-    });
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      projectId,
-      title: "Warm cache fixture",
-      status: "todo",
-      assigneeAgentId: agentId,
-      responsibleUserId: userId,
-      issueNumber: 1,
-    });
-    return { companyId, agentId, issueId, projectId, userId };
-  }
-
-  async function runPrepare(
-    f: Awaited<ReturnType<typeof seedFixture>>,
-    warmPrepareCache: WarmTurnPrepareCache,
-    overrides?: {
-      context?: Record<string, unknown>;
-      agentOverride?: typeof agents.$inferSelect;
-      aiBinding?: { provider: "openai"; method: "api_key"; mode: "responsible_user" };
-      onFailureSecretsResolved?: (resolveSecrets: () => string[]) => void;
-      existingExecutionWorkspace?: { id: string } | null;
-      sourceWorkspaceConfig?: Record<string, unknown>;
-      appendRunEvent?: ReturnType<typeof vi.fn>;
-      onIdentityRedactorPrepared?: (redactor: { values: string[] }) => void;
-    },
-  ) {
-    const [agent] = overrides?.agentOverride
-      ? [overrides.agentOverride]
-      : await db.select().from(agents).where(eq(agents.id, f.agentId));
-    const context: Record<string, unknown> = { issueId: f.issueId, ...(overrides?.context ?? {}) };
-    const [run] = await db.insert(heartbeatRuns).values({
-      companyId: f.companyId,
-      agentId: f.agentId,
-      issueId: f.issueId,
-      scopeKind: "issue",
-      status: "running",
-      contextSnapshot: context,
-    }).returning();
-    const startedAt = performance.now();
-    const prepared = await prepareHeartbeatExecutionConfiguration(db, {
-      run: run!,
-      agent: agent!,
-      task: {
-        issueId: f.issueId,
-        context,
-        responsibleUserId: f.userId,
-        acceptedPlanContinuationWake: false,
-        acceptedPlanWakeRoutingDecision: null,
-        taskProjectContext: null,
-        routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
-        pinnedSkillTest: null,
-      },
-      config: {
-        sourceWorkspaceConfig: overrides?.sourceWorkspaceConfig ?? (agent!.adapterConfig as Record<string, unknown>),
-        aiBinding: overrides?.aiBinding,
-      },
-      policy: {
-        trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
-        useIsolatedTaskDirectory: false,
-        requestedExecutionWorkspaceMode: "agent_default",
-        explicitTaskDirectory: false,
-      },
-      environment: {
-        selectedEnvironmentId: null,
-        selectedEnvironmentForConfig: null,
-        existingExecutionWorkspace: overrides?.existingExecutionWorkspace ?? null,
-        resolvedInstanceSettings: await instanceSettingsService(db).get(),
-        persistedNativeExecutionInput: null,
-      },
-      services: {
-        secretsSvc: secretService(db),
-        companySkills: companySkillService(db),
-        appendRunEvent: (overrides?.appendRunEvent ?? vi.fn(async () => {})) as never,
-        finalizeAiConnectionBusyDeferral: vi.fn(async () => ({}) as never),
-        warmPrepareCache,
-      },
-      onFailureSecretsResolved: overrides?.onFailureSecretsResolved ?? vi.fn(),
-      onManagedAiRuntimeAcquired: vi.fn(),
-      onIdentityRedactorPrepared: (overrides?.onIdentityRedactorPrepared ?? vi.fn()) as never,
-    });
-    const elapsedMs = performance.now() - startedAt;
-    return { prepared, run: run!, context, elapsedMs };
-  }
+  const seedFixture = () => harness.seedFixture();
+  const runPrepare = (f: WarmTurnPrepareFixture, warmPrepareCache: WarmTurnPrepareCache, overrides?: WarmTurnPrepareOverrides) =>
+    harness.runPrepare(f, warmPrepareCache, overrides);
 
   it("caches Turn 1 cold prepare and hits in <50ms on Turn 2 while skipping heavy subsystems", async () => {
     const f = await seedFixture();
