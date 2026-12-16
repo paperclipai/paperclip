@@ -20,7 +20,8 @@ function makeOwner() {
   const adoptIdentity = makeIdentity("run-1");
   const nextIdentity = makeIdentity("run-2");
   const owner = createPluginRunnerTaskOwner({
-    task: async (operation) => {
+    task: async (rawOperation) => {
+      const operation = rawOperation as { kind?: string };
       if (operation.kind === "prepare") {
         return {
           kind: "prepared",
