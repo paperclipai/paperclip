@@ -599,7 +599,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     isLoading: planLoading,
     isError: planError,
     refetch: retryPlan,
-  } = useIssuePlanDocument(issueId);
+  } = useIssuePlanDocument(issueId, { enabled: !conversationMode });
   const interactions = useMemo(() => storedInteractions?.filter(
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);

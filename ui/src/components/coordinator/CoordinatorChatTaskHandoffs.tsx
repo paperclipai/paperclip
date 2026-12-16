@@ -6,21 +6,40 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { Button } from "@/components/ui/button";
 import { CoordinatorCreatedTaskLink, CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 
+const COORDINATOR_CHAT_HANDOFFS_STALE_TIME_MS = 30_000;
+const inflightViewerByPath = new Map<string, { userId: string; count: number }>();
+
 /** Bounded, viewer-scoped source-chat projection, shared by chat and its Tasks tab. */
 export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversationMode = true) {
   const { enabled, userId } = useCoordinatorWorkspaceEnabled();
   const query = useInfiniteQuery({
     queryKey: ["issues", "chat-handoffs", issueId, userId],
     enabled: enabled && !!issueId && !!userId && conversationMode,
+    staleTime: COORDINATOR_CHAT_HANDOFFS_STALE_TIME_MS,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
       const params = new URLSearchParams({ limit: "100" });
       if (pageParam) params.set("cursor", pageParam);
       const path = `/issues/${issueId}/chat-handoffs?${params}`;
-      // React Query deduplicates by viewer; never join an older account's
-      // URL-only HTTP request after its session has changed.
-      detachInflightGet(path);
-      return api.get<ConversationTaskHandoffPage>(path, { signal, cache: "no-store" });
+      // Coalesce concurrent reads for the same viewer, but never join an older
+      // account's in-flight URL-only request after the session changes.
+      const viewer = userId!;
+      const active = inflightViewerByPath.get(path);
+      let slot: { userId: string; count: number };
+      if (active && active.userId === viewer) {
+        active.count += 1;
+        slot = active;
+      } else {
+        if (active) detachInflightGet(path);
+        slot = { userId: viewer, count: 1 };
+        inflightViewerByPath.set(path, slot);
+      }
+      return api.get<ConversationTaskHandoffPage>(path, { signal, cache: "no-store" }).finally(() => {
+        slot.count -= 1;
+        if (slot.count <= 0 && inflightViewerByPath.get(path) === slot) {
+          inflightViewerByPath.delete(path);
+        }
+      });
     },
     getNextPageParam: page => page.nextCursor,
     });
