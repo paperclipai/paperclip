@@ -1,4 +1,3 @@
-import { describeWithheldRepositoryEntries } from "./restored-repositories.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
@@ -2347,7 +2346,7 @@ export async function prepareSandboxManagedRuntime(input: {
                       sourceDir: extractedDir,
                       ...(checkpointSnapshot ? { snapshots: { source: checkpointSnapshot } } : {}),
                       targetDir: input.workspaceLocalDir,
-                      onWithheldRepositoryEntries: (paths) => restoreSink?.(describeWithheldRepositoryEntries(paths)),
+                      onRepositoryFilesLeftOut: (message) => restoreSink?.(message),
                       // Runs under the merge lock, before the first host write.
                       beforeApply: async () => {
                         markHostWriteStarted();

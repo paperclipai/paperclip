@@ -20,9 +20,8 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
-import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
-import { readPlainRepositorySettingsText } from "./repository-settings.js";
-import { describeWithheldRepositoryEntries, findWithheldRepositoryEntries } from "./restored-repositories.js";
+import { mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
+import { applyRepositoryPlanToStaging, describeRestoredRepositories } from "./restored-repositories.js";
 import {
   createRuntimeProgressReporter,
   type RuntimeProgressDirection,
@@ -392,7 +391,7 @@ async function runLocalGit(
     maxBuffer?: number;
   } = {},
 ): Promise<SshCommandResult> {
-  return await execFileText("git", ["-C", localDir, ...args], options);
+  return await execFileText("git", ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args], options);
 }
 
 async function commandExists(command: string): Promise<boolean> {
@@ -670,32 +669,6 @@ async function clearLocalDirectory(
         await fs.rm(entryPath, { recursive: true, force: true });
       }),
   );
-}
-
-async function keepLocalRepositorySettings(stagingDir: string, localDir: string): Promise<string[]> {
-  await fs.mkdir(localDir, { recursive: true });
-  const source = await captureDirectorySnapshot(stagingDir, { exclude: [], diskBacked: true });
-  const current = await captureDirectorySnapshot(localDir, { exclude: [], diskBacked: true });
-  try {
-    const withheld = await findWithheldRepositoryEntries({
-      sourceDir: stagingDir, targetDir: localDir, source: source.entries,
-      isChanged: (relative) => JSON.stringify(source.entries.get(relative)) !== JSON.stringify(current.entries.get(relative)),
-    });
-    for (const relative of withheld) {
-      const file = path.join(stagingDir, relative);
-      const text = path.basename(relative).toLowerCase() === "config" && !current.entries.has(relative)
-        ? await readPlainRepositorySettingsText(file, path.dirname(file), stagingDir) : null;
-      await fs.rm(file, { recursive: true, force: true });
-      if (text !== null) await fs.writeFile(file, text);
-      if (current.entries.has(relative)) {
-        await fs.cp(path.join(localDir, relative), path.join(stagingDir, relative), { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
-      }
-    }
-    return withheld;
-  } finally {
-    await disposeDirectorySnapshot(source);
-    await disposeDirectorySnapshot(current);
-  }
 }
 
 async function copyDirectoryContents(sourceDir: string, targetDir: string): Promise<void> {
@@ -2069,8 +2042,16 @@ export async function syncDirectoryFromSsh(input: {
     await progress?.finish();
 
     if (input.checkRepositorySettings) {
-      const withheld = await keepLocalRepositorySettings(stagingDir, input.localDir);
-      if (withheld.length > 0) await input.onProgress?.(describeWithheldRepositoryEntries(withheld));
+      const preservedNames = new Set(input.preserveLocalNamesAtAnyDepth);
+      const preservedEntries = new Set([...input.preserveLocalEntries ?? [], ...preservedNames]);
+      const message = describeRestoredRepositories(await applyRepositoryPlanToStaging({
+        stagingDir, localDir: input.localDir,
+        isPreserved: (relative) => {
+          const names = relative.split("/");
+          return preservedEntries.has(names[0]!) || names.some((name) => preservedNames.has(name));
+        },
+      }));
+      if (message) await input.onProgress?.(message);
     }
     await clearLocalDirectory(input.localDir, input.preserveLocalEntries, input.preserveLocalNamesAtAnyDepth);
     await copyDirectoryContents(stagingDir, input.localDir);
@@ -2233,7 +2214,7 @@ async function restoreWorkspaceRootFromSsh(input: {
         baseline: input.baselineSnapshot,
         sourceDir: stagingDir,
         targetDir: input.localDir,
-        onWithheldRepositoryEntries: (paths) => input.onProgress?.(describeWithheldRepositoryEntries(paths)),
+        onRepositoryFilesLeftOut: (message) => input.onProgress?.(message),
         // Git history advances via integrateImportedGitHead; the working tree
         // still comes from the remote file snapshot so dirty remote edits win.
         beforeApply: importedHead

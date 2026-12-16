@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
-import path from "node:path";
 
 export type RepositorySetting = { key: string; value: string };
 
@@ -39,48 +38,28 @@ export function isPlainRepositorySetting({ key, value }: RepositorySetting): boo
 
 export function parseRepositorySettings(output: string): RepositorySetting[] {
   return output.split("\0").filter(Boolean).map((record) => {
-    const newline = record.indexOf("\n");
-    const key = newline < 0 ? record : record.slice(0, newline);
-    const first = key.indexOf(".");
-    const last = key.lastIndexOf(".");
-    const normalized = first < 0 ? key.toLowerCase()
-      : key.slice(0, first).toLowerCase() + key.slice(first, last) + key.slice(last).toLowerCase();
-    return { key: normalized, value: newline < 0 ? "true" : record.slice(newline + 1) };
+    const end = record.indexOf("\n");
+    return end < 0 ? { key: record, value: "true" } : { key: record.slice(0, end), value: record.slice(end + 1) };
   });
 }
 
-export async function readRepositorySettingsFile(file: string): Promise<RepositorySetting[] | null> {
+export async function readRepositorySettingsFile(file: string, timeoutMs = 10_000): Promise<RepositorySetting[] | null> {
   const stats = await fs.lstat(file).catch(() => null);
-  if (!stats) return [];
-  if (!stats.isFile() || stats.size > 1024 * 1024) return null;
+  if (!stats?.isFile() || stats.size > 1024 * 1024) return null;
   return await new Promise((resolve) => {
     execFile("git", ["config", "--file", file, "--no-includes", "--list", "--null"], {
-      cwd: os.tmpdir(), timeout: 10_000, maxBuffer: 4 * 1024 * 1024,
+      cwd: os.tmpdir(), timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
       env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull },
     }, (error, stdout) => resolve(error ? null : parseRepositorySettings(stdout)));
   });
-}
-
-function isPlainSettingIn(setting: RepositorySetting, repositoryDir: string, workspaceDir: string): boolean {
-  if (setting.key !== "core.worktree") return isPlainRepositorySetting(setting);
-  if (path.isAbsolute(setting.value)) return false;
-  const relative = path.relative(workspaceDir, path.resolve(repositoryDir, setting.value));
-  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-}
-
-export async function isPlainRepositorySettingsFile(file: string, repositoryDir: string, workspaceDir: string): Promise<boolean> {
-  const settings = await readRepositorySettingsFile(file);
-  return settings !== null && settings.every((setting) => isPlainSettingIn(setting, repositoryDir, workspaceDir));
 }
 
 function quote(value: string): string {
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"").replace(/\n/g, "\\n").replace(/\t/g, "\\t")}"`;
 }
 
-export async function readPlainRepositorySettingsText(file: string, repositoryDir: string, workspaceDir: string): Promise<string | null> {
-  const settings = await readRepositorySettingsFile(file);
-  if (!settings) return null;
-  return settings.filter((setting) => isPlainSettingIn(setting, repositoryDir, workspaceDir) && !/[\r\0]/.test(setting.value)).map(({ key, value }) => {
+export function formatRepositorySettings(settings: readonly RepositorySetting[]): string {
+  return settings.filter(({ value }) => !/[\r\0]/.test(value)).map(({ key, value }) => {
     const first = key.indexOf(".");
     const last = key.lastIndexOf(".");
     const subsection = first === last ? "" : ` "${key.slice(first + 1, last).replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;

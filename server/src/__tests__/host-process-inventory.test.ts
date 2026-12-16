@@ -19,6 +19,7 @@ const FIXED = [
   "packages/adapter-utils/src/acpx-engine/stock-runtime-options.ts",
   "packages/adapter-utils/src/execution-target.ts",
   "packages/adapter-utils/src/git-workspace-sync.ts",
+  "packages/adapter-utils/src/repository-settings.ts",
   "packages/adapter-utils/src/sandbox-managed-runtime.ts",
   "packages/adapter-utils/src/ssh-runner-tunnel.ts",
   "packages/adapter-utils/src/ssh.ts",
