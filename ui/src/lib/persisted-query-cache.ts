@@ -229,6 +229,7 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
     && hashKey(key) === hashKey(queryKeys.linkPreview(second, userId, key[3]))) return second;
   if (isLegacyInboxQuery(key) && Array.isArray(data)) return second;
   if (["sidebar-badges", "agents", "built-in-agents"].includes(String(root)) && key.length === 2) return second;
+  if (root === "sidebar-badges" && key.length === 3 && third === "joins") return second;
   if (root === "projects" && key.length <= 3) return second;
   if (root === "agent-chats" && key.length === 3 && third === userId) return second;
   if (root === "primary-agent" && third === userId && key.length === 3) return second;

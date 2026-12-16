@@ -1,3 +1,4 @@
+import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, managedSandboxFloorActive, permittedWorkingFolderConfig } from "../services/managed-sandbox-host-floor.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
@@ -27,7 +28,6 @@ import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 import { agentIdentityService } from "../services/agent-identity.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
-import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { assertCloudTrialInferenceEligible } from "../services/cloud-trial-inference.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpConfig } from "../services/public-mcp/oauth.js";
@@ -132,7 +132,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
 import { instructionPath } from "../services/agent-instruction-files.js";
-import { agentInstructionsBundleMode, deriveBundleState } from "../services/agent-instructions.js";
+import { agentInstructionsBundleMode, deriveBundleState, instructionLocationPaths, permittedInstructionsRoot } from "../services/agent-instructions.js";
 import {
   agentService,
   agentInstructionsService,
@@ -611,6 +611,10 @@ export function agentRoutes(
     return DEFAULT_INSTRUCTIONS_PATH_KEYS[adapterType] ?? null;
   }
   const KNOWN_INSTRUCTIONS_PATH_KEYS = new Set(["instructionsFilePath", "agentsMdPath"]);
+  const HOST_AFFECTING_CONFIG_KEYS: ReadonlySet<string> = new Set([
+    "cwd", "command", "hermesCommand", "args", "extraArgs", "filesystemSandboxCommand",
+    "instructionsRootPath", "instructionsEntryFile", "instructionsBundleMode", "env",
+  ]);
   const KNOWN_INSTRUCTIONS_BUNDLE_KEYS = [
     "instructionsBundleMode",
     "instructionsRootPath",
@@ -903,7 +907,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
     string,
     { secretId: string; secretName: string; accountHomeDir: string; companyIdentityDiffers: boolean }
   >();
-
 
   const adapterLoginService = createDeviceLoginService({
     store: adapterLoginStore,
@@ -1274,7 +1277,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const config = asRecord(adapterConfig);
     if (adapterType !== "paperclip_runner" || config?.provider !== "acpx" || config.acpxAgent !== "antigravity"
       || !antigravityReleasePending() || typeof config.model !== "string" || !config.model.trim()) return;
-    const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId);
+    const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);
     const environment = effectiveEnvironmentId ? await environmentsSvc.getById(effectiveEnvironmentId) : null;
     const driver = environment?.driver ?? "local";
     const remote = driver !== "local";
@@ -2784,6 +2787,28 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
   }
 
+  async function assertProposedInstructionsAllowed(
+    req: Request,
+    proposed: Parameters<typeof agentInstructionsBundleMode>[0],
+    existing?: Parameters<typeof agentInstructionsBundleMode>[0],
+    ...adapterTypes: Array<string | undefined>
+  ) {
+    assertExternalInstructionsAdmin(req, proposed);
+    if (!(await hostCommandsRestricted())) return;
+    const before = asRecord(existing?.adapterConfig) ?? {}, after = asRecord(proposed.adapterConfig) ?? {};
+    const saved = new Map(instructionLocationPaths(before, adapterTypes).map((location) => [location.key, location.absolute]));
+    for (const location of instructionLocationPaths(after, adapterTypes)) {
+      if (saved.get(location.key) === location.absolute && isDeepStrictEqual(after[location.key], before[location.key])) continue;
+      const bundleKey = location.key === "instructionsFilePath" || location.key === "instructionsRootPath";
+      if (location.absolute === null || (!bundleKey && !(await permittedInstructionsRoot(proposed, location.absolute)))) {
+        throw unprocessable("This instance keeps agent instructions in managed storage.");
+      }
+    }
+    if (agentInstructionsBundleMode(proposed) !== "external") return;
+    if (existing && KNOWN_INSTRUCTIONS_BUNDLE_KEYS.every((key) => before[key] === after[key]) && before.cwd === after.cwd) return;
+    throw unprocessable("This instance keeps agent instructions in managed storage.");
+  }
+
   function adapterConfigTouchesInstructionsConfig(adapterConfig: Record<string, unknown>) {
     return KNOWN_INSTRUCTIONS_BUNDLE_KEYS.some((key) => adapterConfig[key] !== undefined);
   }
@@ -3388,7 +3413,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!selection) return undefined;
     if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
       // Refuse a connection its environment cannot run here, not as a failed run.
-      const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId);
+      const effectiveEnvironmentId = await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType);
       const environment = effectiveEnvironmentId ? await environmentsSvc.getById(effectiveEnvironmentId) : null;
       const driver = environment?.driver ?? "local";
       const remote = driver !== "local";
@@ -3405,7 +3430,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       throw unprocessable("Choose a default model available on the selected connection");
     }
     const testEnvironmentId = probe !== "none" || binding.provider === "github"
-      ? await resolveAdapterTestEnvironmentId(companyId, environmentId, binding.provider === "github")
+      ? await resolveAdapterTestEnvironmentId(companyId, environmentId, adapterType, binding.provider === "github")
       : null;
     if (testEnvironmentId) await assertAdapterTestEnvironmentForCompany(companyId, testEnvironmentId, adapterType);
     // Healthy saved accounts were verified when connected. Configuration saves
@@ -3496,8 +3521,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
         req.body.environmentId === undefined
           ? savedAgent?.defaultEnvironmentId
           : asNonEmptyString(req.body.environmentId),
+        type,
         aiBinding?.provider === "github",
-      );
+      ).catch((error: unknown) => {
+        if (inputAdapterConfig.provider === "openai_dot" && type === "paperclip_runner"
+          && error instanceof HttpError && asRecord(error.details)?.code === "managed_sandbox_unavailable") return null;
+        throw error;
+      });
       // Fail closed on a foreign environment before any secret resolution, env
       // merge, target resolution, sandbox lease, or adapter test runs. The
       // driver check waits for runner selection: a Claude harness on a plugin
@@ -3564,7 +3594,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         let resource: ReturnType<typeof publicMcpConfig> = null;
         try { resource = publicMcpConfig(process.env); } catch { /* diagnostic below */ }
         let environment = requestedEnvironmentId ? await environmentsSvc.getById(requestedEnvironmentId) : null;
-        const managedOnly = isCloudManagedInstance() || (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+        const managedOnly = await managedSandboxFloorActive(instanceSettings);
         if (managedOnly && (!environment || environment.driver === "local")) {
           environment = await environmentsSvc.findManagedSandboxEnvironment(companyId);
         }
@@ -3732,6 +3762,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
             effectiveAdapterConfig.apiKey = req.body.testCredentials.API_SERVER_KEY;
           }
         }
+        effectiveAdapterConfig = await permittedWorkingFolderConfig(effectiveAdapterConfig, { companyId, agentId: savedAgentId });
         const result = aiBinding ? await withManagedAiProbe(db, { companyId, agentId: req.body.agentId ?? "", responsibleUserId: responsibleUserForAiRequest(req), adapterType: type, binding: aiBinding, config: effectiveAdapterConfig, allowUninstalledPersonal: !savedAgentId || testingSetup, allowUninstalledShared: (!savedAgentId || testingSetup) && await canInstallSharedAiConnectionForNewAgent(db, req, companyId, aiBinding) }, async managed => {
           const managedAiCredentialHome = type === "paperclip_runner" && (asRecord(managed.config)?.provider === "codex"
             || (asRecord(managed.config)?.provider === "acpx" && asRecord(managed.config)?.acpxAgent === "antigravity")) && managed.home
@@ -4584,10 +4615,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       true,
     );
     assertExternalInstructionsAdmin(req, existing);
-    assertExternalInstructionsAdmin(req, {
+    await assertProposedInstructionsAllowed(req, {
       ...existing,
       adapterConfig: rollbackAdapterConfig,
-    });
+    }, existing, rollbackAdapterType, existing.adapterType);
     if (
       rollbackAdapterType !== existing.adapterType ||
       rollbackAdapterType === "paperclip_runner"
@@ -4772,7 +4803,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
-    assertExternalInstructionsAdmin(req, { id: hiredAgentId, companyId, name: hireInput.name, adapterConfig: requestedHireConfig });
+    await assertProposedInstructionsAllowed(req, { id: hiredAgentId, companyId, name: hireInput.name, adapterConfig: requestedHireConfig }, undefined, hireInput.adapterType ?? "process");
 
     if (inheritRuntimeFrom === "caller") {
       if (req.actor.type !== "agent" || !req.actor.agentId) {
@@ -4831,12 +4862,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       hireInput.adapterType,
       authInheritance.adapterConfig,
     );
-    assertExternalInstructionsAdmin(req, {
+    await assertProposedInstructionsAllowed(req, {
       id: hiredAgentId,
       companyId,
       name: hireInput.name,
       adapterConfig: requestedAdapterConfig,
-    });
+    }, undefined, hireInput.adapterType ?? "process");
     const desiredSkillAssignment = await resolveDesiredSkillAssignment(
       companyId,
       hireInput.adapterType,
@@ -5146,7 +5177,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     assertNoAgentAdapterConfigMutation(req, requestedCreateConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
-    assertExternalInstructionsAdmin(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig });
+    await assertProposedInstructionsAllowed(req, { id: agentId, companyId, name: createInput.name, adapterConfig: requestedCreateConfig }, undefined, createInput.adapterType ?? "process");
     let configurationWarnings: AgentConfigurationWarning[] = [];
     Object.assign(createInput, await resolveNewAgentRunnerForCompany(db, companyId, { ...createInput, runner: createRunner, setupOnly: Boolean(setupId),
       pluginWorkers: options.pluginWorkerManager, onConfigurationWarnings: warnings => { configurationWarnings = warnings; } }));
@@ -5174,12 +5205,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
         rawCreateAdapterConfig,
       ),
     );
-    assertExternalInstructionsAdmin(req, {
+    await assertProposedInstructionsAllowed(req, {
       id: agentId,
       companyId,
       name: createInput.name,
       adapterConfig: requestedAdapterConfig,
-    });
+    }, undefined, createInput.adapterType ?? "process");
     const desiredSkillAssignment = await resolveDesiredSkillAssignment(
       companyId,
       createInput.adapterType,
@@ -5393,6 +5424,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const existingAdapterConfig = asRecord(existing.adapterConfig) ?? {};
     const explicitKey = asNonEmptyString(req.body.adapterConfigKey);
     const defaultKey = resolveInstructionsPathKey(existing.adapterType);
+    const allowedExplicitKeys = new Set([...KNOWN_INSTRUCTIONS_PATH_KEYS, ...(defaultKey ? [defaultKey] : [])]);
+    if (explicitKey && (!allowedExplicitKeys.has(explicitKey) || HOST_AFFECTING_CONFIG_KEYS.has(explicitKey))) {
+      res.status(422).json({ error: "The instructions path route accepts only instruction path fields." });
+      return;
+    }
     const adapterConfigKey = explicitKey ?? defaultKey;
     if (!adapterConfigKey) {
       res.status(422).json({
@@ -5409,7 +5445,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
 
     const syncedAdapterConfig = syncInstructionsBundleConfigFromFilePath(existing, nextAdapterConfig);
-    assertExternalInstructionsAdmin(req, { ...existing, adapterConfig: syncedAdapterConfig });
+    await assertProposedInstructionsAllowed(req, { ...existing, adapterConfig: syncedAdapterConfig }, existing, existing.adapterType);
     const normalizedAdapterConfig = await secretsSvc.normalizeAdapterConfigForPersistence(
       existing.companyId,
       syncedAdapterConfig,
@@ -5479,7 +5515,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!existing) return;
     await assertCanManageInstructionsPath(req, existing);
     assertExternalInstructionsAdmin(req, existing);
-    if (req.body.mode === "external") assertInstanceAdmin(req);
+    const effectiveBundleMode = req.body.mode ?? agentInstructionsBundleMode(existing) ?? "managed";
+    if (effectiveBundleMode === "external") {
+      assertInstanceAdmin(req);
+    }
 
     const actor = getActorInfo(req);
     const { bundle, adapterConfig } = await instructions.updateBundle(existing, req.body);
@@ -6080,10 +6119,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
         setupOnly: existing.lifecycleHolds?.includes("setup"),
       });
       patchData.adapterConfig = syncInstructionsBundleConfigFromFilePath(existing, normalizedEffectiveAdapterConfig);
-      assertExternalInstructionsAdmin(req, {
+      await assertProposedInstructionsAllowed(req, {
         ...existing,
         adapterConfig: patchData.adapterConfig,
-      });
+      }, existing, requestedAdapterType, existing.adapterType);
     }
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {
@@ -6947,6 +6986,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       res.status(400).json({ error: "Login is only supported for claude_local agents" });
       return;
     }
+
+    if (await hostCommandsRestricted()) throw hostWorkspaceCommandUnavailable();
 
     const config = asRecord(agent.adapterConfig) ?? {};
     // Persisted agent: default declared mode; consumerId = agent.id matches the

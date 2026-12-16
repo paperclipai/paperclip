@@ -3411,6 +3411,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (decisionReceipts.enabled && decisionReceipts.isPending) ||
     (taskHandoffs.enabled && taskHandoffs.isPending)
   ));
+  const coreHistoryPending = initialHistoryPending || planLoading || transcriptHistoryPending;
   const savedHistoryPending = initialHistoryPending || planLoading || chatMetadataPending;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
@@ -3433,7 +3434,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !comments.some(comment => comment.id === scrollCommentId) && expiredScrollWaitKey !== scrollWaitKey);
   const readyForImmediateReveal = Boolean(
     preferImmediateReveal &&
-    !historyPending &&
+    !coreHistoryPending &&
     !scrollTargetPending &&
     !scrollNavigation.hash &&
     document.fonts?.status !== "loading",

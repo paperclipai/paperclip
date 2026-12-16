@@ -1,5 +1,5 @@
 import { toolApplications, toolCatalogEntries, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import type { ToolCatalogEntry, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
 
 export function toProfile(row: typeof toolProfiles.$inferSelect): ToolProfile {
   return {
@@ -66,6 +66,77 @@ export const profileCatalogColumns = {
   status: toolCatalogEntries.status,
   firstSeenAt: toolCatalogEntries.firstSeenAt,
 };
+
+export const profileEffectiveSummaryCatalogColumns = {
+  id: toolCatalogEntries.id,
+  companyId: toolCatalogEntries.companyId,
+  applicationId: toolCatalogEntries.applicationId,
+  connectionId: toolCatalogEntries.connectionId,
+  entryKind: toolCatalogEntries.entryKind,
+  name: toolCatalogEntries.name,
+  toolName: toolCatalogEntries.toolName,
+  title: toolCatalogEntries.title,
+  riskLevel: toolCatalogEntries.riskLevel,
+  isReadOnly: toolCatalogEntries.isReadOnly,
+  isWrite: toolCatalogEntries.isWrite,
+  isDestructive: toolCatalogEntries.isDestructive,
+  status: toolCatalogEntries.status,
+  version: toolCatalogEntries.version,
+  versionHash: toolCatalogEntries.versionHash,
+  schemaHash: toolCatalogEntries.schemaHash,
+  firstSeenAt: toolCatalogEntries.firstSeenAt,
+  lastSeenAt: toolCatalogEntries.lastSeenAt,
+  reviewedAt: toolCatalogEntries.reviewedAt,
+  reviewedByAgentId: toolCatalogEntries.reviewedByAgentId,
+  reviewedByUserId: toolCatalogEntries.reviewedByUserId,
+  quarantinedAt: toolCatalogEntries.quarantinedAt,
+  quarantineReason: toolCatalogEntries.quarantineReason,
+  createdAt: toolCatalogEntries.createdAt,
+  updatedAt: toolCatalogEntries.updatedAt,
+};
+
+export type ProfileEffectiveSummaryCatalogEntry = Pick<
+  typeof toolCatalogEntries.$inferSelect,
+  keyof typeof profileEffectiveSummaryCatalogColumns
+>;
+
+export function toSummaryCatalogEntry(
+  row: ProfileEffectiveSummaryCatalogEntry,
+): ToolCatalogEntry {
+  return {
+    id: row.id,
+    companyId: row.companyId,
+    applicationId: row.applicationId,
+    connectionId: row.connectionId,
+    entryKind: row.entryKind,
+    name: row.name,
+    toolName: row.toolName,
+    title: row.title,
+    description: null,
+    inputSchema: {},
+    outputSchema: null,
+    annotations: {},
+    icons: null,
+    riskLevel: row.riskLevel,
+    isReadOnly: row.isReadOnly,
+    isWrite: row.isWrite,
+    isDestructive: row.isDestructive,
+    status: row.status,
+    addedAt: row.firstSeenAt,
+    version: row.version,
+    versionHash: row.versionHash,
+    schemaHash: row.schemaHash,
+    firstSeenAt: row.firstSeenAt,
+    lastSeenAt: row.lastSeenAt,
+    reviewedAt: row.reviewedAt,
+    reviewedByAgentId: row.reviewedByAgentId,
+    reviewedByUserId: row.reviewedByUserId,
+    quarantinedAt: row.quarantinedAt,
+    quarantineReason: row.quarantineReason,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
 
 export const profileReviewCatalogColumns = {
   ...profileCatalogColumns,

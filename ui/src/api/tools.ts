@@ -583,7 +583,7 @@ export const toolsApi = {
     api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
   getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
     api.get<ToolProfileEffectiveSummary>(
-      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}`,
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
     ),
 
   // --- Runtime ---

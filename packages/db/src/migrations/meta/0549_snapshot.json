@@ -1,5 +1,5 @@
 {
-  "id": "afbf89e3-eef2-4e44-bd02-0388683943cc",
+  "id": "b90e0ce0-17e0-4e46-a57b-26eec18f2de0",
   "prevId": "fe6b0ea4-9f8d-4c01-99eb-f49f2767060a",
   "version": "7",
   "dialect": "postgresql",
@@ -1653,8 +1653,8 @@
           "method": "btree",
           "with": {}
         },
-        "activity_log_company_agent_files_updated_idx": {
-          "name": "activity_log_company_agent_files_updated_idx",
+        "activity_log_company_attention_transferred_idx": {
+          "name": "activity_log_company_attention_transferred_idx",
           "columns": [
             {
               "expression": "company_id",
@@ -1673,16 +1673,10 @@
               "isExpression": false,
               "asc": false,
               "nulls": "first"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
             }
           ],
           "isUnique": false,
-          "where": "\"activity_log\".\"entity_type\" = 'agent' AND \"activity_log\".\"action\" IN ('agent.files_updated', 'agent.instructions_file_updated')",
+          "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"action\" = 'attention.transferred'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -7657,6 +7651,28 @@
           ],
           "isUnique": false,
           "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "browser_use_runs_company_budget_unknown_idx": {
+          "name": "browser_use_runs_company_budget_unknown_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "session_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(coalesce(jsonb_typeof(\"browser_use_runs\".\"result\"->'paperclipBudgetHold') = 'object', false) AND (\"browser_use_runs\".\"result\"->'paperclipBudgetHold'->>'state') = 'held') OR (\"browser_use_runs\".\"events_drained\" = 0 AND (\"browser_use_runs\".\"provider_run_id\" IS NOT NULL OR \"browser_use_runs\".\"status\" IN ('creating', 'unknown', 'queued', 'dispatching', 'running')))",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -41716,6 +41732,40 @@
           ],
           "isUnique": false,
           "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running') AND (\"heartbeat_runs\".\"context_snapshot\" ->> 'recoveryActionId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "heartbeat_runs_company_active_status_created_idx": {
+          "name": "heartbeat_runs_company_active_status_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(CASE WHEN \"status\" = 'running' THEN 0 ELSE 1 END)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": false,
+              "nulls": "first"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" IN ('queued', 'running')",
           "concurrently": true,
           "method": "btree",
           "with": {}

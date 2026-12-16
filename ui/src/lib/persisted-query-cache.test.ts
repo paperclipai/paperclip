@@ -2,6 +2,7 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api, detachInflightGets } from "@/api/client";
+import { sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
 import { bindAccount } from "./account-scope";
 import { hasUnverifiedSession, markCachedSession } from "./cached-session";
 import { queryKeys } from "./queryKeys";
@@ -823,5 +824,21 @@ describe("persisted read cache write rate", () => {
     tab.client.setQueryData(queryKeys.companies.list("alice"), { companies: [], unauthorized: false });
     expect(tab.storage.getItem(companyRecord)).toBeNull();
     expect(tab.storage.getItem(rootRecord)).toContain('"companies":[]');
+  });
+
+  it("persists and restores joins-scoped sidebar badges only for accessible companies", () => {
+    const first = setup();
+    seed(first.client);
+    const joinsKey = sidebarBadgesJoinsQueryKey("company-one");
+    const joinsValue = { inbox: 2, approvals: 0, failedRuns: 0, joinRequests: 2, unreadIssueIds: [] };
+    expect(persistedQueryScope(joinsKey, joinsValue, "alice", ["company-one"])).toBe("company-one");
+    expect(persistedQueryScope(sidebarBadgesJoinsQueryKey("other-company"), joinsValue, "alice", ["company-one"])).toBeUndefined();
+    expect(persistedQueryScope(["sidebar-badges", "company-one", "unknown"], joinsValue, "alice", ["company-one"])).toBeUndefined();
+
+    first.client.setQueryData(joinsKey, joinsValue);
+    first.handle.flush();
+
+    const restored = setup(first.storage);
+    expect(restored.client.getQueryData(joinsKey)).toEqual(joinsValue);
   });
 });

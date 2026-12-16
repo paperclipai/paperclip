@@ -3,6 +3,7 @@ import { withLocalOperatorSocketToken } from "../lib/local-operator";
 import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD, issueActivityChangesTaskIdentity, type RunStartupStage } from "@paperclipai/shared";
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { invalidateCommentInputFacts } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
@@ -201,24 +202,73 @@ export function useTaskRunLiveUpdates(scope: {
     }
   }, [queryClient, scope.issueQueryRef]);
   const wasConnectedRef = useRef(connected);
+  const prevScopeCompanyIdRef = useRef(scope.companyId);
+  const hadConnectedForCompanyRef = useRef<string | null>(
+    connected && scope.companyId ? scope.companyId : null,
+  );
   useEffect(() => {
     const owner = { active: true };
     refreshOwner.current = owner;
-    const transitionedToConnected = !wasConnectedRef.current && connected;
+    const sameCompanyScope = prevScopeCompanyIdRef.current === scope.companyId;
+    const transitionedToConnected =
+      sameCompanyScope && Boolean(scope.companyId) && !wasConnectedRef.current && connected;
+    const reconnectedAfterDisconnect =
+      transitionedToConnected && hadConnectedForCompanyRef.current === scope.companyId;
+    prevScopeCompanyIdRef.current = scope.companyId;
     wasConnectedRef.current = connected;
+    if (!scope.companyId) {
+      hadConnectedForCompanyRef.current = null;
+    } else if (connected) {
+      hadConnectedForCompanyRef.current = scope.companyId;
+    }
     if (connected && scope.issueId && scope.assigneeAgentId) {
+      const hasCompanyLiveRunMismatch = (issueDataUpdatedAt: number) => {
+        if (!scope.companyId) return false;
+        const companyRunsKey = queryKeys.liveRuns(scope.companyId);
+        const companyRunsState = queryClient.getQueryState(companyRunsKey);
+        if (!companyRunsState || companyRunsState.dataUpdatedAt <= issueDataUpdatedAt) {
+          return false;
+        }
+        const companyRuns = companyRunsState.data as LiveRunForIssue[] | undefined;
+        if (!Array.isArray(companyRuns)) return false;
+        const expectedIds = new Set(
+          companyRuns
+            .filter((run) => run.issueId === scope.issueId || run.issueId === scope.issueQueryRef)
+            .map((run) => run.id),
+        );
+        const cachedIssueRuns = queryClient.getQueryData<LiveRunForIssue[]>(
+          queryKeys.issues.liveRuns(scope.issueQueryRef),
+        );
+        if (!Array.isArray(cachedIssueRuns)) return expectedIds.size > 0;
+        const cachedIds = new Set(cachedIssueRuns.map((run) => run.id));
+        if (cachedIds.size !== expectedIds.size) return true;
+        for (const id of expectedIds) {
+          if (!cachedIds.has(id)) return true;
+        }
+        return false;
+      };
       const hasFreshRunData = (queryKey: readonly unknown[]) => {
         const state = queryClient.getQueryState(queryKey);
         if (!state || state.data === undefined || state.isInvalidated) return false;
         if (isRestoredSavedRead(queryClient, queryKey)) return false;
-        return Date.now() - state.dataUpdatedAt < 5_000;
+        if (hasCompanyLiveRunMismatch(state.dataUpdatedAt)) return false;
+        return Date.now() - state.dataUpdatedAt < ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
       };
-      if (transitionedToConnected) {
+      if (reconnectedAfterDisconnect) {
+        refreshRuns();
+      } else if (transitionedToConnected) {
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
           const query = queryClient.getQueryCache().find({ queryKey });
-          if (query?.state.fetchStatus !== "fetching" && hasFreshRunData(queryKey)) continue;
-          refreshRuns();
-          break;
+          if (!query) continue;
+          if (query.state.fetchStatus === "fetching") {
+            void (query.promise ?? queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false }))
+              .catch(() => undefined)
+              .then(() => {
+                if (owner.active) return queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+              });
+          } else if (!hasFreshRunData(queryKey) && query.getObserversCount() > 0) {
+            void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+          }
         }
       } else {
         // When navigating within an already-connected SPA session, live events
@@ -227,7 +277,7 @@ export function useTaskRunLiveUpdates(scope: {
         // catching up older caches in case a run started while this task was not visible.
         for (const queryKey of [queryKeys.issues.liveRuns(scope.issueQueryRef), queryKeys.issues.activeRun(scope.issueQueryRef)]) {
           const query = queryClient.getQueryCache().find({ queryKey });
-          if (query?.state.fetchStatus === "fetching" || hasFreshRunData(queryKey)) continue;
+          if (!query || query.state.fetchStatus === "fetching" || hasFreshRunData(queryKey)) continue;
           void queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
         }
       }
@@ -359,9 +409,9 @@ function resolveIssueQueryRefs(
   details: Record<string, unknown> | null,
 ): string[] {
   const refs = new Set<string>([issueId]);
-  const detailIssue = queryClient.getQueryData<Issue>(
-    queryKeys.issues.detail(issueId),
-  );
+  const detailIssue =
+    queryClient.getQueryData<Issue>(queryKeys.issues.detail(issueId)) ??
+    queryClient.getQueryData<Issue>([...queryKeys.issues.detail(issueId), "core"]);
   const listIssues = queryClient.getQueryData<Issue[]>(queryKeys.issues.list(companyId))
     ?? queryClient.getQueryData<Issue[]>(queryKeys.issues.listIndex(companyId));
   const detailsIdentifier =
@@ -403,6 +453,36 @@ function resolveIssueQueryRefs(
   });
   if (listIssue?.id) refs.add(listIssue.id);
   if (listIssue?.identifier) refs.add(listIssue.identifier);
+
+  if (refs.size < 2 && typeof queryClient.getQueriesData === "function") {
+    for (const [, chats] of queryClient.getQueriesData<Issue[]>({
+      queryKey: ["agent-chats", companyId],
+    })) {
+      const matched = Array.isArray(chats)
+        ? chats.find(
+            (chat) =>
+              chat.id === issueId ||
+              (chat.identifier && chat.identifier === issueId) ||
+              (detailsIdentifier && chat.identifier === detailsIdentifier),
+          )
+        : undefined;
+      if (matched?.id) refs.add(matched.id);
+      if (matched?.identifier) refs.add(matched.identifier);
+    }
+    for (const [, chat] of queryClient.getQueriesData<Issue | null>({
+      queryKey: ["agent-chat", companyId],
+    })) {
+      if (
+        chat &&
+        (chat.id === issueId ||
+          (chat.identifier && chat.identifier === issueId) ||
+          (detailsIdentifier && chat.identifier === detailsIdentifier))
+      ) {
+        if (chat.id) refs.add(chat.id);
+        if (chat.identifier) refs.add(chat.identifier);
+      }
+    }
+  }
 
   return Array.from(refs);
 }
@@ -502,7 +582,10 @@ function resolveVisibleIssueRouteContext(
     if (!conversation) return null;
     issueRef = conversation.id;
   }
-  const issue = queryClient.getQueryData<Issue>(queryKeys.issues.detail(issueRef)) ?? null;
+  const issue =
+    queryClient.getQueryData<Issue>(queryKeys.issues.detail(issueRef)) ??
+    queryClient.getQueryData<Issue>([...queryKeys.issues.detail(issueRef), "core"]) ??
+    null;
   const issueRefs = new Set<string>([issueRef]);
   if (issue?.id) issueRefs.add(issue.id);
   if (issue?.identifier) issueRefs.add(issue.identifier);
@@ -657,6 +740,8 @@ function shouldSuppressRunStatusToastForVisibleIssue(
 }
 
 function runEventMatchesVisibleIssue(context: VisibleIssueRouteContext, payload: Record<string, unknown>): boolean {
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  if (issueId) return context.issueRefs.has(issueId);
   const runId = readString(payload.runId);
   const agentId = readString(payload.agentId);
   return (runId !== null && context.runIds.has(runId)) ||
@@ -722,6 +807,103 @@ function invalidateVisibleIssueRunQueries(
     }
   }
   return true;
+}
+
+function invalidateCachedQueriesOnly(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+) {
+  const existing = queryClient.getQueryCache?.()?.findAll?.({ queryKey }) ?? [];
+  for (const query of existing) {
+    query.invalidate?.();
+  }
+}
+
+function markNonVisibleIssueRunQueriesStale(
+  queryClient: QueryClient,
+  companyId: string,
+  payload: Record<string, unknown>,
+  excludedRefs?: ReadonlySet<string>,
+) {
+  const issueId = readString(payload.issueId) ?? readString(payload.taskId);
+  const runId = readString(payload.runId);
+  const agentId = readString(payload.agentId);
+  const status = readString(payload.status);
+  const refs = new Set<string>();
+
+  if (issueId) {
+    for (const ref of resolveIssueQueryRefs(
+      queryClient,
+      companyId,
+      issueId,
+      readRecord(payload.details),
+    )) {
+      if (!excludedRefs?.has(ref)) refs.add(ref);
+    }
+  } else if (typeof queryClient.getQueriesData === "function") {
+    for (const [key, cached] of queryClient.getQueriesData<Issue>({
+      queryKey: ["issues", "detail"],
+    })) {
+      if (!cached) continue;
+      const matchesRun = Boolean(runId && cached.executionRunId === runId);
+      const matchesAgent = Boolean(
+        agentId &&
+          (cached.assigneeAgentId === agentId ||
+            cached.conversationAgentId === agentId),
+      );
+      if (matchesRun || matchesAgent) {
+        if (cached.id && !excludedRefs?.has(cached.id)) refs.add(cached.id);
+        if (cached.identifier && !excludedRefs?.has(cached.identifier)) refs.add(cached.identifier);
+        const keyRef = readString(key[2]);
+        if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+      }
+    }
+    if (agentId) {
+      for (const [, chats] of queryClient.getQueriesData<Issue[]>({
+        queryKey: ["agent-chats", companyId],
+      })) {
+        if (!Array.isArray(chats)) continue;
+        for (const chat of chats) {
+          if (chat.conversationAgentId === agentId) {
+            if (chat.id && !excludedRefs?.has(chat.id)) refs.add(chat.id);
+            if (chat.identifier && !excludedRefs?.has(chat.identifier)) refs.add(chat.identifier);
+          }
+        }
+      }
+    }
+    if (runId) {
+      for (const [key, liveRuns] of queryClient.getQueriesData<LiveRunForIssue[]>({
+        queryKey: ["issues", "live-runs"],
+      })) {
+        if (Array.isArray(liveRuns) && liveRuns.some((run) => run.id === runId)) {
+          const keyRef = readString(key[2]);
+          if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+        }
+      }
+      for (const [key, activeRun] of queryClient.getQueriesData<ActiveRunForIssue | null>({
+        queryKey: ["issues", "active-run"],
+      })) {
+        if (activeRun?.id === runId) {
+          const keyRef = readString(key[2]);
+          if (keyRef && !excludedRefs?.has(keyRef)) refs.add(keyRef);
+        }
+      }
+    }
+  }
+
+  for (const issueRef of refs) {
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.detail(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.runs(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
+    invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
+    if (status && TERMINAL_RUN_STATUSES.has(status)) {
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
+      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
+    }
+  }
 }
 
 interface RunLiveStatusPatch {
@@ -2419,7 +2601,11 @@ function handleLiveEvent(
         });
       }
     }
-    invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    const visibleRefs = visibleHandled
+      ? resolveVisibleIssueRouteContext(queryClient, pathname)?.issueRefs
+      : undefined;
+    markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
       if (!unchangedActiveStatus && ["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
@@ -2445,7 +2631,13 @@ function handleLiveEvent(
 
   if (event.type === "heartbeat.run.progress") {
     invalidateHeartbeatProgressQueries(queryClient, expectedCompanyId, payload);
-    if (!liveStatusPatched) invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+    if (!liveStatusPatched) {
+      const visibleHandled = invalidateVisibleIssueRunQueries(queryClient, pathname, payload);
+      const visibleRefs = visibleHandled
+        ? resolveVisibleIssueRouteContext(queryClient, pathname)?.issueRefs
+        : undefined;
+      markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
+    }
     return;
   }
 
@@ -2611,6 +2803,7 @@ export const __liveUpdatesTestUtils = {
   invalidateHeartbeatQueries,
   invalidateHeartbeatProgressQueries,
   invalidateVisibleIssueRunQueries,
+  markNonVisibleIssueRunQueriesStale,
   readRunLiveStatusPatchFromPayload,
   resolveLiveCompanyId,
   canUseLiveSession,

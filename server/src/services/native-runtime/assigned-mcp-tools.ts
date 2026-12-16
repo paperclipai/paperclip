@@ -18,7 +18,7 @@ import {
   assignedSchemaAdmissionCacheSize,
   assignedSchemaCacheStats,
   deepFreeze,
-  freezeRawAssignedSchema,
+  freezeRawAssignedSchemaSync,
 } from "./assigned-mcp-schema-cache.js";
 import { cacheInvalidationBus, installDrizzleTableSettlementHooks, publishCacheInvalidation } from "../cache-invalidation-bus.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
@@ -202,7 +202,7 @@ type AssignedCatalog = Readonly<{
   overlongStandard: readonly string[];
   overlongRead: readonly string[];
 }>;
-type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string };
+type AssignedListingEntry = { name: string; tool: AssignedTool; raw: Record<string, unknown>; bytes: number; digest: string; serialized?: string };
 type CatalogScopeMetadata = { companyId: string; agentIds: Set<string>; hasUntaggedAgent: boolean; gatewayPublicIds: Set<string>; hasUntaggedGateway: boolean; generation: number };
 type SharedCatalogEntry = CatalogScopeMetadata & { bytes: number; catalog: WeakRef<AssignedCatalog>; holders: number };
 type RetainedCatalogEntry = CatalogScopeMetadata & { bytes: number; catalog: AssignedCatalog; expiresAt: number; timer: ReturnType<typeof setTimeout> };
@@ -493,7 +493,12 @@ async function buildAssignedCatalog(identity: string, listing: readonly Assigned
         }
         schema = admission.schema;
       } else {
-        schema = freezeRawAssignedSchema(entry.digest, entry.raw, entry.bytes);
+        const { schema: frozenRaw, cacheHit } = freezeRawAssignedSchemaSync(entry.digest, entry.raw, entry.bytes, entry.serialized);
+        if (!cacheHit && performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          sliceStart = performance.now();
+        }
+        schema = frozenRaw;
         unchecked.push(entry.tool.name);
       }
       const frozenTool = Object.freeze(entry.tool);
@@ -658,6 +663,7 @@ async function loadAssignedCatalog(input: {
     const entries: AssignedListingEntry[] = [];
     const listedNames = new Map<string, string>();
     const reviewTools = new Set<string>();
+    let sliceStart = performance.now();
     for (const descriptor of deduplicateToolDescriptors(listed)) {
       const name = assignedToolName(descriptor.name);
       const previous = listedNames.get(name);
@@ -674,18 +680,24 @@ async function loadAssignedCatalog(input: {
       const raw = (hasParametersSchema ? descriptor.parametersSchema : DEFAULT_EMPTY_SCHEMA) as Record<string, unknown>;
       let bytes: number;
       let digest: string;
+      let serialized: string | undefined;
       if (!hasParametersSchema) {
         bytes = DEFAULT_EMPTY_SCHEMA_BYTES;
         digest = DEFAULT_EMPTY_SCHEMA_DIGEST;
+        serialized = DEFAULT_EMPTY_SCHEMA_JSON;
       } else {
-        const serialized = JSON.stringify(raw);
+        serialized = JSON.stringify(raw);
         bytes = Buffer.byteLength(serialized, "utf8");
         digest = sha256(serialized);
       }
       entries.push({
-        name, raw, bytes, digest,
+        name, raw, bytes, digest, serialized,
         tool: { name: descriptor.name, displayName: `${descriptor.displayName}`, description: `${descriptor.description}`, risk: descriptor.risk },
       });
+      if (performance.now() - sliceStart >= ASSIGNED_SCHEMA_YIELD_INTERVAL_MS) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        sliceStart = performance.now();
+      }
     }
     return { listing: entries, reviewPublicationTools: reviewTools };
   });

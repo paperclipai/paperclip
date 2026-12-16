@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { antigravitySwarmWorkModeAllows, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { activityLog, agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { logActivity } from "./activity-log.js";
@@ -143,10 +143,16 @@ export async function loadAntigravitySwarmCommentMarkersForIssues(
   db: Db,
   companyId: string,
   issueIds: readonly string[],
+  options: {
+    actorIds?: readonly string[];
+    minCreatedAt?: Date | null;
+  } = {},
 ): Promise<Map<string, ReadonlySet<string>>> {
   const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
   const byIssue = new Map<string, Set<string>>();
   if (uniqueIssueIds.length === 0) return byIssue;
+  const uniqueActorIds = options.actorIds ? [...new Set(options.actorIds.filter(Boolean))] : null;
+  if (uniqueActorIds && uniqueActorIds.length === 0) return byIssue;
   const rows = await db
     .select({
       issueId: activityLog.entityId,
@@ -163,6 +169,14 @@ export async function loadAntigravitySwarmCommentMarkersForIssues(
           : inArray(activityLog.entityId, uniqueIssueIds),
         eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
         eq(activityLog.actorType, "user"),
+        ...(uniqueActorIds
+          ? [
+              uniqueActorIds.length === 1
+                ? eq(activityLog.actorId, uniqueActorIds[0]!)
+                : inArray(activityLog.actorId, uniqueActorIds),
+            ]
+          : []),
+        ...(options.minCreatedAt ? [gte(activityLog.createdAt, options.minCreatedAt)] : []),
       ),
     );
   for (const row of rows) {

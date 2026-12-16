@@ -1438,4 +1438,217 @@ describeEmbeddedPostgres("activity service", () => {
       else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = prevMode;
     }
   });
+
+  it("bounds runsForIssues UNION branches, forIssues, and inputFactsForIssues with inline literal LIMITs and minCreatedAt floors without company-wide run scans", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const ordinaryIssueId = randomUUID();
+    const conversationIssueId = randomUUID();
+    const emptyIssueId = randomUUID();
+    const otherIssueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Bounded runs & activity",
+      issuePrefix: `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Bounded Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
+    await db.insert(issues).values([
+      { id: ordinaryIssueId, companyId, title: "Ordinary", status: "in_progress", assigneeAgentId: agentId },
+      {
+        id: conversationIssueId,
+        companyId,
+        title: "Conversation",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+        conversationAgentId: agentId,
+        conversationUserId: "user-1",
+        conversationState: "waiting",
+      },
+      { id: emptyIssueId, companyId, title: "Zero runs", status: "todo", assigneeAgentId: agentId },
+      { id: otherIssueId, companyId, title: "Noise", status: "in_progress", assigneeAgentId: agentId },
+    ]);
+
+    const tBase = Date.parse("2026-10-01T00:00:00.000Z");
+    await db.insert(heartbeatRuns).values([
+      ...Array.from({ length: 240 }, (_, idx) => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        issueId: otherIssueId,
+        status: "succeeded" as const,
+        contextSnapshot: { issueId: otherIssueId, padding: "z".repeat(2048) },
+        createdAt: new Date(tBase + (idx + 100) * 1000),
+      })),
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        issueId: ordinaryIssueId,
+        status: "succeeded" as const,
+        contextSnapshot: { issueId: ordinaryIssueId },
+        createdAt: new Date(tBase + idx * 1000),
+      })),
+    ]);
+
+    // Conversation runs: two legacy runs linked ONLY via activity_log (with 3 activity entries on the newer one!),
+    // plus one unrelated run logged on conversationIssueId whose context points to otherIssueId (must be excluded!).
+    const convLegacyOld = randomUUID();
+    const convLegacyNew = randomUUID();
+    const convMismatchedRun = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: convLegacyOld,
+        companyId,
+        agentId,
+        issueId: null,
+        status: "succeeded",
+        contextSnapshot: { issueId: conversationIssueId },
+        createdAt: new Date(tBase + 20 * 1000),
+      },
+      {
+        id: convLegacyNew,
+        companyId,
+        agentId,
+        issueId: null,
+        status: "succeeded",
+        contextSnapshot: { issueId: conversationIssueId },
+        createdAt: new Date(tBase + 25 * 1000),
+      },
+      {
+        id: convMismatchedRun,
+        companyId,
+        agentId,
+        issueId: null,
+        status: "succeeded",
+        contextSnapshot: { issueId: otherIssueId },
+        createdAt: new Date(tBase + 30 * 1000),
+      },
+    ]);
+
+    const recentCommentId = randomUUID();
+    const recentCommentAt = new Date(tBase + 500 * 1000);
+    await db.insert(activityLog).values([
+      ...Array.from({ length: 80 }, (_, idx) => ({
+        companyId,
+        actorType: "system" as const,
+        actorId: "system",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: ordinaryIssueId,
+        createdAt: new Date(tBase + idx * 1000),
+      })),
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        runId: convLegacyOld,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: conversationIssueId,
+        createdAt: new Date(tBase + 21 * 1000),
+      },
+      ...Array.from({ length: 3 }, (_, idx) => ({
+        companyId,
+        actorType: "agent" as const,
+        actorId: agentId,
+        runId: convLegacyNew,
+        action: `tool.step.${idx}`,
+        entityType: "issue",
+        entityId: conversationIssueId,
+        createdAt: new Date(tBase + (26 + idx) * 1000),
+      })),
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        runId: convMismatchedRun,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: conversationIssueId,
+        createdAt: new Date(tBase + 31 * 1000),
+      },
+      {
+        companyId,
+        actorType: "user",
+        actorId: "user-1",
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: ordinaryIssueId,
+        details: { commentId: recentCommentId },
+        createdAt: recentCommentAt,
+      },
+    ]);
+    await db.execute(sql`analyze heartbeat_runs; analyze activity_log; analyze issues; analyze agents;`);
+
+    const svc = activityService(db);
+    const targetIds = [ordinaryIssueId, conversationIssueId, emptyIssueId];
+
+    const capturedRuns = await captureClientQueries(db, () =>
+      svc.runsForIssues(companyId, targetIds, null, 2, {
+        skipLivenessBackfill: true,
+        conversationIssueIds: new Set([conversationIssueId]),
+      } as Parameters<typeof svc.runsForIssues>[4]),
+    );
+
+    for (const issueId of targetIds) {
+      const single = await svc.runsForIssue(companyId, issueId, null, 2, undefined, { skipLivenessBackfill: true });
+      expect(capturedRuns.result.get(issueId), issueId).toEqual(single);
+    }
+    expect(capturedRuns.result.get(conversationIssueId)?.map((r) => r.runId)).toEqual([convLegacyNew, convLegacyOld]);
+
+    // Also verify runsForIssues without precomputed conversationIssueIds matches runsForIssue identically.
+    const withoutPreknownConv = await svc.runsForIssues(companyId, targetIds, null, 2, { skipLivenessBackfill: true });
+    for (const issueId of targetIds) {
+      expect(withoutPreknownConv.get(issueId), `auto-conv ${issueId}`).toEqual(capturedRuns.result.get(issueId));
+    }
+
+    const runsMainQuery = capturedRuns.queries.find((q) => q.query.includes("matched_runs"))!;
+    expect(runsMainQuery).toBeDefined();
+    expect(runsMainQuery.query.toLowerCase()).not.toMatch(/limit\s+\$\d+/);
+    expect(runsMainQuery.query.toLowerCase()).toContain("limit 2");
+    expect(runsMainQuery.query.toLowerCase()).not.toContain("from \"issues\"");
+
+    const reserved = await (db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+    let runsPlan: Awaited<ReturnType<typeof explainGenericPlan>>;
+    try {
+      const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+        let text = strings[0] ?? "";
+        vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+        return reserved.unsafe(text, vals);
+      }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof db;
+      runsPlan = await explainGenericPlan(pinnedDb, runsMainQuery);
+    } finally {
+      reserved.release();
+    }
+    expect(runsPlan.some((node) => node.index === "heartbeat_runs_company_created_at_desc_idx")).toBe(false);
+
+    const capturedActivity = await captureClientQueries(db, () => svc.forIssues(companyId, targetIds, 50));
+    const activityMainQuery = capturedActivity.queries[0]!;
+    expect(activityMainQuery.query.toLowerCase()).not.toMatch(/limit\s+\$\d+/);
+    expect(activityMainQuery.query.toLowerCase()).toContain("limit 50");
+
+    const capturedFacts = await captureClientQueries(db, () =>
+      (svc.inputFactsForIssues as (
+        cId: string,
+        map: ReadonlyMap<string, readonly string[]>,
+        opts?: { minCreatedAtByIssue?: ReadonlyMap<string, Date> },
+      ) => ReturnType<typeof svc.inputFactsForIssues>)(
+        companyId,
+        new Map([[ordinaryIssueId, [recentCommentId]]]),
+        { minCreatedAtByIssue: new Map([[ordinaryIssueId, new Date(recentCommentAt.getTime() - 60_000)]]) },
+      ),
+    );
+    expect(capturedFacts.result.get(ordinaryIssueId)).toEqual(
+      await svc.inputFactsForIssue(companyId, ordinaryIssueId, [recentCommentId]),
+    );
+    expect(capturedFacts.queries[0]!.query.toLowerCase()).toMatch(/"created_at"\s*>=/);
+  });
 });

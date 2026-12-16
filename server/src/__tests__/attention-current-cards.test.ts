@@ -16,15 +16,20 @@ import {
   companies,
   companyMemberships,
   createDb,
+  decisionQueueItems,
+  decisionQueues,
   decisionRetention,
   decisionTrainingExamples,
+  decisionTriage,
   documents,
   executionWorkspaces,
   issueApprovals,
   issueComments,
   issueDocuments,
   issueRecoveryActions,
+  issueRelations,
   issueThreadInteractions,
+  issueWorkProducts,
   issues,
   workspaceOperations,
 } from "@paperclipai/db";
@@ -43,6 +48,7 @@ import {
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
 import { planDocumentMap } from "../services/attention-feed-presentation.js";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { inboxDismissalService } from "../services/inbox-dismissals.js";
 import { attachProviderRetryChains, attentionRunHistory, attentionRunHistoryQuery } from "../services/attention-provider-limits.js";
 import { pendingUserRequestRowCondition } from "../services/issue-participation.js";
@@ -1006,12 +1012,17 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(updateStatements).toHaveLength(1);
   });
 
-  it("uses composite index on decision_training_examples, UUID PK on agent_wakeup_requests, and 4KB prefix slice in planDocumentMap", async () => {
+  it("uses composite index on decision_training_examples across approvals and interactions, UUID PK on agent_wakeup_requests, and 1KB prefix slice in planDocumentMap", async () => {
     const { companyId, workerId } = await seedCompany("IDX");
     const taskId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
 
-    // 1. Seed large plan document (> 40 KB) and verify planDocumentMap slices at 4,096 chars.
-    const largePlanBody = `# Rollout Plan\n\nShip canary traffic first, then ramp to 100%.\n\n${"Detailed verification step. ".repeat(1800)}`;
+    // 1. Seed large plan document (> 40 KB) whose opening includes two fenced code blocks with
+    //    prose explanation between them, and verify planDocumentMap strips both code blocks without
+    //    swallowing the prose between them, caps wire transfer to 1,024 chars, and avoids joining issues.
+    const fencedExample = "```ts\n" + "const exampleStep = `configure_canary_ring`;\n".repeat(35) + "```";
+    const secondFencedExample = "```bash\npnpm deploy --ring=prod\n```\n\n~~~yaml\nreplicas: 3\n~~~";
+    expect(fencedExample.length).toBeGreaterThan(1500);
+    const largePlanBody = `# Rollout Plan\n\n${fencedExample}\n\nShip canary traffic first, then ramp to 100%.\n\n${secondFencedExample}\n\n${"Detailed verification step. ".repeat(1800)}`;
     expect(largePlanBody.length).toBeGreaterThan(40_000);
     const [planDoc] = await db.insert(documents).values({
       companyId,
@@ -1026,10 +1037,39 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       key: "plan",
     });
 
-    const planMap = await planDocumentMap(db, companyId, [taskId]);
+    const planLogged: Array<{ query: string; params: unknown[] }> = [];
+    const planObservedDb = drizzle(db.$client, {
+      schema,
+      logger: { logQuery(query, params) { planLogged.push({ query, params }); } },
+    }) as typeof db;
+    const planMap = await planDocumentMap(planObservedDb, companyId, [taskId]);
     const loadedPlan = planMap.get(taskId);
     expect(loadedPlan?.title).toBe("Rollout Plan");
-    expect(loadedPlan?.body.length).toBe(4096);
+    expect(loadedPlan?.body.length).toBe(1024);
+    expect(loadedPlan?.body).not.toContain("configure_canary_ring");
+    expect(loadedPlan?.body).not.toContain("pnpm deploy");
+    expect(loadedPlan?.body).not.toContain("replicas: 3");
+    expect(loadedPlan?.body).toContain("Ship canary traffic first, then ramp to 100%.");
+    expect(planLogged).toHaveLength(1);
+    expect(planLogged[0]!.query).not.toContain('"issues"');
+
+    // Also verify a >5 KB fenced code block cut off at the 4 KB inner slice never leaks code into the excerpt.
+    const cutOffTaskId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const [cutOffDoc] = await db.insert(documents).values({
+      companyId,
+      title: "Cut Off Fence Plan",
+      format: "markdown",
+      latestBody: `# Summary First\n\n\`\`\`sql\n${"SELECT * FROM huge_example_table;\n".repeat(200)}\`\`\`\n\nTrailing note.`,
+    }).returning();
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: cutOffTaskId,
+      documentId: cutOffDoc!.id,
+      key: "plan",
+    });
+    const cutOffPlan = (await planDocumentMap(db, companyId, [cutOffTaskId])).get(cutOffTaskId);
+    expect(cutOffPlan?.body).not.toContain("huge_example_table");
+    expect(cutOffPlan?.body).toContain("Summary First");
 
     const planInteractionId = await insertInteraction({
       companyId,
@@ -1043,29 +1083,55 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
         target: { type: "issue_document", key: "plan" },
       } as never,
     });
+    const [approvalRow] = await db.insert(approvals).values({
+      companyId,
+      type: "hire_agent",
+      status: "pending",
+      requestedByUserId: SCOTT,
+      payload: { title: "Hire SRE agent" },
+    }).returning();
+    await db.insert(issueApprovals).values({
+      companyId,
+      issueId: taskId,
+      approvalId: approvalRow!.id,
+    });
 
-    // 2. Seed 1,500 decision_training_examples rows in this company + 1 matching row for planInteractionId.
+    // 2. Seed 1,500 decision_training_examples rows in this company + matching rows for BOTH approval and interaction.
     const cutoff = new Date();
-    const trainingRows = Array.from({ length: 1500 }, () => ({
+    const trainingRows: Array<typeof decisionTrainingExamples.$inferInsert> = Array.from({ length: 1500 }, (_, idx) => ({
       id: randomUUID(),
       companyId,
-      sourceKind: "interaction" as const,
+      sourceKind: idx % 2 === 0 ? "interaction" : "approval",
       sourceId: randomUUID(),
       issueId: taskId,
       cutoffAt: cutoff,
       snapshot: {} as never,
       createdByUserId: "other-reviewer",
     }));
-    trainingRows.push({
-      id: randomUUID(),
-      companyId,
-      sourceKind: "interaction" as const,
-      sourceId: planInteractionId,
-      issueId: taskId,
-      cutoffAt: cutoff,
-      snapshot: {} as never,
-      createdByUserId: SCOTT,
-    });
+    const interactionExampleId = randomUUID();
+    const approvalExampleId = randomUUID();
+    trainingRows.push(
+      {
+        id: interactionExampleId,
+        companyId,
+        sourceKind: "interaction",
+        sourceId: planInteractionId,
+        issueId: taskId,
+        cutoffAt: cutoff,
+        snapshot: {} as never,
+        createdByUserId: SCOTT,
+      },
+      {
+        id: approvalExampleId,
+        companyId,
+        sourceKind: "approval",
+        sourceId: approvalRow!.id,
+        issueId: taskId,
+        cutoffAt: cutoff,
+        snapshot: {} as never,
+        createdByUserId: SCOTT,
+      },
+    );
     for (let start = 0; start < trainingRows.length; start += 500) {
       await db.insert(decisionTrainingExamples).values(trainingRows.slice(start, start + 500));
     }
@@ -1084,7 +1150,9 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       allowUnscopedAll: true,
     });
     const planItem = feed.items.find((item) => item.subject.id === planInteractionId);
-    expect(planItem?.trainingExampleId).toBe(trainingRows[trainingRows.length - 1]!.id);
+    const approvalItem = feed.items.find((item) => item.subject.id === approvalRow!.id);
+    expect(planItem?.trainingExampleId).toBe(interactionExampleId);
+    expect(approvalItem?.trainingExampleId).toBe(approvalExampleId);
     expect(planItem?.detail).toMatchObject({
       kind: "plan_approval",
       planTitle: "Rollout Plan",
@@ -1182,5 +1250,380 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(retryQueryText).not.toContain("wake.id::text");
     const retryPlan = await explainGenericQuery("q_provider_retry_chain", retryQueryText, retryParams);
     expect(retryPlan).toContain("agent_wakeup_requests_pkey");
+  });
+
+  it("enriches only view-matched cards on view=mine while preserving identical summary counts and blockingIssueMap privacy", async () => {
+    const previousPrivacyMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const { companyId, workerId } = await seedCompany("VMN");
+      await db.insert(companyMemberships).values([
+        { companyId, principalType: "user", principalId: SCOTT, membershipRole: "member", status: "active" },
+        { companyId, principalType: "user", principalId: DOTTA, membershipRole: "member", status: "active" },
+      ]);
+
+      // 1. SCOTT's cards ("mine"):
+      // a) Addressed question interaction routed from DOTTA -> SCOTT (matches "questions" seeded queue).
+      const scottQuestionIssueId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+      const scottQuestionId = await insertInteraction({
+        companyId,
+        issueId: scottQuestionIssueId,
+        workerId,
+        addresseeUserId: SCOTT,
+        kind: "ask_user_questions",
+        payload: {
+          version: 1,
+          questions: [{ id: "q1", prompt: "Ship v2?", selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }],
+        },
+      });
+      await db.insert(activityLog).values([
+        {
+          companyId,
+          actorType: "user",
+          actorId: DOTTA,
+          action: "attention.transferred",
+          entityType: "issue",
+          entityId: scottQuestionIssueId,
+          details: {
+            sourceKind: "issue_thread_interaction",
+            sourceId: scottQuestionId,
+            transferredToUserId: DOTTA,
+            transferredByUserId: SCOTT,
+            largeBlob: "x".repeat(4000),
+          },
+          createdAt: new Date(Date.now() - 60_000),
+        },
+        {
+          companyId,
+          actorType: "user",
+          actorId: DOTTA,
+          action: "attention.transferred",
+          entityType: "issue",
+          entityId: scottQuestionIssueId,
+          details: {
+            sourceKind: "issue_thread_interaction",
+            sourceId: scottQuestionId,
+            transferredToUserId: SCOTT,
+            transferredByUserId: DOTTA,
+            largeBlob: "y".repeat(4000),
+          },
+          createdAt: new Date(Date.now() - 10_000),
+        },
+      ]);
+
+      // b) Obligation pair for SCOTT: approval (lead) + in_review task (evidence).
+      const scottReviewIssueId = await insertIssue({
+        companyId,
+        status: "in_review",
+        createdByUserId: SCOTT,
+        assigneeAgentId: workerId,
+      });
+      const [scottApproval] = await db.insert(approvals).values({
+        companyId,
+        type: "request_board_approval",
+        status: "pending",
+        requestedByUserId: SCOTT,
+        payload: { title: "Approve production deploy" },
+      }).returning();
+      await db.insert(issueApprovals).values({
+        companyId,
+        issueId: scottReviewIssueId,
+        approvalId: scottApproval!.id,
+      });
+
+      // c) Human-owned blocker card for SCOTT blocked by a PRIVATE issue owned only by DOTTA.
+      const blockedTransitionAt = new Date("2026-09-01T12:00:00.000Z");
+      const [scottBlockedIssue] = await db.insert(issues).values({
+        id: randomUUID(),
+        companyId,
+        identifier: "VMN-100",
+        title: "Blocked public rollout",
+        status: "blocked",
+        priority: "high",
+        visibility: "open",
+        createdByUserId: SCOTT,
+        unblockDescriptor: { owner: "board", action: "Confirm dependency waiver" },
+        blockedTransitionAt,
+      }).returning();
+      const [privateBlockingIssue] = await db.insert(issues).values({
+        id: randomUUID(),
+        companyId,
+        identifier: "VMN-SECRET",
+        title: "Confidential Private Blocker",
+        status: "in_progress",
+        priority: "high",
+        visibility: "private",
+        createdByUserId: DOTTA,
+        responsibleUserId: DOTTA,
+      }).returning();
+      await db.insert(issueRelations).values({
+        companyId,
+        issueId: privateBlockingIssue!.id,
+        relatedIssueId: scottBlockedIssue!.id,
+        type: "blocks",
+      });
+
+      // d) Personally snoozed card for SCOTT (counts in archived + waitingCount + nextSnoozeAt).
+      const snoozedIssueId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+      const snoozedInteractionId = await insertInteraction({
+        companyId,
+        issueId: snoozedIssueId,
+        workerId,
+        addresseeUserId: SCOTT,
+        kind: "ask_user_questions",
+        payload: { version: 1, questions: [] },
+      });
+      const snoozeUntil = new Date("2099-02-01T00:00:00.000Z");
+      await inboxDismissalService(db).snooze(
+        companyId,
+        SCOTT,
+        `attention:interaction:${snoozedInteractionId}`,
+        snoozeUntil,
+        new Date(),
+        null,
+      );
+
+      // 2. Off-view items (DOTTA's instigator-routed card, "unassigned", "company", retention-archived, triage-snoozed):
+      // a) DOTTA's plan confirmation (routed to DOTTA via issue creator, so it is in collectedItems for SCOTT
+      //    and matches "plans" seeded queue if off-view items were materialized).
+      const dottaPlanIssueId = await insertIssue({ companyId, createdByUserId: DOTTA, assigneeAgentId: workerId });
+      const dottaPlanInteractionId = await insertInteraction({
+        companyId,
+        issueId: dottaPlanIssueId,
+        workerId,
+        addresseeUserId: null,
+        kind: "request_confirmation",
+        payload: {
+          version: 1,
+          prompt: "Approve DOTTA plan?",
+          target: { type: "issue_document", key: "plan" },
+        } as never,
+      });
+
+      // b) Unassigned ("pool") confirmation on an issue with a PR work product (matches "prs" seeded queue if materialized).
+      const poolIssueId = await insertIssue({ companyId, createdByAgentId: workerId, assigneeAgentId: workerId });
+      await db.insert(issueWorkProducts).values({
+        companyId,
+        issueId: poolIssueId,
+        type: "pull_request",
+        provider: "github",
+        title: "Pool PR",
+        url: "https://github.com/example/repo/pull/42",
+        status: "open",
+      });
+      const poolInteractionId = await insertInteraction({
+        companyId,
+        issueId: poolIssueId,
+        workerId,
+        addresseeUserId: null,
+        kind: "request_confirmation",
+        payload: { version: 1, prompt: "Merge pool PR?" },
+      });
+
+      // c) Company-scoped errored agent alert.
+      const [erroredAgent] = await db.insert(agents).values({
+        id: randomUUID(),
+        companyId,
+        name: "Broken Runner",
+        role: "engineer",
+        status: "error",
+        errorReason: "Container exited",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      }).returning();
+
+      // d) Retention-archived off-view card + triage-snoozed off-view card (must be excluded from viewCounts).
+      const archivedOffViewId = await insertInteraction({
+        companyId,
+        issueId: dottaPlanIssueId,
+        workerId,
+        addresseeUserId: DOTTA,
+        kind: "ask_user_questions",
+        payload: { version: 1, questions: [] },
+      });
+      await db.insert(decisionRetention).values({
+        companyId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: archivedOffViewId,
+        sourceActivityAt: new Date(),
+        archivedAt: new Date(),
+        archivedReason: "manual",
+        archivedByType: "user",
+        archivedByUserId: DOTTA,
+        archiveVersion: 1,
+      });
+      const triageSnoozedOffViewId = await insertInteraction({
+        companyId,
+        issueId: poolIssueId,
+        workerId,
+        addresseeUserId: null,
+        kind: "ask_user_questions",
+        payload: { version: 1, questions: [] },
+      });
+      await db.insert(decisionTriage).values({
+        companyId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: triageSnoozedOffViewId,
+        snoozedUntil: new Date("2099-03-01T00:00:00.000Z"),
+        setByType: "user",
+        setByUserId: DOTTA,
+      });
+
+      const scottActor = {
+        type: "board" as const,
+        source: "cloud_tenant" as const,
+        userId: SCOTT,
+        companyIds: [companyId],
+        isInstanceAdmin: false,
+      };
+
+      // Capture baseline summary counts via read-only summary() before any view=mine call.
+      const summaryBefore = await attentionService(db).summary(companyId, {
+        userId: SCOTT,
+        actor: scottActor,
+      });
+
+      const logged: Array<{ query: string; params: unknown[] }> = [];
+      const observedDb = drizzle(db.$client, {
+        schema,
+        logger: { logQuery(query, params) { logged.push({ query, params }); } },
+      }) as typeof db;
+
+      const readTiming = createAttentionReadTiming();
+      const mineFeed = await attentionService(observedDb).list(companyId, {
+        userId: SCOTT,
+        actor: scottActor,
+        view: "mine",
+        all: true,
+        allowUnscopedAll: true,
+        timing: readTiming,
+      });
+      expect(readTiming.header()).toContain("attention_enrichment;dur=");
+      expect(readTiming.header()).toContain("attention_presentation;dur=");
+
+      // 1. Counts on view=mine match company-wide summary bit-for-bit:
+      //    mine = 3 (scottQuestion + scottApproval obligation + scottBlockedIssue),
+      //    unassigned = 1 (poolInteraction),
+      //    company = 1 (erroredAgent),
+      //    archived = 1 (snoozedInteraction),
+      //    all = 6 (3 mine + 1 unassigned + 1 company + 1 dottaPlanInteraction; archivedOffView & triageSnoozedOffView excluded).
+      expect(mineFeed.viewCounts).toEqual({
+        mine: 3,
+        unassigned: 1,
+        company: 1,
+        archived: 1,
+        all: 6,
+      });
+      expect(mineFeed.viewCounts).toEqual(summaryBefore.viewCounts);
+      expect(mineFeed.deskBadgeCount).toBe(3);
+      expect(mineFeed.waitingCount).toBe(1);
+      expect(mineFeed.nextSnoozeAt).toBe(snoozeUntil.toISOString());
+
+      // 2. Items returned in view=mine preserve obligation lead + evidence, queue tags, retention state, and transferredByUserId.
+      expect(mineFeed.items.map((item) => item.subject.id).sort()).toEqual([
+        scottApproval!.id,
+        scottBlockedIssue!.id,
+        scottQuestionId,
+        scottReviewIssueId,
+      ].sort());
+      const questionItem = mineFeed.items.find((item) => item.subject.id === scottQuestionId);
+      expect(questionItem?.queues).toEqual([{ key: "questions", title: "Questions" }]);
+      expect(questionItem?.audience).toMatchObject({
+        kind: "user",
+        userId: SCOTT,
+        reason: "addressee",
+        transferredByUserId: DOTTA,
+      });
+      expect(questionItem?.retentionVersion).toBe(1);
+
+      const approvalLead = mineFeed.items.find((item) => item.subject.id === scottApproval!.id);
+      const reviewEvidence = mineFeed.items.find((item) => item.subject.id === scottReviewIssueId);
+      expect(approvalLead?.obligationLeadId).toBe(approvalLead?.id);
+      expect(reviewEvidence?.obligationLeadId).toBe(approvalLead?.id);
+      expect(reviewEvidence?.retentionVersion).toBe(1);
+
+      // 3. Off-view items were NOT queue-materialized or retention-synced during view=mine!
+      const queueMemberships = await db
+        .select({
+          key: decisionQueues.key,
+          sourceKind: decisionQueueItems.sourceKind,
+          sourceId: decisionQueueItems.sourceId,
+        })
+        .from(decisionQueueItems)
+        .innerJoin(decisionQueues, eq(decisionQueueItems.queueId, decisionQueues.id))
+        .where(eq(decisionQueueItems.companyId, companyId));
+      expect(queueMemberships).toEqual([
+        { key: "questions", sourceKind: "issue_thread_interaction", sourceId: scottQuestionId },
+      ]);
+
+      const retentionRows = await db
+        .select({
+          sourceKind: decisionRetention.sourceKind,
+          sourceId: decisionRetention.sourceId,
+        })
+        .from(decisionRetention)
+        .where(eq(decisionRetention.companyId, companyId));
+      const syncedSourceIds = new Set(retentionRows.map((row) => row.sourceId));
+      expect(syncedSourceIds.has(scottQuestionId)).toBe(true);
+      expect(syncedSourceIds.has(scottApproval!.id)).toBe(true);
+      expect(syncedSourceIds.has(scottReviewIssueId)).toBe(true);
+      expect(syncedSourceIds.has(scottBlockedIssue!.id)).toBe(true);
+      // Off-view items untouched:
+      expect(syncedSourceIds.has(dottaPlanInteractionId)).toBe(false);
+      expect(syncedSourceIds.has(poolInteractionId)).toBe(false);
+      expect(syncedSourceIds.has(erroredAgent!.id)).toBe(false);
+      expect(syncedSourceIds.has(triageSnoozedOffViewId)).toBe(false);
+
+      // 4. blockingIssueMap enforces readCondition and never leaks private blocking issue title or identifier.
+      const blockerItem = mineFeed.items.find((item) => item.subject.id === scottBlockedIssue!.id);
+      expect(blockerItem?.detail).toMatchObject({
+        kind: "blocker",
+        blockingIssue: null,
+      });
+      const serialized = JSON.stringify(mineFeed);
+      expect(serialized).not.toContain("VMN-SECRET");
+      expect(serialized).not.toContain("Confidential Private Blocker");
+
+      // And when DOTTA (owner of privateBlockingIssue) has read access, blockingIssueMap resolves it.
+      const dottaActor = {
+        type: "board" as const,
+        source: "cloud_tenant" as const,
+        userId: DOTTA,
+        companyIds: [companyId],
+        isInstanceAdmin: false,
+      };
+      const allForDotta = await attentionService(db).list(companyId, {
+        userId: DOTTA,
+        actor: dottaActor,
+        view: "all",
+        all: true,
+        allowUnscopedAll: true,
+      });
+      const blockerForDotta = allForDotta.items.find((item) => item.subject.id === scottBlockedIssue!.id);
+      expect(blockerForDotta?.detail).toMatchObject({
+        kind: "blocker",
+        blockingIssue: {
+          id: privateBlockingIssue!.id,
+          identifier: "VMN-SECRET",
+          title: "Confidential Private Blocker",
+        },
+      });
+
+      // 5. Presentation queries: attachTransferredBy projects scalar details->>'sourceId' with DISTINCT ON,
+      //    and no workspace_operations query runs when no workspace-backed guarded confirmation is on the page.
+      const transferQuery = logged.find(
+        (entry) => entry.query.includes('"activity_log"') && entry.query.includes("attention.transferred"),
+      );
+      expect(transferQuery).toBeDefined();
+      expect(transferQuery!.query.toLowerCase()).toContain("distinct on");
+      expect(transferQuery!.query).not.toContain('"activity_log"."details",');
+      const workspaceOpsQueries = logged.filter((entry) => entry.query.includes('"workspace_operations"'));
+      expect(workspaceOpsQueries).toHaveLength(0);
+    } finally {
+      if (previousPrivacyMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousPrivacyMode;
+    }
   });
 });

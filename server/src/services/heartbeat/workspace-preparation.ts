@@ -83,7 +83,9 @@ import {
   issueExecutionWorkspaceModeForPersistedWorkspace,
   resolveEffectiveWorkspaceStrategyType,
 } from "../execution-workspace-policy.js";
-import { evaluateExecutionAllowlist } from "../execution-allowlist.js";
+import { evaluateExecutionAllowlist, isHostExecutionTargetDeniedByPolicy } from "../execution-allowlist.js";
+import { unprocessable } from "../../errors.js";
+import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import type { Db, agents } from "@paperclipai/db";
 import type {
   Environment,
@@ -751,6 +753,7 @@ async function prepareHeartbeatWorkspaceLocked(
     }
   }
   const assertAllowedEnvironment = (environment: Environment) => {
+    if (adapterStartsNoHostProcess(agent.adapterType)) return;
     const allowlistDecision = evaluateExecutionAllowlist(executionPolicy, {
       driver: environment.driver,
       provider:
@@ -1894,6 +1897,13 @@ async function prepareHeartbeatWorkspaceLocked(
   const workspaceRealization = realizationResult.workspaceRealization;
   const executionTarget = realizationResult.executionTarget;
   assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
+  if (isHostExecutionTargetDeniedByPolicy({ policy: executionPolicy, controllerOnly,
+    startsNoHostProcess: adapterStartsNoHostProcess(agent.adapterType), executionTargetKind: executionTarget?.kind })) {
+    throw unprocessable(
+      "Instance execution policy forbids local execution (managed sandbox only), but this agent's adapter resolved to host execution. Use an adapter that runs in the platform-managed sandbox.",
+      { code: "managed_sandbox_requires_remote_execution_target" },
+    );
+  }
   if (ensureTaskWorkspace && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && executionTarget.runnerTask) {
     if (executionTarget.leaseId !== acquiredEnvironment.lease.id) throw new Error("Workspace Launcher lease changed before task admission");
     const ensure = ensureTaskWorkspace;

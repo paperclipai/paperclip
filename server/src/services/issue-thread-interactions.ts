@@ -23,6 +23,7 @@ import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from ".
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { connectionIntentDeliveries } from "@paperclipai/db";
 import { isDeepStrictEqual } from "node:util";
@@ -2655,8 +2656,8 @@ export function issueThreadInteractionService(
         })
         .from(issues)
         .where(and(
-          inArray(issues.id, missingIssueIds),
-          inArray(issues.companyId, missingCompanies),
+          inUuidArray(issues.id, missingIssueIds),
+          inUuidArray(issues.companyId, missingCompanies),
         ));
       for (const row of fetchedWorkspaces) {
         workspaceByIssueId.set(row.id, {
@@ -2702,8 +2703,8 @@ export function issueThreadInteractionService(
         .from(workspaceOperations)
         .where(and(
           eq(workspaceOperations.companyId, companyId),
-          inArray(workspaceOperations.heartbeatRunId, uniqueRunIds),
-          inArray(workspaceOperations.executionWorkspaceId, uniqueWorkspaceIds),
+          inUuidArray(workspaceOperations.heartbeatRunId, uniqueRunIds),
+          inUuidArray(workspaceOperations.executionWorkspaceId, uniqueWorkspaceIds),
         ))
         .orderBy(
           asc(workspaceOperations.startedAt),
@@ -2740,7 +2741,7 @@ export function issueThreadInteractionService(
         const runRows = await db
           .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
           .from(heartbeatRuns)
-          .where(inArray(heartbeatRuns.id, runningRunIds));
+          .where(inUuidArray(heartbeatRuns.id, runningRunIds));
         const runStatusById = new Map(runRows.map((row) => [row.id, row.status]));
         for (const pair of runningFinalizePairs) {
           const runStatus = runStatusById.get(pair.runId);
@@ -5075,7 +5076,15 @@ export function issueThreadInteractionService(
       return row ? (await withAcceptanceReadiness([hydrateInteraction(row)]))[0] : null;
     },
 
-    listByIds: async (companyId: string, interactionIds: readonly string[]) => {
+    listByIds: async (
+      companyId: string,
+      interactionIds: readonly string[],
+      options?: {
+        preloadedIssuesById?:
+          | ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>
+          | Promise<ReadonlyMap<string, { status: string; companyId: string; executionWorkspaceId: string | null }>>;
+      },
+    ) => {
       const uniqueIds = [...new Set(interactionIds.filter(Boolean))];
       if (uniqueIds.length === 0) return new Map<string, IssueThreadInteraction>();
       const rows = await db
@@ -5083,20 +5092,40 @@ export function issueThreadInteractionService(
         .from(issueThreadInteractions)
         .where(and(
           eq(issueThreadInteractions.companyId, companyId),
-          inArray(issueThreadInteractions.id, uniqueIds),
+          inUuidArray(issueThreadInteractions.id, uniqueIds),
         ));
       if (rows.length === 0) return new Map<string, IssueThreadInteraction>();
       const issueIds = [...new Set(rows.map((row) => row.issueId))];
-      const issueRows = await db
-        .select({
-          id: issues.id,
-          status: issues.status,
-          companyId: issues.companyId,
-          executionWorkspaceId: issues.executionWorkspaceId,
-        })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
-      const issueById = new Map(issueRows.map((row) => [row.id, row]));
+      const preloaded = options?.preloadedIssuesById ? await options.preloadedIssuesById : null;
+      const issueById = new Map<string, { id: string; status: string; companyId: string; executionWorkspaceId: string | null }>();
+      if (preloaded) {
+        for (const issueId of issueIds) {
+          const hit = preloaded.get(issueId);
+          if (hit && hit.companyId === companyId) {
+            issueById.set(issueId, {
+              id: issueId,
+              status: hit.status,
+              companyId: hit.companyId,
+              executionWorkspaceId: hit.executionWorkspaceId,
+            });
+          }
+        }
+      }
+      const missingIssueIds = issueIds.filter((id) => !issueById.has(id));
+      if (missingIssueIds.length > 0) {
+        const issueRows = await db
+          .select({
+            id: issues.id,
+            status: issues.status,
+            companyId: issues.companyId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+          })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, missingIssueIds)));
+        for (const row of issueRows) {
+          issueById.set(row.id, row);
+        }
+      }
       const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);

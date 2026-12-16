@@ -82,5 +82,9 @@ export const activityLog = pgTable(
         sql`${table.entityType} = 'agent' AND ${table.action} IN ('agent.files_updated', 'agent.instructions_file_updated')`,
       )
       .concurrently(),
+    companyAttentionTransferredIdx: index("activity_log_company_attention_transferred_idx")
+      .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst())
+      .where(sql`${table.entityType} = 'issue' AND ${table.action} = 'attention.transferred'`)
+      .concurrently(),
   }),
 );

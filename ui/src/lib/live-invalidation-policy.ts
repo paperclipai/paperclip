@@ -709,8 +709,13 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
+    startsWithQueryKey(queryKey, ["tools", companyId]) ||
+    startsWithQueryKey(queryKey, ["tools", "connection"]) ||
+    startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
     startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
-    startsWithQueryKey(queryKey, ["issues", "active-run"])
+    startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
+    startsWithQueryKey(queryKey, ["agents", "detail"]) ||
+    startsWithQueryKey(queryKey, ["plugin-chat-embeds"])
   );
 }
 
