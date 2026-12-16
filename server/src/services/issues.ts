@@ -6477,6 +6477,37 @@ export function blockedInboxReviewWaitIssueIds(
   return [...reached].filter((issueId) => statusById.get(issueId) === "in_review");
 }
 
+const blockedInboxGraphIssueSelection = {
+  id: issues.id,
+  companyId: issues.companyId,
+  identifier: issues.identifier,
+  title: issues.title,
+  status: issues.status,
+  priority: issues.priority,
+  projectId: issues.projectId,
+  goalId: issues.goalId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  createdByAgentId: issues.createdByAgentId,
+  createdByUserId: issues.createdByUserId,
+  conversationAgentId: issues.conversationAgentId,
+  conversationUserId: issues.conversationUserId,
+  conversationState: issues.conversationState,
+  executionPolicy: issues.executionPolicy,
+  executionState: issues.executionState,
+  monitorNextCheckAt: issues.monitorNextCheckAt,
+  monitorAttemptCount: issues.monitorAttemptCount,
+  originKind: issues.originKind,
+  originId: issues.originId,
+  updatedAt: issues.updatedAt,
+} as const;
+
+type BlockedInboxGraphIssueRow = Pick<
+  IssueRow,
+  keyof typeof blockedInboxGraphIssueSelection
+>;
+
 export async function resolveBlockedInboxBlockerAttention<TRow extends { id: string }>(
   remainingBlockedRows: readonly TRow[],
   readBatch: (
@@ -6487,14 +6518,21 @@ export async function resolveBlockedInboxBlockerAttention<TRow extends { id: str
   }>,
 ): Promise<Map<string, IssueBlockerAttention>> {
   if (remainingBlockedRows.length === 0) return new Map();
-  const batch = await readBatch([...remainingBlockedRows]);
-  const blockerAttention = new Map(batch.attention);
-  if (batch.deferredRootIds.size > 0) {
-    for (const row of remainingBlockedRows) {
-      if (!batch.deferredRootIds.has(row.id)) continue;
-      const single = await readBatch([row]);
-      const singleState = single.attention.get(row.id);
-      if (singleState) blockerAttention.set(row.id, singleState);
+  const blockerAttention = new Map<string, IssueBlockerAttention>();
+  for (const chunk of chunkList([...remainingBlockedRows], BLOCKER_ATTENTION_MAX_NODES)) {
+    const batch = await readBatch(chunk);
+    for (const [issueId, state] of batch.attention) {
+      if (!batch.deferredRootIds.has(issueId)) {
+        blockerAttention.set(issueId, state);
+      }
+    }
+    if (batch.deferredRootIds.size > 0) {
+      for (const row of chunk) {
+        if (!batch.deferredRootIds.has(row.id)) continue;
+        const single = await readBatch([row]);
+        const singleState = single.attention.get(row.id);
+        if (singleState) blockerAttention.set(row.id, singleState);
+      }
     }
   }
   return blockerAttention;
@@ -6513,31 +6551,7 @@ async function listIssueBlockedInboxAttentionMap(
   const [graphIssueRows, graphRelationRows, companyAgentRows] =
     await Promise.all([
       dbOrTx
-        .select({
-          id: issues.id,
-          companyId: issues.companyId,
-          identifier: issues.identifier,
-          title: issues.title,
-          status: issues.status,
-          priority: issues.priority,
-          projectId: issues.projectId,
-          goalId: issues.goalId,
-          parentId: issues.parentId,
-          assigneeAgentId: issues.assigneeAgentId,
-          assigneeUserId: issues.assigneeUserId,
-          createdByAgentId: issues.createdByAgentId,
-          createdByUserId: issues.createdByUserId,
-          conversationAgentId: issues.conversationAgentId,
-          conversationUserId: issues.conversationUserId,
-          conversationState: issues.conversationState,
-          executionPolicy: issues.executionPolicy,
-          executionState: issues.executionState,
-          monitorNextCheckAt: issues.monitorNextCheckAt,
-          monitorAttemptCount: issues.monitorAttemptCount,
-          originKind: issues.originKind,
-          originId: issues.originId,
-          updatedAt: issues.updatedAt,
-        })
+        .select(blockedInboxGraphIssueSelection)
         .from(issues)
         .where(
           and(
@@ -6573,33 +6587,7 @@ async function listIssueBlockedInboxAttentionMap(
         .where(eq(agents.companyId, companyId)),
     ]);
 
-  type BlockedInboxGraphIssueRow = Pick<
-    IssueRow,
-    | "id"
-    | "companyId"
-    | "identifier"
-    | "title"
-    | "status"
-    | "priority"
-    | "projectId"
-    | "goalId"
-    | "parentId"
-    | "assigneeAgentId"
-    | "assigneeUserId"
-    | "createdByAgentId"
-    | "createdByUserId"
-    | "conversationAgentId"
-    | "conversationUserId"
-    | "conversationState"
-    | "executionPolicy"
-    | "executionState"
-    | "monitorNextCheckAt"
-    | "monitorAttemptCount"
-    | "originKind"
-    | "originId"
-    | "updatedAt"
-  >;
-  const graphIssues = graphIssueRows as BlockedInboxGraphIssueRow[];
+  const graphIssues: BlockedInboxGraphIssueRow[] = graphIssueRows;
   const graphRelations = graphRelationRows as Array<{
     companyId: string;
     blockerIssueId: string;
@@ -7422,6 +7410,37 @@ async function blockedInboxIssueConditions(
   return { conditions, contextUserId };
 }
 
+async function blockedInboxCommentSearchIssueIds(
+  dbOrTx: any,
+  companyId: string,
+  issueIds: readonly string[],
+  rawSearchInput: string,
+): Promise<Set<string>> {
+  const matchedIssueIds = new Set<string>();
+  if (!rawSearchInput || issueIds.length === 0) return matchedIssueIds;
+  const containsPattern = `%${escapeLikePattern(rawSearchInput)}%`;
+  for (const issueIdChunk of chunkList(
+    [...issueIds],
+    ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
+  )) {
+    const commentRows = await dbOrTx
+      .select({ issueId: issueComments.issueId })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, companyId),
+          inArray(issueComments.issueId, issueIdChunk),
+          isNull(issueComments.deletedAt),
+          sql<boolean>`${issueComments.body} ILIKE ${containsPattern} ESCAPE '\\'`,
+        ),
+      );
+    for (const row of commentRows as Array<{ issueId: string }>) {
+      matchedIssueIds.add(row.issueId);
+    }
+  }
+  return matchedIssueIds;
+}
+
 async function listBlockedInboxIssues(
   dbOrTx: any,
   companyId: string,
@@ -7489,28 +7508,12 @@ async function listBlockedInboxIssues(
         commentSearchCandidateIds.push(row.id);
       }
     }
-    const commentSearchMatchIssueIds = new Set<string>();
-    if (commentSearchCandidateIds.length > 0) {
-      const containsPattern = `%${escapeLikePattern(rawSearchInput)}%`;
-      for (const issueIdChunk of chunkList(
-        commentSearchCandidateIds,
-        ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-      )) {
-        const commentRows = await dbOrTx
-          .select({ issueId: issueComments.issueId })
-          .from(issueComments)
-          .where(
-            and(
-              eq(issueComments.companyId, companyId),
-              inArray(issueComments.issueId, issueIdChunk),
-              isNull(issueComments.deletedAt),
-              sql<boolean>`${issueComments.body} ILIKE ${containsPattern} ESCAPE '\\'`,
-            ),
-          );
-        for (const row of commentRows as Array<{ issueId: string }>)
-          commentSearchMatchIssueIds.add(row.issueId);
-      }
-    }
+    const commentSearchMatchIssueIds = await blockedInboxCommentSearchIssueIds(
+      dbOrTx,
+      companyId,
+      commentSearchCandidateIds,
+      rawSearchInput,
+    );
     matchedRows = blockedRows.filter(
       (row: BlockedInboxIssueRow) =>
         textMatchedIds.has(row.id) || commentSearchMatchIssueIds.has(row.id),
@@ -7639,43 +7642,34 @@ async function countBlockedInboxIssues(
 
   const blockedInboxAttentionByIssueId =
     await listIssueBlockedInboxAttentionMap(dbOrTx, companyId, rows);
+  const blockedRows = rows.filter((row) =>
+    blockedInboxAttentionByIssueId.has(row.id),
+  );
+  if (blockedRows.length === 0) return 0;
+
   const rawSearchInput = filters?.q?.trim() ?? "";
+  if (!rawSearchInput) return blockedRows.length;
+
   const rawSearch = rawSearchInput.toLowerCase();
-  const commentSearchMatchIssueIds = new Set<string>();
-  if (rawSearchInput) {
-    const issueIds = rows.map((row) => row.id);
-    const containsPattern = `%${escapeLikePattern(rawSearchInput)}%`;
-    for (const issueIdChunk of chunkList(
-      issueIds,
-      ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE,
-    )) {
-      const commentRows = await dbOrTx
-        .select({ issueId: issueComments.issueId })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.companyId, companyId),
-            inArray(issueComments.issueId, issueIdChunk),
-            isNull(issueComments.deletedAt),
-            sql<boolean>`${issueComments.body} ILIKE ${containsPattern} ESCAPE '\\'`,
-          ),
-        );
-      for (const row of commentRows as Array<{ issueId: string }>)
-        commentSearchMatchIssueIds.add(row.issueId);
+  let matchedCount = 0;
+  const commentSearchCandidateIds: string[] = [];
+  for (const row of blockedRows) {
+    const attention = blockedInboxAttentionByIssueId.get(row.id)!;
+    if (blockedInboxSearchText(attention, row).includes(rawSearch)) {
+      matchedCount += 1;
+    } else {
+      commentSearchCandidateIds.push(row.id);
     }
   }
+  if (commentSearchCandidateIds.length === 0) return matchedCount;
 
-  return rows.reduce((count: number, row: IssueRow) => {
-    const attention = blockedInboxAttentionByIssueId.get(row.id);
-    if (!attention) return count;
-    if (
-      rawSearch &&
-      !blockedInboxSearchText(attention, row).includes(rawSearch) &&
-      !commentSearchMatchIssueIds.has(row.id)
-    )
-      return count;
-    return count + 1;
-  }, 0);
+  const commentSearchMatchIssueIds = await blockedInboxCommentSearchIssueIds(
+    dbOrTx,
+    companyId,
+    commentSearchCandidateIds,
+    rawSearchInput,
+  );
+  return matchedCount + commentSearchMatchIssueIds.size;
 }
 
 /** Share task-before-comment lock order with receipt completion and task deletion. */

@@ -340,8 +340,9 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
     }
   });
 
-  it("retries deferred blocked roots individually when the shared graph budget fills at BLOCKER_ATTENTION_MAX_NODES", async () => {
-    const blockedRows = Array.from({ length: BLOCKER_ATTENTION_MAX_NODES }, (_, idx) => ({
+  it("chunks > BLOCKER_ATTENTION_MAX_NODES roots and retries deferred roots individually without overflowing a batch", async () => {
+    const totalRoots = BLOCKER_ATTENTION_MAX_NODES + 1;
+    const blockedRows = Array.from({ length: totalRoots }, (_, idx) => ({
       id: `blocked-${idx}`,
       companyId: "company-1",
       status: "blocked",
@@ -349,8 +350,13 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
 
     const batchSizes: number[] = [];
     const attention = await resolveBlockedInboxBlockerAttention(blockedRows, async (rows) => {
+      // Simulate readIssueBlockerAttentionBatch's BLOCKER_ATTENTION_MAX_NODES admission cap
+      // (passing > MAX roots can dereference an unadmitted traversal when a deferred root is also a descendant).
+      if (rows.length > BLOCKER_ATTENTION_MAX_NODES) {
+        throw new Error(`Batch exceeded BLOCKER_ATTENTION_MAX_NODES: ${rows.length}`);
+      }
       batchSizes.push(rows.length);
-      if (rows.length >= BLOCKER_ATTENTION_MAX_NODES) {
+      if (rows.length === BLOCKER_ATTENTION_MAX_NODES) {
         return {
           attention: new Map(
             rows.map((row) => [
@@ -395,8 +401,9 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
     });
 
     expect(batchSizes[0]).toBe(BLOCKER_ATTENTION_MAX_NODES);
-    expect(batchSizes).toHaveLength(1 + BLOCKER_ATTENTION_MAX_NODES);
-    expect(batchSizes.slice(1).every((size) => size === 1)).toBe(true);
+    // 1 initial chunk of MAX + MAX individual retries + 1 trailing chunk of 1 = MAX + 2 calls.
+    expect(batchSizes).toHaveLength(BLOCKER_ATTENTION_MAX_NODES + 2);
+    expect(batchSizes.every((size) => size <= BLOCKER_ATTENTION_MAX_NODES)).toBe(true);
     for (const row of blockedRows) {
       expect(attention.get(row.id)?.state).toBe("covered");
     }
