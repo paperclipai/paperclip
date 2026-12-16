@@ -149,6 +149,9 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
   if (input.method === "insert" && input.table === toolMcpGatewayTokens) return true;
+  if (input.method === "delete" && input.table === toolMcpGatewayTokens && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
+    return true;
+  }
   if (input.method !== "update" || !input.payload || typeof input.payload !== "object" || Array.isArray(input.payload)) return false;
   const payload = input.payload as Record<string, unknown>;
   const keys = Object.keys(payload);
