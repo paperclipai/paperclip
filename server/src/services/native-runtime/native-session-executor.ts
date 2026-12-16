@@ -812,20 +812,26 @@ export function createTransferableAssignedMcpHandle<T extends { close?: () => vo
 } {
   let ownedByWarmSession = false;
   let closed = false;
+  const originalClose = assignedMcpTools?.close?.bind(assignedMcpTools);
   const closeUnderlying = () => {
     if (closed) return;
     closed = true;
-    assignedMcpTools?.close?.();
+    originalClose?.();
   };
+  let initialAuthority = assignedMcpTools;
+  if (assignedMcpTools && originalClose) {
+    const guardedClose = () => {
+      if (!ownedByWarmSession) closeUnderlying();
+    };
+    const closeDescriptor = Object.getOwnPropertyDescriptor(assignedMcpTools, "close");
+    if (closeDescriptor?.writable !== false && Object.isExtensible(assignedMcpTools)) {
+      assignedMcpTools.close = guardedClose;
+    } else {
+      initialAuthority = { ...assignedMcpTools, close: guardedClose } as T;
+    }
+  }
   return {
-    forInitialAuthority: assignedMcpTools
-      ? ({
-          ...assignedMcpTools,
-          close: () => {
-            if (!ownedByWarmSession) closeUnderlying();
-          },
-        } as T)
-      : undefined,
+    forInitialAuthority: initialAuthority,
     borrow: () =>
       assignedMcpTools && !closed
         ? ({ ...assignedMcpTools, close: () => {} } as T)
