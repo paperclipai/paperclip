@@ -219,7 +219,7 @@ describe.skipIf(!support.supported)("heartbeat post-queue gap and claimed-run pr
     expect(reachedRuntimeSelection).toBe(true);
     const phases = recordedPhases.get(run!.id) ?? [];
     expect(phases.filter((phase) => phase === "agent_read")).toHaveLength(1);
-    expect(phases).not.toContain("runtime_state");
+    expect(phases).toContain("runtime_state");
     expect(phases).not.toContain("chat_completion");
     expect(phases).not.toContain("conversation");
   });
@@ -248,7 +248,7 @@ describe.skipIf(!support.supported)("heartbeat post-queue gap and claimed-run pr
     expect(reachedRuntimeSelection).toBe(true);
     const phases = recordedPhases.get(run!.id) ?? [];
     expect(phases.filter((phase) => phase === "agent_read")).toHaveLength(1);
-    expect(phases).not.toContain("runtime_state");
+    expect(phases).toContain("runtime_state");
     expect(phases).not.toContain("chat_completion");
     expect(phases).toContain("conversation");
   });
