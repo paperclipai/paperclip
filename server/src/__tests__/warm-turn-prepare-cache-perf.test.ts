@@ -259,8 +259,10 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
     const planLines = (Array.isArray(explainRows) ? explainRows : (explainRows as { rows?: Array<Record<string, string>> }).rows ?? [])
       .map((row) => Object.values(row)[0])
       .filter((line): line is string => typeof line === "string");
-    const planText = planLines.join("\n");
-    expect(planText).not.toContain("jsonb_array_elements");
+    const jsonbLines = planLines.filter((line) => line.includes("jsonb_array_elements"));
+    for (const line of jsonbLines) {
+      expect(line).toContain("(never executed)");
+    }
     const profileBindingScans = planLines.filter((line) => line.includes("on tool_profile_bindings"));
     expect(profileBindingScans.length).toBe(1);
     const executionLine = planLines.find((line) => line.startsWith("Execution Time:")) ?? "";
@@ -328,22 +330,35 @@ describeEmbedded("WarmTurnPrepareCache watermark fast-path and query plan", () =
       })
       .where(eq(connectionGrants.id, grant!.id));
 
-    let queryCount = 0;
+    const executedQueries: unknown[] = [];
     const origExecute = db.execute.bind(db);
     (db as unknown as { execute: (q: unknown) => Promise<unknown> }).execute = async (q: unknown) => {
-      queryCount += 1;
+      executedQueries.push(q);
       return origExecute(q as never);
     };
     const turn2 = await harness.runPrepare(f, cache);
-    const turn2Queries = queryCount;
-    queryCount = 0;
+    const turn2Count = executedQueries.length;
+    const turn2ValidationQuery = executedQueries[0];
+    executedQueries.length = 0;
     const turn3 = await harness.runPrepare(f, cache);
-    const turn3Queries = queryCount;
+    const turn3Count = executedQueries.length;
+    const turn3ValidationQuery = executedQueries[0];
     (db as unknown as { execute: typeof origExecute }).execute = origExecute;
 
     expect(turn2.prepared.prepared).toBe(true);
     expect(turn3.prepared.prepared).toBe(true);
-    expect(turn2Queries).toBeGreaterThan(turn3Queries);
+    expect(turn2Count).toBe(turn3Count);
+    expect(turn2ValidationQuery).toBeTruthy();
+    expect(turn3ValidationQuery).toBeTruthy();
+
+    const turn3Explain = await db.execute(sql`EXPLAIN (ANALYZE, FORMAT TEXT) ${turn3ValidationQuery as never}`);
+    const turn3PlanLines = (Array.isArray(turn3Explain) ? turn3Explain : (turn3Explain as { rows?: Array<Record<string, string>> }).rows ?? [])
+      .map((row) => Object.values(row)[0])
+      .filter((line): line is string => typeof line === "string");
+    const turn3JsonbLines = turn3PlanLines.filter((line) => line.includes("jsonb_array_elements"));
+    for (const line of turn3JsonbLines) {
+      expect(line).toContain("(never executed)");
+    }
 
     const base = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
       companyId: f.companyId,

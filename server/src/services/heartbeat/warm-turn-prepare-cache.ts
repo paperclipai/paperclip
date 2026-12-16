@@ -205,15 +205,6 @@ export type WarmTurnFingerprintReadResult =
     }
   | { ok: false; reason: "empty_row" | "agent_inactive" | "missing_agent_or_issue" | "sql_error"; errorMessage?: string; errorCode?: string };
 
-const DIGEST_WATERMARK_SEP = "\x1f";
-
-function splitDigestAndWatermark(raw: unknown): { digest: string; watermark: string } {
-  const text = asString(raw);
-  const idx = text.indexOf(DIGEST_WATERMARK_SEP);
-  if (idx < 0) return { digest: text, watermark: "" };
-  return { digest: text.slice(0, idx), watermark: text.slice(idx + 1) };
-}
-
 function splitSecretsHead(secretsRev: string): string {
   const idx = secretsRev.indexOf("|");
   return idx < 0 ? secretsRev : secretsRev.slice(0, idx);
@@ -276,16 +267,12 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       : sql`''::text`;
     const bindingAppliesToAgent = sql`(target_type != 'agent' OR target_id = ${params.agentId}::text)`;
     const heavy = buildHeavyDigestExpressions(params.companyId, params.agentId);
-    const useWatermarkFastPath = Boolean(params.prior);
-    const companySecretsSelectExpr = useWatermarkFastPath
-      ? sql`(SELECT ${buildRowWatermarkExpr()} FROM company_secrets WHERE ${heavy.companySecretsWhere}) AS company_secrets_wm`
-      : sql`(SELECT (${heavy.companySecretsDigestExpr}) || chr(31) || (${buildRowWatermarkExpr()}) FROM company_secrets WHERE ${heavy.companySecretsWhere}) AS company_secrets_pair`;
-    const toolConnectionsSelectExpr = useWatermarkFastPath
-      ? sql`(SELECT ${buildRowWatermarkExpr()} FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_wm`
-      : sql`(SELECT (${heavy.toolConnectionsDigestExpr}) || chr(31) || (${buildRowWatermarkExpr()}) FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_pair`;
-    const connectionGrantsSelectExpr = useWatermarkFastPath
-      ? sql`(SELECT ${buildRowWatermarkExpr("cg")} FROM connection_grants cg WHERE ${heavy.connectionGrantsWhere}) AS connection_grants_wm`
-      : sql`(SELECT (${heavy.connectionGrantsDigestExpr}) || chr(31) || (${buildRowWatermarkExpr("cg")}) FROM connection_grants cg WHERE ${heavy.connectionGrantsWhere}) AS connection_grants_pair`;
+    const priorCompanySecretsWm = params.prior?.watermarks.companySecrets ?? null;
+    const priorCompanySecretsDigest = params.prior ? splitSecretsHead(params.prior.fingerprint.secretsRev) : null;
+    const priorToolConnectionsWm = params.prior?.watermarks.toolConnections ?? null;
+    const priorToolConnectionsDigest = params.prior?.fingerprint.toolConnectionsRev ?? null;
+    const priorConnectionGrantsWm = params.prior?.watermarks.connectionGrants ?? null;
+    const priorConnectionGrantsDigest = params.prior?.fingerprint.connectionGrantsRev ?? null;
 
     const rows = await db.execute<Record<string, unknown>>(sql`
       WITH
@@ -314,6 +301,21 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
             md5(coalesce(name, '') || ':' || coalesce(role, '') || ':' || coalesce(title, '') || ':' || coalesce(adapter_type, '') || ':' || coalesce(adapter_config::text, '') || ':' || coalesce(runtime_config::text, '') || ':' || coalesce(default_environment_id::text, '') || ':' || coalesce(permissions::text, '') || ':' || coalesce(metadata::text, '') || ':' || coalesce(lifecycle_state, '') || ':' || coalesce(lifecycle_holds::text, '')) AS config_digest
           FROM agents
           WHERE id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid
+        ),
+        company_secrets_wm AS MATERIALIZED (
+          SELECT ${buildRowWatermarkExpr()} AS wm
+          FROM company_secrets
+          WHERE ${heavy.companySecretsWhere}
+        ),
+        tool_connections_wm AS MATERIALIZED (
+          SELECT ${buildRowWatermarkExpr()} AS wm
+          FROM tool_connections
+          WHERE company_id = ${params.companyId}::uuid
+        ),
+        connection_grants_wm AS MATERIALIZED (
+          SELECT ${buildRowWatermarkExpr("cg")} AS wm
+          FROM connection_grants cg
+          WHERE ${heavy.connectionGrantsWhere}
         )
       SELECT
         (SELECT status FROM agent_row) AS agent_status,
@@ -323,10 +325,24 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skill_policies WHERE company_id = ${params.companyId}::uuid) AS skill_policies_rev,
         (SELECT coalesce(md5(string_agg(id::text || ':' || access_scope || ':' || enabled::text || ':' || revision::text || ':' || coalesce(removed_at::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_skill_sources WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || project_id::text || ':' || coalesce(source_id::text, '') || ':' || active::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM project_skill_sources WHERE company_id = ${params.companyId}::uuid) AS skill_sources_rev,
         (SELECT coalesce(md5(string_agg(project_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY project_id, subject_type, subject_id)), '') || ':' || count(*)::text FROM project_access_members WHERE company_id = ${params.companyId}::uuid AND (subject_type != 'agent' OR subject_id = ${params.agentId}::text)) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || visibility || ':' || coalesce(privacy_owner_user_id, '') || ':' || coalesce(personal_owner_user_id, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM projects WHERE company_id = ${params.companyId}::uuid) AS project_access_rev,
-        ${companySecretsSelectExpr},
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) AS secrets_rev_tail,
-        ${toolConnectionsSelectExpr},
-        ${connectionGrantsSelectExpr},
+        (SELECT wm FROM company_secrets_wm) AS company_secrets_wm,
+        CASE
+          WHEN ${priorCompanySecretsWm}::text IS NOT NULL AND (SELECT wm FROM company_secrets_wm) = ${priorCompanySecretsWm}::text
+            THEN ${priorCompanySecretsDigest}::text
+          ELSE (SELECT ${heavy.companySecretsDigestExpr} FROM company_secrets WHERE ${heavy.companySecretsWhere})
+        END || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
+        (SELECT wm FROM tool_connections_wm) AS tool_connections_wm,
+        CASE
+          WHEN ${priorToolConnectionsWm}::text IS NOT NULL AND (SELECT wm FROM tool_connections_wm) = ${priorToolConnectionsWm}::text
+            THEN ${priorToolConnectionsDigest}::text
+          ELSE (SELECT ${heavy.toolConnectionsDigestExpr} FROM tool_connections WHERE company_id = ${params.companyId}::uuid)
+        END AS tool_connections_rev,
+        (SELECT wm FROM connection_grants_wm) AS connection_grants_wm,
+        CASE
+          WHEN ${priorConnectionGrantsWm}::text IS NOT NULL AND (SELECT wm FROM connection_grants_wm) = ${priorConnectionGrantsWm}::text
+            THEN ${priorConnectionGrantsDigest}::text
+          ELSE (SELECT ${heavy.connectionGrantsDigestExpr} FROM connection_grants cg WHERE ${heavy.connectionGrantsWhere})
+        END AS connection_grants_rev,
         (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM agent_delegated_grants) AS connection_grant_access_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM all_profile_bindings WHERE ${bindingAppliesToAgent}) AS tool_profile_bindings_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(tp.updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles tp INNER JOIN bound_profiles bp ON bp.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(tp.id::text || ':' || tp.status || ':' || coalesce(tp.profile_key, '') || ':' || coalesce(tp.metadata::text, '') || ':' || (mb.profile_id IS NOT NULL)::text, ',' ORDER BY tp.id)), '') FROM tool_profiles tp LEFT JOIN any_bound_profiles mb ON mb.profile_id = tp.id WHERE tp.company_id = ${params.companyId}::uuid AND (tp.profile_key LIKE 'app:%' OR tp.metadata->>'source' = 'connection_intent')) || '|' || (SELECT coalesce(max(tpe.updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries tpe INNER JOIN bound_profiles bp ON bp.profile_id = tpe.profile_id WHERE tpe.company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
@@ -352,75 +368,11 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       return { ok: false, reason: "missing_agent_or_issue" };
     }
 
-    let companySecretsDigest: string;
-    let toolConnectionsRev: string;
-    let connectionGrantsRev: string;
-    let watermarks: WarmTurnHeavyTableWatermarks;
-
-    if (params.prior) {
-      const companySecretsWm = asString(row.company_secrets_wm);
-      const toolConnectionsWm = asString(row.tool_connections_wm);
-      const connectionGrantsWm = asString(row.connection_grants_wm);
-      const needCompanySecrets = companySecretsWm !== params.prior.watermarks.companySecrets;
-      const needToolConnections = toolConnectionsWm !== params.prior.watermarks.toolConnections;
-      const needConnectionGrants = connectionGrantsWm !== params.prior.watermarks.connectionGrants;
-      companySecretsDigest = splitSecretsHead(params.prior.fingerprint.secretsRev);
-      toolConnectionsRev = params.prior.fingerprint.toolConnectionsRev;
-      connectionGrantsRev = params.prior.fingerprint.connectionGrantsRev;
-      watermarks = {
-        companySecrets: companySecretsWm,
-        toolConnections: toolConnectionsWm,
-        connectionGrants: connectionGrantsWm,
-      };
-
-      if (needCompanySecrets || needToolConnections || needConnectionGrants) {
-        const heavyCols: ReturnType<typeof sql>[] = [];
-        if (needCompanySecrets) {
-          heavyCols.push(sql`(SELECT (${heavy.companySecretsDigestExpr}) || chr(31) || (${buildRowWatermarkExpr()}) FROM company_secrets WHERE ${heavy.companySecretsWhere}) AS company_secrets_pair`);
-        }
-        if (needToolConnections) {
-          heavyCols.push(sql`(SELECT (${heavy.toolConnectionsDigestExpr}) || chr(31) || (${buildRowWatermarkExpr()}) FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_pair`);
-        }
-        if (needConnectionGrants) {
-          heavyCols.push(sql`(SELECT (${heavy.connectionGrantsDigestExpr}) || chr(31) || (${buildRowWatermarkExpr("cg")}) FROM connection_grants cg WHERE ${heavy.connectionGrantsWhere}) AS connection_grants_pair`);
-        }
-        const heavyCte = needConnectionGrants
-          ? sql`WITH agent_delegated_grants AS MATERIALIZED (SELECT grant_id FROM connection_grant_delegations WHERE company_id = ${params.companyId}::uuid AND agent_id = ${params.agentId}::uuid) `
-          : sql``;
-        const heavyRows = await db.execute<Record<string, unknown>>(sql`${heavyCte}SELECT ${sql.join(heavyCols, sql`, `)}`);
-        const heavyRow = Array.isArray(heavyRows)
-          ? heavyRows[0]
-          : (heavyRows as { rows?: Record<string, unknown>[] })?.rows?.[0];
-        if (!heavyRow) return { ok: false, reason: "empty_row" };
-        if (needCompanySecrets) {
-          const parsed = splitDigestAndWatermark(heavyRow.company_secrets_pair);
-          companySecretsDigest = parsed.digest;
-          watermarks.companySecrets = parsed.watermark;
-        }
-        if (needToolConnections) {
-          const parsed = splitDigestAndWatermark(heavyRow.tool_connections_pair);
-          toolConnectionsRev = parsed.digest;
-          watermarks.toolConnections = parsed.watermark;
-        }
-        if (needConnectionGrants) {
-          const parsed = splitDigestAndWatermark(heavyRow.connection_grants_pair);
-          connectionGrantsRev = parsed.digest;
-          watermarks.connectionGrants = parsed.watermark;
-        }
-      }
-    } else {
-      const secretsPair = splitDigestAndWatermark(row.company_secrets_pair);
-      const connectionsPair = splitDigestAndWatermark(row.tool_connections_pair);
-      const grantsPair = splitDigestAndWatermark(row.connection_grants_pair);
-      companySecretsDigest = secretsPair.digest;
-      toolConnectionsRev = connectionsPair.digest;
-      connectionGrantsRev = grantsPair.digest;
-      watermarks = {
-        companySecrets: secretsPair.watermark,
-        toolConnections: connectionsPair.watermark,
-        connectionGrants: grantsPair.watermark,
-      };
-    }
+    const watermarks: WarmTurnHeavyTableWatermarks = {
+      companySecrets: asString(row.company_secrets_wm),
+      toolConnections: asString(row.tool_connections_wm),
+      connectionGrants: asString(row.connection_grants_wm),
+    };
 
     const fingerprint: WarmTurnPrepareRevisionFingerprint = {
       agentConfigDigest: asString(row.agent_config_digest),
@@ -429,9 +381,9 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       skillPoliciesRev: asString(row.skill_policies_rev),
       skillSourcesRev: asString(row.skill_sources_rev),
       projectAccessRev: asString(row.project_access_rev),
-      secretsRev: `${companySecretsDigest}|${asString(row.secrets_rev_tail)}`,
-      toolConnectionsRev,
-      connectionGrantsRev,
+      secretsRev: asString(row.secrets_rev),
+      toolConnectionsRev: asString(row.tool_connections_rev),
+      connectionGrantsRev: asString(row.connection_grants_rev),
       connectionGrantAccessRev: asString(row.connection_grant_access_rev),
       toolProfileBindingsRev: asString(row.tool_profile_bindings_rev),
       toolAuthPoliciesRev: asString(row.tool_auth_policies_rev),
