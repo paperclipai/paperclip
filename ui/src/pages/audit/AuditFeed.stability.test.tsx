@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
+import type { AuditActionRecord } from "@/api/audit";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { AuditFeed } from "./AuditFeed";
 
@@ -57,6 +58,24 @@ async function flushReact() {
   }
 }
 
+function sampleAuditAction(id: string): AuditActionRecord {
+  return {
+    id,
+    companyId: "company-1",
+    actorType: "agent",
+    actorId: "agent-1",
+    action: "issue.updated",
+    entityType: "issue",
+    entityId: "issue-1",
+    agentId: "agent-1",
+    runId: null,
+    responsibleUserId: null,
+    details: null,
+    createdAt: "2026-06-01T00:00:00.000Z",
+    entity: { issue: null, comment: null, document: null },
+  };
+}
+
 describe("AuditFeed infinite query stability", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
@@ -92,10 +111,12 @@ describe("AuditFeed infinite query stability", () => {
   });
 
   async function renderFeed(node: ReactNode, existingClient?: QueryClient) {
-    store = createConnectivityStore({
-      probe: async () => ({ reachable: true, retryAfterMs: null }),
-      browserOnline: true,
-    });
+    if (!store) {
+      store = createConnectivityStore({
+        probe: async () => ({ reachable: true, retryAfterMs: null }),
+        browserOnline: true,
+      });
+    }
     const client = existingClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
     root = createRoot(container);
     await act(async () => {
@@ -109,19 +130,76 @@ describe("AuditFeed infinite query stability", () => {
     return client;
   }
 
-  it("forwards TanStack Query AbortSignal through auditApi.listAgentActions into api.get", async () => {
-    const getSpy = vi.spyOn(api, "get").mockResolvedValue({
-      items: [],
-      nextCursor: null,
-      accessTier: "full",
-    });
+  it("aborts the superseded in-flight request signal when switching filters", async () => {
+    const firstPending = new Promise<never>(() => {});
+    const getSpy = vi
+      .spyOn(api, "get")
+      .mockImplementationOnce(() => firstPending)
+      .mockResolvedValueOnce({
+        items: [],
+        nextCursor: null,
+        accessTier: "full",
+      });
 
-    await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />);
+    const client = await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />);
 
     expect(getSpy).toHaveBeenCalledTimes(1);
-    const [path, options] = getSpy.mock.calls[0]!;
-    expect(path).toBe("/companies/company-1/audit/agent-actions?actorScope=all&limit=50");
-    expect(options?.signal).toBeInstanceOf(AbortSignal);
+    const [firstPath, firstOptions] = getSpy.mock.calls[0]!;
+    expect(firstPath).toBe("/companies/company-1/audit/agent-actions?actorScope=all&limit=50");
+    expect(firstOptions?.signal).toBeInstanceOf(AbortSignal);
+    expect(firstOptions?.signal?.aborted).toBe(false);
+
+    // Switch scope while the first request is still pending; TanStack Query should abort the old signal.
+    await act(async () => {
+      root.render(
+        <ConnectivityProvider store={store}>
+          <QueryClientProvider client={client}>
+            <AuditFeed companyId="company-1" mode="agents" hideHeader />
+          </QueryClientProvider>
+        </ConnectivityProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(firstOptions?.signal?.aborted).toBe(true);
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    const [secondPath, secondOptions] = getSpy.mock.calls[1]!;
+    expect(secondPath).toBe("/companies/company-1/audit/agent-actions?actorScope=agents&limit=50");
+    expect(secondOptions?.signal).toBeInstanceOf(AbortSignal);
+    expect(secondOptions?.signal?.aborted).toBe(false);
+  });
+
+  it("requests the next cursor once when clicking Load more without duplicating page 1", async () => {
+    const getSpy = vi
+      .spyOn(api, "get")
+      .mockResolvedValueOnce({
+        items: [sampleAuditAction("act-1")],
+        nextCursor: "cursor-2",
+        accessTier: "full",
+      })
+      .mockResolvedValueOnce({
+        items: [sampleAuditAction("act-2")],
+        nextCursor: null,
+        accessTier: "full",
+      });
+
+    await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    const loadMoreButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Load more",
+    );
+    expect(loadMoreButton).toBeTruthy();
+
+    await act(async () => {
+      loadMoreButton!.click();
+    });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    const [secondPath, secondOptions] = getSpy.mock.calls[1]!;
+    expect(secondPath).toBe("/companies/company-1/audit/agent-actions?actorScope=all&cursor=cursor-2&limit=50");
+    expect(secondOptions?.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("does not refetch on window focus or immediate remount within staleTime", async () => {

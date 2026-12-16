@@ -717,6 +717,11 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["agents", "detail"]) ||
     startsWithQueryKey(queryKey, queryKeys.routines.historyPrefix(companyId)) ||
     startsWithQueryKey(queryKey, ["plugin-chat-embeds"]) ||
+    // Paginated historical feeds (like routines history and tool audit) are not
+    // pushed by incremental WS events; skipping the initial-open blanket
+    // invalidation avoids duplicating a mount fetch while reconnects, tab
+    // returns, stale reads (>= INITIAL_HEALTHY_OPEN_FRESH_MS), and restored
+    // reads still reconcile.
     startsWithQueryKey(queryKey, ["audit", companyId]) ||
     startsWithQueryKey(queryKey, ["artifacts", companyId])
   );
