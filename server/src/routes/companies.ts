@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import express, { Router, type Request, type Response } from "express";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
+import express, { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { and, count as countFn, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -13,14 +14,18 @@ import {
 } from "@paperclipai/shared/portability-zip";
 import {
   DEFAULT_FEEDBACK_DATA_SHARING_TERMS_VERSION,
+  SETTINGS_OPERATOR_MANAGED_ERROR_CODE,
   companyArtifactsQuerySchema,
   companyPortabilityExportSchema,
   companyPortabilityImportSchema,
   companyPortabilityPreviewSchema,
   createCompanySchema,
+  emergencyResumeCompanySchema,
+  emergencyStopCompanySchema,
   feedbackTargetTypeSchema,
   feedbackTraceStatusSchema,
   feedbackVoteValueSchema,
+  hidesCompanyPage,
   updateCompanyBrandingSchema,
   updateCompanySchema,
 } from "@paperclipai/shared";
@@ -33,6 +38,7 @@ import {
   type CompanyImportTransferStatus,
 } from "@paperclipai/shared/company-import-transfer";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
 import { PORTABLE_ZIP_UPLOAD_LIMIT_BYTES } from "../http/body-limits.js";
 import { logger } from "../middleware/logger.js";
 import { validate } from "../middleware/validate.js";
@@ -48,9 +54,17 @@ import {
 } from "../services/company-import-transfers.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
 import {
+  emergencyResumeCompany,
+  emergencyStopCompany,
+  getCompanyStopStatus,
+} from "../services/company-emergency-stop.js";
+import { agentInstructionsBundleMode } from "../services/agent-instructions.js";
+import { resolvePortableExportAgentSelection } from "../services/company-portability-agent-selection.js";
+import {
   accessService,
   agentService,
   budgetService,
+  heartbeatService,
   buildExportFidelityReport,
   collectExportFidelityCounts,
   companyArtifactsService,
@@ -61,8 +75,9 @@ import {
   workTimelineService,
 } from "../services/index.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { getHiddenSettings } from "../services/settings-visibility.js";
 import type { StorageService } from "../storage/types.js";
-import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertInstanceAdmin, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { COMPANY_IMPORT_ROUTE_PATH } from "./company-import-paths.js";
 
 // A company import can arrive one of two ways on the import + preview routes:
@@ -267,13 +282,17 @@ function wantsAsyncImport(req: Request) {
 export interface CompanyRoutesOptions {
   /** Overridable in tests; defaults to `<instance root>/import-transfers`. */
   importTransferSpoolRoot?: string;
+  /** The operator explicitly turned permanent company deletion off. */
+  companyDeletionDisabled?: boolean;
 }
 
 export function companyRoutes(db: Db, storage?: StorageService, options?: CompanyRoutesOptions) {
   const router = Router();
   const importTransferSpoolRoot =
     options?.importTransferSpoolRoot ?? resolveDefaultImportTransferSpoolRoot();
-  const svc = companyService(db);
+  const svc = companyService(db, {
+    cancelWorkForScope: (scope) => heartbeatService(db).cancelBudgetScopeWork(scope),
+  });
   const agents = agentService(db);
   const portability = companyPortabilityService(db, storage);
   const access = accessService(db);
@@ -312,13 +331,32 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     return Math.floor(parsed);
   }
 
+  async function assertExternalInstructionExportAllowed(
+    req: Request,
+    companyId: string,
+    input: { include?: { agents?: boolean }; agents?: string[] },
+  ) {
+    const instanceAdmin = req.actor.type === "board"
+      && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin === true);
+    const includesAgents = input.agents && input.agents.length > 0
+      ? true
+      : input.include?.agents ?? true;
+    if (!includesAgents) return instanceAdmin;
+    const companyAgents = await agents.list(companyId, { includeTerminated: true });
+    const selection = resolvePortableExportAgentSelection(companyAgents, input.agents, includesAgents);
+    if (selection.agents.some((agent) => agentInstructionsBundleMode(agent) === "external")) {
+      assertInstanceAdmin(req);
+    }
+    return instanceAdmin;
+  }
+
   const timelineQuerySchema = z.object({
     from: z.string().optional(),
     to: z.string().optional(),
     userId: z.string().min(1).optional(),
-    goalId: z.string().uuid().optional(),
-    projectId: z.string().uuid().optional(),
-    issueId: z.string().uuid().optional(),
+    goalId: z.string().guid().optional(),
+    projectId: z.string().guid().optional(),
+    issueId: z.string().guid().optional(),
     limit: z.string().optional(),
     offset: z.string().optional(),
   }).passthrough();
@@ -350,9 +388,32 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     }
   }
 
+  /** Every route that archives, restores or deletes a company checks the caller's saved role here. */
+  async function assertCompanyLifecycleAccess(
+    req: Request,
+    companyId: string,
+    action: "company:archive" | "company:delete",
+  ) {
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const decision = await access.decide({ actor: req.actor, action, resource: { type: "company", companyId } });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
   router.get("/", async (req, res) => {
     assertBoard(req);
+    const scope = req.query.scope;
+    if (scope !== undefined && scope !== "accessible") {
+      throw badRequest("scope must be a single accessible value when provided");
+    }
     const result = await svc.list();
+    // Navigation needs the same membership scope as company detail routes.
+    // Instance admins can inspect the directory without membership, but that
+    // visibility alone does not let them open a company's inbox or tasks.
+    if (scope === "accessible") {
+      res.json(result.filter((company) => hasCompanyAccess(req, company.id)));
+      return;
+    }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
       res.json(result);
       return;
@@ -388,6 +449,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const query = companyArtifactsQuerySchema.parse(req.query);
     res.json(await artifacts.list(companyId, query, {
       userId: query.starred && req.actor.type === "board" ? req.actor.userId : undefined,
+      readCondition: await issueReadSqlCondition(db, req.actor),
     }));
   });
 
@@ -483,7 +545,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       from: parseDateQuery(req.query.from, "from"),
       to: parseDateQuery(req.query.to, "to"),
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
-      includePayload: parseBooleanQuery(req.query.includePayload),
+      // The payload packages the transcript of a run.
+      includePayload: parseBooleanQuery(req.query.includePayload) && !isCloudSupportSession(req.actor),
     });
     res.json(traces);
   });
@@ -492,7 +555,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const companyId = req.params.companyId as string;
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
-    const result = await portability.exportBundle(companyId, body);
+    const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
+    const result = await portability.exportBundle(companyId, body, { allowExternalInstructions });
     res.json(result);
   });
 
@@ -502,6 +566,42 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const counts = await collectExportFidelityCounts(db, companyId);
     res.json(buildExportFidelityReport(companyId, counts));
   });
+
+  /**
+   * Floor for the whole company-import surface: single-shot upload, preview,
+   * job polling, chunked transfers, and the per-company agent-safe import
+   * routes. Two independent signals close it, both checked up front — before
+   * auth or body work, the same way the company-creation floor does:
+   *
+   * - a cloud-managed instance (`cloud_managed`): the hosting platform
+   *   provisions the company, so materializing imported companies on a
+   *   managed instance is disabled unconditionally;
+   * - the operator hiding the Import page (`company.import` in
+   *   `PAPERCLIP_HIDDEN_SETTINGS` → `settings_operator_managed`): hiding the
+   *   page also disables its API, so the hide is real rather than cosmetic.
+   *
+   * Export routes stay open either way — they are the tenant's
+   * data-portability escape hatch.
+   */
+  const importFloor = (req: Request, _res: Response, next: NextFunction) => {
+    if (isCloudManagedInstance()) {
+      throw forbidden("Company import is disabled on cloud-managed instances", {
+        code: "cloud_managed",
+      });
+    }
+    if (hidesCompanyPage(getHiddenSettings(), "company.import")) {
+      throw forbidden("Company import is hidden by the hosting operator", {
+        code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE,
+      });
+    }
+    // An import can create webhook triggers and agents.
+    assertSupportSessionMayMintCredentials(req.actor);
+    next();
+  };
+  // COMPANY_IMPORT_TRANSFERS_ROUTE_PATH nests under the import path, so these
+  // two prefixes cover every import route registered below.
+  router.use(COMPANY_IMPORT_ROUTE_PATH, importFloor);
+  router.use("/:companyId/imports", importFloor);
 
   router.post("/import/preview", async (req, res) => {
     assertBoard(req);
@@ -729,12 +829,25 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       containerRef: { kind: "chunked_zip_upload" },
     });
     if (alreadyCompleted) {
+      // Tell the caller WHERE the prior apply landed. companyId on the run is
+      // written best-effort after apply and the company may have been deleted
+      // since, so this lookup is null-safe and the field stays optional. The
+      // actor key proves this caller ran the original import, but their
+      // access may have been revoked since — withhold the identity unless
+      // they can still reach the company today (hasCompanyAccess, so a
+      // revoked caller sees the same null as a deleted company).
+      const landedCompany = run.companyId && hasCompanyAccess(req, run.companyId)
+        ? await svc.getById(run.companyId)
+        : null;
       res.json({
         transferId: run.id,
         status: "completed",
         alreadyCompleted: true,
         totalParts: declared.parts.length,
         missingParts: [],
+        company: landedCompany
+          ? { id: landedCompany.id, name: landedCompany.name ?? null, issuePrefix: landedCompany.issuePrefix ?? null }
+          : null,
       } satisfies CompanyImportTransferCreated);
       return;
     }
@@ -800,6 +913,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       if (digest !== declared.sha256) {
         throw unprocessable(`Part ${partIndex} content does not match its declared sha256`);
       }
+      await companyTransferRunService.notePartUploadActivity(db, run.id);
       await writeImportTransferPart(importTransferSpoolRoot, run.id, partIndex, bytes);
       const recorded = await companyTransferRunService.completePart(db, run.id, partName);
       if (!recorded) {
@@ -1039,7 +1153,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const companyId = req.params.companyId as string;
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
-    const preview = await portability.previewExport(companyId, body);
+    const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
+    const preview = await portability.previewExport(companyId, body, { allowExternalInstructions });
     res.json(preview);
   });
 
@@ -1047,7 +1162,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const companyId = req.params.companyId as string;
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
-    const result = await portability.exportBundle(companyId, body);
+    const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
+    const result = await portability.exportBundle(companyId, body, { allowExternalInstructions });
     res.json(result);
   });
 
@@ -1081,27 +1197,42 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const actor = getActorInfo(req);
     const result = await portability.importBundle(body, req.actor.type === "board" ? req.actor.userId : null, {
       mode: "agent_safe",
+      actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+      actorAgentCompanyId: req.actor.type === "agent" ? req.actor.companyId : null,
       sourceCompanyId: companyId,
       pauseAutomations: body.pauseAutomations === true,
+      // An agent importing new agents is hiring, so it needs agents:create
+      // like the hire routes: the CEO role does not override a denial.
+      ...(req.actor.type === "agent" ? { assertCanCreateAgents: async () => {
+        const decision = await access.decide({ actor: req.actor, action: "agents:create", resource: { type: "company", companyId } });
+        if (!decision.allowed) throw forbidden(`${decision.explanation} Importing new agents is hiring; a user can import them instead.`, authorizationDeniedDetails(decision));
+      } } : {}),
     });
-    await logActivity(db, {
-      companyId: result.company.id,
-      actorType: actor.actorType,
-      actorId: actor.actorId,
-      entityType: "company",
-      entityId: result.company.id,
-      agentId: actor.agentId,
-      runId: actor.runId,
-      agentApiKeyId: actor.agentApiKeyId,
-      action: "company.imported",
-      details: {
-        include: body.include ?? null,
-        agentCount: result.agents.length,
-        warningCount: result.warnings.length,
-        companyAction: result.company.action,
-        importMode: "agent_safe",
-      },
-    });
+    try {
+      await logActivity(db, {
+        companyId: result.company.id,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        entityType: "company",
+        entityId: result.company.id,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "company.imported",
+        details: {
+          include: body.include ?? null,
+          agentCount: result.agents.length,
+          warningCount: result.warnings.length,
+          companyAction: result.company.action,
+          importMode: "agent_safe",
+        },
+      });
+    } catch (activityError) {
+      logger.warn(
+        { err: activityError, companyId: result.company.id },
+        "failed to write the company.imported activity entry for a committed import",
+      );
+    }
     res.json(result);
   });
 
@@ -1173,6 +1304,30 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       return;
     }
 
+    // A status change into or out of "archived" is the archive action.
+    const needsArchiveRole = body.status !== undefined
+      && (body.status === "archived" || existingCompany.status === "archived");
+    if (needsArchiveRole) {
+      await assertCompanyLifecycleAccess(req, companyId, "company:archive");
+    }
+
+    // PAP-749 task 1d-lite: ownerless cards route to the default decision owner,
+    // so it must be a person who is an active member of this company.
+    if (typeof body.defaultDecisionOwnerUserId === "string") {
+      const membership = await access.getMembership(companyId, "user", body.defaultDecisionOwnerUserId);
+      if (membership?.status !== "active") {
+        throw unprocessable("Default decision owner must be an active member of this company");
+      }
+    }
+    // PAP-749 task 1d: budget hard stops also go to the budget owner, so the
+    // same rule applies.
+    if (typeof body.budgetOwnerUserId === "string") {
+      const membership = await access.getMembership(companyId, "user", body.budgetOwnerUserId);
+      if (membership?.status !== "active") {
+        throw unprocessable("Budget owner must be an active member of this company");
+      }
+    }
+
     if (req.actor.type !== "agent") {
       if (body.feedbackDataSharingEnabled === true && !existingCompany.feedbackDataSharingEnabled) {
         body = {
@@ -1209,7 +1364,9 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       transitionsArchivedToActive ||
       transitionsPausedToActiveWithArchivePausedAgents;
 
-    const company = await svc.update(companyId, body, actor);
+    const company = body.status !== undefined && !needsArchiveRole
+      ? await svc.update(companyId, body, actor, { refuseStatusChangeIfArchived: true })
+      : await svc.update(companyId, body, actor);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1258,8 +1415,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
   router.post("/:companyId/archive", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
+    await assertCompanyLifecycleAccess(req, companyId, "company:archive");
     const company = await svc.archive(companyId, getActorInfo(req));
     if (!company) {
       res.status(404).json({ error: "Company not found" });
@@ -1268,11 +1424,63 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     res.json(company);
   });
 
-  router.delete("/:companyId", async (req, res) => {
+  router.get("/:companyId/stop-status", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     assertBoard(req);
-    const company = await svc.remove(companyId);
+    const status = await getCompanyStopStatus(db, companyId);
+    res.json(status);
+  });
+
+  router.post("/:companyId/emergency-stop", validate(emergencyStopCompanySchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const isViewer = req.actor.memberships?.some(
+      (member) => member.companyId === companyId && member.status === "active" && member.membershipRole === "viewer",
+    );
+    if (isViewer) {
+      throw forbidden("Viewers cannot trigger company Emergency STOP");
+    }
+    // Stopping an archived company moves it to "paused", which restores it.
+    const wasArchived = (await svc.getById(companyId))?.status === "archived";
+    if (wasArchived) {
+      await assertCompanyLifecycleAccess(req, companyId, "company:archive");
+    }
+    const heartbeat = heartbeatService(db);
+    const status = await emergencyStopCompany(
+      db,
+      companyId,
+      { reason: req.body.reason ?? null, actor: getActorInfo(req), refuseIfArchived: !wasArchived },
+      { cancelRun: heartbeat.cancelRun },
+    );
+    res.json(status);
+  });
+
+  router.post("/:companyId/emergency-resume", validate(emergencyResumeCompanySchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const isViewer = req.actor.memberships?.some(
+      (member) => member.companyId === companyId && member.status === "active" && member.membershipRole === "viewer",
+    );
+    if (isViewer) {
+      throw forbidden("Viewers cannot resume a stopped company");
+    }
+    const status = await emergencyResumeCompany(db, companyId, {
+      reason: req.body.reason ?? null,
+      actor: getActorInfo(req),
+    });
+    res.json(status);
+  });
+
+  router.delete("/:companyId", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    await assertCompanyLifecycleAccess(req, companyId, "company:delete");
+    if (options?.companyDeletionDisabled) {
+      throw forbidden("Organization deletion is turned off on this server.", { code: "company_deletion_disabled" });
+    }
+    const company = await svc.remove(companyId, req.actor.type === "board" ? req.actor.userId : undefined);
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;

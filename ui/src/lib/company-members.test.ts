@@ -31,7 +31,7 @@ describe("company-members helpers", () => {
     ]);
 
     expect(labels.get("user-1")).toBe("Taylor");
-    expect(labels.get("local-board")).toBe("Board");
+    expect(labels.get("local-board")).toBe("Local user");
   });
 
   it("builds user profiles with labels and avatars", () => {
@@ -48,7 +48,7 @@ describe("company-members helpers", () => {
       image: "https://example.com/taylor.png",
     });
     expect(profiles.get("local-board")).toEqual({
-      label: "Board",
+      label: "Local user",
       image: null,
     });
   });
@@ -130,6 +130,7 @@ describe("company-members helpers", () => {
       {
         principalId: "user-1",
         status: "active",
+        membershipRole: null,
         user: { id: "user-1", name: "Taylor", email: "taylor@example.com", image: null },
       },
     ];

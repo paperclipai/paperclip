@@ -1,0 +1,167 @@
+name: Cloud readiness
+run-name: Cloud readiness ${{ github.sha }}
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions: {}
+
+# Source verification stays independent of npm publication and image builds.
+concurrency:
+  group: cloud-readiness-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  admission:
+    name: Cloud candidate admission v1
+    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+    runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      admitted: ${{ steps.admission.outputs.admitted }}
+      merge_group_verified: ${{ steps.merge_group.outputs.verified }}
+      merge_group_run_id: ${{ steps.merge_group.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
+      - id: admission
+        env:
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
+        run: node scripts/cloud-release-admission.mjs
+      - name: Check exact-SHA merge-queue verification receipt
+        id: merge_group
+        if: steps.admission.outputs.admitted == 'true' && github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
+        run: node scripts/cloud-merge-group-receipt.mjs
+
+  verify:
+    needs: admission
+    if: github.repository == 'paperclipai/paperclip' && github.ref == 'refs/heads/master' && needs.admission.outputs.admitted == 'true' && needs.admission.outputs.merge_group_verified != 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-verify.yml
+    with:
+      ref: ${{ github.sha }}
+      runner_chaos_evals: false
+      vitest_retry: ${{ vars.CI_VITEST_RETRY || '1' }}
+
+  # Owner decision (2026-11-12): the Runner chaos evals are NOT a publication
+  # prerequisite. They still run on every admitted master commit and still
+  # fail their own check (and this run) when they fail, but source_verified
+  # must not need this job, and scripts/cloud-source-verification.mjs must not
+  # treat its failure as a failed source verification. They took 10-12 min and
+  # set the image gate. Do not add this job to source_verified's needs.
+  # .github/scripts/tests/cloud-readiness.test.mjs fails if it is re-added.
+  runner_chaos_evals:
+    name: Runner chaos evals (not a publication gate)
+    needs: admission
+    if: github.repository == 'paperclipai/paperclip' && github.ref == 'refs/heads/master' && needs.admission.outputs.admitted == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/runner-chaos-evals.yml
+    with:
+      ref: ${{ github.sha }}
+
+  source_verified:
+    # npm canary publication reuses this exact-source verification proof.
+    # Keep it independent of image/migrator availability, and fail closed when
+    # any source check fails, is cancelled, or is skipped without a verified
+    # exact-SHA merge-queue receipt.
+    name: Cloud source verified v1
+    needs: [admission, verify]
+    if: >-
+      !cancelled() &&
+      github.repository == 'paperclipai/paperclip' &&
+      github.repository_id == '1170821064' &&
+      github.ref == 'refs/heads/master' &&
+      needs.admission.result == 'success' &&
+      needs.admission.outputs.admitted == 'true' &&
+      (needs.verify.result == 'success' ||
+        (needs.verify.result == 'skipped' &&
+          github.event_name == 'push' &&
+          needs.admission.outputs.merge_group_verified == 'true'))
+    # Keep the final proof off the shared hosted queue too. The protected
+    # fleet has a separate job ceiling and launches Spot workers on demand.
+    runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: needs.verify.result == 'skipped' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
+      - name: Re-verify exact-SHA merge-queue receipt when full verification was skipped
+        if: needs.verify.result == 'skipped'
+        env:
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
+        run: node scripts/cloud-merge-group-receipt.mjs --require
+      - name: Check the source verification consumer and release-only evalbook contract
+        run: node --test scripts/cloud-source-verification.test.mjs scripts/cloud-merge-group-receipt.test.mjs scripts/github-actions-rate-limit.test.mjs scripts/docker-image-metadata.test.mjs packages/paperclip-runner/scripts/render-runner-workflow-evalbook.test.mjs
+      - name: Record source verification
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          echo "Cloud source verified v1: $SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"

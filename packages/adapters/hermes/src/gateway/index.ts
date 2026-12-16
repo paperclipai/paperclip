@@ -1,6 +1,6 @@
 import type { AdapterSessionManagement, ServerAdapterModule } from "@paperclipai/adapter-utils";
 import { ADAPTER_LABEL, ADAPTER_TYPE } from "./shared/constants.js";
-import { execute, getConfigSchema, sessionCodec, testEnvironment } from "./server/index.js";
+import { execute, getConfigSchema, sessionCodec, testEnvironment, type HermesGatewayNetwork } from "./server/index.js";
 
 export const type = ADAPTER_TYPE;
 export const label = ADAPTER_LABEL;
@@ -56,11 +56,11 @@ Security guidance:
 - Keep the default issue-scoped session strategy unless shared agent memory is intentional.
 `;
 
-export function createServerAdapter(): ServerAdapterModule {
+export function createServerAdapter(options: { network?: () => HermesGatewayNetwork | undefined } = {}): ServerAdapterModule {
   return {
     type,
-    execute,
-    testEnvironment,
+    execute: (ctx) => execute(ctx, options.network?.()),
+    testEnvironment: (ctx) => testEnvironment(ctx, options.network?.()),
     sessionCodec,
     sessionManagement,
     models,

@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "slug": "marketstack",
+  "name": "Marketstack",
+  "description": "Look up global end-of-day stock prices, historical market bars, ticker symbols, and stock exchanges via the Marketstack REST API.",
+  "categories": [
+    "commerce",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/marketstack.png"
+  },
+  "urlPatterns": [
+    "https://marketstack.com/*",
+    "https://api.marketstack.com/*"
+  ],
+  "docsUrl": "https://marketstack.com/documentation",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "marketstack_get_eod",
+      "marketstack_get_latest_eod",
+      "marketstack_list_exchanges",
+      "marketstack_list_tickers"
+    ]
+  },
+  "agentInstructions": {
+    "id": "marketstack-default-v1",
+    "version": 1,
+    "text": "When working with Marketstack: use read-only end-of-day price lookups, ticker searches, and exchange lookups with explicit ticker symbols and small limits to conserve monthly request quota; no write actions are supported. Note that end-of-day prices reflect settled market closes rather than live intraday quotes, and send only public ticker symbols, exchange MICs, date ranges, or search terms—never private customer data, portfolio account numbers, or secrets. If a request returns an invalid symbol, plan restriction, or quota error, report the exact reason clearly rather than retrying the same failing call in a loop."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect using your Marketstack API Access Key from the Marketstack dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.marketstack.com"
+      },
+      "guidanceMd": "Paste your Marketstack API Access Key from your Marketstack dashboard. Paperclip stores it in the vault and sends it only to `https://api.marketstack.com`.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "API Access Key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Enter your Marketstack API Access Key",
+          "helperMd": "Find your API Access Key on your Marketstack dashboard at marketstack.com/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "docs": "https://marketstack.com/documentation",
+        "keys": "https://marketstack.com/dashboard"
+      }
+    }
+  ]
+}

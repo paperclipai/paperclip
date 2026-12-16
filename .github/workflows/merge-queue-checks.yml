@@ -1,0 +1,17 @@
+name: Merge queue checks
+
+on:
+  merge_group: null
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  ci:
+    # Master requires CODEOWNERS review for .github/**, including this workflow.
+    # The AWS runner group permits pr-trusted.yml@refs/heads/master, and calling
+    # the protected master workflow reports the required `ci / verify` and
+    # `ci / e2e` checks while preventing queued changes from weakening the gate.
+    uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master

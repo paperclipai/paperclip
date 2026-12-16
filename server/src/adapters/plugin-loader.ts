@@ -11,8 +11,12 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ServerAdapterModule } from "./types.js";
+import { validateAdapterLoginCapability } from "@paperclipai/adapter-utils";
 import { logger } from "../middleware/logger.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { assertExternalAdapterCodeAllowed } from "../services/adapter-code-policy.js";
 
 import {
   listAdapterPlugins,
@@ -28,6 +32,7 @@ import type { AdapterPluginRecord } from "../services/adapter-plugin-store.js";
 const uiParserCache = new Map<string, string>();
 
 export function getUiParserSource(adapterType: string): string | undefined {
+  if (isCloudManagedInstance()) return undefined;
   return uiParserCache.get(adapterType);
 }
 
@@ -36,6 +41,7 @@ export function getUiParserSource(adapterType: string): string | undefined {
  * Makes the ui-parser.js endpoint self-healing.
  */
 export function getOrExtractUiParserSource(adapterType: string): string | undefined {
+  if (isCloudManagedInstance()) return undefined;
   const cached = uiParserCache.get(adapterType);
   if (cached) return cached;
 
@@ -144,7 +150,7 @@ function extractUiParserSource(
 // Load / reload
 // ---------------------------------------------------------------------------
 
-function validateAdapterModule(mod: unknown, packageName: string): ServerAdapterModule {
+export function validateAdapterModule(mod: unknown, packageName: string): ServerAdapterModule {
   const m = mod as Record<string, unknown>;
   const createServerAdapter = m.createServerAdapter;
   if (typeof createServerAdapter !== "function") {
@@ -160,13 +166,28 @@ function validateAdapterModule(mod: unknown, packageName: string): ServerAdapter
       `createServerAdapter() from "${packageName}" returned an invalid module (missing "type").`,
     );
   }
+
+  // Fail closed on a malformed login capability. The validator throws a clear
+  // error, so the loader rejects the adapter instead of loading it with a
+  // partial capability.
+  try {
+    validateAdapterLoginCapability(adapterModule);
+  } catch (err) {
+    throw new Error(
+      `createServerAdapter() from "${packageName}" returned an invalid login capability: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
   return adapterModule;
 }
 
 export async function loadExternalAdapterPackage(
   packageName: string,
   localPath?: string,
+  options: { isStale?: () => boolean } = {},
 ): Promise<ServerAdapterModule> {
+  assertExternalAdapterCodeAllowed();
   const packageDir = localPath
     ? path.resolve(localPath)
     : path.resolve(getAdapterPluginsDir(), "node_modules", packageName);
@@ -177,25 +198,75 @@ export async function loadExternalAdapterPackage(
 
   logger.info({ packageName, packageDir, entryPoint, modulePath, hasUiParser: !!uiParserSource }, "Loading external adapter package");
 
-  const mod = await import(modulePath);
+  const mod = await import(pathToFileURL(modulePath).href);
   const adapterModule = validateAdapterModule(mod, packageName);
 
-  if (uiParserSource) {
+  if (uiParserSource && !options.isStale?.()) {
     uiParserCache.set(adapterModule.type, uiParserSource);
   }
 
   return adapterModule;
 }
 
-async function loadFromRecord(record: AdapterPluginRecord): Promise<ServerAdapterModule | null> {
-  try {
-    return await loadExternalAdapterPackage(record.packageName, record.localPath);
-  } catch (err) {
+export const DEFAULT_EXTERNAL_ADAPTER_LOAD_TIMEOUT_MS = 10_000;
+
+class ExternalAdapterLoadTimeoutError extends Error {
+  constructor(
+    readonly packageName: string,
+    readonly timeoutMs: number,
+  ) {
+    super(`External adapter "${packageName}" did not finish loading within ${timeoutMs}ms`);
+    this.name = "ExternalAdapterLoadTimeoutError";
+  }
+}
+
+function resolveLoadTimeoutMs(timeoutMs: number | undefined): number {
+  if (timeoutMs === undefined) return DEFAULT_EXTERNAL_ADAPTER_LOAD_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     logger.warn(
-      { err, packageName: record.packageName, type: record.type },
-      "Failed to dynamically load external adapter; skipping",
+      { timeoutMs, fallbackMs: DEFAULT_EXTERNAL_ADAPTER_LOAD_TIMEOUT_MS },
+      "Invalid external adapter load timeout; using the default",
     );
+    return DEFAULT_EXTERNAL_ADAPTER_LOAD_TIMEOUT_MS;
+  }
+  return timeoutMs;
+}
+
+async function loadFromRecord(
+  record: AdapterPluginRecord,
+  timeoutMs: number,
+): Promise<ServerAdapterModule | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new ExternalAdapterLoadTimeoutError(record.packageName, timeoutMs));
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+  });
+
+  try {
+    const load = loadExternalAdapterPackage(record.packageName, record.localPath, {
+      isStale: () => expired,
+    });
+    load.catch(() => {});
+    return await Promise.race([load, timedOut]);
+  } catch (err) {
+    if (err instanceof ExternalAdapterLoadTimeoutError) {
+      logger.warn(
+        { packageName: record.packageName, type: record.type, timeoutMs },
+        "External adapter load timed out; skipping it so startup can finish",
+      );
+    } else {
+      logger.warn(
+        { err, packageName: record.packageName, type: record.type },
+        "Failed to dynamically load external adapter; skipping",
+      );
+    }
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -206,13 +277,14 @@ async function loadFromRecord(record: AdapterPluginRecord): Promise<ServerAdapte
 export async function reloadExternalAdapter(
   type: string,
 ): Promise<ServerAdapterModule | null> {
+  assertExternalAdapterCodeAllowed();
   const record = getAdapterPluginByType(type);
   if (!record) return null;
 
   const packageDir = resolvePackageDir(record);
   const entryPoint = resolvePackageEntryPoint(packageDir);
   const modulePath = path.resolve(packageDir, entryPoint);
-  const fileUrl = `file://${modulePath}`;
+  const fileUrl = pathToFileURL(modulePath).href;
 
   // Bust ESM module cache so re-import loads fresh code from disk.
   // Query-string trick (?t=...) works in Node; Bun may need the file:// URL
@@ -255,12 +327,16 @@ export async function reloadExternalAdapter(
 /**
  * Build all external adapter modules from the plugin store.
  */
-export async function buildExternalAdapters(): Promise<ServerAdapterModule[]> {
+export async function buildExternalAdapters(options?: {
+  timeoutMs?: number;
+}): Promise<ServerAdapterModule[]> {
+  if (isCloudManagedInstance()) return [];
   const results: ServerAdapterModule[] = [];
+  const timeoutMs = resolveLoadTimeoutMs(options?.timeoutMs);
 
   const storeRecords = listAdapterPlugins();
   for (const record of storeRecords) {
-    const adapter = await loadFromRecord(record);
+    const adapter = await loadFromRecord(record, timeoutMs);
     if (adapter) {
       results.push(adapter);
     }

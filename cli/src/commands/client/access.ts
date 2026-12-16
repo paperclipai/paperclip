@@ -1,4 +1,6 @@
 import { Command } from "commander";
+import { handleBoardError, isPcBinary } from "../board/client.js";
+import { handleBoardWhoami } from "../board/agent-auth.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -289,15 +291,15 @@ export function registerAccessCommands(program: Command): void {
   addCompanyPut(sidebar, "project-preferences:update", "Update current project sidebar preferences", "sidebar-preferences/me");
   addCompanyList(sidebar, "badges", "Get sidebar badges", "sidebar-badges");
 
-  const inbox = program.command("inbox").description("Board inbox operations");
+  const inbox = program.command("inbox").description("User inbox operations");
   addCompanyList(inbox, "dismissals", "List dismissed inbox items", "inbox-dismissals");
   addCompanyPost(inbox, "dismiss", "Dismiss an inbox item", "inbox-dismissals");
 
-  const boardClaim = program.command("board-claim").description("Board claim token operations");
+  const boardClaim = program.command("board-claim").description("Instance ownership token operations");
   addCommonClientOptions(
     boardClaim
       .command("show")
-      .description("Inspect a board claim token")
+      .description("Inspect a instance ownership token")
       .argument("<token>", "Claim token")
       .action(async (token: string, opts: BaseClientOptions) => {
         try {
@@ -311,7 +313,7 @@ export function registerAccessCommands(program: Command): void {
   addCommonClientOptions(
     boardClaim
       .command("claim")
-      .description("Claim a board claim token")
+      .description("Claim a instance ownership token")
       .argument("<token>", "Claim token")
       .option("--payload-json <json>", "Claim JSON payload", "{}")
       .action(async (token: string, opts: JsonPayloadOptions) => {
@@ -364,16 +366,41 @@ export function registerAccessCommands(program: Command): void {
   );
 }
 
+interface WhoamiOptions extends BaseClientOptions {
+  as?: string;
+  company?: string;
+  companyId?: string;
+}
+
+function shouldUseBoardWhoami(opts: WhoamiOptions): boolean {
+  if (opts.as !== undefined) return true;
+  if (opts.company !== undefined) return true;
+  if (opts.companyId !== undefined) return true;
+  if (Boolean(process.env.PAPERCLIP_PROFILE?.trim())) return true;
+  if (isPcBinary()) return true;
+  return false;
+}
+
 function addWhoamiCommand(parent: Command): void {
   addCommonClientOptions(
     parent
       .command("whoami")
       .description("Show current CLI auth identity")
-      .action(async (opts: BaseClientOptions) => {
+      .option("--as <profile>", "Resolve identity for a profile or registered agent")
+      .option("--company <id-or-prefix>", "Company ID or issue prefix (e.g. PAP)")
+      .option("-C, --company-id <id>", "Company ID")
+      .action(async (opts: WhoamiOptions) => {
         try {
+          if (shouldUseBoardWhoami(opts)) {
+            await handleBoardWhoami(opts);
+            return;
+          }
           const ctx = resolveCommandContext(opts);
           printOutput(await ctx.api.get("/api/cli-auth/me"), { json: ctx.json });
         } catch (err) {
+          if (shouldUseBoardWhoami(opts)) {
+            handleBoardError(err, opts);
+          }
           handleCommandError(err);
         }
       }),

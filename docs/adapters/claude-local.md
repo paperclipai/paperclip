@@ -5,6 +5,18 @@ summary: Claude Code local adapter setup and configuration
 
 The `claude_local` adapter runs Anthropic's Claude Code CLI locally. It supports session persistence, skills injection, and structured output parsing.
 
+## Quota waits
+
+Claude ACP runs that end with a typed provider-quota error retain the quota
+classification and any parsed reset time. Recovery waits until that time, or
+uses its existing one-hour quota backoff when no reset time is available.
+This includes the Claude bridge's typed “The Claude account has no available
+quota.” fallback, which carries no reset timestamp.
+The adapter inspects the terminal provider message in memory; the run result
+and run log retain only the generic failure message, recovery labels, and reset
+timestamp. Context, turn, rate, and configured budget limits are not treated as
+subscription quota exhaustion merely because ACP labels them `limit`.
+
 ## Prerequisites
 
 - Claude Code CLI installed (`claude` command available)
@@ -17,7 +29,7 @@ The `claude_local` adapter runs Anthropic's Claude Code CLI locally. It supports
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `cwd` | string | Yes | Working directory for the agent process (absolute path; created automatically if missing when permissions allow) |
-| `model` | string | No | Claude model to use (e.g. `claude-opus-4-6` or `claude-opus-4-6[1m]`) |
+| `model` | string | No | Claude model to use (default: `claude-opus-5-5`) |
 | `promptTemplate` | string | No | Prompt used for all runs |
 | `env` | object | No | Environment variables (supports secret refs) |
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
@@ -25,16 +37,45 @@ The `claude_local` adapter runs Anthropic's Claude Code CLI locally. It supports
 | `maxTurnsPerRun` | number | No | Max agentic turns per heartbeat (defaults to `300`) |
 | `dangerouslySkipPermissions` | boolean | No | Skip permission prompts (default: `true`); required for headless runs where interactive approval is impossible |
 
-### Extended context models
+On the CLI engine, version and `--effort` capability probes have a bounded
+20-second budget when `timeoutSec` is zero or unset. A positive run timeout below
+20 seconds also limits these probes, with a minimum probe budget of one second.
 
-Paperclip lists Claude Code's supported `[1m]` model variants in the model
-picker. Select one of these variants when the execution target or LLM gateway
-requires an explicit 1 million token context window. Paperclip passes the model
-ID to Claude Code without changing the suffix.
+The local ACP engine normally uses the Claude Code bundled with the ACP bridge.
+If that version is too old for the selected model, the task shows the bundled
+version and the minimum it needs. Paperclip saves follow-up messages while the
+incompatible ACP configuration is blocked. To continue, select a compatible model,
+set `CLAUDE_CODE_EXECUTABLE` in the agent's `env` to the absolute path of a compatible
+Claude Code executable, or set `engine: cli` to use a compatible local CLI.
 
-Availability depends on the model, account plan, and provider. Claude Code or
-the configured gateway can reject the request when extended context is not
-available. Use the environment test after you select a `[1m]` model.
+## Default model
+
+An omitted, empty, or whitespace-only `model` uses Claude Opus 5.5
+(`claude-opus-5-5`) on both the CLI and ACP engines. This also applies to existing
+agents with an unset model, including agents created through the API and agents
+running in sandboxes. No database migration is needed. The editor shows the
+Paperclip default and leaves the setting unset until you select a model.
+
+An explicit `model` takes precedence over `ANTHROPIC_MODEL`. When only
+`ANTHROPIC_MODEL` is configured, the adapter keeps that override. Bedrock and
+Vertex configurations without an explicit model keep their provider-specific
+default because those providers use different model IDs. Host environment
+settings apply only to local targets when resolving the model.
+
+The default does not change explicitly configured agent models or the separate
+Paperclip Runner's qualified provider profiles.
+
+## Extended context
+
+Select `claude-opus-4-6[1m]` or `claude-sonnet-4-6[1m]` to request a
+[1M context window](https://code.claude.com/docs/en/model-config#extended-context)
+in Claude Code. Opus 4.7 and later, Sonnet 5 and later, and Fable already
+default to 1M. Use their explicit `[1m]` options only if your gateway requires
+one. Haiku 5.5 uses its base ID for 1M.
+
+Paperclip passes the selected ID to Claude Code unchanged. Run the environment
+test to check access for your plan and provider. Direct Anthropic Fast Response
+connections use the base IDs without the Claude Code suffix.
 
 ## Prompt Templates
 
@@ -75,7 +116,7 @@ What the adapter does automatically:
 On-call checklist if you see this in production:
 
 - Confirm `errorCode` is `claude_poisoned_previous_message_id` in the run row — that means the guards fired correctly and the issue auto-recovers on the next heartbeat.
-- If the same issue still loops after one heartbeat, check that `agentTaskSessions` for that `(agentId, taskKey)` was cleared. If not, the adapter return value was lost (e.g. a malformed run finalization) — escalate; do **not** manually edit the row, file a child issue with the run id.
+- If the same issue still loops after one heartbeat, check that `agentTaskSessions` for that `(agentId, taskKey)` was cleared. If not, the adapter return value was lost (e.g. a malformed run finalization) — escalate; do **not** manually edit the row, include the run id in the escalation.
 - For remote execution targets (sandbox/SSH), the poisoned JSONL is on the remote and the adapter only logs the cleanup intent. The fresh-session retry still succeeds because it uses a new session id, and the server-side `clearSession: true` is authoritative regardless of remote disk state.
 
 ## Skills Injection
@@ -110,10 +151,27 @@ This differs from [`codex_local`](/adapters/codex-local), where a
 Paperclip-managed sandbox run uploads a host-owned `CODEX_HOME/auth.json` and
 therefore shadows any Codex login already present inside the sandbox image.
 
+## Sandbox memory limits
+
+A sandbox has a fixed memory limit. When a tool command (for example a type
+check or a dependency install) uses most of that memory, the kernel kills one
+process. Without help it can kill the Claude Code process, and the run fails
+with "The connection to Claude was lost."
+
+For managed sandbox runs, the same materialization step installs a
+`tool-shell-prefix.sh` script in the run's Claude runtime directory and sets
+`CLAUDE_CODE_SHELL_PREFIX` to it. Claude Code runs each Bash tool command and
+hook through that script. The script raises the command's `oom_score_adj` to
+1000 and then runs the command in the shell that Claude Code selects. The
+kernel then kills the tool command first, and Claude sees a failed command
+(exit 137) that it can recover from. Paperclip sets the variable only after the
+sandbox confirms the install. An operator `CLAUDE_CODE_SHELL_PREFIX` in the
+adapter env is kept, and no script is installed.
+
 For manual local CLI usage outside heartbeat runs (for example running as `claudecoder` directly), use:
 
 ```sh
-pnpm paperclipai agent local-cli claudecoder --company-id <company-id>
+npx paperclipai agent local-cli claudecoder --company-id <company-id>
 ```
 
 This installs Paperclip skills in `~/.claude/skills`, creates an agent API key, and prints shell exports to run as that agent.

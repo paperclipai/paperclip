@@ -1,0 +1,21 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 5345d5ae..93e877fd 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -203,13 +203,13 @@ importers:
+       smol-toml:
+         specifier: ^1.9.1
+         version: 1.9.1
++      tsx:
++        specifier: ^4.23.15
++        version: 4.23.15
+     devDependencies:
+       '@types/node':
+         specifier: ^24.0.0
+         version: 24.13.3
+-      tsx:
+-        specifier: ^4.23.15
+-        version: 4.23.15
+       typescript:
+         specifier: ^7.0.2
+         version: 7.0.2

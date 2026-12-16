@@ -1,5 +1,6 @@
 import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
 import { asString, asNumber, parseObject } from "../utils.js";
+import { guardedHttpAdapterFetch } from "./remote-fetch.js";
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const { config, runId, agent, context } = ctx;
@@ -8,19 +9,37 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const method = asString(config.method, "POST");
   const timeoutMs = asNumber(config.timeoutMs, 0);
-  const headers = parseObject(config.headers) as Record<string, string>;
+  // Drop any caller-supplied run-id header (header names are case-insensitive)
+  // so the server-injected value below is the only one sent.
+  const headers = Object.fromEntries(
+    Object.entries(parseObject(config.headers) as Record<string, string>).filter(
+      ([name]) => name.toLowerCase() !== "x-paperclip-run-id",
+    ),
+  );
   const payloadTemplate = parseObject(config.payloadTemplate);
-  const body = { ...payloadTemplate, agentId: agent.id, runId, context };
+  const body = {
+    ...payloadTemplate,
+    agentId: agent.id,
+    runId,
+    context,
+    connectionInstructions: context.connectionInstructions ?? null,
+    ...(ctx.runtimeTools ? { paperclipRuntimeTools: ctx.runtimeTools } : {}),
+  };
 
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
   try {
-    const res = await fetch(url, {
+    // HTTP adapters have no child-process spawn event. Signal immediately
+    // before starting the remote request so dispatch gates can release without
+    // waiting for the endpoint to respond.
+    ctx.onDispatch?.();
+    const res = await guardedHttpAdapterFetch(url, {
       method,
       headers: {
         "content-type": "application/json",
         ...headers,
+        "x-paperclip-run-id": runId,
       },
       body: JSON.stringify(body),
       ...(timer ? { signal: controller.signal } : {}),

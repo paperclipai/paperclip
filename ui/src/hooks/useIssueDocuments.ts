@@ -10,10 +10,14 @@ import { queryKeys } from "@/lib/queryKeys";
  * consume one cached fetch. Keyed under queryKeys.issues.documents so
  * document-scope invalidations refresh it alongside the single-doc queries.
  */
-export function useIssueDocuments(issueId: string | null | undefined) {
+export function useIssueDocuments(
+  issueId: string | null | undefined,
+  options?: { enabled?: boolean },
+) {
+  const enabled = (options?.enabled ?? true) && Boolean(issueId) && !issueId?.startsWith("chat:");
   return useQuery<IssueDocument[]>({
     queryKey: [...queryKeys.issues.documents(issueId ?? ""), "list"],
-    enabled: Boolean(issueId),
+    enabled,
     queryFn: () => issuesApi.listDocuments(issueId!),
   });
 }

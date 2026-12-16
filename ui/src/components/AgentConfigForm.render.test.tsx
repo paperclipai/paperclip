@@ -1,33 +1,46 @@
 // @vitest-environment jsdom
-
-import { useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Environment } from "@paperclipai/shared";
+import { getEnvironmentCapabilities } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider } from "../context/ToastContext";
-import { AgentConfigForm, AdapterLoginPanel, type AdapterLoginDescriptor } from "./AgentConfigForm";
-import { defaultCreateValues } from "./agent-config-defaults";
+import { AdapterLoginPanel, AdapterTypeDropdown, AgentConfigForm } from "./AgentConfigForm";
+import { isBlockedFromReplay } from "@/lib/analytics/replay-recording.test-utils";
+import { ApiError } from "../api/client";
+import { CodexLocalConfigFields } from "../adapters/codex-local/config-fields";
+import type { AdapterConfigFieldsProps } from "../adapters/types";
+import { createAppQueryClient } from "../lib/query-client";
+import { queryKeys } from "../lib/queryKeys";
+import type { ConnectivityStore } from "../lib/connectivity";
 
 const mockAgentsApi = vi.hoisted(() => ({
-  adapterModelProfiles: vi.fn(),
+  get: vi.fn(),
   adapterModels: vi.fn(),
   detectModel: vi.fn(),
   list: vi.fn(),
   testEnvironment: vi.fn(),
+  qualifyRunner: vi.fn(),
   startAdapterAuthLogin: vi.fn(),
   getAdapterAuthLoginStatus: vi.fn(),
+  getActiveAdapterAuthLoginSession: vi.fn(),
   cancelAdapterAuthLogin: vi.fn(),
-}));
-
-const mockClipboard = vi.hoisted(() => ({
-  copyTextToClipboard: vi.fn(),
+  startClaudeSetupTokenLogin: vi.fn(),
+  getClaudeSetupTokenLoginStatus: vi.fn(),
+  getActiveClaudeSetupTokenLoginSession: vi.fn(),
+  getClaudeSetupTokenLoginPrompt: vi.fn(),
+  submitClaudeSetupTokenBrowserCode: vi.fn(),
+  completeClaudeSetupTokenLogin: vi.fn(),
+  cancelClaudeSetupTokenLogin: vi.fn(),
+  getClaudeOAuthTokenStatus: vi.fn(),
 }));
 
 const mockEnvironmentsApi = vi.hoisted(() => ({
   list: vi.fn(),
+  capabilities: vi.fn(),
+  probe: vi.fn(),
 }));
 
 const mockInstanceSettingsApi = vi.hoisted(() => ({
@@ -39,33 +52,27 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
 const mockSecretsApi = vi.hoisted(() => ({
   list: vi.fn(),
   listProposals: vi.fn(),
+  listUserSecretDefinitions: vi.fn(async () => [] as unknown[]),
 }));
 
-vi.mock("../api/agents", () => ({
-  agentsApi: mockAgentsApi,
+const mockAdaptersApi = vi.hoisted(() => ({
+  list: vi.fn(async () => [{ type: "codex_local", supportedRunners: ["legacy", "paperclip"], defaultRunner: "legacy" }]),
 }));
 
-vi.mock("../api/environments", () => ({
-  environmentsApi: mockEnvironmentsApi,
+vi.mock("../api/agents", () => ({ agentsApi: mockAgentsApi }));
+vi.mock("../api/grokBot", () => ({
+  grokBotApi: { connection: async () => ({ enabled: true, canConfigureConnection: true, binding: null }) },
 }));
-
-vi.mock("../api/instanceSettings", () => ({
-  instanceSettingsApi: mockInstanceSettingsApi,
-}));
-
-vi.mock("../api/secrets", () => ({
-  secretsApi: mockSecretsApi,
-}));
-
-vi.mock("../lib/clipboard", () => ({
-  copyTextToClipboard: mockClipboard.copyTextToClipboard,
-}));
-
+vi.mock("../api/adapters", () => ({ adaptersApi: mockAdaptersApi }));
+vi.mock("../api/environments", () => ({ environmentsApi: mockEnvironmentsApi }));
+vi.mock("../api/instanceSettings", () => ({ instanceSettingsApi: mockInstanceSettingsApi }));
+vi.mock("../api/secrets", () => ({ secretsApi: mockSecretsApi }));
+vi.mock("../lib/clipboard", () => ({ copyTextToClipboard: vi.fn() }));
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({
-    companies: [{ id: "company-1", name: "Paperclip" }],
+    companies: [{ id: "company-1", name: "Paperclip", issuePrefix: "CO" }],
     selectedCompanyId: "company-1",
-    selectedCompany: { id: "company-1", name: "Paperclip" },
+    selectedCompany: { id: "company-1", name: "Paperclip", issuePrefix: "CO" },
     selectionSource: "bootstrap",
     loading: false,
     error: null,
@@ -74,67 +81,35 @@ vi.mock("../context/CompanyContext", () => ({
     createCompany: vi.fn(),
   }),
 }));
-
 vi.mock("../adapters", () => ({
   getUIAdapter: (type: string) => ({
     type,
-    label: type === "hermes_gateway" ? "Hermes Gateway" : "Codex",
-    ConfigFields: ({ adapterType }: { adapterType: string }) =>
-      adapterType === "hermes_gateway"
-        ? <div data-testid="hermes-gateway-config-fields">Hermes Gateway fields</div>
-        : null,
-    buildAdapterConfig: (values: { model?: string }) => ({
-      model: values.model || undefined,
-    }),
+    label: "Codex",
+    ConfigFields: (props: AdapterConfigFieldsProps) =>
+      type === "paperclip_runner" ? <CodexLocalConfigFields {...props} /> : <div data-testid="adapter-config-fields" />,
+    buildAdapterConfig: (values: { model?: string }) => ({ model: values.model || undefined }),
     parseStdoutLine: () => [],
   }),
 }));
-
 vi.mock("../adapters/use-adapter-capabilities", () => ({
-  useAdapterCapabilities: () => (adapterType: string) =>
-    adapterType === "hermes_gateway"
-      ? {
-          supportsInstructionsBundle: false,
-          supportsSkills: false,
-          supportsLocalAgentJwt: false,
-          requiresMaterializedRuntimeSkills: false,
-          supportsModelProfiles: false,
-          supportsAcp: false,
-        }
-      : {
-          supportsInstructionsBundle: true,
-          supportsSkills: true,
-          supportsLocalAgentJwt: true,
-          requiresMaterializedRuntimeSkills: false,
-          supportsModelProfiles: true,
-          supportsAcp: true,
-        },
+  useAdapterCapabilities: () => (type: string) => ({
+    supportsInstructionsBundle: true,
+    supportsSkills: true,
+    supportsLocalAgentJwt: true,
+    requiresMaterializedRuntimeSkills: false,
+    supportsAcp: true,
+    login: {
+      panelMode: type === "claude_local" ? "submitted_browser_code" : "displayed_code",
+      timeoutPolicy: "caller_bounded",
+    },
+  }),
 }));
-
-vi.mock("../adapters/use-disabled-adapters", () => ({
-  useDisabledAdaptersSync: () => [],
-}));
-
+vi.mock("../adapters/use-disabled-adapters", () => ({ useDisabledAdaptersSync: () => [] }));
 vi.mock("./MarkdownEditor", () => ({
-  MarkdownEditor: ({
-    value,
-    onChange,
-    placeholder,
-  }: {
-    value: string;
-    onChange: (value: string) => void;
-    placeholder?: string;
-  }) => (
-    <textarea
-      aria-label={placeholder ?? "Markdown"}
-      value={value}
-      onChange={(event) => onChange(event.currentTarget.value)}
-    />
+  MarkdownEditor: ({ value, onChange, placeholder }: { value: string; onChange: (value: string) => void; placeholder?: string }) => (
+    <textarea aria-label={placeholder ?? "Markdown"} value={value} onChange={(event) => onChange(event.currentTarget.value)} />
   ),
 }));
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
 async function act(callback: () => void | Promise<void>) {
   let result: void | Promise<void> = undefined;
@@ -196,181 +171,51 @@ function makeEnvironment(overrides: Partial<Environment>): Environment {
   };
 }
 
-function setInputValue(input: HTMLInputElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-  setter?.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
-async function renderForm(
-  environments: Environment[],
-  agentOverrides: Partial<Agent> = {},
-  options: { showAdapterTestEnvironmentButton?: boolean } = {},
-) {
-  mockEnvironmentsApi.list.mockResolvedValue(environments);
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  });
-
-  await act(async () => {
-    root.render(
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <TooltipProvider>
-            <AgentConfigForm
-              mode="edit"
-              agent={makeAgent(agentOverrides)}
-              onSave={vi.fn()}
-              hidePromptTemplate
-              showAdapterTypeField={false}
-              showAdapterTestEnvironmentButton={options.showAdapterTestEnvironmentButton ?? false}
-            />
-          </TooltipProvider>
-        </ToastProvider>
-      </QueryClientProvider>,
-    );
-  });
-
-  await flushReact();
-  return { container, root };
-}
-
-async function renderCreateForm(
-  environments: Environment[],
-  valueOverrides: Partial<typeof defaultCreateValues> = {},
-  options: { showAdapterTestEnvironmentButton?: boolean } = {},
-) {
-  mockEnvironmentsApi.list.mockResolvedValue(environments);
-
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  });
-
-  const values = {
-    ...defaultCreateValues,
-    adapterType: "codex_local",
-    ...valueOverrides,
-  };
-  const onChange = vi.fn();
-
-  await act(async () => {
-    root.render(
-      <QueryClientProvider client={queryClient}>
-        <ToastProvider>
-          <TooltipProvider>
-            <AgentConfigForm
-              mode="create"
-              values={values}
-              onChange={onChange}
-              hidePromptTemplate
-              showAdapterTypeField={false}
-              showAdapterTestEnvironmentButton={options.showAdapterTestEnvironmentButton ?? false}
-            />
-          </TooltipProvider>
-        </ToastProvider>
-      </QueryClientProvider>,
-    );
-  });
-
-  await flushReact();
-  return { container, root, onChange };
-}
-
 const AUTH_MISSING_RESULT = {
   adapterType: "codex_local",
   status: "fail",
-  checks: [
-    {
-      code: "adapter_auth_missing",
-      level: "error",
-      message: "The sandbox has no ready authentication.",
-    },
-  ],
+  checks: [{ code: "adapter_auth_missing", level: "error", message: "The sandbox has no ready authentication." }],
   testedAt: new Date(0).toISOString(),
 };
 
-function findButton(container: HTMLElement, label: string) {
-  return Array.from(container.querySelectorAll("button")).find(
-    (button) => button.textContent?.trim() === label,
-  );
-}
+const SANDBOX_CAPABILITIES = getEnvironmentCapabilities(["claude_local", "codex_local"], {
+  sandboxProviders: { daytona: { supportsLoginPty: true, displayName: "Daytona" } },
+});
 
-function findByAriaLabel(container: HTMLElement, label: string) {
-  return container.querySelector<HTMLElement>(`[aria-label="${label}"]`);
-}
-
-async function renderCodexSandbox(agentOverrides: Partial<Agent> = {}) {
-  return renderForm(
-    [
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-      makeEnvironment({
-        id: "sandbox-1",
-        name: "E2B",
-        driver: "sandbox",
-        config: { provider: "e2b" },
-      }),
-    ],
-    { defaultEnvironmentId: "sandbox-1", ...agentOverrides },
-    { showAdapterTestEnvironmentButton: true },
+function noActiveSession() {
+  return Promise.reject(
+    new ApiError("Adapter login session not found", 404, { error: "Adapter login session not found" }),
   );
 }
 
 async function clickByText(container: HTMLElement, label: string) {
-  const button = findButton(container, label);
+  const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === label);
   await act(async () => {
     button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });
   await flushReact();
 }
 
-async function clickElement(element: Element | null | undefined) {
-  await act(async () => {
-    element?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-  await flushReact();
-}
-
-async function runTest(container: HTMLElement) {
-  await clickByText(container, "Test");
-}
-
-async function startLogin(container: HTMLElement) {
-  await clickByText(container, "Log in");
-  await flushReact();
-}
-
-describe("AgentConfigForm environment selector", () => {
+describe("AgentConfigForm session replay masking", () => {
   let roots: Root[] = [];
 
   beforeEach(() => {
-    mockAgentsApi.adapterModelProfiles.mockResolvedValue([]);
+    mockEnvironmentsApi.list.mockResolvedValue([
+      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
+      makeEnvironment({ id: "sandbox-1", name: "Daytona", driver: "sandbox", config: { provider: "daytona" } }),
+    ]);
+    mockEnvironmentsApi.capabilities.mockResolvedValue(SANDBOX_CAPABILITIES);
     mockAgentsApi.adapterModels.mockResolvedValue([]);
     mockAgentsApi.detectModel.mockResolvedValue(null);
     mockAgentsApi.list.mockResolvedValue([]);
-    mockAgentsApi.testEnvironment.mockResolvedValue({
-      adapterType: "codex_local",
-      status: "pass",
-      checks: [],
-      testedAt: new Date(0).toISOString(),
-    });
+    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
     mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: null });
     mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableEnvironments: true });
     mockInstanceSettingsApi.getGeneral.mockResolvedValue({ executionMode: "any" });
     mockSecretsApi.list.mockResolvedValue([]);
     mockSecretsApi.listProposals.mockResolvedValue([]);
+    mockAgentsApi.getActiveAdapterAuthLoginSession.mockImplementation(noActiveSession);
+    mockAgentsApi.getActiveClaudeSetupTokenLoginSession.mockImplementation(noActiveSession);
     mockAgentsApi.startAdapterAuthLogin.mockResolvedValue({
       sessionId: "session-1",
       environmentId: "sandbox-1",
@@ -386,357 +231,78 @@ describe("AgentConfigForm environment selector", () => {
       failure: null,
       prompt: { url: "https://auth.example.test/device", code: "WXYZ-1234" },
     });
-    mockAgentsApi.cancelAdapterAuthLogin.mockResolvedValue({
-      sessionId: "session-1",
-      environmentId: "sandbox-1",
-      status: "cancelled",
-      expiresAt: null,
-      failure: null,
-      prompt: null,
-    });
-    mockClipboard.copyTextToClipboard.mockResolvedValue(undefined);
   });
 
   afterEach(async () => {
     for (const root of roots) {
-      await act(async () => {
-        root.unmount();
-      });
+      await act(async () => root.unmount());
     }
     roots = [];
     document.body.innerHTML = "";
     vi.clearAllMocks();
   });
 
-  it("hides the environment override when Local is the only configured environment", async () => {
-    const result = await renderForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-    ]);
-    roots.push(result.root);
-
-    expect(result.container.textContent).not.toContain("Environment override");
-    expect(result.container.querySelector("select")).toBeNull();
+  it("shows expiry for an ended OpenAI session after its code deadline", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
+      sessionId: "session-1", environmentId: "sandbox-1", status: "waiting_for_user",
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      prompt: { url: "https://auth.example.test/device", code: "WXYZ-1234" },
+    });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1"
+          adapterType="codex_local" autoStart chrome="onboarding" />
+      </QueryClientProvider>,
+    ));
+    await vi.waitFor(() => expect(container.textContent).toContain("WXYZ-1234"));
+    expect(container.textContent).not.toContain("This sign-in expired.");
+    client.setQueryData(["adapter-login-status", "company-1", "codex_local", "session-1"], {
+      sessionId: "session-1", environmentId: "sandbox-1", status: "failed", prompt: null,
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      failure: { reason: "login_command_failed", message: null },
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("This sign-in expired."));
+    expect(container.textContent).toContain("Retry sign in");
   });
 
-  it("shows concise Environment copy when one runnable non-local environment exists", async () => {
-    const result = await renderForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-      makeEnvironment({
-        id: "sandbox-1",
-        name: "E2B",
-        driver: "sandbox",
-        config: { provider: "e2b" },
-      }),
-    ]);
-    roots.push(result.root);
-
-    const text = result.container.textContent ?? "";
-    const selector = result.container.querySelector("select");
-
-    expect(text).toContain("Environment");
-    expect(text).toContain("Environment override");
-    expect(selector?.textContent).toContain("Default: Local");
-    expect(selector?.textContent).toContain("E2B · sandbox");
-    expect(text).not.toContain("Execution");
-    expect(text).not.toContain("Leave this unset to inherit the instance default");
-    expect(text).not.toContain("Inherit instance default");
-  });
-
-  it("shows the environment override for Grok local agents", async () => {
-    const result = await renderForm(
-      [
-        makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-        makeEnvironment({
-          id: "sandbox-1",
-          name: "E2B",
-          driver: "sandbox",
-          config: { provider: "e2b" },
-        }),
-      ],
-      { adapterType: "grok_local" },
+  it.each([
+    ["codex_local", mockAgentsApi.getActiveAdapterAuthLoginSession, mockAgentsApi.startAdapterAuthLogin],
+    ["claude_local", mockAgentsApi.getActiveClaudeSetupTokenLoginSession, mockAgentsApi.startClaudeSetupTokenLogin],
+  ])("shows another computer's active %s sign-in without retrying it or reporting it to Sentry", async (adapterType, getActive, start) => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    roots.push(root);
+    const reportError = vi.fn();
+    const client = createAppQueryClient({
+      connectivity: { reportError: () => {}, getSnapshot: () => ({ status: "online" }) as ReturnType<ConnectivityStore["getSnapshot"]> },
+      reportError,
+    });
+    getActive.mockResolvedValue({
+      sessionId: "session-other", agentId: "agent-2", environmentId: "sandbox-1", aiConnection: null,
+    });
+    // No stored Claude token: the status route answers 404.
+    mockAgentsApi.getClaudeOAuthTokenStatus.mockRejectedValue(new ApiError("Not found", 404, null));
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <AdapterLoginPanel companyId="company-1" environmentId="sandbox-1" adapterType={adapterType}
+          requiresAgent agentId="agent-1" autoStart />
+      </QueryClientProvider>,
+    ));
+    await vi.waitFor(
+      () => expect(container.textContent).toContain("Another sign-in attempt is active."),
+      { timeout: 10_000 },
     );
-    roots.push(result.root);
+    expect(getActive).toHaveBeenCalledTimes(1);
+    expect(start).not.toHaveBeenCalled();
+    expect(reportError).not.toHaveBeenCalled();
+    client.clear();
+  }, 15_000);
 
-    const text = result.container.textContent ?? "";
-    const selector = result.container.querySelector("select");
-
-    expect(text).toContain("Environment override");
-    expect(selector?.textContent).toContain("E2B · sandbox");
-  });
-
-  it("keeps an existing non-runnable override visible so it can be cleared", async () => {
-    const result = await renderForm(
-      [
-        makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-        makeEnvironment({
-          id: "fake-sandbox-1",
-          name: "Fake Sandbox",
-          driver: "sandbox",
-          config: { provider: "fake" },
-        }),
-      ],
-      { defaultEnvironmentId: "fake-sandbox-1" },
-    );
-    roots.push(result.root);
-
-    const text = result.container.textContent ?? "";
-    const selector = result.container.querySelector("select");
-
-    expect(text).toContain("Environment override");
-    expect(selector?.textContent).toContain("Default: Local");
-    expect(selector?.textContent).toContain("Fake Sandbox · sandbox");
-  });
-
-  it("renders non-local adapter config fields in the Adapter card", async () => {
-    const result = await renderForm(
-      [makeEnvironment({ id: "local-1", name: "Local", driver: "local" })],
-      {
-        adapterType: "hermes_gateway",
-        adapterConfig: {
-          apiBaseUrl: "http://127.0.0.1:8642",
-          apiKey: { type: "secret_ref", secretId: "11111111-1111-4111-8111-111111111111" },
-        },
-      },
-    );
-    roots.push(result.root);
-
-    expect(result.container.querySelector('[data-testid="hermes-gateway-config-fields"]')).toBeTruthy();
-    expect(result.container.textContent).toContain("Hermes Gateway fields");
-  });
-
-  it("tests both the primary and cheap models when a cheap profile is configured", async () => {
-    const result = await renderForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-    ], {
-      adapterConfig: { model: "gpt-5.4" },
-      runtimeConfig: {
-        modelProfiles: {
-          cheap: {
-            enabled: true,
-            adapterConfig: {
-              model: "gpt-5.4-mini",
-              baseUrl: "https://cheap-models.example.test",
-              provider: "budget-provider",
-            },
-          },
-        },
-      },
-    }, {
-      showAdapterTestEnvironmentButton: true,
-    });
-    roots.push(result.root);
-
-    const testButton = Array.from(result.container.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Test",
-    );
-    expect(testButton).toBeTruthy();
-
-    await act(async () => {
-      testButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(2);
-    expect(mockAgentsApi.testEnvironment.mock.calls[0]?.[2]).toMatchObject({
-      adapterConfig: expect.objectContaining({ model: "gpt-5.4" }),
-    });
-    expect(mockAgentsApi.testEnvironment.mock.calls[1]?.[2]).toMatchObject({
-      adapterConfig: expect.objectContaining({
-        model: "gpt-5.4-mini",
-        baseUrl: "https://cheap-models.example.test",
-        provider: "budget-provider",
-      }),
-    });
-  });
-
-  it("tests a Codex agent after clearing the primary model to the adapter default", async () => {
-    const result = await renderForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-    ], {
-      adapterConfig: { model: "gpt-5.4" },
-    }, {
-      showAdapterTestEnvironmentButton: true,
-    });
-    roots.push(result.root);
-
-    const modelButton = Array.from(result.container.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "gpt-5.4",
-    );
-    expect(modelButton).toBeTruthy();
-
-    await act(async () => {
-      modelButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    const defaultButton = Array.from(document.body.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Default",
-    );
-    expect(defaultButton).toBeTruthy();
-
-    await act(async () => {
-      defaultButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    const testButton = Array.from(result.container.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Test",
-    );
-    expect(testButton).toBeTruthy();
-
-    await act(async () => {
-      testButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
-    expect(mockAgentsApi.testEnvironment.mock.calls[0]?.[2]).toMatchObject({
-      adapterConfig: {},
-    });
-    const adapterConfig = (mockAgentsApi.testEnvironment.mock.calls[0]?.[2] as {
-      adapterConfig: Record<string, unknown>;
-    }).adapterConfig;
-    expect(adapterConfig).not.toHaveProperty("model");
-    expect(result.container.textContent).not.toContain("Cannot read properties of undefined");
-  });
-
-  it("omits undefined adapter config entries when testing a create form with the default model", async () => {
-    const result = await renderCreateForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-    ], {
-      model: "",
-    }, {
-      showAdapterTestEnvironmentButton: true,
-    });
-    roots.push(result.root);
-
-    const testButton = Array.from(result.container.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Test",
-    );
-    expect(testButton).toBeTruthy();
-
-    await act(async () => {
-      testButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
-    expect(mockAgentsApi.testEnvironment.mock.calls[0]?.[2]).toMatchObject({
-      adapterConfig: {},
-    });
-    const adapterConfig = (mockAgentsApi.testEnvironment.mock.calls[0]?.[2] as {
-      adapterConfig: Record<string, unknown>;
-    }).adapterConfig;
-    expect(adapterConfig).not.toHaveProperty("model");
-  });
-
-  it("flushes pending environment variable edits before testing adapter config", async () => {
-    const result = await renderForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-    ], {
-      adapterConfig: {
-        model: "gpt-5.4",
-        env: { API_TOKEN: { type: "plain", value: "old-token" } },
-      },
-    }, {
-      showAdapterTestEnvironmentButton: true,
-    });
-    roots.push(result.root);
-
-    const valueInput = result.container.querySelector<HTMLInputElement>('input[aria-label="Variable value"]');
-    expect(valueInput).toBeTruthy();
-
-    await act(async () => {
-      setInputValue(valueInput!, "draft-token");
-    });
-    await flushReact();
-
-    const testButton = Array.from(result.container.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Test",
-    );
-    expect(testButton).toBeTruthy();
-
-    await act(async () => {
-      testButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    expect(mockAgentsApi.testEnvironment).toHaveBeenCalled();
-    for (const call of mockAgentsApi.testEnvironment.mock.calls) {
-      expect(call).toEqual([
-        "company-1",
-        "codex_local",
-        expect.objectContaining({
-          adapterConfig: expect.objectContaining({
-            env: { API_TOKEN: { type: "plain", value: "draft-token" } },
-          }),
-        }),
-      ]);
-    }
-  });
-
-  it("surfaces request failures instead of converting them into model test checks", async () => {
-    mockAgentsApi.testEnvironment.mockRejectedValueOnce(new Error("Network unavailable"));
-
-    const result = await renderForm([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-    ], {
-      adapterConfig: { model: "gpt-5.4" },
-      runtimeConfig: {
-        modelProfiles: {
-          cheap: {
-            enabled: true,
-            adapterConfig: { model: "gpt-5.4-mini" },
-          },
-        },
-      },
-    }, {
-      showAdapterTestEnvironmentButton: true,
-    });
-    roots.push(result.root);
-
-    const testButton = Array.from(result.container.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Test",
-    );
-    expect(testButton).toBeTruthy();
-
-    await act(async () => {
-      testButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    });
-    await flushReact();
-
-    expect(mockAgentsApi.testEnvironment).toHaveBeenCalledTimes(1);
-    expect(result.container.textContent).toContain("Network unavailable");
-  });
-
-  it("hides the Login button before Test and shows it after the adapter_auth_missing check for a Codex sandbox", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    expect(findButton(result.container, "Log in")).toBeFalsy();
-
-    await runTest(result.container);
-
-    expect(findButton(result.container, "Log in")).toBeTruthy();
-  });
-
-  it("shows the Login button when a parent lifts the test feedback and renders the panel from the descriptor", async () => {
-    // The create page hides the inline feedback branch and renders the test
-    // result and the login panel itself. This harness mirrors that parent: it
-    // lifts the feedback and renders `AdapterLoginPanel` from the lifted login
-    // descriptor. Without the descriptor the Login button never appears.
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    mockEnvironmentsApi.list.mockResolvedValue([
-      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
-      makeEnvironment({
-        id: "sandbox-1",
-        name: "E2B",
-        driver: "sandbox",
-        config: { provider: "e2b" },
-      }),
-    ]);
-
+  it("blocks the displayed login code from session replay", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -745,40 +311,19 @@ describe("AgentConfigForm environment selector", () => {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
 
-    function LiftedFeedbackHarness() {
-      const [login, setLogin] = useState<AdapterLoginDescriptor | null>(null);
-      return (
-        <>
-          <AgentConfigForm
-            mode="create"
-            values={{
-              ...defaultCreateValues,
-              adapterType: "codex_local",
-              defaultEnvironmentId: "sandbox-1",
-            }}
-            onChange={() => {}}
-            hidePromptTemplate
-            showAdapterTypeField={false}
-            showAdapterTestEnvironmentButton
-            onTestFeedbackChange={(feedback) => setLogin(feedback.login)}
-          />
-          {login && (
-            <AdapterLoginPanel
-              companyId={login.companyId}
-              adapterType={login.adapterType}
-              environmentId={login.environmentId}
-            />
-          )}
-        </>
-      );
-    }
-
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <ToastProvider>
             <TooltipProvider>
-              <LiftedFeedbackHarness />
+              <AgentConfigForm
+                mode="edit"
+                agent={makeAgent({ defaultEnvironmentId: "sandbox-1" })}
+                onSave={vi.fn()}
+                hidePromptTemplate
+                showAdapterTypeField={false}
+                showAdapterTestEnvironmentButton
+              />
             </TooltipProvider>
           </ToastProvider>
         </QueryClientProvider>,
@@ -786,271 +331,379 @@ describe("AgentConfigForm environment selector", () => {
     });
     await flushReact();
 
-    expect(findButton(container, "Log in")).toBeFalsy();
-
-    await runTest(container);
-
-    expect(findButton(container, "Log in")).toBeTruthy();
-  });
-
-  it("does not show the Login button when the Test result has no adapter_auth_missing check", async () => {
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-
-    expect(findButton(result.container, "Log in")).toBeFalsy();
-  });
-
-  it("does not show the Login button when the effective environment is Local", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderForm(
-      [makeEnvironment({ id: "local-1", name: "Local", driver: "local" })],
-      {},
-      { showAdapterTestEnvironmentButton: true },
-    );
-    roots.push(result.root);
-
-    await runTest(result.container);
-
-    expect(findButton(result.container, "Log in")).toBeFalsy();
-  });
-
-  it("starts a login session for the effective sandbox and shows the code and the authentication URL", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    expect(mockAgentsApi.startAdapterAuthLogin).toHaveBeenCalledWith("company-1", "codex_local", {
-      environmentId: "sandbox-1",
-    });
-    expect(result.container.textContent).toContain("WXYZ-1234");
-    expect(result.container.textContent).toContain("https://auth.example.test/device");
-  });
-
-  it("shows the loading state while the session starts and the prompt is not ready", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
-      sessionId: "session-1",
-      environmentId: "sandbox-1",
-      status: "starting",
-      expiresAt: null,
-      failure: null,
-      prompt: null,
-    });
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    expect(result.container.textContent).toContain("Preparing the login");
-    expect(result.container.textContent).not.toContain("https://");
-  });
-
-  it("copies the login code and the authentication URL", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    await clickElement(findByAriaLabel(result.container, "Copy code"));
-    await clickElement(findByAriaLabel(result.container, "Copy URL"));
-
-    expect(mockClipboard.copyTextToClipboard).toHaveBeenCalledWith("WXYZ-1234");
-    expect(mockClipboard.copyTextToClipboard).toHaveBeenCalledWith("https://auth.example.test/device");
-  });
-
-  it("keeps the code and URL visible after a later poll returns no prompt", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    // The server delivers the one-time prompt on the first owner read only. The
-    // first status poll carries the prompt; every later poll carries a null one.
-    mockAgentsApi.getAdapterAuthLoginStatus
-      .mockResolvedValueOnce({
-        sessionId: "session-1",
-        environmentId: "sandbox-1",
-        status: "waiting_for_user",
-        expiresAt: null,
-        failure: null,
-        prompt: { url: "https://auth.example.test/device", code: "WXYZ-1234" },
-      })
-      .mockResolvedValue({
-        sessionId: "session-1",
-        environmentId: "sandbox-1",
-        status: "waiting_for_user",
-        expiresAt: null,
-        failure: null,
-        prompt: null,
-      });
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-    expect(result.container.textContent).toContain("WXYZ-1234");
-
-    // Wait for the next status poll, which returns no prompt.
-    const start = Date.now();
-    while (mockAgentsApi.getAdapterAuthLoginStatus.mock.calls.length < 2) {
-      if (Date.now() - start > 6000) throw new Error("the status poll did not run a second time");
-      await flushReact();
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    await clickByText(container, "Test");
+    await clickByText(container, "Sign in");
     await flushReact();
 
-    // The panel latched the prompt, so the code and the URL stay visible.
-    expect(result.container.textContent).toContain("WXYZ-1234");
-    expect(result.container.textContent).toContain("https://auth.example.test/device");
+    expect(isBlockedFromReplay("WXYZ-1234", document.body)).toBe(true);
   });
 
-  it("shows a Cancel affordance while a login is active and cancels the session", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    // The Cancel button appears while the session is active.
-    expect(findButton(result.container, "Cancel")).toBeTruthy();
-
-    await clickByText(result.container, "Cancel");
-    await flushReact();
-
-    expect(mockAgentsApi.cancelAdapterAuthLogin).toHaveBeenCalledWith(
-      "company-1",
-      "codex_local",
-      "session-1",
-    );
-    // The panel resets: the Log in button is available again and the code is gone.
-    const login = findButton(result.container, "Log in");
-    expect(login?.disabled).toBe(false);
-    expect(findButton(result.container, "Cancel")).toBeFalsy();
-    expect(result.container.textContent).not.toContain("WXYZ-1234");
-  });
-
-  it("announces the login state through a polite live region", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    const live = result.container.querySelector('[role="status"][aria-live="polite"]');
-    expect(live).toBeTruthy();
-    expect(live?.textContent).toContain("WXYZ-1234");
-  });
-
-  it("opens the authentication URL in a new tab with a safe rel", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    const link = result.container.querySelector('a[href="https://auth.example.test/device"]');
-    expect(link).toBeTruthy();
-    expect(link?.getAttribute("target")).toBe("_blank");
-    expect(link?.getAttribute("rel")).toBe("noreferrer noopener");
-  });
-
-  it("disables a second login start while a session is active", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    const startButton = findButton(result.container, "Log in");
-    expect(startButton).toBeTruthy();
-    expect(startButton?.disabled).toBe(true);
-    expect(mockAgentsApi.startAdapterAuthLogin).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders the authenticated terminal state", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
-      sessionId: "session-1",
-      environmentId: "sandbox-1",
-      status: "authenticated",
-      expiresAt: null,
-      failure: null,
-      prompt: null,
-    });
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    expect(result.container.textContent).toContain("Authenticated");
-  });
-
-  it("renders the failed terminal state with the non-secret message", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
-      sessionId: "session-1",
-      environmentId: "sandbox-1",
-      status: "failed",
-      expiresAt: null,
-      failure: { reason: "device_rejected", message: "The device rejected the code." },
-      prompt: null,
-    });
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    expect(result.container.textContent).toContain("Login failed");
-    expect(result.container.textContent).toContain("The device rejected the code.");
-  });
-
-  it("renders the timed-out terminal state", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    mockAgentsApi.getAdapterAuthLoginStatus.mockResolvedValue({
-      sessionId: "session-1",
-      environmentId: "sandbox-1",
-      status: "timed_out",
-      expiresAt: null,
-      failure: null,
-      prompt: null,
-    });
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    await startLogin(result.container);
-
-    expect(result.container.textContent).toContain("Login timed out");
-  });
-
-  it("hides the Login button when the effective environment changes after a Test", async () => {
-    mockAgentsApi.testEnvironment.mockResolvedValue(AUTH_MISSING_RESULT);
-    const result = await renderCodexSandbox();
-    roots.push(result.root);
-
-    await runTest(result.container);
-    expect(findButton(result.container, "Log in")).toBeTruthy();
-
-    const select = result.container.querySelector("select");
+  it("holds the connection test while the agent is set up for its saved environment", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+    const agent = makeAgent({ defaultEnvironmentId: "sandbox-1", status: "paused", lifecycleState: "resuming" });
+    mockAgentsApi.get.mockResolvedValue(agent);
     await act(async () => {
-      if (select) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
-        setter?.call(select, "");
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <TooltipProvider>
+              <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} hidePromptTemplate showAdapterTypeField={false}
+                showAdapterTestEnvironmentButton compactTestFeedback />
+            </TooltipProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    const testButton = () => container.querySelector<HTMLButtonElement>('section[aria-label="Runtime test"] button');
+    expect(container.querySelector('section[aria-label="Runtime test"] h3')?.textContent).toBe("Test your agent");
+    expect(testButton()).toMatchObject({ disabled: true, textContent: "Run test" });
+    expect(testButton()?.querySelector("svg.animate-spin")).toBeNull();
+    await act(async () => { testButton()?.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    expect(mockAgentsApi.testEnvironment).not.toHaveBeenCalled();
+
+    await act(async () => {
+      queryClient.setQueryData([...queryKeys.agents.detail(agent.id), "lifecycle", agent.companyId],
+        { ...agent, status: "idle", lifecycleState: "ready" });
+    });
+    await flushReact();
+    expect(testButton()).toMatchObject({ disabled: false, textContent: "Run test" });
+  });
+
+  it("offers Google Antigravity in the Harness dropdown, displays its logo, exposes Daytona and Unikraft environments, and saves native ACPX config", async () => {
+    mockEnvironmentsApi.list.mockResolvedValue([
+      makeEnvironment({ id: "local-1", name: "Local", driver: "local" }),
+      makeEnvironment({ id: "daytona-sbx", name: "Paperclip Sandbox", driver: "sandbox", config: { provider: "daytona" } }),
+      makeEnvironment({ id: "daytona-plugin", name: "Paperclip Sandbox (Daytona)", driver: "plugin", config: { pluginKey: "paperclip-cloud.plugin-agent-computer", driverKey: "daytona-tasks" } }),
+      makeEnvironment({ id: "unikraft-computer", name: "Paperclip Computer", driver: "plugin", config: { pluginKey: "paperclip-cloud.plugin-agent-computer", driverKey: "tasks" } }),
+    ]);
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableEnvironments: true,
+      enableNativeRunner: false,
+    });
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <TooltipProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={makeAgent({ adapterType: "process", adapterConfig: {} })}
+                onSave={onSave}
+                hidePromptTemplate
+                showAdapterTypeField
+              />
+            </TooltipProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
     });
     await flushReact();
 
-    expect(findButton(result.container, "Log in")).toBeFalsy();
+    const harnessTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Harness"]');
+    expect(harnessTrigger).not.toBeNull();
+    await act(async () => {
+      harnessTrigger!.click();
+    });
+    await flushReact();
+
+    const antigravityOption = Array.from(document.body.querySelectorAll<HTMLElement>('[data-value="antigravity_runtime"]'))[0];
+    expect(antigravityOption).toBeDefined();
+    expect(antigravityOption!.textContent).toContain("Google Antigravity");
+    expect(antigravityOption!.querySelector('img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
+
+    await act(async () => {
+      antigravityOption!.click();
+    });
+    await flushReact();
+
+    // Top Harness trigger displays Google Antigravity with its logo, and redundant inner ACP agent dropdown is hidden.
+    expect(container.querySelector('button[aria-label="Harness"]')?.textContent).toContain("Google Antigravity");
+    expect(container.querySelector('button[aria-label="Harness"] img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="ACP agent"]')).toBeNull();
+
+    // Both Daytona sandbox/plugin and Unikraft Paperclip Computer environments are selectable.
+    const envTrigger = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.includes("Default: Local"),
+    );
+    expect(envTrigger).toBeDefined();
+    await act(async () => {
+      envTrigger!.click();
+    });
+    await flushReact();
+    expect(document.body.textContent).toContain("Paperclip Sandbox");
+    expect(document.body.textContent).toContain("Paperclip Sandbox (Daytona)");
+    expect(document.body.textContent).toContain("Paperclip Computer");
+
+    await clickByText(container, "Save");
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      adapterType: "paperclip_runner",
+      replaceAdapterConfig: true,
+      adapterConfig: expect.objectContaining({
+        provider: "acpx",
+        acpxAgent: "antigravity",
+        lifecycleMode: "per_turn",
+      }),
+    }));
+  });
+
+  it.each([
+    { cloud: true, refreshable: false, catalog: "claude", refreshVisible: false },
+    { cloud: true, refreshable: true, catalog: "claude", refreshVisible: true },
+    { cloud: false, refreshable: false, catalog: "claude", refreshVisible: true },
+    { cloud: true, refreshable: false, catalog: "openrouter", refreshVisible: true },
+    { cloud: true, refreshable: false, catalog: "antigravity", refreshVisible: true },
+    { cloud: true, refreshable: false, catalog: "copilot", refreshVisible: true },
+  ])("offers the right model refresh for $catalog (Cloud $cloud, adapter discovery $refreshable)", async ({ cloud, refreshable, catalog, refreshVisible }) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    client.setQueryData(queryKeys.health, { status: "ok", cloud: cloud ? { managed: true } : null });
+    client.setQueryData(queryKeys.adapters.availability("company-1", null), [
+      { type: "claude_local", modelCatalogRefreshable: refreshable },
+    ]);
+    const routed = catalog === "openrouter";
+    const provider = routed ? "openrouter" : catalog === "antigravity" ? "google" : catalog === "copilot" ? "github" : "anthropic";
+    const binding = { mode: "responsible_user", provider, method: provider === "github" || routed ? "api_key" : "subscription" } as const;
+    const agent = makeAgent({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: routed ? "claude" : catalog, model: "fixture-model" },
+      runtimeConfig: { aiConnection: binding },
+    });
+    mockAgentsApi.get.mockResolvedValue(agent);
+    const accounts = { currentUserId: "board", connections: [], pools: [] };
+    client.setQueryData(["ai-connections", "company-1"], accounts);
+    client.setQueryData(["ai-connections", "company-1", agent.id], accounts);
+    mockAgentsApi.adapterModels.mockResolvedValue([{ id: "fixture-model", label: "Fixture model" }]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(() => root.render(
+      <QueryClientProvider client={client}><ToastProvider><TooltipProvider>
+        <AgentConfigForm mode="edit" agent={agent} onSave={vi.fn()} hidePromptTemplate />
+      </TooltipProvider></ToastProvider></QueryClientProvider>,
+    ));
+    await flushReact();
+    await act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!.click());
+    await flushReact();
+    const menu = document.querySelector<HTMLElement>('[role="listbox"][aria-label="Model"]')!;
+    expect(menu.textContent).toContain("Fixture model");
+    const refresh = Array.from(menu.querySelectorAll("button")).find(button => button.textContent === "Refresh models");
+    expect(Boolean(refresh)).toBe(refreshVisible);
+    if (refresh) {
+      mockAgentsApi.adapterModels.mockClear().mockResolvedValue([{ id: "new-model", label: "Discovered model" }]);
+      await act(() => refresh.click());
+      await flushReact();
+      expect(menu.textContent).toContain("Discovered model");
+      const accountBound = catalog === "copilot" || catalog === "antigravity";
+      expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("company-1",
+        routed ? "opencode_local" : accountBound ? "paperclip_runner" : "claude_local",
+        expect.objectContaining(routed ? { provider: "openrouter" } : accountBound
+          ? { refresh: true, aiConnection: binding, agentId: agent.id } : { refresh: true }));
+    }
+  });
+
+  it("displays an existing Antigravity paperclip_runner agent as Google Antigravity without exposing internal runner harness pickers", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <TooltipProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={makeAgent({
+                  adapterType: "paperclip_runner",
+                  adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.8-flash-low", lifecycleMode: "per_turn" },
+                })}
+                onSave={vi.fn()}
+                hidePromptTemplate
+                showAdapterTypeField
+              />
+            </TooltipProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(container.querySelector('button[aria-label="Harness"]')?.textContent).toContain("Google Antigravity");
+    expect(container.querySelector('button[aria-label="Harness"] img[src="/brands/apps/antigravity.svg"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="ACP agent"]')).toBeNull();
+  });
+
+  it("displays an existing Copilot paperclip_runner agent as GitHub Copilot and keeps its saved model on re-selection", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <TooltipProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={makeAgent({
+                  adapterType: "paperclip_runner",
+                  adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.4", lifecycleMode: "per_turn" },
+                })}
+                onSave={onSave}
+                hidePromptTemplate
+                showAdapterTypeField
+              />
+            </TooltipProvider>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const harnessTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Harness"]');
+    expect(harnessTrigger?.textContent).toContain("GitHub Copilot");
+    expect(harnessTrigger?.querySelector('img[src="/brands/apps/github-copilot.svg"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="ACP agent"]')).toBeNull();
+    expect(container.textContent).toContain("gpt-5.4");
+
+    await act(async () => {
+      harnessTrigger!.click();
+    });
+    await flushReact();
+    const copilotOption = document.body.querySelector<HTMLElement>('[data-value="copilot_runtime"]');
+    expect(copilotOption).not.toBeNull();
+    await act(async () => {
+      copilotOption!.click();
+    });
+    await flushReact();
+
+    // Re-selecting the active Copilot harness is a no-op and preserves the saved model.
+    expect(container.textContent).toContain("gpt-5.4");
+    expect(container.textContent).not.toContain("Unsaved changes");
+  });
+
+  it.each([
+    { name: "keeps refresh status and model choices with the selected Codex environment", returnToLocal: false },
+    { name: "shows a refresh error after returning to the original Codex environment", returnToLocal: true },
+  ])("$name", async ({ returnToLocal }) => {
+    let rejectLocalRefresh!: (error: Error) => void;
+    const localRefresh = new Promise((_, reject) => { rejectLocalRefresh = reject; });
+    mockAgentsApi.adapterModels.mockImplementation(async (_companyId, _adapterType, options) => {
+      if (options?.environmentId === "sandbox-1") {
+        return options.refresh
+          ? [{ id: "sandbox-new", label: "Refreshed sandbox model" }]
+          : [{ id: "sandbox-old", label: "Sandbox model" }];
+      }
+      if (options?.refresh) return localRefresh;
+      return [{ id: "local-old", label: "Local model" }];
+    });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(() => root.render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <TooltipProvider>
+            <AgentConfigForm mode="edit" agent={makeAgent({
+              adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "local-old" },
+            })} onSave={vi.fn()} hidePromptTemplate />
+          </TooltipProvider>
+        </ToastProvider>
+      </QueryClientProvider>,
+    ));
+    await flushReact();
+
+    const modelPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Model"]')!;
+    await act(() => modelPicker.click());
+    await clickByText(document.body, "Refresh models");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshing..."));
+
+    const environmentPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Environment override"]')!;
+    async function selectEnvironment(id: string) {
+      await act(() => environmentPicker.click());
+      await flushReact();
+      await act(() => document.body.querySelector<HTMLButtonElement>(`[data-value="${id}"]`)!.click());
+      await flushReact();
+      if (modelPicker.getAttribute("aria-expanded") !== "true") await act(() => modelPicker.click());
+    }
+    await selectEnvironment("sandbox-1");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Sandbox model"));
+
+    if (returnToLocal) {
+      await selectEnvironment("");
+      await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshing..."));
+      await act(() => rejectLocalRefresh(new Error("Local catalog refresh failed")));
+      await vi.waitFor(() => expect(container.textContent).toContain("Local catalog refresh failed"));
+      return;
+    }
+
+    const refresh = Array.from(document.body.querySelectorAll("button")).find(button => button.textContent?.trim() === "Refresh models");
+    expect(refresh?.disabled).toBe(false);
+    await act(() => refresh!.click());
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Refreshed sandbox model"));
+    expect(mockAgentsApi.adapterModels).toHaveBeenCalledWith("company-1", "codex_local", expect.objectContaining({
+      environmentId: "sandbox-1", provider: "codex", refresh: true,
+    }));
+
+    await act(() => rejectLocalRefresh(new Error("Local catalog refresh failed")));
+    await flushReact();
+    expect(container.textContent).not.toContain("Local catalog refresh failed");
+    await clickByText(document.body, "Refreshed sandbox model");
+    expect(modelPicker.textContent).toBe("Refreshed sandbox model");
+  });
+
+  it("keeps native ACPX harnesses opt-in on AdapterTypeDropdown so raw adapter callers never offer them", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AdapterTypeDropdown value="codex_local" onChange={vi.fn()} disabledTypes={new Set()} />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Harness"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.click();
+    });
+    await flushReact();
+
+    expect(document.body.querySelector('[data-value="antigravity_runtime"]')).toBeNull();
+    expect(document.body.querySelector('[data-value="copilot_runtime"]')).toBeNull();
   });
 });

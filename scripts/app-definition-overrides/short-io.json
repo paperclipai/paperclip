@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "slug": "short-io",
+  "name": "Short.io",
+  "description": "Manage branded short links and custom domains in Short.io: list domains and links, resolve short slugs, and create, update, or archive links.",
+  "categories": [
+    "content",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/short-io.png"
+  },
+  "urlPatterns": [
+    "https://app.short.io/*",
+    "https://api.short.io/*"
+  ],
+  "docsUrl": "https://developers.short.io/reference/introduction",
+  "agentInstructions": {
+    "id": "short-io-default-v1",
+    "version": 1,
+    "text": "Use Short.io to inspect branded domains and short links, and to create, update, or archive links:\n- Always look up configured domains first to obtain the exact domain hostname and numeric domainId.\n- Check whether a short link already exists for a destination URL before creating a new one so you avoid unwanted duplicates.\n- If a write returns `short_io_outcome_unknown`, list existing links on the domain before retrying to avoid duplicate links."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developers.short.io/reference/introduction",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "short_io_list_domains",
+      "short_io_list_links",
+      "short_io_expand_link",
+      "short_io_get_link_by_original_url"
+    ],
+    "write": [
+      "short_io_create_link",
+      "short_io_update_link",
+      "short_io_archive_link"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Short.io",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Short.io branded domains and links using a Short.io Secret API key.",
+      "defaults": {
+        "serverUrl": "https://api.short.io"
+      },
+      "guidanceMd": "Create a Secret API key in Short.io Integrations & API -> Create API Key. Paperclip invokes only reviewed domain/link read, create, update, and archive endpoints; permanent deletion is excluded in v1.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Short.io Secret API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_...",
+          "secret": true,
+          "helperMd": "Create a Secret API key in Short.io Integrations & API -> Create API Key. Paperclip invokes only reviewed domain/link read, create, update, and archive endpoints; permanent deletion is excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.short.io/settings/integrations/api-key",
+        "docs": "https://developers.short.io/reference/introduction"
+      }
+    }
+  ]
+}

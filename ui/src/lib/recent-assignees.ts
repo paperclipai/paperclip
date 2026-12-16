@@ -1,3 +1,4 @@
+import { parseAssigneeValue } from "./assignees";
 import {
   RECENT_SELECTION_DISPLAY_LIMIT,
   readRecentSelectionIds,
@@ -26,19 +27,35 @@ export function getRecentAssigneeIds(): string[] {
     .filter((id): id is string => Boolean(id));
 }
 
-export function getRecentAssigneeSelectionIds(): string[] {
-  return readRecentSelectionIds(STORAGE_KEY).map((id) => {
+export function getRecentAssigneeSelectionIds(companyId?: string): string[] {
+  return readRecentSelectionIds(companyId ? `${STORAGE_KEY}:${companyId}` : STORAGE_KEY).map((id) => {
     if (id.includes(":")) return id;
     return agentSelectionId(id);
   });
 }
 
-export function trackRecentAssignee(agentId: string): void {
-  trackRecentSelectionId(STORAGE_KEY, agentSelectionId(agentId));
+export function getCompanyRecentAssigneeSelectionIds(companyId: string): string[] {
+  const scopedRecents = getRecentAssigneeSelectionIds(companyId);
+  // Older history has no company key. Agent IDs identify their company;
+  // human IDs can belong to several companies and cannot be migrated safely.
+  return scopedRecents.length ? scopedRecents
+    : getRecentAssigneeSelectionIds().filter((value) => value.startsWith("agent:"));
 }
 
-export function trackRecentAssigneeUser(userId: string): void {
+export function trackRecentAssignee(agentId: string, companyId?: string): void {
+  trackRecentSelectionId(STORAGE_KEY, agentSelectionId(agentId));
+  if (companyId) trackRecentSelectionId(`${STORAGE_KEY}:${companyId}`, agentSelectionId(agentId));
+}
+
+export function trackRecentAssigneeUser(userId: string, companyId?: string): void {
   trackRecentSelectionId(STORAGE_KEY, userSelectionId(userId));
+  if (companyId) trackRecentSelectionId(`${STORAGE_KEY}:${companyId}`, userSelectionId(userId));
+}
+
+export function trackRecentAssigneeSelection(value: string, companyId: string): void {
+  const { assigneeAgentId, assigneeUserId } = parseAssigneeValue(value);
+  if (assigneeAgentId) trackRecentAssignee(assigneeAgentId, companyId);
+  if (assigneeUserId) trackRecentAssigneeUser(assigneeUserId, companyId);
 }
 
 export function sortAgentsByRecency<T extends { id: string; name: string }>(

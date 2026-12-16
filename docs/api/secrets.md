@@ -5,6 +5,11 @@ summary: Secrets CRUD
 
 Manage encrypted secrets that agents receive through environment bindings or fetch on demand.
 
+Server-owned connector credentials, including Tailscale enrollment tokens and
+node state, are excluded from company secret catalogs. Generic secret bindings,
+runtime projection, and agent value reads cannot resolve them. Existing bindings
+do not bypass this restriction; those requests return `403`.
+
 ## Agent List and Fetch
 
 These routes require the current run-bound agent JWT. They are not available to
@@ -22,6 +27,7 @@ GET /api/agents/me/secrets
   "secrets": [
     {
       "key": "github_token",
+      "secretRef": "11111111-1111-4111-8111-111111111111",
       "name": "GitHub token",
       "description": null,
       "delivery": "env",
@@ -34,9 +40,11 @@ GET /api/agents/me/secrets
 }
 ```
 
-`delivery` is `env`, `api`, or `both`. The list never returns values, secret
-IDs, binding IDs, or config paths. An `env.*` binding implies read access through
-this API; an `access.*` binding grants API access without environment injection.
+`delivery` is `env`, `api`, or `both`. `secretRef` is a stable opaque handle,
+not secret material or a capability; every consuming route re-authorizes it.
+The list never returns values, the internal `secretId` field, binding IDs, or
+config paths. An `env.*` binding implies read access through this API; an
+`access.*` binding grants API access without environment injection.
 
 Fetch a value only when it is needed. The request has no body and the response
 uses `Cache-Control: no-store`:
@@ -59,6 +67,61 @@ structured values, or skills and tools that do not inherit adapter env. Every
 successful or failed value fetch is audited in both `secret_access_events` and
 `activity_log`; agents must not log or paste fetched values into issues,
 comments, or documents.
+
+## Agent Secret Proposals
+
+These routes use the same current run-bound agent JWT as the list and fetch
+routes:
+
+```
+POST /api/agents/me/secret-proposals
+GET /api/agents/me/secret-proposals
+DELETE /api/agents/me/secret-proposals/{proposalId}
+```
+
+An agent can ask Paperclip to bind an existing secret under a new path without
+knowing a secret ID. Set `kind` to `binding` and identify the source by the
+agent's own existing `env.*` or `access.*` config path:
+
+```json
+POST /api/agents/me/secret-proposals
+{
+  "kind": "binding",
+  "sourceConfigPath": "access.openai_api_key",
+  "configPath": "access.evals_openai_api_key",
+  "justification": "Use the existing OpenAI credential under the eval-specific alias"
+}
+```
+
+`sourceConfigPath` must resolve from the proposing agent's own binding. An
+unknown path or another agent's path returns `404`. A binding request must
+provide exactly one of `sourceConfigPath`, `secretId`, or `secretProposalId`.
+Omit `targetAgentId` to target the proposing agent; under the default policy a
+manager may instead target one of its reports. `configPath` accepts
+`env.<KEY>` for environment injection or `access.<ALIAS>` for API-only access.
+
+For a run with a checked-out origin issue, a successful proposal automatically
+creates a human-only **Confirm secret binding** card in that issue. API clients
+must not create a second interaction. The card contains only non-secret
+metadata: the source label, target agent, new config path, justification, and
+expiry.
+
+Selecting **Create binding** accepts the card and then triggers a separate,
+freshly authorized binding write. Card acceptance is not execution. Read
+`result.secretProposal.status` for the actual outcome:
+
+- `executed` means the binding write completed.
+- `failed` means the card was accepted but execution failed. The card renders
+  **FAILED**, exposes a non-secret `errorCode`, and Paperclip posts a **Secret
+  binding execution failed** comment with `Binding created: no`.
+- `rejected`, `withdrawn`, or `expired` means no binding was created.
+
+The card wakes the issue assignee after resolution. The wake payload includes
+`secretProposal.configPath`, `decision`, `executionStatus`, and instructions.
+After any secret card, call `GET /api/agents/me/secrets` again and confirm the
+expected secret metadata and delivery before using the new binding. Acceptance
+is not execution; a failed wake or missing metadata means the alias must be
+treated as unavailable until a fresh proposal executes successfully.
 
 ## List Secrets
 
@@ -114,7 +177,7 @@ credentials must not be stored in Paperclip `company_secrets`.
 The equivalent CLI check is:
 
 ```sh
-pnpm paperclipai secrets doctor --company-id {companyId}
+npx paperclipai secrets doctor --company-id {companyId}
 ```
 
 ## Provider Vaults
@@ -124,7 +187,7 @@ material to one of the supported provider backends. See the
 [secrets deploy guide](/deploy/secrets#provider-vaults) for the operator model
 and custody rules.
 
-All routes below require board auth and company access. Mutating routes emit
+All routes below require user auth and company access. Mutating routes emit
 `secret_provider_config.*` activity-log entries. No route in this surface
 returns provider credential values; submitting credential-shaped fields in
 `config` is rejected at validation time.
@@ -253,7 +316,7 @@ provider modules.
 `POST /api/secrets/{secretId}/rotate` both accept an optional
 `providerConfigId` field that pins the secret to a specific vault. When
 omitted (or null), the operation runs through the deployment-level provider
-configuration — the same path existing installs already use. The board UI
+configuration — the same path existing installs already use. The web app
 preselects the company's default vault for the chosen provider before
 submitting, so callers should usually send an explicit `providerConfigId`.
 Coming-soon and disabled vaults are rejected with a 422; a vault that does not
@@ -274,7 +337,7 @@ POST /api/companies/{companyId}/secrets
 
 Every route in this surface enforces the same redaction contract:
 
-- Secret values are never returned. The board UI never has a "reveal value"
+- Secret values are never returned. The web app never has a "reveal value"
   affordance; resolution happens server-side at runtime under a binding.
 - Provider credential values are never accepted, stored, returned, logged, or
   echoed in error messages. Submitting credential-shaped fields fails
@@ -288,7 +351,7 @@ Remote import links existing AWS Secrets Manager entries into Paperclip as
 `external_reference` secrets. Import stores provider reference metadata only; it
 does not copy the remote secret plaintext into Paperclip.
 
-The routes are board-only and company-scoped. `providerConfigId` must point to
+The routes are user-only and company-scoped. `providerConfigId` must point to
 a same-company AWS provider vault with status `ready` or `warning`. Disabled,
 coming-soon, non-AWS, and cross-company vaults are rejected. Imported secrets
 resolve later through the selected vault, so runtime reads still need
@@ -485,7 +548,7 @@ as declarations in the package manifest. Exports omit secret values, secret IDs,
 provider references, and encrypted provider material. Use:
 
 ```sh
-pnpm paperclipai secrets declarations --company-id {companyId}
+npx paperclipai secrets declarations --company-id {companyId}
 ```
 
 to inspect the declarations that an export would emit before moving a package.

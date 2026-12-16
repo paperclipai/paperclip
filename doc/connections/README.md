@@ -2,6 +2,39 @@
 
 Audience: internal engineers and product contributors working on integrations.
 
+Start here when adding a provider:
+[Connection authoring playbook](./CONNECTOR-PLAYBOOK.md) (or invoke the [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill). It routes every new integration through primary-source research, a product alignment interview, and the matching implementation track ([Remote MCP](./tracks/remote-mcp.md), [REST Adapter](./tracks/rest-adapter.md), [Managed OAuth Suite](./tracks/managed-oauth-suite.md), [Connector Skills](./tracks/connector-skills.md), [Chat Channel](./tracks/chat-channel.md), or [Local/Aggregator](./tracks/local-and-aggregators.md)).
+
+Chat and email channels: [conversation-channel contract](./tracks/chat-channel.md),
+[question inventory and quality bar](./tracks/chat-channel.md#question-experience-inventory-q01q11),
+and [per-provider question coverage index](./CHAT-QUESTION-COVERAGE.md).
+
+Runtime authentication: [AI Connections](./AI-CONNECTIONS.md).
+
+MCP protocol versions (2026-07-28 stateless MCP and older handshake servers):
+[MCP-PROTOCOL-VERSIONS.md](./MCP-PROTOCOL-VERSIONS.md).
+
+MCP extensions: [MCP Apps](./MCP-APPS.md) (interactive views in the task chat),
+[MCP Skills](./MCP-SKILLS.md) (skills that connected apps publish, reviewed
+by the board and delivered to agents), [MCP Tasks](./MCP-TASKS.md) (long
+provider calls that survive timeouts, restarts, and deploys),
+[MCP elicitation](./MCP-ELICITATION.md) (an app's question to the person,
+answered in the task chat), and [Machine sign-in](./MCP-CLIENT-CREDENTIALS.md)
+(OAuth client credentials for organization connections where no person signs
+in).
+
+[Machine sign-in](./MCP-CLIENT-CREDENTIALS.md) (OAuth client credentials for
+organization connections where no person signs in).
+
+Long-term memory: [Experimental memory connectors](./MEMORY.md).
+
+Provider notes: [Google Workspace](./GOOGLE-WORKSPACE.md),
+[Gmail](./GMAIL.md), [AWS](./AWS.md), [Asana](./ASANA.md), [LinkedIn](./LINKEDIN.md), [Sentry](./SENTRY.md), [PostHog](./POSTHOG.md), [Braintrust](./BRAINTRUST.md), [Neon](./NEON.md), [Superagent](./SUPERAGENT.md), [Gauge](./GAUGE.md), [Ditto](./DITTO.md), [Circleback](./CIRCLEBACK.md),
+[1Password](./1PASSWORD.md), [Unikraft](./UNIKRAFT.md), [AgentMail](./AGENTMAIL.md), [Telem.AI](./TELEM.md), [iMessage Photon](./IMESSAGE-PHOTON.md),
+[Enterpret](./ENTERPRET.md), [Supabase](./SUPABASE.md), and
+[Vercel](./vercel.md). Optional credential custody:
+[Vercel Connect](./VERCEL-CONNECT.md).
+
 Post-read action: classify a new integration request, pick the right Paperclip
 layer to change, and avoid creating a parallel connection framework.
 
@@ -14,10 +47,14 @@ substrate on the PAP-10341 branch canonical:
   `tool_applications`, `tool_connections`, catalog entries, profiles, policy
   rules, action requests, gateway sessions, audit events, and runtime slots.
   Connections v1 is retired as an implementation path.
-- **D2: one vault, brokered projections.** Durable third-party credentials live
-  in `company_secrets` as secret refs. Adapter config, plugin config, harness
-  credential files, and run environments may receive only brokered or projected
-  credentials.
+- **D2: one credential authority per connection, brokered projections.** The
+  default is the Paperclip instance vault: durable third-party credentials live
+  in `company_secrets` as secret refs. A reviewed remote MCP method may instead
+  opt in to [Vercel Connect](./VERCEL-CONNECT.md), in which case Vercel is the
+  durable credential authority and Paperclip stores only the connector reference
+  and redacted grant metadata. A connection must never mix those two sources.
+  Adapter config, plugin config, harness credential files, and run environments
+  may receive only brokered or projected credentials.
 - **D3: the vocabulary and three-door IA are product law.** The default product
   doors are Apps, Connections, and Review. Protocol and operator-depth concepts
   live behind Developer or Advanced surfaces.
@@ -80,11 +117,11 @@ identity-service documentation or re-deriving it.
 | Plane | Question | Lives where | Token profile |
 | --- | --- | --- | --- |
 | **P1. Sign-in methods** | *Who are you?* | `paperclip-id` (id.paperclip.ing → Account) | Minimal-scope provider tokens (`openid email profile`), used once to authenticate, encrypted at rest, never exported |
-| **P2. Connections (Apps)** | *What may your agents touch?* | Paperclip App instances (`tool_connections`), acquired via the **connect broker** for hosted + self-hosted | Rich-scope, long-lived resource tokens in the **instance's** encrypted vault; per-agent grants; ask-first on writes |
+| **P2. Connections (Apps)** | *What may your agents touch?* | Paperclip App instances (`tool_connections`), acquired via the **connect broker** for hosted + self-hosted | Rich-scope, long-lived resource tokens in the **instance's** encrypted vault; per-agent grants; risk-tier policy defaults |
 | **P3. Login with Paperclip** | *Who may authenticate against us?* | `paperclip-id` OIDC provider + DB-backed client registry | Our ES256 ID/access tokens issued *by* us to registered RPs (instances, the broker, future third parties) |
 
 Everything in `doc/connections/` — the [First-30 matrix](./FIRST-30-MATRIX.md),
-the [connector playbook](./CONNECTOR-PLAYBOOK.md), and the connect-broker work —
+the [connection authoring playbook](./CONNECTOR-PLAYBOOK.md) and its track guides, and the connect-broker work —
 lives on **plane P2**. It never acquires, stores, or brokers a P1 sign-in token.
 
 ### The standing rule (D7)
@@ -111,6 +148,13 @@ hold the planes apart (from the plan §3):
 - **Legibility.** Sign-in and connections answer different user questions, and
   every product we benchmarked (Vercel, Railway, GitHub, Google) keeps them on
   separate pages with separate names.
+
+The explicit Vercel Connect exception does not change D7 or merge P1 and P2.
+The operator chooses Vercel as the P2 credential authority for an individual
+connection. `id.paperclip.ing` is not involved, and neither sign-in tokens nor
+provider tokens pass through it. The deployment's Vercel access token or
+workload OIDC identity is bootstrap authority for that external vault, not a
+provider resource credential.
 
 ### Naming alignment
 
@@ -145,8 +189,18 @@ not own durable tokens.
 - [First-30 matrix](./FIRST-30-MATRIX.md) harvests the keeper from
   [PAP-2432](/PAP/issues/PAP-2432) and is the source matrix for connector
   playbook work.
-- [Connector playbook](./CONNECTOR-PLAYBOOK.md) is the repeatable template for
-  adding a vendor as a catalog entry on Apps v2.
+- [Connecting any remote MCP server](./GENERIC-REMOTE-MCP.md) is the baseline:
+  how an operator connects a standards-compliant remote MCP endpoint with no
+  Paperclip code change, and how sign-in resolves a client.
+- [Connection authoring playbook](./CONNECTOR-PLAYBOOK.md) (paired with the
+  [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill) is
+  the canonical router and universal contract for adding a connector on Apps v2:
+  Phase 0 primary-source research and product alignment, universal security and
+  UX invariants, production validation, and routing into the modular track
+  guides under `doc/connections/tracks/`.
+- [Vercel Connect operator guide](./VERCEL-CONNECT.md) documents the optional
+  external credential source, deployment flags, runtime resolution, recovery,
+  and smoke requirements.
 - [MCP access governance](../MCP-ACCESS-GOVERNANCE.md) remains the operator
   runbook for the current gateway, profile, policy, approval, runtime, and audit
   APIs.
@@ -170,3 +224,6 @@ translate the intent into Apps v2:
 Do not add new work to the retired v1 branch. If an old ticket still describes a
 valid product gap, retarget it to an active Apps v2 issue or close it as
 superseded with a link to the replacement.
+
+For Slack chat bot creation, installation, recovery, and live qualification, see
+[Automatic Slack app setup](SLACK-AUTOMATIC-SETUP.md).

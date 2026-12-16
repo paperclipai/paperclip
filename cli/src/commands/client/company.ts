@@ -14,6 +14,7 @@ import type {
   CompanyPortabilityImportResult,
 } from "@paperclipai/shared";
 import {
+  buildAlreadyImportedMessage,
   companyImportTransferApplyPath,
   companyImportTransferPartPath,
   companyImportTransferPreviewPath,
@@ -1160,9 +1161,9 @@ export async function uploadCompanyImportTransfer(
   if (created.alreadyCompleted) {
     // The server keys transfers by content, and this exact zip already
     // finished an apply — its spooled parts are gone, so it cannot re-run.
-    throw new Error(
-      "This exact package was already imported by a completed transfer. Re-export the package to import it again.",
-    );
+    // Name the company that apply created so the rejection points at the
+    // existing import instead of reading as data loss.
+    throw new Error(buildAlreadyImportedMessage(created.company));
   }
   const missing = new Set(created.missingParts);
   let uploadedParts = manifest.parts.length - missing.size;
@@ -1498,7 +1499,7 @@ export function registerCompanyCommands(program: Command): void {
     company
       .command("feedback:list")
       .description("List feedback traces for a company")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .option("--target-type <type>", "Filter by target type")
       .option("--vote <vote>", "Filter by vote value")
       .option("--status <status>", "Filter by trace status")
@@ -1540,7 +1541,7 @@ export function registerCompanyCommands(program: Command): void {
     company
       .command("feedback:export")
       .description("Export feedback traces for a company")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .option("--target-type <type>", "Filter by target type")
       .option("--vote <vote>", "Filter by vote value")
       .option("--status <status>", "Filter by trace status")
@@ -1964,9 +1965,9 @@ export function registerCompanyCommands(program: Command): void {
               const companies = (await ctx.api.get<Company[]>("/api/companies")) ?? [];
               target = resolveCompanyForDeletion(companies, normalizedSelector, by);
             } catch (error) {
-              if (error instanceof ApiRequestError && error.status === 403 && error.message.includes("Board access required")) {
+              if (error instanceof ApiRequestError && error.status === 403 && /(?:User|Board) access required/i.test(error.message)) {
                 throw new Error(
-                  "Board access is required to resolve companies across the instance. Use a company ID/prefix for your current company, or run with board authentication.",
+                  "User access is required to resolve companies across the instance. Use a company ID/prefix for your current company, or run with user authentication.",
                 );
               }
               throw error;
@@ -2022,7 +2023,7 @@ async function createCompanyForContext(ctx: {
   } catch (error) {
     if (isBoardAccessRequiredError(error) || isInstanceAdminRequiredError(error)) {
       throw new Error(
-        "Creating companies requires board/instance-admin authentication. Agent API keys are scoped to one company; use `paperclipai company list --json` or `paperclipai company current --json` to select the scoped company, or rerun create with a board token/login.",
+        "Creating companies requires instance administrator authentication. Agent API keys are scoped to one company; use `paperclipai company list --json` or `paperclipai company current --json` to select the scoped company, or rerun create with a user login.",
       );
     }
     throw error;
@@ -2053,7 +2054,7 @@ async function resolveCurrentCompanyId(ctx: { companyId?: string; api: { get<T>(
 }
 
 function isBoardAccessRequiredError(error: unknown): error is ApiRequestError {
-  return error instanceof ApiRequestError && error.status === 403 && error.message.toLowerCase().includes("board access required");
+  return error instanceof ApiRequestError && error.status === 403 && /(?:User|Board) access required/i.test(error.message);
 }
 
 function isInstanceAdminRequiredError(error: unknown): error is ApiRequestError {

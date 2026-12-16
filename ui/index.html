@@ -6,6 +6,16 @@
     <meta name="theme-color" content="#18181b" />
     <meta name="apple-mobile-web-app-title" content="Paperclip" />
     <title>Paperclip</title>
+    <!-- PAPERCLIP_OPEN_GRAPH_START -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Paperclip" />
+    <meta property="og:title" content="Paperclip" />
+    <meta property="og:description" content="Control plane for AI-agent companies." />
+    <meta property="og:image" content="/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <!-- PAPERCLIP_OPEN_GRAPH_END -->
     <!-- PAPERCLIP_RUNTIME_BRANDING_START -->
     <!-- PAPERCLIP_RUNTIME_BRANDING_END -->
     <!-- PAPERCLIP_FAVICON_START -->
@@ -16,6 +26,8 @@
     <!-- PAPERCLIP_FAVICON_END -->
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/site.webmanifest" crossorigin="use-credentials" />
+    <link rel="preload" href="/fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/InterVariable-Italic.woff2" as="font" type="font/woff2" crossorigin />
     <script>
       (() => {
         const key = "paperclip.theme";
@@ -44,6 +56,68 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- Keep recovery outside #root so it cannot be mistaken for a mounted app.
+         It must work even when the app's JavaScript or stylesheet cannot load. -->
+    <section id="paperclip-startup" role="status" aria-live="polite" hidden>
+      <div class="mx-auto flex min-h-screen max-w-2xl flex-col justify-center space-y-4 px-4 py-10">
+        <div>
+          <h1 id="paperclip-startup-title" class="text-lg font-semibold">Paperclip couldn’t start</h1>
+          <p id="paperclip-startup-message" class="mt-1 text-sm text-muted-foreground">
+            Part of the app failed to load. Check your connection and reload this page to try again.
+          </p>
+        </div>
+        <div>
+          <button id="paperclip-startup-reload" type="button" class="inline-flex items-center rounded-md border border-input bg-background px-3 py-1.5 text-sm font-medium shadow-sm hover:bg-accent hover:text-accent-foreground">
+            Reload page
+          </button>
+        </div>
+      </div>
+    </section>
+    <script>
+      // This guard is deliberately inline and independent of the module graph:
+      // React's error boundary cannot catch an import that prevents React loading.
+      (() => {
+        const root = document.getElementById("root");
+        const notice = document.getElementById("paperclip-startup");
+        const title = document.getElementById("paperclip-startup-title");
+        const message = document.getElementById("paperclip-startup-message");
+        const reload = document.getElementById("paperclip-startup-reload");
+        const retry = () => window.location.reload();
+        const finished = () => root.childElementCount > 0;
+        const cleanup = () => {
+          clearTimeout(timer);
+          observer.disconnect();
+          window.removeEventListener("error", onError, true);
+          window.removeEventListener("unhandledrejection", onFailure);
+          reload.removeEventListener("click", retry);
+          notice.remove();
+        };
+        const onFailure = () => {
+          if (finished()) return cleanup();
+          title.textContent = "Paperclip couldn’t start";
+          message.textContent = "Part of the app failed to load. Check your connection and reload this page to try again.";
+          notice.hidden = false;
+        };
+        const onError = (event) => {
+          // Ignore images and other incidental resources. Preserve the original
+          // error for the browser console; never display raw errors or URLs here.
+          if (event instanceof ErrorEvent || event.target instanceof HTMLScriptElement ||
+              (event.target instanceof HTMLLinkElement && event.target.rel === "stylesheet")) onFailure();
+        };
+        const observer = new MutationObserver(() => { if (finished()) cleanup(); });
+        observer.observe(root, { childList: true });
+        const timer = setTimeout(() => {
+          if (finished()) return cleanup();
+          if (!notice.hidden) return;
+          title.textContent = "Paperclip is taking longer to load";
+          message.textContent = "You can keep waiting, or reload this page to try again.";
+          notice.hidden = false;
+        }, 30_000);
+        window.addEventListener("error", onError, true);
+        window.addEventListener("unhandledrejection", onFailure);
+        reload.addEventListener("click", retry);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -57,6 +57,7 @@ import {
   type FolderTreeNode,
   type SkillFolderTreeModel,
 } from "./skill-folder-tree";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 export {
   buildSkillFolderTree,
@@ -80,7 +81,7 @@ const DEFAULT_FOLDER_RAIL_WIDTH = 288;
 const MIN_FOLDER_RAIL_WIDTH = 224;
 const MAX_FOLDER_RAIL_WIDTH = 400;
 const FOLDER_RAIL_WIDTH_STEP = 16;
-const FOLDER_RAIL_STORAGE_KEY = "paperclip.skills.folderRail.width";
+const FOLDER_RAIL_STORAGE_KEY = DEVICE_STORAGE_KEYS.skillFolderRailWidth;
 
 function clampFolderRailWidth(width: number) {
   return Math.min(MAX_FOLDER_RAIL_WIDTH, Math.max(MIN_FOLDER_RAIL_WIDTH, width));
@@ -311,7 +312,7 @@ export function SkillFolderRail({
           ) : null}
 
           {/* Company — plain top-level company folders */}
-          <RailHeading label="Company" onCreate={() => onCreateFolder(null)} />
+          <RailHeading label="Organization" onCreate={() => onCreateFolder(null)} />
           {model.company.length > 0 ? (
             model.company.map((node) => (
               <TreeBranch
@@ -335,7 +336,7 @@ export function SkillFolderRail({
               />
             ))
           ) : (
-            <div className="px-2 py-1 text-xs text-muted-foreground">No company folders yet.</div>
+            <div className="px-2 py-1 text-xs text-muted-foreground">No organization folders yet.</div>
           )}
 
           {/* Projects — auto-managed, read-only structure */}
@@ -649,7 +650,7 @@ function TreeBranch({
                   <DropdownMenuItem onSelect={() => onEditFolder(folder)}>Edit color</DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => onMoveFolder(folder, isInMySkills ? "company" : "my")}>
                     <MoveRight className="h-3.5 w-3.5" />
-                    Move to {isInMySkills ? "Company" : "My Skills"}
+                    Move to {isInMySkills ? "Organization" : "My Skills"}
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem variant="destructive" onSelect={() => onDeleteFolder(folder)}>

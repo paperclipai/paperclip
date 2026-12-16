@@ -9,7 +9,6 @@ Scope: Agent execution runtime, adapter protocol, wakeup orchestration, and live
 
 This spec defines how Paperclip actually runs agents while staying runtime-agnostic.
 
-- `doc/SPEC-implementation.md` remains the V1 baseline contract.
 - This document adds concrete subsystem detail for agent execution, including local CLI adapters, runtime state persistence, wakeup scheduling, and browser live updates.
 - If this doc conflicts with current runtime behavior in code, this doc is the target behavior for upcoming implementation.
 
@@ -610,6 +609,7 @@ Primary transport: websocket channel per company.
 
 - Endpoint: `GET /api/companies/:companyId/events/ws`
 - Auth: board session or agent API key (company-bound)
+- Send an agent API key in the `Authorization: Bearer` header. The server refuses a `token` query parameter with `400`, because a URL can end up in logs.
 
 ## 11.2 Event envelope
 

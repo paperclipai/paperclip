@@ -1,3 +1,4 @@
+import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { api } from "./client";
 
 /**
@@ -52,6 +53,7 @@ export interface AuditActionFilters {
   responsibleUserId?: string | null;
   runId?: string | null;
   entityType?: string | null;
+  /** Exact entity ID. */
   entityId?: string | null;
   /** Action-domain prefix, e.g. `issue.` or `issue.comment_added`. */
   action?: string | null;
@@ -110,6 +112,8 @@ export const auditApi = {
     );
     if (!res.ok) {
       const body = await res.json().catch(() => null);
+      const recovery = tenantSessionRecovery.recoverIfNeeded(res.status, body);
+      if (recovery) return recovery;
       const message = (body as { error?: string } | null)?.error ?? `Export failed: ${res.status}`;
       throw new Error(message);
     }

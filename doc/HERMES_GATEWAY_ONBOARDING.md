@@ -53,11 +53,44 @@ Paperclip can usually store `http://127.0.0.1:8642` as the gateway URL. For
 Docker, LAN, tailnet, or reverse-proxy setups, use a URL reachable by the
 Paperclip server process.
 
+If a run reports a loopback connection refusal, check the listener from the
+Paperclip server's host or container. Its loopback address does not refer to
+your browser's machine or an agent sandbox. `hermes_gateway` does not start
+Hermes: start the API server at the configured address, or set `apiBaseUrl`
+to its reachable address. Choose `hermes_local` when Paperclip should launch
+the Hermes CLI itself. Connection guidance does not prove whether a remote
+run was accepted before a redirect failed; the task remains failed and the
+normal failure reporting and retry rules still apply.
+
 Plain HTTP is accepted for loopback. Non-loopback HTTP is denied by default in
 the join flow; use HTTPS for real remote gateways. For private local
 development only, the join payload can set
 `dangerouslyAllowInsecureRemoteHttp: true`, and the smoke scripts expose the
 same escape hatch as `HERMES_GATEWAY_ALLOW_INSECURE_HTTP=1`.
+
+## Multiple Hermes Profiles
+
+Run one gateway for all profiles. Do not start one gateway per profile.
+
+Enable `gateway.multiplex_profiles` in the Hermes gateway config. The default
+profile then owns the shared API listener. The gateway serves each other
+profile under a `/p/<profile>/` URL prefix. For example:
+`GET /p/<profile>/v1/models` and `POST /p/<profile>/v1/runs`.
+
+Create one Paperclip agent for each Hermes profile. Set `apiBaseUrl` to
+`http://<hermes-host>:8642/p/<profile>`. The adapter keeps the path of the base
+URL. It appends `/v1/runs...` to that path. The profile prefix therefore stays
+in every request.
+
+Use the `API_SERVER_KEY` of that gateway in each agent. The shared listener
+validates every request against the key that it started with.
+
+A dashboard URL on port `9119` rewrites only the root and `/chat` paths to
+`/api`; a `/p/<profile>` prefix passes through unchanged. When a request
+needs the profile prefix, use the API-server port (`8642` by default).
+
+A request with a prefix that names an unknown profile returns `404`. A request
+without a prefix runs as the default profile.
 
 ## Invite From Paperclip
 
@@ -79,9 +112,9 @@ The UI prompt points Hermes at the same machine-readable onboarding endpoints:
 For CLI-driven setup, create and inspect the invite directly:
 
 ```sh
-pnpm paperclipai invite create --company-id <company-id> --payload-json '{"requestType":"agent"}'
-pnpm paperclipai invite show <token>
-pnpm paperclipai invite onboarding:text <token>
+npx paperclipai invite create --company-id <company-id> --payload-json '{"requestType":"agent"}'
+npx paperclipai invite show <token>
+npx paperclipai invite onboarding:text <token>
 ```
 
 Hermes should submit a join request with `requestType: "agent"` and
@@ -119,14 +152,14 @@ After Hermes submits the join request:
 2. Approve it from the board UI, or use:
 
    ```sh
-   pnpm paperclipai join list --company-id <company-id> --status pending_approval
-   pnpm paperclipai join approve <request-id> --company-id <company-id>
+   npx paperclipai join list --company-id <company-id> --status pending_approval
+   npx paperclipai join approve <request-id> --company-id <company-id>
    ```
 
 3. Hermes claims the one-time agent API key:
 
    ```sh
-   pnpm paperclipai join claim-key <request-id> --claim-secret <secret>
+   npx paperclipai join claim-key <request-id> --claim-secret <secret>
    ```
 
 4. Store the claimed Paperclip key in Hermes runtime state or secrets. The claim
@@ -182,7 +215,7 @@ Use these entry points depending on who is driving setup:
   onboarding prompt.
 - Invite API: `GET /api/invites/:token/onboarding.txt` for the generated
   llm.txt-style setup instructions.
-- CLI invite flow: `pnpm paperclipai invite create`, `invite show`,
+- CLI invite flow: `npx paperclipai invite create`, `invite show`,
   `invite onboarding:text`, `join approve`, and `join claim-key`.
 - Smoke helpers: `pnpm smoke:hermes-gateway-e2e` for fresh-state Docker
   verification and `pnpm smoke:hermes-gateway-join` for an already-running

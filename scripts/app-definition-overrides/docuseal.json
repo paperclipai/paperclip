@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "docuseal",
+  "name": "DocuSeal",
+  "description": "Inspect DocuSeal signing templates, submissions, and submitters, and create or archive e-signature submissions via the DocuSeal REST API.",
+  "categories": [
+    "productivity",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/docuseal.svg"
+  },
+  "urlPatterns": [
+    "https://docuseal.com/*",
+    "https://www.docuseal.com/*",
+    "https://console.docuseal.com/*",
+    "https://api.docuseal.com/*"
+  ],
+  "docsUrl": "https://www.docuseal.com/docs/api",
+  "agentInstructions": {
+    "id": "docuseal-default-v1",
+    "version": 1,
+    "text": "When using DocuSeal REST API tools, start with docuseal_list_templates and docuseal_get_template to inspect available template IDs, field names, and required submitter role names before creating any submission. Use docuseal_list_submissions, docuseal_get_submission, docuseal_list_submitters, and docuseal_get_submitter for read-only status checks, keeping limit small when paging. Before calling docuseal_create_submission, confirm the target templateId, signer emails, roles, and sendEmail setting so real signature requests are never sent unexpectedly. Use docuseal_archive_submission only when explicitly asked to archive a submission. If a call fails with 401/403, report that the DocuSeal API key is invalid; if docuseal_create_submission fails with docuseal_outcome_unknown or a timeout, inspect docuseal_list_submissions before retrying so you do not send duplicate signature requests."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect DocuSeal",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your DocuSeal workspace using a DocuSeal API key (X-Auth-Token).",
+      "defaults": {
+        "serverUrl": "https://api.docuseal.com"
+      },
+      "guidanceMd": "Open your DocuSeal Console, navigate to Settings -> API, and copy your API key. Paperclip stores the key in its encrypted vault and authenticates requests with the `X-Auth-Token` header.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "DocuSeal API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your DocuSeal API key",
+          "secret": true,
+          "helperMd": "Copy your DocuSeal API key from Console -> Settings -> API. The key stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-Auth-Token"
+      },
+      "consoleLinks": {
+        "keys": "https://console.docuseal.com/settings/api",
+        "docs": "https://www.docuseal.com/docs/api"
+      }
+    }
+  ]
+}

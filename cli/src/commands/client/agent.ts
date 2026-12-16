@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import {
   agentSkillSyncSchema,
   createAgentSchema,
@@ -6,6 +6,10 @@ import {
   updateAgentInstructionsBundleSchema,
   updateAgentInstructionsPathSchema,
   updateAgentPermissionsSchema,
+  updateAgentInteractionPermissionsSchema,
+  AGENT_INTERACTION_PERMISSION_KEYS,
+  type AgentInteractionPermissionsState,
+  updateAgentPermissionGrantSchema,
   updateAgentSchema,
   upsertAgentInstructionsFileSchema,
   wakeAgentSchema,
@@ -21,6 +25,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerBoardAgentAuthCommands } from "../board/agent-auth.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -57,6 +62,7 @@ interface AgentWakeOptions extends BaseClientOptions {
 }
 
 interface AgentJsonPayloadOptions extends BaseClientOptions {
+  runner?: "auto" | "paperclip" | "legacy";
   companyId?: string;
   payloadJson: string;
 }
@@ -76,12 +82,15 @@ interface AgentSkillsSyncOptions extends BaseClientOptions {
 
 interface AgentInstructionsFileOptions extends BaseClientOptions {
   path: string;
+  yes?: boolean;
 }
 
 interface AgentInstructionsFilePutOptions extends BaseClientOptions {
   path: string;
   content?: string;
   contentFile?: string;
+  baseRevisionId?: string;
+  baseHash?: string;
   clearLegacyPromptTemplate?: boolean;
 }
 
@@ -93,7 +102,7 @@ interface CreatedAgentKey {
 }
 
 interface SkillsInstallSummary {
-  tool: "codex" | "claude";
+  tool: "codex" | "claude" | "kimi";
   target: string;
   linked: string[];
   removed: string[];
@@ -115,10 +124,16 @@ function claudeSkillsHome(): string {
   return path.join(base, "skills");
 }
 
+function kimiSkillsHome(): string {
+  const fromEnv = process.env.KIMI_CODE_HOME?.trim();
+  const base = fromEnv && fromEnv.length > 0 ? fromEnv : path.join(os.homedir(), ".kimi-code");
+  return path.join(base, "skills");
+}
+
 async function installSkillsForTarget(
   sourceSkillsDir: string,
   targetSkillsDir: string,
-  tool: "codex" | "claude",
+  tool: "codex" | "claude" | "kimi",
 ): Promise<SkillsInstallSummary> {
   const summary: SkillsInstallSummary = {
     tool,
@@ -216,6 +231,7 @@ function buildAgentEnvExports(input: {
 
 export function registerAgentCommands(program: Command): void {
   const agent = program.command("agent").description("Agent operations");
+  registerBoardAgentAuthCommands(agent);
 
   addCommonClientOptions(
     agent
@@ -264,8 +280,8 @@ export function registerAgentCommands(program: Command): void {
   addCommonClientOptions(
     agent
       .command("inbox-mine")
-      .description("List current agent inbox items touched or archived by a board user")
-      .requiredOption("--user-id <id>", "Board user ID")
+      .description("List current agent inbox items touched or archived by a user")
+      .requiredOption("--user-id <id>", "User ID")
       .option("--status <csv>", "Comma-separated issue statuses")
       .action(async (opts: AgentInboxMineOptions) => {
         try {
@@ -284,7 +300,7 @@ export function registerAgentCommands(program: Command): void {
     agent
       .command("list")
       .description("List agents for a company")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .action(async (opts: AgentListOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
@@ -342,10 +358,11 @@ export function registerAgentCommands(program: Command): void {
       .description("Create an agent from a JSON payload")
       .option("-C, --company-id <id>", "Company ID")
       .requiredOption("--payload-json <json>", "CreateAgent JSON payload")
+      .option("--runner <runner>", "Runner: auto (default), paperclip, or legacy")
       .action(async (opts: AgentJsonPayloadOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
-          const payload = createAgentSchema.parse(parseJson(opts.payloadJson));
+          const payload = createAgentSchema.parse({ ...parseJsonObject(opts.payloadJson), ...(opts.runner ? { runner: opts.runner } : {}) });
           const created = await ctx.api.post<Agent>(apiPath`/api/companies/${ctx.companyId}/agents`, payload);
           printOutput(created, { json: ctx.json });
         } catch (err) {
@@ -361,10 +378,11 @@ export function registerAgentCommands(program: Command): void {
       .description("Create an agent hire request")
       .option("-C, --company-id <id>", "Company ID")
       .requiredOption("--payload-json <json>", "CreateAgentHire JSON payload")
+      .option("--runner <runner>", "Runner: auto (default), paperclip, or legacy")
       .action(async (opts: AgentJsonPayloadOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
-          const result = await ctx.api.post(apiPath`/api/companies/${ctx.companyId}/agent-hires`, parseJson(opts.payloadJson));
+          const result = await ctx.api.post(apiPath`/api/companies/${ctx.companyId}/agent-hires`, { ...parseJsonObject(opts.payloadJson), ...(opts.runner ? { runner: opts.runner } : {}) });
           printOutput(result, { json: ctx.json });
         } catch (err) {
           handleCommandError(err);
@@ -385,6 +403,22 @@ export function registerAgentCommands(program: Command): void {
           const payload = updateAgentSchema.parse(parseJson(opts.payloadJson));
           const updated = await ctx.api.patch<Agent>(apiPath`/api/agents/${agentId}`, payload);
           printOutput(updated, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
+
+  addCommonClientOptions(
+    agent
+      .command("clear-error")
+      .description("Clear an agent's error status")
+      .argument("<agentId>", "Agent ID")
+      .action(async (agentId: string, opts: BaseClientOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const cleared = await ctx.api.post<Agent>(apiPath`/api/agents/${agentId}/clear-error`, {});
+          printOutput(cleared, { json: ctx.json });
         } catch (err) {
           handleCommandError(err);
         }
@@ -451,6 +485,58 @@ export function registerAgentCommands(program: Command): void {
         }
       }),
   );
+
+  function printInteractionPermissions(value: AgentInteractionPermissionsState, json: boolean) {
+    if (json) return printOutput(value, { json: true });
+    for (const key of AGENT_INTERACTION_PERMISSION_KEYS) {
+      const source = Object.hasOwn(value.overrides, key) ? "explicit" : "default";
+      console.log(`${key}: ${value.effective[key]} (${source})`);
+    }
+  }
+
+  addCommonClientOptions(agent.command("interaction-permissions")
+    .description("Show individual interaction restrictions and their defaults")
+    .argument("<agentId>", "Agent UUID")
+    .action(async (agentId: string, opts: BaseClientOptions) => {
+      try {
+        const ctx = resolveCommandContext(opts);
+        const value = await ctx.api.get<AgentInteractionPermissionsState>(apiPath`/api/agents/${agentId}/interaction-permissions`);
+        if (!value) throw new Error("Agent interaction permissions not found");
+        printInteractionPermissions(value, ctx.json);
+      } catch (err) { handleCommandError(err); }
+    }));
+
+  addCommonClientOptions(agent.command("interaction-permissions:update")
+    .description("Set individual interaction restrictions; null restores a default (human permission managers only)")
+    .argument("<agentId>", "Agent UUID")
+    .requiredOption("--payload-json <json>", "Partial interaction permissions map: true, false, or null")
+    .action(async (agentId: string, opts: AgentJsonPayloadOptions) => {
+      try {
+        const ctx = resolveCommandContext(opts);
+        const payload = updateAgentInteractionPermissionsSchema.parse(parseJson(opts.payloadJson));
+        const value = await ctx.api.patch<AgentInteractionPermissionsState>(apiPath`/api/agents/${agentId}/interaction-permissions`, payload);
+        if (!value) throw new Error("Agent interaction permissions not found");
+        printInteractionPermissions(value, ctx.json);
+      } catch (err) { handleCommandError(err); }
+    }));
+
+  for (const [command, enabled] of [["permission:grant", true], ["permission:revoke", false]] as const) {
+    addCommonClientOptions(
+      agent.command(command)
+        .description(`${enabled ? "Grant" : "Revoke"} one agent permission (User with permission to manage access only)`)
+        .argument("<agentId>", "Agent UUID")
+        .argument("<permissionKey>", "Permission key, such as commentary:view")
+        .action(async (agentId: string, permissionKey: string, opts: BaseClientOptions) => {
+          try {
+            const ctx = resolveCommandContext(opts);
+            const payload = updateAgentPermissionGrantSchema.parse({ permissionKey, enabled });
+            printOutput(await ctx.api.patch(apiPath`/api/agents/${agentId}/permission-grants`, payload), { json: ctx.json });
+          } catch (err) {
+            handleCommandError(err);
+          }
+        }),
+    );
+  }
 
   addCommonClientOptions(
     agent
@@ -687,6 +773,8 @@ export function registerAgentCommands(program: Command): void {
       .requiredOption("--path <path>", "Bundle-relative file path")
       .option("--content <text>", "File content")
       .option("--content-file <path>", "Read file content from disk")
+      .option("--base-revision-id <id>", "Required when writing the entry file. Use revision.id from the instructions-file:get response you based the edit on, or null if the entry file is absent")
+      .addOption(new Option("--base-hash <hash>", "Required when writing another file in a managed bundle. Use contentHash from the instructions-file:get response, or null for a new file").conflicts("baseRevisionId"))
       .option("--clear-legacy-prompt-template", "Clear legacy prompt template")
       .action(async (agentId: string, opts: AgentInstructionsFilePutOptions) => {
         try {
@@ -695,6 +783,8 @@ export function registerAgentCommands(program: Command): void {
           const payload = upsertAgentInstructionsFileSchema.parse({
             path: opts.path,
             content,
+            baseRevisionId: opts.baseRevisionId === "null" ? null : opts.baseRevisionId,
+            baseHash: opts.baseHash === "null" ? null : opts.baseHash,
             clearLegacyPromptTemplate: Boolean(opts.clearLegacyPromptTemplate),
           });
           const result = await ctx.api.put(apiPath`/api/agents/${agentId}/instructions-bundle/file`, payload);
@@ -711,8 +801,10 @@ export function registerAgentCommands(program: Command): void {
       .description("Delete an agent instructions file")
       .argument("<agentId>", "Agent ID")
       .requiredOption("--path <path>", "Bundle-relative file path")
+      .option("--yes", "Confirm deletion")
       .action(async (agentId: string, opts: AgentInstructionsFileOptions) => {
         try {
+          if (!opts.yes) throw new Error("Refusing to delete without --yes");
           const ctx = resolveCommandContext(opts);
           const query = new URLSearchParams({ path: opts.path });
           const result = await ctx.api.delete(`${apiPath`/api/agents/${agentId}/instructions-bundle/file`}?${query.toString()}`);
@@ -767,11 +859,11 @@ export function registerAgentCommands(program: Command): void {
         "Create an agent API key, install local Paperclip skills for Codex/Claude, and print shell exports",
       )
       .argument("<agentRef>", "Agent ID or shortname/url-key")
-      .requiredOption("-C, --company-id <id>", "Company ID")
+      .option("-C, --company-id <id>", "Company ID (overrides context default)")
       .option("--key-name <name>", "API key label", "local-cli")
       .option(
         "--no-install-skills",
-        "Skip installing Paperclip skills into ~/.codex/skills and ~/.claude/skills",
+        "Skip installing Paperclip skills into ~/.codex/skills, ~/.claude/skills, and ~/.kimi-code/skills",
       )
       .action(async (agentRef: string, opts: AgentLocalCliOptions) => {
         try {
@@ -803,6 +895,7 @@ export function registerAgentCommands(program: Command): void {
             installSummaries.push(
               await installSkillsForTarget(skillsDir, codexSkillsHome(), "codex"),
               await installSkillsForTarget(skillsDir, claudeSkillsHome(), "claude"),
+              await installSkillsForTarget(skillsDir, kimiSkillsHome(), "kimi"),
             );
           }
 

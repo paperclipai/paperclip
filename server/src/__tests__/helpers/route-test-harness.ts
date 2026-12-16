@@ -23,7 +23,7 @@ const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 /** `describe` on hosts that can run embedded Postgres, `describe.skip` elsewhere. */
 export const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
-export type EmbeddedPostgresContext = { readonly db: Db };
+export type EmbeddedPostgresContext = { readonly db: Db; readonly connectionString: string };
 
 /**
  * Registers the embedded Postgres lifecycle for the enclosing `describe`. Read
@@ -49,6 +49,11 @@ export function useEmbeddedPostgres(
   }
 
   afterAll(async () => {
+    // End this suite's client before the cluster stops. `tempDb.cleanup()`
+    // also ends every client registered against this cluster, so this call
+    // is redundant defense in depth — it keeps the shutdown order visible
+    // here, not just inside the fixture.
+    await db?.$client.end({ timeout: 1 }).catch(() => {});
     await tempDb?.cleanup();
     tempDb = null;
     db = null;
@@ -58,6 +63,10 @@ export function useEmbeddedPostgres(
     get db() {
       if (!db) throw new Error("embedded Postgres is not started yet — read .db inside a test");
       return db;
+    },
+    get connectionString() {
+      if (!tempDb) throw new Error("embedded Postgres is not started yet — read .connectionString inside a test");
+      return tempDb.connectionString;
     },
   };
 }
