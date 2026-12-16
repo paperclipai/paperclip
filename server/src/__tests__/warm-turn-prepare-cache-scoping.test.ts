@@ -586,13 +586,13 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
         },
       })
       .where(eq(connectionGrants.id, orgGrant!.id));
-    await db.insert(connectionGrants).values({
+    const [otherAgentGrant] = await db.insert(connectionGrants).values({
       companyId: f.companyId,
       connectionId: conn!.id,
       kind: "agent",
       subjectAgentId: otherAgentId,
       status: "active",
-    });
+    }).returning();
 
     expect(diffFingerprints(base, await readFp())).toEqual([]);
 
@@ -600,13 +600,31 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
 
+    await db.insert(connectionGrantDelegations).values({
+      companyId: f.companyId,
+      grantId: otherAgentGrant!.id,
+      agentId: f.agentId,
+      createdByUserId: f.userId,
+    });
+    const afterSharedGrantDelegated = await readFp();
+    expect(diffFingerprints(base, afterSharedGrantDelegated).sort()).toEqual([
+      "connectionGrantAccessRev",
+      "connectionGrantsRev",
+    ]);
+
+    await db.update(connectionGrants)
+      .set({ status: "revoked", revokedAt: new Date(Date.now() + 8_000), updatedAt: new Date(Date.now() + 8_000) })
+      .where(eq(connectionGrants.id, otherAgentGrant!.id));
+    const afterSharedGrantRevoked = await readFp();
+    expect(diffFingerprints(afterSharedGrantDelegated, afterSharedGrantRevoked)).toEqual(["connectionGrantsRev"]);
+
     await secretsSvc.rotate(
       createdSecret.id,
       { value: "token-v3-manual-rotate" },
       { userId: f.userId },
     );
     const afterManualRotate = await readFp();
-    expect(diffFingerprints(base, afterManualRotate)).toEqual(["secretsRev"]);
+    expect(diffFingerprints(afterSharedGrantRevoked, afterManualRotate)).toEqual(["secretsRev"]);
 
     await db.insert(companySecretBindings).values({
       companyId: f.companyId,
