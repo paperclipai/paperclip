@@ -141,7 +141,7 @@ import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 type AgentConfigFormProps = {
   adapterModels?: AdapterModel[];
   onDirtyChange?: (dirty: boolean) => void;
-  onSaveActionChange?: (save: (() => void) | null) => void;
+  onSaveActionChange?: (save: (() => Promise<boolean> | boolean | void) | null) => void;
   onCancelActionChange?: (cancel: (() => void) | null) => void;
   onTestActionChange?: (test: (() => void) | null) => void;
   onTestActionStateChange?: (state: { disabled: boolean; pending: boolean }) => void;
@@ -722,10 +722,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     setEnvironmentEditorKey(key => key + 1);
   }, []);
 
-  const handleSave = useCallback(async () => {
-    if (isCreate) return;
+  const handleSave = useCallback(async (): Promise<boolean> => {
+    if (isCreate) return false;
     const flushResult = flushEnvironmentDraft();
-    if (flushResult.status === "blocked") return;
+    if (flushResult.status === "blocked") return false;
     const flushedEnv = flushResult.status === "flushed" ? flushResult.value : null;
     const nextOverlay = flushedEnv
       ? {
@@ -736,8 +736,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           },
         }
       : overlay;
-    if (!isOverlayDirty(nextOverlay)) return;
+    if (!isOverlayDirty(nextOverlay)) return true;
     await props.onSave(buildAgentUpdatePatch(props.agent, nextOverlay));
+    return true;
   }, [isCreate, isDirty, overlay, props]);
 
   useEffect(() => {
@@ -2886,6 +2887,8 @@ export type AdapterLoginPanelProps = AdapterLoginDescriptor & {
    * The address the customer has to open, once the server has produced one.
    */
   onPromptReady?: (authorizationUrl: string | null) => void;
+  /** Reports the active login session id (or null when idle/cleared). */
+  onSessionChange?: (sessionId: string | null) => void;
 };
 
 // The login panel dispatcher. It picks the panel from the projected panel mode,
@@ -2966,8 +2969,14 @@ function DisplayedCodeLoginPanel({
   onReopenAuthorization,
   onRetryReady,
   onLoginFailed,
+  onSessionChange,
 }: AdapterLoginPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+  useEffect(() => {
+    onSessionChangeRef.current?.(sessionId);
+  }, [sessionId]);
   const automaticComputer = Boolean(requiresAgent && !agentId && aiConnection);
   const cancellation = useAdapterLoginCancellation(loginActive, companyId, adapterType, false, sessionId, { environmentId, aiConnection });
   const [retrying, setRetrying] = useState(false);
@@ -3331,6 +3340,7 @@ function DisplayedCodeLoginPanel({
       : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!prompt && !failure)}
         failure={failure}
         failureMessage={requiresAgent ? startError ?? undefined : undefined}
@@ -3560,8 +3570,14 @@ function SubmittedBrowserCodeLoginPanel({
   onReopenAuthorization,
   onSubmitReady,
   onRetryReady,
+  onSessionChange,
 }: AdapterLoginPanelProps) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const onSessionChangeRef = useRef(onSessionChange);
+  onSessionChangeRef.current = onSessionChange;
+  useEffect(() => {
+    onSessionChangeRef.current?.(sessionId);
+  }, [sessionId]);
   const automaticComputer = Boolean(requiresAgent && !agentId && aiConnection);
   const cancellation = useAdapterLoginCancellation(loginActive, companyId, adapterType, true, sessionId, { environmentId, aiConnection });
   const [retrying, setRetrying] = useState(false);
@@ -4184,6 +4200,7 @@ function SubmittedBrowserCodeLoginPanel({
         : undefined;
     return (
       <ProviderSubscriptionCard
+        adapterType={adapterType}
         loading={retryLogin.isPending || (!authorizationUrl && !failure)}
         failure={failure}
         failureMessage={onboardingFailureMessage}

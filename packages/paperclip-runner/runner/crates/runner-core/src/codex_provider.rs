@@ -640,9 +640,11 @@ impl CodexProviderConfig {
                 "Codex cwd must be an existing absolute directory",
             ));
         }
+        const MAX_CODEX_LAUNCH_ARG_BYTES: usize = 65_536;
         if self.args.len() > 64
             || self.args.iter().any(|argument| {
-                argument.len() > 4096 || argument.chars().any(|character| character == '\0')
+                argument.len() > MAX_CODEX_LAUNCH_ARG_BYTES
+                    || argument.chars().any(|character| character == '\0')
             })
         {
             return Err(LocalRunnerError::invalid(
@@ -3758,9 +3760,9 @@ impl CodexProvider {
     pub(crate) fn fence_local_receipt_limit(
         &mut self,
     ) -> Result<FencedProviderOutput, LocalRunnerError> {
-        if self.config.provider != "codex" {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode") {
             return Err(LocalRunnerError::invalid(
-                "local receipt-limit fence requires Codex",
+                "local receipt-limit fence requires a local provider",
             ));
         }
         self.expected_shutdown = true;
@@ -5458,6 +5460,48 @@ done
         }
         assert!(!serialized.contains("network."));
         assert!(!serialized.contains("PAPERCLIP_RUN_ID"));
+    }
+
+    #[test]
+    fn codex_launch_validation_accepts_many_skill_roots_and_still_rejects_oversized_or_nul_args() {
+        let cwd = std::env::temp_dir();
+        let make_config = |args: Vec<String>| CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "codex-app-server-v1".to_owned(),
+            command: PathBuf::from("codex"),
+            args,
+            cwd: cwd.to_string_lossy().into_owned(),
+            model: Some("gpt-5.4".to_owned()),
+            provider_session_id: None,
+            instructions: "Follow instructions.".to_owned(),
+            approval_policy: "never".to_owned(),
+            read_only: false,
+            externally_sandboxed: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+
+        let rules = (0..40)
+            .map(|i| {
+                format!(
+                    "\"/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/{i:064x}\"=\"read\""
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let fs_arg = format!(
+            "permissions.paperclip-runner-workspace-only.filesystem={{\":root\"=\"none\",{rules}}}"
+        );
+        assert!(fs_arg.len() > 4096);
+        make_config(vec!["-c".to_owned(), fs_arg, "app-server".to_owned()])
+            .validate()
+            .expect("many local skill roots should stay within the bounded launch contract");
+
+        let oversized = "x".repeat(65_537);
+        assert!(make_config(vec![oversized]).validate().is_err());
+        assert!(make_config(vec!["bad\0arg".to_owned()]).validate().is_err());
+        assert!(make_config(vec!["a".to_owned(); 65]).validate().is_err());
     }
 
     #[cfg(unix)]

@@ -235,6 +235,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const store = journal(logRef);
       const writer = await store.claim({
         assertAuthority: () => options.assertWriterAuthority(input),
+        newRun: input.newRun,
         signal: input.signal,
       });
       const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, input.signal);

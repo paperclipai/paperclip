@@ -727,6 +727,7 @@ function InlineResolver({
           companyId={companyId}
           issueId={issueId}
           interactionId={item.subject.id}
+          initialInteraction={item.interaction}
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}

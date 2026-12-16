@@ -1,22 +1,280 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { issueComments, issueReadStates, type Db } from "@paperclipai/db";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
+import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
+import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
 
-export async function withConversationReadState<T extends { id: string }>(db: Db, companyId: string, userId: string, conversations: T[]) {
-  if (!conversations.length) return [] as Array<T & { isUnreadForMe: boolean; unreadMessageCount: number; lastExternalCommentAt: Date | null }>;
-  const rows = await db.select({
-    issueId: issueComments.issueId,
-    latest: sql<Date>`max(${issueComments.createdAt})`,
-    unreadMessageCount: sql<number>`count(*) filter (where ${issueComments.createdAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0)))`.mapWith(Number),
-  }).from(issueComments).leftJoin(issueReadStates, and(
-    eq(issueReadStates.companyId, companyId), eq(issueReadStates.issueId, issueComments.issueId), eq(issueReadStates.userId, userId),
-  )).where(and(eq(issueComments.companyId, companyId), inArray(issueComments.issueId, conversations.map(chat => chat.id)),
-    sql`${issueComments.deletedAt} is null`, sql`${issueComments.authorAgentId} is not null`,
+export type ConversationReadStateFields = {
+  isUnreadForMe: boolean;
+  unreadMessageCount: number;
+  lastExternalCommentAt: Date | null;
+  myLastTouchAt: Date | null;
+};
+
+type IssueRow = typeof issues.$inferSelect;
+
+function toDateOrNull(value: unknown): Date | null {
+  if (value instanceof Date) return value;
+  if (typeof value === "string" || typeof value === "number") {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+function buildConversationCommentLaterals(
+  db: Db,
+  companyId: string,
+  issueIdColumn: SQL.Aliased<string> | typeof issues.id | SQL<string>,
+  guardCondition?: SQL,
+) {
+  const baseCommentFilters = [
+    ...(guardCondition ? [guardCondition] : []),
+    eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueIdColumn),
+    sql`${issueComments.deletedAt} is null`,
+    sql`${issueComments.authorAgentId} is not null`,
     sql`${issueComments.authorType} is distinct from 'system'`,
     sql`${issueComments.presentation} ->> 'kind' is distinct from 'system_notice'`,
     eq(issueComments.origin, "comment"),
-  )).groupBy(issueComments.issueId);
-  const byId = new Map(rows.map(row => [row.issueId, row]));
-  return conversations.map(chat => ({ ...chat, isUnreadForMe: (byId.get(chat.id)?.unreadMessageCount ?? 0) > 0,
-    unreadMessageCount: byId.get(chat.id)?.unreadMessageCount ?? 0,
-    lastExternalCommentAt: byId.get(chat.id)?.latest ?? null }));
+  ];
+
+  const latestExternalComment = db
+    .select({
+      createdAt: issueComments.createdAt,
+    })
+    .from(issueComments)
+    .where(and(...baseCommentFilters))
+    .orderBy(desc(issueComments.createdAt))
+    .limit(1)
+    .as("latest_external_comment");
+
+  const unreadMessages = db
+    .select({
+      unreadCount: sql<number>`count(*)::int`.as("unread_count"),
+    })
+    .from(issueComments)
+    .where(
+      and(
+        sql`${latestExternalComment.createdAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0))`,
+        ...baseCommentFilters,
+        sql`${issueComments.createdAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0))`,
+      ),
+    )
+    .as("unread_messages");
+
+  return { latestExternalComment, unreadMessages };
+}
+
+function attachReadState<T extends object>(
+  item: T,
+  latest: unknown,
+  unreadCount: unknown,
+  lastReadAt: unknown = null,
+): T & ConversationReadStateFields {
+  const normalizedCount = Number(unreadCount ?? 0);
+  return {
+    ...item,
+    isUnreadForMe: normalizedCount > 0,
+    unreadMessageCount: normalizedCount,
+    lastExternalCommentAt: toDateOrNull(latest),
+    myLastTouchAt: toDateOrNull(lastReadAt),
+  };
+}
+
+function sqlNormalizedAgentUrlKey() {
+  return sql<string>`coalesce(nullif(trim(both '-' from regexp_replace(translate(replace(replace(${agents.name}, chr(304), 'i-'), chr(8490), 'k'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '[^a-z0-9]+', '-', 'g')), ''), ${agents.id}::text)`;
+}
+
+export async function withConversationReadState<T extends { id: string }>(
+  db: Db,
+  companyId: string,
+  userId: string,
+  conversations: T[],
+): Promise<Array<T & ConversationReadStateFields>> {
+  if (!conversations.length) return [];
+  const uniqueIds = [...new Set(conversations.map((chat) => chat.id))];
+  const { latestExternalComment, unreadMessages } = buildConversationCommentLaterals(
+    db,
+    companyId,
+    issues.id,
+  );
+  const rows = await db
+    .select({
+      issueId: issues.id,
+      latest: latestExternalComment.createdAt,
+      unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+      lastReadAt: issueReadStates.lastReadAt,
+    })
+    .from(issues)
+    .leftJoin(
+      issueReadStates,
+      and(
+        eq(issueReadStates.companyId, companyId),
+        eq(issueReadStates.issueId, issues.id),
+        eq(issueReadStates.userId, userId),
+      ),
+    )
+    .leftJoinLateral(latestExternalComment, sql`true`)
+    .leftJoinLateral(unreadMessages, sql`true`)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueIds)));
+  const byId = new Map(rows.map((row) => [row.issueId, row]));
+  return conversations.map((chat) => {
+    const state = byId.get(chat.id);
+    return attachReadState(chat, state?.latest ?? null, state?.unreadMessageCount ?? 0, state?.lastReadAt ?? null);
+  });
+}
+
+export async function listConversationsWithReadState(
+  db: Db,
+  input: {
+    companyId: string;
+    userId: string;
+    readCondition: SQL<boolean>;
+  },
+): Promise<Array<IssueRow & ConversationReadStateFields>> {
+  const { companyId, userId, readCondition } = input;
+  const { latestExternalComment, unreadMessages } = buildConversationCommentLaterals(
+    db,
+    companyId,
+    issues.id,
+  );
+  const rows = await db
+    .select({
+      issue: getTableColumns(issues),
+      latest: latestExternalComment.createdAt,
+      unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+      lastReadAt: issueReadStates.lastReadAt,
+    })
+    .from(issues)
+    .leftJoin(
+      issueReadStates,
+      and(
+        eq(issueReadStates.companyId, companyId),
+        eq(issueReadStates.issueId, issues.id),
+        eq(issueReadStates.userId, userId),
+      ),
+    )
+    .leftJoinLateral(latestExternalComment, sql`true`)
+    .leftJoinLateral(unreadMessages, sql`true`)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        eq(issues.conversationUserId, userId),
+        isNotNull(issues.conversationAgentId),
+        readCondition,
+      ),
+    )
+    .orderBy(desc(issues.updatedAt), asc(issues.id));
+
+  return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt));
+}
+
+export type ResolvedConversationByAgentRef =
+  | { status: "not_found" }
+  | { status: "ambiguous" }
+  | {
+      status: "found";
+      agent: { id: string; name: string };
+      conversation: (IssueRow & ConversationReadStateFields) | null;
+      readable: boolean;
+    };
+
+export async function getConversationByAgentRefWithReadState(
+  db: Db,
+  input: {
+    companyId: string;
+    userId: string;
+    agentRef: string;
+    readCondition: SQL<boolean>;
+  },
+): Promise<ResolvedConversationByAgentRef> {
+  const { companyId, userId, readCondition } = input;
+  const raw = input.agentRef.trim();
+  if (raw.length === 0) return { status: "not_found" };
+
+  const uuidLookup = isUuidLike(raw);
+  const urlKey = uuidLookup ? null : normalizeAgentUrlKey(raw);
+  if (!uuidLookup && !urlKey) return { status: "not_found" };
+
+  const matchedAgents = db.$with("matched_agents").as(
+    uuidLookup
+      ? db
+          .select({
+            id: agents.id,
+            name: agents.name,
+            companyId: agents.companyId,
+          })
+          .from(agents)
+          .where(and(eq(agents.id, raw), eq(agents.companyId, companyId)))
+          .limit(1)
+      : db
+          .select({
+            id: agents.id,
+            name: agents.name,
+            companyId: agents.companyId,
+          })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.companyId, companyId),
+              ne(agents.status, "terminated"),
+              eq(sqlNormalizedAgentUrlKey(), urlKey!),
+            ),
+          )
+          .limit(2),
+  );
+
+  const { latestExternalComment, unreadMessages } = buildConversationCommentLaterals(
+    db,
+    companyId,
+    issues.id,
+    isNotNull(issues.id),
+  );
+
+  const rows = await db
+    .with(matchedAgents)
+    .select({
+      agentId: matchedAgents.id,
+      agentName: matchedAgents.name,
+      issue: getTableColumns(issues),
+      readable: sql<boolean>`case when ${issues.id} is null then false else coalesce(${readCondition}, false) end`,
+      latest: latestExternalComment.createdAt,
+      unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+      lastReadAt: issueReadStates.lastReadAt,
+    })
+    .from(matchedAgents)
+    .leftJoin(
+      issues,
+      and(
+        eq(issues.companyId, companyId),
+        eq(issues.conversationAgentId, matchedAgents.id),
+        eq(issues.conversationUserId, userId),
+      ),
+    )
+    .leftJoin(
+      issueReadStates,
+      and(
+        isNotNull(issues.id),
+        eq(issueReadStates.companyId, companyId),
+        eq(issueReadStates.issueId, issues.id),
+        eq(issueReadStates.userId, userId),
+      ),
+    )
+    .leftJoinLateral(latestExternalComment, sql`true`)
+    .leftJoinLateral(unreadMessages, sql`true`);
+
+  if (rows.length === 0) return { status: "not_found" };
+  if (rows.length > 1) return { status: "ambiguous" };
+
+  const row = rows[0]!;
+  const agent = { id: row.agentId, name: row.agentName };
+  if (!row.issue?.id) {
+    return { status: "found", agent, conversation: null, readable: false };
+  }
+
+  return {
+    status: "found",
+    agent,
+    readable: Boolean(row.readable),
+    conversation: attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt),
+  };
 }

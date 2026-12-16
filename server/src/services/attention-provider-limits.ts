@@ -32,7 +32,9 @@ export async function scheduledProviderWaits(db: Db, companyId: string) {
     retryStatus: retry.status, due: retry.scheduledRetryAt }).from(retry)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, retry.retryOfRunId), eq(heartbeatRuns.companyId, companyId)))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId)))
-    .where(and(eq(retry.companyId, companyId), inArray(retry.status, ["scheduled_retry", "queued"]), usageLimitFailure,
+    .where(and(eq(retry.companyId, companyId),
+      sql`${retry.status} in ('scheduled_retry', 'queued') and ${retry.retryOfRunId} is not null`,
+      usageLimitFailure,
       sql`coalesce(${retry.issueId}::text, ${retry.nativeIssueId}::text, ${retry.contextSnapshot}->>'issueId',
         ${retry.contextSnapshot}->>'taskId', ${taskId}) = ${taskId}`,
       sql`not ${providerWorkResumed}`));
@@ -113,7 +115,7 @@ export async function attachProviderRetryChains(db: Db, companyId: string, items
       from chain c
       left join ${agentWakeupRequests} wake on c.parent_id is null
         and wake.company_id = ${companyId} and wake.run_id = c.id and wake.agent_id = c.agent_id
-        and wake.id::text = c.retry_request_id and wake.reason = 'task_retry'
+        and wake.id = ${textAsUuid(sql`c.retry_request_id`)} and wake.reason = 'task_retry'
         and wake.payload->>'issueId' = c.task_id
         and wake.payload#>>'{taskRetry,schema}' = 'paperclip.task-retry.v1'
         and wake.payload#>>'{taskRetry,generationId}' = c.retry_request_id

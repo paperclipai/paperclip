@@ -47,20 +47,29 @@ export function AgentChat() {
   const agent = rosterAgent ?? (historyAgent.data?.companyId === selectedCompanyId ? historyAgent.data : undefined);
   // Start resolving the chat by route ref immediately in parallel with the
   // agent roster and session reads so cold opens avoid a serial waterfall.
-  // Seed the canonical detail cache entry instead of keeping a second live
-  // useQuery source that could diverge on invalidation.
+  // Keep the in-flight response alive if agent + session settle mid-flight so
+  // chatKey reuses it instead of firing a duplicate GET /chats/:agentId.
+  const inFlightByRef = useRef<{
+    companyId: string;
+    agentRef: string;
+    promise: Promise<Issue | null>;
+  } | null>(null);
+  const readyAtStartRef = useRef(false);
+  readyAtStartRef.current = Boolean(agent && session.isFetched);
   useEffect(() => {
-    if (!enabled || !selectedCompanyId || !agentRef || (agent && session.isFetched)) return;
+    if (!enabled || !selectedCompanyId || !agentRef || readyAtStartRef.current) return;
     let cancelled = false;
     const byRefKey = queryKeys.agentChats.byRef(selectedCompanyId, agentRef);
-    void client
-      .fetchQuery({
-        queryKey: byRefKey,
-        queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
-        staleTime: 0,
-        gcTime: 0,
-      })
+    const promise = client.fetchQuery({
+      queryKey: byRefKey,
+      queryFn: () => agentChatsApi.get(selectedCompanyId, agentRef),
+      staleTime: 0,
+      gcTime: 0,
+    });
+    inFlightByRef.current = { companyId: selectedCompanyId, agentRef, promise };
+    void promise
       .then((prefetched) => {
+        if (inFlightByRef.current?.promise === promise) inFlightByRef.current = null;
         if (cancelled || !prefetched || prefetched.companyId !== selectedCompanyId) return;
         if (prefetched.id) {
           startIssueChatBootstrap(client, selectedCompanyId, prefetched.id, [
@@ -80,17 +89,42 @@ export function AgentChat() {
         }
       })
       .catch(() => {
+        if (inFlightByRef.current?.promise === promise) inFlightByRef.current = null;
         // Ignore speculative prefetch errors; the canonical chat query handles
         // error rendering and retries once agent + session settle.
       });
     return () => {
       cancelled = true;
+      if (inFlightByRef.current?.promise === promise) inFlightByRef.current = null;
     };
-  }, [enabled, selectedCompanyId, agentRef, agent, session.isFetched, client]);
+  }, [enabled, selectedCompanyId, agentRef, client]);
   const chatKey = queryKeys.agentChats.detail(selectedCompanyId, userId, agent?.id);
   const chat = useQuery({
     queryKey: chatKey,
-    queryFn: () => agentChatsApi.get(selectedCompanyId!, agent!.id),
+    staleTime: 30_000,
+    queryFn: async () => {
+      const pending = inFlightByRef.current;
+      if (
+        pending &&
+        pending.companyId === selectedCompanyId &&
+        (agent!.id === pending.agentRef || agentRouteRef(agent!) === pending.agentRef)
+      ) {
+        try {
+          const resolved = await pending.promise;
+          if (
+            resolved === null ||
+            (resolved.companyId === selectedCompanyId &&
+              resolved.conversationAgentId === agent!.id &&
+              (resolved.conversationUserId ?? null) === userId)
+          ) {
+            return resolved;
+          }
+        } catch {
+          // Fall through to canonical detail read on error.
+        }
+      }
+      return agentChatsApi.get(selectedCompanyId!, agent!.id);
+    },
     initialData: () => {
       if (!enabled || !agent || !session.isSuccess) return undefined;
       return client.getQueryData<Issue[]>(queryKeys.agentChats.list(selectedCompanyId, userId))

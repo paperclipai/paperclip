@@ -61,10 +61,10 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
               scope?.leaseId ? eq(environmentLeases.id, scope.leaseId) : undefined,
               scope?.runId ? eq(environmentLeases.heartbeatRunId, scope.runId) : undefined,
               cursor ? gt(environmentLeases.id, cursor) : undefined,
-              kind === "orphanLease" ? and(eq(environmentLeases.status, "active"),
+              kind === "orphanLease" ? and(sql`${environmentLeases.status} = 'active'`,
                 or(isNull(environmentLeases.heartbeatRunId), inArray(heartbeatRuns.status, TERMINAL)))
-                : sql`${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,schema}' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
-                  and ${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending'`,
+                : sql`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'schema' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
+                  and ${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`,
             )).orderBy(asc(environmentLeases.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, runId: row.runId,
             dueAt: kind === "orphanLease"

@@ -7,7 +7,7 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
@@ -26,6 +26,7 @@ import { normalizeTransportHomeEnvironment, preconfiguredCodexHome, usesPreconfi
 import { isAcpxCanonicalInputMethod } from "../drivers/acpx/profile-extensions.js";
 import { RunnerdTraceFrameIndex } from "./runnerd-trace-frame-index.js";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
+import { createPollBackoff, waitPollDelay } from "./poll-backoff.js";
 import { resolveCodexCommand } from "../drivers/codex/codex-command.js";
 import { isCanonicalProviderEventType } from "../provider-events.js";
 import { execFileSync } from "node:child_process";
@@ -910,6 +911,27 @@ async function awaitProviderDrainBarrier(input: {
     }
   }
   return false;
+}
+
+const RECOVERY_BINDING_PASSTHROUGH_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "harness.ready", "session.started", "session.resumed",
+]);
+const TURN_TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled",
+]);
+
+export function firstCommittedEventAfter<T extends { sourceSeq: number }>(
+  events: readonly T[],
+  sourceSeq: number,
+): T | undefined {
+  let low = 0;
+  let high = events.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (events[mid]!.sourceSeq > sourceSeq) high = mid;
+    else low = mid + 1;
+  }
+  return events[low];
 }
 
 export function committedEventWindowComplete(state: { committedEvents: readonly { sourceSeq: number }[]; ackedSourceSeq: number } | undefined): boolean {
@@ -1946,6 +1968,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   environment?: NodeJS.ProcessEnv;
+  inheritControllerNetworkSettings?: boolean;
   /** Provider system instructions supplied by a native execution caller. */
   baseInstructions?: string;
   closeGraceMs?: number;
@@ -4117,7 +4140,7 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
   }
   if (input.provider === "opencode") {
     return {
-      ...createSanitizedOpenCodeRunnerEnvironment(input.options.environment),
+      ...createSanitizedOpenCodeRunnerEnvironment(input.options.environment, input.options.inheritControllerNetworkSettings),
       PAPERCLIP_OPENCODE_PERMISSION_MODE:
         input.options.opencodePermissionMode ?? "allow",
       PAPERCLIP_OPENCODE_RUNTIME_DIR:
@@ -4207,6 +4230,12 @@ export function createCapabilityRunnerdProviderEnvironment(input: Parameters<typ
   return applyProviderObservabilityEnvironment(createCapabilityRunnerdProviderEnvironmentBase(input), input.options.observability, input.provider === "acpx");
 }
 
+const CONTROLLER_NETWORK_ENVIRONMENT_KEYS = [
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+] as const;
+
 export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "PAPERCLIP_AI_PROVIDER_KEY",
   "PAPERCLIP_AI_PROVIDER_URL",
@@ -4243,8 +4272,15 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
 
 export function createSanitizedOpenCodeRunnerEnvironment(
   source: NodeJS.ProcessEnv | undefined,
+  inheritControllerNetworkSettings = true,
 ): NodeJS.ProcessEnv {
   const candidate = { ...process.env, ...source };
+  if (!inheritControllerNetworkSettings) {
+    for (const key of CONTROLLER_NETWORK_ENVIRONMENT_KEYS) {
+      delete candidate[key];
+      if (source?.[key] !== undefined) candidate[key] = source[key];
+    }
+  }
   for (const key of [
     "PAPERCLIP_AGENT_KEY_ID",
     "PAPERCLIP_AGENT_PUBLIC_KEY",
@@ -4397,6 +4433,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       throw new Error("runner_attachment_download_invalid_receipt");
     }
     let result: Record<string, unknown> = {};
+    const attachmentPoll = createPollBackoff({ maxDelayMs: 50 });
     while (!this.#closed && this.#core === core && this.#durableTurnId === turnId && this.#waitNow() < deadline) {
       this.#throwIfFailed();
       this.#assertRunWorkAdmission("runner.attachment.download");
@@ -4406,7 +4443,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         result = record(record(event.envelope.payload).payload);
         break;
       }
-      await new Promise(resolveWait => setTimeout(resolveWait, 50));
+      await waitPollDelay(attachmentPoll.nextDelayMs(deadline - this.#waitNow()));
     }
     const path = result.path;
     if (result.status !== "ready" || this.#durableTurnId !== turnId
@@ -4667,7 +4704,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               options.acpxAgent ?? "codex",
             ).env
           : options.provider === "opencode"
-            ? createSanitizedOpenCodeRunnerEnvironment(options.environment)
+            ? createSanitizedOpenCodeRunnerEnvironment(options.environment, options.inheritControllerNetworkSettings)
             : options.provider === "claude_managed"
               ? createSanitizedClaudeManagedEnvironment(options.environment)
               : options.provider === "aws_agentcore"
@@ -5076,6 +5113,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const core = this.#core;
     if (core === null) throw new Error("native_runner_authority_unavailable");
     let reportedReconnectWait = false;
+    const reconnectPoll = createPollBackoff({ maxDelayMs: 25 });
     while (Date.now() < deadline) {
       this.#throwIfFailed();
       const connectionCount = core.activeRunnerConnectionCount();
@@ -5103,10 +5141,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           "native_runner_warm_attachment_runner_exited: runner exited before authority rotation",
         );
       }
-      await Promise.race([
-        new Promise<void>((resolveWait) => setTimeout(resolveWait, 25)),
-        this.#failureSignal,
-      ]);
+      await waitPollDelay(reconnectPoll.nextDelayMs(deadline - Date.now()), [this.#failureSignal]);
     }
     throw new Error(
       `provider_transport_failed: warm runner did not re-authenticate within ${this.options.runnerReconnectGraceMs ?? 5_000}ms`,
@@ -5250,6 +5285,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     });
     const closed = this.#closedSignal.then(() => { throw new Error("runnerd transport closed during provider startup"); });
     void closed.catch(() => undefined);
+    const retryPoll = createPollBackoff({ stepsMs: [5, 10, 25, 50, 100, 250] });
     try {
       while (!episode.claimed) {
         assertPending();
@@ -5272,7 +5308,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           // A generic RPC error cannot prove refusal. Keep this exact pending claim quiet.
           assertPending();
           if (error === expired) throw error;
-          await Promise.race([new Promise(resolve => setTimeout(resolve, 250)), deadline, closed]);
+          await waitPollDelay(retryPoll.nextDelayMs(episode.deadline! - Date.now()), [deadline, closed]);
           continue;
         }
         assertPending();
@@ -5288,7 +5324,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             }
             assertPending();
             if (error === expired) throw error;
-            await Promise.race([new Promise(resolve => setTimeout(resolve, 250)), deadline, closed]);
+            await waitPollDelay(retryPoll.nextDelayMs(episode.deadline! - Date.now()), [deadline, closed]);
             continue;
           }
         }
@@ -5399,8 +5435,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw new Error("native_runner_resume_reconciliation_expired");
       }
     }
+    const measureAttachStep = <T>(name: string, fn: () => Promise<T>): Promise<T> =>
+      this.options.measureOperation ? this.options.measureOperation(name, fn) : fn();
     if (this.#releaseEpisode) await this.#resumeReleasedRunner(input.runId);
-    await this.#awaitWarmRunAttachmentReady();
+    await measureAttachStep("runner.attach.readiness", () => this.#awaitWarmRunAttachmentReady());
     if (retainingSource && !core.semanticToolResultsSettled()) {
       throw new NativeRunnerSourceReconciliationRequiredError("semantic");
     }
@@ -5423,7 +5461,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       : null;
     const previousRelease = this.#controlPlaneRelease;
     const previousCheckpoint = this.#controlPlaneCheckpoint;
-    let previousReleased = false;
+    const previousReleaseState: { promise: Promise<unknown> | null; done: boolean } = {
+      promise: null,
+      done: false,
+    };
     let activationStarted = false;
     try {
       this.#assertStartupOpen();
@@ -5503,13 +5544,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // provider process. Pi must use the same absolute cold-admission budget
       // as startup/recovery even though its Runner authority remains warm.
       // Other providers retain the ordinary command bound.
-      await this.#waitCommand(
+      await measureAttachStep("runner.attach.command", () => this.#waitCommand(
         "run.attach",
         commandId,
         this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
           : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline),
         true,
-      );
+      ));
       const attached = core.getCommand(commandId);
       if (attached?.status !== "completed") {
         throw new Error("native_runner_prp_run_rotation_failed");
@@ -5519,20 +5560,32 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       core.rotateRunIdentity(desired, runAttachTemplate);
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
-        const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
-        const artifact = this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact
-          ?? approvedRunnerArtifact(this.options.runnerBinary ?? defaultCapabilityRunnerdBinary());
-        for (;;) {
-          this.#assertStartupOpen();
-          const physical = await this.options.readRunnerState();
-          const proof = inspectWarmRunTransition({ controlPlaneState: core.store.state, runnerState: physical,
-            expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
-          if (proof && recoveryIdentityMatches(proof.runnerIdentity, desired)) {
-            await previousRelease?.(); previousReleased = true; break;
+        await measureAttachStep("runner.attach.physical_proof", async () => {
+          const deadline = Math.min(Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
+          const artifact = this.#relaunchedRunnerArtifact ?? this.options.runnerArtifact
+            ?? approvedRunnerArtifact(this.options.runnerBinary ?? defaultCapabilityRunnerdBinary());
+          const statePoll = createPollBackoff({ maxDelayMs: 25 });
+          for (;;) {
+            this.#assertStartupOpen();
+            const physical = await this.options.readRunnerState!();
+            const proof = inspectWarmRunTransition({ controlPlaneState: core.store.state, runnerState: physical,
+              expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+            if (proof && recoveryIdentityMatches(proof.runnerIdentity, desired)) {
+              // Runner has physically rotated to `desired` and is already listening
+              // on `desired`'s route. Start closing the superseded route in parallel
+              // with activating the new route; settle it before returning or failing.
+              if (previousRelease) {
+                previousReleaseState.promise = Promise.resolve().then(() => previousRelease());
+                void previousReleaseState.promise.catch(() => undefined);
+              } else {
+                previousReleaseState.done = true;
+              }
+              break;
+            }
+            if (Date.now() >= deadline || await this.#runnerHasExited()) throw new Error("native_runner_warm_transition_activation_pending");
+            await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
           }
-          if (Date.now() >= deadline || await this.#runnerHasExited()) throw new Error("native_runner_warm_transition_activation_pending");
-          await new Promise<void>(done => setTimeout(done, 100));
-        }
+        });
       }
       await registration?.activate?.();
       if (registration?.failure) {
@@ -5543,32 +5596,41 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         });
       }
       await this.#awaitRegistrationReady(registration?.ready);
-      const activationDeadline = Math.min(
-        Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
-      while (
-        !recoveryIdentityMatches(core.store.state.identity, desired) ||
-        core.store.state.warmTransition !== undefined ||
-        core.activeRunnerConnectionCount() === 0
-      ) {
-        this.#assertStartupOpen();
-        if (
-          Date.now() >= activationDeadline ||
-          (await this.#runnerHasExited())
+      await measureAttachStep("runner.attach.activation_wait", async () => {
+        const activationDeadline = Math.min(
+          Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
+        const activationPoll = createPollBackoff({ maxDelayMs: 10 });
+        while (
+          !recoveryIdentityMatches(core.store.state.identity, desired) ||
+          core.store.state.warmTransition !== undefined ||
+          core.activeRunnerConnectionCount() === 0
         ) {
-          throw new Error("native_runner_warm_transition_activation_pending");
+          this.#assertStartupOpen();
+          if (
+            Date.now() >= activationDeadline ||
+            (await this.#runnerHasExited())
+          ) {
+            throw new Error("native_runner_warm_transition_activation_pending");
+          }
+          await waitPollDelay(activationPoll.nextDelayMs(activationDeadline - Date.now()));
         }
-        await new Promise<void>((resolveWait) => setTimeout(resolveWait, 10));
-      }
-      this.#assertStartupOpen();
-      if (retainingSource) await core.flushCheckpoint();
+        this.#assertStartupOpen();
+        if (retainingSource) await core.flushCheckpoint();
+      });
       this.#eventIdentity = structuredClone(desired);
       this.#retainedSourceIdentity = null;
       this.#eventSourceSeq = 0;
       this.#deferredTurnStartEvents = [];
       this.#durableTurnId = desired.turnId;
       this.#wakePump();
-      if (!previousReleased) await previousRelease?.();
-      previousReleased = true;
+      if (previousReleaseState.promise) {
+        const pendingRelease = previousReleaseState.promise;
+        previousReleaseState.promise = null;
+        await pendingRelease;
+      } else if (!previousReleaseState.done) {
+        await previousRelease?.();
+      }
+      previousReleaseState.done = true;
       this.#controlPlaneRelease = registration?.release ?? null;
       this.#controlPlaneCheckpoint = registration?.checkpoint ?? null;
       this.#releaseEpisode = null;
@@ -5581,9 +5643,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
+      if (previousReleaseState.promise) {
+        await previousReleaseState.promise.catch(() => undefined);
+        previousReleaseState.promise = null;
+        previousReleaseState.done = true;
+      }
       if (!this.#closed) {
-        this.#controlPlaneRelease = previousReleased ? null : previousRelease;
-        this.#controlPlaneCheckpoint = previousReleased ? null : previousCheckpoint;
+        this.#controlPlaneRelease = previousReleaseState.done ? null : previousRelease;
+        this.#controlPlaneCheckpoint = previousReleaseState.done ? null : previousCheckpoint;
       }
       await Promise.resolve()
         .then(() => registration?.release())
@@ -5593,10 +5660,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // both routes unavailable; neither remains an ordinary-work owner.
         this.#controlPlaneRelease = null;
         this.#controlPlaneCheckpoint = null;
-        if (!previousReleased) {
+        if (!previousReleaseState.done) {
           await Promise.resolve()
             .then(() => previousRelease?.())
             .catch(() => undefined);
+          previousReleaseState.done = true;
         }
         this.#failTransport(failure);
       }
@@ -6271,11 +6339,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               Math.max(closeDeadline, Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS));
             return !probe.answered || probe.value;
           };
+          const exitPoll = createPollBackoff({ maxDelayMs: 25 });
           while (
             (await adoptedAlive()) &&
             Date.now() < closeDeadline
           ) {
-            await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+            await waitPollDelay(exitPoll.nextDelayMs(closeDeadline - Date.now()));
           }
           if (await adoptedAlive()) {
             await closeStepWithin(timings, "adoptedExitProbe", async () => adoptedRunner.signal?.("SIGKILL"),
@@ -7577,15 +7646,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             disableProjectInstructions: this.options.disableCodexProjectInstructions,
             readOnlyRoots: [
               ...trustedRuntimeReadOnlyRoots(this.options.environment),
-              ...(runtimeContext
-                ? [
-                    resolve(codexHome, "skills"),
-                    runtimeContext.instructions.bundle.rootPath,
-                    ...runtimeContext.skills.map(
-                      (skill) => skill.bundle.rootPath,
-                    ),
-                  ]
-                : []),
+              ...codexRuntimeContextReadOnlyRoots(
+                codexHome,
+                runtimeContext,
+                this.options.runnerFilesystemRoot,
+              ),
             ],
           });
       }
@@ -8769,7 +8834,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : undefined;
       const event =
         deferredEvent ??
-        events.find((candidate) => candidate.sourceSeq > this.#eventSourceSeq);
+        firstCommittedEventAfter(events, this.#eventSourceSeq);
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         return this.#deferredTurnStartEvents.length > 0 ? "held" : "none";
@@ -8783,9 +8848,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           `PRP provider event window advanced past source sequence ${this.#eventSourceSeq + 1}`,
         );
       }
-      if (this.#recoveryTurnBindingPending && ![
-        "harness.ready", "session.started", "session.resumed",
-      ].includes(event.eventType)) {
+      if (this.#recoveryTurnBindingPending && !RECOVERY_BINDING_PASSTHROUGH_EVENT_TYPES.has(event.eventType)) {
         // Reconnection can deliver mid-turn items before thread/read obtains
         // the authenticated active provider turn. Retain canonical events,
         // not notifications rehydrated with an empty/stale turn identity.
@@ -8829,12 +8892,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       const terminalWhileTurnStartPending =
         this.#turnStartResponsePending &&
-        ([
-          "turn.completed",
-          "turn.failed",
-          "turn.interrupted",
-          "turn.cancelled",
-        ].includes(event.eventType) ||
+        (TURN_TERMINAL_EVENT_TYPES.has(event.eventType) ||
           (event.eventType === "provider.event" &&
             unwrapRunnerdProviderNotifications(eventPayload).some(
               (notification) => notification.method === "turn/completed",
@@ -9725,6 +9783,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           },
         );
         const authenticated = (async () => {
+          const authPoll = createPollBackoff({ maxDelayMs: 25 });
           while (
             !processSettled &&
             !this.#closed &&
@@ -9737,7 +9796,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               this.#core.activeRunnerConnectionCount() === 1
             )
               return true;
-            await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+            await waitPollDelay(authPoll.nextDelayMs(deadline - Date.now()));
           }
           return false;
         })();
@@ -9888,9 +9947,10 @@ async function awaitProbeCleanup<T>(pending: Promise<T>, deadline: number, detai
   } finally { clearTimeout(timeout); }
 }
 async function awaitProbeProof(proven: () => boolean, deadline: number, detail: string): Promise<void> {
+  const probePoll = createPollBackoff({ maxDelayMs: 100 });
   while (!proven()) {
     if (Date.now() >= deadline) throw new Error(`Native probe retirement remains unconfirmed while ${detail}; recovery state retained.`);
-    await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))));
+    await waitPollDelay(probePoll.nextDelayMs(deadline - Date.now()));
   }
 }
 

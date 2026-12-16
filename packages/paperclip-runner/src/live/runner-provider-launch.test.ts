@@ -209,4 +209,102 @@ describe("built-in provider launch preparation", () => {
         .toThrow("runner_prepared_launch_working_directory_invalid");
     }
   });
+
+  it("collapses per-session remote skill roots under context/skills so non-external-sandbox remote Codex launches stay within arg bounds", () => {
+    const runnerFilesystemRoot = "/home/runner/.paperclip/sessions/019f6b9d-e844-4900-a154-b5cdc5da7489/filesystem";
+    const digest = "a".repeat(64);
+    const runtimeContext = {
+      schema: "paperclip.runtime-context.v1",
+      aggregateDigest: digest,
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: `${runnerFilesystemRoot}/context/instructions`,
+          digest,
+          fileCount: 1,
+          totalBytes: 12,
+        },
+        workingCopy: null,
+      },
+      skills: Array.from({ length: 40 }, (_, index) => ({
+        key: `skill-${index}`,
+        runtimeName: `skill-${index}`,
+        versionId: null,
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: `${runnerFilesystemRoot}/context/skills/${index}-${String(index).padStart(12, "b")}`,
+          digest,
+          fileCount: 1,
+          totalBytes: 12,
+        },
+      })),
+      mcp: { bindingId: "mcp-1", servers: [] },
+    } as unknown as NonNullable<RunnerProviderLaunchRequirements["runtimeContext"]>;
+
+    const launch = createRunnerProviderLaunch(
+      { ...requirements, readOnly: false, runtimeContext },
+      {
+        ...environment,
+        options: {
+          environment: { HOME: "/home/runner", PATH: "/usr/bin" },
+          runnerFilesystemRoot,
+        },
+      },
+    );
+    const args = launch.args as string[];
+    const workspaceFs = args.find((arg) => arg.startsWith("permissions.paperclip-runner-workspace-only.filesystem="))!;
+    expect(workspaceFs).toContain(`"${runnerFilesystemRoot}/context/skills"="read"`);
+    expect(workspaceFs).not.toContain(`${runnerFilesystemRoot}/context/skills/0-`);
+    expect(Math.max(...args.map((arg) => arg.length))).toBeLessThanOrEqual(4096);
+  });
+
+  it("preserves individual local skill bundle roots outside a per-session context/skills directory", () => {
+    const digest = "c".repeat(64);
+    const skillRoot = `/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/${digest}`;
+    const runtimeContext = {
+      schema: "paperclip.runtime-context.v1",
+      aggregateDigest: digest,
+      instructions: {
+        entryPath: "AGENTS.md",
+        bundle: {
+          schema: "paperclip.runtime-asset.v1",
+          rootPath: `/Users/example/.paperclip/instances/default/runtime-context-assets/bundles/${"d".repeat(64)}`,
+          digest,
+          fileCount: 1,
+          totalBytes: 12,
+        },
+        workingCopy: null,
+      },
+      skills: [
+        {
+          key: "local-skill",
+          runtimeName: "local-skill",
+          versionId: null,
+          bundle: {
+            schema: "paperclip.runtime-asset.v1",
+            rootPath: skillRoot,
+            digest,
+            fileCount: 1,
+            totalBytes: 12,
+          },
+        },
+      ],
+      mcp: { bindingId: "mcp-1", servers: [] },
+    } as unknown as NonNullable<RunnerProviderLaunchRequirements["runtimeContext"]>;
+
+    const launch = createRunnerProviderLaunch(
+      { ...requirements, readOnly: false, runtimeContext },
+      {
+        ...environment,
+        options: {
+          environment: { HOME: "/Users/example", PATH: "/usr/bin" },
+        },
+      },
+    );
+    const args = launch.args as string[];
+    const workspaceFs = args.find((arg) => arg.startsWith("permissions.paperclip-runner-workspace-only.filesystem="))!;
+    expect(workspaceFs).toContain(`"${skillRoot}"="read"`);
+    expect(workspaceFs).not.toContain('"/Users/example/.paperclip/instances/default/runtime-context-assets/bundles"="read"');
+  });
 });

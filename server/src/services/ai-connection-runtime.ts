@@ -1,3 +1,4 @@
+import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
@@ -9,7 +10,7 @@ import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promi
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { type Db, companySecrets, connectionGrants } from "@paperclipai/db";
+import { type Db, aiProviderDefaults, companySecrets, connectionGrants } from "@paperclipai/db";
 import {
   AI_CONNECTION_CAPABILITIES,
   aiConnectionMetadataSchema, aiRoutingHarness,
@@ -30,6 +31,7 @@ import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import { prepareAntigravityCredentialWriteback } from "./native-runtime/antigravity-runner-credentials.js";
 import { quotaCredentialHash, quotaCredentialRecovery, RetiredCredentialRecoveryError } from "./quota-credential-recovery.js";
 import { bindRetainedAiCredentialHome, reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "./retained-ai-credential-cleanup.js";
+import { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 export function isAiConnectionBusy(error: unknown): error is HttpError {
   return error instanceof HttpError && error.status === 422 &&
@@ -42,13 +44,7 @@ export function isAiConnectionIncompatible(error: unknown): error is HttpError {
     (error.details as { code?: unknown } | undefined)?.code === "ai_connection_incompatible";
 }
 
-/** The remote project authentication check could not finish; no conflict was found or ruled out. */
-export class ManagedProjectAuthCheckUnavailableError extends Error {
-  constructor(readonly outcome: string) {
-    super(`Paperclip could not check the environment's project authentication settings (${outcome}). The run did not start; it can be retried.`);
-    this.name = "ManagedProjectAuthCheckUnavailableError";
-  }
-}
+export { ManagedProjectAuthCheckUnavailableError } from "./managed-project-auth-check-unavailable-error.js";
 
 function projectAuthConflict(files: string[]) {
   return unprocessable(
@@ -142,6 +138,7 @@ export async function assertManagedAiProjectAuth(
       : provider === "openai"
         ? [".codex/config.toml"]
         : [];
+  if (!files.length) return;
   const pattern =
     "apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider[[:space:]]*=|env_key[[:space:]]*=|experimental_bearer_token|cli_auth_credentials_store";
   if (target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && files.length) {
@@ -209,29 +206,43 @@ done`,
       );
     return;
   }
+  const directories: string[] = [];
   let directory =
     typeof config.cwd === "string" ? path.resolve(config.cwd) : process.cwd();
   for (;;) {
-    for (const relative of files) {
-      try {
-        const content = await readFile(path.join(directory, relative), "utf8");
-        const inspected = relative === ".codex/config.toml"
-          ? content.split(/\r?\n/).filter(line => !/^\s*#/.test(line)).join("\n")
-          : content;
-        if (
-          /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
-            inspected,
-          )
-        ) {
-          throw projectAuthConflict([relative]);
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
+    directories.push(directory);
     const parent = path.dirname(directory);
     if (parent === directory) break;
     directory = parent;
+  }
+  const checks = directories.flatMap((dir) =>
+    files.map((relative) => ({
+      relative,
+      promise: readFile(path.join(dir, relative), "utf8").then(
+        (content) => ({ status: "ok" as const, content }),
+        (error: NodeJS.ErrnoException) =>
+          error.code === "ENOENT"
+            ? { status: "missing" as const }
+            : { status: "error" as const, error },
+      ),
+    })),
+  );
+  const results = await Promise.all(checks.map((check) => check.promise));
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i]!;
+    if (result.status === "missing") continue;
+    if (result.status === "error") throw result.error;
+    const relative = checks[i]!.relative;
+    const inspected = relative === ".codex/config.toml"
+      ? result.content.split(/\r?\n/).filter((line) => !/^\s*#/.test(line)).join("\n")
+      : result.content;
+    if (
+      /apiKeyHelper|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|model_provider\s*=|env_key\s*=|experimental_bearer_token|cli_auth_credentials_store/.test(
+        inspected,
+      )
+    ) {
+      throw projectAuthConflict([relative]);
+    }
   }
 }
 
@@ -270,15 +281,23 @@ export async function prepareManagedAiRuntime(
       );
   }
   const harness = aiRoutingHarness(input.adapterType, input.config.provider, input.config.acpxAgent);
-  await assertManagedAiProjectAuth(input.config, harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider);
   const service = aiConnectionService(db);
-  let selection = await service.select({
-    ...input,
-    userId: input.responsibleUserId,
-    model: input.config.model,
-    runnerProvider: input.config.provider,
-    acpxAgent: input.config.acpxAgent,
-  });
+  const [projectAuthResult, selectionResult] = await Promise.allSettled([
+    assertManagedAiProjectAuth(
+      input.config,
+      harness === "claude_local" ? "anthropic" : harness === "codex_local" ? "openai" : input.binding.provider,
+    ),
+    service.select({
+      ...input,
+      userId: input.responsibleUserId,
+      model: input.config.model,
+      runnerProvider: input.config.provider,
+      acpxAgent: input.config.acpxAgent,
+    }),
+  ]);
+  if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
+  if (selectionResult.status === "rejected") throw selectionResult.reason;
+  const selection = selectionResult.value;
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
   void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
   const subscriptionFile =
@@ -287,36 +306,97 @@ export async function prepareManagedAiRuntime(
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
   try {
-    const selectedGrantId = selection.grant.id;
-    selection = await service.select({
-      ...input,
-      userId: input.responsibleUserId,
-      model: input.config.model,
-      runnerProvider: input.config.provider,
-      acpxAgent: input.config.acpxAgent,
-    });
-    if (selection.grant.id !== selectedGrantId)
-      throw unprocessable(
-        "The selected default changed. Retry this execution.",
-      );
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
     const noAuth = routing?.auth === "none";
     if (!noAuth && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
+    const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
-      const [currentGrant] = await db.select({ refs: connectionGrants.credentialSecretRefs, status: connectionGrants.status })
-        .from(connectionGrants).where(and(eq(connectionGrants.companyId, input.companyId), eq(connectionGrants.id, selection.grant.id)));
-      const currentRef = currentGrant?.refs.find(ref => ref.configPath === "ai.credential");
-      if (currentGrant?.status !== "active" || currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) return undefined;
       // The share lock waits behind a rotating writer, so the read after
       // resolution sees a concurrent rotation instead of the pre-rotation
       // version. A lock takes no new row version and aborts no admission.
-      return (await db.select({ epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
-        .from(companySecrets).where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, credentialRef.secretId))).for("share"))[0];
+      const fromQuery = db
+        .select({
+          refs: connectionGrants.credentialSecretRefs,
+          status: connectionGrants.status,
+          epoch: companySecrets.aiSessionEpoch,
+          version: companySecrets.latestVersion,
+          ...(checkResponsibleDefault ? { defaultGrantId: aiProviderDefaults.grantId } : {}),
+        })
+        .from(connectionGrants);
+      if (typeof (fromQuery as { innerJoin?: unknown }).innerJoin === "function") {
+        const joinedQuery = fromQuery.innerJoin(
+          companySecrets,
+          and(
+            eq(companySecrets.companyId, connectionGrants.companyId),
+            eq(companySecrets.id, credentialRef.secretId),
+          ),
+        );
+        const queryWithDefault = checkResponsibleDefault
+          ? joinedQuery.leftJoin(
+              aiProviderDefaults,
+              and(
+                eq(aiProviderDefaults.companyId, connectionGrants.companyId),
+                eq(aiProviderDefaults.userId, input.responsibleUserId!),
+                eq(aiProviderDefaults.provider, input.binding.provider),
+              ),
+            )
+          : joinedQuery;
+        const [row] = await queryWithDefault
+          .where(
+            and(
+              eq(connectionGrants.companyId, input.companyId),
+              eq(connectionGrants.id, selection.grant.id),
+            ),
+          )
+          .for("share", { of: companySecrets });
+        if (checkResponsibleDefault && row && row.defaultGrantId !== selection.grant.id) {
+          throw unprocessable("The selected default changed. Retry this execution.");
+        }
+        if (!row || row.status !== "active") return undefined;
+        const currentRef = row.refs.find((ref) => ref.configPath === "ai.credential");
+        if (currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
+          return undefined;
+        }
+        return { epoch: row.epoch, version: row.version };
+      }
+      const [currentGrant] = await db
+        .select({ refs: connectionGrants.credentialSecretRefs, status: connectionGrants.status })
+        .from(connectionGrants)
+        .where(and(eq(connectionGrants.companyId, input.companyId), eq(connectionGrants.id, selection.grant.id)));
+      const currentRef = currentGrant?.refs.find((ref) => ref.configPath === "ai.credential");
+      if (currentGrant?.status !== "active" || currentRef?.secretId !== credentialRef.secretId || currentRef.versionSelector !== credentialRef.versionSelector) {
+        return undefined;
+      }
+      return (
+        await db
+          .select({ epoch: companySecrets.aiSessionEpoch, version: companySecrets.latestVersion })
+          .from(companySecrets)
+          .where(and(eq(companySecrets.companyId, input.companyId), eq(companySecrets.id, credentialRef.secretId)))
+          .for("share")
+      )[0];
     };
     const { value, freshness } = await (async () => {
-      if (noAuth) return { value: "", freshness: undefined };
+      if (noAuth) {
+        if (checkResponsibleDefault) {
+          const [currentDefault] = await db
+            .select({ grantId: aiProviderDefaults.grantId })
+            .from(aiProviderDefaults)
+            .where(
+              and(
+                eq(aiProviderDefaults.companyId, input.companyId),
+                eq(aiProviderDefaults.userId, input.responsibleUserId!),
+                eq(aiProviderDefaults.provider, input.binding.provider),
+              ),
+            )
+            .limit(1);
+          if (currentDefault?.grantId !== selection.grant.id) {
+            throw unprocessable("The selected default changed. Retry this execution.");
+          }
+        }
+        return { value: "", freshness: undefined };
+      }
       // Recovering a rotated quota token can advance the secret version during
       // the first read. Re-read the saved credential, retaining the epoch guard
       // against a concurrent reconnect or explicit rotation.
@@ -410,7 +490,7 @@ export async function prepareManagedAiRuntime(
     }
     const projected = routing ? managedProviderRouting(routing, harness, value, typeof input.config.model === "string" ? input.config.model : "") : undefined;
     if (projected) {
-      const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+      const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
       if (projected.env.ANTHROPIC_CUSTOM_HEADERS && customHeaders !== undefined) {
         // Preserve secret references until adapter resolution; the adapter merges
