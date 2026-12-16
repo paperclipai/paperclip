@@ -388,13 +388,13 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
 
     await db
       .update(toolProfiles)
-      .set({ metadata: { source: "connection_intent", connectionId: conn!.id }, updatedAt: new Date(Date.now() + 25_000) })
+      .set({ updatedAt: new Date(Date.now() + 25_000) })
       .where(eq(toolProfiles.id, managedAppProfile!.id));
     expect(diffFingerprints(afterManagedBoundToOther, await readFp())).toEqual([]);
 
     await db
       .update(toolProfiles)
-      .set({ status: "active", updatedAt: new Date(Date.now() + 30_000) })
+      .set({ metadata: { source: "connection_intent", connectionId: conn!.id }, status: "active", updatedAt: new Date(Date.now() + 30_000) })
       .where(eq(toolProfiles.id, managedAppProfile!.id));
     const afterBoundManagedRevived = await readFp();
     expect(diffFingerprints(afterManagedBoundToOther, afterBoundManagedRevived)).toEqual(["toolAuthPoliciesRev"]);
