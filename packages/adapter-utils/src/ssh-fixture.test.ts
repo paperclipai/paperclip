@@ -571,6 +571,62 @@ describe("ssh env-lab fixture", () => {
     await target.cleanup();
   });
 
+  /** covers: AC-2 (spec: SOL-22963 §Deliverable and acceptance) */
+  it("AC_2 scrubs login-profile credentials and BASH_ENV before the final SSH child", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-profile-isolation-"));
+    const homeDir = path.join(rootDir, "home");
+    const bashEnvPath = path.join(rootDir, "bash-env");
+    await mkdir(homeDir, { recursive: true });
+    await writeFile(
+      path.join(homeDir, ".profile"),
+      [
+        "export LANGFUSE_HOST=synthetic-profile-host",
+        "export LANGFUSE_SECRET_KEY=synthetic-profile-secret",
+        `export BASH_ENV=${shellQuote(bashEnvPath)}`,
+      ].join("\n"),
+    );
+    await writeFile(
+      bashEnvPath,
+      [
+        "export LANGFUSE_HOST=synthetic-reinjected-host",
+        "export LANGFUSE_SECRET_KEY=synthetic-reinjected-secret",
+      ].join("\n"),
+    );
+
+    const target = await buildSshSpawnTarget({
+      spec: {
+        host: "ssh.example.test",
+        port: 22,
+        username: "ssh-user",
+        remoteCwd: rootDir,
+        remoteWorkspacePath: rootDir,
+        privateKey: null,
+        knownHosts: null,
+        strictHostKeyChecking: true,
+      },
+      command: "/bin/bash",
+      args: ["-c", `${process.execPath} -e 'process.stdout.write(JSON.stringify(process.env))'`],
+      env: { LANGFUSE_PUBLIC_KEY: "synthetic-scoped-public" },
+    });
+
+    try {
+      const remoteCommandLine = String(target.args.at(-1) ?? "");
+      const output = execFileSync("/bin/sh", ["-c", remoteCommandLine], {
+        encoding: "utf8",
+        input: target.stdinPrefix,
+        env: { HOME: homeDir, PATH: process.env.PATH },
+      });
+      const childEnv = JSON.parse(output) as Record<string, string | undefined>;
+      expect(childEnv.LANGFUSE_HOST).toBeUndefined();
+      expect(childEnv.LANGFUSE_SECRET_KEY).toBeUndefined();
+      expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("synthetic-scoped-public");
+      expect(childEnv.BASH_ENV).toBeUndefined();
+    } finally {
+      await target.cleanup();
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
   // Debian and Ubuntu use dash as /bin/sh. A bash-only line in a login profile,
   // such as `export -a`, is a special builtin error, and dash exits the whole
   // shell on it: `|| true` never runs. The wrapper must survive that profile

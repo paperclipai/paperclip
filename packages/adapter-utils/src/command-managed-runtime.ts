@@ -667,6 +667,7 @@ export async function prepareCommandManagedRuntime(input: {
       command: isolatedInstall.command,
       args: isolatedInstall.args,
       cwd: commandCwd,
+      env: { BASH_ENV: "", ENV: "" },
       timeoutMs,
     });
     // A failed install is not always fatal: the CLI may already be on PATH

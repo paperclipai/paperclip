@@ -88,7 +88,11 @@ import {
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
-import { wrapPosixCommandWithAgentEnvIsolation } from "./agent-env-isolation.js";
+import {
+  isolateAgentShellStartupEnv,
+  trustedAgentShellStartupEnvKeys,
+  wrapPosixCommandWithAgentEnvIsolation,
+} from "./agent-env-isolation.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
   runWithRuntimeParent,
@@ -870,12 +874,13 @@ async function ensureSandboxCommandResolvable(
         command: "sh",
         args: shellCommandArgs(installCommand),
         explicitEnvKeys: Object.keys(env),
+        trustedShellStartupEnvKeys: trustedAgentShellStartupEnvKeys(env),
       });
       const installResult = await runner.execute({
         command: isolatedInstall.command,
         args: isolatedInstall.args,
         cwd: target.remoteCwd,
-        env,
+        env: isolateAgentShellStartupEnv(env),
         timeoutMs: installTimeoutMs,
       });
       if (installResult.timedOut) {
@@ -975,12 +980,16 @@ export async function runAdapterExecutionTargetProcess(
         command: execCommand,
         args: execArgs,
         explicitEnvKeys: Object.keys(env),
+        trustedShellStartupEnvKeys: trustedAgentShellStartupEnvKeys(env),
       });
       const result = await runner.execute({
         command: isolatedCommand.command,
         args: isolatedCommand.args,
         cwd: target.remoteCwd,
-        env,
+        // Prevent the wrapper shell from sourcing ambient startup code before
+        // its in-shell scrub can run. The scrub removes these empty sentinels
+        // before it execs the agent child.
+        env: isolateAgentShellStartupEnv(env),
         stdin: options.stdin,
         timeoutMs: options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
         ...(options.useSession !== undefined ? { useSession: options.useSession } : {}),
@@ -1116,12 +1125,13 @@ export async function runAdapterExecutionTargetShellCommand(
       command: shellCommand,
       args: shellCommandArgs(command),
       explicitEnvKeys: Object.keys(env),
+      trustedShellStartupEnvKeys: trustedAgentShellStartupEnvKeys(env),
     });
     return await requireSandboxRunner(target).execute({
       command: isolatedCommand.command,
       args: isolatedCommand.args,
       cwd: target.remoteCwd,
-      env,
+      env: isolateAgentShellStartupEnv(env),
       timeoutMs: (options.timeoutSec ?? 15) * 1000,
       onLog,
     });
@@ -2328,6 +2338,8 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       ),
       cwd: target.remoteCwd,
       env: {
+        BASH_ENV: "",
+        ENV: "",
         PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge",
       },
       timeoutMs,
@@ -2701,6 +2713,8 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
             args: shellCommandArgs(`node ${shellQuote(remoteScriptPath)}`),
             cwd: target.remoteCwd,
             env: {
+              BASH_ENV: "",
+              ENV: "",
               PAPERCLIP_PROCESS_SESSION_DIR: sessionDir,
               ...commandEnv,
               PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge",
@@ -3425,14 +3439,27 @@ for (const key of Object.keys(childEnv)) {
   if (key.toUpperCase().startsWith("LANGFUSE_")) delete childEnv[key];
 }
 Object.assign(childEnv, config.env || {});
-delete childEnv.PAPERCLIP_PROCESS_SESSION_DIR;
-delete childEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
+// Startup-file carriers are ambient code execution, not scoped credentials.
+// Deny them after applying config.env so the final child shell cannot restore
+// a credential that this wrapper removed.
+const managedLauncherDir = typeof childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR === "string"
+  ? childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR.replace(/\\/+$/, "")
+  : null;
+const trustedBashEnv = managedLauncherDir && childEnv.BASH_ENV === managedLauncherDir + "/.bashrc"
+  ? childEnv.BASH_ENV
+  : null;
+const isolatedChildEnv = { ...childEnv };
+delete isolatedChildEnv.BASH_ENV;
+delete isolatedChildEnv.ENV;
+if (trustedBashEnv) isolatedChildEnv.BASH_ENV = trustedBashEnv;
+delete isolatedChildEnv.PAPERCLIP_PROCESS_SESSION_DIR;
+delete isolatedChildEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
 
 // I1: exactly one child process per emitted wrapper. Do not add a second
 // tracked child handle.
 const child = spawn(config.command, Array.isArray(config.args) ? config.args : [], {
   cwd: config.cwd || process.cwd(),
-  env: childEnv,
+  env: isolatedChildEnv,
   stdio: ["pipe", "pipe", "pipe"],
 });
 
@@ -3520,14 +3547,27 @@ for (const key of Object.keys(childEnv)) {
   if (key.toUpperCase().startsWith("LANGFUSE_")) delete childEnv[key];
 }
 Object.assign(childEnv, config.env || {});
-delete childEnv.PAPERCLIP_PROCESS_SESSION_DIR;
-delete childEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
+// Startup-file carriers are ambient code execution, not scoped credentials.
+// Deny them after applying config.env so the final child shell cannot restore
+// a credential that this wrapper removed.
+const managedLauncherDir = typeof childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR === "string"
+  ? childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR.replace(/\\/+$/, "")
+  : null;
+const trustedBashEnv = managedLauncherDir && childEnv.BASH_ENV === managedLauncherDir + "/.bashrc"
+  ? childEnv.BASH_ENV
+  : null;
+const isolatedChildEnv = { ...childEnv };
+delete isolatedChildEnv.BASH_ENV;
+delete isolatedChildEnv.ENV;
+if (trustedBashEnv) isolatedChildEnv.BASH_ENV = trustedBashEnv;
+delete isolatedChildEnv.PAPERCLIP_PROCESS_SESSION_DIR;
+delete isolatedChildEnv.PAPERCLIP_PROCESS_SESSION_COMMAND_B64;
 
 // I1: exactly one child process per emitted wrapper. Do not add a second
 // tracked child handle.
 const child = spawn(config.command, Array.isArray(config.args) ? config.args : [], {
   cwd: config.cwd || process.cwd(),
-  env: childEnv,
+  env: isolatedChildEnv,
   stdio: ["pipe", "pipe", "pipe"],
 });
 
