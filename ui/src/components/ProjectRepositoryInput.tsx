@@ -7,8 +7,16 @@ import { useQueryView } from "./QueryView";
 
 export const repositoryOptionsKey = (companyId: string) => ["project-repositories", companyId] as const;
 
-export function useProjectRepositoryOptions(companyId: string) {
-  return useQuery({ queryKey: repositoryOptionsKey(companyId), queryFn: () => projectsApi.repositoryOptions(companyId), staleTime: 30_000 });
+export const PROJECT_REPOSITORY_OPTIONS_STALE_TIME_MS = 5 * 60_000;
+
+export function useProjectRepositoryOptions(companyId: string, options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: repositoryOptionsKey(companyId),
+    queryFn: () => projectsApi.repositoryOptions(companyId),
+    enabled: Boolean(companyId) && (options?.enabled ?? true),
+    staleTime: PROJECT_REPOSITORY_OPTIONS_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
 }
 
 export function ProjectRepositoryInput({ companyId, selected, onChange, onConnect, disabled, defaultId, onDefaultChange }: {
