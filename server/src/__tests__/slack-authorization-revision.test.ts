@@ -174,6 +174,53 @@ describeDatabase("Slack authorization revision", () => {
     expect(await own.revision()).not.toBe(afterEntry);
   });
 
+  it("invalidates on empty-string or non-string policy selectors and non-connection entries carrying another connectionId", async () => {
+    const own = await fixture();
+    const [otherApp] = await db.insert(toolApplications).values({ companyId: own.company.id, name: "Other", type: "mcp_http" }).returning();
+    const [otherConnection] = await db.insert(toolConnections).values({ companyId: own.company.id, applicationId: otherApp.id, name: "Other", uid: randomUUID(), transport: "mcp_remote" }).returning();
+
+    const beforeEmptyPolicy = await own.revision();
+    const [emptyConnectionPolicy] = await db.insert(toolPolicies).values({
+      companyId: own.company.id,
+      name: `Empty selector ${randomUUID()}`,
+      policyType: "block",
+      selectors: { connectionId: "", agentIds: [own.agent.id] },
+    }).returning();
+    const afterEmptyPolicy = await own.revision();
+    expect(afterEmptyPolicy).not.toBe(beforeEmptyPolicy);
+
+    await db.update(toolPolicies).set({ enabled: false }).where(eq(toolPolicies.id, emptyConnectionPolicy.id));
+    const afterEmptyPolicyToggle = await own.revision();
+    expect(afterEmptyPolicyToggle).not.toBe(afterEmptyPolicy);
+
+    const [nonStringPolicy] = await db.insert(toolPolicies).values({
+      companyId: own.company.id,
+      name: `Array selector ${randomUUID()}`,
+      policyType: "block",
+      selectors: { connectionId: [otherConnection.id], agentId: "" },
+    }).returning();
+    const afterNonStringPolicy = await own.revision();
+    expect(afterNonStringPolicy).not.toBe(afterEmptyPolicyToggle);
+
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, nonStringPolicy.id));
+    const afterNonStringDelete = await own.revision();
+    expect(afterNonStringDelete).not.toBe(afterNonStringPolicy);
+
+    const [toolNameEntry] = await db.insert(toolProfileEntries).values({
+      companyId: own.company.id,
+      profileId: own.profile.id,
+      selectorType: "tool_name",
+      toolName: "slack.post_message",
+      connectionId: otherConnection.id,
+      effect: "include",
+    }).returning();
+    const afterToolNameInsert = await own.revision();
+    expect(afterToolNameInsert).not.toBe(afterNonStringDelete);
+
+    await db.update(toolProfileEntries).set({ effect: "exclude" }).where(eq(toolProfileEntries.id, toolNameEntry.id));
+    expect(await own.revision()).not.toBe(afterToolNameInsert);
+  });
+
   it("ignores message activity that cannot change authorization", async () => {
     const f = await fixture();
     const before = await f.revision();
