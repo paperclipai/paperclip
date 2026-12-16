@@ -521,6 +521,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
   it("reports usageKnown only when every counted event is a complete per-run record", async () => {
     const companyId = randomUUID();
     const knownAgentId = randomUUID();
+    const knownProjectId = randomUUID();
     const mixedAgentId = randomUUID();
     await db.insert(companies).values({
       id: companyId,
@@ -532,11 +533,12 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       id, companyId, name: `Agent ${index}`, role: "engineer", status: "active",
       adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
     })));
+    await db.insert(projects).values({ id: knownProjectId, companyId, name: "Verified project" });
     const perRun = { source: "provider_reported", tokenAccounting: { version: "per-run/v1", completeness: "complete" } };
     const base = { companyId, provider: "anthropic", biller: "anthropic", billingType: "metered_api", model: "claude-test",
       inputTokens: 100, cachedInputTokens: 10, outputTokens: 20, costCents: 5, occurredAt: new Date() };
     await db.insert(costEvents).values([
-      { ...base, agentId: knownAgentId, pricingProvenance: perRun },
+      { ...base, agentId: knownAgentId, projectId: knownProjectId, pricingProvenance: perRun },
       { ...base, agentId: mixedAgentId, pricingProvenance: perRun },
       { ...base, agentId: mixedAgentId, pricingProvenance: { source: "provider_reported" } },
     ]);
@@ -549,7 +551,13 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       inputTokens: 200, cachedInputTokens: 20, outputTokens: 40, usageKnown: false,
     });
     expect(await costs.byBiller(companyId)).toEqual([expect.objectContaining({ inputTokens: 300, usageKnown: false })]);
-    expect((await costs.byUser(companyId)).rows.every(row => typeof row.inputTokens === "number")).toBe(true);
+    expect((await costs.byUser(companyId)).rows).toEqual([
+      expect.objectContaining({ userId: null, inputTokens: 300, usageKnown: false }),
+    ]);
+    expect(await costs.byProject(companyId)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projectId: knownProjectId, inputTokens: 100, usageKnown: true }),
+      expect.objectContaining({ projectId: null, inputTokens: 200, usageKnown: false }),
+    ]));
   });
 
   it("reports usageKnown from the accounting receipt saved on a native run", async () => {
@@ -2352,6 +2360,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 40000,
           cachedInputTokens: 4000,
           outputTokens: 8000,
+          usageKnown: false,
         },
         {
           projectId: null,
@@ -2364,6 +2373,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 20000,
           cachedInputTokens: 2000,
           outputTokens: 4000,
+          usageKnown: false,
         },
       ]);
 
@@ -2393,6 +2403,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 80,
           cachedInputTokens: 20,
           outputTokens: 30,
+          usageKnown: false,
         },
         {
           projectId: projectB,
@@ -2405,6 +2416,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 40,
           cachedInputTokens: 5,
           outputTokens: 15,
+          usageKnown: false,
         },
         {
           projectId: null,
@@ -2417,6 +2429,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           inputTokens: 50,
           cachedInputTokens: 0,
           outputTokens: 10,
+          usageKnown: false,
         },
       ]);
 
@@ -2679,6 +2692,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
             userName: "Alice",
             userImage: "https://img/alice.png",
             eventCount: 4,
+            usageKnown: false,
             estimatedEventCount: 1,
             unpricedEventCount: 0,
             costCents: 125,
@@ -2693,6 +2707,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
             userName: "Carol",
             userImage: "https://img/carol.png",
             eventCount: 1,
+            usageKnown: false,
             estimatedEventCount: 0,
             unpricedEventCount: 1,
             costCents: 20,
@@ -2707,6 +2722,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
             userName: null,
             userImage: null,
             eventCount: 2,
+            usageKnown: false,
             estimatedEventCount: 0,
             unpricedEventCount: 0,
             costCents: 12,
@@ -2721,6 +2737,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
             userName: "Former user",
             userImage: null,
             eventCount: 1,
+            usageKnown: false,
             estimatedEventCount: 0,
             unpricedEventCount: 0,
             costCents: 8,
@@ -2735,6 +2752,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
             userName: "Bob",
             userImage: null,
             eventCount: 0,
+            usageKnown: true,
             estimatedEventCount: 0,
             unpricedEventCount: 0,
             costCents: 0,
