@@ -88,6 +88,8 @@ PATCH /api/agents/{agentId}
 }
 ```
 
+`runtimeConfig` replaces the stored value. To remove the AI connection pin of an agent, send the current `runtimeConfig` with `"aiConnection": null`. When `runtimeConfig` does not include `aiConnection`, the pin stays. Only a board user can remove a pin. An agent that tries gets `403`.
+
 ### Protected environment variables
 
 A plugin environment driver can declare `protectedEnvironmentKeys`: variables
