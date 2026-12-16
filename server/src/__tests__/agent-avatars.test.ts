@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { transform } from "esbuild";
 import { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { bundleRuntime } from "../../scripts/bundle-runtime.mjs";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import path from "node:path";
 import express from "express";
@@ -23,7 +28,11 @@ import { authorizationReadScope } from "../services/authorization-read-scope.js"
 import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createAgentAvatarService, avatarCacheKey, type AgentAvatarRequest } from "../services/agent-avatars.js";
-import { createAgentAvatarPool } from "../services/agent-avatar-pool.js";
+import {
+  createAgentAvatarPool,
+  DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+  shouldUseTsxWorkerBootstrap,
+} from "../services/agent-avatar-pool.js";
 import { agentAvatarRoutes } from "../routes/agent-avatars.js";
 
 const request: AgentAvatarRequest = { appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false };
@@ -408,4 +417,179 @@ describe("on-demand agent avatars", () => {
     expect(offlineDb.select).not.toHaveBeenCalled();
     expect(offlineDb.execute).not.toHaveBeenCalled();
   });
+
+  it("uses tsx worker bootstrap only for TypeScript sources without an inherited tsx loader and keeps workers warm for 5 minutes", () => {
+    expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: false, execArgv: [] })).toBe(false);
+    expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: false, execArgv: ["--import", "tsx"] })).toBe(false);
+    expect(shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true, execArgv: [] })).toBe(true);
+    expect(
+      shouldUseTsxWorkerBootstrap({
+        isTypeScriptSource: true,
+        execArgv: ["--import", "file:///node_modules/tsx/dist/loader.mjs"],
+      }),
+    ).toBe(false);
+    expect(DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS).toBe(5 * 60_000);
+  });
+
+  it("renders PNGs from TypeScript source when Node inherits --import tsx in process.execArgv", async () => {
+    const execFileAsync = promisify(execFile);
+    const dir = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-inherited-tsx-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const poolModuleUrl = new URL("../services/agent-avatar-pool.ts", import.meta.url).href;
+    const sharedModuleUrl = new URL("../../../packages/shared/src/index.ts", import.meta.url).href;
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const runnerPath = path.join(dir, "inherited-tsx-probe.ts");
+    await writeFile(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+
+    await writeFile(
+      runnerPath,
+      [
+        `import { appearanceForPalette } from ${JSON.stringify(sharedModuleUrl)};`,
+        `import { createAgentAvatarPool, shouldUseTsxWorkerBootstrap } from ${JSON.stringify(poolModuleUrl)};`,
+        "if (shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true })) {",
+        '  throw new Error("Expected inherited tsx loader to disable tsImport eval bootstrap");',
+        "}",
+        "const pool = createAgentAvatarPool(1);",
+        'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
+        'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
+      ].join("\n"),
+    );
+
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+
+    const { stdout } = await execFileAsync(process.execPath, ["--import", tsxLoaderUrl, runnerPath], {
+      cwd: serverRoot,
+      env,
+      timeout: 15_000,
+    });
+    const parsed = JSON.parse(stdout) as { pngBase64: string };
+    const png = Buffer.from(parsed.pngBase64, "base64");
+    expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
+  }, 20_000);
+
+  it("renders PNGs from the compiled runtime bundle in plain Node without loading tsx and exits cleanly while idle", async () => {
+    const execFileAsync = promisify(execFile);
+    const root = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-runtime-bundle-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+
+    const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
+    await symlink(path.join(repoRoot, "node_modules"), path.join(root, "node_modules"), "dir");
+    await mkdir(path.join(root, "server", "node_modules", "@paperclipai"), { recursive: true });
+    await symlink(
+      path.join(repoRoot, "packages", "shared"),
+      path.join(root, "server", "node_modules", "@paperclipai", "shared"),
+      "dir",
+    );
+    await symlink(
+      path.join(serverRoot, "node_modules", "sharp"),
+      path.join(root, "server", "node_modules", "sharp"),
+      "dir",
+    );
+    await mkdir(path.join(root, "server", "node_modules", "tsx"), { recursive: true });
+    await writeFile(
+      path.join(root, "server", "node_modules", "tsx", "package.json"),
+      JSON.stringify({ name: "tsx", type: "module", exports: { "./esm/api": "./poison.mjs" } }),
+    );
+    await writeFile(
+      path.join(root, "server", "node_modules", "tsx", "poison.mjs"),
+      'throw new Error("tsx must not load in compiled runtime bundle");\n',
+    );
+    await writeFile(path.join(root, "server", "package.json"), JSON.stringify({ name: "@paperclipai/server", type: "module" }));
+
+    const distServices = path.join(root, "server", "dist", "services");
+    await mkdir(distServices, { recursive: true });
+    for (const name of ["agent-avatar-pool", "agent-avatar-worker"]) {
+      const tsSource = await readFile(new URL(`../services/${name}.ts`, import.meta.url), "utf8");
+      const compiled = await transform(tsSource, { loader: "ts", format: "esm", target: "node24" });
+      await writeFile(path.join(distServices, `${name}.js`), compiled.code);
+    }
+
+    const entry = path.join(root, "server", "dist", "index.js");
+    await writeFile(
+      entry,
+      [
+        'import { appearanceForPalette } from "@paperclipai/shared";',
+        'import { createAgentAvatarPool } from "./services/agent-avatar-pool.js";',
+        "const pool = createAgentAvatarPool(1);",
+        'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
+        'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
+      ].join("\n"),
+    );
+
+    const outdir = path.join(root, "server", "dist-runtime");
+    const bundled = await bundleRuntime({ entry, outdir });
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+
+    const { stdout } = await execFileAsync(process.execPath, [bundled.outfile], {
+      cwd: path.join(root, "server"),
+      env,
+      timeout: 15_000,
+    });
+    const parsed = JSON.parse(stdout) as { pngBase64: string };
+    const png = Buffer.from(parsed.pngBase64, "base64");
+    expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
+  }, 20_000);
+
+  it("renders and caches cold default HTTP /api/agent-avatars/cap-v1/* requests in memory without remote storage round-trips", async () => {
+    const previousEnv = {
+      PAPERCLIP_STORAGE_PROVIDER: process.env.PAPERCLIP_STORAGE_PROVIDER,
+      PAPERCLIP_STORAGE_S3_BUCKET: process.env.PAPERCLIP_STORAGE_S3_BUCKET,
+      PAPERCLIP_STORAGE_S3_REGION: process.env.PAPERCLIP_STORAGE_S3_REGION,
+    };
+    process.env.PAPERCLIP_STORAGE_PROVIDER = "s3";
+    process.env.PAPERCLIP_STORAGE_S3_BUCKET = "avatar-cold-unreachable-test";
+    process.env.PAPERCLIP_STORAGE_S3_REGION = "us-east-1";
+
+    const send = vi.spyOn(S3Client.prototype, "send").mockImplementation(async () => {
+      throw new Error("Remote S3 storage must not be called for deterministic cap-v1 avatars");
+    });
+
+    try {
+      const render = vi.fn(async () => Buffer.from("memory-only-png"));
+      const memoryService = createAgentAvatarService(null, render);
+      const coalesced = await Promise.all(Array.from({ length: 6 }, () => memoryService.get(request)));
+      expect(render).toHaveBeenCalledTimes(1);
+      expect(coalesced.every((item) => item.bytes.equals(Buffer.from("memory-only-png")))).toBe(true);
+      expect((await memoryService.get(request)).etag).toBe(coalesced[0]!.etag);
+      expect(render).toHaveBeenCalledTimes(1);
+
+      const routes = agentAvatarRoutes();
+      cleanups.push(() => routes.close());
+      const app = express();
+      app.use("/api", routes.router);
+      const server = await new Promise<Server>((resolve) => {
+        const running = app.listen(0, "127.0.0.1", () => resolve(running));
+      });
+      cleanups.push(() => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+      });
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/agent-avatars/cap-v1/arctic-blue/rest.png?size=24&scale=2`;
+
+      const coldResponses = await Promise.all(Array.from({ length: 4 }, () => fetch(url)));
+      for (const response of coldResponses) {
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toContain("immutable");
+        const bytes = Buffer.from(await response.arrayBuffer());
+        expect(await sharp(bytes).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
+      }
+      expect(send).not.toHaveBeenCalled();
+
+      const etag = coldResponses[0]!.headers.get("etag")!;
+      const warm304 = await fetch(url, { headers: { "If-None-Match": etag } });
+      expect(warm304.status).toBe(304);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      send.mockRestore();
+      for (const [key, value] of Object.entries(previousEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }, 20_000);
 });
