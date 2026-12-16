@@ -11,6 +11,7 @@ import { readNativeFinalizationUpgradeReadiness } from "../native-runtime/native
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../native-runtime/native-active-runs.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
 import { HttpError } from "../../errors.js";
+import { markTransientUpgradeReadinessCensusMiss } from "./upgrade-readiness-census-miss.js";
 
 const MAX_UPGRADE_RUNS = 1_000;
 const POST_RESULT_INSPECTION_BUDGET_MS = 2_000;
@@ -24,6 +25,7 @@ type Candidate = { id: string; recoverable: boolean; restartable?: boolean; reta
 /** Cloud repeats this probe, so an unchanged header is not read or decrypted again.
  * A row revision means something in one database only: each handle has its own memo. */
 const upgradeHeaders = new WeakMap<Db, ReturnType<typeof createNativeRunnerUpgradeHeaderMemo>>();
+const consecutiveCensusMisses = new WeakMap<Db, number>();
 
 /** An observation for Cloud's optional rollout policy, never execution authority.
  * Only explicit upgrade probes read the database; ordinary drain reads stay local.
@@ -109,8 +111,14 @@ export async function readUpgradeReadiness(db: Db, input: {
     where r.status = 'running'
     limit ${MAX_UPGRADE_RUNS + 1}) q ${header.join}`);
   }, { accessMode: "read only" }).catch(error => {
-    throw censusBudgetFailure(error, performance.now() - censusStarted, headers.known !== "{}") ?? error;
+    const consecutiveMisses = (consecutiveCensusMisses.get(db) ?? 0) + 1;
+    const failure = censusBudgetFailure(error, performance.now() - censusStarted, headers.known !== "{}", consecutiveMisses);
+    if (!failure) throw error;
+    consecutiveCensusMisses.set(db, consecutiveMisses);
+    if (consecutiveMisses === 1) markTransientUpgradeReadinessCensusMiss(failure);
+    throw failure;
   });
+  consecutiveCensusMisses.delete(db);
   const candidates: Candidate[] = [];
   for (const row of rows) {
     const remote = remoteWorkspaceRunReferenceSchema.safeParse(row.remoteWorkspace);
@@ -146,7 +154,7 @@ export async function readUpgradeReadiness(db: Db, input: {
   }, retained } };
 }
 
-function censusBudgetFailure(error: unknown, elapsedMs: number, rememberedHeaders: boolean) {
+function censusBudgetFailure(error: unknown, elapsedMs: number, rememberedHeaders: boolean, consecutiveMisses: number) {
   let reason: string | undefined;
   for (let cause = error, depth = 0; cause && typeof cause === "object" && depth < 4 && !reason; depth++) {
     reason = CENSUS_BUDGET_FAILURES[String((cause as { code?: unknown }).code)];
@@ -154,7 +162,7 @@ function censusBudgetFailure(error: unknown, elapsedMs: number, rememberedHeader
   }
   if (!reason) return undefined;
   const failure = new HttpError(503, "Upgrade readiness census did not finish within its database budget", {
-    code: "upgrade_readiness_census_unavailable", reason, elapsedMs: Math.round(elapsedMs), rememberedHeaders });
+    code: "upgrade_readiness_census_unavailable", reason, elapsedMs: Math.round(elapsedMs), rememberedHeaders, consecutiveMisses });
   failure.cause = error;
   return failure;
 }
