@@ -73,6 +73,7 @@ import {
   REUSE_CHAT_ATTACHMENT_TOOL_DEFINITION,
 } from "./chat-attachment-reuse.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import {
   buildNativeExecutionWithCheckpoint,
@@ -745,6 +746,27 @@ describe("a source stopped because a newer GitHub review replaced it", () => {
       expect(rebindNativeSessionCheckpoint({ previousRun: { ...previousRun(), errorCode }, currentExecution: current }), errorCode)
         .toMatchObject({ sessionId: "provider-thread-123", identity: { runId: currentRunId, sessionId: normalizedSessionId } });
     }
+  });
+});
+
+describe("a source whose restart recovery was blocked", () => {
+  it("continues the task in a fresh provider session with the same workspace", () => {
+    const current = execution(currentRunId);
+    const source = { ...previousRun(), errorCode: "native_restart_recovery_blocked" };
+    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
+    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+      const built = execution(currentRunId);
+      built.session.normalizedSessionId = sessionId;
+      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+      return built;
+    });
+    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+    expect(result.checkpoint).toBeNull();
+    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+    expect(result.execution.task.prompt).toContain("complete handoff");
+    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+    expect(result.execution.workspace).toEqual(current.workspace);
   });
 });
 
@@ -2212,6 +2234,63 @@ const recoveryFakeCodex = resolve(
         expect(userStopped?.id).toBe(previousRunId);
         expect(buildNativeExecutionWithCheckpoint({ previousRun: userStopped, normalizedSessionId, buildExecution }))
           .toMatchObject({ normalizedSessionId, checkpoint: { sessionId: "provider-thread-123", identity: { runId: currentRunId } } });
+      } finally {
+        await database.cleanup();
+      }
+    }, 60_000);
+
+    it("starts every chat follow-up after a blocked restart recovery in a fresh session, past unstarted follow-ups", async () => {
+      const database = await startEmbeddedPostgresTestDatabase("paperclip-native-restart-blocked-source-");
+      const db = createDb(database.connectionString);
+      try {
+        await db.insert(companies).values({ id: companyId, name: "Blocked restart recovery", issuePrefix: "NRB" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Native runner" });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Keep answering the chat" });
+        const at = (second: number) => new Date(Date.UTC(2026, 11, 16, 21, 30, second));
+        const blocked = previousRun();
+        const blockedCheckpoint = { ...blocked.runnerProfileJson.sessionCheckpoint, semanticResult: null, activeTurnId: null,
+          terminal: null, terminalTurns: [] };
+        const source = { ...blocked, runnerProfileJson: { ...blocked.runnerProfileJson, sessionCheckpoint: blockedCheckpoint } };
+        await db.insert(heartbeatRuns).values({ ...source, status: "failed", errorCode: "native_restart_recovery_blocked",
+          error: "native_interruption_deadline_exceeded", runtimeMode: "native", nativeIssueId: issueId,
+          runnerInstanceId: randomUUID(), createdAt: at(0), resultJson: { workspaceRestoreFailure: "restore_failed" } });
+        await db.insert(nativeRunFinalizations).values({ runId: previousRunId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_restart_recovery_blocked", resultId: null });
+        const unstartedId = randomUUID();
+        const inherited = rebindNativeSessionCheckpoint({ previousRun: { ...source, errorCode: null },
+          currentExecution: execution(unstartedId) });
+        expect(inherited).not.toBeNull();
+        await db.insert(heartbeatRuns).values({ id: unstartedId, companyId, agentId, status: "failed",
+          errorCode: "native_continuation_requires_reconciliation", error: "native_controller_recovery_unsupported:metadata_format",
+          runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(2),
+          resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+          runnerProfileJson: { nativeToolContractFingerprint: NATIVE_TOOL_CONTRACT_FINGERPRINT,
+            nativeExecutionInput: execution(unstartedId), sessionCheckpoint: inherited } });
+        await db.insert(nativeRunFinalizations).values({ runId: unstartedId, companyId, issueId, phase: "terminal_failure",
+          failureCode: "native_continuation_requires_reconciliation", resultId: null });
+        await db.insert(heartbeatRuns).values({ id: currentRunId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, nativeSessionId: normalizedSessionId, createdAt: at(10), runnerProfileJson: {} });
+        const selection = { companyId, agentId, issueId, normalizedSessionId, currentRunId, beforeCreatedAt: at(10) };
+        const buildExecution = ({ normalizedSessionId: sessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {
+          const built = execution(currentRunId);
+          built.session.normalizedSessionId = sessionId;
+          built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+          return built;
+        };
+
+        const selected = await findNativeSessionResumeRun(db, selection);
+        expect(selected).toMatchObject({ id: previousRunId, errorCode: "native_restart_recovery_blocked" });
+        await expect(resolveNativeControllerRecovery(db, { companyId, agentId, issueId, normalizedSessionId, currentRunId }))
+          .resolves.toEqual({ kind: "unsupported", reason: "metadata_format" });
+        const admission = buildNativeExecutionWithCheckpoint({ previousRun: selected, normalizedSessionId, buildExecution });
+        expect(admission.checkpoint).toBeNull();
+        expect(admission.normalizedSessionId).not.toBe(normalizedSessionId);
+        expect(admission.execution.session.normalizedSessionId).toBe(admission.normalizedSessionId);
+        expect(admission.execution.task.prompt).toContain("complete handoff");
+        expect(admission.execution.binding.executionWorkspaceId).toBe(execution(currentRunId).binding.executionWorkspaceId);
+        await db.update(heartbeatRuns).set({ nativeSessionId: admission.normalizedSessionId }).where(eq(heartbeatRuns.id, currentRunId));
+        await expect(resolveNativeControllerRecovery(db, { companyId, agentId, issueId,
+          normalizedSessionId: admission.normalizedSessionId, currentRunId })).resolves.toEqual({ kind: "no_prior_execution" });
       } finally {
         await database.cleanup();
       }
