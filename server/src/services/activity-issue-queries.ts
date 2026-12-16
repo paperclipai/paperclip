@@ -1,4 +1,4 @@
-import { and, asc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, sql, type SQL } from "drizzle-orm";
 import {
   activityLog,
   agents,
@@ -115,6 +115,70 @@ export function buildRankedActivityForIssuesSubquery(
   ) as ranked`;
 }
 
+function buildMatchedRunsUnionSql(input: {
+  companyId: string;
+  issueIdUuidExpr: SQL;
+  issueIdTextExpr: SQL;
+  isConversationExpr: SQL;
+  limitClause: SQL;
+  selectedFilter: SQL;
+}) {
+  const {
+    companyId,
+    issueIdUuidExpr,
+    issueIdTextExpr,
+    isConversationExpr,
+    limitClause,
+    selectedFilter,
+  } = input;
+  return sql`
+    select combined_runs.run_id
+    from (
+      (
+        select hr2.id as run_id, hr2.created_at
+        from ${heartbeatRuns} hr2
+        inner join ${agents} ag2
+          on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+        where hr2.company_id = ${companyId}::uuid
+          and hr2.issue_id = ${issueIdUuidExpr}${selectedFilter}
+          and (
+            not (${isConversationExpr})
+            or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ${issueIdTextExpr}
+          )
+        order by hr2.created_at desc, hr2.id desc${limitClause}
+      )
+      union
+      (
+        select hr2.id as run_id, hr2.created_at
+        from (
+          select distinct al.run_id
+          from ${activityLog} al
+          where al.company_id = ${companyId}::uuid
+            and al.entity_type = 'issue'
+            and al.entity_id = ${issueIdTextExpr}
+            and al.run_id is not null
+        ) al_runs
+        inner join ${heartbeatRuns} hr2
+          on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
+        inner join ${agents} ag2
+          on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
+        where hr2.issue_id is distinct from ${issueIdUuidExpr}${selectedFilter}
+          and (
+            not (${isConversationExpr})
+            or coalesce(
+              hr2.native_issue_id::text,
+              hr2.issue_id::text,
+              hr2.context_snapshot ->> 'issueId',
+              hr2.context_snapshot ->> 'taskId'
+            ) = ${issueIdTextExpr}
+          )
+        order by hr2.created_at desc, hr2.id desc${limitClause}
+      )
+    ) combined_runs
+    order by combined_runs.created_at desc, combined_runs.run_id desc${limitClause}
+  `;
+}
+
 export function buildMatchedRunsForIssuesSubquery(input: {
   companyId: string;
   validIssueIds: readonly string[];
@@ -131,6 +195,33 @@ export function buildMatchedRunsForIssuesSubquery(input: {
     selectedRunIds && selectedRunIds.length > 0
       ? sql` and hr2.id = any(${sql.param([...selectedRunIds])}::uuid[])`
       : sql``;
+
+  if (validIssueIds.length === 1) {
+    const singleIssueId = validIssueIds[0]!;
+    const isConversationExpr = conversationIssueIds
+      ? conversationIssueIds.has(singleIssueId)
+        ? sql`true`
+        : sql`false`
+      : sql`exists (
+          select 1
+          from ${issues} iss
+          where iss.id = ${singleIssueId}::uuid
+            and iss.company_id = ${companyId}::uuid
+            and iss.conversation_agent_id is not null
+        )`;
+    return sql`(
+      select ${singleIssueId}::text as target_issue_id, single_runs.run_id
+      from (${buildMatchedRunsUnionSql({
+        companyId,
+        issueIdUuidExpr: sql`${singleIssueId}::uuid`,
+        issueIdTextExpr: sql`${singleIssueId}::text`,
+        isConversationExpr,
+        limitClause,
+        selectedFilter,
+      })}) single_runs
+    ) as matched_runs`;
+  }
+
   const preknownConvIds = conversationIssueIds
     ? validIssueIds.filter((id) => conversationIssueIds.has(id))
     : null;
@@ -154,51 +245,13 @@ export function buildMatchedRunsForIssuesSubquery(input: {
   return sql`(
     select ti.issue_id::text as target_issue_id, top_runs.run_id
     from ${targetIssuesSource}
-    cross join lateral (
-      select combined_runs.run_id
-      from (
-        (
-          select hr2.id as run_id, hr2.created_at
-          from ${heartbeatRuns} hr2
-          inner join ${agents} ag2
-            on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-          where hr2.company_id = ${companyId}::uuid
-            and hr2.issue_id = ti.issue_id${selectedFilter}
-            and (
-              not ti.is_conversation
-              or coalesce(hr2.native_issue_id::text, hr2.issue_id::text) = ti.issue_id::text
-            )
-          order by hr2.created_at desc, hr2.id desc${limitClause}
-        )
-        union
-        (
-          select hr2.id as run_id, hr2.created_at
-          from (
-            select distinct al.run_id
-            from ${activityLog} al
-            where al.company_id = ${companyId}::uuid
-              and al.entity_type = 'issue'
-              and al.entity_id = ti.issue_id::text
-              and al.run_id is not null
-          ) al_runs
-          inner join ${heartbeatRuns} hr2
-            on hr2.id = al_runs.run_id and hr2.company_id = ${companyId}::uuid
-          inner join ${agents} ag2
-            on ag2.id = hr2.agent_id and ag2.company_id = hr2.company_id
-          where hr2.issue_id is distinct from ti.issue_id${selectedFilter}
-            and (
-              not ti.is_conversation
-              or coalesce(
-                hr2.native_issue_id::text,
-                hr2.issue_id::text,
-                hr2.context_snapshot ->> 'issueId',
-                hr2.context_snapshot ->> 'taskId'
-              ) = ti.issue_id::text
-            )
-          order by hr2.created_at desc, hr2.id desc${limitClause}
-        )
-      ) combined_runs
-      order by combined_runs.created_at desc, combined_runs.run_id desc${limitClause}
-    ) top_runs
+    cross join lateral (${buildMatchedRunsUnionSql({
+      companyId,
+      issueIdUuidExpr: sql`ti.issue_id`,
+      issueIdTextExpr: sql`ti.issue_id::text`,
+      isConversationExpr: sql`ti.is_conversation`,
+      limitClause,
+      selectedFilter,
+    })}) top_runs
   ) as matched_runs`;
 }
