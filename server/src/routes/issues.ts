@@ -199,6 +199,7 @@ import {
   respondIssueThreadInteractionSchema,
   stalledReviewDecisionSchema,
   submitIssueThreadInteractionVerdictsSchema,
+  submitIssueThreadInteractionDecisionSchema,
   updateIssueWorkProductSchema,
   updateDocumentAnnotationThreadSchema,
   upsertIssueDocumentSchema,
@@ -19756,7 +19757,8 @@ export function issueRoutes(
             req.body.kind === "ask_user_questions" ||
             req.body.kind === "request_confirmation" ||
             req.body.kind === "request_checkbox_confirmation" ||
-            req.body.kind === "request_item_verdicts") &&
+            req.body.kind === "request_item_verdicts" ||
+            req.body.kind === "request_decision_view") &&
           !req.body.addresseeAgentId;
         if (
           !isLowTrustAllowedHumanInteraction &&
@@ -20595,6 +20597,96 @@ export function issueRoutes(
             issueId: issue.id,
             interactionId: interaction.id,
           }),
+        });
+      }
+
+      res.json(interaction);
+    },
+  );
+
+  router.post(
+    "/issues/:id/interactions/:interactionId/decision",
+    validate(submitIssueThreadInteractionDecisionSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const interactionId = req.params.interactionId as string;
+      const issue = await getAccessibleResource(
+        req,
+        res,
+        svc.getById(id),
+        "Issue not found",
+      );
+      if (!issue) return;
+      const authorizedResolution =
+        await getIssueThreadInteractionResolutionAuthorization(
+          req,
+          res,
+          issue,
+          interactionId,
+        );
+      if (!authorizedResolution) return;
+      const { interactionSvc, resolutionAuthorization } = authorizedResolution;
+
+      const actor = getActorInfo(req);
+      const handledFor = await attentionHandledFor(
+        db,
+        issue.companyId,
+        { sourceKind: "issue_thread_interaction", sourceId: interactionId },
+        actor.actorType === "user" ? actor.actorId : null,
+      );
+      const interaction = await interactionSvc.submitDecisionView(
+        issue,
+        interactionId,
+        req.body,
+        {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+        },
+      );
+
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action:
+          interaction.status === "expired"
+            ? "issue.thread_interaction_expired"
+            : "issue.thread_interaction_decision_submitted",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          interactionId: interaction.id,
+          interactionKind: interaction.kind,
+          interactionStatus: interaction.status,
+          resolutionActorKind: actor.actorType,
+          requestedResolverPolicy: interaction.requestedResolverPolicy,
+          effectiveResolverPolicy: interaction.effectiveResolverPolicy,
+          resolverPolicyProvenance: interaction.resolverPolicyProvenance,
+          effectiveResolverPolicySource:
+            interaction.effectiveResolverPolicySource,
+          resolverAuthorizationReason: resolutionAuthorization.decision.reason,
+          summary: interaction.result?.summary ?? null,
+          ...(interaction.status === "answered"
+            ? attentionHandledDetails(handledFor, "answered")
+            : {}),
+        },
+      });
+
+      if (interaction.status === "answered") {
+        await queueResolvedInteractionContinuationWakeup({
+          db,
+          heartbeat,
+          issue,
+          interaction,
+          actor,
+          source: "issue.interaction.decision",
+          idempotencyKey: `request_decision_view:${issue.id}:${interaction.id}:submitted`,
         });
       }
 

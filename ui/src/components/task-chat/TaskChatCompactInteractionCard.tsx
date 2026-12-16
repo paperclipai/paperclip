@@ -24,6 +24,7 @@ import {
   Plug,
   Repeat,
   LayoutList,
+  Layers,
   Search,
   Target,
   X,
@@ -32,6 +33,7 @@ import {
 import type { IssueDocument } from "@paperclipai/shared";
 import { InteractionPreparationNotice } from "@/components/InteractionPreparationNotice";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
+import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
@@ -128,6 +130,11 @@ const KIND_COPY = {
     fallbackTitle: "Review items",
     label: "Review",
     icon: MessageSquareQuote,
+  },
+  request_decision_view: {
+    fallbackTitle: "Interactive review",
+    label: "Interactive review",
+    icon: Layers,
   },
   connection_intent: {
     fallbackTitle: "Connect service",
@@ -521,6 +528,17 @@ function ReceiptDisclosure({
               {interaction.payload.detailsMarkdown}
             </MarkdownBody>
           </div>
+        ) : null}
+      </div>
+    );
+  } else if (interaction.kind === "request_decision_view") {
+    request = (
+      <div>
+        <p className="text-sm text-foreground">{interaction.payload.prompt}</p>
+        {interaction.result?.summary ? (
+          <p className="mt-1 text-sm font-medium text-foreground">
+            {interaction.result.summary}
+          </p>
         ) : null}
       </div>
     );
@@ -1864,6 +1882,7 @@ export function TaskChatCompactInteractionCard({
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1922,8 +1941,19 @@ export function TaskChatCompactInteractionCard({
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
     && interaction.kind !== "request_item_verdicts"
+    && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
     return <CoordinatorInteractionReceipt interaction={interaction} />;
+  }
+
+  if (interaction.kind === "request_decision_view") {
+    return (
+      <DecisionViewCard
+        interaction={interaction}
+        onSubmitDecision={onSubmitInteractionDecision}
+        onCancelDecision={onCancelInteraction}
+      />
+    );
   }
 
   if (interaction.kind === "suggest_routine") {

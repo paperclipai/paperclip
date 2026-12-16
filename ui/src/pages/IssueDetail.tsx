@@ -445,6 +445,7 @@ import {
   type IssueThreadInteraction,
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
+  type RequestDecisionViewInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictValue,
   type SuggestTasksInteraction,
@@ -1377,7 +1378,7 @@ type IssueDetailChatTabProps = {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void>;
   onCancelInteraction: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void>;
   onSkipInteraction: (interaction: IssueThreadInteraction) => Promise<void>;
   onDismissInteraction: (interaction: IssueThreadInteraction) => Promise<void>;
@@ -1388,6 +1389,10 @@ type IssueDetailChatTabProps = {
       verdict: RequestItemVerdictValue;
       reason?: string;
     }[],
+  ) => Promise<void>;
+  onSubmitInteractionDecision: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
   ) => Promise<void>;
   assigneeUserId: string | null;
   onResumeFromBacklog?: () => Promise<void> | void;
@@ -1508,6 +1513,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onSkipInteraction,
   onDismissInteraction,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   assigneeUserId,
   onResumeFromBacklog,
   resumeFromBacklogPending,
@@ -2917,6 +2923,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onSkipInteraction={onSkipInteraction}
             onDismissInteraction={onDismissInteraction}
             onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
+            onSubmitInteractionDecision={onSubmitInteractionDecision}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
             stopPending={grokWork ? stopGrokWork.isPending : stopResponsePending}
@@ -5806,11 +5813,41 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
   });
 
+  const submitInteractionDecision = useMutation({
+    mutationFn: ({
+      interaction,
+      decision,
+    }: {
+      interaction: RequestDecisionViewInteraction;
+      decision: { value: unknown; summary: string };
+    }) => issuesApi.submitInteractionDecision(issueId!, interaction.id, decision),
+    onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
+    onSuccess: (interaction, _variables, context) => {
+      upsertInteractionInCache(interaction);
+      recordLocalTaskActivity(
+        resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
+      );
+      invalidateIssueDetail();
+      invalidateIssueCollections();
+      pushToast({
+        title: "Decision submitted",
+        tone: "success",
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: "Submit failed",
+        body: interactionResolutionErrorMessage(err),
+        tone: "error",
+      });
+    },
+  });
+
   const cancelInteraction = useMutation({
     mutationFn: ({
       interaction,
     }: {
-      interaction: AskUserQuestionsInteraction;
+      interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction;
     }) => issuesApi.cancelInteraction(issueId!, interaction.id),
     onMutate: () => ({ targetIssue: loadedIssue ?? issue ?? null }),
     onSuccess: (interaction, _variables, context) => {
@@ -7497,7 +7534,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     [answerInteraction],
   );
   const handleCancelInteraction = useCallback(
-    async (interaction: AskUserQuestionsInteraction) => {
+    async (interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction) => {
       await cancelInteraction.mutateAsync({ interaction });
     },
     [cancelInteraction],
@@ -7520,6 +7557,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       await submitInteractionVerdicts.mutateAsync({ interaction, verdicts });
     },
     [submitInteractionVerdicts],
+  );
+  const handleSubmitInteractionDecision = useCallback(
+    async (
+      interaction: RequestDecisionViewInteraction,
+      decision: { value: unknown; summary: string },
+    ) => {
+      await submitInteractionDecision.mutateAsync({ interaction, decision });
+    },
+    [submitInteractionDecision],
   );
   const canResumeFromBacklog =
     issue?.status === "backlog" &&
@@ -9386,6 +9432,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onSkipInteraction={handleSkipInteraction}
                   onDismissInteraction={async interaction => { await dismissInteraction.mutateAsync(interaction); }}
                   onSubmitInteractionVerdicts={handleSubmitInteractionVerdicts}
+                  onSubmitInteractionDecision={handleSubmitInteractionDecision}
                   assigneeUserId={issue.assigneeUserId ?? null}
                   onResumeFromBacklog={
                     canResumeFromBacklog ? handleResumeFromBacklog : undefined

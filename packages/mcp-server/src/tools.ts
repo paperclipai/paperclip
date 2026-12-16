@@ -11,6 +11,7 @@ import {
   createIssueInputSchema,
   issueThreadInteractionContinuationPolicySchema,
   requestCheckboxConfirmationPayloadSchema,
+  requestDecisionViewPayloadSchema,
   requestConfirmationPayloadSchema,
   suggestTasksPayloadSchema,
   updateIssueSchema,
@@ -188,6 +189,17 @@ const createRequestCheckboxConfirmationToolSchema = z.object({
   summary: z.string().trim().max(1000).nullable().optional(),
   continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
   payload: requestCheckboxConfirmationPayloadSchema,
+});
+
+const createRequestDecisionViewToolSchema = z.object({
+  issueId: issueIdSchema,
+  idempotencyKey: z.string().trim().max(255).nullable().optional(),
+  sourceCommentId: z.string().guid().nullable().optional(),
+  sourceRunId: z.string().guid().nullable().optional(),
+  title: z.string().trim().max(240).nullable().optional(),
+  summary: z.string().trim().max(1000).nullable().optional(),
+  continuationPolicy: issueThreadInteractionContinuationPolicySchema.optional().default("wake_assignee"),
+  payload: requestDecisionViewPayloadSchema,
 });
 
 const approvalDecisionSchema = z.object({
@@ -594,6 +606,18 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
           body: {
             kind: "request_checkbox_confirmation",
+            ...body,
+          },
+        }),
+    ),
+    makeTool(
+      "paperclipRequestDecisionView",
+      "Create an interactive sandboxed request_decision_view interaction on an issue",
+      createRequestDecisionViewToolSchema,
+      async ({ issueId, ...body }) =>
+        client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {
+          body: {
+            kind: "request_decision_view",
             ...body,
           },
         }),

@@ -24,6 +24,7 @@ import {
   type RequestCheckboxConfirmationInteraction,
   type RequestConfirmationInteraction,
   type RequestConfirmationTarget,
+  type RequestDecisionViewInteraction,
   type RequestItemVerdictsInteraction,
   type RequestItemVerdictsItem,
   type RequestItemVerdictsResultItem,
@@ -67,6 +68,7 @@ import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceE
 import { CoordinatorTaskCommitment } from "./coordinator/CoordinatorTaskCommitment";
 
 import { DecisionCardFooter } from "./DecisionCardFooter";
+import { DecisionViewCard } from "./decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "./ToolActionAuditHashCopy";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "./coordinator/NeedsYouCardKit";
 import { claimReviseDraftWork, clearReviseDraft, releaseReviseDraftWork, reviseDraftKey, useReviseDraft, type ReviseDraftWork } from "@/lib/revise-draft-store";
@@ -154,7 +156,7 @@ interface IssueThreadInteractionCardProps {
     answers: AskUserQuestionsAnswer[],
   ) => Promise<void> | void;
   onCancelInteraction?: (
-    interaction: AskUserQuestionsInteraction,
+    interaction: AskUserQuestionsInteraction | RequestDecisionViewInteraction,
   ) => Promise<void> | void;
   /** Render confirmation CTAs with the primary action rightmost (task-chat grammar). */
   primaryActionOnRight?: boolean;
@@ -164,6 +166,10 @@ interface IssueThreadInteractionCardProps {
   onSubmitInteractionVerdicts?: (
     interaction: RequestItemVerdictsInteraction,
     verdicts: { id: string; verdict: RequestItemVerdictValue; reason?: string }[],
+  ) => Promise<void> | void;
+  onSubmitInteractionDecision?: (
+    interaction: RequestDecisionViewInteraction,
+    decision: { value: unknown; summary: string },
   ) => Promise<void> | void;
   onUploadImage?: (file: File) => Promise<string>;
   externalReferences?: MarkdownExternalReferenceMap;
@@ -299,6 +305,8 @@ function interactionKindLabel(kind: IssueThreadInteraction["kind"]) {
       return "Checkbox confirmation";
     case "request_item_verdicts":
       return "Item verdicts";
+    case "request_decision_view":
+      return "Interactive review";
     case "connection_intent":
       return "Connection request";
     default:
@@ -4285,6 +4293,7 @@ export function IssueThreadInteractionCard({
   primaryActionOnRight,
   shareReviseDraft = false,
   onSubmitInteractionVerdicts,
+  onSubmitInteractionDecision,
   onUploadImage,
   externalReferences,
 }: IssueThreadInteractionCardProps) {
@@ -4487,13 +4496,15 @@ export function IssueThreadInteractionCard({
         ? "Tool approval requested"
         : interaction.kind === "request_item_verdicts"
           ? "Review these items"
-          : isPlan
-            ? "Plan review"
-            : "Confirmation requested";
+          : interaction.kind === "request_decision_view"
+            ? "Interactive review"
+            : isPlan
+              ? "Plan review"
+              : "Confirmation requested";
   // A Needs You card's ask says what to decide, not what kind of record it is.
   const compactTitle = interaction.title ?? (
     interaction.kind === "suggest_tasks" ? "Choose tasks to create"
-      : interaction.kind === "request_checkbox_confirmation" || interaction.kind === "request_item_verdicts" ? interaction.payload.prompt
+      : interaction.kind === "request_checkbox_confirmation" || interaction.kind === "request_item_verdicts" || interaction.kind === "request_decision_view" ? interaction.payload.prompt
       : interaction.kind === "connection_intent" ? interaction.payload.accessRequest
         ? `Grant ${interaction.payload.requestingAgentName} access to “${interaction.payload.accessRequest.connectionName}”?`
         : `Connect ${interaction.payload.serviceName}`
@@ -4684,6 +4695,12 @@ export function IssueThreadInteractionCard({
               compact={compactDecision}
               onSubmitInteractionVerdicts={onSubmitInteractionVerdicts}
               externalReferences={externalReferences}
+            />
+          ) : interaction.kind === "request_decision_view" ? (
+            <DecisionViewCard
+              interaction={interaction}
+              onSubmitDecision={onSubmitInteractionDecision}
+              onCancelDecision={onCancelInteraction}
             />
           ) : (
             <RequestConfirmationCard
