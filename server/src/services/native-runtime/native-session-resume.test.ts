@@ -2625,6 +2625,12 @@ describe("rebindNativeSessionCheckpoint", () => {
       retainedFingerprint:
         "sha256:c46f05862e87525db392ebf3157d50c424d6e7010e5640680d0ec5075723d7f5",
     },
+    {
+      contract: "sandboxed run_paperclip_script tool",
+      // Deployed v20 threads did not declare run_paperclip_script.
+      retainedFingerprint:
+        "sha256:1ab8753aa806daf932b5058ee79046f024966566c5253f97bc9e31f11abae160",
+    },
   ])(
     "refreshes retained $contract without changing the Paperclip task or prior history",
     ({ contract, retainedFingerprint }) => {

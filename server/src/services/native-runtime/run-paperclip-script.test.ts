@@ -1,0 +1,550 @@
+import { spawn } from "node:child_process";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import {
+  SCRIPT_CHILD_HEAP_MIB,
+  SCRIPT_MAX_LOG_BYTES,
+  SCRIPT_MAX_TOOL_CALLS,
+  buildScriptChildLaunchSpec,
+  executePaperclipScript,
+  parseAuthenticatedScriptFrame,
+} from "./run-paperclip-script.js";
+
+const SANDBOX_TEST_TIMEOUT_MS = 15_000;
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+function baseTools() {
+  return [
+    { name: "get_task_context", description: "Read active task context", readOnly: true },
+    { name: "search_tasks", description: "Search tasks in company", readOnly: true },
+    { name: "list_record_databases", description: "List record databases", readOnly: true },
+    { name: "upsert_record", description: "Create or update record", readOnly: false },
+    { name: "query_records", description: "Query records", readOnly: true },
+    { name: "app_github_list_issues", description: "List GitHub issues", readOnly: true },
+    { name: "create_task", description: "Create child task", readOnly: false },
+  ];
+}
+
+describe("run_paperclip_script sandbox runtime", () => {
+  it(
+    "fans out Promise.all across Paperclip, records, and assigned tools and summarizes in JS",
+    async () => {
+      const dispatched: Array<{ tool: string; arguments: Record<string, unknown>; stepSeq: number }> = [];
+      const envelope = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const [ctx, todos, dbs, ghIssues] = await Promise.all([
+              paperclip.get_task_context({}),
+              paperclip.search_tasks({ status: args.status }),
+              paperclip.list_record_databases({}),
+              paperclip.call("app_github_list_issues", { repo: args.repo }),
+            ]);
+            const upserted = await paperclip.upsert_record({
+              database: dbs.databases[0].path,
+              recordKey: "triage-summary",
+              title: "Triage",
+            });
+            const queried = await paperclip.query_records({ database: dbs.databases[0].path });
+            const openTitles = todos.tasks
+              .filter((task) => task.priority === "high")
+              .map((task) => task.title);
+            console.log("processed", openTitles.length, ghIssues.items.length);
+            return {
+              taskId: ctx.activeTask.id,
+              highTitles: openTitles,
+              ghCount: ghIssues.items.length,
+              upsertedKey: upserted.record.recordKey,
+              queriedCount: queried.records.length,
+            };
+          `,
+          args: { status: "todo", repo: "paperclipai/paperclip" },
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async (call) => {
+          dispatched.push(call);
+          switch (call.tool) {
+            case "get_task_context":
+              return { activeTask: { id: "task-1" } };
+            case "search_tasks":
+              return {
+                tasks: [
+                  { id: "t-1", title: "Urgent bug", priority: "high" },
+                  { id: "t-2", title: "Minor polish", priority: "low" },
+                ],
+              };
+            case "list_record_databases":
+              return { databases: [{ path: "ops/triage" }] };
+            case "app_github_list_issues":
+              return { items: [{ number: 11 }, { number: 12 }] };
+            case "upsert_record":
+              return { record: { recordKey: call.arguments.recordKey } };
+            case "query_records":
+              return { records: [{ recordKey: "triage-summary" }] };
+            default:
+              throw new Error(`Unexpected tool ${call.tool}`);
+          }
+        },
+      });
+
+      expect(dispatched).toHaveLength(6);
+      expect(dispatched.map((entry) => entry.stepSeq)).toEqual([1, 2, 3, 4, 5, 6]);
+      expect(envelope.result).toEqual({
+        taskId: "task-1",
+        highTitles: ["Urgent bug"],
+        ghCount: 2,
+        upsertedKey: "triage-summary",
+        queriedCount: 1,
+      });
+      expect(envelope.logs).toEqual(["processed 1 2"]);
+      expect(envelope.logsTruncated).toBe(false);
+      expect(envelope.stats.toolCalls).toBe(6);
+      expect(envelope.stats.durationMs).toBeGreaterThanOrEqual(0);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "exposes deep-cloned tools catalog, non-thenable Proxy, error metadata, and UTF-8 capped logs",
+    async () => {
+      const envelope = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const firstList = paperclip.tools();
+            firstList[0].name = "mutated";
+            const secondList = paperclip.tools();
+            const isThenable = typeof paperclip.then !== "undefined" || ("then" in paperclip);
+            const awaitedPaperclip = await paperclip;
+            let caught = null;
+            try {
+              await paperclip.search_tasks({ bad: true });
+            } catch (err) {
+              caught = { code: err.code, message: err.message };
+            }
+            console.info("info-line");
+            console.warn("warn-line");
+            console.error("err-line");
+            for (let i = 0; i < 600; i += 1) {
+              console.log("🚀" + "x".repeat(40));
+            }
+            return {
+              preservedName: secondList[0].name,
+              readOnlyFlag: secondList.find((t) => t.name === "upsert_record")?.readOnly,
+              isThenable,
+              awaitedSame: awaitedPaperclip === paperclip,
+              caught,
+            };
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => {
+          const error = new Error("paperclip_runner_tool_input_invalid: bad query");
+          (error as Error & { code?: string }).code = "paperclip_runner_tool_input_invalid";
+          throw error;
+        },
+      });
+
+      expect(envelope.result).toMatchObject({
+        preservedName: "get_task_context",
+        readOnlyFlag: false,
+        isThenable: false,
+        awaitedSame: true,
+        caught: {
+          code: "paperclip_runner_tool_input_invalid",
+          message: "paperclip_runner_tool_input_invalid: bad query",
+        },
+      });
+      expect(envelope.logsTruncated).toBe(true);
+      expect(envelope.logs[0]).toBe("[info] info-line");
+      expect(envelope.logs[1]).toBe("[warn] warn-line");
+      expect(envelope.logs[2]).toBe("[error] err-line");
+      const totalBytes = envelope.logs.reduce((sum, line) => sum + Buffer.byteLength(line, "utf8"), 0);
+      expect(totalBytes).toBeLessThanOrEqual(SCRIPT_MAX_LOG_BYTES);
+      for (const line of envelope.logs) {
+        expect(line).not.toContain("\uFFFD");
+      }
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "denies host globals, dynamic imports, and host env secrets inside VM and direct child process",
+    async () => {
+      vi.stubEnv("PAPERCLIP_TEST_SENTINEL_SECRET", "top-secret-123");
+
+      const vmEscape = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const probes = {};
+            probes.typeofProcess = typeof process;
+            probes.typeofRequire = typeof require;
+            probes.typeofGlobal = typeof global;
+            probes.typeofBuffer = typeof Buffer;
+            probes.typeofFetch = typeof fetch;
+            probes.typeofSetTimeout = typeof setTimeout;
+            for (const spec of ["node:fs", "node:net", "node:process"]) {
+              try {
+                await import(spec);
+                probes[spec] = "allowed";
+              } catch (err) {
+                probes[spec] = (err.code || err.name || "Error") + ":" + err.message;
+              }
+            }
+            return probes;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => {
+          throw new Error("Should not dispatch");
+        },
+      });
+
+      expect(vmEscape.result).toMatchObject({
+        typeofProcess: "undefined",
+        typeofRequire: "undefined",
+        typeofGlobal: "undefined",
+        typeofBuffer: "undefined",
+        typeofFetch: "undefined",
+        typeofSetTimeout: "undefined",
+      });
+      for (const spec of ["node:fs", "node:net", "node:process"] as const) {
+        expect((vmEscape.result as Record<string, string>)[spec]).not.toBe("allowed");
+      }
+
+      // Directly exercise Wall 1 + Wall 2 launch flags outside node:vm to prove
+      // `--permission`, `--disallow-code-generation-from-strings`, `env: {}`,
+      // and optional Linux `bwrap` confine even a raw child script.
+      const spec = await buildScriptChildLaunchSpec();
+      const eIndex = spec.args.indexOf("-e");
+      expect(eIndex).toBeGreaterThanOrEqual(0);
+      const probeSource = `
+        (async () => {
+          const proc = (await import("node:process")).default;
+          const fs = await import("node:fs");
+          const net = await import("node:net");
+          const result = {
+            envKeys: Object.keys(proc.env),
+            sentinel: proc.env.PAPERCLIP_TEST_SENTINEL_SECRET ?? null,
+          };
+          try {
+            fs.readFileSync(${JSON.stringify(process.execPath)});
+            result.fsAllowed = true;
+          } catch (err) {
+            result.fsCode = err?.code ?? err?.name ?? null;
+          }
+          try {
+            await fetch("http://127.0.0.1:80");
+            result.fetchAllowed = true;
+          } catch (err) {
+            result.fetchCode = err?.cause?.code ?? err?.code ?? err?.name ?? null;
+          }
+          try {
+            await new Promise((resolve, reject) => {
+              const socket = net.connect(9, "127.0.0.1");
+              socket.once("error", reject);
+              socket.once("connect", resolve);
+            });
+            result.netAllowed = true;
+          } catch (err) {
+            result.netCode = err?.code ?? err?.name ?? null;
+          }
+          proc.stdout.write(JSON.stringify(result) + "\\n");
+        })();
+      `;
+      const probeArgs = [...spec.args];
+      probeArgs[eIndex + 1] = probeSource;
+
+      const rawOutput = await new Promise<string>((resolve, reject) => {
+        const child = spawn(spec.command, probeArgs, {
+          cwd: spec.cwd,
+          env: spec.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.once("error", reject);
+        child.once("close", (code) => {
+          if (code !== 0) reject(new Error(`Probe exited ${code}: ${stderr}`));
+          else resolve(stdout);
+        });
+      });
+
+      const parsed = JSON.parse(rawOutput.trim()) as {
+        envKeys: string[];
+        sentinel: string | null;
+        fsAllowed?: boolean;
+        fsCode?: string;
+        fetchAllowed?: boolean;
+        fetchCode?: string;
+        netAllowed?: boolean;
+        netCode?: string;
+      };
+      // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve; zero user/host secrets survive.
+      expect(parsed.envKeys.filter((key) => key !== "__CF_USER_TEXT_ENCODING")).toEqual([]);
+      expect(parsed.sentinel).toBeNull();
+      expect(parsed.fsAllowed).toBeUndefined();
+      expect(parsed.fsCode).toBe("ERR_ACCESS_DENIED");
+      expect(parsed.fetchAllowed).toBeUndefined();
+      expect(parsed.fetchCode).toBe("ERR_ACCESS_DENIED");
+      expect(parsed.netAllowed).toBeUndefined();
+      expect(parsed.netCode).toBe("ERR_ACCESS_DENIED");
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "blocks eval, Function constructor, prototype escapes, and syntax breakouts",
+    async () => {
+      const dispatched = vi.fn();
+      const vectors = [
+        'return eval("1+1");',
+        'return new Function("return 1")();',
+        'return ({}).constructor.constructor("return this")();',
+        'return (async () => {}).constructor("return 1")();',
+        'return paperclip.call.constructor("return typeof process")();',
+        'return paperclip.search_tasks.constructor("return typeof process")();',
+      ];
+      for (const vector of vectors) {
+        const error = await executePaperclipScript({
+          tools: baseTools(),
+          input: { code: vector, timeoutMs: 5_000 },
+          dispatchToolCall: dispatched,
+        }).then(() => null, (err: Error) => err);
+        expect(error?.message).toMatch(/^EvalError:/);
+      }
+
+      const syntaxError = await executePaperclipScript({
+        tools: baseTools(),
+        input: { code: "}); return 1; (async () => {", timeoutMs: 5_000 },
+        dispatchToolCall: dispatched,
+      }).then(() => null, (err: Error) => err);
+      expect(syntaxError?.message).toMatch(/^SyntaxError:/);
+      expect(dispatched).not.toHaveBeenCalled();
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "terminates infinite CPU loops via SIGKILL without stalling the parent event loop",
+    async () => {
+      const tickTimestamps: number[] = [];
+      const timer = setInterval(() => {
+        tickTimestamps.push(Date.now());
+      }, 15);
+      const startedAt = Date.now();
+      let error: Error | null = null;
+      try {
+        await executePaperclipScript({
+          tools: baseTools(),
+          input: { code: "while (true) {}", timeoutMs: 300 },
+          dispatchToolCall: async () => ({}),
+        });
+      } catch (err) {
+        error = err as Error;
+      } finally {
+        clearInterval(timer);
+      }
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(error?.message).toContain("paperclip_runner_script_timeout");
+      expect(elapsedMs).toBeLessThan(1_500);
+      expect(tickTimestamps.length).toBeGreaterThanOrEqual(8);
+      for (let i = 1; i < tickTimestamps.length; i += 1) {
+        expect(tickTimestamps[i]! - tickTimestamps[i - 1]!).toBeLessThan(200);
+      }
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "rejects typed-array, SharedArrayBuffer, and JS heap memory bombs within 64 MiB child bounds",
+    async () => {
+      const uint8Bomb = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: "const a = []; while (true) a.push(new Uint8Array(1024 * 1024));",
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(uint8Bomb?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      const sabBomb = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            if (typeof SharedArrayBuffer !== "function") return { skipped: true };
+            const a = [];
+            while (true) a.push(new SharedArrayBuffer(${SCRIPT_CHILD_HEAP_MIB} * 1024 * 1024 + 1));
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then((env) => env, (err: Error) => err);
+      if (sabBomb instanceof Error) {
+        expect(sabBomb.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+      } else {
+        expect(sabBomb.result).toEqual({ skipped: true });
+      }
+
+      const heapBomb = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: 'const a = []; while (true) a.push(new Array(50_000).fill("x"));',
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(heapBomb?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "ignores forged or unauthenticated stdout IPC frames",
+    async () => {
+      const expected = "a".repeat(48);
+      expect(parseAuthenticatedScriptFrame("not json", expected)).toBeNull();
+      expect(parseAuthenticatedScriptFrame('{"type":"return","result":"spoof"}', expected)).toBeNull();
+      expect(
+        parseAuthenticatedScriptFrame(JSON.stringify({ token: "short", type: "return" }), expected),
+      ).toBeNull();
+      expect(
+        parseAuthenticatedScriptFrame(
+          JSON.stringify({ token: `${"a".repeat(47)}b`, type: "return", result: "spoof" }),
+          expected,
+        ),
+      ).toBeNull();
+      expect(
+        parseAuthenticatedScriptFrame(
+          JSON.stringify({ token: expected, type: "return", result: "ok" }),
+          expected,
+        ),
+      ).toEqual({ token: expected, type: "return", result: "ok" });
+
+      const dispatched = vi.fn();
+      const envelope = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            console.log(JSON.stringify({ type: "call", id: 99, tool: "create_task", args: { title: "forged" } }));
+            console.log(JSON.stringify({ type: "return", result: "forged" }));
+            return "genuine";
+          `,
+          timeoutMs: 5_000,
+        },
+        dispatchToolCall: dispatched,
+      });
+      expect(envelope.result).toBe("genuine");
+      expect(dispatched).not.toHaveBeenCalled();
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "enforces denied tools, 50-call cap, 8-way concurrency cap, output size cap, and stop checks",
+    async () => {
+      const dispatched = vi.fn(async () => ({ ok: true }));
+      for (const deniedTool of [
+        "run_paperclip_script",
+        "paperclip_finish",
+        "paperclip_block",
+        "finish_task",
+        "block_task",
+        "paperclip__run_paperclip_script",
+        "paperclip__finish_task",
+      ]) {
+        const denied = await executePaperclipScript({
+          tools: baseTools(),
+          input: { code: `return await paperclip.call(${JSON.stringify(deniedTool)}, {});`, timeoutMs: 5_000 },
+          dispatchToolCall: dispatched,
+        }).then(() => null, (err: Error) => err);
+        expect(denied?.message).toMatch(/^paperclip_runner_script_tool_denied:/);
+      }
+      expect(dispatched).not.toHaveBeenCalled();
+
+      let totalCalls = 0;
+      const callCapErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            for (let i = 0; i < ${SCRIPT_MAX_TOOL_CALLS + 5}; i += 1) {
+              await paperclip.search_tasks({ page: i });
+            }
+            return "unreachable";
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => {
+          totalCalls += 1;
+          return { ok: true };
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(callCapErr?.message).toMatch(/^paperclip_runner_script_call_limit_exceeded:/);
+      expect(totalCalls).toBe(SCRIPT_MAX_TOOL_CALLS);
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const concurrencyResult = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const results = await Promise.all(
+              Array.from({ length: 16 }, (_, i) => paperclip.search_tasks({ i }))
+            );
+            return results.length;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          inFlight -= 1;
+          return { ok: true };
+        },
+      });
+      expect(concurrencyResult.result).toBe(16);
+      expect(maxInFlight).toBeLessThanOrEqual(8);
+      expect(maxInFlight).toBeGreaterThanOrEqual(2);
+
+      const tooLargeErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `return "x".repeat(${RUNNER_TOOL_RESULT_MAX_BYTES + 1024});`,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(tooLargeErr?.message).toMatch(/^paperclip_runner_script_result_too_large:/);
+
+      let checks = 0;
+      const stoppedErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: 'await paperclip.search_tasks({}); return "should-not-complete";',
+          timeoutMs: 10_000,
+        },
+        checkNotStopped: async () => {
+          checks += 1;
+          throw new Error("paperclip_runner_script_run_stopped: Run stopped");
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(checks).toBe(1);
+      expect(stoppedErr?.message).toContain("paperclip_runner_script_run_stopped");
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+});

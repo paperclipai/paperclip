@@ -100,6 +100,7 @@ const FIRST_PARTY_CORE_TOOL_NAMES = new Set<string>([
   "read_chat_attachment",
   "download_artifact",
   "generate_image",
+  "run_paperclip_script",
 ]);
 
 function toolBudgetPriorityTier(toolName: string, canonicalizeName: (name: string) => string): 0 | 1 | 2 | 3 {

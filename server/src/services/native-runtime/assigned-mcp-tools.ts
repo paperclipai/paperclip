@@ -590,6 +590,7 @@ export interface AssignedMcpTools {
   };
   definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
   has(name: string): boolean;
+  isReadOnlyTool?(call: { tool: string; arguments: unknown }): boolean;
   execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;
   rebindForRun?(next: {
     gatewayPublicId: string;
@@ -738,6 +739,20 @@ export async function createAssignedMcpTools(input: {
       },
       has(name: string): boolean {
         return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
+      },
+      isReadOnlyTool(call: { tool: string; arguments: unknown }): boolean {
+        if (call.tool === SEARCH_TOOL) return true;
+        if (call.tool === CALL_TOOL) {
+          if (!call.arguments || typeof call.arguments !== "object" || Array.isArray(call.arguments)) {
+            return false;
+          }
+          const rawName = (call.arguments as Record<string, unknown>).name;
+          if (typeof rawName !== "string" || !rawName.trim()) return false;
+          const resolved = resolveAssignedName(rawName, "name");
+          if (!resolved) return false;
+          return tools.get(resolved)?.tool.risk === "read";
+        }
+        return tools.get(call.tool)?.tool.risk === "read";
       },
       async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
         if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
