@@ -8,7 +8,7 @@ import { queryKeys } from "@/lib/queryKeys";
 type Seen = { id: string; at: number };
 type ChatReadController = {
   seen: (message: Seen) => void;
-  scheduleFrameCheck: (check: () => void) => () => void;
+  scheduleFrameCheck: (check: () => void, candidateId?: string) => () => void;
   observeIntersection: (viewport: Element | null, element: Element, check: () => void) => () => void;
   observeInertReveal: (inertElement: Element, check: () => void) => () => void;
 };
@@ -46,7 +46,8 @@ export function AgentChatReadProvider({
       active: true,
       pending: null as Seen | null,
       seenIds: new Set<string>(),
-      mountedAt: Date.now(),
+      initialCandidateIds: new Set<string>(),
+      initialCommitSealed: false,
       initialReadAt: parsedInitialReadAt,
       initialFrameSettled: false,
       sentAt: parsedInitialReadAt,
@@ -139,6 +140,10 @@ export function AgentChatReadProvider({
   }, [scope]);
   useEffect(() => {
     scope.active = true;
+    scope.initialCommitSealed = true;
+    if (scope.initialCandidateIds.size === 0) {
+      scope.initialFrameSettled = true;
+    }
     setError(false);
     if (scope.pending) {
       scope.exhausted = false;
@@ -184,7 +189,7 @@ export function AgentChatReadProvider({
       (!scope.initialFrameSettled &&
         isUnreadRef.current === false &&
         scope.initialReadAt === -Infinity &&
-        message.at <= scope.mountedAt);
+        scope.initialCandidateIds.has(message.id));
     scheduleInitialSettle();
     if (coveredByInitialReadState) {
       scope.seenIds.add(message.id);
@@ -196,7 +201,10 @@ export function AgentChatReadProvider({
     if (scope.exhausted) { scope.exhausted = false; scope.retryableExhausted = false; scope.failures = 0; setError(false); }
     scheduleFlush();
   }, [issueId, scope, scheduleFlush, scheduleInitialSettle]);
-  const scheduleFrameCheck = useCallback((check: () => void) => {
+  const scheduleFrameCheck = useCallback((check: () => void, candidateId?: string) => {
+    if (candidateId && !scope.initialCommitSealed) {
+      scope.initialCandidateIds.add(candidateId);
+    }
     scope.frameChecks.add(check);
     if (scope.frameId === null) {
       scope.frameId = requestAnimationFrame(() => {
@@ -307,7 +315,7 @@ export function useAgentChatRead(id: string, createdAt: string | undefined, enab
     viewport?.addEventListener("scroll", check, { passive: true });
     document.addEventListener("visibilitychange", check);
     window.addEventListener("focus", check);
-    const cancelFrame = controller.scheduleFrameCheck(check);
+    const cancelFrame = controller.scheduleFrameCheck(check, id);
     return () => {
       cancelFrame(); unobserve(); unobserveInert?.();
       viewport?.removeEventListener("scroll", check);

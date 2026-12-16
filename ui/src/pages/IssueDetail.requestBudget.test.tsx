@@ -927,4 +927,56 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
       requests.filter((r) => r.includes(`/issues/${ISSUE_KEY}/live-runs`) || r.includes(`/issues/${ISSUE_UUID}/live-runs`)),
     ).toHaveLength(1);
   });
+
+  it("fetches fresh live-runs when a preloaded running run finished in newer company live-runs, and skips duplicate idle plugin-chat-embeds refetch for 12s-aged cache", async () => {
+    liveState.connected = true;
+    liveState.issuesByRef.set(ISSUE_KEY, BASE_ISSUE);
+    liveState.issuesByRef.set(ISSUE_UUID, BASE_ISSUE);
+    seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now() - 12_000, {
+      liveRuns: [
+        {
+          id: "run-finished-while-hidden",
+          status: "running",
+          invocationSource: "assignment",
+          triggerDetail: null,
+          startedAt: "2026-08-01T10:00:00.000Z",
+          finishedAt: null,
+          createdAt: "2026-08-01T10:00:00.000Z",
+          agentId: AGENT.id,
+          agentName: AGENT.name,
+          adapterType: "claude_local",
+          issueId: BASE_ISSUE.id,
+        },
+      ],
+    });
+    // Newer company live-runs snapshot is now empty (the preloaded run finished while hidden).
+    client.setQueryData(queryKeys.liveRuns(COMPANY_ID), [], { updatedAt: Date.now() - 2_000 });
+    requests.length = 0;
+
+    const renderPage = () => (
+      <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+        <Routes>
+          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+        </Routes>
+      </Providers>
+    );
+    await act(async () => { root.render(renderPage()); });
+    await settleUi(6);
+    expect(
+      requests.filter((r) => r.includes(`/issues/${ISSUE_KEY}/live-runs`) || r.includes(`/issues/${ISSUE_UUID}/live-runs`)),
+    ).toHaveLength(1);
+
+    // Unmount and verify idle initial socket open with a 12s-aged plugin-chat-embeds cache (within 15s staleTime) fires 0 embeds refetches
+    await act(async () => { root.render(null); });
+    liveState.connected = false;
+    seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now() - 12_000);
+    client.setQueryData(queryKeys.pluginChatEmbeds.list(ISSUE_UUID), [], { updatedAt: Date.now() - 12_000 });
+    requests.length = 0;
+    await act(async () => { root.render(renderPage()); });
+    await settleUi(6);
+    liveState.connected = true;
+    await act(async () => { root.render(renderPage()); });
+    await settleUi(6);
+    expect(requests.filter((r) => r.includes(`/issues/${ISSUE_UUID}/plugin-chat-embeds`))).toEqual([]);
+  });
 });

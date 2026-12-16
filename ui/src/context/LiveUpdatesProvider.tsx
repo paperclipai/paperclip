@@ -236,12 +236,12 @@ export function useTaskRunLiveUpdates(scope: {
             .filter((run) => run.issueId === scope.issueId || run.issueId === scope.issueQueryRef)
             .map((run) => run.id),
         );
-        if (expectedIds.size === 0) return false;
         const cachedIssueRuns = queryClient.getQueryData<LiveRunForIssue[]>(
           queryKeys.issues.liveRuns(scope.issueQueryRef),
         );
-        if (!Array.isArray(cachedIssueRuns)) return true;
+        if (!Array.isArray(cachedIssueRuns)) return expectedIds.size > 0;
         const cachedIds = new Set(cachedIssueRuns.map((run) => run.id));
+        if (cachedIds.size !== expectedIds.size) return true;
         for (const id of expectedIds) {
           if (!cachedIds.has(id)) return true;
         }
@@ -454,7 +454,7 @@ function resolveIssueQueryRefs(
   if (listIssue?.id) refs.add(listIssue.id);
   if (listIssue?.identifier) refs.add(listIssue.identifier);
 
-  if (typeof queryClient.getQueriesData === "function") {
+  if (refs.size < 2 && typeof queryClient.getQueriesData === "function") {
     for (const [, chats] of queryClient.getQueriesData<Issue[]>({
       queryKey: ["agent-chats", companyId],
     })) {

@@ -4,7 +4,7 @@ import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
 import { useAgentChatNavigation, useOpenAgentChat } from "@/hooks/useAgentChatNavigation";
 import { topTaskTargets, usePreloadTaskChats } from "@/hooks/usePreloadTaskChats";
-import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { loadIssueChatBootstraps, startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useLocation, useNavigate } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { agentRouteRef } from "@/lib/utils";
@@ -17,6 +17,7 @@ import { AgentChatPin, agentChatPinKey, useAgentChatPins } from "./AgentChatPin"
 
 const EMPTY_AGENTS: Agent[] = [];
 const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
+const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /** Account- and company-scoped data for the secondary chat navigation. */
 export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
@@ -83,9 +84,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     const teammates = roster
       .filter(agent => !listedIds.has(agent.id) && agent.status !== "terminated"
         && (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left"))
-      .map(agent => ({ agent, sortKey: agent.name.toLocaleLowerCase() }))
-      .sort((left, right) => (left.sortKey < right.sortKey ? -1 : left.sortKey > right.sortKey ? 1 : left.agent.name.localeCompare(right.agent.name)))
-      .map(entry => entry.agent);
+      .sort((left, right) => AGENT_NAME_COLLATOR.compare(left.name, right.name));
     return {
       active: resolvedActive,
       orderedAgents: [...conversations, ...teammates],
@@ -143,11 +142,14 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     [orderedAgents],
   );
   const warmConversation = useCallback(
-    (agent: Agent | undefined) => {
+    (agent: Agent | undefined, options?: { foreground?: boolean }) => {
       if (!agent || !companyId) return;
       const existing = chatByAgentId.get(agent.id);
-      if (existing?.id) {
+      if (!existing?.id) return;
+      if (options?.foreground) {
         void startIssueChatBootstrap(queryClient, companyId, existing.id, [existing.id, existing.identifier]);
+      } else {
+        void loadIssueChatBootstraps(queryClient, companyId, [{ id: existing.id, identifier: existing.identifier ?? null }]);
       }
     },
     [chatByAgentId, companyId, queryClient],
@@ -205,7 +207,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     onAddChat={compact || mobileSwitcher ? undefined : openChat}
     onSelect={agent => {
       clearHoverTimer();
-      warmConversation(agent);
+      warmConversation(agent, { foreground: true });
       navigate(`/chats/${encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent))}`);
       if (isMobile) setSidebarOpen(false);
     }} />;
@@ -235,7 +237,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         const match = resolveLinkAgent(event.target);
         if (!match) return;
         clearHoverTimer();
-        warmConversation(match.agent);
+        warmConversation(match.agent, { foreground: true });
       }}
     >
       {sidebar}

@@ -8,9 +8,8 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent, Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
-import { agentsApi } from "@/api/agents";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { environmentsApi } from "@/api/environments";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -22,6 +21,9 @@ import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { createLiveQueryRecovery } from "@/lib/live-query-recovery";
 import { queryKeys } from "@/lib/queryKeys";
 import { usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
+import { useRosterOrDetailAgents } from "@/plugins/useAgentEnvironmentSlots";
+
+const PLUGIN_CHAT_EMBEDS_STALE_TIME_MS = 15_000;
 
 export interface PluginChatEmbedGroup {
   /** Singleton live-owner key shared across turns for the same agent + plugin. */
@@ -257,7 +259,7 @@ export function PluginChatEmbedProvider({
       return pluginChatEmbedsApi.list(issueId!, { signal });
     },
     enabled: slotsReady,
-    staleTime: 15_000,
+    staleTime: PLUGIN_CHAT_EMBEDS_STALE_TIME_MS,
     refetchInterval: needsDisconnectedFallbackPoll ? 5_000 : false,
     retry: (failures: number, error: Error) =>
       failures < 2 && !(error instanceof ApiError && error.status >= 400 && error.status < 500),
@@ -335,7 +337,11 @@ export function PluginChatEmbedProvider({
       const embedsState = queryClient.getQueryState(embedsQueryKey);
       const initialFetchFreshOrInFlight =
         embedsState?.fetchStatus === "fetching"
-        || (embedsState?.data !== undefined && Date.now() - embedsState.dataUpdatedAt < 10_000);
+        || (
+          embedsState?.data !== undefined
+          && !embedsState.isInvalidated
+          && Date.now() - embedsState.dataUpdatedAt < PLUGIN_CHAT_EMBEDS_STALE_TIME_MS
+        );
       if (initialFetchFreshOrInFlight) return;
     }
     let current = true;
@@ -360,60 +366,16 @@ export function PluginChatEmbedProvider({
     () => (needsDriverCheck ? [...new Set(embeds.map((item) => item.agentId))].sort() : []),
     [needsDriverCheck, embeds],
   );
-  const rosterQuery = useQuery<Agent[]>({
-    queryKey: queryKeys.agents.list(companyId ?? "pending"),
-    queryFn: () => agentsApi.list(companyId!),
-    enabled: false,
-  });
-  const rosterData = queryViewKind(rosterQuery) !== "error" ? rosterQuery.data : undefined;
-  const rosterAgentsById = useMemo(() => {
-    const map = new Map<string, Agent>();
-    if (!companyId || !Array.isArray(rosterData)) return map;
-    for (const agent of rosterData) {
-      if (agent.companyId === companyId) map.set(agent.id, agent);
-    }
-    return map;
-  }, [companyId, rosterData]);
-  const rosterInFlight = rosterQuery.fetchStatus === "fetching";
-  const agentQueries = useQueries({
-    queries: uniqueAgentIds.map((agentId) => {
-      const detailKey = [...queryKeys.agents.detail(agentId), companyId] as const;
-      const detailState = queryClient.getQueryState<Agent>(detailKey);
-      const hasUsableCachedDetail = Boolean(
-        detailState && detailState.data !== undefined && !detailState.isInvalidated,
-      );
-      return {
-        queryKey: detailKey,
-        queryFn: () => agentsApi.get(agentId, companyId!),
-        enabled: Boolean(
-          slotsReady
-          && companyId
-          && agentId
-          && !rosterAgentsById.has(agentId)
-          && (hasUsableCachedDetail || !rosterInFlight),
-        ),
-        staleTime: 60_000,
-      };
-    }),
-  });
+  const { agentsById: resolvedAgentsById } = useRosterOrDetailAgents(
+    uniqueAgentIds,
+    companyId,
+    Boolean(slotsReady && needsDriverCheck),
+  );
   let anyAgentInherits = false;
   const agentEnvEntries: string[] = [];
   if (needsDriverCheck) {
-    for (let index = 0; index < uniqueAgentIds.length; index += 1) {
-      const agentId = uniqueAgentIds[index]!;
-      const query = agentQueries[index];
-      const detailKey = [...queryKeys.agents.detail(agentId), companyId] as const;
-      const detailState = queryClient.getQueryState<Agent>(detailKey);
-      const detailAgent =
-        query && queryViewKind(query) !== "error" && query.data?.companyId === companyId
-          ? query.data
-          : undefined;
-      const rosterAgent = rosterAgentsById.get(agentId);
-      const preferDetail = Boolean(
-        detailAgent
-        && (!rosterAgent || (!detailState?.isInvalidated && (query?.dataUpdatedAt ?? 0) > rosterQuery.dataUpdatedAt)),
-      );
-      const resolvedAgent = preferDetail ? detailAgent : (rosterAgent ?? detailAgent);
+    for (const agentId of uniqueAgentIds) {
+      const resolvedAgent = resolvedAgentsById.get(agentId);
       if (!resolvedAgent) {
         agentEnvEntries.push(`${agentId}\t?`);
       } else if (resolvedAgent.defaultEnvironmentId == null) {

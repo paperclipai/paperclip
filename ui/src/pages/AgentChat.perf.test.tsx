@@ -764,12 +764,12 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     expect(mocks.markRead).toHaveBeenCalledTimes(1);
     expect(mocks.markRead).toHaveBeenCalledWith(CHAT_ID, MSG_3);
 
-    // Initially empty chat (initialLastReadAt=null, isUnreadForMe=false) also marks its first post-mount reply read
+    // Initially empty chat (initialLastReadAt=null, isUnreadForMe=false) marks its first post-mount reply read even when server clock is behind browser clock
     mocks.markRead.mockClear();
     const emptyChatId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-    const postMountIso = new Date(Date.now() + 1_000).toISOString();
+    const skewedPastServerIso = new Date(Date.now() - 300_000).toISOString();
     await act(async () => { renderChat(null, null, emptyChatId); });
-    await act(async () => { renderChat(<ChatBubble id={MSG_1} createdAt={postMountIso} />, null, emptyChatId); });
+    await act(async () => { renderChat(<ChatBubble id={MSG_1} createdAt={skewedPastServerIso} />, null, emptyChatId); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
     expect(mocks.markRead).toHaveBeenCalledTimes(1);
     expect(mocks.markRead).toHaveBeenCalledWith(emptyChatId, MSG_1);
@@ -829,17 +829,22 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     vi.useFakeTimers();
     const secondAgent: Agent = { ...AGENT, id: "agent-2", name: "Builder", urlKey: "builder" };
     const thirdAgent: Agent = { ...AGENT, id: "agent-3", name: "Reviewer", urlKey: "reviewer" };
+    const zoeAgent: Agent = { ...AGENT, id: "agent-4", name: "Zoe", urlKey: "zoe" };
+    const emileAgent: Agent = { ...AGENT, id: "agent-5", name: "Émile", urlKey: "emile" };
     const mkChat = (id: string, identifier: string, agentId: string, min: number) =>
       ({ id, identifier, companyId: COMPANY_ID, conversationAgentId: agentId, conversationUserId: USER_ID, updatedAt: new Date(`2026-10-30T12:0${min}:00.000Z`) }) as Issue;
     const firstChat = mkChat(CHAT_ID, "ACME-1", AGENT.id, 5);
     const secondChat = mkChat("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "ACME-2", secondAgent.id, 4);
     const thirdChat = mkChat("cccccccc-cccc-4ccc-8ccc-cccccccccccc", "ACME-3", thirdAgent.id, 3);
+    const roster = [AGENT, secondAgent, thirdAgent, zoeAgent, emileAgent];
+    let resolveBatch!: (value: unknown) => void;
+    mocks.chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { resolveBatch = resolve; }));
 
     client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null }, sentryDsn: null });
-    client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT, secondAgent, thirdAgent]);
+    client.setQueryData(queryKeys.agents.list(COMPANY_ID), roster);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [firstChat, secondChat, thirdChat]);
-    client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), []);
-    mocks.listAgents.mockResolvedValue([AGENT, secondAgent, thirdAgent]);
+    client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), { projectMemberships: {}, agentMemberships: {}, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [], projectStarredAt: {}, agentStarredAt: {}, documentStarredAt: {}, updatedAt: null });
+    mocks.listAgents.mockResolvedValue(roster);
     mocks.listChats.mockResolvedValue([firstChat, secondChat, thirdChat]);
 
     await act(async () => {
@@ -851,15 +856,26 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
         </QueryClientProvider>,
       );
     });
+    const navLinks = [...container.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Agent conversations"] a[href*="/chats/"]')].map((el) => el.getAttribute("aria-label"));
+    expect(navLinks.indexOf("Open chat with Émile")).toBeGreaterThan(-1);
+    expect(navLinks.indexOf("Open chat with Émile")).toBeLessThan(navLinks.indexOf("Open chat with Zoe"));
     await flushAnimationFrameWithPerCallbackMicrotasks();
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     await flushAnimationFrameWithPerCallbackMicrotasks();
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
     expect(mocks.chatBootstrap).toHaveBeenCalledWith(COMPANY_ID, expect.arrayContaining([firstChat.id, secondChat.id, thirdChat.id]));
+
+    // Hovering Builder while the 10-task background batch is still in flight joins the batch without starting a duplicate request
+    const builderLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Builder"]')!;
+    const reviewerLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Reviewer"]')!;
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(130); });
+    expect(mocks.chatBootstrap).toHaveBeenCalledTimes(1);
+    act(() => { builderLink.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })); });
+    await act(async () => { resolveBatch({ items: [] }); await Promise.resolve(); });
 
     resetIssueChatBootstrapsForTest();
     mocks.chatBootstrap.mockClear();
-    const builderLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Builder"]')!;
-    const reviewerLink = container.querySelector<HTMLAnchorElement>('a[aria-label="Open chat with Reviewer"]')!;
 
     act(() => { builderLink.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
@@ -893,39 +909,23 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
 
     const agents: Agent[] = Array.from({ length: AGENT_COUNT }, (_, idx) => {
       const seed = storybookAgents[idx % storybookAgents.length]!;
-      const base: Agent = {
-        ...seed,
-        id: `agent-${idx}`,
-        companyId: COMPANY_ID,
-        status: "idle",
-        name: `Agent ${String(AGENT_COUNT - idx).padStart(4, "0")}`,
-        urlKey: `agent-${idx}`,
-      };
+      const base: Agent = { ...seed, id: `agent-${idx}`, companyId: COMPANY_ID, status: "idle", name: `Agent ${String(AGENT_COUNT - idx).padStart(4, "0")}`, urlKey: `agent-${idx}` };
       return new Proxy(base, {
         get(target, prop, receiver) {
-          if (typeof prop === "string" && ++agentReads > agentLimit) {
-            throw new Error(`Sidebar agent reads exceeded linear budget (${agentReads} > ${agentLimit})`);
-          }
+          if (typeof prop === "string" && ++agentReads > agentLimit) throw new Error(`Sidebar agent reads exceeded linear budget (${agentReads} > ${agentLimit})`);
           return Reflect.get(target, prop, receiver);
         },
       });
     });
     const chats: Issue[] = Array.from({ length: CHAT_COUNT }, (_, idx) => {
       const base = createIssue({
-        id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
-        identifier: `ACME-${idx + 1}`,
-        companyId: COMPANY_ID,
-        conversationAgentId: `agent-${idx}`,
-        conversationUserId: USER_ID,
-        isUnreadForMe: idx % 15 === 0,
-        unreadMessageCount: idx % 15 === 0 ? 2 : 0,
-        conversationState: idx % 20 === 0 ? "active" : "idle",
+        id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`, identifier: `ACME-${idx + 1}`, companyId: COMPANY_ID,
+        conversationAgentId: `agent-${idx}`, conversationUserId: USER_ID, isUnreadForMe: idx % 15 === 0,
+        unreadMessageCount: idx % 15 === 0 ? 2 : 0, conversationState: idx % 20 === 0 ? "active" : "idle",
       } as Partial<Issue>);
       return new Proxy(base, {
         get(target, prop, receiver) {
-          if (typeof prop === "string" && ++chatReads > chatLimit) {
-            throw new Error(`Sidebar chat reads exceeded linear budget (${chatReads} > ${chatLimit})`);
-          }
+          if (typeof prop === "string" && ++chatReads > chatLimit) throw new Error(`Sidebar chat reads exceeded linear budget (${chatReads} > ${chatLimit})`);
           return Reflect.get(target, prop, receiver);
         },
       });

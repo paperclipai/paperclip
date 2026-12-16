@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { environmentsApi } from "@/api/environments";
@@ -8,44 +8,100 @@ import { queryViewKind } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
 import type { ResolvedPluginSlot } from "./slots";
 
-/** Environment requirements affect navigation, including manual task panels. */
-export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: string | null | undefined, companyId: string | null | undefined) {
+const EMPTY_AGENT_IDS: readonly string[] = [];
+
+/**
+ * Resolve agents from the already-cached company roster first, falling back to
+ * per-agent `GET /agents/:id` only for agents absent from the roster (such as
+ * terminated historical agents) once any in-flight roster read settles.
+ */
+export function useRosterOrDetailAgents(
+  agentIds: readonly string[],
+  companyId: string | null | undefined,
+  enabled: boolean,
+): { agentsById: Map<string, Agent>; isPending: boolean } {
   const queryClient = useQueryClient();
-  const required = slots.some(slot => slot.agentEnvironmentDriver);
-  const enabled = required && Boolean(agentId && companyId);
-  const detailKey = [...queryKeys.agents.detail(agentId ?? "pending"), companyId ?? null] as const;
-  const detailState = enabled ? queryClient.getQueryState<Agent>(detailKey) : undefined;
-  const hasUsableCachedDetail = Boolean(
-    detailState && detailState.data !== undefined && !detailState.isInvalidated,
-  );
+  const rosterKey = queryKeys.agents.list(companyId ?? "pending");
   const roster = useQuery<Agent[]>({
-    queryKey: queryKeys.agents.list(companyId ?? "pending"),
+    queryKey: rosterKey,
     queryFn: () => agentsApi.list(companyId!),
     enabled: false,
   });
-  const rosterAgent = enabled && queryViewKind(roster) !== "error" && Array.isArray(roster.data)
-    ? roster.data.find(item => item.id === agentId && item.companyId === companyId)
-    : undefined;
-  const waitingForInFlightRoster = enabled && !hasUsableCachedDetail && !rosterAgent && roster.fetchStatus === "fetching";
-  const needAgentDetail = enabled && !rosterAgent && !waitingForInFlightRoster;
-  const agent = useQuery({
-    queryKey: detailKey,
-    queryFn: () => agentsApi.get(agentId!, companyId!),
-    enabled: needAgentDetail,
-    staleTime: 60_000,
+  const rosterData = queryViewKind(roster) !== "error" ? roster.data : undefined;
+  const rosterAgentsById = useMemo(() => {
+    const map = new Map<string, Agent>();
+    if (!companyId || !Array.isArray(rosterData)) return map;
+    for (const item of rosterData) {
+      if (item.companyId === companyId) map.set(item.id, item);
+    }
+    return map;
+  }, [companyId, rosterData]);
+
+  const rosterState = enabled && companyId ? queryClient.getQueryState<Agent[]>(rosterKey) : undefined;
+  const rosterInFlight = roster.fetchStatus === "fetching";
+  const detailQueries = useQueries({
+    queries: agentIds.map((id) => {
+      const detailKey = [...queryKeys.agents.detail(id), companyId ?? null] as const;
+      const detailState = enabled ? queryClient.getQueryState<Agent>(detailKey) : undefined;
+      const hasUsableCachedDetail = Boolean(
+        detailState && detailState.data !== undefined && !detailState.isInvalidated,
+      );
+      return {
+        queryKey: detailKey,
+        queryFn: () => agentsApi.get(id, companyId!),
+        enabled: Boolean(
+          enabled
+          && companyId
+          && id
+          && !rosterAgentsById.has(id)
+          && (hasUsableCachedDetail || !rosterInFlight),
+        ),
+        staleTime: 60_000,
+      };
+    }),
   });
-  const detailConfig = enabled && agent.data?.companyId === companyId && queryViewKind(agent) !== "error"
-    ? agent.data
-    : undefined;
-  const preferDetailOverRoster = Boolean(
-    detailConfig
-    && (!rosterAgent || (!detailState?.isInvalidated && agent.dataUpdatedAt > roster.dataUpdatedAt)),
-  );
-  const config = preferDetailOverRoster ? detailConfig : (rosterAgent ?? detailConfig);
-  const agentPending = !config && (
-    waitingForInFlightRoster ||
-    (needAgentDetail && agent.isPending)
-  );
+
+  const resolvedById = new Map<string, Agent>();
+  let anyPending = false;
+  if (enabled && companyId) {
+    for (let index = 0; index < agentIds.length; index += 1) {
+      const id = agentIds[index]!;
+      const detailQuery = detailQueries[index];
+      const detailKey = [...queryKeys.agents.detail(id), companyId] as const;
+      const detailState = queryClient.getQueryState<Agent>(detailKey);
+      const detailAgent =
+        detailQuery && queryViewKind(detailQuery) !== "error" && detailQuery.data?.companyId === companyId
+          ? detailQuery.data
+          : undefined;
+      const rosterAgent = rosterAgentsById.get(id);
+      const preferDetail = Boolean(
+        detailAgent
+        && (
+          !rosterAgent
+          || (
+            !detailState?.isInvalidated
+            && (Boolean(rosterState?.isInvalidated) || (detailQuery?.dataUpdatedAt ?? 0) > roster.dataUpdatedAt)
+          )
+        ),
+      );
+      const chosen = preferDetail ? detailAgent : (rosterAgent ?? detailAgent);
+      if (chosen) {
+        resolvedById.set(id, chosen);
+      } else if (rosterInFlight || detailQuery?.isPending) {
+        anyPending = true;
+      }
+    }
+  }
+  return { agentsById: resolvedById, isPending: anyPending };
+}
+
+/** Environment requirements affect navigation, including manual task panels. */
+export function useAgentEnvironmentSlots(slots: ResolvedPluginSlot[], agentId: string | null | undefined, companyId: string | null | undefined) {
+  const required = slots.some(slot => slot.agentEnvironmentDriver);
+  const enabled = required && Boolean(agentId && companyId);
+  const requestedIds = useMemo(() => (enabled && agentId ? [agentId] : EMPTY_AGENT_IDS), [enabled, agentId]);
+  const { agentsById, isPending: agentPending } = useRosterOrDetailAgents(requestedIds, companyId, enabled);
+  const config = agentId ? agentsById.get(agentId) : undefined;
   const inherits = !!config && config.defaultEnvironmentId == null;
   const instance = useQuery({
     queryKey: queryKeys.instance.settings,
