@@ -54,6 +54,7 @@ import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation
 import {
   computeWarmTurnPrepareInputDigest,
   defaultWarmTurnPrepareCache,
+  fingerprintsEqual,
   isWarmTurnPrepareCacheEligible,
   readWarmTurnPrepareRevisionFingerprint,
   type WarmTurnPrepareCache,
@@ -353,7 +354,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   }
   const skillActor: AuthorizationActor = { type: "agent", agentId: agent.id, companyId: agent.companyId,
     runId: run.id, source: "agent_jwt", onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
-  const [observabilityResult, mentionedSkills, githubIdentity] = await Promise.allSettled([
+  const [observabilityResult, mentionedSkills, githubIdentity, warmBeforeFingerprintResult] = await Promise.allSettled([
     agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
       .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid")),
     preconfiguredHome || pinnedSkillTest ? Promise.resolve([]) : time("configuration_mentions", () => resolveRunScopedMentionedSkillKeys({
@@ -366,6 +367,9 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
+    warmEligible && warmCacheKey
+      ? readWarmTurnPrepareRevisionFingerprint(db, { ...warmCacheKey, selectedEnvironmentId, wakeCommentIds })
+      : Promise.resolve(null),
   ]);
   const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"
     ? observabilityResult.value
@@ -793,12 +797,21 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     preAiSecretKeys &&
     preAiIdentityRedactorValues
   ) {
-    const fp = await readWarmTurnPrepareRevisionFingerprint(db, {
-      ...warmCacheKey,
-      selectedEnvironmentId,
-      wakeCommentIds,
-    });
-    if (fp && fp.wakeCommentSkillMentions === 0) {
+    const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
+    const afterFp = beforeFp && beforeFp.wakeCommentSkillMentions === 0
+      ? await readWarmTurnPrepareRevisionFingerprint(db, {
+          ...warmCacheKey,
+          selectedEnvironmentId,
+          wakeCommentIds,
+        })
+      : null;
+    if (
+      beforeFp &&
+      afterFp &&
+      afterFp.wakeCommentSkillMentions === 0 &&
+      fingerprintsEqual(beforeFp.fingerprint, afterFp.fingerprint)
+    ) {
+      const fp = afterFp;
       let cachedRuntimeConfig = runtimeConfig;
       if (managedAiRuntime) {
         const sanitizedRuntimeConfig = structuredClone(runtimeConfig);

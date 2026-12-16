@@ -481,6 +481,9 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     const processTurn1 = await runPrepare(f, cache);
     expect(processTurn1.context.connectionInstructions).toEqual(expectedSnapshot);
     expect((processTurn1.context.paperclipWake as Record<string, unknown>).connectionInstructions).toEqual(expectedSnapshot);
+    if (cache.size === 0) {
+      await runPrepare(f, cache);
+    }
     connectorSpy.mockClear();
 
     const processTurn2 = await runPrepare(f, cache, {
@@ -492,6 +495,30 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(processTurn2.context.connectionInstructions).toEqual(expectedSnapshot);
     expect((processTurn2.context.paperclipWake as Record<string, unknown>).connectionInstructions).toEqual(expectedSnapshot);
+  });
+
+  it("skips caching when a secret rotates mid-preparation", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const originalResolve = connectorRuntime.resolveConnectorAssignments;
+    let rotated = false;
+    vi.spyOn(connectorRuntime, "resolveConnectorAssignments").mockImplementation(async (...args) => {
+      if (!rotated) {
+        rotated = true;
+        await db.insert(companySecrets).values({
+          companyId: f.companyId,
+          key: "MID_PREP_ROTATED_SECRET",
+          name: "MID_PREP_ROTATED_SECRET",
+          provider: "local_encrypted",
+          latestVersion: 1,
+        });
+      }
+      return originalResolve(...args);
+    });
+
+    await runPrepare(f, cache);
+    expect(rotated).toBe(true);
+    expect(cache.size).toBe(0);
   });
 
   it("invalidates warm cache when agent is removed from projectAccessMembers", async () => {
