@@ -4328,9 +4328,9 @@ export class PaperclipRunnerToolAuthority {
       if (
         receipt.state === "completed" &&
         receipt.digest === digest &&
-        Object.hasOwn(receipt, "result")
+        (Boolean(receipt.encryptedResult) || Object.hasOwn(receipt, "result"))
       ) {
-        return { result: receipt.result };
+        return { result: await this.#apiReceiptResult(receipt) };
       }
       // Fail closed whenever an existing write receipt is pending, failed, or mismatched,
       // even if issue.workMode later moved to planning/ask.
@@ -4358,12 +4358,14 @@ export class PaperclipRunnerToolAuthority {
     const canonicalReceiptKey = idempotencyReceiptKey ?? callKey;
     const aliasReceiptKey = idempotencyReceiptKey && idempotencyReceiptKey !== callKey ? callKey : null;
     const digest = scriptInputDigest(input);
+    const secretProvider = !effectiveReadOnly ? getSecretProvider("local_encrypted") : null;
 
-    if (!effectiveReadOnly) {
+    if (secretProvider) {
       if (!call.callId || call.callId.length > 500) {
         throw badRequest("Use a stable bounded call ID");
       }
-      const prior = await this.db.transaction(async (tx) => {
+      await secretProvider.createSecret({ value: "runner-script-receipt-key-check" });
+      const priorReceipt = await this.db.transaction(async (tx) => {
         const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
         assertNativeSkillTestTool(this.#apiScope(context), RUN_PAPERCLIP_SCRIPT);
         if (nativeRunHasStopRequest(context.run.resultJson)) {
@@ -4380,8 +4382,11 @@ export class PaperclipRunnerToolAuthority {
           if (existing.digest !== digest) {
             throw badRequest("paperclip_runner_tool_idempotency_conflict: Script call ID or idempotencyKey was reused with different arguments");
           }
-          if (existing.state === "completed" && Object.hasOwn(existing, "result")) {
-            return { result: existing.result };
+          if (
+            existing.state === "completed" &&
+            (Boolean(existing.encryptedResult) || Object.hasOwn(existing, "result"))
+          ) {
+            return existing;
           }
           throw new SemanticToolOutcomeUnknownError(
             "An earlier attempt of this write script did not finish. Inspect task state before retrying with a new key.",
@@ -4415,7 +4420,7 @@ export class PaperclipRunnerToolAuthority {
           .where(eq(heartbeatRuns.id, this.binding.runId));
         return null;
       });
-      if (prior) return prior.result;
+      if (priorReceipt) return await this.#apiReceiptResult(priorReceipt);
     } else if (idempotencyReceiptKey) {
       const receipts = record(record(initial.run.resultJson).scriptToolReceipts);
       const existing = resolveScriptReceiptEntry(receipts, idempotencyReceiptKey);
@@ -4467,25 +4472,34 @@ export class PaperclipRunnerToolAuthority {
         },
       });
     } catch (error) {
-      if (!effectiveReadOnly) {
-        const message = error instanceof Error ? error.message.slice(0, 500) : "Script failed";
-        await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
-          digest,
-          state: "failed",
-          readOnly: false,
-          error: message,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-        }).catch(() => undefined);
+      if (secretProvider) {
+        try {
+          const encryptedError = (
+            await secretProvider.createSecret({
+              value: error instanceof Error ? error.message.slice(0, 500) : "Script failed",
+            })
+          ).material;
+          await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
+            digest,
+            state: "failed",
+            readOnly: false,
+            encryptedError,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          });
+        } catch {}
       }
       throw error;
     }
 
-    if (!effectiveReadOnly) {
+    if (secretProvider) {
+      const encryptedResult = (
+        await secretProvider.createSecret({ value: JSON.stringify(envelope) })
+      ).material;
       await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
         digest,
         state: "completed",
         readOnly: false,
-        result: envelope,
+        encryptedResult,
         ...(idempotencyKey ? { idempotencyKey } : {}),
       });
       await logActivity(this.db, {

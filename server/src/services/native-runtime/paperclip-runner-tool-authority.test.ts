@@ -3339,6 +3339,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       const address = controller.address();
       if (!address || typeof address === "string") throw new Error("Expected TCP address");
       vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "script-authority-secret");
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
       vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
 
       const assignedMcpTools = await createAssignedMcpTools({
@@ -3481,18 +3482,77 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(createdChildren).toHaveLength(1);
       expect(createdChildren[0]?.title).toBe("Child created from script");
 
-      // Single canonical completed receipt stored at idempotency key; callKey stores compact pointer (no duplicate envelope).
+      // Single canonical completed receipt stored encrypted at idempotency key; callKey stores compact pointer (no plaintext secrets or duplicate envelope).
       const [afterHappyRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
       const happyReceipts = ((afterHappyRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
         string,
         Record<string, unknown>
       >;
       const happyCallKey = createHash("sha256").update(happyCall.callId).digest("hex");
+      expect(happyReceipts["idempotency:script-happy-write-key"]).toHaveProperty("encryptedResult");
+      expect(Object.hasOwn(happyReceipts["idempotency:script-happy-write-key"] ?? {}, "result")).toBe(false);
       expect(happyReceipts[happyCallKey]).toMatchObject({
         state: "completed",
         resultRef: "idempotency:script-happy-write-key",
       });
       expect(Object.hasOwn(happyReceipts[happyCallKey] ?? {}, "result")).toBe(false);
+
+      // Sensitive script outputs, logs, and thrown errors stay encrypted at rest in scriptToolReceipts and decrypt on replay/recovery.
+      const secretCall = {
+        tool: "run_paperclip_script",
+        callId: "script-secret-envelope",
+        arguments: {
+          idempotencyKey: "script-secret-envelope-key",
+          args: { crmReadTool },
+          code: `
+            const crm = await paperclip[args.crmReadTool]({ name: "whsec_script_top_secret_value" });
+            console.log("leaked_in_log=" + crm.account);
+            return { secret: crm.account };
+          `,
+        },
+      };
+      const secretResult = (await authority.execute(secretCall)) as {
+        result: Record<string, unknown>;
+        logs: string[];
+      };
+      expect(secretResult.result).toEqual({ secret: "whsec_script_top_secret_value" });
+      expect(secretResult.logs).toEqual(["leaked_in_log=whsec_script_top_secret_value"]);
+      await expect(
+        authority.execute({
+          tool: "run_paperclip_script",
+          callId: "script-secret-error",
+          arguments: { code: 'throw new Error("whsec_thrown_secret_value");' },
+        }),
+      ).rejects.toThrow("whsec_thrown_secret_value");
+      const [afterSecretRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      const serializedRunJson = JSON.stringify(afterSecretRun?.resultJson ?? {});
+      expect(serializedRunJson).not.toContain("whsec_script_top_secret_value");
+      expect(serializedRunJson).not.toContain("whsec_thrown_secret_value");
+      expect(await authority.execute({ ...secretCall, callId: "script-secret-envelope-retry" })).toEqual(secretResult);
+      expect(await authority.recover(secretCall)).toEqual({ result: secretResult });
+
+      // Legacy plaintext completed receipts from prior versions still recover without failing upgrade reads.
+      const legacyCall = {
+        tool: "run_paperclip_script",
+        callId: "script-legacy-plaintext",
+        arguments: { code: "return { legacy: true };" },
+      };
+      const legacyCallKey = createHash("sha256").update(legacyCall.callId).digest("hex");
+      const legacyDigest = scriptInputDigest(runPaperclipScriptSchema.parse(legacyCall.arguments));
+      const currentReceipts = ((afterSecretRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      await db.update(heartbeatRuns).set({
+        resultJson: {
+          ...(afterSecretRun?.resultJson as Record<string, unknown>),
+          scriptToolReceipts: {
+            ...currentReceipts,
+            [legacyCallKey]: { state: "completed", digest: legacyDigest, readOnly: false, result: { result: { legacy: true }, logs: [], logsTruncated: false, stats: { toolCalls: 0, durationMs: 1 } } },
+          },
+        },
+      }).where(eq(heartbeatRuns.id, scriptRunId));
+      expect(await authority.recover(legacyCall)).toMatchObject({ result: { result: { legacy: true } } });
 
       // Pending (interrupted) write script receipt fails closed on recovery and execute (even if workMode changes to planning).
       const pendingCall = {
@@ -3502,11 +3562,16 @@ describe("PaperclipRunnerToolAuthority", () => {
       };
       const pendingCallKey = createHash("sha256").update(pendingCall.callId).digest("hex");
       const pendingDigest = scriptInputDigest(runPaperclipScriptSchema.parse(pendingCall.arguments));
+      const [beforePendingRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      const beforePendingReceipts = ((beforePendingRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
       await db.update(heartbeatRuns).set({
         resultJson: {
-          ...(afterHappyRun?.resultJson as Record<string, unknown>),
+          ...(beforePendingRun?.resultJson as Record<string, unknown>),
           scriptToolReceipts: {
-            ...happyReceipts,
+            ...beforePendingReceipts,
             [pendingCallKey]: { state: "pending", digest: pendingDigest, readOnly: false },
           },
         },
