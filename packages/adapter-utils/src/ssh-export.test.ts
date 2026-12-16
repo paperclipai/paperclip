@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { createWriteStream, writeFileSync } from "node:fs";
+import { createWriteStream, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -217,7 +217,7 @@ describe("Git data in files restored over SSH", () => {
   });
 
   const restoreFolders = async (files: { local: Record<string, string>; remote: Record<string, string> }, options: {
-    inGit: boolean; withBaseline: boolean; exclude?: string[]; repositories?: string[]; duringDownload?: Record<string, string>;
+    inGit: boolean; withBaseline: boolean; exclude?: string[]; repositories?: string[]; duringDownload?: Record<string, string | null>;
   }) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
     roots.push(root);
@@ -241,7 +241,10 @@ describe("Git data in files restored over SSH", () => {
     })));
     const baselineSnapshot = options.withBaseline ? await capture(localDir) : undefined;
     download.onStart = () => {
-      for (const [name, text] of Object.entries(options.duringDownload ?? {})) writeFileSync(path.join(localDir, name), text);
+      for (const [name, text] of Object.entries(options.duringDownload ?? {})) {
+        if (text === null) rmSync(path.join(localDir, name));
+        else writeFileSync(path.join(localDir, name), text);
+      }
     };
     await restoreWorkspaceFromSshExecution({
       spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
@@ -281,15 +284,16 @@ describe("Git data in files restored over SSH", () => {
     expect(await read("nested/.git/HEAD")).toBe("local");
   }, 15_000);
 
-  it.each(eachRestore)("keeps files that another process adds or changes during the download (in Git $inGit, baseline $withBaseline)", async (options) => {
+  it.each(eachRestore)("keeps what another process adds, changes or deletes during the download (in Git $inGit, baseline $withBaseline)", async (options) => {
     const read = await restoreFolders({
-      local: { "same.txt": "first", "deleted.txt": "first", "both.txt": "first", "unused.txt": "first" },
-      remote: { "same.txt": "first", "both.txt": "remote" },
-    }, { ...options, duringDownload: { "added.txt": "other", "same.txt": "other", "deleted.txt": "other", "both.txt": "other" } });
+      local: { "same.txt": "first", "deleted.txt": "first", "both.txt": "first", "unused.txt": "first", "gone.txt": "first" },
+      remote: { "same.txt": "first", "both.txt": "remote", "gone.txt": "first" },
+    }, { ...options, duringDownload: { "added.txt": "other", "same.txt": "other", "deleted.txt": "other", "both.txt": "other", "gone.txt": null } });
     expect(await read("added.txt")).toBe("other");
     expect(await read("same.txt")).toBe("other");
     expect(await read("deleted.txt")).toBe("other");
     expect(await read("both.txt")).toBe("remote");
     expect(await read("unused.txt")).toBeNull();
+    expect(await read("gone.txt")).toBeNull();
   }, 15_000);
 });
