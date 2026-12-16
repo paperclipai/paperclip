@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -950,6 +951,49 @@ describe("cross-peer assigned MCP tool cache invalidation", () => {
       expect(cloneSpy).not.toHaveBeenCalled();
     } finally {
       cloneSpy.mockRestore();
+    }
+  });
+
+  it("yields to unrelated event-loop callbacks during listing preparation and unchecked raw-schema misses", async () => {
+    const company = `co-yield-${randomUUID()}`;
+    const listing = Array.from({ length: 4 }, (_, index) => ({
+      ...descriptor(`yield-raw:tool_${index}`),
+      parametersSchema: sizedSchema(300 * 1024),
+    }));
+    const gateway = {
+      listToolsForNamedGateway: async () => listing,
+    } as unknown as ToolGatewayService;
+
+    let clock = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      clock += 10;
+      return clock;
+    });
+    let callbacksRun = 0;
+    let building = true;
+    const scheduleTick = () => {
+      setImmediate(() => {
+        if (!building) return;
+        callbacksRun += 1;
+        if (callbacksRun < 2) {
+          scheduleTick();
+        }
+      });
+    };
+    scheduleTick();
+    try {
+      const built = await createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: `gw-yield-${randomUUID()}`,
+        bearerToken: "token",
+        companyId: company,
+      });
+      building = false;
+      expect(callbacksRun).toBeGreaterThanOrEqual(2);
+      built.close();
+    } finally {
+      building = false;
+      nowSpy.mockRestore();
     }
   });
 });
