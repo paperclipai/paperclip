@@ -1664,6 +1664,23 @@ interface PaperclipClaudeSettingsResult {
   additionalDirectories: string[];
   defaultMode: string;
   overrodeDontAsk: boolean;
+  /** The file's raw contents before the run merged its rules in, or null when Paperclip created the file. */
+  previousContents: string | null;
+  /** Whether this run wrote the file at all (false for in-place SSH workspaces). */
+  wrote: boolean;
+  /**
+   * What the `.claude` directory symlink pointed at before the run, or null
+   * when it was a real directory. A dotfiles setup legitimately symlinks
+   * `.claude`; preparation writes through that link, so restoration may too —
+   * but only while the link still points at the same place.
+   */
+  preRunDirLink: string | null;
+  /** The exact bytes this run wrote, when `wrote` is true. */
+  writtenContents: string | null;
+  /** The allow rules this run added that were not the user's already. */
+  addedAllow: string[];
+  /** The read roots this run added that were not the user's already. */
+  addedAdditionalDirectories: string[];
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1685,6 +1702,7 @@ async function preparePaperclipClaudeSettings(input: {
   persist: boolean;
 }): Promise<PaperclipClaudeSettingsResult> {
   const filePath = path.join(input.cwd, ".claude", "settings.local.json");
+  const settingsDir = path.dirname(filePath);
   const instanceRoot = defaultPaperclipInstanceDir();
   const companyRoot = path.join(instanceRoot, "companies", input.companyId);
   const paperclipAdditionalDirectories = uniqueSorted([
@@ -1699,6 +1717,15 @@ async function preparePaperclipClaudeSettings(input: {
     `Bash(${input.cwd}/scripts/paperclip-issue-update.sh:*)`,
     `Bash(${input.cwd}/scripts/paperclip:*)`,
   ]);
+
+  // Record the pre-run shape of the settings directory: a dotfiles setup
+  // symlinks `.claude` legitimately, and preparation writes through that
+  // link, so restoration may too — but only while the link still points at
+  // the same place (#25093 review).
+  const preRunDirStat = await fs.lstat(settingsDir).catch(() => null);
+  const preRunDirLink = preRunDirStat?.isSymbolicLink()
+    ? await fs.readlink(settingsDir).catch(() => null)
+    : null;
 
   let existing: Record<string, unknown> = {};
   const existingRaw = await fs.readFile(filePath, "utf8").catch(() => null);
@@ -1730,6 +1757,12 @@ async function preparePaperclipClaudeSettings(input: {
   const defaultMode =
     existingDefaultMode && existingDefaultMode !== "dontAsk" ? existingDefaultMode : "default";
   const overrodeDontAsk = existingDefaultMode === "dontAsk";
+  // Only the rules the run itself added may ever be stripped again: a
+  // `Bash(curl:*)` the user allowed before the run is theirs, not ours.
+  const addedAllow = paperclipAllow.filter((rule) => !existingAllow.includes(rule));
+  const addedAdditionalDirectories = paperclipAdditionalDirectories.filter(
+    (dir) => !existingAdditionalDirectories.includes(dir),
+  );
 
   const nextPermissions: Record<string, unknown> = {
     ...existingPerms,
@@ -1738,9 +1771,10 @@ async function preparePaperclipClaudeSettings(input: {
     defaultMode,
   };
   const next: Record<string, unknown> = { ...existing, permissions: nextPermissions };
+  const writtenContents = `${JSON.stringify(next, null, 2)}\n`;
   if (input.persist) await writeFileAtomically({
     target: filePath,
-    contents: `${JSON.stringify(next, null, 2)}\n`,
+    contents: writtenContents,
     mode: 0o600,
   });
   return {
@@ -1749,7 +1783,132 @@ async function preparePaperclipClaudeSettings(input: {
     additionalDirectories: mergedAdditionalDirectories,
     defaultMode,
     overrodeDontAsk,
+    previousContents: existingRaw,
+    wrote: input.persist,
+    preRunDirLink,
+    writtenContents,
+    addedAllow,
+    addedAdditionalDirectories,
   };
+}
+
+// #25093: the merged settings are the run's, not the user's. Once the run is
+// done, put the user's own bytes back — or remove the file Paperclip created —
+// so the curl/env allow rules and the `dontAsk` override do not outlive the
+// agent that needed them. Fail-soft: a restore miss must not fail the run.
+async function restorePaperclipClaudeSettings(
+  result: PaperclipClaudeSettingsResult | null,
+  onLog?: AdapterExecutionContext["onLog"],
+): Promise<void> {
+  if (!result?.wrote) return;
+  try {
+    // A malicious remote run can sync a symlink back over the settings file
+    // or its .claude directory; restoring through it would write or delete a
+    // host path outside the workspace. A symlinked `.claude` that the run
+    // started with is different: a dotfiles setup owns that link, and
+    // preparation already wrote through it, so restoration follows it too —
+    // but only while it still points where it did before the run.
+    const [fileStat, dirStat] = await Promise.all([
+      fs.lstat(result.filePath).catch(() => null),
+      fs.lstat(path.dirname(result.filePath)).catch(() => null),
+    ]);
+    if (fileStat?.isSymbolicLink()) {
+      await onLog?.(
+        "stderr",
+        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the file is now a symlink.\n`,
+      ).catch(() => {});
+      return;
+    }
+    const dirNowLink = dirStat?.isSymbolicLink()
+      ? await fs.readlink(path.dirname(result.filePath)).catch(() => null)
+      : null;
+    if (dirNowLink !== null && dirNowLink !== result.preRunDirLink) {
+      await onLog?.(
+        "stderr",
+        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the .claude directory link changed during the run.\n`,
+      ).catch(() => {});
+      return;
+    }
+    // A mid-run host or sandbox edit owns the file's current state; those are
+    // kept by design (the adapter tests pin this). When the file still holds
+    // exactly what this run wrote, the pre-run contents come back whole.
+    // Otherwise — say the user added a theme key — strip just this run's
+    // rules from the current JSON and keep everything else.
+    const currentContents = await fs.readFile(result.filePath, "utf8").catch(() => null);
+    if (currentContents === result.writtenContents) {
+      if (result.previousContents === null) {
+        await fs.rm(result.filePath, { force: true });
+      } else {
+        await writeFileAtomically({
+          target: result.filePath,
+          contents: result.previousContents,
+          mode: 0o600,
+        });
+      }
+      return;
+    }
+    const stripped = stripPaperclipClaudeRules(currentContents, result);
+    if (stripped !== null && stripped !== currentContents) {
+      await writeFileAtomically({
+        target: result.filePath,
+        contents: stripped,
+        mode: 0o600,
+      });
+      return;
+    }
+    await onLog?.(
+      "stderr",
+      `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the file changed during the run and no Paperclip rules could be stripped.\n`,
+    ).catch(() => {});
+  } catch (err) {
+    await onLog?.(
+      "stderr",
+      `[paperclip] Failed to restore the pre-run .claude/settings.local.json; the Paperclip-merged rules are still in place.\n`,
+    ).catch(() => {});
+  }
+}
+
+// Removes exactly this run's allow rules, read roots and (when it overrode
+// one) `defaultMode` from a settings file that changed during the run,
+// leaving every other key the edit brought in. Returns null when the content
+// is not a JSON object this procedure can safely edit.
+function stripPaperclipClaudeRules(
+  currentContents: string | null,
+  result: PaperclipClaudeSettingsResult,
+): string | null {
+  if (currentContents === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(currentContents);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const next = { ...(parsed as Record<string, unknown>) };
+    const permsRaw = next.permissions;
+    if (!permsRaw || typeof permsRaw !== "object" || Array.isArray(permsRaw)) return null;
+    const perms = { ...(permsRaw as Record<string, unknown>) };
+
+    const addedAllowSet = new Set(result.addedAllow);
+    if (Array.isArray(perms.allow)) {
+      const kept = (perms.allow as unknown[]).filter(
+        (value) => !(typeof value === "string" && addedAllowSet.has(value)),
+      );
+      if (kept.length > 0) perms.allow = kept;
+      else delete perms.allow;
+    }
+    const addedDirsSet = new Set(result.addedAdditionalDirectories);
+    if (Array.isArray(perms.additionalDirectories)) {
+      const kept = (perms.additionalDirectories as unknown[]).filter(
+        (value) => !(typeof value === "string" && addedDirsSet.has(value)),
+      );
+      if (kept.length > 0) perms.additionalDirectories = kept;
+      else delete perms.additionalDirectories;
+    }
+    if (result.overrodeDontAsk && perms.defaultMode === result.defaultMode) {
+      perms.defaultMode = "dontAsk";
+    }
+    next.permissions = perms;
+    return `${JSON.stringify(next, null, 2)}\n`;
+  } catch {
+    return null;
+  }
 }
 
 // Cross the CLI's staging seam for a runner-backed remote sandbox: ship the
@@ -1855,6 +2014,10 @@ async function disposeFreshStagedRuntime(input: {
 async function buildRuntime(input: {
   ctx: AdapterExecutionContext;
   onWorkspaceReuse?: (reused: boolean, compatible: boolean) => Promise<void>;
+  // Called the moment the merged Claude settings are written, so the caller
+  // holds the restore snapshot even if a later bring-up stage fails
+  // (#25093 review).
+  onClaudeSettingsPrepared?: (settings: PaperclipClaudeSettingsResult) => void;
   engine: AcpxEngineSettings;
   deps: AcpxEngineExecutorOptions;
   // The run resource ledger. `executeAcpxEngine` creates the one ledger for the
@@ -2204,6 +2367,7 @@ async function buildRuntime(input: {
       companyId: agent.companyId,
       persist: !sshWorkspaceInPlace,
     });
+    input.onClaudeSettingsPrepared?.(paperclipClaudeSettings);
     if (!sshWorkspaceInPlace) skillCommandNotes.push(
       `Wrote Paperclip-managed Claude settings to ${paperclipClaudeSettings.filePath} (defaultMode=${paperclipClaudeSettings.defaultMode}${
         paperclipClaudeSettings.overrodeDontAsk ? "; overrode user dontAsk" : ""
@@ -4241,6 +4405,10 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
 
   return async function executeAcpxEngine(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
     let billingIdentity: AcpxEngineBillingIdentity | null = null;
+    // The Claude settings the run merged into the workspace, captured by the
+    // bring-up and restored by the run-root finally (#25093). Null for every
+    // non-Claude agent and for a build that failed before bring-up returned.
+    let claudeSettingsToRestore: PaperclipClaudeSettingsResult | null = null;
     try {
       billingIdentity = (await deps.resolveBillingIdentity?.(ctx)) ?? null;
     } catch {
@@ -4589,6 +4757,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               }),
               engine,
               deps,
+              // Hand the restore snapshot over the moment it exists, not only
+              // when the whole bring-up returns: a later stage's failure must
+              // still leave the workspace's settings restored (#25093 review).
+              onClaudeSettingsPrepared: (settings) => {
+                claudeSettingsToRestore = settings;
+              },
               ledger: runResourceLedger,
               stagedIdleMs: warmIdleMs,
               spanParent,
@@ -4602,6 +4776,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           // Capture acquired resources before the cancellation boundary so the
           // normal settlement path also releases a just-completed build.
           releaseStagingLease = prepared.sessionStagingLeaseRelease;
+          claudeSettingsToRestore = prepared.paperclipClaudeSettings ?? null;
         } finally {
           await startupCancellation.finish();
         }
@@ -6126,6 +6301,12 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       removeLossListener?.();
       clearTimeout(lossDeadlineTimer);
       clearInterval(stalledToolTimer);
+      // Restore the workspace's Claude settings once the run is done (#25093):
+      // the run merged Paperclip's rules into the user's own
+      // .claude/settings.local.json, so put the user's bytes back — or remove
+      // the file Paperclip created — before the run returns. Fail-soft: a
+      // restore miss must not fail a finished run.
+      await restorePaperclipClaudeSettings(claudeSettingsToRestore, ctx.onLog).catch(() => {});
       // End the run root span exactly once, on every return and on a throw.
       runRootSpan.end(runFailed);
       // Release the per-session staging lease as the run's final act, AFTER the

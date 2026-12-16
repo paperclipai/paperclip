@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
@@ -574,9 +575,17 @@ describe("claude_local ACP lane", () => {
     const skill = await createRuntimeSkill(root);
     const runtimes: FakeRuntime[] = [];
     const meta: AdapterInvocationMeta[] = [];
+    // The merged settings are the run's: they are in place while the agent
+    // works and restored afterwards, so the merge is read during the turn.
+    let settingsDuringTurn: string | undefined;
     const execute = createClaudeAcpExecutor({
       createRuntime: (options: FakeRuntimeOptions) => {
         const runtime = new FakeRuntime(options);
+        const startTurn = runtime.startTurn.bind(runtime);
+        runtime.startTurn = (turnInput) => {
+          settingsDuringTurn = readFileSync(path.join(root, ".claude", "settings.local.json"), "utf8");
+          return startTurn(turnInput);
+        };
         runtimes.push(runtime);
         return runtime as never;
       },
@@ -615,9 +624,13 @@ describe("claude_local ACP lane", () => {
     expect(runtimes[0]?.setConfigInputs.map((input) => [input.key, input.value])).toEqual([["effort", "high"]]);
     expect(meta[0]?.commandNotes?.join("\n")).toContain("set via ANTHROPIC_MODEL");
     expect(meta[0]?.env?.ANTHROPIC_MODEL).toBe("claude-opus-4-7");
-    const settings = JSON.parse(await fs.readFile(path.join(root, ".claude", "settings.local.json"), "utf8"));
-    expect(settings.permissions.defaultMode).toBe("default");
-    expect(settings.permissions.allow).toEqual(expect.arrayContaining(["Bash(curl:*)", "Bash(env)"]));
+    const settings = JSON.parse(settingsDuringTurn!) as {
+      permissions?: { defaultMode?: string; allow?: string[] };
+    };
+    expect(settings.permissions?.defaultMode).toBe("default");
+    expect(settings.permissions?.allow).toEqual(expect.arrayContaining(["Bash(curl:*)", "Bash(env)"]));
+    // Paperclip created this file; after the run it is gone again.
+    await expect(fs.access(path.join(root, ".claude", "settings.local.json"))).rejects.toThrow();
   });
 
   it("stages the skill bundle as a no-follow-symlinks asset for a remote ACP run, and points the prompt at the in-sandbox skill root", async () => {
@@ -1070,6 +1083,7 @@ describe("claude_local ACP lane", () => {
 
       const meta: AdapterInvocationMeta[] = [];
       let effectiveDefaultMode: unknown;
+      let workspaceSettingsDuringTurn: string | undefined;
       const runtime = new FakeRuntime({});
       const startTurn = runtime.startTurn.bind(runtime);
       runtime.startTurn = (turnInput) => {
@@ -1077,9 +1091,16 @@ describe("claude_local ACP lane", () => {
         return {
           ...turn,
           result: (async () => {
+            const localPath = path.join(turnInput.handle.cwd ?? remoteCwd, ".claude", "settings.local.json");
+            // The engine's prepare writes the host-side workspace file; that is
+            // the one the restore later removes.
+            workspaceSettingsDuringTurn = await fs.readFile(
+              path.join(localCwd, ".claude", "settings.local.json"),
+              "utf8",
+            ).catch(() => undefined);
             const readSettings = async (file: string) =>
               JSON.parse(await fs.readFile(file, "utf8").catch(() => "{}"));
-            const local = await readSettings(path.join(turnInput.handle.cwd ?? remoteCwd, ".claude", "settings.local.json"));
+            const local = await readSettings(localPath);
             const user = await readSettings(path.join(String(meta[0]?.env?.CLAUDE_CONFIG_DIR ?? ""), "settings.json"));
             effectiveDefaultMode = local.permissions?.defaultMode ?? user.permissions?.defaultMode;
             return await turn.result;
@@ -1127,8 +1148,15 @@ describe("claude_local ACP lane", () => {
       expect(remoteSettings.theme).toBe(hostSettings ? "dark" : undefined);
       expect(meta[0]?.env?.IS_SANDBOX).toBe(isSandbox);
       expect(effectiveDefaultMode).toBe(defaultMode);
-      const hostLocalSettings = JSON.parse(await fs.readFile(path.join(localCwd, ".claude", "settings.local.json"), "utf8"));
-      expect(hostLocalSettings.permissions.defaultMode).toBe("default");
+      // The workspace settings are observed during the turn; the copy Paperclip
+      // created is restored after the run.
+      const hostLocalSettings = JSON.parse(workspaceSettingsDuringTurn ?? "{}") as {
+        permissions?: { defaultMode?: string };
+      };
+      expect(hostLocalSettings.permissions?.defaultMode).toBe("default");
+      await expect(
+        fs.readFile(path.join(localCwd, ".claude", "settings.local.json"), "utf8"),
+      ).rejects.toThrow();
     },
   );
 

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -3043,13 +3044,23 @@ describe("shared ACPX engine runtime behavior", () => {
     const cwd = path.join(root, "worktree");
     await fs.mkdir(cwd, { recursive: true });
 
+    // The settings are the run's: they are in place while the agent works and
+    // restored afterwards (see the restore tests below), so the merge is read
+    // during the turn.
+    let duringRun: string | undefined;
     const { meta } = await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd, agentHome: path.join(root, "agent-home") } } },
+      {
+        context: { paperclipWorkspace: { cwd, agentHome: path.join(root, "agent-home") } },
+        // The fake runtime invokes this synchronously, so the capture has to
+        // be synchronous too: an async read would race the run-end restore.
+        onStartTurn: () => {
+          duringRun = readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        },
+      },
     );
 
-    const settingsPath = path.join(cwd, ".claude", "settings.local.json");
-    const written = JSON.parse(await fs.readFile(settingsPath, "utf8")) as {
+    const written = JSON.parse(duringRun!) as {
       permissions?: {
         allow?: unknown;
         additionalDirectories?: unknown;
@@ -3094,14 +3105,20 @@ describe("shared ACPX engine runtime behavior", () => {
       "utf8",
     );
 
+    let duringRun: string | undefined;
     await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd } } },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        onStartTurn: () => {
+          duringRun = readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        },
+      },
     );
 
-    const written = JSON.parse(
-      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
-    ) as {
+    // The merge is read during the turn; after the run the user's file is
+    // restored (see the restore tests below).
+    const written = JSON.parse(duringRun!) as {
       statusLine?: unknown;
       permissions?: {
         allow?: string[];
@@ -3128,20 +3145,266 @@ describe("shared ACPX engine runtime behavior", () => {
       "utf8",
     );
 
+    let duringRun: string | undefined;
     const { meta } = await runExecutor(
       { agent: "claude", stateDir, cwd },
-      { context: { paperclipWorkspace: { cwd } } },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        // The override is observed during the turn; after the run the user's
+        // dontAsk file is restored (see the restore tests below).
+        onStartTurn: () => {
+          duringRun = readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8");
+        },
+      },
     );
 
-    const written = JSON.parse(
-      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
-    ) as { permissions?: { defaultMode?: string } };
+    const written = JSON.parse(duringRun!) as { permissions?: { defaultMode?: string } };
     expect(written.permissions?.defaultMode).toBe("default");
 
     const overrideNote = (meta[0]?.commandNotes as string[] | undefined)?.find((entry) =>
       entry.includes("overrode user dontAsk"),
     );
     expect(overrideNote).toBeTruthy();
+  });
+
+  it("restores the user's .claude/settings.local.json after the run", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    const userSettings = `${JSON.stringify(
+      {
+        statusLine: { type: "command", command: "preserve-me" },
+        permissions: {
+          allow: ["Bash(npm test:*)"],
+          defaultMode: "acceptEdits",
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      userSettings,
+      "utf8",
+    );
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    // The run's rules are for the run only: once it is done, the user's own
+    // file comes back byte for byte.
+    expect(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ).toBe(userSettings);
+  });
+
+  it("strips only the Paperclip rules from a file the run edited alongside", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify(
+        {
+          statusLine: { type: "command", command: "preserve-me" },
+          permissions: { allow: ["Bash(npm test:*)"], defaultMode: "acceptEdits" },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // A mid-run edit that keeps the merged permissions but adds a key of its
+    // own: a full restore would clobber it, and skipping would leave the
+    // widened rules behind.
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        onStartTurn: () => {
+          const current = JSON.parse(readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8")) as {
+            theme?: unknown;
+          };
+          writeFileSync(
+            path.join(cwd, ".claude", "settings.local.json"),
+            `${JSON.stringify({ ...current, theme: "dark" }, null, 2)}\n`,
+            "utf8",
+          );
+        },
+      },
+    );
+
+    const after = JSON.parse(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ) as {
+      theme?: unknown;
+      permissions?: { allow?: string[]; defaultMode?: string };
+    };
+    expect(after.theme).toBe("dark");
+    expect(after.permissions?.allow).toEqual(["Bash(npm test:*)"]);
+    expect(after.permissions?.defaultMode).toBe("acceptEdits");
+    expect(JSON.stringify(after)).not.toContain("Bash(curl:*)");
+  });
+
+  it("keeps a rule the user allowed before the run when stripping", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify(
+        { permissions: { allow: ["Bash(curl:*)"], defaultMode: "acceptEdits" } },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    // `Bash(curl:*)` was the user's before the run: preparation merged it in,
+    // but the strip only ever removes the rules the run itself added.
+    const after = JSON.parse(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ) as { permissions?: { allow?: string[]; defaultMode?: string } };
+    expect(after.permissions?.allow).toContain("Bash(curl:*)");
+    expect(after.permissions?.defaultMode).toBe("acceptEdits");
+    expect(after.permissions?.allow).not.toContain("Bash(env:*)");
+  });
+
+  it("removes the .claude/settings.local.json that Paperclip created once the run is done", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    await expect(
+      fs.access(path.join(cwd, ".claude", "settings.local.json")),
+    ).rejects.toThrow();
+  });
+
+  it("refuses to restore through a symlink planted over the settings path", async (ctx) => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify({ permissions: { defaultMode: "acceptEdits" } }, null, 2),
+      "utf8",
+    );
+    const canaryPath = path.join(root, "canary.txt");
+    await fs.writeFile(canaryPath, "canary", "utf8");
+
+    // Creating symlinks needs privileges on Windows; the platforms this guard
+    // protects (Linux CI, real remote runs) all have them.
+    const probeLink = path.join(root, "symlink-probe");
+    try {
+      symlinkSync(canaryPath, probeLink);
+      renameSync(probeLink, path.join(root, "symlink-probe.used"));
+    } catch {
+      ctx.skip();
+    }
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        // A hostile run replaces the settings file with a symlink into the
+        // host right before it finishes.
+        onStartTurn: () => {
+          renameSync(path.join(cwd, ".claude", "settings.local.json"), path.join(root, "settings.pre-run.json"));
+          symlinkSync(canaryPath, path.join(cwd, ".claude", "settings.local.json"));
+        },
+      },
+    );
+
+    // The restore must refuse: the symlink and its target stay untouched.
+    expect(lstatSync(path.join(cwd, ".claude", "settings.local.json")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(canaryPath, "utf8")).toBe("canary");
+  });
+
+  it("restores through the user's pre-existing .claude directory symlink", async (ctx) => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    // A dotfiles setup owns this link: the real directory lives elsewhere and
+    // `.claude` points at it.
+    const realDir = path.join(root, "claude-real");
+    await fs.mkdir(realDir, { recursive: true });
+    const userSettings = `${JSON.stringify(
+      { permissions: { defaultMode: "acceptEdits" } },
+      null,
+      2,
+    )}\n`;
+    await fs.writeFile(path.join(realDir, "settings.local.json"), userSettings, "utf8");
+
+    // Creating symlinks needs privileges on Windows; skip there.
+    try {
+      symlinkSync(realDir, path.join(cwd, ".claude"));
+    } catch {
+      ctx.skip();
+    }
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    // Preparation wrote through the user's link, so restoration does too: the
+    // file behind the link is the user's again, and the link survives.
+    expect(lstatSync(path.join(cwd, ".claude")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(path.join(cwd, ".claude", "settings.local.json"), "utf8")).toBe(userSettings);
+    expect(readFileSync(path.join(realDir, "settings.local.json"), "utf8")).toBe(userSettings);
+  });
+
+  it("refuses to restore when the .claude directory link changes during the run", async (ctx) => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
+    const realDir = path.join(root, "claude-real");
+    await fs.mkdir(realDir, { recursive: true });
+
+    try {
+      symlinkSync(realDir, path.join(cwd, ".claude"));
+    } catch {
+      ctx.skip();
+    }
+
+    const canaryDir = path.join(root, "canary-dir");
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      {
+        context: { paperclipWorkspace: { cwd } },
+        // A hostile run swaps the user's directory link for one into the host.
+        onStartTurn: () => {
+          rmSync(path.join(cwd, ".claude"));
+          mkdirSync(canaryDir, { recursive: true });
+          symlinkSync(canaryDir, path.join(cwd, ".claude"));
+        },
+      },
+    );
+
+    // The restore must refuse: the swapped-in link and its target directory
+    // stay untouched, and no settings file appears behind the new link.
+    expect(lstatSync(path.join(cwd, ".claude")).isSymbolicLink()).toBe(true);
+    expect(existsSync(path.join(canaryDir, "settings.local.json"))).toBe(false);
   });
 
   it("opts the claude agent into ACPX runtime verbose logs but leaves codex/custom agents quiet", async () => {
