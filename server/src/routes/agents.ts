@@ -3489,6 +3489,7 @@ export function agentRoutes(
           ? savedAgent?.defaultEnvironmentId
           : asNonEmptyString(req.body.environmentId),
         aiBinding?.provider === "github",
+        type,
       ).catch((error: unknown) => {
         if (inputAdapterConfig.provider === "openai_dot" && type === "paperclip_runner"
           && error instanceof HttpError && asRecord(error.details)?.code === "managed_sandbox_unavailable") return null;
@@ -5388,6 +5389,10 @@ export function agentRoutes(
 
     const existingAdapterConfig = asRecord(existing.adapterConfig) ?? {};
     const explicitKey = asNonEmptyString(req.body.adapterConfigKey);
+    if (explicitKey && !KNOWN_INSTRUCTIONS_PATH_KEYS.has(explicitKey)) {
+      res.status(422).json({ error: "The instructions path route accepts only instruction path fields." });
+      return;
+    }
     const defaultKey = resolveInstructionsPathKey(existing.adapterType);
     const adapterConfigKey = explicitKey ?? defaultKey;
     if (!adapterConfigKey) {

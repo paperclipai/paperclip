@@ -13,11 +13,10 @@ describe("host process policy", () => {
     expect((await runChildProcess("run-1", process.execPath, args, options)).stdout).toBe("ran");
   });
 
-  it("fails closed on a cloud-managed env when nothing has installed a policy", async () => {
+  it("stays neutral until a policy is installed, reading no environment of its own even on a cloud-managed env", async () => {
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
     try {
-      await expect(runChildProcess("run-1", process.execPath, args, options))
-        .rejects.toMatchObject({ code: "managed_sandbox_host_process_unavailable" });
+      expect((await runChildProcess("run-1", process.execPath, args, options)).stdout).toBe("ran");
     } finally { vi.unstubAllEnvs(); }
   });
 

@@ -10,6 +10,7 @@ const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
   update: vi.fn(),
   resolveByReference: vi.fn(),
+  getConfigRevision: vi.fn(),
 }));
 
 const mockBuiltInAgentService = vi.hoisted(() => ({
@@ -384,6 +385,24 @@ describe("agent instructions bundle routes", () => {
     expect(mockAuthorizeInstructionRead).not.toHaveBeenCalled();
   });
 
+  it("accepts only instruction path fields on the instructions-path route", async () => {
+    const app = await createApp({ ...boardActor(), isInstanceAdmin: true });
+    for (const adapterConfigKey of ["cwd", "command"]) {
+      const res = await request(app)
+        .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-path")
+        .send({ path: "/srv/example/AGENTS.md", adapterConfigKey });
+      expect(res.status, adapterConfigKey).toBeGreaterThanOrEqual(400);
+      expect(res.status, adapterConfigKey).toBeLessThan(500);
+    }
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+
+    const ok = await request(app)
+      .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-path")
+      .send({ path: "/srv/example/AGENTS.md", adapterConfigKey: "instructionsFilePath" });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalled();
+  });
+
   it("rejects a company admin that requests a new external instruction root", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => ({
       ...config,
@@ -427,6 +446,24 @@ describe("agent instructions bundle routes", () => {
       const patch = await request(app).patch(agent).send({ adapterConfig: {
         instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" } });
       expect(patch.status, JSON.stringify(patch.body)).toBe(422);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("refuses rolling back to a revision with an outside instruction root on a Cloud managed instance", async () => {
+    mockAgentService.getConfigRevision.mockResolvedValue({
+      afterConfig: {
+        adapterType: "codex_local",
+        adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: "/srv/outside", instructionsEntryFile: "AGENTS.md" },
+      },
+    });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/config-revisions/44444444-4444-4444-8444-444444444444/rollback")
+        .send({});
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
       expect(mockAgentService.update).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
   });

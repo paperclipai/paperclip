@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { materializeManagedProjectWorkspace } from "./managed-repository-checkout.js";
@@ -10,9 +11,11 @@ import {
   assertRepositorySourceAllowed,
   hostCommandsRestricted,
   managedSandboxFloorActive,
+  managedSandboxFloorActiveForAdapter,
   permittedHostFolder,
   setManagedSandboxFloorSettings,
 } from "./managed-sandbox-host-floor.js";
+import { adapterStartsNoHostProcess } from "../adapters/registry.js";
 const mockIsCloudManagedInstance = vi.hoisted(() => vi.fn());
 vi.mock("./cloud-instance.js", () => ({ isCloudManagedInstance: mockIsCloudManagedInstance }));
 
@@ -58,6 +61,20 @@ describe("managed sandbox requirement", () => {
     await expect(assertManagedSandboxAllowsHostWorkspaceCommand(settings(false), "run")).rejects.toMatchObject({ status: 403 });
     await expect(assertManagedSandboxAllowsHostWorkspaceFolder(settings(false), { cwd: null, providerRef: null })).resolves.toBeUndefined();
     await expect(assertManagedSandboxAllowsHostWorkspaceCommand(settings(false), "stop")).resolves.toBeUndefined();
+  });
+});
+
+describe("managedSandboxFloorActiveForAdapter", () => {
+  const restricted = { getExperimental: async () => ({ enableManagedSandboxOnly: true }) };
+  it("exempts the shipped outbound adapters from the test-path sandbox gate and keeps host adapters gated", async () => {
+    for (const type of ["http", "openclaw_gateway", "hermes_gateway", "cursor_cloud", "headless"]) {
+      expect(adapterStartsNoHostProcess(type), type).toBe(true);
+      expect(await managedSandboxFloorActiveForAdapter(restricted, { startsNoHostProcess: adapterStartsNoHostProcess(type) }), type).toBe(false);
+    }
+    for (const type of ["process", "claude_local", "codex_local", "acpx_local"]) {
+      expect(adapterStartsNoHostProcess(type), type).toBe(false);
+      expect(await managedSandboxFloorActiveForAdapter(restricted, { startsNoHostProcess: adapterStartsNoHostProcess(type) }), type).toBe(true);
+    }
   });
 });
 
@@ -120,5 +137,18 @@ describe("host process restriction wiring", () => {
     expect(await hostProcessesRestricted()).toBe(true);
     mockIsCloudManagedInstance.mockReturnValue(false);
     expect(await hostProcessesRestricted()).toBe(false);
+  });
+
+  it("installs the floor in the server entry point before routes, workers and startup recovery are imported", async () => {
+    const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "index.ts");
+    const lines = (await fs.readFile(entry, "utf8")).split("\n");
+    const firstImport = (needle: string) =>
+      lines.findIndex((line) => /^\s*import\b/.test(line) && line.includes(needle));
+    const floor = firstImport("managed-sandbox-host-floor");
+    expect(floor).toBeGreaterThanOrEqual(0);
+    for (const bootstrap of ["./app.js", "/heartbeat/", "recovery", "-worker"]) {
+      const other = firstImport(bootstrap);
+      if (other >= 0) expect(floor, bootstrap).toBeLessThan(other);
+    }
   });
 });

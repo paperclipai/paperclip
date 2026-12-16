@@ -169,6 +169,77 @@ describe("agent instructions service", () => {
     } finally { restoreFloor(); }
   });
 
+  describe("outside instruction storage on a restricted instance", () => {
+    const marker = "OUTSIDE-HOST-INSTRUCTION-MARKER-7F3A2B";
+    let restoreFloor: () => void;
+    beforeEach(() => { restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) }); });
+    afterEach(() => restoreFloor());
+    const companyRoot = () => path.join(process.env.PAPERCLIP_HOME!, "instances", "instructions-service-test", "companies", "company-1");
+
+    it("hides a pre-saved outside root, refuses writes and deletes, and never touches the folder", async () => {
+      const externalRoot = await makeTempDir("paperclip-outside-instructions-");
+      cleanupDirs.add(externalRoot);
+      await fs.writeFile(path.join(externalRoot, "AGENTS.md"), marker, "utf8");
+      const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" });
+      const svc = agentInstructionsService();
+
+      const bundle = await svc.getBundle(agent);
+      expect(bundle.rootPath).toBeNull();
+      expect(bundle.files).toEqual([]);
+      expect(bundle.editable).toBe(false);
+      expect(bundle.warnings.length).toBeGreaterThan(0);
+      expect(JSON.stringify(bundle)).not.toContain(marker);
+      expect(JSON.stringify(bundle)).not.toContain(externalRoot);
+
+      await expect(svc.readFile(agent, "AGENTS.md")).rejects.toMatchObject({ status: 404 });
+      await expect(svc.getBundleLocation(agent)).resolves.toMatchObject({ rootPath: null });
+      expect(JSON.stringify(await svc.exportFiles(agent))).not.toContain(marker);
+      await expect(svc.writeFile(agent, "notes.md", "x")).rejects.toMatchObject({ status: 422 });
+      await expect(svc.deleteFile(agent, "notes.md")).rejects.toMatchObject({ status: 422 });
+
+      expect(await fs.readdir(externalRoot)).toEqual(["AGENTS.md"]);
+      expect(await fs.readFile(path.join(externalRoot, "AGENTS.md"), "utf8")).toBe(marker);
+    });
+
+    it("blocks a company-folder symlink that escapes to the outside", async () => {
+      const outside = await makeTempDir("paperclip-outside-symlink-target-");
+      cleanupDirs.add(outside);
+      await fs.writeFile(path.join(outside, "AGENTS.md"), marker, "utf8");
+      await fs.mkdir(companyRoot(), { recursive: true });
+      const escape = path.join(companyRoot(), "escape");
+      await fs.symlink(outside, escape);
+      const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: escape, instructionsEntryFile: "AGENTS.md" });
+      const bundle = await agentInstructionsService().getBundle(agent);
+      expect(bundle.rootPath).toBeNull();
+      expect(JSON.stringify(bundle)).not.toContain(marker);
+    });
+
+    it("keeps a root inside the company's own folder readable and writable", async () => {
+      const root = path.join(companyRoot(), "shared-instructions");
+      await fs.mkdir(root, { recursive: true });
+      await fs.writeFile(path.join(root, "AGENTS.md"), "company instructions", "utf8");
+      const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: root, instructionsEntryFile: "AGENTS.md" });
+      const svc = agentInstructionsService();
+      expect((await svc.getBundle(agent)).rootPath).toBe(root);
+      expect((await svc.readFile(agent, "AGENTS.md")).content).toBe("company instructions");
+      await svc.writeFile(agent, "notes.md", "ok");
+      expect(await fs.readFile(path.join(root, "notes.md"), "utf8")).toBe("ok");
+    });
+  });
+
+  it("leaves an outside root fully usable when the instance is unrestricted", async () => {
+    const externalRoot = await makeTempDir("paperclip-outside-unrestricted-");
+    cleanupDirs.add(externalRoot);
+    await fs.writeFile(path.join(externalRoot, "AGENTS.md"), "plain instructions", "utf8");
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: false }) });
+    try {
+      const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: externalRoot, instructionsEntryFile: "AGENTS.md" });
+      const svc = agentInstructionsService();
+      expect((await svc.getBundle(agent)).rootPath).toBe(externalRoot);
+      expect((await svc.readFile(agent, "AGENTS.md")).content).toBe("plain instructions");
+    } finally { restoreFloor(); }
+  });
+
   it("refuses an external root without the entry file when the entry must already exist", async () => {
     const paperclipHome = await makeTempDir("paperclip-agent-instructions-home-");
     const managedRoot = path.join(paperclipHome, "instances", "test-instance", "companies", "company-1", "agents", "agent-1", "instructions");

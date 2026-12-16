@@ -30,6 +30,14 @@ export async function managedSandboxFloorActive(
   return managedSandboxRequired(null) || managedSandboxRequired(await instanceSettings.getExperimental());
 }
 
+export async function managedSandboxFloorActiveForAdapter(
+  instanceSettings: ManagedSandboxFloorSettings,
+  opts: { startsNoHostProcess: boolean },
+): Promise<boolean> {
+  if (opts.startsNoHostProcess) return false;
+  return managedSandboxFloorActive(instanceSettings);
+}
+
 let processSettings: ManagedSandboxFloorSettings | null = null;
 
 export async function hostCommandsRestricted(): Promise<boolean> {
