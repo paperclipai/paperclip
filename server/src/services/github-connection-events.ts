@@ -9,6 +9,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
+import { githubGrantAccessUnchanged } from "./tool-approval-target.js";
 import { dispatchGitHubBotCloudEvent } from "./chat-github-cloud-ingress.js";
 import { dispatchSlackCloudEvent } from "./chat-channels/slack/cloud-ingress.js";
 import { chatEndpoints } from "@paperclipai/db";
@@ -397,13 +398,14 @@ export function githubConnectionEventService(
     // A newly bound instance can receive installation events from before OAuth
     // verified its repository list. Those events must not erase newer access.
     if (Date.parse(github.lastAccessRefreshAt ?? "") > Date.parse(event.createdAt)) {
-      await database.update(connectionGrants).set({
-        providerTenant: {
-          ...currentProviderTenant,
-          github: { ...github, lastWebhookAt: now().toISOString(), webhookHealth: "healthy" },
-        },
-        updatedAt: now(),
-      }).where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        database.update(connectionGrants).set({
+          providerTenant: {
+            ...currentProviderTenant,
+            github: { ...github, lastWebhookAt: now().toISOString(), webhookHealth: "healthy" },
+          },
+          updatedAt: now(),
+        }).where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId))));
       return;
     }
     const unavailable = event.event === "installation" && (event.action === "deleted" || event.action === "suspend");
@@ -445,7 +447,8 @@ export function githubConnectionEventService(
     const updateGrant = () =>
       database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
         .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
-    if (!unavailable) {
+    const accessUnchanged = !unavailable && githubGrantAccessUnchanged(github, providerTenant.github);
+    if (accessUnchanged) {
       await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
     } else {
       await updateGrant();
@@ -517,20 +520,21 @@ export function githubConnectionEventService(
           for (const binding of bindings) {
             const github = binding.providerTenant.github;
             if (!github) continue;
-            await database.update(connectionGrants).set({
-              // Update only webhook fields; a concurrent access/token refresh
-              // owns the remaining metadata and must not be replaced here.
-              providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github}',
-                (${connectionGrants.providerTenant}->'github') || ${JSON.stringify({
-                  lastWebhookAt: touchedAt.toISOString(), webhookHealth: "healthy",
-                })}::jsonb)`,
-              updatedAt: touchedAt,
-            }).where(and(
-              eq(connectionGrants.id, binding.grantId),
-              eq(connectionGrants.companyId, companyId),
-              eq(connectionGrants.status, "active"),
-              sql`${connectionGrants.providerTenant}->'github' is not null`,
-            ));
+            await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+              database.update(connectionGrants).set({
+                // Update only webhook fields; a concurrent access/token refresh
+                // owns the remaining metadata and must not be replaced here.
+                providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github}',
+                  (${connectionGrants.providerTenant}->'github') || ${JSON.stringify({
+                    lastWebhookAt: touchedAt.toISOString(), webhookHealth: "healthy",
+                  })}::jsonb)`,
+                updatedAt: touchedAt,
+              }).where(and(
+                eq(connectionGrants.id, binding.grantId),
+                eq(connectionGrants.companyId, companyId),
+                eq(connectionGrants.status, "active"),
+                sql`${connectionGrants.providerTenant}->'github' is not null`,
+              )));
           }
         }
         const finishedAt = now();

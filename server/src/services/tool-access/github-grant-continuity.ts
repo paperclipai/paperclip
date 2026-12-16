@@ -2,6 +2,7 @@ import { readConnectionGrantCredentialStates } from "../connection-credentials.j
 import { randomUUID } from "node:crypto";
 import { notifyGitHubCredentialChange } from "../github-connection-notifications.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
+import { githubGrantAccessUnchanged } from "../tool-approval-target.js";
 import type { ActorInfo } from "./types.js";
 import { loadGitHubGrantMetadata } from "./github-access-discovery.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
@@ -236,10 +237,14 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
             ),
           )
           .returning());
-      const [updated] =
-        currentGrant.status === "active" && !syncBindings
-          ? await withIgnoredAssignedMcpBackgroundRefreshInvalidation(writeGrant)
-          : await writeGrant();
+      const accessUnchanged =
+        currentGrant.status === "active"
+        && !syncBindings
+        && previousGitHub != null
+        && githubGrantAccessUnchanged(previousGitHub, providerTenant.github);
+      const [updated] = accessUnchanged
+        ? await withIgnoredAssignedMcpBackgroundRefreshInvalidation(writeGrant)
+        : await writeGrant();
       if (!updated) throw notFound("GitHub authorization not found");
       return { updated, previousGitHub, syncBindings };
     });

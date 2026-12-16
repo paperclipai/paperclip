@@ -7,7 +7,11 @@ import type { agentIdentityService } from "../agent-identity.js";
 import type { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import type { companySkillService } from "../company-skills.js";
 import type { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
-import { VOLATILE_GITHUB_TENANT_KEYS, VOLATILE_OAUTH_TENANT_KEYS } from "../tool-approval-target.js";
+import {
+  VOLATILE_GITHUB_TENANT_KEYS,
+  VOLATILE_OAUTH_TENANT_KEYS,
+  VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS,
+} from "../tool-approval-target.js";
 import type { resolveExecutionRunAdapterConfig } from "./run-preparation.js";
 import type { buildExecutionWorkspaceConfigSnapshot } from "./workspaces.js";
 
@@ -225,12 +229,16 @@ function buildHeavyDigestExpressions(companyId: string, agentId: string) {
     sql`, `,
   );
   const volatileGithubKeysSql = sql.join(
-    [...VOLATILE_GITHUB_TENANT_KEYS, "accessRevision"].map((key) => sql`${key}`),
+    VOLATILE_GITHUB_TENANT_KEYS.map((key) => sql`${key}`),
+    sql`, `,
+  );
+  const volatileVercelConnectKeysSql = sql.join(
+    VOLATILE_VERCEL_CONNECT_CREDENTIAL_KEYS.map((key) => sql`${key}`),
     sql`, `,
   );
   const normalizedOAuthTenantExpr = sql`CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth') = 'object' THEN jsonb_set(jsonb_set((cg.provider_tenant->'oauth') - ARRAY[${volatileOAuthKeysSql}], '{scopes}', CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth'->'scopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements(cg.provider_tenant->'oauth'->'scopes') elem) ELSE coalesce(cg.provider_tenant->'oauth'->'scopes', 'null'::jsonb) END, false), '{requestedScopes}', CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth'->'requestedScopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements(cg.provider_tenant->'oauth'->'requestedScopes') elem) ELSE coalesce(cg.provider_tenant->'oauth'->'requestedScopes', 'null'::jsonb) END, false) ELSE coalesce(cg.provider_tenant->'oauth', 'null'::jsonb) END`;
   const normalizedGithubTenantExpr = sql`CASE WHEN jsonb_typeof(cg.provider_tenant->'github') = 'object' THEN (cg.provider_tenant->'github') - ARRAY[${volatileGithubKeysSql}] ELSE coalesce(cg.provider_tenant->'github', 'null'::jsonb) END`;
-  const normalizedExternalCredentialExpr = sql`CASE WHEN jsonb_typeof(cg.external_credential) = 'object' AND cg.external_credential->>'provider' = 'vercel_connect' THEN (cg.external_credential - ARRAY['expiresAt', 'lastVerifiedAt']) ELSE cg.external_credential END`;
+  const normalizedExternalCredentialExpr = sql`CASE WHEN jsonb_typeof(cg.external_credential) = 'object' AND cg.external_credential->>'provider' = 'vercel_connect' THEN (cg.external_credential - ARRAY[${volatileVercelConnectKeysSql}]) ELSE cg.external_credential END`;
   const companySecretsDigestExpr = sql`coalesce(md5(string_agg(id::text || ':' || status || ':' || ai_session_epoch::text || ':' || coalesce(deleted_at::text, '') || ':' || coalesce(external_ref, '') || ':' || coalesce(key, ''), ',' ORDER BY id)), '') || ':' || count(*)::text`;
   const toolConnectionsDigestExpr = sql`coalesce(md5(string_agg(id::text || ':' || application_id::text || ':' || name || ':' || uid || ':' || connection_kind || ':' || connection_purpose || ':' || ownership || ':' || transport || ':' || auth_kind || ':' || credential_source || ':' || credential_policy || ':' || status || ':' || health_status || ':' || enabled::text || ':' || coalesce(agent_instructions::text, '') || ':' || coalesce(config::text, '') || ':' || coalesce(transport_config::text, '') || ':' || coalesce(credential_refs::text, '') || ':' || coalesce(credential_secret_refs::text, '') || ':' || coalesce(external_credential::text, '') || ':' || coalesce(credential_destinations::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text`;
   const connectionGrantsDigestExpr = sql`coalesce(md5(string_agg(cg.id::text || ':' || cg.connection_id::text || ':' || cg.kind || ':' || coalesce(cg.subject_user_id, '') || ':' || coalesce(cg.subject_agent_id::text, '') || ':' || cg.status || ':' || cg.is_default::text || ':' || coalesce(cg.revoked_at::text, '') || ':' || coalesce(cg.credential_secret_refs::text, '') || ':' || coalesce((${normalizedExternalCredentialExpr})::text, '') || ':' || coalesce(jsonb_set(jsonb_set(coalesce(cg.provider_tenant, '{}'::jsonb), '{oauth}', ${normalizedOAuthTenantExpr}, false), '{github}', ${normalizedGithubTenantExpr}, false)::text, ''), ',' ORDER BY cg.id)), '') || ':' || count(*)::text`;
