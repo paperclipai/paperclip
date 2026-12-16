@@ -151,6 +151,39 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     }
   });
 
+  it.each([
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "create", "switch or rename"],
+    ["standard", "isolated_workspace", "git_worktree", "plugin", "existing", "assigned branch"],
+    ["standard", "isolated_workspace", "git_worktree", "local_fs", null, "assigned branch"],
+    ["standard", "shared_workspace", "git_worktree", "plugin", "create", null],
+    ["standard", "isolated_workspace", "project_primary", "plugin", "create", null],
+    ["ask", "isolated_workspace", "git_worktree", "plugin", "create", null],
+    ["planning", "isolated_workspace", "git_worktree", "plugin", "create", null],
+  ] as const)("renders workspace guidance for %s %s %s (%s, %s)", async (workMode, mode, strategyType, providerType, branchMode, expected) => {
+    const { input, issue, agent } = await fixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: agent.companyId, sourceIssueId: issue.id, name: "Task workspace",
+      mode, strategyType, providerType, branchName: "task-branch",
+      metadata: branchMode ? { workspaceProviderBranchMode: branchMode } : null,
+    }).returning();
+    input.workspace.persistedExecutionWorkspace = workspace!;
+    input.workspace.executionWorkspace.branchName = "task-branch";
+    input.task.issueRef = { ...issue, workMode };
+    input.task.context.paperclipTaskMarkdown = "Fix the failing test.";
+    const selected = await selectHeartbeatRuntime(db, input);
+    if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
+    const { prompt } = buildNativeModelEnvelope(selected.nativeExecution).task;
+    expect(prompt).toContain("Fix the failing test.");
+    if (expected === null) {
+      expect(prompt).not.toContain("## Task workspace");
+    } else {
+      expect(prompt).toContain("isolated Git worktree");
+      expect(prompt).toContain("another worktree or clone");
+      expect(prompt).toContain(expected);
+      if (expected === "assigned branch") expect(prompt).not.toContain("switch or rename");
+    }
+  });
+
   it("rejects invalid local Runner configuration before native authority and retains the preparation owner", async () => {
     const f = await fixture();
     await claimPreparation(f);
