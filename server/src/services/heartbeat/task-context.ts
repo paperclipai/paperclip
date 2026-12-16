@@ -25,6 +25,7 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import { connectionGuidanceFor, issueHasConnectionCard, wakeNeedsConnectionGuidance } from "./connection-guidance.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 
@@ -630,6 +631,16 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   } else {
     delete context.paperclipTaskMarkdownAssignmentCompact;
   }
+  // The default prompt template shows "Connection tools:" through this key,
+  // only on wakes that may need it.
+  const connectionGuidance = connectionGuidanceFor(wakeNeedsConnectionGuidance({
+    hasIssue: Boolean(issueRef),
+    wakeInteractionKind: readNonEmptyString(context.interactionKind),
+    issueHasConnectionCard: issueRef ? await issueHasConnectionCard(db, issueRef.id) : false,
+    texts: [issueRef?.title, issueRef?.description, ...safeWakeComments.map((comment) => comment.body)],
+  }));
+  if (connectionGuidance) context.paperclipConnectionGuidance = connectionGuidance;
+  else delete context.paperclipConnectionGuidance;
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
     const redactedWakeContext = redactRegisteredSecretValues(
