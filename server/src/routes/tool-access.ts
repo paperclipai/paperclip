@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
@@ -812,45 +813,46 @@ function connectorEnrollmentPrincipal(req: Request): string {
     req: Request,
     connection: { id: string; companyId: string; createdByUserId?: string | null },
   ) {
-    const membership = toolMembershipRole(req, connection.companyId);
-    const isManager = await isToolConnectionManagerQuiet(req, connection.companyId);
-    const mutationCapable = membership.unrestricted || (membership.isActive && !membership.isViewer);
-    const isCreator = Boolean(connectionRequestUserId(req) && connection.createdByUserId === connectionRequestUserId(req));
-    const management = connectionManagementService(db);
-    const resource = { ...connectionRequestContext(req)?.resource, type: "connection_management" as const,
-      companyId: connection.companyId, connectionId: connection.id, operation: "configure",
-      readOnly: false, selfServiceUserId: connection.createdByUserId };
-    const manage = await management.capability(req.actor, "connections:configure", resource, { readContext: connectionRequestContext(req) });
-    const use = await management.capability(req.actor, "connections:test", { ...resource, operation: "use" }, { mutation: false, readContext: connectionRequestContext(req) });
-    const toolAccess = req.actor.type === "agent" && req.actor.agentId && options.toolGateway
-      ? await options.toolGateway.summarizeConnectionAccessForAgent({ companyId: connection.companyId, connectionId: connection.id,
-        agentId: req.actor.agentId, heartbeatRunId: req.actor.runId, issueId: resource.issueId, projectId: resource.projectId }) : null;
-    const usage = toolAccess ? { ...use, allowed: use.allowed && toolAccess.allowedCount > 0,
-      reason: !use.allowed ? use.reason : toolAccess.allowedCount > 0 ? "Configured actions are allowed; each call reauthorizes."
-        : toolAccess.askFirstCount > 0 ? "Configured actions require approval." : "No configured actions are available.",
-      requiresApproval: toolAccess.askFirstCount > 0, allowedCount: toolAccess.allowedCount, askFirstCount: toolAccess.askFirstCount } : use;
-    const canConfigure = manage.allowed;
-    const editableAgentIds: string[] = [];
-    if (mutationCapable) {
-      const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, connection.companyId));
-      const capabilities = await management.describeAgentInstallCapabilities(req.actor, resource, companyAgents.map(agent => agent.id), { readContext: connectionRequestContext(req) });
-      for (let i = 0; i < companyAgents.length; i++) {
-        if (capabilities[i].allowed) editableAgentIds.push(companyAgents[i].id);
+    return withFreshAuthorizationReads(async () => {
+      const membership = toolMembershipRole(req, connection.companyId);
+      const isManager = await isToolConnectionManagerQuiet(req, connection.companyId);
+      const mutationCapable = membership.unrestricted || (membership.isActive && !membership.isViewer);
+      const management = connectionManagementService(db);
+      const resource = { ...connectionRequestContext(req)?.resource, type: "connection_management" as const,
+        companyId: connection.companyId, connectionId: connection.id, operation: "configure",
+        readOnly: false, selfServiceUserId: connection.createdByUserId };
+      const manage = await management.capability(req.actor, "connections:configure", resource, { readContext: connectionRequestContext(req) });
+      const use = await management.capability(req.actor, "connections:test", { ...resource, operation: "use" }, { mutation: false, readContext: connectionRequestContext(req) });
+      const toolAccess = req.actor.type === "agent" && req.actor.agentId && options.toolGateway
+        ? await options.toolGateway.summarizeConnectionAccessForAgent({ companyId: connection.companyId, connectionId: connection.id,
+          agentId: req.actor.agentId, heartbeatRunId: req.actor.runId, issueId: resource.issueId, projectId: resource.projectId }) : null;
+      const usage = toolAccess ? { ...use, allowed: use.allowed && toolAccess.allowedCount > 0,
+        reason: !use.allowed ? use.reason : toolAccess.allowedCount > 0 ? "Configured actions are allowed; each call reauthorizes."
+          : toolAccess.askFirstCount > 0 ? "Configured actions require approval." : "No configured actions are available.",
+        requiresApproval: toolAccess.askFirstCount > 0, allowedCount: toolAccess.allowedCount, askFirstCount: toolAccess.askFirstCount } : use;
+      const canConfigure = manage.allowed;
+      const editableAgentIds: string[] = [];
+      if (mutationCapable) {
+        const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, connection.companyId));
+        const capabilities = await management.describeAgentInstallCapabilities(req.actor, resource, companyAgents.map(agent => agent.id), { readContext: connectionRequestContext(req) });
+        for (let i = 0; i < companyAgents.length; i++) {
+          if (capabilities[i].allowed) editableAgentIds.push(companyAgents[i].id);
+        }
       }
-    }
-    return {
-      canConfigure,
-      management: manage,
-      usage,
-      canCreateOrganizationGrant: canConfigure,
-      canSetCompanyInstall: canConfigure,
-      // Personal consent belongs to the person: it needs a named board user, and
-      // it is never available to a viewer or to an unauthenticated principal.
-      canConnectAsCurrentUser: Boolean(connectionRequestUserId(req)) && mutationCapable,
-      canManageAgentInstalls: mutationCapable && editableAgentIds.length > 0,
-      canViewOtherPersonalIdentities: req.actor.type === "board" && isManager,
-      editableAgentIds,
-    };
+      return {
+        canConfigure,
+        management: manage,
+        usage,
+        canCreateOrganizationGrant: canConfigure,
+        canSetCompanyInstall: canConfigure,
+        // Personal consent belongs to the person: it needs a named board user, and
+        // it is never available to a viewer or to an unauthenticated principal.
+        canConnectAsCurrentUser: Boolean(connectionRequestUserId(req)) && mutationCapable,
+        canManageAgentInstalls: mutationCapable && editableAgentIds.length > 0,
+        canViewOtherPersonalIdentities: req.actor.type === "board" && isManager,
+        editableAgentIds,
+      };
+    });
   }
 
   /**
@@ -3087,7 +3089,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string);
+    const view = req.query.view === "summary" ? "summary" : "full";
+    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
     const profiles = await filterConnectionManagementRows(db, req, "connections:profiles", effective.profiles, profile => ({ profileId: profile.id }));
     const connectionIds = [...new Set([...effective.allowedTools.map(tool => tool.connectionId), ...effective.installedConnections.map(connection => connection.id)])];
     const connections = await filterConnectionManagementRows(db, req, "connections:profiles", connectionIds, connectionId => ({ connectionId }));

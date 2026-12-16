@@ -2634,6 +2634,11 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
       queryKeys.access.joinRequests(companyId),
       queryKeys.inboxDismissals(companyId),
       queryKeys.recentTasks.all(companyId),
+      queryKeys.tools.effectiveProfilesForAgent(companyId, "agent-1"),
+      queryKeys.tools.connections(companyId),
+      queryKeys.tools.applications(companyId),
+      queryKeys.tools.connection("conn-1"),
+      queryKeys.tools.gateways(companyId),
       queryKeys.issues.liveRuns("task-1"),
       queryKeys.issues.activeRun("task-1"),
       [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"] as const,
@@ -2654,6 +2659,7 @@ describe("task-list fan-out guards in LiveUpdatesProvider", () => {
     expect(check(companyId, { queryKey: queryKeys.companies.list("viewer"), state: fresh }, { now: openAt, isRestoredSavedRead: true })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.primaryAgent.mine(companyId, "viewer"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.cloudInference.status(companyId), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
+    expect(check(companyId, { queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, "agent-1"), state: { data: {}, dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: queryKeys.issues.listMineByMe(companyId), state: { data: [], dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false })).toBe(true);
     expect(check(companyId, { queryKey: [...queryKeys.attention(companyId), "coordinator", "viewer", "mine"], state: { data: [], dataUpdatedAt: openAt - 12_000, fetchStatus: "idle" } }, { now: openAt, isRestoredSavedRead: false, onAttentionSurface: true })).toBe(true);
   });

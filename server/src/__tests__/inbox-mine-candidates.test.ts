@@ -1098,6 +1098,12 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(participation.result.length).toBeGreaterThan(0);
       const participationQuery = participation.queries.find((q) => q.query.includes("participant_ids AS MATERIALIZED"));
       expect(participationQuery).toBeDefined();
+      // Literal positive integer LIMITs must be inlined so PostgreSQL generic plans see exact row bounds.
+      expect(participationQuery!.query).toContain("LIMIT 20");
+      expect(participationQuery!.query).toContain("LIMIT 2501");
+      expect(participationQuery!.query).not.toMatch(/LIMIT \$\d+/i);
+      // Early archive reactivation probes must bound by `> ea.archived_at` instead of scanning pre-archive history.
+      expect(participationQuery!.query).not.toContain("early_status_logs AS MATERIALIZED");
       const participationNodes = await explainGenericPlan(planDb, participationQuery!);
       for (const expectedIndex of [
         "issues_company_human_origin_creator_idx",
