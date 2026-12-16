@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import multer from "multer";
@@ -26,10 +33,15 @@ import {
   formatAttachmentSize,
   isAllowedContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_RECORD_ATTACHMENT_BYTES,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
-import { badRequest, notFound, unprocessable } from "../errors.js";
+import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
+import {
+  recordUploadSpoolLimiter,
+  type RecordUploadSpoolLease,
+} from "../services/record-upload-spool-limiter.js";
 import type { StorageService } from "../storage/types.js";
 import {
   assetService,
@@ -40,6 +52,7 @@ import {
   recordsService,
   resolveRecordServiceActor,
 } from "../services/index.js";
+import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import {
   assertAuthenticated,
@@ -68,6 +81,15 @@ function respondDomainError(res: Response, err: unknown): boolean {
     });
     return true;
   }
+  if (err instanceof RecordRequirementBlockedError) {
+    res.status(409).json({
+      error: err.message,
+      code: "record_requirement_blocked",
+      blockers: err.blockers,
+      details: { code: "record_requirement_blocked", blockers: err.blockers },
+    });
+    return true;
+  }
   if (err instanceof RecordPropertiesValidationError) {
     res.status(400).json({
       error: "invalid_record_properties",
@@ -81,17 +103,78 @@ function respondDomainError(res: Response, err: unknown): boolean {
   return false;
 }
 
+type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
+
+function createSpoolStorage(
+  uploadDir: string,
+  spoolLease: RecordUploadSpoolLease,
+): multer.StorageEngine {
+  return {
+    _handleFile(_req, file, callback) {
+      const destPath = path.join(uploadDir, "upload.bin");
+      const hash = createHash("sha256");
+      let byteSize = 0;
+
+      const meter = new Transform({
+        transform(chunk, _encoding, next) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          byteSize += buf.length;
+          try {
+            spoolLease.recordBytes(buf.length);
+          } catch (error) {
+            next(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          hash.update(buf);
+          next(null, buf);
+        },
+      });
+
+      pipeline(file.stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }))
+        .then(() => {
+          callback(null, {
+            destination: uploadDir,
+            filename: "upload.bin",
+            path: destPath,
+            size: byteSize,
+            sha256: hash.digest("hex"),
+          } as Partial<SpooledUploadedFile>);
+        })
+        .catch((error) => {
+          rm(destPath, { force: true })
+            .catch(() => undefined)
+            .finally(() => callback(error instanceof Error ? error : new Error(String(error))));
+        });
+    },
+    _removeFile(_req, file, callback) {
+      const target = file.path;
+      if (!target) {
+        callback(null);
+        return;
+      }
+      rm(target, { force: true })
+        .then(() => callback(null))
+        .catch((error) => callback(error instanceof Error ? error : new Error(String(error))));
+    },
+  };
+}
+
 export function recordRoutes(db: Db, storage?: StorageService) {
   const router = Router();
   const service = recordsService(db);
   const assets = assetService(db);
   const authz = authorizationService(db);
-  const attachmentUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
-  });
 
-  async function runSingleFileUpload(req: Request, res: Response) {
+  async function runSingleFileUpload(
+    req: Request,
+    res: Response,
+    uploadDir: string,
+    spoolLease: RecordUploadSpoolLease,
+  ) {
+    const attachmentUpload = multer({
+      storage: createSpoolStorage(uploadDir, spoolLease),
+      limits: { fileSize: MAX_RECORD_ATTACHMENT_BYTES, files: 1 },
+    });
     await new Promise<void>((resolve, reject) => {
       attachmentUpload.single("file")(req, res, (err: unknown) => {
         if (err) reject(err);
@@ -574,124 +657,200 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     assertCompanyAccess(req, companyId);
     const actor = await resolveRecordServiceActor(db, req, companyId);
     if (!storage) {
-      throw unprocessable("File storage is not configured on this server");
+      throw unprocessable("File storage is not configured on this server", {
+        code: "storage_not_configured",
+      });
     }
 
+    // Authorize record existence and database write permission BEFORE spooling
+    // any multipart bytes to disk.
     try {
-      await runSingleFileUpload(req, res);
+      await service.assertCanUploadToRecord({
+        companyId,
+        recordId,
+        contentType: "application/octet-stream",
+        columnRef: null,
+        actor,
+      });
     } catch (err) {
-      if (err instanceof multer.MulterError) {
-        if (err.code === "LIMIT_FILE_SIZE") {
-          res.status(422).json({
-            error: `File is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`,
-          });
-          return;
-        }
-        res.status(400).json({ error: err.message });
+      if (respondDomainError(res, err)) return;
+      throw err;
+    }
+
+    let spoolLease: RecordUploadSpoolLease;
+    try {
+      spoolLease = recordUploadSpoolLimiter.acquire(
+        companyId,
+        req.header("x-paperclip-spool-lease"),
+      );
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 429) {
+        res.setHeader("Retry-After", "5");
+        res.status(429).json({
+          error: err.message,
+          code: "record_upload_spool_busy",
+        });
         return;
       }
       throw err;
     }
 
-    const file = (
-      req as Request & {
-        file?: { mimetype: string; buffer: Buffer; originalname: string };
-      }
-    ).file;
-    if (!file) {
-      throw badRequest("Missing file field 'file'");
-    }
-
-    const contentType = normalizeUploadAttachmentContentType({
-      contentType: file.mimetype,
-      originalFilename: file.originalname,
-      isAllowedContentType,
-    });
-    if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
-      throw unprocessable(`Unsupported file type: ${contentType || "unknown"}`);
-    }
-
-    let fileBody = file.buffer;
-    if (contentType === SVG_CONTENT_TYPE) {
-      const sanitized = sanitizeSvgBuffer(file.buffer);
-      if (!sanitized || sanitized.length <= 0) {
-        throw unprocessable("SVG could not be sanitized");
-      }
-      fileBody = sanitized;
-    }
-    if (fileBody.length <= 0) {
-      throw unprocessable("Uploaded file is empty");
-    }
-
-    const rawBody = (req.body ?? {}) as Record<string, unknown>;
-    const columnRef =
-      typeof rawBody.column === "string" && rawBody.column.trim().length > 0
-        ? rawBody.column.trim()
-        : null;
-    let expectedGeneration: number | undefined;
-    if (rawBody.expectedGeneration !== undefined && rawBody.expectedGeneration !== "") {
-      const parsed = Number(rawBody.expectedGeneration);
-      if (!Number.isInteger(parsed) || parsed < 1) {
-        throw badRequest("expectedGeneration must be a positive integer");
-      }
-      expectedGeneration = parsed;
-    }
-
+    let tempDir: string | null = null;
     try {
-      await service.assertCanUploadToRecord({
-        companyId,
-        recordId,
-        contentType,
-        columnRef,
-        expectedGeneration,
-        actor,
-      });
+      tempDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-record-upload-"));
+      try {
+        await runSingleFileUpload(req, res, tempDir, spoolLease);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 429) {
+          res.setHeader("Retry-After", "5");
+          res.status(429).json({
+            error: err.message,
+            code: "record_upload_spool_busy",
+          });
+          return;
+        }
+        if (err instanceof multer.MulterError) {
+          if (err.code === "LIMIT_FILE_SIZE") {
+            res.status(422).json({
+              error: `File is larger than the ${formatAttachmentSize(MAX_RECORD_ATTACHMENT_BYTES)} limit`,
+              code: "record_attachment_too_large",
+            });
+            return;
+          }
+          res.status(400).json({ error: err.message, code: "invalid_multipart_upload" });
+          return;
+        }
+        throw err;
+      }
 
-      const actorInfo = getActorInfo(req);
-      const stored = await storage.putFile({
-        companyId,
-        namespace: `assets/records/${recordId}`,
-        originalFilename: file.originalname || null,
-        contentType,
-        body: fileBody,
-      });
+      const file = (
+        req as Request & {
+          file?: { mimetype: string; path: string; size: number; originalname: string; sha256?: string };
+        }
+      ).file;
+      if (!file) {
+        throw badRequest("Missing file field 'file'", { code: "missing_attachment_file" });
+      }
 
-      const assetRow = await assets.create(companyId, {
-        provider: stored.provider,
-        objectKey: stored.objectKey,
-        contentType: stored.contentType,
-        byteSize: stored.byteSize,
-        sha256: stored.sha256,
-        originalFilename: stored.originalFilename,
-        createdByAgentId: actorInfo.agentId,
-        createdByUserId:
-          actorInfo.actorType === "user"
-            ? actorInfo.actorId
-            : (req.actor.onBehalfOfUserId ?? null),
+      const contentType = normalizeUploadAttachmentContentType({
+        contentType: file.mimetype,
+        originalFilename: file.originalname,
+        isAllowedContentType,
       });
+      if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
+        throw unprocessable(`Unsupported file type: ${contentType || "unknown"}`, {
+          code: "unsupported_attachment_type",
+        });
+      }
 
-      const result = await service.attachAssetToRecord({
-        companyId,
-        recordId,
-        assetRow,
-        columnRef,
-        expectedGeneration,
-        actor,
-      });
+      if (file.size <= 0) {
+        throw unprocessable("Uploaded file is empty", { code: "empty_attachment_file" });
+      }
 
-      await logMutation(req, companyId, "record.attachment_uploaded", "record", result.record.id, {
-        databaseId: result.record.databaseId,
-        assetId: assetRow.id,
-        columnId: result.attachment.columnId,
-        filename: result.attachment.filename,
-        contentType: result.attachment.contentType,
-        byteSize: result.attachment.byteSize,
-      });
+      let sanitizedSvgBody: Buffer | null = null;
+      if (contentType === SVG_CONTENT_TYPE) {
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          throw unprocessable(
+            `SVG file is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} sanitization limit`,
+            { code: "record_attachment_too_large" },
+          );
+        }
+        const rawSvg = await readFile(file.path);
+        const sanitized = sanitizeSvgBuffer(rawSvg);
+        if (!sanitized || sanitized.length <= 0) {
+          throw unprocessable("SVG could not be sanitized", { code: "invalid_svg_attachment" });
+        }
+        sanitizedSvgBody = sanitized;
+      }
 
-      res.status(201).json(result);
-    } catch (err) {
-      if (respondDomainError(res, err)) return;
-      throw err;
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      const columnRef =
+        typeof rawBody.column === "string" && rawBody.column.trim().length > 0
+          ? rawBody.column.trim()
+          : null;
+      let expectedGeneration: number | undefined;
+      if (rawBody.expectedGeneration !== undefined && rawBody.expectedGeneration !== "") {
+        const parsed = Number(rawBody.expectedGeneration);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw badRequest("expectedGeneration must be a positive integer", {
+            code: "invalid_expected_generation",
+          });
+        }
+        expectedGeneration = parsed;
+      }
+
+      try {
+        await service.assertCanUploadToRecord({
+          companyId,
+          recordId,
+          contentType,
+          columnRef,
+          expectedGeneration,
+          actor,
+        });
+
+        const actorInfo = getActorInfo(req);
+        const stored = sanitizedSvgBody
+          ? await storage.putFile({
+              companyId,
+              namespace: `assets/records/${recordId}`,
+              originalFilename: file.originalname || null,
+              contentType,
+              body: sanitizedSvgBody,
+            })
+          : await storage.putFile({
+              companyId,
+              namespace: `assets/records/${recordId}`,
+              originalFilename: file.originalname || null,
+              contentType,
+              body: createReadStream(file.path),
+              byteSize: file.size,
+              sha256: file.sha256!,
+              sourceFile: file.path,
+            });
+
+        const assetRow = await assets.create(companyId, {
+          provider: stored.provider,
+          objectKey: stored.objectKey,
+          contentType: stored.contentType,
+          byteSize: stored.byteSize,
+          sha256: stored.sha256,
+          originalFilename: stored.originalFilename,
+          createdByAgentId: actorInfo.agentId,
+          createdByUserId:
+            actorInfo.actorType === "user"
+              ? actorInfo.actorId
+              : (req.actor.onBehalfOfUserId ?? null),
+        });
+
+        const result = await service.attachAssetToRecord({
+          companyId,
+          recordId,
+          assetRow,
+          columnRef,
+          expectedGeneration,
+          actor,
+        });
+
+        await logMutation(req, companyId, "record.attachment_uploaded", "record", result.record.id, {
+          databaseId: result.record.databaseId,
+          assetId: assetRow.id,
+          columnId: result.attachment.columnId,
+          filename: result.attachment.filename,
+          contentType: result.attachment.contentType,
+          byteSize: result.attachment.byteSize,
+        });
+
+        res.status(201).json(result);
+      } catch (err) {
+        if (respondDomainError(res, err)) return;
+        throw err;
+      }
+    } finally {
+      if (tempDir) {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      spoolLease.release();
     }
   });
 

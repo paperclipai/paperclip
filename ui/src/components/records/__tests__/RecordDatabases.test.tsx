@@ -760,14 +760,16 @@ describe("Record Databases Web UI", () => {
     expect(container.textContent).not.toContain("key:langgraph");
     expect(container.textContent).not.toContain("(agent-orchestration)");
 
-    // Unlink existing relation chip
-    const unlinkRelationBtn = container.querySelector(
-      'button[aria-label="Unlink AI agent orchestration from Target Queries"]',
-    ) as HTMLButtonElement;
-    await act(async () => {
-      unlinkRelationBtn.click();
-    });
-    expect(onUnlinkRelation).toHaveBeenCalledWith("target_queries", "rec-q1");
+    // Linked relation renders in its own table section above the document (without row-level unlink X buttons)
+    const relatedSection = container.querySelector('section[aria-label="Related records"]');
+    expect(relatedSection).not.toBeNull();
+    expect(relatedSection?.textContent).toContain("Target Queries");
+    expect(relatedSection?.textContent).toContain("AI agent orchestration");
+    expect(
+      container.querySelector(
+        'button[aria-label="Unlink AI agent orchestration from Target Queries"]',
+      ),
+    ).toBeNull();
 
     // Open inline task link disclosure and link PAP-145
     const openLinkTaskBtn = Array.from(container.querySelectorAll("button")).find((btn) =>

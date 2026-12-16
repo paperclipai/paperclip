@@ -104,6 +104,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // Experimental dashboard conversation (enableResponsibilities): the
   // standing instructions for the agent drafting or changing a person's Dashboard.
   responsibilityDashboardGuidance?: string | null;
+  responsibilityStandardsGuidance?: string | null;
   // false builds the compact variant used for resume deltas, where the session
   // already received the description with the assignment.
   includeDescription?: boolean;
@@ -295,6 +296,9 @@ export function buildPaperclipTaskMarkdown(input: {
     }
     if (input.responsibilityDashboardGuidance) {
       lines.push("", "Dashboard conversation:", input.responsibilityDashboardGuidance);
+    }
+    if (input.responsibilityStandardsGuidance) {
+      lines.push("", "Responsibility standards:", input.responsibilityStandardsGuidance);
     }
     if (input.nativeRunner && (input.coordinatorWorkspace || requiredQualityReview(issue.executionPolicy))) {
       lines.push("", "Requested quality review:", REQUIRED_QUALITY_REVIEW_GUIDANCE);

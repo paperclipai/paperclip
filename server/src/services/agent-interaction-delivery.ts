@@ -372,19 +372,22 @@ export async function filterRunMessageInteractionDelivery(db: Executor, input: {
 
 export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Promise<boolean> {
   if (run.processPid) return false;
-  const [accepted] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-    or(eq(heartbeatRunEvents.eventType, "turn.accepted"), eq(heartbeatRunEvents.eventType, "turn.started")),
-  )).limit(1);
-  if (accepted) return false;
   const issueId = run.nativeIssueId ?? run.issueId ?? string(record(run.contextSnapshot).issueId);
   const inputIds = commentIds(run.contextSnapshot);
-  const allowed = issueId && inputIds.length ? await filterRunMessageInteractionDelivery(db,
-    { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds }) : new Set<string>();
-  const wakes = await db.select().from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
-  )).orderBy(asc(agentWakeupRequests.id));
+  const [acceptedRows, wakes] = await Promise.all([
+    db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      or(eq(heartbeatRunEvents.eventType, "turn.accepted"), eq(heartbeatRunEvents.eventType, "turn.started")),
+    )).limit(1),
+    db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
+    )).orderBy(asc(agentWakeupRequests.id)),
+  ]);
+  if (acceptedRows[0]) return false;
+  const allowed = issueId && inputIds.length
+    ? await filterRunMessageInteractionDelivery(db, { companyId: run.companyId, runId: run.id, issueId, commentIds: inputIds })
+    : new Set<string>();
   const denial = await recheckAssignmentWakes(db, run, wakes, issueId, inputIds.length > 0, false);
   if (!denial && allowed.size === inputIds.length) return false;
   if (issueId && allowed.size) await db.transaction(tx => retainAllowedMessages(tx, run, issueId, [...allowed]));

@@ -98,10 +98,29 @@ describe("queued run cancellation never-started marker", () => {
     expect(renderedConditions()).toEqual(expect.arrayContaining([queuedPin, ...unstartedPins]));
   });
 
+  it("keeps the cancellation acknowledgement for a still-unstarted scheduled retry", async () => {
+    const db = database(queuedRun({
+      status: "scheduled_retry",
+      resultJson: { executionCancellation: { state: "requested" } },
+    }));
+    await createHeartbeatLifecycle(db, callbacks(db))
+      .setRunStatusFromLive("run-1", "cancelled", ["queued", "running", "scheduled_retry"]);
+    expect(terminalize.mock.calls[0]![0].patch.resultJson).toMatchObject({
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      executionCancellation: { state: "acknowledged", proof: "cancelled_before_start" },
+    });
+    expect(renderedConditions()).toEqual(expect.arrayContaining([
+      { ...queuedPin, params: ["scheduled_retry"] },
+      ...unstartedPins,
+      { sql: '"heartbeat_runs"."process_group_id" is null', params: [] },
+    ]));
+  });
+
   it.each([
     ["a running run", { status: "running", startedAt: new Date("2026-01-01T00:00:00Z") }],
     ["a queued run that already started once", { startedAt: new Date("2026-01-01T00:00:00Z") }],
     ["a queued run with a recorded process", { processPid: 4242 }],
+    ["a queued run with a recorded process group", { processGroupId: 4242 }],
   ])("adds neither the marker nor the queued pin for %s", async (_label, patch) => {
     const db = database(queuedRun(patch as Partial<Run>));
     await createHeartbeatLifecycle(db, callbacks(db))
