@@ -68,10 +68,10 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
-    queryClient.clear();
-
     expect(signalsByRunId.get("run-1")?.aborted).toBe(true);
     expect(signalsByRunId.get("run-2")?.aborted).toBe(true);
+
+    container.remove();
+    queryClient.clear();
   });
 });

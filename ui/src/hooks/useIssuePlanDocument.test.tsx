@@ -171,11 +171,52 @@ it("waits for an in-flight detail query and skips fetching plan when it resolves
 
   const detailPromise = client.fetchQuery({
     queryKey: queryKeys.issues.detail(issue.id),
-    queryFn: () => fetchIssueDetail(client, issue.id),
+    queryFn: () => issuesApi.get(issue.id),
   });
 
   await mount();
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
+
+  await act(async () => {
+    resolveDetail({ ...issue, documentSummaries: [] } as Issue);
+    await detailPromise;
+  });
+
+  await vi.waitFor(() => {
+    expect(host.firstElementChild?.getAttribute("data-loading")).toBe("false");
+    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
+  });
+  expect(issuesApi.getDocument).not.toHaveBeenCalled();
+  expect(host.textContent).toBe("No plan");
+});
+
+it("avoids scanning the full query cache when waiting for metadata with many cached issues", async () => {
+  for (let i = 0; i < 200; i += 1) {
+    client.setQueryData(queryKeys.issues.detail(`other-task-${i}`), {
+      ...issue,
+      id: `other-task-${i}`,
+      identifier: `TASK-${i + 100}`,
+    });
+  }
+
+  let resolveDetail!: (value: Issue) => void;
+  vi.mocked(issuesApi.get).mockReturnValue(new Promise<Issue>((resolve) => {
+    resolveDetail = resolve;
+  }));
+
+  const findAllSpy = vi.spyOn(client.getQueryCache(), "findAll");
+  const getAllSpy = vi.spyOn(client.getQueryCache(), "getAll");
+
+  const detailPromise = client.fetchQuery({
+    queryKey: queryKeys.issues.detail(issue.id),
+    queryFn: () => issuesApi.get(issue.id),
+  });
+
+  await mount();
+  expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
+  expect(findAllSpy).not.toHaveBeenCalled();
+  expect(getAllSpy).not.toHaveBeenCalled();
 
   await act(async () => {
     resolveDetail({ ...issue, documentSummaries: [] } as Issue);
@@ -186,7 +227,8 @@ it("waits for an in-flight detail query and skips fetching plan when it resolves
     expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
   });
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
-  expect(host.textContent).toBe("No plan");
+  expect(findAllSpy).not.toHaveBeenCalled();
+  expect(getAllSpy).not.toHaveBeenCalled();
 });
 
 it("waits for an in-flight detail query and fetches plan immediately when it resolves with a plan summary", async () => {
@@ -197,7 +239,7 @@ it("waits for an in-flight detail query and fetches plan immediately when it res
 
   const detailPromise = client.fetchQuery({
     queryKey: queryKeys.issues.detail(issue.id),
-    queryFn: () => fetchIssueDetail(client, issue.id),
+    queryFn: () => issuesApi.get(issue.id),
   });
 
   await mount();

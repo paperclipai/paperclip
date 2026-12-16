@@ -1,4 +1,5 @@
-import { useIsFetching, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Issue, IssueDocument, IssueDocumentSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
@@ -8,35 +9,36 @@ import { queryKeys } from "@/lib/queryKeys";
 
 const PLAN_DOCUMENT_STALE_TIME_MS = 30_000;
 
+/**
+ * Collect the issue's known refs (id and identifier) via direct O(1) cache key
+ * lookups so callers never scan the full query cache while rendering.
+ */
 function collectIssueRefs(queryClient: QueryClient, issueId: string): Set<string> {
   const refs = new Set<string>([issueId]);
-  const detailQueries = queryClient.getQueryCache().findAll({ queryKey: ["issues", "detail"] });
-  for (const query of detailQueries) {
-    const key = query.queryKey;
-    if (key.length !== 3 && !(key.length === 4 && key[3] === "core")) continue;
-    const keyRef = typeof key[2] === "string" ? key[2] : null;
-    const data = query.state.data as Pick<Issue, "id" | "identifier"> | undefined;
-    const matches =
-      keyRef === issueId ||
-      data?.id === issueId ||
-      (typeof data?.identifier === "string" && data.identifier === issueId);
-    if (!matches) continue;
-    if (keyRef) refs.add(keyRef);
+  for (const key of [
+    queryKeys.issues.detail(issueId),
+    [...queryKeys.issues.detail(issueId), "core"],
+  ]) {
+    const data = queryClient.getQueryData<Pick<Issue, "id" | "identifier">>(key);
     if (typeof data?.id === "string" && data.id) refs.add(data.id);
     if (typeof data?.identifier === "string" && data.identifier) refs.add(data.identifier);
   }
   return refs;
 }
 
-function isIssueMetadataQuery(queryKey: readonly unknown[], refs: ReadonlySet<string>): boolean {
-  if (queryKey[0] !== "issues" || typeof queryKey[2] !== "string" || !refs.has(queryKey[2])) {
-    return false;
-  }
-  if (queryKey[1] === "detail") {
-    return queryKey.length === 3 || (queryKey.length === 4 && queryKey[3] === "core");
-  }
-  if (queryKey[1] === "documents") {
-    return queryKey.length === 3 || (queryKey.length === 4 && queryKey[3] === "list");
+function hasFetchingIssueMetadata(queryClient: QueryClient, issueId: string): boolean {
+  const isFetching = (key: readonly unknown[]) =>
+    queryClient.getQueryState(key)?.fetchStatus === "fetching";
+
+  for (const ref of collectIssueRefs(queryClient, issueId)) {
+    if (
+      isFetching(queryKeys.issues.detail(ref)) ||
+      isFetching([...queryKeys.issues.detail(ref), "core"]) ||
+      isFetching(queryKeys.issues.documents(ref)) ||
+      isFetching([...queryKeys.issues.documents(ref), "list"])
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -116,20 +118,22 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
     !planState?.isInvalidated &&
     (planState?.data === undefined || isRestoredSavedRead(queryClient, queryKey));
 
-  const fetchingMetadataCount = useIsFetching({
-    predicate: (query) => {
-      if (!shouldDeferWhileMetadataFetching || !issueId) return false;
-      const key = query.queryKey;
-      if (key[0] !== "issues" || (key[1] !== "detail" && key[1] !== "documents")) {
-        return false;
-      }
-      return isIssueMetadataQuery(key, collectIssueRefs(queryClient, issueId));
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!shouldDeferWhileMetadataFetching) return () => {};
+      return queryClient.getQueryCache().subscribe(onStoreChange);
     },
-  });
+    [queryClient, shouldDeferWhileMetadataFetching],
+  );
+  const isWaitingForMetadata = useSyncExternalStore(
+    subscribe,
+    () => (shouldDeferWhileMetadataFetching && issueId ? hasFetchingIssueMetadata(queryClient, issueId) : false),
+    () => false,
+  );
 
-  return useQuery<IssueDocument | null>({
+  const result = useQuery<IssueDocument | null>({
     queryKey,
-    enabled: baseEnabled && fetchingMetadataCount === 0,
+    enabled: baseEnabled && !isWaitingForMetadata,
     staleTime: PLAN_DOCUMENT_STALE_TIME_MS,
     queryFn: () =>
       readFromIssueChatBootstrap(
@@ -157,4 +161,14 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
         },
       ),
   });
+
+  if (isWaitingForMetadata && result.data === undefined) {
+    return {
+      ...result,
+      isLoading: true,
+      isFetching: true,
+    } as typeof result;
+  }
+
+  return result;
 }

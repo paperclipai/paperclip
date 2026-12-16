@@ -404,11 +404,11 @@ describe("IssueRunLedger request abort and bootstrap reuse", () => {
     expect(activeRunSignal?.aborted).toBe(false);
 
     flushSync(() => root.unmount());
-    container.remove();
-    queryClient.clear();
-
     expect(liveRunsSignal?.aborted).toBe(true);
     expect(activeRunSignal?.aborted).toBe(true);
+
+    container.remove();
+    queryClient.clear();
   });
 
   it("reuses chat-bootstrap activeRun instead of firing a duplicate activeRunForIssue request", async () => {
