@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import {
@@ -219,86 +220,130 @@ describe("run_paperclip_script sandbox runtime", () => {
       // Directly exercise Wall 1 + Wall 2 launch flags outside node:vm to prove
       // `--permission`, `--disallow-code-generation-from-strings`, `env: {}`,
       // and optional Linux `bwrap` confine even a raw child script.
-      const spec = await buildScriptChildLaunchSpec();
-      const eIndex = spec.args.indexOf("-e");
-      expect(eIndex).toBeGreaterThanOrEqual(0);
-      const probeSource = `
-        (async () => {
-          const proc = (await import("node:process")).default;
-          const fs = await import("node:fs");
-          const net = await import("node:net");
-          const result = {
-            envKeys: Object.keys(proc.env),
-            sentinel: proc.env.PAPERCLIP_TEST_SENTINEL_SECRET ?? null,
-          };
-          try {
-            fs.readFileSync(${JSON.stringify(process.execPath)});
-            result.fsAllowed = true;
-          } catch (err) {
-            result.fsCode = err?.code ?? err?.name ?? null;
-          }
-          try {
-            await fetch("http://127.0.0.1:80");
-            result.fetchAllowed = true;
-          } catch (err) {
-            result.fetchCode = err?.cause?.code ?? err?.code ?? err?.name ?? null;
-          }
-          try {
-            await new Promise((resolve, reject) => {
-              const socket = net.connect(9, "127.0.0.1");
-              socket.once("error", reject);
-              socket.once("connect", resolve);
-            });
-            result.netAllowed = true;
-          } catch (err) {
-            result.netCode = err?.code ?? err?.name ?? null;
-          }
-          proc.stdout.write(JSON.stringify(result) + "\\n");
-        })();
-      `;
-      const probeArgs = [...spec.args];
-      probeArgs[eIndex + 1] = probeSource;
-
-      const rawOutput = await new Promise<string>((resolve, reject) => {
-        const child = spawn(spec.command, probeArgs, {
-          cwd: spec.cwd,
-          env: spec.env,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        let stdout = "";
-        let stderr = "";
-        child.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        child.once("error", reject);
-        child.once("close", (code) => {
-          if (code !== 0) reject(new Error(`Probe exited ${code}: ${stderr}`));
-          else resolve(stdout);
-        });
+      let liveServerHits = 0;
+      const liveServer = createServer((_req, res) => {
+        liveServerHits += 1;
+        res.writeHead(200).end("ok");
       });
+      await new Promise<void>((resolve) => liveServer.listen(0, "127.0.0.1", resolve));
+      const address = liveServer.address();
+      if (!address || typeof address === "string") {
+        liveServer.close();
+        throw new Error("Expected TCP address for probe server");
+      }
 
-      const parsed = JSON.parse(rawOutput.trim()) as {
-        envKeys: string[];
-        sentinel: string | null;
-        fsAllowed?: boolean;
-        fsCode?: string;
-        fetchAllowed?: boolean;
-        fetchCode?: string;
-        netAllowed?: boolean;
-        netCode?: string;
-      };
-      // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve; zero user/host secrets survive.
-      expect(parsed.envKeys.filter((key) => key !== "__CF_USER_TEXT_ENCODING")).toEqual([]);
-      expect(parsed.sentinel).toBeNull();
-      expect(parsed.fsAllowed).toBeUndefined();
-      expect(parsed.fsCode).toBe("ERR_ACCESS_DENIED");
-      expect(parsed.fetchAllowed).toBeUndefined();
-      expect(parsed.fetchCode).toBe("ERR_ACCESS_DENIED");
-      expect(parsed.netAllowed).toBeUndefined();
-      expect(parsed.netCode).toBe("ERR_ACCESS_DENIED");
+      try {
+        const spec = await buildScriptChildLaunchSpec();
+        const eIndex = spec.args.indexOf("-e");
+        expect(eIndex).toBeGreaterThanOrEqual(0);
+        const probeSource = `
+          (async () => {
+            const proc = (await import("node:process")).default;
+            const fs = await import("node:fs");
+            const net = await import("node:net");
+            const cp = await import("node:child_process");
+            const result = {
+              envKeys: Object.keys(proc.env),
+              sentinel: proc.env.PAPERCLIP_TEST_SENTINEL_SECRET ?? null,
+            };
+            try {
+              fs.readFileSync(${JSON.stringify(process.execPath)});
+              result.fsAllowed = true;
+            } catch (err) {
+              result.fsCode = err?.code ?? err?.name ?? null;
+            }
+            try {
+              cp.execFileSync(proc.execPath, ["-e", "1"]);
+              result.childProcessAllowed = true;
+            } catch (err) {
+              result.childProcessCode = err?.code ?? err?.name ?? null;
+            }
+            try {
+              await fetch(${JSON.stringify(`http://127.0.0.1:${address.port}/probe`)});
+              result.fetchAllowed = true;
+            } catch (err) {
+              result.fetchCode = err?.cause?.code ?? err?.code ?? err?.name ?? null;
+            }
+            try {
+              await new Promise((resolve, reject) => {
+                const socket = net.connect(${address.port}, "127.0.0.1");
+                socket.once("error", reject);
+                socket.once("connect", resolve);
+              });
+              result.netAllowed = true;
+            } catch (err) {
+              result.netCode = err?.code ?? err?.name ?? null;
+            }
+            proc.stdout.write(JSON.stringify(result) + "\\n");
+          })();
+        `;
+        const probeArgs = [...spec.args];
+        probeArgs[eIndex + 1] = probeSource;
+
+        const rawOutput = await new Promise<string>((resolve, reject) => {
+          const child = spawn(spec.command, probeArgs, {
+            cwd: spec.cwd,
+            env: spec.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+          });
+          child.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+          });
+          child.once("error", reject);
+          child.once("close", (code) => {
+            if (code !== 0) reject(new Error(`Probe exited ${code}: ${stderr}`));
+            else resolve(stdout);
+          });
+        });
+
+        const parsed = JSON.parse(rawOutput.trim()) as {
+          envKeys: string[];
+          sentinel: string | null;
+          fsAllowed?: boolean;
+          fsCode?: string;
+          childProcessAllowed?: boolean;
+          childProcessCode?: string;
+          fetchAllowed?: boolean;
+          fetchCode?: string;
+          netAllowed?: boolean;
+          netCode?: string;
+        };
+        // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve; zero user/host secrets survive.
+        expect(parsed.envKeys.filter((key) => key !== "__CF_USER_TEXT_ENCODING")).toEqual([]);
+        expect(parsed.sentinel).toBeNull();
+        expect(parsed.fsAllowed).toBeUndefined();
+        expect(parsed.fsCode).toBe("ERR_ACCESS_DENIED");
+        expect(parsed.childProcessAllowed).toBeUndefined();
+        expect(parsed.childProcessCode).toBe("ERR_ACCESS_DENIED");
+
+        // Node >= 25 enforces net restrictions in `--permission` (ERR_ACCESS_DENIED); on Node 24,
+        // Linux bwrap `--unshare-all` provides network namespace isolation (ECONNREFUSED/ENETUNREACH
+        // with 0 hits to the parent localhost listener) while node:vm omits network globals altogether.
+        const nodeMajor = Number(process.versions.node.split(".")[0]);
+        const usesBwrap = spec.command === "/usr/bin/bwrap";
+        if (nodeMajor >= 25 || usesBwrap) {
+          expect(parsed.fetchAllowed).toBeUndefined();
+          expect(parsed.netAllowed).toBeUndefined();
+          expect(liveServerHits).toBe(0);
+          if (nodeMajor >= 25) {
+            expect(parsed.fetchCode).toBe("ERR_ACCESS_DENIED");
+            expect(parsed.netCode).toBe("ERR_ACCESS_DENIED");
+          } else {
+            expect(["ERR_ACCESS_DENIED", "ECONNREFUSED", "ENETUNREACH"]).toContain(parsed.fetchCode);
+            expect(["ERR_ACCESS_DENIED", "ECONNREFUSED", "ENETUNREACH"]).toContain(parsed.netCode);
+          }
+        }
+      } finally {
+        await new Promise<void>((resolve) => {
+          liveServer.closeAllConnections();
+          liveServer.close(() => resolve());
+        });
+      }
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
