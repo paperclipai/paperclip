@@ -44,12 +44,12 @@ describe("mention attention items", () => {
       whyNow: "You were mentioned in a comment.",
       severity: "low",
       inlineResolvable: false,
-      dedupKey: "mention:c1",
+      dedupKey: "mention:c1:user-1",
       decisionVerbs: [],
     });
     expect(items[0]?.subject).toMatchObject({
       kind: "mention",
-      id: "c1",
+      id: "c1:user-1",
       identifier: "TES-42",
       href: "/TES/issues/TES-42",
       metadata: { issueId: "issue-1", commentId: "c1" },
@@ -125,6 +125,25 @@ describe("mention attention items", () => {
         comment({ id: "c9", body: "ask [@t](user://user-1" }),
       ],
     });
-    expect(items.map((item) => item.dedupKey)).toEqual(["mention:c6", "mention:c7"]);
+    expect(items.map((item) => item.dedupKey)).toEqual(["mention:c6:user-1", "mention:c7:user-1"]);
+  });
+  it("keys each mentioned recipient separately", () => {
+    const body = "hi [@a](user://user-1) and [@b](user://user-2)";
+    const first = buildMentionAttentionItems({
+      companyId: "company-1",
+      prefix: "TES",
+      userId: "user-1",
+      comments: [comment({ id: "c1", body })],
+    });
+    const second = buildMentionAttentionItems({
+      companyId: "company-1",
+      prefix: "TES",
+      userId: "user-2",
+      comments: [comment({ id: "c1", body })],
+    });
+    expect(first[0]?.dedupKey).toBe("mention:c1:user-1");
+    expect(second[0]?.dedupKey).toBe("mention:c1:user-2");
+    expect(first[0]?.subject.id).toBe("c1:user-1");
+    expect(second[0]?.subject.id).toBe("c1:user-2");
   });
 });

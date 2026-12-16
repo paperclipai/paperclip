@@ -570,9 +570,11 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await request(board).post(`/api/companies/${companyId}/decision-queues`)
       .send({ key: "mentions", title: "Mentions" }).expect(201);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
-      .send({ sourceKind: "mention", sourceId: visibleComment.id }).expect(201);
+      .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:board-user` }).expect(201);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
-      .send({ sourceKind: "mention", sourceId: hiddenComment.id }).expect(404);
+      .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:someone-else` }).expect(404);
+    await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: `${hiddenComment.id}:board-user` }).expect(404);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
       .send({ sourceKind: "mention", sourceId: randomUUID() }).expect(404);
   });
@@ -586,11 +588,21 @@ describeEmbeddedPostgres("decision queue routes", () => {
     }).returning({ id: issueComments.id });
 
     await request(app(boardActor(companyId, "board-user")))
-      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}`)
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}:board-user`)
       .send({ keep: true })
       .expect(200);
 
     await request(app(boardActor(companyId, "other-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}:other-user`)
+      .send({ keep: true })
+      .expect(404);
+
+    await request(app(boardActor(companyId, "board-user")))
+      .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}:other-user`)
+      .send({ keep: true })
+      .expect(404);
+
+    await request(app(boardActor(companyId, "board-user")))
       .patch(`/api/companies/${companyId}/decision-retention/mention/${comment.id}`)
       .send({ keep: true })
       .expect(404);
