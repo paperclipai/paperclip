@@ -301,4 +301,37 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(historyKey)),
     ).toBe(true);
   });
+
+  it("fetches lifecycle status immediately when useAgentLifecycleStatus is called without initialDataUpdatedAt", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const agent = makeAgent({ companyId, lifecycleState: "ready" });
+    mockAgentsApi.get.mockResolvedValue({ ...agent, lifecycleState: "preparing" });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    function StandaloneLifecycleCaller() {
+      const lifecycle = useAgentLifecycleStatus(agent);
+      return <div data-lifecycle-state={lifecycle.data?.lifecycleState ?? ""} />;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <StandaloneLifecycleCaller />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(agent.id, companyId);
+    expect(container.querySelector("[data-lifecycle-state]")?.getAttribute("data-lifecycle-state")).toBe("preparing");
+  });
 });

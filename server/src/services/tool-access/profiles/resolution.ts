@@ -158,26 +158,30 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     return [verifiedAgentId];
   }
 
-  async function resolveEffectiveProfiles<TEntry extends ProfileCatalogEntry, TAllowedTool>(
-    companyId: string,
-    agentId: string,
-    loadCatalog: () => PromiseLike<TEntry[]>,
-    toAllowedTool: (entry: TEntry) => TAllowedTool,
-  ): Promise<Omit<ToolProfileEffectiveSummary, "allowedTools"> & { allowedTools: TAllowedTool[] }> {
+  async function loadEffectiveProfileStateWithInstalled(companyId: string, agentId: string) {
     const installedConnectionsPromise = resolveInstalledConnectionsForAgent(
       companyId,
       agentId,
       { agentVerified: true },
     );
     installedConnectionsPromise.catch(() => undefined);
-    let bindings: Array<typeof toolProfileBindings.$inferSelect>;
-    let activeProfiles: Array<typeof toolProfiles.$inferSelect>;
     try {
-      ({ bindings, activeProfiles } = await readEffectiveProfileState(companyId, agentId));
+      const state = await readEffectiveProfileState(companyId, agentId);
+      return { ...state, installedConnectionsPromise };
     } catch (error) {
       await installedConnectionsPromise.catch(() => undefined);
       throw error;
     }
+  }
+
+  async function resolveEffectiveProfiles<TEntry extends ProfileCatalogEntry, TAllowedTool>(
+    companyId: string,
+    agentId: string,
+    loadCatalog: () => PromiseLike<TEntry[]>,
+    toAllowedTool: (entry: TEntry) => TAllowedTool,
+  ): Promise<Omit<ToolProfileEffectiveSummary, "allowedTools"> & { allowedTools: TAllowedTool[] }> {
+    const { bindings, activeProfiles, installedConnectionsPromise } =
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0) {
       return {
         agentId,
@@ -252,26 +256,13 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     };
   }
   async function getConnectionAssignmentsForAgent(companyId: string, agentId: string, connectionIds: string[]) {
-    const installedConnectionsPromise = resolveInstalledConnectionsForAgent(companyId, agentId, { agentVerified: true });
-    installedConnectionsPromise.catch(() => undefined);
-    let activeProfiles: Array<typeof toolProfiles.$inferSelect>;
-    try {
-      ({ activeProfiles } = await readEffectiveProfileState(companyId, agentId));
-    } catch (error) {
-      await installedConnectionsPromise.catch(() => undefined);
-      throw error;
-    }
+    const { activeProfiles, installedConnectionsPromise } =
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0 || connectionIds.length === 0) {
       return { allowedConnectionIds: [], installedConnections: await installedConnectionsPromise };
     }
     const [catalog, installedConnections] = await Promise.all([
-      db.select({
-        id: toolCatalogEntries.id,
-        applicationId: toolCatalogEntries.applicationId,
-        connectionId: toolCatalogEntries.connectionId,
-        toolName: toolCatalogEntries.toolName,
-        riskLevel: toolCatalogEntries.riskLevel,
-      }).from(toolCatalogEntries).where(and(
+      db.select(profileEffectiveConnectionsCatalogColumns).from(toolCatalogEntries).where(and(
         eq(toolCatalogEntries.companyId, companyId), sql`${toolCatalogEntries.status} = 'active'`, inArray(toolCatalogEntries.connectionId, connectionIds),
       )),
       installedConnectionsPromise,
@@ -318,19 +309,8 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
     companyId: string,
     agentId: string,
   ): Promise<ToolProfileEffectiveConnectionsView> {
-    const installedConnectionsPromise = resolveInstalledConnectionsForAgent(
-      companyId,
-      agentId,
-      { agentVerified: true },
-    );
-    installedConnectionsPromise.catch(() => undefined);
-    let activeProfiles: Array<typeof toolProfiles.$inferSelect>;
-    try {
-      ({ activeProfiles } = await readEffectiveProfileState(companyId, agentId));
-    } catch (error) {
-      await installedConnectionsPromise.catch(() => undefined);
-      throw error;
-    }
+    const { activeProfiles, installedConnectionsPromise } =
+      await loadEffectiveProfileStateWithInstalled(companyId, agentId);
     if (activeProfiles.length === 0) {
       return {
         agentId,
