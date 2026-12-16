@@ -255,19 +255,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
       if (canUsePostLockFastSave && activeOwner) {
         await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
         const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
-        const [saved] = await tx.execute<{ written: number }>(sql`
-          with written as (
-            insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
-            select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
-              part.value ->> 'part', part.value -> 'material'
-            from jsonb_array_elements(${payload}::jsonb) as part(value)
-            on conflict (run_id, part) do update
-              set material = excluded.material, updated_at = now()
-              where coalesce("native_runner_checkpoints".material->>'schema', '') not like 'paperclip.native-runner-checkpoint-retirement.%'
-            returning 1
-          )
-          select count(*)::int as written from written`);
-        if (saved?.written === changed.length) return;
+        const written = await tx.execute<{ written: number }>(sql`
+          insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
+          select ${owner.companyId}::uuid, ${owner.issueId}::uuid, ${owner.runId}::uuid,
+            part.value ->> 'part', part.value -> 'material'
+          from jsonb_array_elements(${payload}::jsonb) as part(value)
+          on conflict (run_id, part) do update
+            set material = excluded.material, updated_at = now()
+            where coalesce("native_runner_checkpoints".material->>'schema', '') not like 'paperclip.native-runner-checkpoint-retirement.%'
+          returning 1 as written`);
+        if (written.length === changed.length) return;
         const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
           eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
@@ -275,8 +272,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         throw new Error("native_runner_checkpoint_retired");
       }
       if (canUsePostLockFastSave && !activeOwner && !hasNewWork && locked.resultId !== null) {
-        // Runs in a fresh post-lock snapshot after lockNativeRunnerCheckpointOwner
-        // acquired FOR UPDATE on native_run_finalizations.
+        await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
         const payload = JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })));
         const [saved] = await tx.execute<{ admitted: number; written: number }>(sql`
           with admitted as (
@@ -312,10 +308,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
           )
           select (select count(*)::int from admitted) as admitted, (select count(*)::int from written) as written`);
         if (saved?.admitted === 1) {
-          if (saved.written === changed.length) {
-            await notifyLiveRunRecovery(tx, { companyId: owner.companyId, runId: owner.runId });
-            return;
-          }
+          if (saved.written === changed.length) return;
           const [header] = await tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
             eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
             eq(nativeRunnerCheckpoints.part, "header"))).limit(1);
