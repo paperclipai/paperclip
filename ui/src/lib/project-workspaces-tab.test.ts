@@ -281,13 +281,15 @@ describe("buildProjectWorkspaceSummaries", () => {
           status: "archived",
           name: "archived-worktree",
         }),
-        createExecutionWorkspace({
-          id: "exec-shared-null",
-          mode: "shared_workspace",
-          status: "active",
+        {
+          ...createExecutionWorkspace({
+            id: "exec-shared-null",
+            mode: "shared_workspace",
+            status: "active",
+            name: "shared-default",
+          }),
           projectWorkspaceId: null,
-          name: "shared-default",
-        }),
+        },
       ],
     });
 
@@ -312,13 +314,15 @@ describe("buildProjectWorkspaceSummaries", () => {
         }),
       ],
       executionWorkspaces: [
-        createExecutionWorkspace({
-          id: "exec-shared-fallback",
-          mode: "shared_workspace",
-          status: "active",
+        {
+          ...createExecutionWorkspace({
+            id: "exec-shared-fallback",
+            mode: "shared_workspace",
+            status: "active",
+            name: "shared-fallback",
+          }),
           projectWorkspaceId: null,
-          name: "shared-fallback",
-        }),
+        },
       ],
     });
 

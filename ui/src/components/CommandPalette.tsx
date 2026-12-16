@@ -155,7 +155,7 @@ export function CommandPalette() {
     staleTime: LABELS_QUERY_STALE_TIME_MS,
   });
   const labels = labelsQuery.data ?? EMPTY_LABELS;
-  const waitingForLabels = hasLabelOperator && labelsQuery.data === undefined;
+  const waitingForLabels = hasLabelOperator && labelsQuery.isLoading;
 
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,

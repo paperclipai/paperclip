@@ -361,4 +361,34 @@ describe("CommandPalette query bounds and search debouncing", () => {
     expect(api.listLabels).toHaveBeenCalledTimes(1);
     expect(api.listCompactIssues).not.toHaveBeenCalled();
   });
+
+  it("still runs quick search if the deferred labels request fails", async () => {
+    vi.useFakeTimers();
+    api.listLabels.mockRejectedValue(new Error("labels unavailable"));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    api.listCompactIssues.mockClear();
+
+    await setPaletteQuery("label:bug deploy");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(api.listLabels).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+  });
 });
