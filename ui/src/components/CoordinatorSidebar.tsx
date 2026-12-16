@@ -32,6 +32,7 @@ import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { AgentAvatar } from "./AgentAvatar";
 import { agentChatPinKey } from "./AgentChatPin";
+import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigationList";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
@@ -42,7 +43,6 @@ const NO_CHATS: readonly Issue[] = [];
 const NO_PROJECTS: readonly Project[] = [];
 const NO_RECENT_TASKS: never[] = [];
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const taskPinKey = (companyId: string, id: string) => `task:${companyId}:${id}`;
 
 const moreDestinations = [
   { label: "Search", to: "/search", icon: Search },
@@ -151,9 +151,20 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const moreContentRef = useRef<HTMLDivElement>(null);
   const { entries: recentTasks, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
-  // Warm opens only while the Recents list is on screen.
+  // Warm opens only while the Recents list is on screen. Switching between
+  // agent chat threads keeps a stable navigation key so it does not tear down
+  // and re-fire a background recent-task warmup.
   const location = useLocation();
-  useRecentTaskOpenWarmup({ companyId, userId, tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS, navigationKey: location.pathname });
+  const recentWarmupNavigationKey = useMemo(() => {
+    const chatsMatch = location.pathname.match(/^(\/[^/]+)?\/chats(?:\/.*)?$/);
+    return chatsMatch ? `${chatsMatch[1] ?? ""}/chats` : location.pathname;
+  }, [location.pathname]);
+  useRecentTaskOpenWarmup({
+    companyId,
+    userId,
+    tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS,
+    navigationKey: recentWarmupNavigationKey,
+  });
   const { openNewIssue } = useDialogActions();
   const tasksPrefetchHandlers = useInboxMinePrefetchHandlers(companyId, { userId, target: "issues" });
   const attentionCount = useCoordinatorAttentionCount(companyId);
@@ -163,6 +174,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const projectList = projects ?? NO_PROJECTS;
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
     pinnedTasks, session.isSuccess ? projectList : undefined), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess]);
+  const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -180,7 +192,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     projects: projectList,
     projectVisits,
     scope,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope]);
+    pinnedKeys,
+  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, pinnedKeys]);
   const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
     <SquarePen aria-hidden />
     <span className="truncate">New task</span>

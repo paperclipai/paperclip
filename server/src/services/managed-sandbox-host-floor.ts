@@ -1,0 +1,155 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { Db } from "@paperclipai/db";
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
+import { forbidden, unprocessable } from "../errors.js";
+import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { isCloudManagedInstance } from "./cloud-instance.js";
+
+export const MANAGED_SANDBOX_HOST_FOLDER_MESSAGE =
+  "This instance runs agents only in the platform-managed environment; local folders are not configurable.";
+
+export const MANAGED_SANDBOX_HOST_COMMAND_MESSAGE =
+  "This instance runs workspace commands only inside the platform-managed sandbox; host workspace commands are unavailable.";
+
+export const MANAGED_SANDBOX_HOST_COMMAND_CODE = "managed_sandbox_host_command_unavailable";
+
+type ManagedSandboxExperimental = { enableManagedSandboxOnly?: boolean } | null | undefined;
+
+export interface ManagedSandboxFloorSettings {
+  getExperimental: () => Promise<{ enableManagedSandboxOnly?: boolean }>;
+}
+
+export function managedSandboxRequired(experimental: ManagedSandboxExperimental): boolean {
+  return isCloudManagedInstance() || experimental?.enableManagedSandboxOnly === true;
+}
+
+export async function managedSandboxFloorActive(
+  instanceSettings: ManagedSandboxFloorSettings,
+): Promise<boolean> {
+  return managedSandboxRequired(null) || managedSandboxRequired(await instanceSettings.getExperimental());
+}
+
+export async function managedSandboxFloorActiveForAdapter(
+  instanceSettings: ManagedSandboxFloorSettings,
+  opts: { needsNoManagedSandbox: boolean; startsNoHostProcess: boolean },
+): Promise<boolean> {
+  if (opts.needsNoManagedSandbox) return false;
+  if (opts.startsNoHostProcess) return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+  return managedSandboxFloorActive(instanceSettings);
+}
+
+let processSettings: ManagedSandboxFloorSettings | null = null;
+
+export async function hostCommandsRestricted(): Promise<boolean> {
+  return processSettings ? managedSandboxFloorActive(processSettings) : managedSandboxRequired(null);
+}
+
+setHostProcessRestriction(hostCommandsRestricted);
+
+export async function installManagedSandboxFloor(db: Db): Promise<void> {
+  const { instanceSettingsService } = await import("./instance-settings.js");
+  setManagedSandboxFloorSettings(instanceSettingsService(db));
+}
+
+export function setManagedSandboxFloorSettings(next: ManagedSandboxFloorSettings | null): () => void {
+  const previous = processSettings;
+  processSettings = next;
+  return () => { processSettings = previous; };
+}
+
+export function hostWorkspaceCommandUnavailable() {
+  return forbidden(MANAGED_SANDBOX_HOST_COMMAND_MESSAGE, { code: MANAGED_SANDBOX_HOST_COMMAND_CODE });
+}
+
+const HOST_FOLDER_KEYS = ["cwd", "providerRef"] as const;
+
+export async function assertManagedSandboxAllowsHostWorkspaceFolder(
+  instanceSettings: ManagedSandboxFloorSettings,
+  workspacePatch: unknown,
+): Promise<void> {
+  if (typeof workspacePatch !== "object" || workspacePatch === null || Array.isArray(workspacePatch)) return;
+  const patch = workspacePatch as Record<string, unknown>;
+  if (!HOST_FOLDER_KEYS.some((key) => patch[key] !== null && patch[key] !== undefined)) return;
+  if (!(await managedSandboxFloorActive(instanceSettings))) return;
+  throw unprocessable(MANAGED_SANDBOX_HOST_FOLDER_MESSAGE);
+}
+
+export function workspaceRuntimeActionStartsHostCommand(action: string): boolean {
+  return action === "run" || action === "start" || action === "restart" || action === "repair";
+}
+
+export async function assertManagedSandboxAllowsHostWorkspaceCommand(
+  instanceSettings: ManagedSandboxFloorSettings,
+  action: string,
+): Promise<void> {
+  if (!workspaceRuntimeActionStartsHostCommand(action)) return;
+  if (!(await managedSandboxFloorActive(instanceSettings))) return;
+  throw hostWorkspaceCommandUnavailable();
+}
+
+const MANAGED_COMPANY_FOLDERS = [
+  "projects", "isolated-workspaces", "isolated-workspace-attempts", "isolated-repository-sources",
+] as const;
+
+async function canonicalFolder(folder: string): Promise<string> {
+  let current = path.resolve(folder);
+  const missing: string[] = [];
+  for (;;) {
+    const real = await fs.realpath(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (real) return path.join(real, ...missing);
+    const link = await fs.lstat(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (link) throw new Error("unresolvable path component (dangling symlink)");
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(folder);
+    missing.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+export async function canonicalRelativeWithin(candidate: string, root: string): Promise<string | null> {
+  if (!path.isAbsolute(candidate)) return null;
+  const actual = await canonicalFolder(candidate).catch(() => null);
+  const canonicalRoot = await canonicalFolder(root).catch(() => null);
+  if (actual === null || canonicalRoot === null) return null;
+  const relative = path.relative(canonicalRoot, actual);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : null;
+}
+
+export async function permittedHostFolder(
+  folder: string | null,
+  owner: { companyId: string; agentId?: string | null },
+): Promise<string | null> {
+  if (!folder || !(await hostCommandsRestricted())) return folder;
+  if (owner.agentId && await canonicalRelativeWithin(folder, resolveDefaultAgentWorkspaceDir(owner.agentId)) !== null) return folder;
+  for (const kind of MANAGED_COMPANY_FOLDERS) {
+    if (await canonicalRelativeWithin(folder, path.join(resolvePaperclipInstanceRoot(), kind, owner.companyId))) return folder;
+  }
+  return null;
+}
+
+export async function permittedWorkingFolderConfig(
+  config: Record<string, unknown>,
+  owner: { companyId: string; agentId?: string | null },
+): Promise<Record<string, unknown>> {
+  const saved = config.cwd;
+  if (saved === undefined || saved === null || saved === "" || !(await hostCommandsRestricted())) return config;
+  const folder = typeof saved === "string" && path.isAbsolute(saved.trim()) ? path.resolve(saved.trim()) : null;
+  const permitted = await permittedHostFolder(folder, owner);
+  if (permitted === saved) return config;
+  const { cwd: _refused, ...rest } = config;
+  return permitted ? { ...rest, cwd: permitted } : rest;
+}
+
+const NETWORK_REPOSITORY_URL = /^(?!-)(?:(?:https?|ssh):\/\/|[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:))/i;
+
+export async function assertRepositorySourceAllowed(repoUrl: string): Promise<void> {
+  if (NETWORK_REPOSITORY_URL.test(repoUrl) || !(await hostCommandsRestricted())) return;
+  throw new Error("This instance prepares repositories only from a network URL");
+}

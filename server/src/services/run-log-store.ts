@@ -342,28 +342,30 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       // Retries share a run ID. Never truncate their earlier evidence. On a
       // new pod, restore the durable prefix before opening another attempt.
       // A proven-new run has no prefix, so skip the remote round trip.
-      const exists = await fs.stat(absPath).then(() => true, (error) => {
-        if (error.code === "ENOENT") return false;
-        throw error;
-      });
-      if (!exists && s3 && input.newRun !== true) {
-        const key = s3Key(relPath);
-        const head = await s3.provider.headObject({ objectKey: key });
-        if (head.exists) {
-          const temporary = `${absPath}.${randomUUID()}.restore`;
-          try {
-            const object = await s3.provider.getObject({ objectKey: key });
-            await pipeline(object.stream, createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
-            if (typeof head.contentLength === "number" && (await fs.stat(temporary)).size !== head.contentLength) {
-              throw new Error("Durable run log restore returned an incomplete prefix");
+      if (s3 && input.newRun !== true) {
+        const exists = await fs.stat(absPath).then(() => true, (error) => {
+          if (error.code === "ENOENT") return false;
+          throw error;
+        });
+        if (!exists) {
+          const key = s3Key(relPath);
+          const head = await s3.provider.headObject({ objectKey: key });
+          if (head.exists) {
+            const temporary = `${absPath}.${randomUUID()}.restore`;
+            try {
+              const object = await s3.provider.getObject({ objectKey: key });
+              await pipeline(object.stream, createWriteStream(temporary, { flags: "wx", mode: 0o600 }));
+              if (typeof head.contentLength === "number" && (await fs.stat(temporary)).size !== head.contentLength) {
+                throw new Error("Durable run log restore returned an incomplete prefix");
+              }
+              // Publish the complete prefix without replacing a file another
+              // attempt has already restored and started appending to.
+              await fs.link(temporary, absPath).catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== "EEXIST") throw error;
+              });
+            } finally {
+              await fs.rm(temporary, { force: true });
             }
-            // Publish the complete prefix without replacing a file another
-            // attempt has already restored and started appending to.
-            await fs.link(temporary, absPath).catch((error: NodeJS.ErrnoException) => {
-              if (error.code !== "EEXIST") throw error;
-            });
-          } finally {
-            await fs.rm(temporary, { force: true });
           }
         }
       }

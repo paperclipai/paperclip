@@ -63,6 +63,8 @@ import { ScrollToBottom } from "../components/ScrollToBottom";
 import { SourceResolvedFoldCallout } from "../components/SourceResolvedFoldCallout";
 import { SourceResolvedFoldBadge } from "../components/SourceResolvedFoldBadge";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
+import { indexRecoveredRetryRuns } from "../lib/recovered-retry-runs";
+import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "../components/RecoveredRetryDisclosure";
 import { formatCents, formatDate, relativeTime, formatTokens, visibleRunCostUsd, visibleRunTokenTotal } from "../lib/utils";
 import { cn } from "../lib/utils";
 import { getRunSnapshotIssueId, invocationSourceLabel, runInvocationSource } from "../lib/heartbeat-runs";
@@ -2612,9 +2614,21 @@ function PromptEditorSkeleton() {
 
 /* ---- Runs Tab ---- */
 
-function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelected: boolean; agentId: string }) {
+function RunListItem({
+  run,
+  isSelected,
+  agentId,
+  isRecoveredAttempt = false,
+}: {
+  run: HeartbeatRun;
+  isSelected: boolean;
+  agentId: string;
+  isRecoveredAttempt?: boolean;
+}) {
   const source = runInvocationSource(run);
-  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" };
+  const statusInfo = isRecoveredAttempt
+    ? { icon: RotateCcw, color: "text-muted-foreground" }
+    : (runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" });
   const StatusIcon = statusInfo.icon;
   const metrics = runMetrics(run);
   const summary = run.resultJson
@@ -2626,7 +2640,8 @@ function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelect
     <Link
       to={isSelected ? `/agents/${agentId}/runs` : `/agents/${agentId}/runs/${run.id}`}
       className={cn(
-        "flex flex-col gap-1 w-full px-3 py-2.5 text-left border-b border-border last:border-b-0 transition-colors no-underline text-inherit",
+        "flex flex-col gap-1 w-full py-2.5 text-left border-b border-border last:border-b-0 transition-colors no-underline text-inherit",
+        isRecoveredAttempt ? "pl-6 pr-3 bg-muted/15" : "px-3",
         isSelected ? "bg-accent/40" : "hover:bg-accent/20",
       )}
     >
@@ -2682,16 +2697,35 @@ export function RunsTab({
   adapterConfig: Record<string, unknown>;
 }) {
   const { isMobile } = useSidebar();
+  const [expandedWinnerIds, setExpandedWinnerIds] = useState<Record<string, boolean>>({});
 
   // Sort by created descending
-  const sorted = [...runs].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  const sorted = useMemo(
+    () => [...runs].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    [runs],
+  );
+  const recoveryIndex = useMemo(() => indexRecoveredRetryRuns(sorted, (run) => run.id), [sorted]);
+  const topLevelRuns = useMemo(
+    () => sorted.filter((run) => !recoveryIndex.recoveredByRunId.has(run.id)),
+    [recoveryIndex.recoveredByRunId, sorted],
   );
 
-  // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest
-  const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? sorted[0]?.id ?? null);
+  // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest top-level run
+  const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? topLevelRuns[0]?.id ?? sorted[0]?.id ?? null);
+  const selectedWinnerId = effectiveRunId ? recoveryIndex.recoveredByRunId.get(effectiveRunId) : undefined;
+  useEffect(() => {
+    if (!selectedWinnerId) return;
+    setExpandedWinnerIds((prev) => ({ ...prev, [selectedWinnerId]: true }));
+  }, [selectedWinnerId]);
+  const isWinnerExpanded = (winnerId: string) =>
+    expandedWinnerIds[winnerId] !== undefined
+      ? Boolean(expandedWinnerIds[winnerId])
+      : selectedWinnerId === winnerId;
+  const toggleWinner = (winnerId: string) =>
+    setExpandedWinnerIds((prev) => ({ ...prev, [winnerId]: !isWinnerExpanded(winnerId) }));
   const selection = useSelectedHeartbeatRun(sorted, effectiveRunId, companyId, agentId);
   const selectedRun = selection.run;
+  const selectedRecoveredByRunId = selectedRun ? (recoveryIndex.recoveredByRunId.get(selectedRun.id) ?? null) : null;
   if (selectedRunId && !selectedRun) {
     if (selection.loading) return <p className="text-sm text-muted-foreground">Loading run…</p>;
     return <div role="alert">
@@ -2700,6 +2734,34 @@ export function RunsTab({
     </div>;
   }
   if (runs.length === 0 && !selectedRun) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
+
+  const renderRunRows = (highlightSelection: boolean) =>
+    topLevelRuns.map((run) => {
+      const healedAttempts = recoveryIndex.healedAttemptsByWinnerId.get(run.id) ?? [];
+      return (
+        <div key={run.id} className="border-b border-border last:border-b-0">
+          <RunListItem run={run} isSelected={highlightSelection && run.id === effectiveRunId} agentId={agentRouteId} />
+          {healedAttempts.length > 0 ? (
+            <RecoveredRetryDisclosure
+              compact
+              count={healedAttempts.length}
+              expanded={isWinnerExpanded(run.id)}
+              onToggle={() => toggleWinner(run.id)}
+            >
+              {healedAttempts.map((attempt) => (
+                <RunListItem
+                  key={attempt.id}
+                  run={attempt}
+                  isSelected={highlightSelection && attempt.id === effectiveRunId}
+                  agentId={agentRouteId}
+                  isRecoveredAttempt
+                />
+              ))}
+            </RecoveredRetryDisclosure>
+          ) : null}
+        </div>
+      );
+    });
 
   // Mobile: show either run list OR run detail with back button
   if (isMobile) {
@@ -2713,15 +2775,13 @@ export function RunsTab({
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to runs
           </Link>
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
         </div>
       );
     }
     return (
       <div className="border border-border rounded-lg overflow-x-hidden">
-        {sorted.map((run) => (
-          <RunListItem key={run.id} run={run} isSelected={false} agentId={agentRouteId} />
-        ))}
+        {renderRunRows(false)}
       </div>
     );
   }
@@ -2735,16 +2795,14 @@ export function RunsTab({
         selectedRun ? "w-72" : "w-full",
       )}>
         <div className="sticky top-4 overflow-y-auto" style={{ maxHeight: "calc(100vh - 2rem)" }}>
-        {sorted.map((run) => (
-          <RunListItem key={run.id} run={run} isSelected={run.id === effectiveRunId} agentId={agentRouteId} />
-        ))}
+        {renderRunRows(true)}
         </div>
       </div>
 
       {/* Right: run detail — natural height, page scrolls */}
       {selectedRun && (
         <div className="flex-1 min-w-0 pl-4">
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
         </div>
       )}
     </div>
@@ -2753,7 +2811,7 @@ export function RunsTab({
 
 /* ---- Run Detail (expanded) ---- */
 
-function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown> }) {
+function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
@@ -2832,7 +2890,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
     },
   });
 
-  const canRetryRun = run.status === "failed" || run.status === "timed_out";
+  const canRetryRun = (run.status === "failed" || run.status === "timed_out") && !recoveredByRunId;
   const retryRun = useMutation({
     mutationFn: async () => {
       return agentsApi.retryFailedRun(run.agentId, run.id, run.companyId);
@@ -2906,6 +2964,9 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
 
   return (
     <div className="space-y-4 min-w-0">
+      {recoveredByRunId ? (
+        <RecoveredAttemptNotice winnerRunId={recoveredByRunId} agentRouteId={agentRouteId} />
+      ) : null}
       {/* Workspace-validation recovery: surfaces the recovery card when this run was declined over a
           git workspace it could not validate, wired to the same reconcile / repair / re-issue /
           break-glass handlers as the task detail page. */}

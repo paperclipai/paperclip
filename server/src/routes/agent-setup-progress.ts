@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import { toolConnections } from "@paperclipai/db";
@@ -89,6 +90,7 @@ export function agentSetupProgressBoardRoutes(db: Db) {
   }
   router.post("/companies/:companyId/agent-setup-progress", validate(createAgentSetupProgressSchema), async (req, res) => {
     assertBoard(req);
+    assertSupportSessionMayMintCredentials(req.actor);
     const companyId = idSchema.parse(req.params.companyId);
     assertCompanyAccess(req, companyId);
     const body = req.body as CreateAgentSetupProgress;

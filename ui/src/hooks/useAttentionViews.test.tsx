@@ -5,17 +5,31 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttentionItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { useAttentionCloseActions, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
+import { coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
+import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
+import { useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const fixture = vi.hoisted(() => ({
+  list: vi.fn(),
+  summary: vi.fn(),
   close: vi.fn(),
   claim: vi.fn(),
   transfer: vi.fn(),
   pushToast: vi.fn(),
+  location: { pathname: "/DEMO/decisions", search: "" },
 }));
-vi.mock("@/api/attention", () => ({ attentionApi: { close: fixture.close, claim: fixture.claim, transfer: fixture.transfer } }));
+vi.mock("@/api/attention", () => ({
+  attentionApi: {
+    list: fixture.list,
+    summary: fixture.summary,
+    close: fixture.close,
+    claim: fixture.claim,
+    transfer: fixture.transfer,
+  },
+}));
+vi.mock("@/lib/router", () => ({ useLocation: () => fixture.location }));
 vi.mock("@/api/inboxDismissals", () => ({ inboxDismissalsApi: { restore: vi.fn() } }));
 vi.mock("@/context/ToastContext", () => ({ useOptionalToastActions: () => ({ pushToast: fixture.pushToast }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ userId: "scott" }) }));
@@ -38,10 +52,13 @@ function Harness() {
   return null;
 }
 beforeEach(async () => {
+  fixture.list.mockReset();
+  fixture.summary.mockReset();
   fixture.close.mockReset();
   fixture.claim.mockReset();
   fixture.transfer.mockReset();
   fixture.pushToast.mockReset();
+  fixture.location = { pathname: "/DEMO/decisions", search: "" };
   onClosed.mockReset();
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -115,5 +132,76 @@ describe("claim and transfer refresh every view of the card (PAP-771)", () => {
     await settle();
     expect(fixture.transfer).toHaveBeenCalledWith("company", "issue_thread_interaction", "interaction-1", { userId: "dotta", reason: undefined });
     for (const queryKey of views) expect(invalidate).toHaveBeenCalledWith({ queryKey });
+  });
+});
+
+describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCount", () => {
+  it("seeds coordinatorAttentionSummaryQueryKey from feed reads so off-surface routes and ?folder=history skip /attention/summary while cold ?folder=history enables summary", async () => {
+    fixture.list.mockResolvedValueOnce({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:00:00.000Z",
+      totalCount: 3,
+      deskBadgeCount: 3,
+      waitingCount: 1,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 3, unassigned: 2, company: 0, archived: 1, all: 5 },
+      countsBySourceKind: {},
+      nextCursor: null,
+      items: [],
+      receipts: [],
+    });
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:05:00.000Z",
+      totalCount: 5,
+      deskBadgeCount: 4,
+      viewCounts: { mine: 4, unassigned: 1, company: 0, archived: 0, all: 5 },
+      countsBySourceKind: {},
+    });
+
+    function FeedAndBadge({ showFeed }: { showFeed: boolean }) {
+      useAttentionViewFeed("company", "mine", { enabled: showFeed });
+      const badge = useCoordinatorAttentionCount("company", true);
+      return <span data-badge>{badge}</span>;
+    }
+
+    fixture.location = { pathname: "/DEMO/decisions", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><FeedAndBadge showFeed={true} /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("3"));
+    expect(fixture.list).toHaveBeenCalledTimes(1);
+    expect(fixture.summary).not.toHaveBeenCalled();
+    expect(client.getQueryData(coordinatorAttentionSummaryQueryKey("company", "scott"))).toEqual({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:00:00.000Z",
+      deskBadgeCount: 3,
+      waitingCount: 1,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 3, unassigned: 2, company: 0, archived: 1, all: 5 },
+    });
+
+    // Navigating to /DEMO/activity or /DEMO/decisions?folder=history reuses the fresh seeded summary with 0 /attention/summary calls!
+    fixture.location = { pathname: "/DEMO/activity", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><FeedAndBadge showFeed={false} /></QueryClientProvider>);
+    });
+    expect(container.querySelector("[data-badge]")?.textContent).toBe("3");
+    expect(fixture.summary).not.toHaveBeenCalled();
+
+    fixture.location = { pathname: "/DEMO/decisions", search: "?folder=history" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><FeedAndBadge showFeed={false} /></QueryClientProvider>);
+    });
+    expect(container.querySelector("[data-badge]")?.textContent).toBe("3");
+    expect(fixture.summary).not.toHaveBeenCalled();
+
+    // Cold load directly on /DEMO/decisions?folder=history (not a feed page!) fetches /attention/summary once.
+    const coldClient = new QueryClient();
+    await act(async () => {
+      root.render(<QueryClientProvider client={coldClient}><FeedAndBadge key="cold" showFeed={false} /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("4"));
+    expect(fixture.summary).toHaveBeenCalledTimes(1);
   });
 });

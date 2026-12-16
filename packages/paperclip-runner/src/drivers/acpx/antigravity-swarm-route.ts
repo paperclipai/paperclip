@@ -185,7 +185,7 @@ export function antigravitySwarmLaunchEnvironment(
  * name tools by bare operation id; prefixed names are matched canonically.
  */
 export const ANTIGRAVITY_SWARM_DELEGATING_OPERATIONS: ReadonlySet<string> = new Set([
-  "create_task", "create_issue", "create_subtask", "reassign_task", "assign_task", "set_dependencies", "delegate_task",
+  "create_task", "create_coordinated_tasks", "create_issue", "create_subtask", "reassign_task", "assign_task", "set_dependencies", "delegate_task",
   "hire_agent", "create_agent", "call_api",
   "create_project",
   "update_routine", "create_routine", "create_area", "update_area", "create_responsibility", "update_responsibility",
