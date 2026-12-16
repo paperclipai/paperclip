@@ -7,9 +7,9 @@ import { digestPaperclipSemanticContent } from "../semantic-tools/receipts.js";
 import {
   DurablePrpControlPlane,
   type DurablePrpCheckpoint,
-  type DurableRecoveryIdentity,
   type PrpWireConnection,
 } from "./durable-prp-control-plane.js";
+import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 const expectedRunnerVersion = "0.0.0-burst-test";
 const expectedRunnerDigest = `sha256:${"b".repeat(64)}`;
@@ -237,7 +237,78 @@ function p0Event(sourceSeq: number, eventType: string, payload: Record<string, u
 }
 
 describe("DurablePrpControlPlane inbound event burst coalescing", () => {
-  it("coalesces 4 P0 run.attach events + command_result into a single checkpoint flush without spurious ack on replayOnly", async () => {
+  it("coalesces warm run.attach notices before wait_for_old_authority_outbox_ack so the full exchange takes 2 flushes instead of 4", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "runner-burst-attach-real-"));
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    const persisted: DurablePrpCheckpoint[] = [];
+    core.setCheckpointPersistence(async checkpoint => {
+      persisted.push(checkpoint);
+    });
+    const peer = new InMemoryPrpPeer();
+    try {
+      await peer.authenticate(core, core.issueBootstrapTicket());
+      const nextIdentity: DurableRecoveryIdentity = {
+        ...identity,
+        runId: "run-burst-2",
+        turnId: "turn-burst-2",
+        itemId: "item-burst-2",
+      };
+      const attachCmd = core.queueCommand("run.attach", {
+        provider: { provider: "codex" },
+        paperclipNextAuthority: {
+          identity: nextIdentity,
+          connection: { mode: "external" },
+        },
+      }, "cmd_attach_real_order", true);
+      const sentCommand = await peer.nextDecryptedFrame(1);
+      expect(sentCommand.kind).toBe("command");
+
+      const flushesBeforeNotices = persisted.length;
+      const decryptedBeforeNotices = peer.decryptedFromServer.length;
+
+      peer.deliverSecureBurst([
+        p0Event(1, "session.started", { provider: "codex" }),
+        p0Event(2, "session.resumed", { provider: "codex" }),
+        p0Event(3, "run.attached", { provider: "codex" }),
+      ]);
+
+      const cumulativeAck = await peer.nextDecryptedFrame(decryptedBeforeNotices);
+      expect(cumulativeAck).toMatchObject({ kind: "ack", payload: { ackedSourceSeq: 3 } });
+      expect(persisted.length - flushesBeforeNotices).toBe(1);
+
+      peer.deliverSecureBurst([
+        {
+          protocol: "paperclip.runner",
+          version: 1,
+          kind: "command_result",
+          payload: {
+            commandId: attachCmd.commandId,
+            commandType: "run.attach",
+            controllerSeq: attachCmd.controllerSeq,
+            status: "completed",
+            result: { status: "resumed", provider: "codex" },
+          },
+        },
+      ]);
+
+      const resultAck = await peer.nextDecryptedFrame(decryptedBeforeNotices + 1);
+      expect(resultAck.kind).toBe("command_result_ack");
+      await vi.waitFor(() => expect(core.getCommand(attachCmd.commandId)?.status).toBe("completed"));
+      expect(persisted.length - flushesBeforeNotices).toBe(2);
+      expect(core.store.state.ackedSourceSeq).toBe(3);
+      expect(core.store.state.warmTransition?.receipt.oldAckedSourceSeq).toBe(3);
+    } finally {
+      await core.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces trailing run.attach command_result in the same burst without emitting a spurious ack on replayOnly", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "runner-burst-attach-"));
     const core = new DurablePrpControlPlane({
       stateDirectory: root,
