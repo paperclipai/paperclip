@@ -321,6 +321,7 @@ import {
   canActorReadHeartbeatRun,
   getHeartbeatRunReadDecisions,
   canActorReadWorkspaceOperation,
+  filterReadableWorkspaceOperations,
   redactHeartbeatRunListRow,
 } from "../services/heartbeat-run-privacy.js";
 import {
@@ -8316,13 +8317,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertRunReadAllowed(req, res, run))) return;
 
     const executionWorkspaceId = asNonEmptyString(run.executionWorkspaceId);
-    const operations = await workspaceOperations.listForRun(runId, executionWorkspaceId, run.companyId);
-    const visibleOperations = [];
-    for (const operation of operations) {
-      if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
-    }
+    const [operations, currentUserRedactionOptions] = await Promise.all([
+      workspaceOperations.listForRun(runId, executionWorkspaceId, run.companyId),
+      getCurrentUserRedactionOptions(),
+    ]);
+    const visibleOperations = await filterReadableWorkspaceOperations(db, access, req.actor, operations, {
+      verifiedRun: run,
+      verifiedCompanyScopeReadId: run.companyId,
+    });
     const shown = await withoutGoogleOperationsForSupportSession(db, req.actor, run.companyId, visibleOperations);
-    res.json(redactCurrentUserValue(shown, await getCurrentUserRedactionOptions()));
+    res.json(redactCurrentUserValue(shown, currentUserRedactionOptions));
   });
 
   router.get("/workspace-operations/:operationId/log", async (req, res) => {

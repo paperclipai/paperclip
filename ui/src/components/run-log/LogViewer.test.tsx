@@ -200,4 +200,28 @@ describe("LogViewer persisted log polling", () => {
     });
     expect(readLogMock).toHaveBeenCalledTimes(2);
   });
+
+  it("polls workspace operations at 10s cadence on live runs instead of 2s, and stops on completed runs", async () => {
+    await renderViewer(<LogViewer run={makeRun({ status: "running", logRef: null })} adapterType="process" />);
+    expect(workspaceOperationsMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(workspaceOperationsMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+    expect(workspaceOperationsMock).toHaveBeenCalledTimes(2);
+
+    workspaceOperationsMock.mockClear();
+    await renderViewer(<LogViewer run={makeRun({ id: "run-2", status: "succeeded", logRef: null })} adapterType="process" />);
+    expect(workspaceOperationsMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(workspaceOperationsMock).toHaveBeenCalledTimes(1);
+  });
 });
