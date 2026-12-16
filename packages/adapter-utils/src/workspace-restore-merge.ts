@@ -658,8 +658,6 @@ async function copySnapshotEntry(
     await fs.copyFile(sourcePath, temporary, fsConstants.COPYFILE_FICLONE).catch(async () => {
       await fs.copyFile(sourcePath, temporary);
     });
-    // FlushFileBuffers requires a writable handle. Only the private copy may
-    // be made writable, and its original mode must be restored before publication.
     const windows = process.platform === "win32";
     await fs.chmod(temporary, windows ? entry.mode | 0o200 : entry.mode);
     const file = await fs.open(temporary, windows ? "r+" : "r");

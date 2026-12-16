@@ -118,7 +118,6 @@ function isNativeChatTaskRoot(scope: NativeChatWorkspaceScope): boolean {
   const allowedTask = path.join("isolated-workspaces", segment(scope.companyId), segment(scope.issueId));
   const attempt = relative.split(path.sep);
   if (attempt[0] === COMPACT_SEED_DIRECTORY) {
-    // Only the repository child belongs to the task. Its parent also holds the seed receipt.
     return Boolean(scope.projectId) && attempt.length === 5 && attempt[4] === "workspace" &&
       attempt[1] === scope.companyId && attempt[2] === scope.issueId &&
       /^[0-9a-z]{25}$/.test(attempt[3]!) && attempt[3]! <= ((1n << 128n) - 1n).toString(36) &&
