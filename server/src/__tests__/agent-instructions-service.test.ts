@@ -245,6 +245,29 @@ describe("agent instructions service", () => {
       expect(JSON.stringify(bundle)).not.toContain(marker);
     });
 
+    it("never follows a company-folder file symlink used as the instruction entry on export", async () => {
+      const outside = await makeTempDir("paperclip-outside-file-symlink-");
+      cleanupDirs.add(outside);
+      await fs.writeFile(path.join(outside, "secret.md"), marker, "utf8");
+      await fs.mkdir(companyRoot(), { recursive: true });
+      const entryLink = path.join(companyRoot(), "entry-link.md");
+      await fs.symlink(path.join(outside, "secret.md"), entryLink);
+      const absolute = makeAgent({ instructionsFilePath: entryLink });
+      expect(JSON.stringify(await agentInstructionsService().exportFiles(absolute))).not.toContain(marker);
+      const relative = makeAgent({ instructionsFilePath: "entry-link.md", cwd: companyRoot() });
+      expect(JSON.stringify(await agentInstructionsService().exportFiles(relative))).not.toContain(marker);
+      expect(await fs.readFile(path.join(outside, "secret.md"), "utf8")).toBe(marker);
+    });
+
+    it("refuses a dangling company-folder instruction symlink instead of treating it as missing", async () => {
+      await fs.mkdir(companyRoot(), { recursive: true });
+      const dangling = path.join(companyRoot(), "dangling");
+      await fs.symlink(path.join(companyRoot(), "nowhere", "target"), dangling);
+      const agent = makeAgent({ instructionsBundleMode: "external", instructionsRootPath: dangling, instructionsEntryFile: "AGENTS.md" });
+      const bundle = await agentInstructionsService().getBundle(agent);
+      expect(bundle.rootPath).toBeNull();
+    });
+
     it("keeps a root inside the company's own folder readable and writable", async () => {
       const root = path.join(companyRoot(), "shared-instructions");
       await fs.mkdir(root, { recursive: true });

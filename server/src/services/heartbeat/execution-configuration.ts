@@ -136,7 +136,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   if (agent.adapterType === "paperclip_runner" && selectedEnvironmentForConfig?.driver === "ssh" && !persistedNativeExecutionInput) {
     sshRunnerHomeMode = useSshHostAuth && supportsPaperclipRunnerPreconfiguredHome(agent.adapterConfig, { companyId: agent.companyId }) ? "preconfigured" : "isolated";
   }
-  const instructionsConfig = await permittedInstructionsConfig(agent, input.config.sourceWorkspaceConfig);
+  const instructionsConfig = await permittedInstructionsConfig(agent, input.config.sourceWorkspaceConfig, agent.adapterType);
   if (instructionsConfig.blocked) {
     throw new ConfigurationIncompleteFailure(
       "This agent's instructions are saved outside Paperclip's managed storage and cannot be loaded for this run. Open the agent's Instructions tab and save them, then run the task again.",

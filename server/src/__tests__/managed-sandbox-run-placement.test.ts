@@ -193,6 +193,18 @@ describe("permittedInstructionsConfig", () => {
     }
   });
 
+  it("blocks an agentsMdPath that points at an outside host file at run time", async () => {
+    const { agent, outside } = await agentWithFiles(true);
+    expect(await permittedInstructionsConfig(agent, { model: "m", agentsMdPath: outside }))
+      .toEqual({ config: { model: "m" }, omitted: false, blocked: true });
+  });
+
+  it("blocks an outside path held under the adapter's declared instruction key", async () => {
+    const { agent, outside } = await agentWithFiles(true);
+    expect(await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: outside }, "cursor"))
+      .toEqual({ config: { model: "m" }, omitted: false, blocked: true });
+  });
+
   it("changes nothing when the managed sandbox is not required", async () => {
     const { agent, outside } = await agentWithFiles(false);
     const config = { instructionsFilePath: outside };

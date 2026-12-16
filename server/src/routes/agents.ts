@@ -132,7 +132,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
 import { instructionPath } from "../services/agent-instruction-files.js";
-import { agentInstructionsBundleMode, deriveBundleState, permittedInstructionsRoot } from "../services/agent-instructions.js";
+import { agentInstructionsBundleMode, deriveBundleState, instructionLocationPaths, permittedInstructionsRoot } from "../services/agent-instructions.js";
 import {
   agentService,
   agentInstructionsService,
@@ -2772,19 +2772,15 @@ export function agentRoutes(
     req: Request,
     proposed: Parameters<typeof agentInstructionsBundleMode>[0],
     existing?: Parameters<typeof agentInstructionsBundleMode>[0],
-    adapterType?: string,
+    ...adapterTypes: Array<string | undefined>
   ) {
     assertExternalInstructionsAdmin(req, proposed);
     if (!(await hostCommandsRestricted())) return;
     const before = asRecord(existing?.adapterConfig) ?? {}, after = asRecord(proposed.adapterConfig) ?? {};
-    const adapterKey = adapterType ? resolveInstructionsPathKey(adapterType) : null;
-    for (const key of new Set(["agentsMdPath", ...(adapterKey ? [adapterKey] : [])])) {
-      if (key === "instructionsFilePath" || key === "instructionsRootPath") continue;
-      const value = asNonEmptyString(after[key]);
-      if (!value || value === asNonEmptyString(before[key])) continue;
-      const cwd = asNonEmptyString(after.cwd);
-      const resolvedDir = path.dirname(path.isAbsolute(value) ? value : cwd ? path.resolve(cwd, value) : path.resolve(value));
-      if (!(await permittedInstructionsRoot(proposed, resolvedDir))) {
+    for (const location of instructionLocationPaths(after, adapterTypes)) {
+      if (location.key === "instructionsFilePath" || location.key === "instructionsRootPath") continue;
+      if (asNonEmptyString(after[location.key]) === asNonEmptyString(before[location.key])) continue;
+      if (!(await permittedInstructionsRoot(proposed, location.absolute))) {
         throw unprocessable("This instance keeps agent instructions in managed storage.");
       }
     }
@@ -4601,7 +4597,7 @@ export function agentRoutes(
     await assertProposedInstructionsAllowed(req, {
       ...existing,
       adapterConfig: rollbackAdapterConfig,
-    }, existing, rollbackAdapterType);
+    }, existing, rollbackAdapterType, existing.adapterType);
     if (
       rollbackAdapterType !== existing.adapterType ||
       rollbackAdapterType === "paperclip_runner"
@@ -6097,7 +6093,7 @@ export function agentRoutes(
       await assertProposedInstructionsAllowed(req, {
         ...existing,
         adapterConfig: patchData.adapterConfig,
-      }, existing, existing.adapterType);
+      }, existing, requestedAdapterType, existing.adapterType);
     }
     const nextAiConfig = (patchData.adapterConfig ?? existing.adapterConfig) as Record<string, unknown>;
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {

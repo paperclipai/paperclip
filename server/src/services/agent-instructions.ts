@@ -1,6 +1,7 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, agentFileRoots, agentInstructionHeads, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
@@ -8,6 +9,7 @@ import { instructionPath, assertInstructionPathSafe, instructionBytes, readInstr
 import { notFound, unprocessable } from "../errors.js";
 import { resolveHomeAwarePath, resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRelativeWithin, hostCommandsRestricted } from "./managed-sandbox-host-floor.js";
+import { adapterInstructionsPathKey } from "../adapters/registry.js";
 
 export const MANAGED_INSTRUCTIONS_STORAGE_MESSAGE = "This instance keeps agent instructions in managed storage.";
 
@@ -182,6 +184,60 @@ function resolveLegacyInstructionsPath(candidatePath: string, config: Record<str
   return path.resolve(cwd, candidatePath);
 }
 
+const INSTRUCTION_FILE_KEYS = [FILE_KEY, "agentsMdPath"] as const;
+
+export function instructionLocationPaths(
+  config: Record<string, unknown>,
+  adapterTypes: Array<string | null | undefined> = [],
+): Array<{ key: string; absolute: string; isRoot: boolean }> {
+  const fileKeys = new Set<string>(INSTRUCTION_FILE_KEYS);
+  for (const type of adapterTypes) {
+    const key = adapterInstructionsPathKey(type);
+    if (key && key !== ROOT_KEY) fileKeys.add(key);
+  }
+  const out: Array<{ key: string; absolute: string; isRoot: boolean }> = [];
+  for (const key of fileKeys) {
+    const value = asString(config[key]);
+    if (!value) continue;
+    let absolute: string;
+    try {
+      absolute = resolveLegacyInstructionsPath(value, config);
+    } catch {
+      continue;
+    }
+    out.push({ key, absolute, isRoot: false });
+  }
+  const rootValue = asString(config[ROOT_KEY]);
+  if (rootValue) out.push({ key: ROOT_KEY, absolute: resolveHomeAwarePath(rootValue), isRoot: true });
+  return out;
+}
+
+async function readInstructionFileNoFollow(file: string): Promise<string> {
+  const handle = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function createInstructionFileNoFollow(file: string, content: string): Promise<boolean> {
+  let handle;
+  try {
+    handle = await fs.open(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o644);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST" || code === "ELOOP") return false;
+    throw error;
+  }
+  try {
+    await handle.writeFile(content, "utf8");
+    return true;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function statIfExists(targetPath: string) {
   return fs.lstat(targetPath).catch(() => null);
 }
@@ -261,8 +317,8 @@ async function readLegacyInstructions(agent: AgentLike, config: Record<string, u
   if (instructionsFilePath) {
     try {
       const resolvedPath = resolveLegacyInstructionsPath(instructionsFilePath, config);
-      if (await permittedInstructionsRoot(agent, path.dirname(resolvedPath))) {
-        return await fs.readFile(resolvedPath, "utf8");
+      if (await permittedInstructionsRoot(agent, resolvedPath)) {
+        return await readInstructionFileNoFollow(resolvedPath);
       }
     } catch {
       // Fall back to promptTemplate below.
@@ -662,12 +718,12 @@ export function agentInstructionsService(db?: Db) {
 
     const entryPath = await assertInstructionPathSafe(managedRoot, entryFile);
     const entryStat = await statIfExists(entryPath);
-    if (!entryStat?.isFile()) {
+    if (!entryStat) {
       const legacyInstructions = await readLegacyInstructions(agent, current.config);
       if (legacyInstructions.trim().length > 0) {
         await assertUnversionedEntry(agent, entryFile);
         await fs.mkdir(path.dirname(entryPath), { recursive: true });
-        await fs.writeFile(entryPath, legacyInstructions, "utf8");
+        await createInstructionFileNoFollow(entryPath, legacyInstructions);
       }
     }
 

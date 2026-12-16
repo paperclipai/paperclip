@@ -1,5 +1,5 @@
 import { managedSandboxFloorActiveForAdapter } from "./managed-sandbox-host-floor.js";
-import { adapterNeedsNoManagedSandbox } from "../adapters/registry.js";
+import { adapterNeedsNoManagedSandbox, adapterStartsNoHostProcess } from "../adapters/registry.js";
 import { join } from "node:path";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
@@ -57,7 +57,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     if (environmentId) return environmentId;
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
-    if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType) })) {
+    if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType), startsNoHostProcess: adapterStartsNoHostProcess(adapterType) })) {
       const managed = await environmentsSvc.findManagedSandboxEnvironment(companyId);
       if (!managed) {
         throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
@@ -133,7 +133,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     let environment = requestedEnvironment;
     if (requestedEnvironment.driver === "local") {
       const managedSandboxOnly =
-        await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(input.adapterType) });
+        await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(input.adapterType), startsNoHostProcess: adapterStartsNoHostProcess(input.adapterType) });
       if (managedSandboxOnly) {
         const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
           input.companyId,

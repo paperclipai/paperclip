@@ -5,6 +5,8 @@ export {
   listServerAdapters,
   adapterStartsNoHostProcess,
   adapterNeedsNoManagedSandbox,
+  adapterInstructionsPathKey,
+  DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES,
   findServerAdapter,
   findActiveServerAdapter,
   detectAdapterModel,

@@ -1094,6 +1094,30 @@ export function adapterNeedsNoManagedSandbox(type: string): boolean {
   return adapter !== null && shippedAdapters.has(adapter) && adapter.needsNoManagedSandbox === true;
 }
 
+const DEFAULT_INSTRUCTIONS_PATH_KEYS: Record<string, string> = {
+  claude_local: "instructionsFilePath",
+  codex_local: "instructionsFilePath",
+  droid_local: "instructionsFilePath",
+  gemini_local: "instructionsFilePath",
+  kimi_local: "instructionsFilePath",
+  opencode_local: "instructionsFilePath",
+  cursor: "instructionsFilePath",
+  pi_local: "instructionsFilePath",
+};
+
+export const DEFAULT_MANAGED_INSTRUCTIONS_ADAPTER_TYPES: ReadonlySet<string> = new Set(
+  Object.keys(DEFAULT_INSTRUCTIONS_PATH_KEYS),
+);
+
+export function adapterInstructionsPathKey(adapterType: string | null | undefined): string | null {
+  if (!adapterType) return null;
+  const adapter = findActiveServerAdapter(adapterType);
+  if (adapter?.instructionsPathKey) return adapter.instructionsPathKey;
+  if (adapter?.supportsInstructionsBundle === true) return "instructionsFilePath";
+  if (adapter?.supportsInstructionsBundle === false) return null;
+  return DEFAULT_INSTRUCTIONS_PATH_KEYS[adapterType] ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Load external adapter plugins (e.g. droid_local)
 //

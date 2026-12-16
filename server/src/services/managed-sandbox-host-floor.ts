@@ -32,9 +32,10 @@ export async function managedSandboxFloorActive(
 
 export async function managedSandboxFloorActiveForAdapter(
   instanceSettings: ManagedSandboxFloorSettings,
-  opts: { needsNoManagedSandbox: boolean },
+  opts: { needsNoManagedSandbox: boolean; startsNoHostProcess: boolean },
 ): Promise<boolean> {
   if (opts.needsNoManagedSandbox) return false;
+  if (opts.startsNoHostProcess) return (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
   return managedSandboxFloorActive(instanceSettings);
 }
 
@@ -100,6 +101,11 @@ async function canonicalFolder(folder: string): Promise<string> {
       throw error;
     });
     if (real) return path.join(real, ...missing);
+    const link = await fs.lstat(current).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (link) throw new Error("unresolvable path component (dangling symlink)");
     const parent = path.dirname(current);
     if (parent === current) return path.resolve(folder);
     missing.unshift(path.basename(current));

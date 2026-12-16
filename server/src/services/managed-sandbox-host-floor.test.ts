@@ -65,17 +65,29 @@ describe("managed sandbox requirement", () => {
 });
 
 describe("managedSandboxFloorActiveForAdapter", () => {
-  const restricted = { getExperimental: async () => ({ enableManagedSandboxOnly: true }) };
-  it("exempts outbound adapters that need no managed sandbox and keeps host and Computer adapters gated", async () => {
+  const opts = (type: string) => ({ needsNoManagedSandbox: adapterNeedsNoManagedSandbox(type), startsNoHostProcess: adapterStartsNoHostProcess(type) });
+  const flagOn = { getExperimental: async () => ({ enableManagedSandboxOnly: true }) };
+  const flagOff = { getExperimental: async () => ({ enableManagedSandboxOnly: false }) };
+  it("keeps host and Computer adapters gated when the managed-sandbox flag is on, and exempts outbound adapters", async () => {
+    mockIsCloudManagedInstance.mockReturnValue(false);
     for (const type of ["http", "openclaw_gateway", "hermes_gateway", "headless"]) {
       expect(adapterNeedsNoManagedSandbox(type), type).toBe(true);
-      expect(await managedSandboxFloorActiveForAdapter(restricted, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(type) }), type).toBe(false);
+      expect(await managedSandboxFloorActiveForAdapter(flagOn, opts(type)), type).toBe(false);
     }
     for (const type of ["cursor_cloud", "process", "claude_local", "codex_local", "acpx_local"]) {
       expect(adapterNeedsNoManagedSandbox(type), type).toBe(false);
-      expect(await managedSandboxFloorActiveForAdapter(restricted, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(type) }), type).toBe(true);
+      expect(await managedSandboxFloorActiveForAdapter(flagOn, opts(type)), type).toBe(true);
     }
     expect(adapterStartsNoHostProcess("cursor_cloud")).toBe(true);
+  });
+  it("requires a managed sandbox on a Cloud managed instance with the flag off only for adapters that start a host process", async () => {
+    mockIsCloudManagedInstance.mockReturnValue(true);
+    for (const type of ["http", "openclaw_gateway", "hermes_gateway", "headless", "cursor_cloud"]) {
+      expect(await managedSandboxFloorActiveForAdapter(flagOff, opts(type)), type).toBe(false);
+    }
+    for (const type of ["process", "claude_local", "codex_local", "acpx_local"]) {
+      expect(await managedSandboxFloorActiveForAdapter(flagOff, opts(type)), type).toBe(true);
+    }
   });
 });
 
@@ -93,7 +105,7 @@ describe("permittedHostFolder", () => {
       const folder = path.join(instance(), kept);
       expect(await permittedHostFolder(folder, owner), kept).toBe(folder);
     }
-    for (const dropped of ["projects/company-1", "projects/company-2/p/repo", "projects/company-1/../company-2/p", "workspaces/agent-2", "."]) {
+    for (const dropped of ["projects/company-1", "isolated-workspaces/company-1", "isolated-workspace-attempts/company-1", "isolated-repository-sources/company-1", "projects/company-2/p/repo", "projects/company-1/../company-2/p", "workspaces/agent-2", "."]) {
       expect(await permittedHostFolder(path.join(instance(), dropped), owner), dropped).toBeNull();
     }
     expect(await permittedHostFolder("/srv/example", owner)).toBeNull();
