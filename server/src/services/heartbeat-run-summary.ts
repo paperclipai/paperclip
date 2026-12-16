@@ -494,6 +494,8 @@ export function resolveHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
+  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
@@ -724,7 +726,11 @@ export function resolveHeartbeatRunResponse(input: {
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
   // interaction own the visible waiting state.
-  if (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished) {
+  if (
+    hasYieldedSemanticResult(resultJson) &&
+    !input.conversationTurnFinished &&
+    !input.boardResponseTurnFinished
+  ) {
     return {
       text: null,
       decision: decision("none", {
