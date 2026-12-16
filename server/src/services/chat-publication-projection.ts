@@ -57,7 +57,7 @@ const HTML_HIDDEN_HEADING_TEXT_RE =
 const HTML_DATA_IMAGE_URI_RE =
   /^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,/i;
 const HTML_ATTR_RE =
-  /(\s[a-zA-Z_:][-a-zA-Z0-9_:.]*\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+  /(\s[a-zA-Z_:][-a-zA-Z0-9_:.]*\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
 const CONNECTION_STRING_RE =
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()]+/gi;
 
@@ -352,11 +352,22 @@ function sanitizeHtmlUrls(input: string): string {
 }
 
 function sanitizeHtmlTag(tag: string): string {
+  if (tag.startsWith("<!--") && tag.endsWith("-->")) {
+    const inner = tag.slice(4, -3);
+    return `<!--${sanitizeCredentialText(sanitizeHtmlUrls(inner))}-->`;
+  }
   return tag.replace(
     HTML_ATTR_RE,
-    (full, prefix: string, doubleQuoted?: string, singleQuoted?: string) => {
-      const quote = doubleQuoted !== undefined ? '"' : "'";
-      const value = doubleQuoted ?? singleQuoted ?? "";
+    (
+      full,
+      prefix: string,
+      doubleQuoted?: string,
+      singleQuoted?: string,
+      unquoted?: string,
+    ) => {
+      const quote =
+        doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : "";
+      const value = doubleQuoted ?? singleQuoted ?? unquoted ?? "";
       if (HTML_DATA_IMAGE_URI_RE.test(value.trim())) return full;
       const safe = sanitizeCredentialText(sanitizeHtmlUrls(value));
       return `${prefix}${quote}${safe}${quote}`;
