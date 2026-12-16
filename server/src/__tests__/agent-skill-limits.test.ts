@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -155,6 +155,24 @@ describe("agent-skill-limits", () => {
       code: "agent_skill_limit_exceeded",
       provider: "cursor_cloud",
       limit: 1024 * 1024,
+    });
+
+    // Combined claude_managed 32 MiB boundary across instructions + skills (using sparse files for speed).
+    const managedInstrDir = await makeSkillDir({ "AGENTS.md": "" });
+    const managedSkillDir = await makeSkillDir({ "SKILL.md": "" });
+    await truncate(path.join(managedInstrDir, "AGENTS.md"), 20 * 1024 * 1024);
+    await truncate(path.join(managedSkillDir, "SKILL.md"), 13 * 1024 * 1024);
+    const managedExceeded = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "claude_managed", instructionsRootPath: managedInstrDir },
+      desiredSkills: ["org/large-managed"],
+      runtimeSkillEntries: [{ key: "org/large-managed", runtimeName: "large-managed", source: managedSkillDir }],
+    });
+    expect(managedExceeded).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "claude_managed",
+      limit: 32 * 1024 * 1024,
     });
   });
 

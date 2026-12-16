@@ -48,7 +48,7 @@ export interface ValidateAgentSkillLimitsInput {
   adapterType: string;
   adapterConfig: Record<string, unknown>;
   desiredSkills: string[];
-  runtimeSkillEntries: Array<{ key: string; source?: string | null }>;
+  runtimeSkillEntries: Array<{ key: string; runtimeName?: string | null; source?: string | null }>;
   instructionSources?: string[];
 }
 
@@ -148,9 +148,10 @@ async function inspectAssetPathBounded(params: {
   policy: ProviderSkillLimitPolicy;
   state: BudgetState;
   labelPrefix: string;
+  virtualPathPrefix: string;
   subject: "instructions" | "skills";
 }): Promise<AgentSkillLimitViolation | null> {
-  const { targetPath, provider, policy, state, labelPrefix, subject } = params;
+  const { targetPath, provider, policy, state, labelPrefix, virtualPathPrefix, subject } = params;
   let rootStat;
   try {
     rootStat = await lstat(targetPath);
@@ -206,7 +207,8 @@ async function inspectAssetPathBounded(params: {
       }
       if (policy.maxTotalBytes !== undefined) {
         const text = utf8Decoder.decode(content);
-        const virtualPath = `${labelPrefix}/${relativePath}`;
+        const normalizedRelative = relativePath.split(path.sep).join("/");
+        const virtualPath = `${virtualPathPrefix}/${normalizedRelative}`;
         state.renderedBytes += Buffer.byteLength(JSON.stringify({ path: virtualPath, text }), "utf8") + 1;
         if (state.renderedBytes > policy.maxTotalBytes) {
           return {
@@ -313,6 +315,7 @@ export async function validateAgentSkillLimits(
       policy,
       state,
       labelPrefix: "instructions",
+      virtualPathPrefix: "instructions",
       subject: "instructions",
     });
     if (violation) return violation;
@@ -348,7 +351,7 @@ export async function validateAgentSkillLimits(
   }
 
   const desiredKeySet = new Set(uniqueDesiredKeys);
-  const entriesByKey = new Map<string, { key: string; source?: string | null }>();
+  const entriesByKey = new Map<string, { key: string; runtimeName?: string | null; source?: string | null }>();
   for (const entry of input.runtimeSkillEntries) {
     if (desiredKeySet.has(entry.key) && !entriesByKey.has(entry.key)) {
       entriesByKey.set(entry.key, entry);
@@ -358,12 +361,17 @@ export async function validateAgentSkillLimits(
   for (const key of uniqueDesiredKeys) {
     const entry = entriesByKey.get(key);
     if (!entry?.source) continue;
+    const runtimeLabel =
+      typeof entry.runtimeName === "string" && entry.runtimeName.trim().length > 0
+        ? entry.runtimeName.trim()
+        : key;
     const violation = await inspectAssetPathBounded({
       targetPath: entry.source,
       provider,
       policy,
       state,
       labelPrefix: key,
+      virtualPathPrefix: `skills/${runtimeLabel}`,
       subject: "skills",
     });
     if (violation) return violation;
