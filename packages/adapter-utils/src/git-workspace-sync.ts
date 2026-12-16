@@ -116,7 +116,7 @@ export async function runLocalGit(
   return await new Promise<GitCommandResult>((resolve, reject) => {
     execFile(
       "git",
-      ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "-C", localDir, ...args],
+      ["-C", localDir, ...args],
       {
         timeout: options.timeout ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
@@ -221,7 +221,7 @@ export async function readGitWorkspaceSnapshot(localDir: string, includeReposito
   // snapshot of a confirmed repository must never fall back to directory sync.
   let insideWorkTree: GitCommandResult;
   try {
-    insideWorkTree = await runLocalGit(localDir, ["rev-parse", "--is-inside-work-tree"], {
+    insideWorkTree = await runLocalGit(localDir, ["-c", "safe.bareRepository=explicit", "rev-parse", "--is-inside-work-tree"], {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     });
