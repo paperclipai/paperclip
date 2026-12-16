@@ -1,4 +1,4 @@
-import type { NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
+import type { AuthSignUpMode, NativeConnectorYieldOverride, ServerInfoSnapshot } from "@paperclipai/shared";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { apiErrorFromResponse, apiFetch } from "./client";
 import { ApiUnavailableError, readApiJson } from "./response";
@@ -45,6 +45,8 @@ export type HealthStatus = {
   authReady?: boolean;
   bootstrapStatus?: "ready" | "bootstrap_pending";
   bootstrapInviteActive?: boolean;
+  authSignUpMode?: AuthSignUpMode;
+  passwordAuthDisabled?: boolean;
   /** The unclaimed Cloud app is ready; this response did not probe SQL. */
   warmStandby?: boolean;
   features?: {

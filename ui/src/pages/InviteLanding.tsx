@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AGENT_ADAPTER_TYPES } from "@paperclipai/shared";
+import { AGENT_ADAPTER_TYPES, AUTH_SIGN_UP_REQUIRES_INVITE_CODE } from "@paperclipai/shared";
 import type { AgentAdapterType, JoinRequest } from "@paperclipai/shared";
 import { Button } from "@/components/ui/button";
 import { CompanyPatternIcon } from "@/components/CompanyPatternIcon";
@@ -87,6 +87,14 @@ function mapInviteAuthFeedback(
     return {
       tone: "info",
       message: `An account already exists for ${emailLabel}. Sign in below to continue with this invite.`,
+    };
+  }
+
+  if (code === AUTH_SIGN_UP_REQUIRES_INVITE_CODE) {
+    return {
+      tone: "error",
+      message:
+        "This invite can no longer be used to create an account. If you already created an account, choose I already have an account and sign in. Otherwise ask the person who invited you for a new invite link.",
     };
   }
 
@@ -234,6 +242,10 @@ export function InviteLandingPage() {
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
   });
+  const signUpDisabled = healthQuery.data?.authSignUpMode === "disabled";
+  useEffect(() => {
+    if (signUpDisabled) setAuthMode("sign_in");
+  }, [signUpDisabled]);
   const availableJoinAdapterOptions = joinAdapterOptions.filter(type => !healthQuery.data?.cloud || harnessPolicy.isCloudHarnessAllowed(type));
   const enabledJoinAdapterOptions = availableJoinAdapterOptions.filter(type => ENABLED_INVITE_ADAPTERS.has(type));
   const selectedAdapterType = enabledJoinAdapterOptions.includes(adapterType) ? adapterType : enabledJoinAdapterOptions[0];
@@ -380,15 +392,21 @@ export function InviteLandingPage() {
 
   const authMutation = useMutation({
     mutationFn: async () => {
+      if (authMode === "sign_up" && signUpDisabled) {
+        throw new Error("New account registration is disabled. Sign in with an existing account.");
+      }
       if (authMode === "sign_in") {
         await authApi.signInEmail({ email: email.trim(), password });
         return;
       }
-      await authApi.signUpEmail({
-        name: name.trim(),
-        email: email.trim(),
-        password,
-      });
+      await authApi.signUpEmail(
+        {
+          name: name.trim(),
+          email: email.trim(),
+          password,
+        },
+        { inviteToken: token },
+      );
     },
     onSuccess: async () => {
       setAuthFeedback(null);
@@ -576,8 +594,12 @@ export function InviteLandingPage() {
                 <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-300">
                   {showsAgentForm
                     ? "Review the invite details, then submit the agent information below to start the join request."
+                    : requiresHumanAccount && healthQuery.data?.passwordAuthDisabled
+                      ? "Use your instance’s sign-in method to continue this invitation."
                     : requiresHumanAccount
-                      ? "Create your Paperclip account first. If you already have one, switch to sign in and continue the invite with the same email."
+                      ? signUpDisabled
+                        ? "Sign in with your existing Paperclip account to continue this invitation."
+                        : "Create your Paperclip account first. If you already have one, switch to sign in and continue the invite with the same email."
                       : "Your account is ready. Review the invite details, then accept it to continue."}
                 </p>
               </div>
@@ -669,6 +691,8 @@ export function InviteLandingPage() {
                   {acceptMutation.isPending ? "Working..." : joinButtonLabel}
                 </Button>
               </div>
+            ) : requiresHumanAccount && healthQuery.data?.passwordAuthDisabled ? (
+              <p>Password sign-in is disabled. Ask your administrator how to sign in.</p>
             ) : requiresHumanAccount ? (
               <div className="space-y-5">
                 <div>
@@ -678,12 +702,14 @@ export function InviteLandingPage() {
                   <p className="mt-1 text-sm text-zinc-400">
                     {authMode === "sign_up"
                       ? `Start with a Paperclip account. After that, you'll come right back here to accept the invite for ${companyDisplayName}.`
-                      : "Use the Paperclip account that already matches this invite. If you do not have one yet, switch back to create account."}
+                      : signUpDisabled
+                        ? "New account registration is disabled. Sign in with an existing account."
+                        : "Use your existing Paperclip account, or switch to create account."}
                   </p>
                 </div>
 
                 <div className="flex gap-2">
-                  <button
+                  {!signUpDisabled && <button
                     type="button"
                     className={`${modeButtonBaseClassName} ${
                       authMode === "sign_up"
@@ -696,7 +722,7 @@ export function InviteLandingPage() {
                     }}
                   >
                     Create account
-                  </button>
+                    </button>}
                   <button
                     type="button"
                     className={`${modeButtonBaseClassName} ${
@@ -816,7 +842,9 @@ export function InviteLandingPage() {
                 <p className="text-xs leading-5 text-zinc-500">
                   {authMode === "sign_up"
                     ? "Already signed up before? Use the existing-account option instead so the invite lands on the right Paperclip user."
-                    : "No account yet? Switch back to create account so you can accept the invite with a new login."}
+                    : signUpDisabled
+                      ? "Ask your instance administrator if you need a new account."
+                      : "No account yet? Switch back to create account so you can accept the invite with a new login."}
                 </p>
               </div>
             ) : (

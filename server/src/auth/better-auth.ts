@@ -13,6 +13,7 @@ import {
 import type { Config } from "../config.js";
 import { isPasswordAuthDisabled } from "./password-auth-policy.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
+import { inviteSignUpAuthOptions } from "./invite-sign-up-gate.js";
 import {
   workspaceLoginHandoffPlugin,
   type WorkspaceHandoffExpectedIdentity,
@@ -263,12 +264,14 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
+  const inviteOptions = config.authSignUpMode === "invite" ? inviteSignUpAuthOptions(db) : undefined;
   const authConfig = {
     baseURL: baseUrl,
     secret,
     trustedOrigins,
     database: drizzleAdapter(db, {
       provider: "pg",
+      transaction: config.authSignUpMode === "invite",
       schema: {
         user: authUsers,
         session: authSessions,
@@ -281,7 +284,14 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
         issuer: { type: "string" as const, required: false, input: false, returned: false },
       },
     },
+    user: {
+      additionalFields: {
+        registrationInviteId: { type: "string" as const, required: false, input: false, returned: false },
+      },
+    },
+    hooks: inviteOptions?.hooks,
     databaseHooks: {
+      ...inviteOptions?.databaseHooks,
       account: {
         create: {
           before: async (account: { providerId: string; issuer?: unknown }) => ({
@@ -293,8 +303,9 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     emailAndPassword: {
       enabled: !isPasswordAuthDisabled(),
       requireEmailVerification: false,
-      disableSignUp: config.authDisableSignUp,
+      disableSignUp: config.authSignUpMode === "disabled",
     },
+
     rateLimit: buildBetterAuthRateLimitOptions({
       deploymentMode: config.deploymentMode,
       deploymentExposure: config.deploymentExposure,
