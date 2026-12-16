@@ -52,6 +52,7 @@ import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task
 import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
+import { detailTitleClassName } from "@/lib/detailTypography";
 import {
   lazy,
   memo,
@@ -8130,9 +8131,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               readCurrentValue={() => readCurrentIssueText(issue, "title")}
               as="h2"
               className={cn(
-                "min-w-0 text-balance",
-                proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
-                "leading-normal",
+                "min-w-0",
+                proposedTaskHeader
+                  ? detailTitleClassName("page")
+                  : "text-xl font-semibold text-balance leading-normal",
               )}
             />
             {!proposedTaskHeader ? (
