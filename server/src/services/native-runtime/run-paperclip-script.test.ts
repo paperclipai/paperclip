@@ -1054,6 +1054,29 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(earlyReturn.result).toBe("early-done");
       expect(detachedWriteSettled).toBe(true);
 
+      // 2b. Same early-return guarantee holds when async stop checks yield across the same stdout chunk as `return`.
+      let detachedWithStopCheckSettled = false;
+      const earlyReturnWithStopCheck = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            void paperclip.upsert_record({ recordKey: "detached-stop-check" });
+            return "early-done-stop-check";
+          `,
+          timeoutMs: 10_000,
+        },
+        checkNotStopped: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        },
+        dispatchToolCall: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          detachedWithStopCheckSettled = true;
+          return { ok: true };
+        },
+      });
+      expect(earlyReturnWithStopCheck.result).toBe("early-done-stop-check");
+      expect(detachedWithStopCheckSettled).toBe(true);
+
       // 3. Timeout kills the child, aborts queued calls, and waits for already-started dispatches to settle.
       let startedWrites = 0;
       let settledWrites = 0;
