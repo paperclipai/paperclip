@@ -573,6 +573,9 @@ describeEmbeddedPostgres("decision queue routes", () => {
       .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:board-user` }).expect(201);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
       .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:someone-else` }).expect(404);
+    await request(app(boardActor(companyId, "other-user")))
+      .post(`/api/companies/${companyId}/decision-queues/mentions/items`)
+      .send({ sourceKind: "mention", sourceId: `${visibleComment.id}:board-user` }).expect(404);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)
       .send({ sourceKind: "mention", sourceId: `${hiddenComment.id}:board-user` }).expect(404);
     await request(board).post(`/api/companies/${companyId}/decision-queues/mentions/items`)

@@ -331,6 +331,10 @@ export async function canReadDecisionSource(
 ) {
   const source = await sourceIssueId(db, companyId, sourceKind, sourceId);
   if (!source.exists) return false;
+  if (sourceKind === "mention") {
+    const parsed = parseMentionSourceId(sourceId);
+    if (!parsed || actor.type !== "board" || actor.userId !== parsed.userId) return false;
+  }
   const authz = authorizationService(db);
   if (source.issueId) {
     const resource = await loadIssueResource(db, companyId, source.issueId);
