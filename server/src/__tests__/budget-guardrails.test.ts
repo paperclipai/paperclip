@@ -547,6 +547,120 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
         }),
       ).rejects.toMatchObject({ status: 422 });
     });
+
+    it("bounds unconfirmedLeases while returning exact company-scoped counts when 500+ failed cleanup leases exist", async () => {
+      const companyId = randomUUID();
+      const otherCompanyId = randomUUID();
+      const envId = randomUUID();
+      const otherEnvId = randomUUID();
+
+      await db.insert(companies).values([
+        {
+          id: companyId,
+          name: "Heavy Lease Corp",
+          issuePrefix: "HLC",
+          status: "paused",
+          pauseReason: "emergency_stop",
+          stoppedAt: new Date("2026-12-01T00:00:00Z"),
+        },
+        {
+          id: otherCompanyId,
+          name: "Other Tenant Corp",
+          issuePrefix: "OTC",
+          status: "active",
+        },
+      ]);
+
+      await db.insert(environments).values([
+        {
+          id: envId,
+          name: "Daytona Pool",
+          driver: "daytona",
+          status: "ready",
+        },
+        {
+          id: otherEnvId,
+          name: "Other Daytona Pool",
+          driver: "daytona",
+          status: "ready",
+        },
+      ]);
+
+      const baseMs = Date.parse("2026-12-01T00:00:00Z");
+      const longFailureReason =
+        "Daytona delete failed: 504 Gateway Timeout\n" +
+        "at deleteSandbox (/app/server/src/services/environments.ts:412:15)\n" +
+        "detail=".repeat(20);
+
+      const failedLeases = Array.from({ length: 505 }, (_, index) => {
+        const ts = new Date(baseMs + index * 1_000);
+        return {
+          id: randomUUID(),
+          companyId,
+          environmentId: envId,
+          status: "released" as const,
+          provider: "daytona",
+          providerLeaseId: `daytona-failed-${String(index).padStart(4, "0")}`,
+          cleanupStatus: "failed" as const,
+          failureReason: `${longFailureReason}#${index}`,
+          createdAt: ts,
+          updatedAt: ts,
+        };
+      });
+
+      const newestActiveLeaseId = randomUUID();
+      const newestTs = new Date(baseMs + 600_000);
+      await db.insert(environmentLeases).values([
+        ...failedLeases,
+        {
+          id: newestActiveLeaseId,
+          companyId,
+          environmentId: envId,
+          status: "pending_cleanup",
+          provider: "daytona",
+          providerLeaseId: "daytona-active-newest",
+          cleanupStatus: "pending",
+          failureReason: "company_emergency_stop",
+          createdAt: newestTs,
+          updatedAt: newestTs,
+        },
+        // Another company's failed cleanup lease must never leak into companyId counts or rows.
+        {
+          id: randomUUID(),
+          companyId: otherCompanyId,
+          environmentId: otherEnvId,
+          status: "released",
+          provider: "daytona",
+          providerLeaseId: "daytona-other-tenant",
+          cleanupStatus: "failed",
+          failureReason: "other tenant failure",
+          createdAt: new Date(baseMs + 700_000),
+          updatedAt: new Date(baseMs + 700_000),
+        },
+      ]);
+
+      const status = await getCompanyStopStatus(db, companyId);
+      expect(status.unconfirmedLeaseCount).toBe(506);
+      expect(status.liveProviderSandboxes).toBe(506);
+      expect(status.verifiedStopped).toBe(false);
+      expect(status.unconfirmedLeases).toHaveLength(25);
+      expect(status.unconfirmedLeases[0].leaseId).toBe(newestActiveLeaseId);
+      expect(status.unconfirmedLeases[0].providerLeaseId).toBe("daytona-active-newest");
+      expect(status.unconfirmedLeases[1].providerLeaseId).toBe("daytona-failed-0504");
+      expect(status.unconfirmedLeases.some((lease) => lease.providerLeaseId === "daytona-other-tenant")).toBe(false);
+
+      const ownerApp = createTestApp(db, {
+        userId: "owner-1",
+        companyIds: [companyId],
+        membershipRole: "owner",
+      });
+      const res = await request(ownerApp).get(`/api/companies/${companyId}/stop-status`);
+      expect(res.status).toBe(200);
+      expect(res.body.unconfirmedLeaseCount).toBe(506);
+      expect(res.body.liveProviderSandboxes).toBe(506);
+      expect(res.body.unconfirmedLeases).toHaveLength(25);
+      expect(Buffer.byteLength(JSON.stringify(res.body), "utf8")).toBeLessThan(16_384);
+    });
   });
 
   describe("3. Company AI billing policy (subscription_only)", () => {
