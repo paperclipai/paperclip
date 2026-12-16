@@ -851,4 +851,123 @@ describeDatabase("effective tool assignments", () => {
     ).toBe(false);
   });
 
+  it("view=connections matches full/summary allowedConnectionIds and installedConnections across tool-level include/exclude rules and skips catalog hydration", async () => {
+    const f = await fixture();
+    const [secondConnection] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.application.id,
+      name: "Second Connection",
+      uid: "second_connection",
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+    }).returning();
+    const [excludedOnlyConnection] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.application.id,
+      name: "Excluded Connection",
+      uid: "excluded_connection",
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+    }).returning();
+    const [secondTool, excludedTool] = await db.insert(toolCatalogEntries).values([
+      {
+        companyId: f.company.id,
+        applicationId: f.application.id,
+        connectionId: secondConnection.id,
+        name: "second_read",
+        toolName: "second_read",
+        versionHash: "v_second",
+        riskLevel: "read",
+      },
+      {
+        companyId: f.company.id,
+        applicationId: f.application.id,
+        connectionId: excludedOnlyConnection.id,
+        name: "blocked_tool",
+        toolName: "blocked_tool",
+        versionHash: "v_blocked",
+        riskLevel: "write",
+      },
+    ]).returning();
+
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: "connections-parity",
+      name: "Connections Parity",
+      defaultAction: "deny",
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.company.id,
+      profileId: profile.id,
+      targetType: "agent",
+      targetId: f.agent.id,
+      priority: 1,
+    });
+    // Include f.connection (read + write), secondTool by catalog_entry, and excludedOnlyConnection by connection,
+    // then exclude excludedTool by tool_name so excludedOnlyConnection has 0 allowed tools left.
+    await db.insert(toolProfileEntries).values([
+      {
+        companyId: f.company.id,
+        profileId: profile.id,
+        selectorType: "connection",
+        effect: "include",
+        connectionId: f.connection.id,
+      },
+      {
+        companyId: f.company.id,
+        profileId: profile.id,
+        selectorType: "catalog_entry",
+        effect: "include",
+        catalogEntryId: secondTool.id,
+      },
+      {
+        companyId: f.company.id,
+        profileId: profile.id,
+        selectorType: "connection",
+        effect: "include",
+        connectionId: excludedOnlyConnection.id,
+      },
+      {
+        companyId: f.company.id,
+        profileId: profile.id,
+        selectorType: "tool_name",
+        effect: "exclude",
+        toolName: excludedTool.toolName,
+      },
+    ]);
+
+    const service = toolAccessService(db);
+    const [full, summary] = await Promise.all([
+      service.getEffectiveProfilesForAgent(f.company.id, f.agent.id),
+      service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" }),
+    ]);
+    const connectionsCapture = await captureClientQueries(db, () =>
+      service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "connections" }),
+    );
+
+    const expectedConnectionIds = [
+      ...new Set(full.allowedTools.map((tool) => tool.connectionId)),
+    ].sort((a, b) => a.localeCompare(b));
+    const summaryConnectionIds = [
+      ...new Set(summary.allowedTools.map((tool) => tool.connectionId)),
+    ].sort((a, b) => a.localeCompare(b));
+
+    expect(expectedConnectionIds).toEqual(
+      [f.connection.id, secondConnection.id].sort((a, b) => a.localeCompare(b)),
+    );
+    expect(connectionsCapture.result.allowedConnectionIds).toEqual(expectedConnectionIds);
+    expect(connectionsCapture.result.allowedConnectionIds).toEqual(summaryConnectionIds);
+    expect(connectionsCapture.result.allowedConnectionIds).not.toContain(excludedOnlyConnection.id);
+    expect(connectionsCapture.result.profileIds).toEqual(full.profiles.map((p) => p.id));
+    expect(connectionsCapture.result.installedConnections).toEqual(full.installedConnections);
+
+    // Must read tool_catalog_entries only ONCE (lightweight match columns, no second hydration query)
+    const catalogQueries = connectionsCapture.queries.filter((q) => q.query.includes('from "tool_catalog_entries"'));
+    expect(catalogQueries).toHaveLength(1);
+    expect(catalogQueries[0]!.query).not.toContain("input_schema");
+    expect(catalogQueries[0]!.query).not.toContain("order by");
+  });
+
 });

@@ -32,6 +32,7 @@ import type {
   ToolProfileBinding,
   ToolProfileBindingTargetType,
   ToolProfileDefaultAction,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileEffectiveSummaryView,
   ToolProfileEntry,
   ToolProfileEntryEffect,
@@ -584,6 +585,10 @@ export const toolsApi = {
   getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
     api.get<ToolProfileEffectiveSummaryView>(
       `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
+    ),
+  getEffectiveProfileConnectionsForAgent: (companyId: string, agentId: string) =>
+    api.get<ToolProfileEffectiveConnectionsView>(
+      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=connections`,
     ),
 
   // --- Runtime ---

@@ -3089,14 +3089,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const view = req.query.view === "summary" ? "summary" : "full";
+    const view = req.query.view === "connections" ? "connections" : req.query.view === "summary" ? "summary" : "full";
     const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
-    const connectionIds = [...new Set([...effective.allowedTools.map(tool => tool.connectionId), ...effective.installedConnections.map(connection => connection.id)])];
+    const profileIds = "profileIds" in effective ? effective.profileIds : effective.profiles.map(profile => profile.id);
+    const allowedConnectionIds = "allowedConnectionIds" in effective ? effective.allowedConnectionIds : effective.allowedTools.map(tool => tool.connectionId);
+    const connectionIds = [...new Set([...allowedConnectionIds, ...effective.installedConnections.map(connection => connection.id)])];
     const [profiles, connections] = await Promise.all([
-      effective.profiles.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", effective.profiles, profile => ({ profileId: profile.id })),
+      profileIds.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", profileIds, profileId => ({ profileId })),
       connectionIds.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", connectionIds, connectionId => ({ connectionId })),
     ]);
-    if (profiles.length !== effective.profiles.length || connections.length !== connectionIds.length) throw forbidden("Effective profile resources are unavailable to this delegated principal");
+    if (profiles.length !== profileIds.length || connections.length !== connectionIds.length) throw forbidden("Effective profile resources are unavailable to this delegated principal");
     res.json(effective);
   });
 

@@ -81,8 +81,8 @@ export function ConnectionInstructionsSettings({ connection, provider, template,
 
 export function AgentConnectionInstructions({ companyId, agentId }: { companyId: string; agentId: string }) {
   const query = useQuery({
-    queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId),
-    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
+    queryKey: [...queryKeys.tools.effectiveProfilesForAgent(companyId, agentId), "connections"],
+    queryFn: () => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });

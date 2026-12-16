@@ -402,12 +402,22 @@ export function AgentDetail() {
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
     queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: () => agentsApi.get(routeAgentRef, lookupCompanyId),
+    queryFn: async () => {
+      const data = await agentsApi.get(routeAgentRef, lookupCompanyId);
+      const companyKey = lookupCompanyId ?? data.companyId ?? null;
+      if (data.id && data.id !== routeAgentRef) {
+        queryClient.setQueryData([...queryKeys.agents.detail(data.id), companyKey], data);
+      }
+      if (data.urlKey && data.urlKey !== routeAgentRef) {
+        queryClient.setQueryData([...queryKeys.agents.detail(data.urlKey), companyKey], data);
+      }
+      return data;
+    },
     enabled: canFetchAgent,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent);
+  const lifecycle = useAgentLifecycleStatus(agent, { initialDataUpdatedAt: agentQuery.dataUpdatedAt });
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {

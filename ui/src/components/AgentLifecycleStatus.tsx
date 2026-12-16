@@ -35,11 +35,15 @@ export function agentLifecycleRefetchInterval(state?: AgentLifecycleState) {
 }
 
 /** Poll lifecycle fields without refreshing the record used by editable forms. */
-export function useAgentLifecycleStatus(agent?: Agent) {
+export function useAgentLifecycleStatus(agent?: Agent, options?: { initialDataUpdatedAt?: number }) {
+  const initialDataUpdatedAt = options?.initialDataUpdatedAt;
   return useQuery({
     queryKey: [...queryKeys.agents.detail(agent?.id ?? ""), "lifecycle", agent?.companyId],
     queryFn: () => agentsApi.get(agent!.id, agent!.companyId),
     enabled: Boolean(agent),
+    initialData: agent,
+    initialDataUpdatedAt: initialDataUpdatedAt && initialDataUpdatedAt > 0 ? initialDataUpdatedAt : undefined,
+    staleTime: agentLifecycleRefetchInterval(agent?.lifecycleState),
     select: current => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt, lifecycleState: current.lifecycleState,
       lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError }),
     refetchInterval: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),

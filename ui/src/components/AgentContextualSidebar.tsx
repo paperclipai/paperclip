@@ -65,7 +65,7 @@ function useAgentContextualNavigation({
   const { selectedCompanyId } = useCompany();
   const shouldResolveAgent = !agentId || !agentName;
   const { data: resolvedAgent } = useQuery({
-    queryKey: [...queryKeys.agents.detail(agentRef), selectedCompanyId ?? null, "contextual-sidebar"],
+    queryKey: [...queryKeys.agents.detail(agentRef), selectedCompanyId ?? null],
     queryFn: () => agentsApi.get(agentRef, selectedCompanyId ?? undefined),
     enabled: shouldResolveAgent && Boolean(agentRef && selectedCompanyId),
   });

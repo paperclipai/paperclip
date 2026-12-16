@@ -715,6 +715,7 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
     startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
     startsWithQueryKey(queryKey, ["agents", "detail"]) ||
+    startsWithQueryKey(queryKey, ["routines", "history", companyId]) ||
     startsWithQueryKey(queryKey, ["plugin-chat-embeds"])
   );
 }

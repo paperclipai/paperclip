@@ -57,7 +57,7 @@ import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecen
 export const ROUTINE_HISTORY_PAGE_SIZE = 20;
 
 export function routineHistoryQueryKey(companyId: string, routineId: string) {
-  return [...queryKeys.issues.list(companyId), "routine", routineId, "history"] as const;
+  return ["routines", "history", companyId, routineId] as const;
 }
 
 /** `/routines/:routineId` and its two sub-views; every older section address redirects here. */
@@ -138,6 +138,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     getNextPageParam: (last: Issue[], pages: Issue[][]) =>
       last.length > ROUTINE_HISTORY_PAGE_SIZE ? pages.length * ROUTINE_HISTORY_PAGE_SIZE : undefined,
     enabled: view === "routine",
+    staleTime: 30_000,
   });
   const historyView = useQueryView(historyQuery);
   const history = useMemo(
