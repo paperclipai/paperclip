@@ -410,7 +410,7 @@ All endpoints are under the company-skills router.
 
 **Company library**
 
-- `GET /companies/:companyId/skills` — list (supports `q`, `sort`, `categories`, `scope`)
+- `GET /companies/:companyId/skills` — list (supports `q`, `sort`, `categories`, `scope`, or `view=autocomplete` for lightweight `{ id, key, name, slug, description }` slash-command items; returns `Cache-Control: private, no-cache` and weak `ETag` / `304`)
 - `GET /companies/:companyId/skills/categories` — category counts
 - `GET /companies/:companyId/skills/:skillId` — detail
 - `GET /companies/:companyId/skills/:skillId/files` — file inventory + content

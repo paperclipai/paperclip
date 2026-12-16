@@ -1,0 +1,356 @@
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import {
+  companySkills,
+  companySkillSources,
+  projectAccessMembers,
+  projects,
+  projectSkillSources,
+  type Db,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/error-handler.js";
+import { companySkillRoutes } from "../routes/company-skills.js";
+import {
+  describeEmbeddedPostgres,
+  routeApp,
+  seedCompanyWithBoardAccess,
+  useEmbeddedPostgres,
+} from "./helpers/route-test-harness.js";
+
+function actorRouteApp(db: Db, actor: express.Request["actor"]) {
+  const app = express();
+  app.use((req, _res, next) => {
+    req.actor = actor;
+    next();
+  });
+  app.use("/api", companySkillRoutes(db));
+  app.use(errorHandler);
+  return app;
+}
+
+describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete", () => {
+  const ctx = useEmbeddedPostgres("company-skills-autocomplete-route-");
+
+  it("enforces authentication and company access on view=autocomplete", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Authz");
+
+    const unauthApp = actorRouteApp(ctx.db, { type: "none", source: "none" });
+    await request(unauthApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(401);
+
+    const otherCompanyBoardApp = routeApp(
+      ctx.db,
+      {
+        type: "board",
+        userId: "other-board-user",
+        source: "session",
+        isInstanceAdmin: false,
+        companyIds: [randomUUID()],
+        memberships: [],
+      },
+      (db) => companySkillRoutes(db),
+    );
+    await request(otherCompanyBoardApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(403);
+
+    const otherCompanyAgentApp = actorRouteApp(ctx.db, {
+      type: "agent",
+      agentId: randomUUID(),
+      companyId: randomUUID(),
+      source: "agent_key",
+    });
+    await request(otherCompanyAgentApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(403);
+  }, 60_000);
+
+  it("rejects unsupported view query values with 400", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Invalid View");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=unknown`)
+      .expect(400);
+
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete&view=full`)
+      .expect(400);
+  }, 60_000);
+
+  it("returns only lightweight { id, key, name, slug, description } fields sorted by name and key, supports ETag 304, and seeds unseeded companies", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Autocomplete Projection");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    // Brand-new unseeded company should seed bundled core skills and return lightweight items
+    const seededRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+
+    expect(Array.isArray(seededRes.body)).toBe(true);
+    expect(seededRes.body.length).toBeGreaterThan(0);
+    expect(seededRes.headers["cache-control"]).toBe("private, no-cache");
+    expect(seededRes.headers.etag).toMatch(/^W\/"/);
+
+    // Conditional revalidation returns 304 Not Modified
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .set("If-None-Match", seededRes.headers.etag!)
+      .expect(304);
+
+    // Insert custom skills with heavy fields and verify projection + deterministic sort order
+    const zetaId = randomUUID();
+    const alphaBId = randomUUID();
+    const alphaAId = randomUUID();
+    await ctx.db.insert(companySkills).values([
+      {
+        id: zetaId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/zeta-skill`,
+        slug: "zeta-skill",
+        name: "Zeta Skill",
+        description: "Last alphabetically",
+        markdown: "# Heavy markdown body\n".repeat(100),
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        categories: ["engineering"],
+        fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+        metadata: { sourceKind: "managed_local", extraPayload: "x".repeat(500) },
+      },
+      {
+        id: alphaBId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/aaa-b`,
+        slug: "aaa-b",
+        name: "AAA Shared Name",
+        description: null,
+        markdown: "# Heavy B",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: alphaAId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/aaa-a`,
+        slug: "aaa-a",
+        name: "AAA Shared Name",
+        description: "First by key tiebreaker",
+        markdown: "# Heavy A",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+    ]);
+
+    const res = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+
+    const items = res.body as Array<Record<string, unknown>>;
+    expect(items.length).toBeGreaterThanOrEqual(3);
+
+    // Every item must contain ONLY the 5 autocomplete fields
+    for (const item of items) {
+      expect(Object.keys(item).sort()).toEqual(["description", "id", "key", "name", "slug"]);
+      expect(item).not.toHaveProperty("markdown");
+      expect(item).not.toHaveProperty("fileInventory");
+      expect(item).not.toHaveProperty("metadata");
+      expect(item).not.toHaveProperty("attachedAgentCount");
+      expect(item).not.toHaveProperty("usedByAgents");
+      expect(item).not.toHaveProperty("categories");
+    }
+
+    // Verify deterministic (name ASC, key ASC) order
+    const idxAlphaA = items.findIndex((item) => item.id === alphaAId);
+    const idxAlphaB = items.findIndex((item) => item.id === alphaBId);
+    const idxZeta = items.findIndex((item) => item.id === zetaId);
+    expect(idxAlphaA).toBeGreaterThanOrEqual(0);
+    expect(idxAlphaB).toBe(idxAlphaA + 1);
+    expect(idxZeta).toBeGreaterThan(idxAlphaB);
+    expect(items[idxAlphaA]).toEqual({
+      id: alphaAId,
+      key: `company/${company.companyId}/aaa-a`,
+      name: "AAA Shared Name",
+      slug: "aaa-a",
+      description: "First by key tiebreaker",
+    });
+
+    // Default GET /skills (without view=autocomplete) still returns full skill objects
+    const fullRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills`)
+      .expect(200);
+    const fullZeta = (fullRes.body as Array<Record<string, unknown>>).find((item) => item.id === zetaId);
+    expect(fullZeta).toBeDefined();
+    expect(fullZeta).toHaveProperty("sourceType", "local_path");
+    expect(fullZeta).toHaveProperty("attachedAgentCount");
+  }, 60_000);
+
+  it("enforces project-scoped skill source visibility on view=autocomplete", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Visibility");
+
+    // Create a private project that a non-admin member user cannot read
+    const [privateProject] = await ctx.db
+      .insert(projects)
+      .values({
+        companyId: company.companyId,
+        name: "Secret Project",
+        status: "in_progress",
+        visibility: "private",
+      })
+      .returning();
+
+    const [restrictedSource] = await ctx.db
+      .insert(companySkillSources)
+      .values({
+        companyId: company.companyId,
+        repositoryUrl: "https://github.com/example/private-skills",
+        fullName: "example/private-skills",
+        trackingRef: "main",
+        accessScope: "projects",
+        enabled: true,
+        automaticUpdates: false,
+      })
+      .returning();
+
+    await ctx.db.insert(projectSkillSources).values({
+      companyId: company.companyId,
+      projectId: privateProject!.id,
+      sourceId: restrictedSource!.id,
+      repositoryUrl: restrictedSource!.repositoryUrl,
+      trackingRef: restrictedSource!.trackingRef,
+      active: true,
+      status: "ready",
+    });
+
+    const publicSkillId = randomUUID();
+    const secretSkillId = randomUUID();
+    await ctx.db.insert(companySkills).values([
+      {
+        id: publicSkillId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/public-skill`,
+        slug: "public-skill",
+        name: "Public Skill",
+        description: "Visible to all company members",
+        markdown: "# Public",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+        accessSourceId: null,
+      },
+      {
+        id: secretSkillId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/secret-project-skill`,
+        slug: "secret-project-skill",
+        name: "Secret Project Skill",
+        description: "Restricted to private project members",
+        markdown: "# Secret",
+        sourceType: "github",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        accessSourceId: restrictedSource!.id,
+      },
+    ]);
+
+    // Non-admin company board member without access to privateProject
+    const restrictedMemberActor = {
+      type: "board" as const,
+      userId: "member-without-project-access",
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [company.companyId],
+      memberships: [{ companyId: company.companyId, membershipRole: "member", status: "active" }],
+    };
+    const restrictedApp = routeApp(ctx.db, restrictedMemberActor, (db) => companySkillRoutes(db));
+
+    const autoRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const autoIds = (autoRes.body as Array<{ id: string }>).map((item) => item.id);
+    expect(autoIds).toContain(publicSkillId);
+    expect(autoIds).not.toContain(secretSkillId);
+
+    // Matches full list visibility boundary
+    const fullRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills`)
+      .expect(200);
+    const fullIds = (fullRes.body as Array<{ id: string }>).map((item) => item.id);
+    expect(fullIds).toContain(publicSkillId);
+    expect(fullIds).not.toContain(secretSkillId);
+
+    // Project member with access to privateProject sees both skills
+    await ctx.db.insert(projectAccessMembers).values({
+      companyId: company.companyId,
+      projectId: privateProject!.id,
+      subjectType: "user",
+      subjectId: company.actor.userId!,
+    });
+    const memberApp = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+    const memberRes = await request(memberApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const memberIds = (memberRes.body as Array<{ id: string }>).map((item) => item.id);
+    expect(memberIds).toContain(publicSkillId);
+    expect(memberIds).toContain(secretSkillId);
+
+    // Cleanup check: removing all skills from another actor's view doesn't leak
+    await ctx.db.delete(companySkills).where(eq(companySkills.id, publicSkillId));
+    const afterDeleteRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const afterDeleteIds = (afterDeleteRes.body as Array<{ id: string }>).map((item) => item.id);
+    expect(afterDeleteIds).not.toContain(secretSkillId);
+  }, 60_000);
+
+  it("repairs missing bundled skills for an existing company on view=autocomplete", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Bundled Repair");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    // Seed an existing company with a custom skill (non-empty company_skills table)
+    // and without bundled skills, simulating an upgrade that introduces a bundled skill
+    const customSkillId = randomUUID();
+    await ctx.db.insert(companySkills).values({
+      id: customSkillId,
+      companyId: company.companyId,
+      key: `company/${company.companyId}/existing-custom-skill`,
+      slug: "existing-custom-skill",
+      name: "Existing Custom Skill",
+      description: "Already present before upgrade",
+      markdown: "# Existing",
+      sourceType: "local_path",
+      trustLevel: "markdown_only",
+      compatibility: "compatible",
+      metadata: { sourceKind: "managed_local" },
+    });
+
+    const res = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+
+    const keys = (res.body as Array<{ key: string }>).map((item) => item.key);
+    expect(keys).toContain(`company/${company.companyId}/existing-custom-skill`);
+    expect(keys).toContain("paperclipai/paperclip/paperclip");
+    expect(keys).toContain("paperclipai/paperclip/first-task");
+
+    // Also repairs when a single bundled skill is missing from an already-seeded company
+    await ctx.db
+      .delete(companySkills)
+      .where(eq(companySkills.key, "paperclipai/paperclip/first-task"));
+
+    const repairedRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const repairedKeys = (repairedRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(repairedKeys).toContain("paperclipai/paperclip/first-task");
+  }, 60_000);
+});
