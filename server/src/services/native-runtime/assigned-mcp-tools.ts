@@ -39,8 +39,10 @@ import {
   assignedCatalogCacheStats,
   assignedRetainedCatalogCacheStats,
   collectedSessions,
+  countDigestCatalogEntriesForCompany,
   currentAssignedCatalogGeneration,
   evictDigestCatalogKey,
+  getAssignedCatalogLastInvalidation,
   invalidateAssignedMcpToolsCache,
   lookupDigestCatalogCandidate,
   recordDigestCatalogIndex,
@@ -148,7 +150,18 @@ export function withIgnoredHeartbeatRunTokenRevocationInvalidation<T>(fn: () => 
 }
 
 function shouldIgnoreAssignedMcpMutation(input: { method: "insert" | "update" | "delete"; table: unknown; payload?: unknown }): boolean {
-  if (input.method === "insert" && input.table === toolMcpGatewayTokens) return true;
+  if (input.method === "insert" && (input.table === toolMcpGatewayTokens || input.table === toolMcpGateways)) return true;
+  if (
+    input.method === "insert" &&
+    input.table === toolProfileBindings &&
+    isIgnoringAssignedMcpBackgroundRefreshInvalidation() &&
+    input.payload &&
+    typeof input.payload === "object" &&
+    !Array.isArray(input.payload) &&
+    (input.payload as Record<string, unknown>).targetType === "gateway"
+  ) {
+    return true;
+  }
   if (input.method === "delete" && input.table === toolMcpGatewayTokens && isIgnoringAssignedMcpBackgroundRefreshInvalidation()) {
     return true;
   }
@@ -185,7 +198,11 @@ export function registerAssignedMcpGateway(db: Db, gateway: ToolGatewayService):
     watchedTables: ASSIGNED_MCP_TOOL_MUTATION_TABLES,
     hookedDbs: hookedAssignedMcpDbs,
     shouldIgnoreMutation: shouldIgnoreAssignedMcpMutation,
-    onSettled: (hint) => invalidateAssignedMcpToolsCache(hint.companyId ? { companyId: hint.companyId } : undefined),
+    onSettled: (hint) =>
+      invalidateAssignedMcpToolsCache({
+        ...(hint.companyId ? { companyId: hint.companyId } : {}),
+        ...(hint.reason ? { reason: hint.reason } : {}),
+      }),
   });
 }
 
@@ -433,6 +450,10 @@ async function loadAssignedCatalog(input: {
     startGeneration,
   });
   let missReason = candidate.hit ? "catalog_evicted_after_validate" : candidate.missReason;
+  const digestEntriesAtLookup =
+    !candidate.hit && candidate.missReason === "no_digest_entry"
+      ? countDigestCatalogEntriesForCompany(input.companyId)
+      : undefined;
   if (candidate.hit) {
     const valid = await input.gateway.validateNamedGatewayToken({
       gatewayPublicId: input.gatewayPublicId,
@@ -540,11 +561,33 @@ async function loadAssignedCatalog(input: {
       generation: startGeneration,
     });
   }
-  return { ...resolved, generation: startGeneration, reviewPublicationTools, cacheMeta: { cacheHit: false as const, missReason } };
+  const lastInvalidation = getAssignedCatalogLastInvalidation(input.companyId);
+  return {
+    ...resolved,
+    generation: startGeneration,
+    reviewPublicationTools,
+    cacheMeta: {
+      cacheHit: false as const,
+      missReason,
+      ...(lastInvalidation
+        ? {
+            lastInvalidatedBy: `${lastInvalidation.source}:${lastInvalidation.reason}`,
+            lastInvalidatedAgoMs: Math.max(0, Date.now() - lastInvalidation.atMs),
+          }
+        : {}),
+      ...(digestEntriesAtLookup !== undefined ? { digestEntriesForCompany: digestEntriesAtLookup } : {}),
+    },
+  };
 }
 
 export interface AssignedMcpTools {
-  readonly cacheMeta?: { readonly cacheHit: boolean; readonly missReason?: string };
+  readonly cacheMeta?: {
+    readonly cacheHit: boolean;
+    readonly missReason?: string;
+    readonly lastInvalidatedBy?: string;
+    readonly lastInvalidatedAgoMs?: number;
+    readonly digestEntriesForCompany?: number;
+  };
   definitions(fits?: (definitions: ToolDefinition[]) => boolean): ToolDefinition[];
   has(name: string): boolean;
   execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown>;

@@ -12355,11 +12355,26 @@ async function executePaperclipNativeSessionAttempt(
         const result = await rawTimeController(phase, work);
         outcome = "ok";
         if (phase === "assigned_mcp" && result && typeof result === "object" && "cacheMeta" in result) {
-          const meta = (result as { cacheMeta?: { cacheHit: boolean; missReason?: string } }).cacheMeta;
+          const meta = (
+            result as {
+              cacheMeta?: {
+                cacheHit: boolean;
+                missReason?: string;
+                lastInvalidatedBy?: string;
+                lastInvalidatedAgoMs?: number;
+                digestEntriesForCompany?: number;
+              };
+            }
+          ).cacheMeta;
           if (meta) {
             attributes = {
               cacheHit: meta.cacheHit,
               ...(meta.missReason ? { missReason: meta.missReason } : {}),
+              ...(meta.lastInvalidatedBy ? { lastInvalidatedBy: meta.lastInvalidatedBy } : {}),
+              ...(meta.lastInvalidatedAgoMs !== undefined ? { lastInvalidatedAgoMs: meta.lastInvalidatedAgoMs } : {}),
+              ...(meta.digestEntriesForCompany !== undefined
+                ? { digestEntriesForCompany: meta.digestEntriesForCompany }
+                : {}),
             };
           }
         } else if (phase === "backend_setup" && lastFastPathOutcome) {
