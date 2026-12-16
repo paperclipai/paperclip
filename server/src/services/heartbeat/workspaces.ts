@@ -369,6 +369,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -394,6 +395,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
     selectedEnvironmentDriver,
+    adapterType: input.adapterType,
     issue: input.issue,
   });
 
@@ -407,6 +409,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -423,6 +426,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
     trustPreset: input.trustPreset,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
+    adapterType: input.adapterType,
     issue: input.issue,
     resolveSelectedEnvironmentDriver: input.resolveSelectedEnvironmentDriver,
   });
@@ -3470,7 +3474,13 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     agent: typeof agents.$inferSelect,
     context: Record<string, unknown>,
     previousSessionParams: Record<string, unknown> | null,
-    opts?: { useProjectWorkspace?: boolean | null; configuredCwd?: string | null; executionEnvironmentDriver?: string | null; storageProviderPluginId?: string | null },
+    opts?: {
+      useProjectWorkspace?: boolean | null;
+      configuredCwd?: string | null;
+      executionEnvironmentDriver?: string | null;
+      storageProviderPluginId?: string | null;
+      ignoreIssueWorkspaceSelection?: boolean;
+    },
   ): Promise<ResolvedAnchorWorkspaceForRun> {
     const issueId =
       readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
@@ -3501,11 +3511,14 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           .then((rows) => rows[0] ?? null)
       : null;
     const issueProjectId = issueProjectRef?.projectId ?? null;
-    const workspaceSelection = issueProjectRef?.workspaceSelection?.selection;
+    const workspaceSelection = opts?.ignoreIssueWorkspaceSelection
+      ? undefined
+      : issueProjectRef?.workspaceSelection?.selection;
     const configuredSourceId = workspaceSelection?.kind === "configured_source"
       ? workspaceSelection.projectWorkspaceId : null;
-    const preferredProjectWorkspaceId =
-      configuredSourceId ?? issueProjectRef?.projectWorkspaceId ?? contextProjectWorkspaceId ?? null;
+    const preferredProjectWorkspaceId = opts?.ignoreIssueWorkspaceSelection
+      ? null
+      : configuredSourceId ?? issueProjectRef?.projectWorkspaceId ?? contextProjectWorkspaceId ?? null;
     const [selectedSource] = preferredProjectWorkspaceId ? await db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
       .where(and(eq(projectWorkspaces.id, preferredProjectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))) : [];
     const resolvedProjectId = selectedSource?.projectId ?? issueProjectId ?? contextProjectId;
@@ -3748,6 +3761,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       executionEnvironmentDriver?: string | null;
       storageProviderPluginId?: string | null;
       anchorWorkspace?: ResolvedAnchorWorkspaceForRun;
+      skipAdditionalWorkspaces?: boolean;
+      ignoreIssueWorkspaceSelection?: boolean;
     },
   ): Promise<ResolvedWorkspaceForRun> {
     const anchor = opts?.anchorWorkspace ?? await resolveAnchorWorkspaceForRun(
@@ -3757,7 +3772,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       opts,
     );
     await retainCurrentWorkspaceSource(anchor.cwd);
-    if (!isMultiProjectWorkspaceSyncEnabled()) {
+    if (opts?.skipAdditionalWorkspaces || !isMultiProjectWorkspaceSyncEnabled()) {
       return {
         ...anchor,
         additionalWorkspaces: [],

@@ -108,4 +108,26 @@ describe("permission form work with a large catalog", () => {
     expect(container.querySelector('[data-action-id="action-499"]')).toBeTruthy();
     expect(container.querySelectorAll("[data-action-id]").length).toBeLessThanOrEqual(101);
   });
+
+  it("shows active extra approval indicators on Allowed rows without duplicating Ask first rows", async () => {
+    const { props, render } = await setup();
+    const extraApprovalById = new Map([
+      ["action-0", { label: "Ask first: Storie", detail: "Storie has an active Ask first grant below." }],
+      ["action-250", { label: "Ask first by policy", detail: 'Policy "Approve writes" requires approval.' }],
+    ]);
+    await act(() => root.render(
+      <MemoryRouter>
+        <PermissionsPanel
+          {...props}
+          askFirstIds={new Set(["action-250"])}
+          extraApprovalById={extraApprovalById}
+        />
+      </MemoryRouter>,
+    ));
+    const allowedRow = container.querySelector('[data-action-id="action-0"]')!;
+    expect(allowedRow.querySelector('[data-testid="action-extra-approval"]')?.textContent).toContain("Ask first: Storie");
+    const askRow = container.querySelector('[data-action-id="action-250"]')!;
+    expect(askRow.querySelector('[data-testid="action-extra-approval"]')).toBeNull();
+    void render;
+  });
 });

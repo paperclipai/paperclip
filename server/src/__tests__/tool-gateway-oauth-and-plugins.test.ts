@@ -762,4 +762,155 @@ describeToolGatewayEmbeddedPostgres("tool gateway service: oauth and plugins", (
     expect(serialized).not.toContain("sk-secret-value");
     expect(serialized).toContain("***REDACTED***");
   });
+
+  function createAllowFixtureDispatcher(): PluginToolDispatcher {
+    return {
+      initialize: async () => {},
+      teardown: () => {},
+      listToolsForAgent: () => [
+        {
+          name: "fixture:read_status",
+          displayName: "Read status",
+          description: "Returns status.",
+          parametersSchema: { type: "object" },
+          pluginId: "fixture-plugin",
+        },
+      ],
+      getTool: () => null,
+      executeTool: async () => ({
+        pluginId: "fixture-plugin",
+        toolName: "read_status",
+        result: { data: { ok: true } },
+      }),
+      registerPluginTools: () => {},
+      unregisterPluginTools: () => {},
+      toolCount: () => 1,
+      getRegistry: () => {
+        throw new Error("not implemented");
+      },
+    };
+  }
+
+  it("executes plugin tools for a project-less issue when projectId is empty", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    await grantLegacyPluginTools(db, company.id, "fixture");
+    const gateway = createTestToolGatewayService(db, {
+      pluginToolDispatcher: createAllowFixtureDispatcher(),
+    });
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Allow read fixture",
+      policyType: "allow",
+      selectors: { toolName: "fixture:read_status" },
+    });
+
+    const result = await gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
+      tool: "fixture:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: "" },
+    });
+
+    expect(result).toMatchObject({ pluginId: "fixture-plugin", toolName: "read_status" });
+    const invocations = await db.select().from(toolInvocations);
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]).toMatchObject({ status: "succeeded", policyDecision: "allow" });
+    const audits = await db
+      .select()
+      .from(toolAccessAuditEvents)
+      .where(eq(toolAccessAuditEvents.action, "tool_access.policy_decision"));
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ outcome: "success", reasonCode: "allow_policy" });
+  });
+
+  it("rejects plugin tool execution on a project-less issue when a projectId is supplied", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    const [project] = await db.insert(projects).values({ companyId: company.id, name: "Unrelated project" }).returning();
+    await grantLegacyPluginTools(db, company.id, "fixture");
+    const gateway = createTestToolGatewayService(db, {
+      pluginToolDispatcher: createAllowFixtureDispatcher(),
+    });
+
+    await expect(gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
+      tool: "fixture:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: project!.id },
+    })).rejects.toMatchObject({
+      status: 403,
+      reasonCode: "run_context_mismatch",
+    } satisfies Partial<ToolGatewayHttpError>);
+
+    expect(await db.select().from(toolInvocations)).toEqual([]);
+    expect(await db.select().from(toolAccessAuditEvents)).toEqual([]);
+  });
+
+  it("executes plugin tools for a project-associated issue with matching projectId and rejects mismatched projectId", async () => {
+    const { company, agent, issue, run } = await createRunFixture(db);
+    const [projectA, projectB] = await db.insert(projects).values([
+      { companyId: company.id, name: "Project A" },
+      { companyId: company.id, name: "Project B" },
+    ]).returning();
+    await db.update(issues).set({ projectId: projectA!.id }).where(eq(issues.id, issue.id));
+    await grantLegacyPluginTools(db, company.id, "fixture");
+    const gateway = createTestToolGatewayService(db, {
+      pluginToolDispatcher: createAllowFixtureDispatcher(),
+    });
+    await db.insert(toolPolicies).values({
+      companyId: company.id,
+      name: "Allow read fixture",
+      policyType: "allow",
+      selectors: { toolName: "fixture:read_status" },
+    });
+
+    const okResult = await gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
+      tool: "fixture:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: projectA!.id },
+    });
+    expect(okResult).toMatchObject({ pluginId: "fixture-plugin", toolName: "read_status" });
+
+    await expect(gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
+      tool: "fixture:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: projectB!.id },
+    })).rejects.toMatchObject({
+      status: 403,
+      reasonCode: "run_context_mismatch",
+    } satisfies Partial<ToolGatewayHttpError>);
+
+    expect(await db.select().from(toolInvocations)).toHaveLength(1);
+  });
+
+  it("records a denied invocation and audit/activity events for valid-context policy denials", async () => {
+    const { company, agent, run } = await createRunFixture(db);
+    await grantLegacyPluginTools(db, company.id, "fixture");
+    const gateway = createTestToolGatewayService(db, {
+      pluginToolDispatcher: createAllowFixtureDispatcher(),
+    });
+
+    await expect(gateway.executePluginTool({
+      actor: { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
+      tool: "fixture:read_status",
+      parameters: {},
+      runContext: { companyId: company.id, agentId: agent.id, runId: run.id, projectId: "" },
+    })).rejects.toMatchObject({
+      status: 403,
+      reasonCode: "deny_default",
+    } satisfies Partial<ToolGatewayHttpError>);
+
+    const invocations = await db.select().from(toolInvocations);
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]).toMatchObject({ status: "denied", errorCode: "deny_default" });
+    const audits = await db
+      .select()
+      .from(toolAccessAuditEvents)
+      .where(eq(toolAccessAuditEvents.action, "tool_access.policy_decision"));
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ outcome: "denied", reasonCode: "deny_default" });
+    const activities = await db.select().from(activityLog).where(eq(activityLog.action, "tool_gateway.call_denied"));
+    expect(activities).toHaveLength(1);
+  });
 });

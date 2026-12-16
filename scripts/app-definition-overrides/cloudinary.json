@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "slug": "cloudinary",
+  "name": "Cloudinary",
+  "description": "Connect Cloudinary's provider-hosted MCP server.",
+  "categories": [
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/cloudinary.svg",
+    "darkLogoUrl": "/brands/apps/cloudinary-dark.svg"
+  },
+  "urlPatterns": [
+    "https://asset-management.mcp.cloudinary.com/*"
+  ],
+  "docsUrl": "https://cloudinary.com/documentation/cloudinary_llm_mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://asset-management.mcp.cloudinary.com/mcp",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access",
+          "asset_management",
+          "upload",
+          "media_generation"
+        ]
+      },
+      "guidanceMd": "Connect Cloudinary in the browser. A Cloudinary account; authorization is limited by the signed-in user's roles.",
+      "riskTier": "S3",
+      "label": "Sign in with Cloudinary",
+      "consoleLinks": {
+        "docs": "https://cloudinary.com/documentation/cloudinary_llm_mcp"
+      },
+      "warnings": [
+        "A Cloudinary account; authorization is limited by the signed-in user's roles."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://cloudinary.com/documentation/cloudinary_llm_mcp",
+    "read": [
+      "download-asset-backup",
+      "get-asset-details",
+      "get-collection",
+      "get-collection-public-page",
+      "get-generation-task",
+      "get-tx-reference",
+      "get-usage-details",
+      "get-video-generation-job",
+      "list-collection-assets",
+      "list-collection-public-pages",
+      "list-collections",
+      "list-files",
+      "list-images",
+      "list-tags",
+      "list-videos",
+      "search-assets",
+      "search-folders",
+      "sign-upload",
+      "visual-search-assets"
+    ],
+    "write": [
+      "add-collection-assets",
+      "asset-rename",
+      "asset-update",
+      "create-asset-relations",
+      "create-collection",
+      "create-folder",
+      "generate-archive",
+      "generate-image",
+      "generate-image-from-images",
+      "generate-video-from-image",
+      "move-folder",
+      "publish-collection",
+      "transform-asset",
+      "update-collection",
+      "update-collection-public-page",
+      "upload-asset"
+    ],
+    "destructive": [
+      "delete-asset",
+      "delete-asset-relations",
+      "delete-collection",
+      "delete-derived-assets",
+      "delete-folder",
+      "manage-asset-context",
+      "manage-asset-metadata",
+      "manage-asset-tags",
+      "remove-collection-assets",
+      "unpublish-collection-public-page"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "cloudinary-default-v1",
+    "version": 1,
+    "label": "Cloudinary agent workflow guidance",
+    "text": "When working with Cloudinary MCP, start with `get-usage-details`, `list-images`, `list-videos`, `list-files`, `search-assets`, or `search-folders` to inspect existing media assets and folder layout before uploading or modifying content. Use `get-asset-details` before updating metadata, tags, or renaming an asset. Before retrying an uncertain upload or creation (`upload-asset`, `create-folder`, `create-collection`), search or list first to avoid duplicates, and avoid destructive deletions (`delete-asset`, `delete-derived-assets`, `delete-folder`, `delete-collection`) unless explicitly requested."
+  }
+}

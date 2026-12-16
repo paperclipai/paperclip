@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { authorizationCheckScopeActive } from "./authorization-read-scope.js";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
@@ -60,9 +61,15 @@ export async function assertAgentConnectionInstallAccess(db: Db, actor: Authoriz
 export async function assertAgentToolAssignmentInteractions(db: Db, actorAgentId: string | null | undefined,
   companyId: string, agentIds: readonly string[], lock = typeof (db as unknown as { nestedIndex?: number }).nestedIndex === "number") {
   const targets = [...new Set(agentIds)].sort();
+  // The row lock keeps a peer's interaction policy fixed until commit. An agent
+  // configuring only itself has no peer policy to check, so locking its own row
+  // only adds an agent-row -> runtime-advisory lock order that deadlocks with
+  // writers taking them the other way round.
+  const actor = currentPluginInteractionOrigin()?.agentId ?? actorAgentId;
+  const lockPeers = lock && targets.some(targetAgentId => targetAgentId !== actor);
   for (const [index, targetAgentId] of targets.entries()) {
     await assertAgentInteraction(db, { companyId, actorAgentId, operation: "configure", targetAgentId,
-      lock: index === 0 && lock ? "update" : false, lockAgentIds: index === 0 ? targets : undefined });
+      lock: index === 0 && lockPeers ? "update" : false, lockAgentIds: index === 0 ? targets : undefined });
   }
 }
 

@@ -2,12 +2,25 @@ import { and, asc, eq, gt, inArray, isNotNull, not, or, sql } from "drizzle-orm"
 import { environmentLeases, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import type { NativeRecoveryNoticeScope } from "../native-recovery-notice-notifications.js";
-import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
+import { restoreOwnedNativeFailureBlock } from "../recovery-hold-blocked-status.js";
+import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-receipt.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
-import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-receipt.js";
+import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 
 const workspaceExportFailureCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
+
+function recoveredWorkspaceFinalizationNotice(runId: string | typeof nativeRunFinalizations.runId) {
+  return and(
+    eq(issueRecoveryActions.cause, "workspace_finalization_failed"),
+    sql`exists (select 1 from ${workspaceOperations} op
+      where op.company_id = ${issueRecoveryActions.companyId}
+        and op.issue_id = ${issueRecoveryActions.sourceIssueId}
+        and op.heartbeat_run_id::text = ${runId}::text
+        and op.phase = 'workspace_finalize'
+        and op.status = 'succeeded')`,
+  );
+}
 
 function recoveredExportNotice(runId: string | typeof nativeRunFinalizations.runId) {
   return and(
@@ -65,6 +78,7 @@ function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
     or(and(not(inArray(issueRecoveryActions.cause, workspaceExportFailureCauses)),
       sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`),
       eq(issueRecoveryActions.cause, "native_workspace_finalization_owner_unverified"),
+      recoveredWorkspaceFinalizationNotice(runId),
       recoveredExportNotice(runId), completedExportRetryNotice(runId)),
   );
 }
@@ -108,16 +122,41 @@ export async function resolveCommittedNativeRecoveryNotices(db: Db,
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, scope.companyId),
         eq(nativeRunFinalizations.issueId, scope.issueId), eq(nativeRunFinalizations.runId, scope.runId))).for("update");
     if (!coordinator || coordinator.phase !== "committed" || !coordinator.resultId) return;
-    const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
+    const [issue] = await tx.select({
+      id: issues.id,
+      status: issues.status,
+      statusVersion: issues.statusVersion,
+      lastStatusDecisionId: issues.lastStatusDecisionId,
+      blockedTransitionAt: issues.blockedTransitionAt,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+      executionRunId: issues.executionRunId,
+      checkoutRunId: issues.checkoutRunId,
+      unblockDescriptor: issues.unblockDescriptor,
+    }).from(issues).where(and(
       eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
     if (!issue) return;
-    const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    const [run] = await tx.select({
+      id: heartbeatRuns.id,
+      agentId: heartbeatRuns.agentId,
+      finishedAt: heartbeatRuns.finishedAt,
+      resultJson: heartbeatRuns.resultJson,
+    }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId),
       eq(heartbeatRuns.nativeIssueId, scope.issueId), eq(heartbeatRuns.runtimeMode, "native"),
       nativeRunnerOwnershipNotHeldCondition())).for("update");
     if (!run) return;
-    const actions = await tx.select({ id: issueRecoveryActions.id,
-      exportSettled: sql<boolean>`coalesce(${or(recoveredExportNotice(scope.runId), completedExportRetryNotice(scope.runId))}, false)` }).from(issueRecoveryActions).where(and(
+    const actions = await tx.select({
+      id: issueRecoveryActions.id,
+      cause: issueRecoveryActions.cause,
+      evidence: issueRecoveryActions.evidence,
+      createdAt: issueRecoveryActions.createdAt,
+      exportSettled: sql<boolean>`coalesce(${or(
+        recoveredWorkspaceFinalizationNotice(scope.runId),
+        recoveredExportNotice(scope.runId),
+        completedExportRetryNotice(scope.runId),
+      )}, false)`,
+    }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, scope.companyId), eq(issueRecoveryActions.sourceIssueId, scope.issueId),
       matchingNotice(scope.runId))).for("update");
     if ((onlyWhenSettled || actions.some(action => action.exportSettled)) && !(await pendingNativeRecoveryNotices(tx, scope)).length) return;
@@ -125,6 +164,13 @@ export async function resolveCommittedNativeRecoveryNotices(db: Db,
       companyId: scope.companyId, sourceIssueId: scope.issueId, actionId: action.id,
       status: "resolved", outcome: "restored",
       resolutionNote: "The accepted native result and workspace finalization committed successfully; this run needs no further finalization retry.",
+    });
+    await restoreOwnedNativeFailureBlock(tx, {
+      scope,
+      actions,
+      issue,
+      run,
+      resultId: coordinator.resultId,
     });
   });
 }

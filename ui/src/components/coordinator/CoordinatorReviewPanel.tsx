@@ -1,14 +1,15 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, Loader2 } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { approvalsApi } from "@/api/approvals";
 import { issuesApi } from "@/api/issues";
 import { buildDocumentAnnotationHash, parseDocumentAnnotationHash, type DocumentAnnotationHashTarget } from "@/lib/document-annotation-hash";
+import { interactionReadinessRefetchInterval, isInteractionPreparingApproval, isIssueThreadInteraction } from "@/lib/issue-thread-interactions";
 import { AttentionForOtherGate } from "@/components/AttentionCloseMenu";
 import { queryKeys } from "@/lib/queryKeys";
 import { attentionDetailImages, attentionImageUrl, isInlineResolvable } from "@/lib/attention";
-import { AttentionInteractionResolver } from "@/components/AttentionInteractionResolver";
+import { AttentionInteractionResolver, pickFreshestInteraction } from "@/components/AttentionInteractionResolver";
 import { ApprovalPayloadRenderer } from "@/components/ApprovalPayload";
 import { ApprovalResolver } from "@/components/AttentionQueueRow";
 import { Button } from "@/components/ui/button";
@@ -103,19 +104,34 @@ export interface CoordinatorReviewPanelProps {
 export function CoordinatorReviewPanel(props: CoordinatorReviewPanelProps) {
   const { artifact, item } = props;
   const requestIssueId = artifact.kind === "document" ? artifact.requestIssueId : undefined;
+  const hydratedInteraction = item.interaction && item.interaction.id === item.subject.id && isIssueThreadInteraction(item.interaction)
+    ? item.interaction
+    : null;
+  const hydratedReceivedAt = useMemo(
+    () => (hydratedInteraction ? Date.now() : 0),
+    [hydratedInteraction],
+  );
   const request = useQuery({
     queryKey: queryKeys.issues.interactions(requestIssueId ?? ""),
     queryFn: () => issuesApi.listInteractions(requestIssueId!),
-    enabled: Boolean(requestIssueId),
+    enabled: Boolean(requestIssueId) && (!hydratedInteraction || isInteractionPreparingApproval(hydratedInteraction)),
+    refetchInterval: (query) =>
+      interactionReadinessRefetchInterval(
+        query.state.data ?? (hydratedInteraction ? [hydratedInteraction] : undefined),
+      ),
   });
   const requestView = useQueryView(request);
   if (!requestIssueId) return <CoordinatorReviewPanelContent {...props} />;
-  if (requestView.kind === "loading" || requestView.kind === "reconnecting") {
+  const interaction = pickFreshestInteraction(
+    request.data?.find(entry => entry.id === item.subject.id),
+    hydratedInteraction,
+    { cachedUpdatedAt: request.dataUpdatedAt, hydratedReceivedAt },
+  );
+  if (!interaction && (requestView.kind === "loading" || requestView.kind === "reconnecting")) {
     return <p role="status" className="text-sm text-muted-foreground">Loading the requested document…</p>;
   }
-  const interaction = request.data?.find(entry => entry.id === item.subject.id);
   const target = interaction?.kind === "request_confirmation" ? interaction.payload.target : null;
-  if (requestView.kind === "error" || !target || target.type !== "issue_document") {
+  if ((!interaction && requestView.kind === "error") || !target || target.type !== "issue_document") {
     return <div role="alert" className="space-y-2 text-sm"><p>The requested document could not be loaded.</p><Button variant="outline" onClick={() => void request.refetch()}>Retry</Button></div>;
   }
   const resolved: NeedsYouArtifact = { kind: "document", key: target.key, issueId: target.issueId ?? requestIssueId, requestIssueId,
@@ -159,7 +175,7 @@ function CoordinatorReviewPanelContent({ companyId, item, artifact, agentMap, cu
     {/* Only the buttons the card itself offers (UX1). */}
     {sharedInteractionActions || (item.sourceKind === "approval" && isInlineResolvable(item)) ? <div className="coordinator-review-actions sticky bottom-0 -mx-4 border-t border-border bg-card px-4 py-3">
       <AttentionForOtherGate key={`${item.id}:${item.audience?.userId}`} item={item} currentUserId={currentUserId} userLabelMap={userLabelMap}>
-      {sharedInteractionActions ? <AttentionInteractionResolver presentation="coordinator-decision" companyId={companyId} issueId={interactionIssueId!} interactionId={item.subject.id} shareReviseDraft
+      {sharedInteractionActions ? <AttentionInteractionResolver presentation="coordinator-decision" companyId={companyId} issueId={interactionIssueId!} interactionId={item.subject.id} initialInteraction={item.interaction} shareReviseDraft
         agentMap={agentMap} currentUserId={currentUserId} userLabelMap={userLabelMap}
         onResolved={resolved => { if (resolved && resolved.status !== "pending") onResolved(); }} />
         : <ApprovalResolver item={item} companyId={companyId} toggle={null} presentation="panel" shareDraft onResolved={onResolved} />}

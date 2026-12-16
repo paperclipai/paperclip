@@ -24,13 +24,13 @@ test("Runner dependency caching selects the package's pinned compiler before com
   assert.match(runner, /shared-key: release-runner-v2/);
 });
 
-test("the shared cache excludes workspace artifacts and only restores or saves the exact master-push source", () => {
+test("the shared cache restores dependencies for candidates and saves only the exact master-push source", () => {
   assert.match(runner, /cache-workspace-crates: false/);
   assert.match(runner, /cache-bin: false/);
   const saveIf = runner.match(/^\s*save-if: (.+)$/m)?.[1];
   assert.equal(saveIf, "${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}");
-  const cacheStep = runner.split("      - name: Cache Runner Rust dependencies")[1].split("      - name: Install dependencies")[0];
-  assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], saveIf.replace("matrix.lane == 'rust' && ", ""));
+  const cacheStep = runner.split("      - name: Cache Runner Rust dependencies")[1].split("\n      - name:")[0];
+  assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], undefined);
   assert.doesNotMatch(runner, /cache-on-failure: true|cache-all-crates: true/);
 });
 
@@ -50,12 +50,14 @@ test("parallel lanes cover check:all exactly once and never bypass verification"
   assert.deepEqual(checks, scripts["check:all-without-vitest"].split(" && ").map((command) => command.replace(/^pnpm run /, "")));
   assert.deepEqual(matrixEntries.map((row) => row.lane), [
     "protocol-static", "protocol (1/4)", "protocol (2/4)", "protocol (3/4)", "protocol (4/4)",
-    "rust", "api-authority", "server-integration (1/3)", "server-integration (2/3)", "server-integration (3/3)",
+    "rust", "api-authority",
+    "server-integration (1/5)", "server-integration (2/5)", "server-integration (3/5)",
+    "server-integration (4/5)", "server-integration (5/5)",
   ]);
   assert.deepEqual(matrixEntries.filter((row) => row.vitest_lane).map((row) => row.vitest_lane), ["1/4", "2/4", "3/4", "4/4"]);
   assert.deepEqual(
     matrixEntries.filter((row) => row.lane.startsWith("server-integration")).map((row) => [row.server_integration_shard_index, row.server_integration_shard_count]),
-    [["0", "3"], ["1", "3"], ["2", "3"]],
+    [["0", "5"], ["1", "5"], ["2", "5"], ["3", "5"], ["4", "5"]],
   );
   assert.match(runner, /fail-fast: false/);
   assert.doesNotMatch(runner, /max-parallel: 1|^    needs:|continue-on-error:/m);
@@ -87,14 +89,14 @@ test("parallel lanes cover check:all exactly once and never bypass verification"
 });
 
 test("only the trusted Rust lane writes, and warms both build profiles before saving", () => {
-  const cache = runner.split("      - name: Cache Runner Rust dependencies")[1].split("      - name: Install dependencies")[0];
+  const cache = runner.split("      - name: Cache Runner Rust dependencies")[1].split("\n      - name:")[0];
   const warm = runner.split("      - name: Warm debug dependencies for the shared Runner cache")[1];
   const expr = (body, field) => body.match(new RegExp(`^ +${field}: \\$\\{\\{ (.+) \\}\\}$`, "m"))[1];
   assert.equal(expr(cache, "save-if"), expr(warm, "if"));
   assert.match(warm, /run: pnpm --filter @paperclipai\/paperclip-runner build:rust/);
   const sha = "a".repeat(40);
   const base = { repository: "paperclipai/paperclip", event_name: "push", ref: "refs/heads/master", sha };
-  for (const lane of ["protocol-static", "protocol (1/4)", "protocol (2/4)", "protocol (3/4)", "protocol (4/4)", "rust", "api-authority", "server-integration (1/3)", "server-integration (2/3)", "server-integration (3/3)"]) {
+  for (const lane of ["protocol-static", "protocol (1/4)", "protocol (2/4)", "protocol (3/4)", "protocol (4/4)", "rust", "api-authority", "server-integration (1/5)", "server-integration (2/5)", "server-integration (3/5)", "server-integration (4/5)", "server-integration (5/5)"]) {
     for (const [overrides, ref, trusted] of [
       [{}, sha, true],
       [{ event_name: "pull_request", ref: "refs/pull/1/merge" }, sha, false],
@@ -105,7 +107,7 @@ test("only the trusted Rust lane writes, and warms both build profiles before sa
       [{}, "b".repeat(40), false],
     ]) {
       const context = { matrix: { lane }, github: { ...base, ...overrides }, inputs: { ref } };
-      assert.equal(runInNewContext(expr(cache, "if"), context), trusted);
+      assert.doesNotMatch(cache, /^ +if:/m);
       assert.equal(runInNewContext(expr(cache, "save-if"), context), trusted && lane === "rust");
     }
   }

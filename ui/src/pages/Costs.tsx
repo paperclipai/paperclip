@@ -10,15 +10,16 @@ import { CostDataQualityNotice } from "../components/CostDataQualityNotice";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type {
-  BudgetPolicySummary,
-  CostByAgentModel,
-  CostByBiller,
-  CostByProviderModel,
-  CostWindowSpendRow,
-  FinanceEvent,
-  QuotaWindow,
-  ProviderQuotaResult,
+import {
+  hidesCompanySection,
+  type BudgetPolicySummary,
+  type CostByAgentModel,
+  type CostByBiller,
+  type CostByProviderModel,
+  type CostWindowSpendRow,
+  type FinanceEvent,
+  type QuotaWindow,
+  type ProviderQuotaResult,
 } from "@paperclipai/shared";
 import { ArrowDownLeft, ArrowUpRight, ChevronDown, ChevronRight, Coins, DollarSign, ReceiptText } from "lucide-react";
 import { budgetsApi } from "../api/budgets";
@@ -38,7 +39,9 @@ import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
+import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -47,7 +50,34 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 const NO_COMPANY = "__none__";
+const SUBSCRIPTION_REFRESH_COOLDOWN_MS = 5 * 60_000;
+const SUBSCRIPTION_STALE_WINDOW_MS = 6 * 60 * 60 * 1000;
+const SUBSCRIPTION_RECHECK_DELAY_MS = 1_500;
+const subscriptionRefreshCooldownByCompany = new Map<string, number>();
+
+export function resetSubscriptionRefreshCooldownForTests(): void {
+  subscriptionRefreshCooldownByCompany.clear();
+}
+
 export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
+
+export function resolveCostsMainTab(input: {
+  tab: string | null;
+  initialTab: CostsMainTab;
+  lockTab: boolean;
+  hideFastResponsesTab: boolean;
+}): CostsMainTab {
+  const allowedTabs: CostsMainTab[] = input.hideFastResponsesTab
+    ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
+    : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
+  const fallbackTab: CostsMainTab =
+    input.hideFastResponsesTab && input.initialTab === "fast-responses"
+      ? "overview"
+      : input.initialTab;
+  return !input.lockTab && input.tab && allowedTabs.includes(input.tab as CostsMainTab)
+    ? (input.tab as CostsMainTab)
+    : fallbackTab;
+}
 
 export interface CostsProps {
   /** Render inside Audit without a second page-level title or breadcrumb. */
@@ -176,9 +206,14 @@ export function Costs({
   lockTab = false,
   hideBudgetsTab = false,
 }: CostsProps = {}) {
-  const { selectedCompanyId } = useCompany();
+  const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const cloudInstance = useCloudInstance();
+  const { hidden: hiddenSettings } = useHiddenSettings();
+  const hideFastResponsesTab =
+    cloudInstance?.managed === true ||
+    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
 
   const [searchParams, setSearchParams] = useSearchParams();
   const scopedAgentId = searchParams.get("agentId");
@@ -188,9 +223,24 @@ export function Costs({
     enabled: Boolean(selectedCompanyId && scopedAgentId),
   });
   const museUsageUnavailable = scopedAgent?.adapterType === "paperclip_runner" && scopedAgent.adapterConfig.provider === "muse";
-  const [mainTab, setMainTab] = useState<CostsMainTab>(initialTab);
+  const [mainTab, setMainTab] = useState<CostsMainTab>(() =>
+    resolveCostsMainTab({
+      tab: searchParams.get("tab"),
+      initialTab,
+      lockTab,
+      hideFastResponsesTab,
+    }),
+  );
   const [activeProvider, setActiveProvider] = useState("all");
   const [activeBiller, setActiveBiller] = useState("all");
+  const activeMainTab = lockTab
+    ? resolveCostsMainTab({
+        tab: null,
+        initialTab,
+        lockTab: true,
+        hideFastResponsesTab,
+      })
+    : mainTab;
   const showSummaryChrome = !(embedded && lockTab && initialTab === "budgets");
 
   const {
@@ -210,9 +260,15 @@ export function Costs({
   }, [embedded, setBreadcrumbs]);
 
   useEffect(() => {
-    const tab = searchParams.get("tab");
-    setMainTab(!lockTab && tab && ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"].includes(tab) ? tab as CostsMainTab : initialTab);
-  }, [initialTab, lockTab, searchParams]);
+    setMainTab(
+      resolveCostsMainTab({
+        tab: searchParams.get("tab"),
+        initialTab,
+        lockTab,
+        hideFastResponsesTab,
+      }),
+    );
+  }, [hideFastResponsesTab, initialTab, lockTab, searchParams]);
 
   const [today, setToday] = useState(() => new Date().toDateString());
   const todayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -247,21 +303,48 @@ export function Costs({
     queryFn: () => subscriptionsApi.report(companyId, from || undefined, to || undefined),
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
     refetchInterval: 30_000,
+    staleTime: 10_000,
   });
   const invalidateSubscriptions = () => { void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", companyId] }); };
-  const discoveryCompany = useRef<string | null>(null);
-  const discoverSubscriptions = useMutation({ mutationFn: (id: string) => subscriptionsApi.refresh(id),
-    onSuccess: (_data, id) => { void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", id] }); } });
+  const subscriptionRecheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    if (!selectedCompanyId || !showSummaryChrome || !subscriptions?.canRefresh || discoveryCompany.current === selectedCompanyId) return;
-    discoveryCompany.current = selectedCompanyId;
-    discoverSubscriptions.mutate(selectedCompanyId);
-  }, [selectedCompanyId, showSummaryChrome, subscriptions?.canRefresh, discoverSubscriptions.mutate]);
+    return () => {
+      if (subscriptionRecheckTimerRef.current != null) {
+        clearTimeout(subscriptionRecheckTimerRef.current);
+      }
+    };
+  }, []);
+  const discoverSubscriptions = useMutation({
+    mutationFn: ({ id }: { id: string; manual?: boolean; hasStaleAccount?: boolean }) =>
+      subscriptionsApi.refresh(id),
+    onSuccess: (_data, { id, manual, hasStaleAccount }) => {
+      if (!manual && !hasStaleAccount) return;
+      if (subscriptionRecheckTimerRef.current != null) {
+        clearTimeout(subscriptionRecheckTimerRef.current);
+      }
+      subscriptionRecheckTimerRef.current = setTimeout(() => {
+        subscriptionRecheckTimerRef.current = null;
+        void queryClient.invalidateQueries({ queryKey: ["cost-subscriptions", id] });
+      }, SUBSCRIPTION_RECHECK_DELAY_MS);
+    },
+  });
+  useEffect(() => {
+    if (!selectedCompanyId || !showSummaryChrome || !subscriptions?.canRefresh) return;
+    const now = Date.now();
+    const lastAttemptAt = subscriptionRefreshCooldownByCompany.get(selectedCompanyId);
+    if (lastAttemptAt !== undefined && now - lastAttemptAt < SUBSCRIPTION_REFRESH_COOLDOWN_MS) return;
+    subscriptionRefreshCooldownByCompany.set(selectedCompanyId, now);
+    const hasStaleAccount = subscriptions.accounts.some(
+      (account) =>
+        !account.lastCheckedAt || now - Date.parse(account.lastCheckedAt) >= SUBSCRIPTION_STALE_WINDOW_MS,
+    );
+    discoverSubscriptions.mutate({ id: selectedCompanyId, hasStaleAccount });
+  }, [selectedCompanyId, showSummaryChrome, subscriptions, discoverSubscriptions.mutate]);
 
   const { data: budgetData, isLoading: budgetLoading, error: budgetError } = useQuery({
     queryKey: queryKeys.budgets.overview(companyId),
-    queryFn: () => budgetsApi.overview(companyId),
-    enabled: !!selectedCompanyId && customReady,
+    queryFn: ({ signal }) => budgetsApi.overview(companyId, { signal }),
+    enabled: !!selectedCompanyId,
     refetchInterval: 30_000,
     staleTime: 5_000,
   });
@@ -277,7 +360,7 @@ export function Costs({
   const policyMutation = useMutation({
     mutationFn: ({ summary, changes }: {
       summary: BudgetPolicySummary;
-      changes: Partial<Pick<BudgetPolicySummary, "amount" | "reservationCents" | "unpricedUsagePolicy">>;
+      changes: Partial<Pick<BudgetPolicySummary, "amount" | "windowKind" | "reservationCents" | "unpricedUsagePolicy">>;
     }) => budgetsApi.upsertPolicy(companyId, {
       scopeType: summary.scopeType,
       scopeId: summary.scopeId,
@@ -296,24 +379,26 @@ export function Costs({
 
   const { data: spendData, isLoading: spendLoading, error: spendError } = useQuery({
     queryKey: queryKeys.costs(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const [summary, byAgent, byProject, byAgentModel] = await Promise.all([
-        costsApi.summary(companyId, from || undefined, to || undefined),
-        costsApi.byAgent(companyId, from || undefined, to || undefined),
-        costsApi.byProject(companyId, from || undefined, to || undefined),
-        costsApi.byAgentModel(companyId, from || undefined, to || undefined),
+        costsApi.summary(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.byAgent(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.byProject(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
       ]);
       return { summary, byAgent, byProject, byAgentModel };
     },
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
     refetchInterval: 30_000,
+    staleTime: 10_000,
   });
 
   const { data: userSpendData, error: userSpendError } = useQuery({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
-    queryFn: () => costsApi.byUser(companyId, from || undefined, to || undefined),
-    enabled: !!selectedCompanyId && customReady && showSummaryChrome && mainTab === "overview",
+    queryFn: ({ signal }) => costsApi.byUser(companyId, from || undefined, to || undefined, { signal }),
+    enabled: !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview",
     refetchInterval: 30_000,
+    staleTime: 10_000,
   });
 
   const { data: financeData, isLoading: financeLoading, error: financeError } = useQuery({
@@ -323,17 +408,18 @@ export function Costs({
       queryKeys.financeByKind(companyId, reportQueryFrom, reportQueryTo),
       queryKeys.financeEvents(companyId, reportQueryFrom, reportQueryTo, 18),
     ],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const [summary, byBiller, byKind, events] = await Promise.all([
-        costsApi.financeSummary(companyId, from || undefined, to || undefined),
-        costsApi.financeByBiller(companyId, from || undefined, to || undefined),
-        costsApi.financeByKind(companyId, from || undefined, to || undefined),
-        costsApi.financeEvents(companyId, from || undefined, to || undefined, 18),
+        costsApi.financeSummary(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.financeByBiller(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.financeByKind(companyId, from || undefined, to || undefined, { signal }),
+        costsApi.financeEvents(companyId, from || undefined, to || undefined, 18, { signal }),
       ]);
       return { summary, byBiller, byKind, events };
     },
     enabled: !!selectedCompanyId && customReady && showSummaryChrome,
     refetchInterval: 30_000,
+    staleTime: 10_000,
   });
 
   const [expandedAgents, setExpandedAgents] = useState<Set<string | null>>(new Set());
@@ -365,52 +451,52 @@ export function Costs({
 
   const { data: providerData, error: providerError } = useQuery({
     queryKey: queryKeys.usageByProvider(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: () => costsApi.byProvider(companyId, from || undefined, to || undefined),
-    enabled: !!selectedCompanyId && customReady && (mainTab === "providers" || mainTab === "billers"),
+    queryFn: ({ signal }) => costsApi.byProvider(companyId, from || undefined, to || undefined, { signal }),
+    enabled: !!selectedCompanyId && customReady && (activeMainTab === "providers" || activeMainTab === "billers"),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: billerData, error: billerError } = useQuery({
     queryKey: queryKeys.usageByBiller(companyId, reportQueryFrom, reportQueryTo),
-    queryFn: () => costsApi.byBiller(companyId, from || undefined, to || undefined),
-    enabled: !!selectedCompanyId && customReady && mainTab === "billers",
+    queryFn: ({ signal }) => costsApi.byBiller(companyId, from || undefined, to || undefined, { signal }),
+    enabled: !!selectedCompanyId && customReady && activeMainTab === "billers",
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: weekData, error: weekError } = useQuery({
     queryKey: queryKeys.usageByProvider(companyId, weekRange.from, weekRange.to),
-    queryFn: () => costsApi.byProvider(companyId, weekRange.from, weekRange.to),
-    enabled: !!selectedCompanyId && (mainTab === "providers" || mainTab === "billers"),
+    queryFn: ({ signal }) => costsApi.byProvider(companyId, weekRange.from, weekRange.to, { signal }),
+    enabled: !!selectedCompanyId && (activeMainTab === "providers" || activeMainTab === "billers"),
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: weekBillerData, error: weekBillerError } = useQuery({
     queryKey: queryKeys.usageByBiller(companyId, weekRange.from, weekRange.to),
-    queryFn: () => costsApi.byBiller(companyId, weekRange.from, weekRange.to),
-    enabled: !!selectedCompanyId && mainTab === "billers",
+    queryFn: ({ signal }) => costsApi.byBiller(companyId, weekRange.from, weekRange.to, { signal }),
+    enabled: !!selectedCompanyId && activeMainTab === "billers",
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: windowData, error: windowError } = useQuery({
     queryKey: queryKeys.usageWindowSpend(companyId),
-    queryFn: () => costsApi.windowSpend(companyId),
-    enabled: !!selectedCompanyId && mainTab === "providers",
+    queryFn: ({ signal }) => costsApi.windowSpend(companyId, { signal }),
+    enabled: !!selectedCompanyId && activeMainTab === "providers",
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
 
   const { data: quotaData, isLoading: quotaLoading, error: quotaFetchError } = useQuery({
     queryKey: queryKeys.usageQuotaWindows(companyId),
-    queryFn: () => costsApi.quotaWindows(companyId),
+    queryFn: ({ signal }) => costsApi.quotaWindows(companyId, { signal }),
     structuralSharing: (previous, incoming) => retainQuotaWindows(
       previous as ProviderQuotaResult[] | undefined,
       incoming as ProviderQuotaResult[],
     ),
-    enabled: !!selectedCompanyId && mainTab === "providers",
+    enabled: !!selectedCompanyId && activeMainTab === "providers",
     refetchInterval: 300_000,
     staleTime: 60_000,
   });
@@ -718,9 +804,12 @@ export function Costs({
           {discoverSubscriptions.error && <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
             <p>Connected accounts could not be checked. Existing subscription estimates are still shown.</p>
             {subscriptions?.canRefresh && <Button variant="outline" size="sm" disabled={discoverSubscriptions.isPending}
-              onClick={() => discoverSubscriptions.mutate(companyId)}>Retry account check</Button>}
+              onClick={() => {
+                subscriptionRefreshCooldownByCompany.set(companyId, Date.now());
+                discoverSubscriptions.mutate({ id: companyId, manual: true });
+              }}>Retry account check</Button>}
           </div>}
-          {mainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
+          {activeMainTab === "overview" && spendData && (spendData.summary.unpricedEventCount > 0 || spendData.summary.pendingRunCount > 0 || (spendData.summary.unknownBillingEventCount ?? 0) > 0) && (
             <CostDataQualityNotice key={`${companyId}:${reportQueryFrom}:${reportQueryTo}`} companyId={companyId}
               from={from || undefined} to={to || undefined} reportKey={queryKeys.costs(companyId, reportQueryFrom, reportQueryTo)}
               unpricedCount={spendData.summary.unpricedEventCount} pendingCount={spendData.summary.pendingRunCount}
@@ -741,7 +830,7 @@ export function Costs({
       ) : null}
 
       {incidentMutation.error && <p role="alert" className="text-sm text-destructive">Could not update the budget. Check any pending runs or unpriced usage shown on this page, then try again.</p>}
-      <Tabs className="min-w-0 max-w-full" value={mainTab} onValueChange={(value) => { setMainTab(value as typeof mainTab); setSearchParams(current => { const next = new URLSearchParams(current); next.set("tab", value); return next; }, { replace: true }); }}>
+      <Tabs className="min-w-0 max-w-full" value={activeMainTab} onValueChange={(value) => { setMainTab(value as typeof mainTab); setSearchParams(current => { const next = new URLSearchParams(current); next.set("tab", value); return next; }, { replace: true }); }}>
         {!lockTab ? (
           <div className="max-w-full overflow-x-auto pb-2">
             <TabsList variant="line" className="justify-start">
@@ -751,12 +840,12 @@ export function Costs({
               <TabsTrigger value="billers">Billers</TabsTrigger>
               <TabsTrigger value="finance">Finance</TabsTrigger>
               <TabsTrigger value="decisions">Decisions</TabsTrigger>
-              <TabsTrigger value="fast-responses">Fast responses</TabsTrigger>
+              {!hideFastResponsesTab ? <TabsTrigger value="fast-responses">Fast responses</TabsTrigger> : null}
             </TabsList>
           </div>
         ) : null}
 
-        <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent>
+        {!hideFastResponsesTab ? <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent> : null}
         <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
         <TabsContent value="overview" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
@@ -965,7 +1054,7 @@ export function Costs({
                   <MetricTile
                     label="Pending approvals"
                     value={String(budgetData?.pendingApprovalCount ?? 0)}
-                    subtitle="Budget override approvals awaiting board action"
+                    subtitle="Budget overrides awaiting review"
                     icon={ArrowUpRight}
                   />
                   <MetricTile
@@ -1021,7 +1110,41 @@ export function Costs({
 
               <div className="space-y-5">
                 {(["company", "agent", "project"] as const).map((scopeType) => {
-                  const rows = budgetPoliciesByScope[scopeType];
+                  const savedRows = budgetPoliciesByScope[scopeType];
+                  const hasCompanyRunCap =
+                    scopeType === "company" && savedRows.some((p) => p.metric === "attempted_runs");
+                  const unsavedCompanyRunCap: BudgetPolicySummary[] =
+                    scopeType === "company" && !hasCompanyRunCap && companyId
+                      ? [
+                          {
+                            policyId: `unsaved-attempted-runs-${companyId}`,
+                            companyId,
+                            scopeType: "company",
+                            scopeId: companyId,
+                            scopeName: selectedCompany?.name ?? "Organization",
+                            metric: "attempted_runs",
+                            windowKind: "rolling_72h",
+                            amount: 0,
+                            observedAmount: 0,
+                            observedAmountExact: "0.0000000",
+                            unpricedEventCount: 0,
+                            pendingRunCount: 0,
+                            remainingAmount: 0,
+                            utilizationPercent: 0,
+                            warnPercent: 80,
+                            hardStopEnabled: true,
+                            unpricedUsagePolicy: "block",
+                            notifyEnabled: true,
+                            isActive: false,
+                            status: "ok",
+                            paused: selectedCompany?.status === "paused",
+                            pauseReason: selectedCompany?.pauseReason ?? null,
+                            windowStart: new Date(Date.now() - 72 * 60 * 60 * 1000),
+                            windowEnd: new Date(),
+                          },
+                        ]
+                      : [];
+                  const rows = [...savedRows, ...unsavedCompanyRunCap];
                   if (rows.length === 0) return null;
                   return (
                     <section key={scopeType} className="space-y-3">
@@ -1029,7 +1152,7 @@ export function Costs({
                         <h2 className="text-lg font-semibold capitalize">{scopeType === "company" ? "organization" : scopeType} budgets</h2>
                         <p className="text-sm text-muted-foreground">
                           {scopeType === "company"
-                            ? "Organization-wide monthly policy."
+                            ? "Organization-wide spend and pre-lease attempted-run cap policies."
                             : scopeType === "agent"
                               ? "Recurring monthly spend policies for individual agents."
                               : "Lifetime spend policies for execution-bound projects."}
@@ -1040,6 +1163,11 @@ export function Costs({
                           <BudgetPolicyCard
                             key={summary.policyId}
                             summary={summary}
+                            onWindowKindChange={
+                              summary.metric === "attempted_runs"
+                                ? (windowKind) => policyMutation.mutate({ summary, changes: { amount: summary.amount, windowKind } })
+                                : undefined
+                            }
                             onReservationChange={(reservationCents) => policyMutation.mutate({ summary, changes: { reservationCents } })}
                             onUnpricedUsagePolicyChange={(unpricedUsagePolicy) => policyMutation.mutate({ summary, changes: { unpricedUsagePolicy } })}
                             isSaving={policyMutation.isPending}

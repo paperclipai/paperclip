@@ -43,7 +43,6 @@
     "tests/e2e/artifact-tab-arrival.spec.ts": 15400,
     "tests/e2e/artifact-uploads.spec.ts": 56150,
     "tests/e2e/board-attachment-receipts.spec.ts": 120395,
-    "tests/e2e/cases-read-only.spec.ts": 11100,
     "tests/e2e/chat-adapters-ui-messaging-batches.spec.ts": 101700,
     "tests/e2e/chat-adapters-ui-messaging.spec.ts": 107700,
     "tests/e2e/chat-adapters-ui-providers-catalog.spec.ts": 135650,

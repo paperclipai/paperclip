@@ -80,7 +80,7 @@ export function canEnterAppsConnect(
   // plugin instead of bouncing back to the catalog.
   if (isPluginAppSlug(source)) return true;
   const entry = getAppStoreDefinition(source);
-  const alwaysAvailableChannel = source === "agentmail" || source === "github-code-review-bot";
+  const alwaysAvailableChannel = source === "agentmail" || source === "github-code-review-bot" || source === "speko";
   const channelEnabled = alwaysAvailableChannel || chatConnectorsEnabled;
   if (
     !channelEnabled &&

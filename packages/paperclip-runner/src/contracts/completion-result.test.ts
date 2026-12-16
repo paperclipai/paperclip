@@ -47,16 +47,6 @@ describe("provider-neutral completion result schema", () => {
     expect(providerValidate(report)).toBe(true);
     expect(validate({ ...report, continuation: { ...report.continuation, kind: "invented" } })).toBe(false);
   });
-  it("requires a persisted handoff identifier for a case handoff continuation", () => {
-    const report = { ...baseResult, reportedWorkDisposition: "yielded", continuation: {
-      kind: "case_handoff", handoffId: "accepted-handoff-id", summary: "Next phase", idempotencyKey: "handoff-1" } };
-    expect(validate(report)).toBe(true);
-    const providerValidate = new Ajv2020({ allErrors: true, strict: false }).compile(PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA);
-    expect(providerValidate(report)).toBe(true);
-    const { handoffId: _omitted, ...withoutId } = report.continuation;
-    expect(validate({ ...report, continuation: withoutId })).toBe(false);
-    expect(providerValidate({ ...report, continuation: withoutId })).toBe(false);
-  });
 
   it("lets the controller resolve an omitted provider continuation without weakening canonical results", () => {
     const report = { ...baseResult, reportedWorkDisposition: "yielded" };
@@ -211,16 +201,13 @@ describe("provider-neutral completion result schema", () => {
     expect(continuation.required).toEqual(["kind", "summary", "idempotencyKey"]);
     const provider = new Ajv2020({ strict: false }).compile(PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA);
     const canonical = new Ajv2020({ strict: false }).compile(PRP_COMPLETION_RESULT_OUTPUT_SCHEMA);
-    for (const kind of ["monitor", "response_wake", "case_handoff", "same_agent", "invented"]) {
+    for (const kind of ["monitor", "response_wake", "same_agent", "invented"]) {
       for (const key of [undefined, "", 42, "stable-wait-key"]) {
-        for (const handoffId of [undefined, "", "accepted-handoff-id"]) {
-          const report = { ...baseResult, reportedWorkDisposition: "yielded", continuation: {
-            kind, summary: "Wait for the next action.",
-            ...(key === undefined ? {} : { idempotencyKey: key }),
-            ...(handoffId === undefined ? {} : { handoffId }),
-          } };
-          expect(provider(report), JSON.stringify(report.continuation)).toBe(canonical(report));
-        }
+        const report = { ...baseResult, reportedWorkDisposition: "yielded", continuation: {
+          kind, summary: "Wait for the next action.",
+          ...(key === undefined ? {} : { idempotencyKey: key }),
+        } };
+        expect(provider(report), JSON.stringify(report.continuation)).toBe(canonical(report));
       }
     }
   });

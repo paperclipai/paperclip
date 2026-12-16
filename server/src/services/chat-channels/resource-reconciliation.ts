@@ -233,7 +233,14 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
             )
             .for("no key update");
           if (!endpoint) throw notFound("Chat endpoint not found");
-          if (options?.initialGitHubImport && endpoint.provider === "github" && (endpoint.setup.github?.repositorySelectionSaved || !endpoint.setup.github?.initialRepositoryImportPending)) return;
+          if (
+            options?.initialGitHubImport &&
+            endpoint.provider === "github" &&
+            (endpoint.setup.github?.repositorySelectionSaved ||
+              !endpoint.setup.github?.initialRepositoryImportPending ||
+              (!bulk && ids.length === 0))
+          )
+            return;
           const rows = await tx
             .select({
               id: chatEndpointResources.id,

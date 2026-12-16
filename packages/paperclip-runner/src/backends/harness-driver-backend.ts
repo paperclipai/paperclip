@@ -1,8 +1,9 @@
-import type {
-  HarnessDriver,
-  HarnessSession,
-  HarnessSessionRecoveryOptions,
-  PersistedHarnessSession,
+import {
+  withRecoveryCause,
+  type HarnessDriver,
+  type HarnessSession,
+  type HarnessSessionRecoveryOptions,
+  type PersistedHarnessSession,
 } from "../contracts/harness-driver.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type {
@@ -10,6 +11,7 @@ import type {
   NativeSessionBackend,
   NativeSessionBackendDescriptor,
   NativeSessionRecoveryOptions,
+  NativeSessionRecoveryResult,
   NativeSessionSnapshotOptions,
   OpenNativeSessionInput,
   PersistedNativeSession,
@@ -82,7 +84,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
   async recoverSession(
     snapshot: PersistedNativeSession,
     options: NativeSessionRecoveryOptions,
-  ) {
+  ): Promise<NativeSessionRecoveryResult> {
     if (this.#driver.recoverSession === undefined) {
       return { recovered: false, reason: "driver does not support recovery" };
     }
@@ -168,13 +170,13 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       recoveryOptions,
     );
     if (!recovered.recovered || recovered.session === undefined) {
-      return {
+      return withRecoveryCause({
         recovered: false,
         reason: recovered.reason,
         ...(recovered.failureClass ? { failureClass: recovered.failureClass } : {}),
         ...(recovered.resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(recovered.runnerExitConfirmed ? { runnerExitConfirmed: true as const } : {}),
-      };
+      }, recovered.cause);
     }
     try {
       assertProviderSessionIdentity(
@@ -410,6 +412,7 @@ class HarnessNativeSession implements NativeSession {
   #terminal: PrpTerminalState | null = null;
   #explicitlyCancelled = false;
   #stopRequested = false;
+  #providerTurnWaitCancelled = false;
   #protocolIntegrityFailure: NativeSessionProtocolIntegrityError | null = null;
 
   #assertProtocolIntegrity(): void {
@@ -533,6 +536,7 @@ class HarnessNativeSession implements NativeSession {
     this.#terminal = null;
     this.#explicitlyCancelled = false;
     this.#stopRequested = false;
+    this.#providerTurnWaitCancelled = false;
   }
 
   async release(): Promise<DurableRecoveryIdentity | false> {
@@ -626,6 +630,16 @@ class HarnessNativeSession implements NativeSession {
               ? event.payload.requestId
               : null;
           if (requestId) observedPendingInputs.delete(requestId);
+        }
+        if (this.#explicitlyCancelled && event.eventType === "item.completed"
+          && event.payload.status === "provider_turn_wait_ended") {
+          this.#providerTurnWaitCancelled = true;
+          this.#terminal = {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "cancelled",
+            runTerminalState: "cancelled",
+            reportedWorkDisposition: "yielded",
+          };
         }
         if (event.eventType === "run.terminal") {
           sawTerminal = true;
@@ -932,7 +946,7 @@ class HarnessNativeSession implements NativeSession {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
-      ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
+      ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitCancelled ? { awaitingProviderTurn: true } : {}),
     };
   }
 

@@ -20,6 +20,7 @@ import type { RefreshConnectionCatalog } from "../catalog/contracts.js";
 
 import { toApplication } from "../applications/projection.js";
 import { groupedActions } from "../catalog/action-summary.js";
+import { oauthConfig } from "./metadata.js";
 
 type Dependencies = {
   now: () => Date;
@@ -192,14 +193,47 @@ export function createVercelOAuthCallback(db: Db, dependencies: Dependencies) {
             connectionActorUserId(input.actor),
         });
       }
+      const [currentConnection] = await tx
+        .select({
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.id, activating.id),
+            eq(toolConnections.companyId, activating.companyId),
+          ),
+        )
+        .limit(1);
+      const connectedAt = now();
+      const currentConfig = currentConnection?.config ?? activating.config;
+      const currentTransportConfig =
+        currentConnection?.transportConfig ?? activating.transportConfig;
+      const nextConfig = {
+        ...currentConfig,
+        oauth: {
+          ...oauthConfig({ config: currentConfig }),
+          connectedAt: connectedAt.toISOString(),
+        },
+      };
+      const nextTransportConfig = {
+        ...currentTransportConfig,
+        oauth: {
+          ...oauthConfig({ config: currentTransportConfig }),
+          connectedAt: connectedAt.toISOString(),
+        },
+      };
       return tx
         .update(toolConnections)
         .set({
           status: "active",
           enabled: true,
+          config: nextConfig,
+          transportConfig: nextTransportConfig,
           credentialRefs: [],
           credentialSecretRefs: [],
-          updatedAt: now(),
+          updatedAt: connectedAt,
         })
         .where(
           and(

@@ -27,7 +27,10 @@ export type UnrunnableWorktreeIssueRef = {
 
 function cloneRecord(value: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
   if (!value) return null;
-  return { ...value };
+  if (Object.prototype.hasOwnProperty.call(value, "__proto__")) {
+    return { ...value };
+  }
+  return Object.assign({}, value);
 }
 
 function parseExecutionWorkspaceStrategy(raw: unknown): ExecutionWorkspaceStrategy | null {
@@ -300,6 +303,17 @@ export class ManagedSandboxUnavailableError extends Error {
   }
 }
 
+export function lowTrustIssueEnvironmentIdForResolution(
+  trustKind: string,
+  issueExecutionWorkspaceSettings: unknown,
+): string | null {
+  return trustKind === "low_trust_review"
+    ? (parseIssueExecutionWorkspaceSettings(issueExecutionWorkspaceSettings, {
+        includeEnvironmentId: true,
+      })?.environmentId ?? null)
+    : null;
+}
+
 export function resolveExecutionWorkspaceEnvironmentId(input: {
   /** Explicit operator-selected sandbox for a task with a low-trust boundary. */
   lowTrustIssueEnvironmentId?: string | null;
@@ -483,7 +497,14 @@ export function buildExecutionWorkspaceAdapterConfig(input: {
     }
   }
 
-  return { ...nextConfig, ...input.adapterConfigOverrides };
+  const { env: overrideEnv, ...overrideWithoutEnv } = input.adapterConfigOverrides ?? {};
+  return {
+    ...nextConfig,
+    ...overrideWithoutEnv,
+    ...(overrideEnv === undefined
+      ? {}
+      : { env: { ...parseObject(nextConfig.env), ...parseObject(overrideEnv) } }),
+  };
 }
 
 export function taskWorkspaceRuntimeSelectionEnabled(input: {
