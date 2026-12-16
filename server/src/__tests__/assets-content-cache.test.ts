@@ -484,8 +484,11 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
 
     stream1.end(payload);
     const resB = await pB;
-    expect(resB.body).toEqual(payload);
-    expect(resB.cached).toBe(true);
+    expect(resB.kind).toBe("buffer");
+    if (resB.kind === "buffer") {
+      expect(resB.body).toEqual(payload);
+      expect(resB.cached).toBe(true);
+    }
     expect(cache1.inFlightSize).toBe(0);
 
     // 2. Total disconnect: all waiting clients abort -> stream is destroyed and inFlight is cleared so a new read succeeds.
@@ -518,9 +521,9 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
       payload.byteLength,
       async () => ({ stream: Readable.from(payload), contentType: "image/png" }),
     );
-    expect(freshAfterAbandon.body).toEqual(payload);
+    expect(freshAfterAbandon.kind === "buffer" ? freshAfterAbandon.body : null).toEqual(payload);
 
-    // 3. Bounded load lifetime: a stalled upstream read times out, destroys the stream, and clears inFlight.
+    // 3. Bounded load lifetime on both stalled streams AND never-settling loaders.
     const cache3 = createAssetContentCache({ loadTimeoutMs: 25 });
     const timedOutStream = new PassThrough();
     await expect(
@@ -532,6 +535,13 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     expect(timedOutStream.destroyed).toBe(true);
     expect(cache3.inFlightSize).toBe(0);
     expect(cache3.inFlightBytes).toBe(0);
+
+    const cacheHungLoader = createAssetContentCache({ loadTimeoutMs: 25, maxInFlightLoads: 1 });
+    await expect(
+      cacheHungLoader.getOrLoad("c1:hung:sha", payload.byteLength, () => new Promise(() => {})),
+    ).rejects.toThrow(/timed out/i);
+    // Reservation stays held while the uncooperative background loader remains unsettled, blocking unbounded memory growth.
+    expect(cacheHungLoader.inFlightBytes).toBe(payload.byteLength);
   });
 
   it("bounds concurrent cold loads and in-flight bytes within the cache budget and falls back to direct streaming when full", async () => {
@@ -623,5 +633,83 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
       expect(results[idx]!.status).toBe(200);
       expect(Buffer.from(results[idx]!.body)).toEqual(items[idx]!.buf);
     }
+  });
+
+  it("keeps sensitive issue, draft, record, and runner-api namespaces private, no-store and out of 304 and server LRU", async () => {
+    const secretBytes = Buffer.from("private-task-attachment-bytes");
+    const sha = sha256Hex(secretBytes);
+    const sensitiveKeys = [
+      "company-1/issues/11111111-1111-4111-8111-111111111111/secret.png",
+      "company-1/assets/issues/drafts/draft.png",
+      "company-1/assets/records/rec-1/attachment.png",
+      "company-1/runner-api/capture.txt",
+      "company-1/assets/general/imported-task-image.png",
+    ];
+
+    const storage = makeStorage();
+    vi.mocked(storage.getObject).mockImplementation(async () => ({
+      stream: Readable.from(secretBytes),
+      contentType: "image/png",
+      contentLength: secretBytes.byteLength,
+    }));
+    const app = await buildApp(storage);
+
+    for (const [idx, objectKey] of sensitiveKeys.entries()) {
+      getAssetByIdMock.mockResolvedValue(
+        makeAsset({
+          id: `sensitive-${idx}`,
+          objectKey,
+          byteSize: secretBytes.byteLength,
+          sha256: sha,
+        }),
+      );
+
+      const first = await request(app).get(`/api/assets/sensitive-${idx}/content`).expect(200);
+      expect(first.headers["cache-control"]).toBe("private, no-store");
+
+      // Matching If-None-Match must NOT return 304 and must NOT read from the server LRU.
+      const second = await request(app)
+        .get(`/api/assets/sensitive-${idx}/content`)
+        .set("If-None-Match", `"${sha}"`)
+        .expect(200);
+      expect(second.headers["cache-control"]).toBe("private, no-store");
+      expect(Buffer.from(second.body)).toEqual(secretBytes);
+    }
+
+    // Every single read hit storage directly (2 reads per sensitive namespace, 0 cached in LRU).
+    expect(storage.getObject).toHaveBeenCalledTimes(sensitiveKeys.length * 2);
+  });
+
+  it("streams an oversize >256 KiB body in a single storage read without double-fetching when persisted byteSize is stale", async () => {
+    const actualOversize = Buffer.alloc(300 * 1024, 0x5a);
+    const staleAsset = makeAsset({
+      id: "stale-size-logo",
+      objectKey: "company-1/assets/companies/stale-logo.png",
+      byteSize: 1024, // Stale DB size <= 256 KiB while actual stream is 300 KiB
+      sha256: sha256Hex(actualOversize),
+    });
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockResolvedValue(staleAsset);
+    vi.mocked(storage.getObject).mockImplementation(async () => {
+      const chunked = new PassThrough();
+      queueMicrotask(() => {
+        chunked.write(actualOversize.subarray(0, 512));
+        chunked.write(actualOversize.subarray(512, 2048)); // crosses reservedBytes (1024) mid-stream
+        chunked.end(actualOversize.subarray(2048));
+      });
+      return {
+        stream: chunked,
+        contentType: "image/png",
+        // Omit contentLength to exercise mid-stream overflow handoff without double-fetching.
+      };
+    });
+
+    const app = await buildApp(storage);
+    const res = await request(app).get("/api/assets/stale-size-logo/content").expect(200);
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    expect(Buffer.from(res.body)).toEqual(actualOversize);
+    // Zero double-fetch: storage.getObject was called exactly once.
+    expect(storage.getObject).toHaveBeenCalledTimes(1);
   });
 });

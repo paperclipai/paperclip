@@ -88,7 +88,7 @@ GET /api/assets/{assetId}/content
 
 Streams or revalidates a company-scoped asset (such as a company logo, avatar, inline draft image, or record attachment). Requires an authenticated board user or agent with company access and read permission on any linked task, draft, or record database; missing or unauthorized assets return `404`.
 
-- **Conditional revalidation**: When the asset has a 64-character hex `sha256` digest and no `Range` header is sent, full responses emit `ETag: "<sha256>"` and `Cache-Control: private, no-cache`. Subsequent requests carrying a matching `If-None-Match` header (`*`, `"<sha256>"`, `W/"<sha256>"`, or a comma-separated tag list) return `304 Not Modified` after authorization succeeds.
+- **Conditional revalidation**: For company-wide branding and avatar namespaces (`companies`, `profiles`, `agent-avatars`, `agents`) with a 64-character hex `sha256` digest and no `Range` header, full responses emit `ETag: "<sha256>"` and `Cache-Control: private, no-cache`. Subsequent requests carrying a matching `If-None-Match` header (`*`, `"<sha256>"`, `W/"<sha256>"`, or a comma-separated tag list) return `304 Not Modified` after authorization succeeds. Sensitive namespaces (`issues`, `records`, `runner-api`, `projects`, `general`, and other non-branding paths) always emit `Cache-Control: private, no-store` and bypass `304` and server-memory caching.
 - **Byte ranges**: Single-range requests (`Range: bytes=<start>-<end>`) return `206 Partial Content` with `Cache-Control: private, no-store` (`416` for malformed or unsatisfiable ranges).
 
 ## Get Sidebar Badges

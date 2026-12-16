@@ -2,9 +2,9 @@ import { canActorReadAssetContent } from "../services/asset-content-access.js";
 import {
   AssetCacheBypassError,
   AssetCacheClientAbortedError,
-  AssetCacheOversizeStreamError,
   getAssetContentCache,
   hasValidAssetSha256Etag,
+  isCacheableAssetObjectKey,
   matchesIfNoneMatch,
   MAX_CACHEABLE_ASSET_BYTES,
 } from "../services/asset-content-cache.js";
@@ -344,7 +344,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
     asset: { originalFilename: string | null; byteSize: number },
     options: {
       responseContentType: string;
-      contentLength: number;
+      contentLength?: number;
       range?: { start: number; end: number };
       allowPrivateRevalidation: boolean;
     },
@@ -358,7 +358,9 @@ export function assetRoutes(db: Db, storage: StorageService) {
       );
     }
     res.setHeader("Content-Type", options.responseContentType);
-    res.setHeader("Content-Length", String(options.contentLength));
+    if (options.contentLength !== undefined) {
+      res.setHeader("Content-Length", String(options.contentLength));
+    }
     if (options.range) {
       res.status(206);
       res.setHeader("Content-Range", `bytes ${options.range.start}-${options.range.end}/${asset.byteSize}`);
@@ -388,6 +390,8 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
     const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
     const validSha256Etag = hasValidAssetSha256Etag(asset.sha256);
+    const cacheableBrandingOrAvatarAsset =
+      validSha256Etag && isCacheableAssetObjectKey(asset.objectKey);
     res.setHeader("Accept-Ranges", "bytes");
     if (validSha256Etag) res.setHeader("ETag", `"${asset.sha256}"`);
     if (rawRange && (!rangeSyntax || (!rangeSyntax[1] && !rangeSyntax[2])
@@ -398,7 +402,11 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
     const range = Array.isArray(ranges) ? ranges[0] : undefined;
 
-    if (!rawRange && validSha256Etag && matchesIfNoneMatch(req.headers["if-none-match"], asset.sha256)) {
+    if (
+      !rawRange
+      && cacheableBrandingOrAvatarAsset
+      && matchesIfNoneMatch(req.headers["if-none-match"], asset.sha256)
+    ) {
       const inlineSafe = isInlineSafeContentType(asset.contentType || "application/octet-stream");
       res.setHeader("Cache-Control", "private, no-cache");
       res.setHeader("X-Content-Type-Options", "nosniff");
@@ -412,7 +420,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
     if (
       !rawRange
       && !range
-      && validSha256Etag
+      && cacheableBrandingOrAvatarAsset
       && asset.byteSize > 0
       && asset.byteSize <= MAX_CACHEABLE_ASSET_BYTES
     ) {
@@ -431,8 +439,27 @@ export function assetRoutes(db: Db, storage: StorageService) {
           (signal) => storage.getObject(asset.companyId, asset.objectKey, { signal }),
           { signal: requestAbort.signal },
         );
-        if (res.writableEnded || res.destroyed) return;
+        if (res.writableEnded || res.destroyed) {
+          if (loaded.kind === "stream" && !loaded.stream.destroyed) {
+            loaded.stream.destroy();
+          }
+          return;
+        }
         const responseContentType = asset.contentType || loaded.contentType || "application/octet-stream";
+        if (loaded.kind === "stream") {
+          res.off("close", onClose);
+          applyAssetContentHeaders(res, asset, {
+            responseContentType,
+            contentLength: loaded.contentLength,
+            allowPrivateRevalidation: false,
+          });
+          loaded.stream.on("error", (err) => {
+            next(err);
+          });
+          res.on("close", () => loaded.stream.destroy());
+          loaded.stream.pipe(res);
+          return;
+        }
         applyAssetContentHeaders(res, asset, {
           responseContentType,
           contentLength: loaded.body.byteLength,
@@ -448,10 +475,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
         if (err instanceof AssetCacheClientAbortedError || res.writableEnded || res.destroyed) {
           return;
         }
-        if (
-          !(err instanceof AssetCacheOversizeStreamError)
-          && !(err instanceof AssetCacheBypassError)
-        ) {
+        if (!(err instanceof AssetCacheBypassError)) {
           next(err);
           return;
         }
@@ -467,7 +491,7 @@ export function assetRoutes(db: Db, storage: StorageService) {
         responseContentType,
         contentLength: range ? range.end - range.start + 1 : asset.byteSize || object.contentLength || 0,
         range,
-        allowPrivateRevalidation: !range && validSha256Etag,
+        allowPrivateRevalidation: !range && cacheableBrandingOrAvatarAsset,
       });
       object.stream.on("error", (err) => {
         next(err);
