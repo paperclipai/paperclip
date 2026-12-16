@@ -1,4 +1,10 @@
-import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
+import {
+  addExportVisitor$,
+  addImportVisitor$,
+  createRootEditorSubscription$,
+  realmPlugin,
+  type LexicalVisitor,
+} from "@mdxeditor/editor";
 import {
   $copyNode,
   $createParagraphNode,
@@ -85,6 +91,20 @@ function getSelectedListItems(selection: RangeSelection): ElementNode[] {
 function getListType(node: ElementNode): string | null {
   const candidate = node as unknown as { getListType?: () => string };
   return typeof candidate.getListType === "function" ? candidate.getListType() : null;
+}
+
+function getListStart(node: ElementNode): number | null {
+  const candidate = node as unknown as { getStart?: () => number };
+  if (typeof candidate.getStart !== "function") return null;
+  const start = candidate.getStart();
+  return typeof start === "number" && Number.isInteger(start) && start >= 0 ? start : null;
+}
+
+function setListStart(node: ElementNode, start: number): void {
+  const candidate = node as unknown as { setStart?: (value: number) => unknown };
+  if (typeof candidate.setStart === "function") {
+    candidate.setStart(start);
+  }
 }
 
 /**
@@ -369,9 +389,70 @@ export interface ListEditingPluginParams {
   submitKeyRef: { readonly current: ComposerSubmitKey };
 }
 
+export const orderedListStartExportVisitor: LexicalVisitor = {
+  priority: 1,
+  testLexicalNode: isListNode,
+  visitLexicalNode: ({ lexicalNode, actions }) => {
+    if (!isListNode(lexicalNode)) return;
+    const ordered = getListType(lexicalNode) === "number";
+    const start = ordered ? getListStart(lexicalNode) : null;
+    actions.addAndStepInto("list", {
+      ordered,
+      ...(ordered && start !== null ? { start } : {}),
+      spread: false,
+    });
+  },
+};
+
+type ListMdastImportVisitor = Exclude<(typeof addImportVisitor$)["valType"], readonly unknown[]>;
+
+function getLastPseudoParentChild(parent: unknown): LexicalNode | null {
+  if (!parent || typeof parent !== "object" || !("children" in parent)) {
+    return null;
+  }
+  const { children } = parent as { children?: unknown };
+  if (!Array.isArray(children) || children.length === 0) {
+    return null;
+  }
+  const last = children[children.length - 1];
+  return last && typeof last === "object" ? (last as LexicalNode) : null;
+}
+
+export const orderedListStartImportVisitor: ListMdastImportVisitor = {
+  priority: 1,
+  testNode: "list",
+  visitNode: ({ mdastNode, lexicalParent, actions }) => {
+    actions.nextVisitor();
+    const listMdast = mdastNode as { ordered?: boolean | null; start?: number | null };
+    if (!listMdast.ordered) return;
+    const start = listMdast.start;
+    if (typeof start !== "number" || !Number.isInteger(start) || start < 0 || start === 1) {
+      return;
+    }
+
+    let createdList: LexicalNode | null = null;
+    if (isListItemNode(lexicalParent)) {
+      const nextSibling = lexicalParent.getNextSibling();
+      if (isNestedListWrapper(nextSibling)) {
+        createdList = nextSibling.getFirstChild();
+      }
+    } else if ($isElementNode(lexicalParent)) {
+      createdList = lexicalParent.getLastChild();
+    } else {
+      createdList = getLastPseudoParentChild(lexicalParent);
+    }
+
+    if (isListNode(createdList) && getListType(createdList) === "number") {
+      setListStart(createdList, start);
+    }
+  },
+};
+
 export const listEditingPlugin = realmPlugin<ListEditingPluginParams>({
   init(realm, params) {
     const getSubmitKey = () => params?.submitKeyRef.current ?? "mod-enter";
+    realm.pub(addImportVisitor$, orderedListStartImportVisitor);
+    realm.pub(addExportVisitor$, orderedListStartExportVisitor);
     realm.pub(createRootEditorSubscription$, [
       (editor) => registerListEditingCommands(editor, { getSubmitKey }),
     ]);

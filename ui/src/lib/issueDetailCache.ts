@@ -1,5 +1,6 @@
-import type { QueryClient } from "@tanstack/react-query";
-import type { InstanceExperimentalSettings, Issue, IssueComment } from "@paperclipai/shared";
+import { useEffect, useMemo, useRef } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import type { InstanceExperimentalSettings, InstanceGeneralSettings, Issue, IssueComment } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { getIssueRecentCommentsQueryOptions } from "./issue-comment-window-query";
 import {
@@ -131,27 +132,42 @@ export function seedIssueDetailProjections(
   queryClient: QueryClient,
   issue: Issue,
   issueRef?: string | null,
+  requestedAt?: number,
 ) {
+  const now = Date.now();
+  const effectiveRequestedAt = requestedAt ?? now;
+  const setOptions = { updatedAt: effectiveRequestedAt };
   // Canonical navigation must not discard metadata just fetched through a UUID.
   // Only the response's own refs are aliases; an arbitrary requested ref is not.
   for (const ref of getIssueDetailCacheRefs(issue)) {
     const key = [...queryKeys.issues.detail(ref), "core"];
     if (queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key)) {
-      queryClient.setQueryData(key, issue);
+      queryClient.setQueryData(key, issue, setOptions);
     }
   }
+  const canSeedProjection = (key: readonly unknown[]) => {
+    const state = queryClient.getQueryState(key);
+    if (!state || state.data === undefined || isRestoredSavedRead(queryClient, key)) return true;
+    if (state.isInvalidated || state.fetchStatus === "fetching") return false;
+    if (requestedAt !== undefined) return state.dataUpdatedAt < requestedAt;
+    return state.data === null || now - state.dataUpdatedAt >= ISSUE_COMMENTS_PREFETCH_STALE_TIME_MS;
+  };
   const planKey = [...queryKeys.issues.documents(issue.id), "plan"];
-  if (issue.planDocument !== undefined && queryClient.getQueryData(planKey) === undefined) {
-    queryClient.setQueryData(planKey, issue.planDocument);
+  if (issue.planDocument !== undefined && canSeedProjection(planKey)) {
+    queryClient.setQueryData(planKey, issue.planDocument, setOptions);
   }
   if (issue.workProducts !== undefined) {
     for (const ref of collectIssueRefs(issueRef, issue)) {
       const key = queryKeys.issues.workProducts(ref);
-      // The stored request can already be pending when core arrives. Its
-      // background refresh should not hold the first saved cards behind a gate.
-      if (queryClient.getQueryData(key) === undefined) {
-        queryClient.setQueryData(key, issue.workProducts);
+      if (canSeedProjection(key)) {
+        queryClient.setQueryData(key, issue.workProducts, setOptions);
       }
+    }
+  }
+  if (issue.externalChannelBinding != null && issue.companyId && issue.id) {
+    const bindingKey = ["issue-chat-binding", issue.companyId, issue.id] as const;
+    if (canSeedProjection(bindingKey)) {
+      queryClient.setQueryData(bindingKey, issue.externalChannelBinding, setOptions);
     }
   }
 }
@@ -160,15 +176,17 @@ export function getIssueCoreQueryOptions(queryClient: QueryClient, issueRef: str
   return {
     queryKey: [...queryKeys.issues.detail(issueRef), "core"] as const,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const requestedAt = Date.now();
       const key = [...queryKeys.issues.detail(issueRef), "core"];
       const read = () => issuesApi.getCore(issueRef, { signal });
-      // The header shows a restored task at once, so its revalidation can
-      // wait for the page's chat bootstrap. Otherwise this small read keeps
-      // the header from waiting on the larger bootstrap.
-      const issue = isRestoredSavedRead(queryClient, key)
-        ? await readFromIssueChatBootstrap(queryClient, key, issueRef, (item) => item.issue, read)
-        : await read();
-      seedIssueDetailProjections(queryClient, issue, issueRef);
+      const issue = await readFromIssueChatBootstrap(
+        queryClient,
+        key,
+        issueRef,
+        (item) => item.issue,
+        read,
+      );
+      seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
       return issue;
     },
   };
@@ -179,8 +197,9 @@ export async function fetchIssueDetail(
   issueRef: string,
   options?: { signal?: AbortSignal },
 ): Promise<Issue> {
+  const requestedAt = Date.now();
   const issue = options ? await issuesApi.get(issueRef, options) : await issuesApi.get(issueRef);
-  seedIssueDetailProjections(queryClient, issue, issueRef);
+  seedIssueDetailProjections(queryClient, issue, issueRef, requestedAt);
   return seedIssueDetailCache(queryClient, issue, { issueRef });
 }
 
@@ -266,17 +285,25 @@ export function prefetchIssueDetailForNavigation(
   if (isCompleteIssueSnapshot(options?.issue)) {
     seedIssueDetailCache(queryClient, options.issue, { issueRef });
   }
-  // A task with none of its chat history cached warms it in one bootstrap
-  // request; the recent-comments read below shares it. A task seen before
-  // refreshes and reconciles its cached reads one by one.
+  // A task with none of its verified in-session chat history cached (including
+  // keys restored from localStorage saved reads) warms it in one bootstrap
+  // request; the core and recent-comments reads below share it. A task seen
+  // earlier in this session refreshes and reconciles its cached reads one by one.
+  const isUnverifiedOrMissing = (key: readonly unknown[]) =>
+    queryClient.getQueryData(key) === undefined || isRestoredSavedRead(queryClient, key);
   const coldChat = !!options?.history && [
     recentIssueActivityQueryKey(issueRef),
     recentIssueRunWindowQueryKey(issueRef),
     queryKeys.issues.interactions(issueRef),
     queryKeys.issues.attachments(issueRef),
     queryKeys.issues.liveRuns(issueRef),
-  ].every((key) => queryClient.getQueryData(key) === undefined);
-  const bootstrap = coldChat ? startIssueChatBootstrap(queryClient, options?.issue?.companyId, issueRef) : null;
+  ].every(isUnverifiedOrMissing);
+  const bootstrap = coldChat
+    ? startIssueChatBootstrap(queryClient, options?.issue?.companyId, issueRef, [
+        options?.issue?.id,
+        options?.issue?.identifier,
+      ])
+    : null;
   const history = !!options?.history && !coldChat;
   return Promise.all([
     queryClient.prefetchQuery({
@@ -298,4 +325,143 @@ export function prefetchIssueDetailForNavigation(
         })]
       : []),
   ]);
+}
+
+const MAX_SETTLED_LEGACY_TRANSCRIPTS = 64;
+const settledLegacyTranscriptsByClient = new WeakMap<
+  QueryClient,
+  Map<string, { entries: unknown[]; truncated: boolean }>
+>();
+
+function getSettledLegacyTranscriptStore(queryClient: QueryClient) {
+  let store = settledLegacyTranscriptsByClient.get(queryClient);
+  if (!store) {
+    store = new Map();
+    settledLegacyTranscriptsByClient.set(queryClient, store);
+  }
+  return store;
+}
+
+export interface SettledLegacyTranscriptRunDescriptor {
+  id: string;
+  status: string;
+  runtimeMode?: string | null;
+  logBytes?: number | null;
+  lastOutputBytes?: number | null;
+  hasStoredOutput?: boolean;
+}
+
+/**
+ * Bounded per-QueryClient LRU cache for already-terminal legacy run log
+ * transcripts so warm task reopen renders on frame 1 without flashing
+ * TaskChatLoadingShell or re-fetching `/heartbeat-runs/:id/log`.
+ *
+ * Runs observed non-terminal during the current component mount stay owned by
+ * `useLiveRunTranscripts` so their final terminal log read is never skipped,
+ * and `censorUsernameInLogs` is part of the cache key so display-privacy
+ * toggles never serve stale entries.
+ */
+export function useSettledLegacyRunTranscriptCache<TEntry>(options: {
+  companyId: string | null | undefined;
+  runs: readonly SettledLegacyTranscriptRunDescriptor[];
+  compactHistory: boolean;
+  isTerminalStatus: (status: string) => boolean;
+  finishedAtByRunId: ReadonlyMap<string, { finishedAt?: string | Date | null }>;
+}) {
+  const { companyId, runs, compactHistory, isTerminalStatus, finishedAtByRunId } = options;
+  const queryClient = useQueryClient();
+  const censorUsernameInLogs =
+    queryClient.getQueryData<InstanceGeneralSettings>(queryKeys.instance.generalSettings)
+      ?.censorUsernameInLogs === true;
+  const observedLiveRunIdsRef = useRef(new Set<string>());
+  for (const run of runs) {
+    if (!isTerminalStatus(run.status) || run.status === "scheduled_retry") {
+      observedLiveRunIdsRef.current.add(run.id);
+    }
+  }
+
+  const keyForRun = (run: SettledLegacyTranscriptRunDescriptor) => {
+    const finishedAt = finishedAtByRunId.get(run.id)?.finishedAt ?? "";
+    return [
+      companyId ?? "",
+      run.id,
+      run.status,
+      String(finishedAt),
+      compactHistory ? "compact" : "full",
+      run.logBytes ?? "",
+      run.lastOutputBytes ?? "",
+      Boolean(run.hasStoredOutput),
+      censorUsernameInLogs ? "censored" : "raw",
+    ].join("|");
+  };
+
+  const cachedByRunId = useMemo(() => {
+    const hits = new Map<string, { entries: TEntry[]; truncated: boolean }>();
+    if (!companyId) return hits;
+    const store = getSettledLegacyTranscriptStore(queryClient);
+    for (const run of runs) {
+      if (run.runtimeMode === "native") continue;
+      if (!isTerminalStatus(run.status) || run.status === "scheduled_retry") continue;
+      if (observedLiveRunIdsRef.current.has(run.id)) continue;
+      const key = keyForRun(run);
+      const hit = store.get(key);
+      if (hit) {
+        // Refresh LRU position on read
+        store.delete(key);
+        store.set(key, hit);
+        hits.set(run.id, { entries: hit.entries as TEntry[], truncated: hit.truncated });
+      }
+    }
+    return hits;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companyId, queryClient, runs, compactHistory, censorUsernameInLogs, finishedAtByRunId]);
+
+  const recordHydrated = (params: {
+    transcriptByRun: ReadonlyMap<string, TEntry[]>;
+    hydratedLogRunIds: ReadonlySet<string> | undefined;
+    truncatedRunIds: ReadonlySet<string> | undefined;
+    logErrorsByRun: ReadonlyMap<string, unknown> | undefined;
+  }) => {
+    if (!companyId || !params.hydratedLogRunIds) return;
+    const store = getSettledLegacyTranscriptStore(queryClient);
+    for (const run of runs) {
+      if (run.runtimeMode === "native") continue;
+      if (!isTerminalStatus(run.status) || run.status === "scheduled_retry") continue;
+      if (observedLiveRunIdsRef.current.has(run.id)) continue;
+      if (cachedByRunId.has(run.id)) continue;
+      if (!params.hydratedLogRunIds.has(run.id) || params.logErrorsByRun?.has(run.id)) continue;
+      const key = keyForRun(run);
+      store.delete(key);
+      store.set(key, {
+        entries: params.transcriptByRun.get(run.id) ?? [],
+        truncated: Boolean(params.truncatedRunIds?.has(run.id)),
+      });
+      while (store.size > MAX_SETTLED_LEGACY_TRANSCRIPTS) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey === undefined) break;
+        store.delete(oldestKey);
+      }
+    }
+  };
+
+  return {
+    cachedByRunId,
+    useRecordEffect: (params: Parameters<typeof recordHydrated>[0]) => {
+      useEffect(() => {
+        recordHydrated(params);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [
+        companyId,
+        queryClient,
+        runs,
+        compactHistory,
+        censorUsernameInLogs,
+        finishedAtByRunId,
+        params.transcriptByRun,
+        params.hydratedLogRunIds,
+        params.truncatedRunIds,
+        params.logErrorsByRun,
+      ]);
+    },
+  };
 }

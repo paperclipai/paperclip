@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -41,6 +42,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
     res.set("Cache-Control", "no-store").json(await invitations.resume(companyId, operatorId));
   });
   router.post(invitePath, async (req, res) => {
+    assertSupportSessionMayMintCredentials(req.actor);
     const { companyId, operatorId } = await inviteScope(req);
     z.object({}).strict().parse(req.body ?? {});
     res.set("Cache-Control", "no-store").json(await invitations.create(companyId, operatorId));
@@ -62,6 +64,7 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
   });
   router.post(path, async (req, res) => {
     const input = scope(req, true);
+    assertSupportSessionMayMintCredentials(req.actor);
     const body = z.object({ dotUrl: z.string().max(2048).optional(), replaceBindingId: z.uuid().optional() }).strict().parse(req.body ?? {});
     res.set("Cache-Control", "no-store").status(201).json(await broker.createPairing({ ...input, ...body }));
   });

@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "trigger-dev",
+  "name": "Trigger.dev",
+  "description": "Trigger background tasks, inspect runs, replay or cancel executions, and view schedules and queues via the Trigger.dev REST API.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/trigger-dev.png"
+  },
+  "urlPatterns": [
+    "https://cloud.trigger.dev/*",
+    "https://api.trigger.dev/*"
+  ],
+  "docsUrl": "https://trigger.dev/docs/management/overview",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Trigger.dev",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Trigger.dev project environment using its Secret API key (`tr_dev_...`, `tr_stg_...`, or `tr_prod_...`).",
+      "defaults": {
+        "serverUrl": "https://api.trigger.dev/api/v1"
+      },
+      "guidanceMd": "Open your Trigger.dev project dashboard → API Keys (https://cloud.trigger.dev), copy the Secret key for the target environment (`tr_dev_...` for development or `tr_prod_...` for production), and paste it here. Paperclip stores the key in its encrypted vault and sends it as `Authorization: Bearer <key>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Trigger.dev Secret API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "tr_dev_...",
+          "secret": true,
+          "helperMd": "Trigger.dev environment Secret API keys (tr_dev_..., tr_stg_..., tr_prod_...) scope access to a single project environment."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://cloud.trigger.dev",
+        "docs": "https://trigger.dev/docs/management/overview"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "trigger-dev-default-v1",
+    "version": 1,
+    "text": "Use Trigger.dev to inspect background task runs, schedules, and queues, and to trigger, cancel, or replay tasks:\n- Start with `trigger_dev_list_runs`, `trigger_dev_list_schedules`, or `trigger_dev_list_queues` to understand current environment state before mutating runs.\n- Always pass a deterministic `idempotencyKey` to `trigger_dev_trigger_task` whenever triggering side-effecting work so retries never create duplicate executions.\n- If `trigger_dev_trigger_task`, `trigger_dev_replay_run`, or `trigger_dev_cancel_run` fails with a timeout or unknown outcome, inspect `trigger_dev_list_runs` or `trigger_dev_get_run` first to verify whether the run was already created or cancelled before retrying."
+  }
+}

@@ -71,6 +71,7 @@ import {
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
+import { assertCompanyAiBillingPolicyAllowsRunEnv } from "../ai-billing-policy.js";
 import { ReviewedChatBindingNotReadyError, type ReviewedChatBindingDenialReason } from "../reviewed-chat-binding-diagnostics.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import type {
@@ -303,6 +304,7 @@ function assertLowTrustEnvConfigAllowed(envValue: unknown, source: string) {
 }
 
 export async function resolveExecutionRunAdapterConfig(input: {
+  db?: Db;
   managedAiCredentials?: boolean;
   companyId: string;
   agentId?: string | null;
@@ -589,6 +591,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     };
     for (const key of input.trustedEnvSecretKeys ?? []) secretKeys.add(key);
   }
+  if (!input.managedAiCredentials && input.db) {
+    // Only local-host execution targets inherit the server's process.env;
+    // remote targets (sandbox, ssh, plugin drivers) receive only configured env.
+    const inheritsHostEnv = !input.environmentDriver || input.environmentDriver === "local";
+    await assertCompanyAiBillingPolicyAllowsRunEnv(input.db, input.companyId, parseObject(resolvedConfig.env), {
+      hostEnv: inheritsHostEnv ? process.env : undefined,
+      adapterType: input.adapterType,
+    });
+  }
   // Pre-dispatch credential gate for codex_local: a managed Codex home with no
   // usable auth.json and an empty OPENAI_API_KEY would dispatch a run that
   // immediately fails with "no Codex credentials provisioned" (adapter_failed),
@@ -780,8 +791,6 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 
 
 export interface WakeupOptions {
-  /** Internal durable case assignment receipt. Never accepted from public wake payloads. */
-  durableCaseHandoffRequest?: { handoffId: string; wakeupRequestId: string; issueId: string; expectedIssueStatusVersion: number };
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
   /** Optional observer called with the exact skip reason when this wake is skipped. */
@@ -2407,6 +2416,7 @@ export async function buildPaperclipWakePayload(input: {
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
   const conversationMode = input.contextSnapshot.conversationMode === true;
+  const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
   const continuationSummary = conversationMode ? null : input.continuationSummary ?? null;
   const agentMessage = parseObject(
     input.contextSnapshot[PAPERCLIP_AGENT_MESSAGE_KEY],
@@ -2478,10 +2488,10 @@ export async function buildPaperclipWakePayload(input: {
       missingCommentCount += 1;
       continue;
     }
-    const allowedBodyChars = Math.min(
-      MAX_INLINE_WAKE_COMMENT_BODY_CHARS,
-      remainingBodyChars,
-    );
+    const newestBoardChatComment = boardChat && index === commentIds.length - 1;
+    const allowedBodyChars = newestBoardChatComment
+      ? remainingBodyChars
+      : Math.min(MAX_INLINE_WAKE_COMMENT_BODY_CHARS, remainingBodyChars);
     if (
       selectedComments.length >= MAX_INLINE_WAKE_COMMENTS ||
       allowedBodyChars <= 0
@@ -3104,6 +3114,47 @@ export function createHeartbeatRunPreparation(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  function mergeCheckedOutIssueIntoExecutionContext(
+    current: NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>>,
+    checkedOut: typeof issues.$inferSelect,
+  ): NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>> {
+    return {
+      ...current,
+      conversationAgentId: checkedOut.conversationAgentId,
+      conversationUserId: checkedOut.conversationUserId,
+      conversationState: checkedOut.conversationState,
+      conversationSessionGeneration: checkedOut.conversationSessionGeneration,
+      conversationBoundaryCommentId: checkedOut.conversationBoundaryCommentId,
+      id: checkedOut.id,
+      identifier: checkedOut.identifier,
+      title: checkedOut.title,
+      titleNeedsGeneration: checkedOut.titleNeedsGeneration,
+      description: checkedOut.description,
+      status: checkedOut.status,
+      workMode: checkedOut.workMode,
+      reviewPolicy: checkedOut.reviewPolicy,
+      priority: checkedOut.priority,
+      projectId: checkedOut.projectId,
+      projectWorkspaceId: checkedOut.projectWorkspaceId,
+      executionWorkspaceId: checkedOut.executionWorkspaceId,
+      executionWorkspacePreference: checkedOut.executionWorkspacePreference,
+      assigneeAgentId: checkedOut.assigneeAgentId,
+      assigneeAdapterOverrides: checkedOut.assigneeAdapterOverrides,
+      executionPolicy: checkedOut.executionPolicy,
+      executionState: checkedOut.executionState,
+      executionWorkspaceSettings: checkedOut.executionWorkspaceSettings,
+      parentId: checkedOut.parentId,
+      createdByUserId: checkedOut.createdByUserId,
+      responsibleUserId: checkedOut.responsibleUserId,
+      originKind: checkedOut.originKind,
+      originId: checkedOut.originId,
+      originRunId: checkedOut.originRunId,
+      originIdentityContextId: checkedOut.originIdentityContextId,
+      continuationIdentityContextId: checkedOut.continuationIdentityContextId,
+      updatedAt: checkedOut.updatedAt,
+    };
+  }
+
   async function getPinnedSkillTestContext(companyId: string, issueId: string) {
     const row = await db
       .select({
@@ -3394,6 +3445,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     listCompanyAgentOrgRows,
     groupAgentOrgRowsByCompany,
     getIssueExecutionContext,
+    mergeCheckedOutIssueIntoExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
     resolveResponsibleUserIdForRunSeed,

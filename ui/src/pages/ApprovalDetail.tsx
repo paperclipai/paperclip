@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
+import { accessApi } from "../api/access";
+import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -43,6 +45,13 @@ export function ApprovalDetail() {
     queryFn: () => approvalsApi.listComments(approvalId!),
     enabled: !!approvalId,
   });
+
+  const { data: directory } = useQuery({
+    queryKey: queryKeys.access.companyUserDirectory(approval?.companyId ?? ""),
+    queryFn: () => accessApi.listUserDirectory(approval!.companyId),
+    enabled: !!approval?.companyId && !!comments?.some((comment) => comment.authorUserId),
+  });
+  const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
 
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
@@ -341,7 +350,7 @@ export function ApprovalDetail() {
                     />
                   </Link>
                 ) : (
-                  <Identity name="Board" size="sm" />
+                  <Identity name={users.get(comment.authorUserId ?? "")?.label ?? "User"} avatarUrl={users.get(comment.authorUserId ?? "")?.image} size="sm" />
                 )}
                 <span className="text-xs text-muted-foreground">
                   {new Date(comment.createdAt).toLocaleString()}

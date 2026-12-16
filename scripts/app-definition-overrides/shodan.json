@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "slug": "shodan",
+  "name": "Shodan",
+  "description": "Inspect Shodan API credits, resolve DNS and reverse-DNS records, browse crawled ports and protocols, and look up internet-facing host intelligence via the Shodan REST API.",
+  "categories": [
+    "developer",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/shodan.png"
+  },
+  "urlPatterns": [
+    "https://www.shodan.io/*",
+    "https://account.shodan.io/*",
+    "https://api.shodan.io/*"
+  ],
+  "docsUrl": "https://developer.shodan.io/api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developer.shodan.io/api",
+    "read": [
+      "shodan_get_api_info",
+      "shodan_dns_resolve",
+      "shodan_dns_reverse",
+      "shodan_list_ports",
+      "shodan_list_protocols",
+      "shodan_get_host"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "shodan-default-v1",
+    "version": 1,
+    "text": "Use this read-only Shodan integration for internet asset discovery, DNS lookups, crawled port and protocol reference queries, and host intelligence; it never initiates scans or modifies external infrastructure. Check account plan and remaining credits before running paid host lookups, keep list queries bounded with pagination or filters, and if an endpoint returns a plan-tier restriction or rate limit, report the exact status without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Shodan",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Shodan using your Shodan API key for DNS lookups, port/protocol reference, and host intelligence.",
+      "defaults": {
+        "serverUrl": "https://api.shodan.io"
+      },
+      "guidanceMd": "Open your Shodan Account Overview (https://account.shodan.io/), copy your API Key, and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Shodan API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Shodan API key",
+          "secret": true,
+          "helperMd": "Find your API Key at https://account.shodan.io/."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://account.shodan.io/",
+        "docs": "https://developer.shodan.io/api"
+      }
+    }
+  ]
+}

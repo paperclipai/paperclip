@@ -304,25 +304,31 @@ exposes the `TelemetryTransport` seam on `TelemetryClient`:
   event carries `attributed_via`: `request`, `task_creator`, `task_assigner`,
   `run_owner`, or `none`. The collector path never reads this scope, so the
   self-hosted envelope does not change.
-- `task_id` is a Cloud-only direct property, like `stack_id`. It is not in the
-  generated contract and is never a dimension. The emit sites for
-  `task.completed`, `task.blocked`, `plan.created`, `artifact.created`, and
-  `interaction.created` put the task's id in the same scope
-  (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
+- `task_id` and `run_id` are Cloud-only direct properties, like `stack_id` and
+  `stack_url`. They are not in the generated contract as direct context fields.
+  The emit sites for `task.completed`, `task.blocked`, `plan.created`,
+  `artifact.created`, and `interaction.created` put the task's id in the same
+  scope (`withTelemetryActor({ companyId, person, taskId }, fn)`, through
   `emitAfterCommit` in `server/src/services/product-telemetry.ts`).
-  `buildPostHogDirectEvent` adds it as the raw `task_id`, so a Cloud event can
-  be linked to its task. The collector path never reads it, so self-hosted
-  installs send no `task_id`, not even a hash.
+  `emitAgentTaskRun` in `server/src/services/agent-task-run-telemetry.ts` puts
+  the run's id in the same scope (`withTelemetryActor({ companyId, person,
+  runId }, fn)`). `buildPostHogDirectEvent` adds `task_id`, `run_id`, and the
+  stack's canonical origin `stack_url` (kept in sync with Cloud runtime
+  identity claims) so a Cloud event can be linked to its stack, task, and run,
+  and folds scoped `task_id` / `run_id` into the deterministic PostHog uuid.
+  The collector path never reads this scope or `stack_url`, so self-hosted
+  installs send no `run_id`, no `stack_url`, and no extra `task_id`.
 
 Cloud is Paperclip's own service under the Cloud terms, so its events carry
-real identifiers: raw agent and task ids, the stack id, and the company and
-acting user ids when known. Event names, dimension names, metadata keys, the
-deterministic event uuid, and enum fallback normalization stay the same as the
-collector path, so existing insights keep working. Request headers from the
-browser SDK only link an event to a browser session. They never set identity
-or grant access. Do not use this path to send fields that are not in the
-generated contract, other than the Cloud-only context properties described
-above (`stack_id`, `company_id`, `user_id`, `attributed_via`, `task_id`).
+real identifiers: raw agent, task, and run ids, the stack id and stack URL, and
+the company and acting user ids when known. Event names, dimension names,
+metadata keys, the deterministic event uuid, and enum fallback normalization
+stay the same as the collector path, so existing insights keep working. Request
+headers from the browser SDK only link an event to a browser session. They
+never set identity or grant access. Do not use this path to send fields that
+are not in the generated contract, other than the Cloud-only context properties
+described above (`stack_id`, `stack_url`, `company_id`, `user_id`,
+`attributed_via`, `task_id`, `run_id`).
 
 On each start, a Cloud server with direct delivery also sends one
 `cloud.workspace_started` event and a workspace `$groupidentify`, straight

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createActionsReader, readSourceVerification, runnerChaosEvalsJob, sourceVerificationJob, waitForSourceVerification, SourceVerificationDeferred } from "./cloud-source-verification.mjs";
 
-import { releaseAdmitted, deferredProducer, requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
+import { releaseAdmitted, deferredProducer, requestDeferredProducer, readMigratorPublication, sourceAdmissionJob, migratorAdmissionJob, dockerMasterAdmitJob, createReleaseRerunner } from "./cloud-release-admission.mjs";
 
 import { cancelImageRun, runnerWaits, watchReleaseSource } from "./watch-release-source.mjs";
 
@@ -30,6 +30,13 @@ function runAdmissionCli({ active = false, imageOnly = false, repositoryName = "
         if (path.endsWith("/workflows/21/runs")) return Response.json({ total_count: active ? 1 : 0, workflow_runs: active ? [run] : [] });
         if (path.endsWith("/workflows/22/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
         if (path.endsWith("/runs/77")) return Response.json(run);
+        if (path.endsWith("/runs/77/attempts/1/jobs")) {
+          return Response.json({
+            total_count: 1,
+            jobs: [{ id: 88, run_id: 77, run_attempt: 1, head_sha: "a".repeat(40),
+              name: "Admit master image build", status: "completed", conclusion: "success" }],
+          });
+        }
         throw new Error("Unexpected admission request path");
       };
     };
@@ -200,13 +207,19 @@ test("incomplete discovery and API failures cannot bless a release", async () =>
 test("a missing or pending source proof waits and has a bounded deadline", async () => {
   let time = 0;
   let polls = 0;
+  let workflowLookups = 0;
   const { api } = fixture({ runs: [] });
   await assert.rejects(waitForSourceVerification(sha, {
-    api: async (path) => { if (path.endsWith(".yml")) polls += 1; return api(path); },
+    api: async (path) => {
+      if (path.endsWith(".yml")) workflowLookups += 1;
+      if (path.includes("/runs?")) polls += 1;
+      return api(path);
+    },
     now: () => time, sleep: async (ms) => { time += ms; }, timeoutMs: 50, intervalMs: 30, log: () => {},
   }), /timed out/);
   assert.equal(time, 50);
   assert.equal(polls, 2);
+  assert.equal(workflowLookups, 1);
 });
 
 test("pending verification succeeds when its exact job completes", async () => {
@@ -406,14 +419,15 @@ describe("image build source monitor", () => {
     assert.equal(f.cancellations.length, 1);
   });
 
-  test("a rerun racing a failed job is retried rather than canceling the image", async () => {
+  test("a rerun racing a failed job is retried after the 10s default interval rather than canceling the image", async () => {
     const f = fixture({ jobs: [{ ...proof, name: "General tests", conclusion: "failure" }],
       current: { ...sourceRun, run_attempt: 2 } });
-    let time = 0;
+    let time = 0, waits = [];
     const api = f.api;
     f.api = async path => time > 0 ? fixture().api(path) : api(path);
-    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { time += ms; } });
+    const result = await watchReleaseSource({ ...f, now: () => time, sleep: async ms => { waits.push(ms); time += ms; } });
     assert.equal(result.jobId, proof.id);
+    assert.deepEqual(waits, [10_000]);
     assert.deepEqual(f.cancellations, []);
   });
 
@@ -516,7 +530,9 @@ describe("release candidate admission", () => {
     for (const file of ["docker.yml", "release.yml"]) {
       const f = fixture();
       assert.equal(await releaseAdmitted(sha, f), false);
-      f.runs[file] = [run(file)];
+      const active = run(file);
+      f.runs[file] = [active];
+      if (file === "docker.yml") f.jobs[active.id] = [job(active, dockerMasterAdmitJob, "success")];
       assert.equal(await releaseAdmitted(sha, f), true);
       assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), file === "docker.yml");
       for (const status of ["queued", "pending", "completed"]) {
@@ -524,6 +540,43 @@ describe("release candidate admission", () => {
         assert.equal(await releaseAdmitted(sha, f), false, status);
       }
     }
+  });
+
+  test("a docker.yml run waiting in Admit master image build or with no active jobs does not admit downstream release checks yet", async () => {
+    const f = fixture();
+    const dockerRun = run("docker.yml");
+    f.runs["docker.yml"] = [dockerRun];
+
+    // Empty or queued-only job lists fail closed (GitHub can mark a run
+    // in_progress before its admit job appears in the jobs API).
+    f.jobs[dockerRun.id] = [];
+    assert.equal(await releaseAdmitted(sha, f), false, "empty job list");
+    assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), false, "imageOnly empty job list");
+    f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "queued" }];
+    assert.equal(await releaseAdmitted(sha, f), false, "queued-only legacy job list");
+
+    for (const [status, conclusion] of [
+      ["queued", null],
+      ["in_progress", null],
+      ["completed", "cancelled"],
+      ["completed", "failure"],
+    ]) {
+      f.jobs[dockerRun.id] = [{
+        ...job(dockerRun, dockerMasterAdmitJob, conclusion),
+        status,
+      }];
+      assert.equal(await releaseAdmitted(sha, f), false, `${status}/${conclusion}`);
+      assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), false, `imageOnly ${status}/${conclusion}`);
+    }
+
+    // Once Admit master image build succeeds, downstream release checks are admitted.
+    f.jobs[dockerRun.id] = [job(dockerRun, dockerMasterAdmitJob, "success")];
+    assert.equal(await releaseAdmitted(sha, f), true);
+    assert.equal(await releaseAdmitted(sha, { ...f, imageOnly: true }), true);
+
+    // Backwards compatibility: a legacy in-flight docker.yml run with no admit job still admits.
+    f.jobs[dockerRun.id] = [{ ...job(dockerRun, "build-and-push", null), status: "in_progress" }];
+    assert.equal(await releaseAdmitted(sha, f), true);
   });
 
   test("manual and retry requests admit exact source without consumer discovery", async () => {
@@ -572,6 +625,7 @@ describe("release candidate admission", () => {
           const f = fixture();
           const active = run(file);
           f.runs[file] = [active];
+          if (file === "docker.yml") f.jobs[active.id] = [job(active, dockerMasterAdmitJob, "success")];
           if (changedAttempt) f.current[active.id] = { ...active, run_attempt: 2 };
           const api = f.api;
           let reads = 0;
@@ -609,6 +663,52 @@ describe("release candidate admission", () => {
       await requestDeferredProducer(f);
       assert.equal(f.writes.length, 1);
     }
+  });
+
+  test("external Check Runs attached to the github-actions check suite do not block deferred producer retries or fail-fast checks", async () => {
+    const externalCheckRun = producer => ({
+      id: 150124418514,
+      run_id: producer.id,
+      run_attempt: producer.run_attempt,
+      head_sha: producer.head_sha,
+      name: "Core source verification",
+      status: "in_progress",
+      conclusion: null,
+      labels: [],
+      runner_id: null,
+      steps: [],
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+    });
+
+    for (const file of ["cloud-readiness.yml", "cloud-migrator-artifacts.yml"]) {
+      const f = fixture(file);
+      const producer = f.runs[file][0];
+      f.jobs[producer.id].push(externalCheckRun(producer));
+      assert.equal(deferredProducer(f.jobs[producer.id], producer, f.admissionJob), true, file);
+      assert.equal(await requestDeferredProducer(f), "pending", file);
+      assert.deepEqual(f.writes, [`/repos/paperclipai/paperclip/actions/runs/${producer.id}/rerun`], file);
+    }
+
+    // Cloud readiness deferred with an external check run attached must throw
+    // SourceVerificationDeferred (not SourceVerificationFailed).
+    const deferredReadiness = fixture("cloud-readiness.yml");
+    const readinessRun = deferredReadiness.runs["cloud-readiness.yml"][0];
+    deferredReadiness.jobs[readinessRun.id].push({ ...externalCheckRun(readinessRun), status: "completed", conclusion: "failure" });
+    await assert.rejects(readSourceVerification(sha, deferredReadiness.api, { failFast: true }), SourceVerificationDeferred);
+
+    // A real workflow job (with an /actions/runs/.../job/... URL or runner/labels)
+    // that is in_progress or failed must NEVER be ignored as an external check run.
+    const realJobFixture = fixture("cloud-migrator-artifacts.yml");
+    const migratorRun = realJobFixture.runs["cloud-migrator-artifacts.yml"][0];
+    realJobFixture.jobs[migratorRun.id].push({
+      ...externalCheckRun(migratorRun),
+      id: 999,
+      name: "publish",
+      html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/999`,
+    });
+    assert.equal(deferredProducer(realJobFixture.jobs[migratorRun.id], migratorRun, migratorAdmissionJob), false);
+    assert.equal(await requestDeferredProducer(realJobFixture), "finished");
+    assert.deepEqual(realJobFixture.writes, []);
   });
 
   test("failed, incomplete, ambiguous, or mismatched work is never automatically retried", async () => {
@@ -663,6 +763,118 @@ describe("release candidate admission", () => {
     await assert.rejects(readSourceVerification(sha, f.api), SourceVerificationDeferred);
     delete f.current[completed.id];
     assert.equal(await readSourceVerification(sha, f.api), undefined);
+  });
+
+  test("a deferred completion racing transitioning jobs re-reads jobs instead of becoming a source failure", async () => {
+    const f = fixture();
+    const completed = f.runs[f.file][0];
+    f.runs[f.file] = [{ ...completed, status: "in_progress", conclusion: null }];
+    f.current[completed.id] = completed;
+    const settledJobs = [
+      job(completed, sourceAdmissionJob, "success"),
+      job(completed, "Runner chaos evals (not a publication gate)", "skipped"),
+      job(completed, sourceVerificationJob, "skipped"),
+      job(completed, "verify", "skipped"),
+    ];
+    let jobCalls = 0;
+    const api = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        jobCalls += 1;
+        return {
+          jobs: jobCalls === 1
+            ? [
+                settledJobs[0],
+                settledJobs[1],
+                settledJobs[2],
+                { ...settledJobs[3], status: "queued", conclusion: null },
+              ]
+            : settledJobs,
+        };
+      }
+      return f.api(path);
+    };
+    await assert.rejects(readSourceVerification(sha, api, { failFast: true }), SourceVerificationDeferred);
+    assert.equal(jobCalls, 2);
+
+    // If GitHub's jobs endpoint is still transitioning even on the re-read,
+    // wait for the next poll rather than cancelling the image build.
+    const apiStillTransitioning = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        return {
+          jobs: [
+            settledJobs[0],
+            settledJobs[1],
+            settledJobs[2],
+            { ...settledJobs[3], status: "queued", conclusion: null },
+          ],
+        };
+      }
+      return f.api(path);
+    };
+    assert.equal(await readSourceVerification(sha, apiStillTransitioning, { failFast: true }), undefined);
+
+    // A genuinely skipped source proof after verify ran still fails closed.
+    const apiVerifyRanProofSkipped = async path => {
+      if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+        return {
+          jobs: [
+            settledJobs[0],
+            settledJobs[1],
+            settledJobs[2],
+            { ...settledJobs[3], conclusion: "success" },
+          ],
+        };
+      }
+      return f.api(path);
+    };
+    await assert.rejects(
+      readSourceVerification(sha, apiVerifyRanProofSkipped, { failFast: true }),
+      /did not pass/,
+    );
+
+    // If the run is already completed/success while the first jobs snapshot
+    // lagged with an unsettled proof job, re-reading jobs accepts the proof
+    // only after re-confirming the run attempt has not changed.
+    for (const attemptBumped of [false, true]) {
+      f.runs[f.file] = [completed];
+      let refreshJobCalls = 0;
+      let runReads = 0;
+      const apiRefreshedProof = async path => {
+        if (path.includes(`/runs/${completed.id}/attempts/1/jobs?`)) {
+          refreshJobCalls += 1;
+          return {
+            jobs: refreshJobCalls === 1
+              ? [
+                  settledJobs[0],
+                  settledJobs[1],
+                  { ...settledJobs[2], status: "in_progress", conclusion: null },
+                  { ...settledJobs[3], conclusion: "success" },
+                ]
+              : [
+                  settledJobs[0],
+                  settledJobs[1],
+                  { ...settledJobs[2], status: "completed", conclusion: "success" },
+                  { ...settledJobs[3], conclusion: "success" },
+                ],
+          };
+        }
+        if (path.endsWith(`/runs/${completed.id}`)) {
+          runReads += 1;
+          return runReads >= 2 && attemptBumped
+            ? { ...completed, run_attempt: 2 }
+            : completed;
+        }
+        return f.api(path);
+      };
+      const result = await readSourceVerification(sha, apiRefreshedProof, { failFast: true });
+      if (attemptBumped) {
+        assert.equal(result, undefined);
+      } else {
+        assert.deepEqual(result, { sha, runId: completed.id, attempt: 1, jobId: settledJobs[2].id });
+      }
+      assert.equal(refreshJobCalls, 2);
+      assert.equal(runReads, 2);
+    }
   });
 
   test("a competing consumer's accepted retry does not fail the losing consumer", async () => {
@@ -829,4 +1041,124 @@ test("ETags are kept per path", async () => {
   await api("/repos/a");
   assert.deepEqual(await api("/repos/b"), { id: "b" });
   assert.deepEqual(requests.map((r) => r.sent), [null, null]);
+});
+
+test("external Check Runs attached to a Check Suite do not wedge deferred producer admission or fail source verification", async () => {
+  const targetSha = "b".repeat(40);
+  const migratorRun = {
+    id: 48825137657,
+    workflow_id: 42,
+    path: ".github/workflows/cloud-migrator-artifacts.yml",
+    run_attempt: 1,
+    head_sha: targetSha,
+    head_branch: "master",
+    event: "push",
+    status: "completed",
+    conclusion: "success",
+    repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+    head_repository: { id: 1170821064, full_name: "paperclipai/paperclip" },
+  };
+  const externalCheckRun = {
+    id: 150124418514,
+    run_id: migratorRun.id,
+    run_attempt: 1,
+    head_sha: targetSha,
+    name: "Core source verification",
+    status: "in_progress",
+    conclusion: null,
+    runner_id: null,
+    html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+  };
+  const migratorJobs = [
+    {
+      id: 150124201117,
+      run_id: migratorRun.id,
+      run_attempt: 1,
+      head_sha: targetSha,
+      name: migratorAdmissionJob,
+      status: "completed",
+      conclusion: "success",
+      html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/150124201117`,
+    },
+    {
+      id: 150124343526,
+      run_id: migratorRun.id,
+      run_attempt: 1,
+      head_sha: targetSha,
+      name: "publish",
+      status: "completed",
+      conclusion: "skipped",
+      html_url: `https://github.com/paperclipai/paperclip/actions/runs/${migratorRun.id}/job/150124343526`,
+    },
+    externalCheckRun,
+    {
+      ...externalCheckRun,
+      id: 150124418515,
+      name: "External deployment check",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418515",
+    },
+  ];
+  assert.equal(deferredProducer(migratorJobs, migratorRun, migratorAdmissionJob), true);
+
+  const reruns = [];
+  const api = async path => {
+    if (path.endsWith("/workflows/cloud-migrator-artifacts.yml")) return { id: 42, path: migratorRun.path };
+    if (path.includes("/workflows/42/runs?")) return { total_count: 1, workflow_runs: [migratorRun] };
+    if (path.includes(`/runs/${migratorRun.id}/attempts/1/jobs?`)) return { total_count: migratorJobs.length, jobs: migratorJobs };
+    if (path.endsWith(`/runs/${migratorRun.id}`)) return migratorRun;
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  const state = await requestDeferredProducer({
+    file: "cloud-migrator-artifacts.yml",
+    sha: targetSha,
+    admissionJob: migratorAdmissionJob,
+    api,
+    rerun: async path => { reruns.push(path); },
+  });
+  assert.equal(state, "pending");
+  assert.deepEqual(reruns, [`/repos/paperclipai/paperclip/actions/runs/${migratorRun.id}/rerun`]);
+
+  const readinessRun = {
+    ...migratorRun,
+    id: 99,
+    workflow_id: 123,
+    path: ".github/workflows/cloud-readiness.yml",
+  };
+  const readinessJobs = [
+    {
+      id: 111,
+      run_id: 99,
+      run_attempt: 1,
+      head_sha: targetSha,
+      name: "Cloud source verified v1",
+      status: "completed",
+      conclusion: "success",
+      html_url: "https://github.com/paperclipai/paperclip/actions/runs/99/job/111",
+    },
+    {
+      ...externalCheckRun,
+      run_id: 99,
+      status: "completed",
+      conclusion: "failure",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418514",
+    },
+    {
+      ...externalCheckRun,
+      id: 150124418515,
+      run_id: 99,
+      name: "External deployment check",
+      status: "completed",
+      conclusion: "failure",
+      html_url: "https://github.com/paperclipai/paperclip/runs/150124418515",
+    },
+  ];
+  const readinessApi = async path => {
+    if (path.endsWith("/workflows/cloud-readiness.yml")) return { id: 123, path: readinessRun.path };
+    if (path.includes("/workflows/123/runs?")) return { total_count: 1, workflow_runs: [readinessRun] };
+    if (path.includes("/runs/99/attempts/1/jobs?")) return { jobs: readinessJobs };
+    if (path.endsWith("/runs/99")) return readinessRun;
+    throw new Error(`Unexpected request: ${path}`);
+  };
+  const proof = await readSourceVerification(targetSha, readinessApi, { failFast: true });
+  assert.equal(proof?.jobId, 111);
 });

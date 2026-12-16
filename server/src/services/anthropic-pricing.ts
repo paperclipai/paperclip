@@ -67,8 +67,10 @@ function resolveAnthropicRateCard(model: string | null | undefined): { card: Rat
   if (!model) return null;
   const normalized = normalizeAnthropicModelId(model);
   if (!normalized) return null;
-  if (Object.hasOwn(ANTHROPIC_RATE_CARDS, normalized)) {
-    return { card: ANTHROPIC_RATE_CARDS[normalized], fallbackFamily: null };
+  for (const id of [normalized, normalized.replace(/-\d{8}$/, "")]) {
+    if (Object.hasOwn(ANTHROPIC_RATE_CARDS, id)) {
+      return { card: ANTHROPIC_RATE_CARDS[id], fallbackFamily: null };
+    }
   }
   const family = anthropicModelFamily(normalized);
   if (family && Object.hasOwn(ANTHROPIC_FAMILY_MAX_RATE_CARDS, family)) {
