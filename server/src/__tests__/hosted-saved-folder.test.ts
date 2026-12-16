@@ -1,9 +1,9 @@
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { environments, executionWorkspaces, issues, projectWorkspaces } from "@paperclipai/db";
 import { captureDirectorySnapshot, directorySnapshotSha256, disposeDirectorySnapshot, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
@@ -164,6 +164,40 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
       base.input.run.runnerProfileJson = { ...base.input.run.runnerProfileJson, nativeWorkspaceSync: await record(base) };
       await expect(prepareHeartbeatWorkspace(db, base.input)).rejects.toThrow();
       expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
+    }, 90_000);
+  });
+
+  describe("an ordinary task without a saved folder", () => {
+    const managedProject = async (base: Base) => {
+      const folder = path.join(home, "instances", process.env.PAPERCLIP_INSTANCE_ID ?? "default", "projects", base.issue.companyId, base.issue.projectId!, "_default");
+      await mkdir(path.dirname(folder), { recursive: true });
+      await rename(base.source, folder);
+      await db.update(projectWorkspaces).set({ cwd: folder }).where(eq(projectWorkspaces.projectId, base.issue.projectId!));
+    };
+    it.each<[string, boolean, (base: Base) => Promise<unknown>]>([
+      ["no project", false, async ({ input, issue }) => {
+        await db.update(issues).set({ projectId: null, projectWorkspaceId: null }).where(eq(issues.id, issue.id));
+        input.task.issueRef = { ...input.task.issueRef!, projectId: null, projectWorkspaceId: null };
+        input.task.context = { issueId: issue.id }; }],
+      ["a managed project", false, managedProject],
+      ["its own worktree", true, managedProject],
+    ])("takes the same path with the setting on, with %s", async (_name, isolated, change) => {
+      const results = [];
+      for (hosted of [false, true]) {
+        await db.execute(sql`truncate table companies restart identity cascade`);
+        const base = await setup(isolated);
+        await change(base);
+        const normal = (value: unknown) => JSON.stringify(value).replaceAll(base.issue.companyId, "company").replaceAll(base.issue.id, "task")
+          .replaceAll(base.issue.projectId!, "project").replaceAll(base.issue.projectWorkspaceId!, "source");
+        const first = await prepareHeartbeatWorkspace(db, base.input);
+        await reuse(base.input, first.persistedExecutionWorkspace!);
+        const next = await prepareHeartbeatWorkspace(db, base.input);
+        expect(next.persistedExecutionWorkspace!.id).toBe(first.persistedExecutionWorkspace!.id);
+        for (const run of [first, next]) expect(run.resolvedWorkspace.unusedSavedFolder).toBeUndefined();
+        results.push([first, next].map(({ executionWorkspace: used, resolvedWorkspace: source }) => normal({
+          cwd: used.cwd, strategy: used.strategy, source: source.source, base: source.cwd, warnings: [...used.warnings, ...source.warnings] })));
+      }
+      expect(results[1]).toEqual(results[0]);
     }, 90_000);
   });
 
