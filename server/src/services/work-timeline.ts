@@ -1,6 +1,6 @@
 import { withAgentAppearance } from "@paperclipai/shared";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
-import { union } from "drizzle-orm/pg-core";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -311,11 +311,11 @@ export function workTimelineService(db: Db) {
           .orderBy(desc(issues.updatedAt))
           .limit(MAX_SOURCE_ROWS),
       () =>
-        union(
+        unionAll(
           // Finished runs overlapping [from, to]: uses heartbeat_runs_company_finished_idx
           // and stops at finished_at < from without scanning historical runs.
           db
-            .select({ issueId: runContextIssueId })
+            .select({ issueId: runContextIssueId, createdAt: heartbeatRuns.createdAt })
             .from(heartbeatRuns)
             .where(
               and(
@@ -325,12 +325,10 @@ export function workTimelineService(db: Db) {
                 sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`,
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
               ),
-            )
-            .orderBy(desc(heartbeatRuns.finishedAt))
-            .limit(MAX_SOURCE_ROWS),
+            ),
           // Live unfinished runs overlapping [from, to]: uses heartbeat_runs_company_live_ctx_issue_idx.
           db
-            .select({ issueId: runContextIssueId })
+            .select({ issueId: runContextIssueId, createdAt: heartbeatRuns.createdAt })
             .from(heartbeatRuns)
             .where(
               and(
@@ -340,26 +338,25 @@ export function workTimelineService(db: Db) {
                 runOverlapsWindow(from, to),
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
               ),
-            )
-            .orderBy(desc(heartbeatRuns.createdAt))
-            .limit(MAX_SOURCE_ROWS),
+            ),
           // Any other unfinished runs created inside [from, to]: bounded on created_at index.
           db
-            .select({ issueId: runContextIssueId })
+            .select({ issueId: runContextIssueId, createdAt: heartbeatRuns.createdAt })
             .from(heartbeatRuns)
             .where(
               and(
                 eq(heartbeatRuns.companyId, input.companyId),
+                notInArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
                 isNull(heartbeatRuns.finishedAt),
                 gte(heartbeatRuns.createdAt, from),
                 lte(heartbeatRuns.createdAt, to),
                 runOverlapsWindow(from, to),
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
               ),
-            )
-            .orderBy(desc(heartbeatRuns.createdAt))
-            .limit(MAX_SOURCE_ROWS),
-        ),
+            ),
+        )
+          .orderBy(desc(heartbeatRuns.createdAt))
+          .limit(MAX_SOURCE_ROWS),
       () =>
         db
           .select({ issueId: activityLog.entityId })

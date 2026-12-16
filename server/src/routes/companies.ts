@@ -469,6 +469,44 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
 
     const query = timelineQuerySchema.parse(req.query);
     const timeline = workTimelineService(db);
+    // Board actors are fully authorized by company_scope:read + issueReadSqlCondition
+    // (privacy + personal conversation filters). Agent actors may additionally hit
+    // per-issue or per-project executionPolicy trust boundaries (e.g. low_trust_review),
+    // so keep the issue:read policy check for agent callers.
+    const canReadIssue = req.actor.type === "agent"
+      ? async (issue: {
+          id: string;
+          companyId: string;
+          projectId: string | null;
+          parentId: string | null;
+          assigneeAgentId: string | null;
+          assigneeUserId: string | null;
+          status: string;
+        }) => {
+          const decision = await access.decide({
+            actor: req.actor,
+            action: "issue:read",
+            resource: {
+              type: "issue",
+              companyId: issue.companyId,
+              issueId: issue.id,
+              projectId: issue.projectId,
+              parentIssueId: issue.parentId,
+              assigneeAgentId: issue.assigneeAgentId,
+              assigneeUserId: issue.assigneeUserId,
+              status: issue.status,
+            },
+            scope: {
+              issueId: issue.id,
+              projectId: issue.projectId,
+              parentIssueId: issue.parentId,
+              assigneeAgentId: issue.assigneeAgentId,
+              assigneeUserId: issue.assigneeUserId,
+            },
+          });
+          return decision.allowed;
+        }
+      : undefined;
     const result = await timeline.getTimeline({
       companyId,
       from: parseDateQuery(query.from, "from"),
@@ -480,6 +518,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       limit: parseIntegerQuery(query.limit, "limit"),
       offset: parseIntegerQuery(query.offset, "offset"),
       readCondition: await issueReadSqlCondition(db, req.actor),
+      canReadIssue,
     });
     res.json(result);
   });
