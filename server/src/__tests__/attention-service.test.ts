@@ -925,7 +925,13 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       severity: "low",
       whyNow: "Worker mentioned you in a comment.",
     });
-    expect(items[0]?.subject).toMatchObject({ kind: "issue", id: issueId, identifier: "ATM-1" });
+    expect(items[0]?.subject).toMatchObject({
+      kind: "mention",
+      id: comment.id,
+      identifier: "ATM-1",
+      metadata: { issueId, commentId: comment.id },
+    });
+    expect(items[0]?.relatedIssue).toMatchObject({ kind: "issue", id: issueId, identifier: "ATM-1" });
     expect(items[0]?.detail).toMatchObject({ kind: "mention", commentId: comment.id });
 
     const otherFeed = await attentionService(db).list(companyId, { userId: "other-user" });

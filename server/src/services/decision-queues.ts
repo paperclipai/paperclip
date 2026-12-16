@@ -14,6 +14,7 @@ import {
   decisionTriageEvents,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issueWorkProducts,
@@ -287,11 +288,20 @@ async function sourceIssueId(
       return { exists: Boolean(row), issueId: null };
     }
     case "mention": {
-      const row = await db.select({ id: issues.id })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), eq(issues.id, sourceId), attentionIssueCondition()))
+      const row = await db.select({ issueId: issueComments.issueId })
+        .from(issueComments)
+        .innerJoin(issues, and(
+          eq(issues.id, issueComments.issueId),
+          eq(issues.companyId, companyId),
+          attentionIssueCondition(),
+        ))
+        .where(and(
+          eq(issueComments.companyId, companyId),
+          eq(issueComments.id, sourceId),
+          isNull(issueComments.deletedAt),
+        ))
         .then((rows) => rows[0] ?? null);
-      return { exists: Boolean(row), issueId: row?.id ?? null };
+      return { exists: Boolean(row), issueId: row?.issueId ?? null };
     }
     case "budget_alert": {
       const row = await db.select({ id: budgetIncidents.id })

@@ -29,6 +29,7 @@ export type AttentionSubjectKind =
   | "decision"
   | "issue"
   | "interaction"
+  | "mention"
   | "join_request"
   | "recovery_action"
   | "run"
