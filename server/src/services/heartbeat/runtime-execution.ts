@@ -276,6 +276,26 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+export async function dispatchWithAdmissionTiming<T>(
+  runId: string,
+  admit: (
+    providerDispatch: (markDispatchStarted: () => void) => Promise<T>,
+  ) => Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }>,
+  dispatch: (markDispatchStarted: () => void) => Promise<T>,
+): Promise<{ dispatched: true; resultPromise: Promise<T> } | { dispatched: false }> {
+  const admissionStartedAtMs = Date.now();
+  const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
+    recordPreDispatchPhase(runId, {
+      name: "execution.dispatch_admission",
+      startedAtMs: admissionStartedAtMs,
+      endedAtMs: Date.now(),
+      outcome: "ok",
+    });
+    return dispatch(markDispatchStarted);
+  });
+  return measureRunPhase("execution.dispatch_admission", () => admit(providerDispatch));
+}
+
 export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExecutionInput): Promise<HeartbeatRuntimeExecutionResult> {
   const { run, agent, options } = input;
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
@@ -294,17 +314,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       return { dispatched: false };
     }
-    const admissionStartedAtMs = Date.now();
-    const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
-      recordPreDispatchPhase(run.id, {
-        name: "execution.dispatch_admission",
-        startedAtMs: admissionStartedAtMs,
-        endedAtMs: Date.now(),
-        outcome: "ok",
-      });
-      return dispatch(markDispatchStarted);
-    });
-    return measureRunPhase("execution.dispatch_admission", () => dispatchResolvedInteractionContinuationWithAtomicGate(providerDispatch));
+    return dispatchWithAdmissionTiming(run.id, dispatchResolvedInteractionContinuationWithAtomicGate, dispatch);
   };
   const { identityRedactor, appendIdentityRedactedLog, onLog, onAdapterEvent, onAdapterEventBatch, onAdapterMeta } = input.output;
   const { executionWorkspacesSvc, instanceSettings, envOrchestrator, upsertTaskSession, getRun, cancelRunInternal, enqueueWakeup, persistRunProcessMetadata, recordCurrentHeartbeatRunRuntimeProgress, dispatchPendingNativeStatusWakeups } = input.services;
