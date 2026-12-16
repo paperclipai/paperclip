@@ -15,9 +15,8 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { accessService } from "../services/access.js";
 import { secretService } from "../services/secrets.js";
-import {
-  assertCredentialDestination, recordExistingCredentialDestinations,
-} from "../services/connection-credential-destination.js";
+import { assertCredentialDestination } from "../services/connection-credential-destination.js";
+import { recordExistingCredentialDestinations } from "../services/connection-credential-destination-startup.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";

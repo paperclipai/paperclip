@@ -1,12 +1,9 @@
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { companySecrets, connectionGrants, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import {
-  CONNECTABLE_APP_DEFINITIONS,
-  connectionSourceSlug,
   getConnectableAppDefinition,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isGoogleWorkspaceConnectorProfileId,
-  isPluginAppSlug,
   isRemoteMcpConnectorMethod,
   resolveConnectionMethodServerUrl,
   type AppDefinition,
@@ -16,7 +13,6 @@ import {
 import { conflict, unprocessable } from "../errors.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
 import { connectionMethodForConnection } from "./tool-access/connection-methods.js";
-import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { configuredTokenBrokerExchangeUrls } from "./tool-access/token-broker/configuration.js";
 
 /**
@@ -153,7 +149,7 @@ async function catalogApp(
 
 type ApplicationLabels = { key: string | null; metadata: unknown };
 
-function appFromApplication(application: ApplicationLabels | null | undefined, connection: Settings): AppDefinition | null {
+export function appFromApplication(application: ApplicationLabels | null | undefined, connection: Settings): AppDefinition | null {
   const labels = [connection.config.sourceTemplateKey, connection.transportConfig?.sourceTemplateKey];
   for (const slug of [
     /^app-gallery:([^:]+)/.exec(application?.key ?? "")?.[1],
@@ -182,7 +178,7 @@ async function matchesCatalog(
   return !credentialDestinations(connection.config).endpoint || matchesApp(await catalogApp(db, connection), connection);
 }
 
-function matchesApp(app: AppDefinition | null, connection: Pick<Connection, "transport"> & Settings): boolean {
+export function matchesApp(app: AppDefinition | null, connection: Pick<Connection, "transport"> & Settings): boolean {
   const { endpoint, tokenEndpoint } = credentialDestinations(connection.config);
   if (!endpoint) return true;
   const origins = app && catalogOrigins(app, connection);
@@ -218,14 +214,14 @@ function providerHost(app: AppDefinition, connection: Pick<Connection, "transpor
 const sameSettings = (left: Record<string, string> = {}, right: Record<string, string> = {}) =>
   HOST_SETTINGS.every((key) => left[key] === right[key]);
 
-function sameDestinations(recorded: ConnectionCredentialDestinations, current: ConnectionCredentialDestinations) {
+export function sameDestinations(recorded: ConnectionCredentialDestinations, current: ConnectionCredentialDestinations) {
   return recorded.endpoint === current.endpoint && sameSettings(recorded.settings, current.settings)
     // An endpoint first discovered after the record was written has no earlier value to compare.
     && (!recorded.tokenEndpoint || !current.tokenEndpoint || recorded.tokenEndpoint === current.tokenEndpoint)
     && (!recorded.broker || (current.broker ?? []).every((origin) => recorded.broker!.includes(origin)));
 }
 
-const ADDRESS_CHANGED_MESSAGE = "This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.";
+export const ADDRESS_CHANGED_MESSAGE = "This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.";
 
 function destinationChanged(connection: Pick<Connection, "id">) {
   return unprocessable(ADDRESS_CHANGED_MESSAGE, {
@@ -240,7 +236,7 @@ function addressInUse(connection: Pick<Connection, "id">, what = "address") {
 }
 
 /** False when another writer recorded the destinations or changed the settings first. */
-async function recordDestinations(
+export async function recordDestinations(
   db: DestinationDb, connection: Pick<Connection, "id" | "companyId" | "config">, destinations: ConnectionCredentialDestinations,
 ): Promise<boolean> {
   const rows = await db.update(toolConnections).set({ credentialDestinations: destinations }).where(and(
@@ -248,99 +244,6 @@ async function recordDestinations(
     isNull(toolConnections.credentialDestinations), eq(toolConnections.config, connection.config),
   )).returning({ id: toolConnections.id });
   return rows.length > 0;
-}
-
-/**
- * Record the destinations of connections saved before the column existed. It runs
- * at startup, before the server takes requests, so an older server that still runs
- * during a rollout cannot move a connection unnoticed. A gallery connection that
- * does not match the gallery stays unrecorded, and its credential stays unused.
- */
-export async function recordExistingCredentialDestinations(db: Db): Promise<CredentialDestinationSummary> {
-  const rows = await db.select({
-    connection: toolConnections,
-    application: { key: toolApplications.applicationKey, metadata: toolApplications.metadata },
-  }).from(toolConnections).leftJoin(toolApplications, and(
-    eq(toolApplications.id, toolConnections.applicationId), eq(toolApplications.companyId, toolConnections.companyId),
-  )).where(and(ne(toolConnections.status, "archived"), inArray(toolConnections.transport, ["mcp_remote", "rest_api"])));
-  const found = rows.map(({ connection, application }) => {
-    const app = appFromApplication(application, connection);
-    return { connection, app, outcome: startupOutcome(connection, app) };
-  });
-  const moved = found.filter(({ outcome }) => outcome === "moved" || outcome === "differs").map(({ connection }) => connection);
-  const withCredential = await connectionsHoldingSecret(db, moved);
-
-  const summary: CredentialDestinationSummary = { recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {} };
-  const skip = (reason: SkipReason, connection: Connection, app: AppDefinition | null) => {
-    const byApp = summary.skippedByReason[reason] ??= {};
-    const type = appType(connection, app);
-    summary.skipped += 1;
-    byApp[type] = (byApp[type] ?? 0) + 1;
-  };
-  await inBatches(found, async ({ connection, app, outcome }) => {
-    const holdsCredential = withCredential.has(connection.id);
-    if (outcome === "record") {
-      if (await recordDestinations(db, connection, credentialDestinations(connection.config))) summary.recorded += 1;
-      else skip("changed_during_startup", connection, app);
-    } else if (outcome === "no_address") {
-      skip("no_address", connection, app);
-    } else if (outcome === "differs") {
-      skip(holdsCredential ? "address_differs_from_catalog" : "address_differs_without_credential", connection, app);
-    } else {
-      summary.alreadyRecorded += 1;
-    }
-    if (holdsCredential && await needsAttentionForAddress(db, connection)) summary.needAttention += 1;
-  });
-  return summary;
-}
-
-const STARTUP_WRITES = 10;
-
-async function inBatches<T>(items: T[], run: (item: T) => Promise<void>): Promise<void> {
-  for (let start = 0; start < items.length; start += STARTUP_WRITES) {
-    await Promise.all(items.slice(start, start + STARTUP_WRITES).map(run));
-  }
-}
-
-function startupOutcome(connection: Connection, app: AppDefinition | null): "recorded" | "moved" | "no_address" | "record" | "differs" {
-  const current = credentialDestinations(connection.config);
-  if (connection.credentialDestinations) return sameDestinations(connection.credentialDestinations, current) ? "recorded" : "moved";
-  if (Object.keys(current).length === 0) return "no_address";
-  return matchesApp(app, connection) ? "record" : "differs";
-}
-
-type SkipReason = "no_address" | "changed_during_startup" | "address_differs_from_catalog" | "address_differs_without_credential";
-
-export interface CredentialDestinationSummary {
-  recorded: number;
-  alreadyRecorded: number;
-  skipped: number;
-  needAttention: number;
-  skippedByReason: Partial<Record<SkipReason, Record<string, number>>>;
-}
-
-function appType(connection: Connection, app: AppDefinition | null): string {
-  if (isPluginAppSlug(connectionSourceSlug(connection))) return "plugin";
-  if (!app) return "custom";
-  return CONNECTABLE_APP_DEFINITIONS.some(({ slug }) => slug === app.slug) ? app.slug : "plugin";
-}
-
-async function needsAttentionForAddress(db: Db, connection: Connection): Promise<boolean> {
-  if (connection.status !== "active") return false;
-  if (connection.healthStatus === "error" && connection.healthMessage === ADDRESS_CHANGED_MESSAGE) return true;
-  const checkedAt = new Date();
-  const updated = await writeToolConnectionHealthChange(db, connection, (tx) => tx.update(toolConnections).set({
-    healthStatus: "error",
-    healthMessage: ADDRESS_CHANGED_MESSAGE,
-    healthCheckedAt: checkedAt,
-    lastHealthAt: checkedAt,
-    lastError: ADDRESS_CHANGED_MESSAGE,
-    updatedAt: checkedAt,
-  }).where(and(
-    eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId),
-    eq(toolConnections.status, "active"), eq(toolConnections.config, connection.config),
-  )).returning({ id: toolConnections.id }));
-  return updated.length > 0;
 }
 
 /**
@@ -413,7 +316,7 @@ async function holdsSecret(db: DestinationDb, connection: Connection): Promise<b
   return (await connectionsHoldingSecret(db, [connection])).has(connection.id);
 }
 
-async function connectionsHoldingSecret(db: DestinationDb, connections: Connection[]): Promise<Set<string>> {
+export async function connectionsHoldingSecret(db: DestinationDb, connections: Connection[]): Promise<Set<string>> {
   // A client that Paperclip registered itself is replaced along with its server.
   const holdsOwn = (connection: Connection) => connection.credentialRefs.length > 0 || Boolean(connection.externalCredential)
     || connection.credentialSecretRefs.some((ref) => connection.ownership !== "dcr" || ref.configPath !== "oauth.client_secret");
