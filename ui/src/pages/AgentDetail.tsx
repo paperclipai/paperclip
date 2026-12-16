@@ -1917,6 +1917,30 @@ export function ConfigurationTab({
 
 /* ---- Prompts Tab ---- */
 
+function readAgentFileConflict(error: unknown): { path: string; currentHash: string | null } | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  const body = error.body && typeof error.body === "object"
+    ? (error.body as { code?: unknown; details?: unknown })
+    : null;
+  const details = body?.details && typeof body.details === "object"
+    ? (body.details as { code?: unknown; path?: unknown; currentHash?: unknown })
+    : null;
+  const code = typeof details?.code === "string"
+    ? details.code
+    : typeof body?.code === "string"
+      ? body.code
+      : null;
+  if (code !== "AGENT_FILE_CONFLICT") return null;
+  const path = typeof details?.path === "string" ? details.path : null;
+  const currentHash = typeof details?.currentHash === "string"
+    ? details.currentHash
+    : details?.currentHash === null
+      ? null
+      : undefined;
+  if (!path || currentHash === undefined) return null;
+  return { path, currentHash };
+}
+
 export function PromptsTab({
   agent,
   companyId,
@@ -2183,6 +2207,7 @@ export function PromptsTab({
     },
     onSuccess: (file, variables) => {
       setDraft(null);
+      setFileNameError(null);
       draftBaseRevisionRef.current = undefined;
       draftBaseHashRef.current = undefined;
       queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, variables.path), file);
@@ -2202,7 +2227,12 @@ export function PromptsTab({
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey) });
     },
-    onError: () => setAwaitingRefresh(false),
+    onError: (error) => {
+      setAwaitingRefresh(false);
+      if (readAgentFileConflict(error)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+      }
+    },
   });
 
   const deleteFile = useMutation({
@@ -2307,6 +2337,27 @@ export function PromptsTab({
   const currentContent = selectedFileExists ? (selectedFileDetail?.content ?? "") : "";
   const activeDraft = draft && draft.path === selectedOrEntryFile ? draft.content : null;
   const displayValue = activeDraft ?? currentContent;
+  const saveFileConflict = readAgentFileConflict(saveFile.error);
+  const deletedFileSaveConflict = Boolean(
+    saveFileConflict &&
+    saveFileConflict.path === selectedOrEntryFile &&
+    saveFileConflict.currentHash === null &&
+    activeDraft !== null,
+  );
+  const fileRecreatedOnServer = Boolean(
+    saveFileConflict &&
+    saveFileConflict.path === selectedOrEntryFile &&
+    saveFileConflict.currentHash !== null,
+  );
+  const draftFileDeletedInBundle = Boolean(
+    bundle &&
+    bundleMatchesDraft &&
+    activeDraft !== null &&
+    !pendingFiles.includes(selectedOrEntryFile) &&
+    !selectedFileExists &&
+    Boolean(draftBaseHashRef.current),
+  );
+  const deletedFileConflict = deletedFileSaveConflict || (draftFileDeletedInBundle && !fileRecreatedOnServer);
   const selectedFileBinary = selectedFileDetail?.binary ?? selectedFileSummary?.binary ?? false;
   const selectedFileKind = classifyInstructionFile({
     path: selectedOrEntryFile,
@@ -2372,27 +2423,32 @@ export function PromptsTab({
         } else if (fileDirty && renamedFilePath && renamedFilePath !== selectedOrEntryFile) {
           fileSaveLock.current = true;
           setFileSaveInProgress(true);
-          const latest = await agentsApi.instructionsBundle(agent.id, companyId);
-          const sourceHash = draftBaseHashRef.current ?? selectedFileDetail?.contentHash;
-          if (selectedFileExists && !sourceHash) throw new Error("Reload this file before renaming; your draft is retained.");
-          const copied = selectedFileExists || selectedOrEntryFile === currentEntryFile
-            ? await agentsApi.renameInstructionsFile(agent.id, {
-                path: selectedOrEntryFile, renameTo: renamedFilePath, content: displayValue, baseHash: selectedFileExists ? sourceHash! : null,
-              }, companyId)
-            : await agentsApi.saveInstructionsFile(agent.id, { path: renamedFilePath, content: displayValue, baseHash: null }, companyId);
-          queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, renamedFilePath), copied);
-          queryClient.setQueryData<AgentInstructionsBundle>(queryKeys.agents.instructionsBundle(agent.id), {
-            ...latest,
-            entryFile: selectedOrEntryFile === currentEntryFile ? renamedFilePath : latest.entryFile,
-            files: [...latest.files.filter(file => file.path !== selectedOrEntryFile), copied],
-          });
-          setBundleDraft(null);
-          setPendingFiles([]);
-          setDraft(null);
-          setFileNameDraft(null);
-          setSelectedFile(renamedFilePath);
-          queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
-          queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+          try {
+            const latest = await agentsApi.instructionsBundle(agent.id, companyId);
+            const sourceHash = draftBaseHashRef.current ?? selectedFileDetail?.contentHash;
+            if (selectedFileExists && !sourceHash) throw new Error("Reload this file before renaming; your draft is retained.");
+            const copied = selectedFileExists || selectedOrEntryFile === currentEntryFile
+              ? await agentsApi.renameInstructionsFile(agent.id, {
+                  path: selectedOrEntryFile, renameTo: renamedFilePath, content: displayValue, baseHash: selectedFileExists ? sourceHash! : null,
+                }, companyId)
+              : await agentsApi.saveInstructionsFile(agent.id, { path: renamedFilePath, content: displayValue, baseHash: null }, companyId);
+            queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, renamedFilePath), copied);
+            queryClient.setQueryData<AgentInstructionsBundle>(queryKeys.agents.instructionsBundle(agent.id), {
+              ...latest,
+              entryFile: selectedOrEntryFile === currentEntryFile ? renamedFilePath : latest.entryFile,
+              files: [...latest.files.filter(file => file.path !== selectedOrEntryFile), copied],
+            });
+            setBundleDraft(null);
+            setPendingFiles([]);
+            setDraft(null);
+            setFileNameDraft(null);
+            setSelectedFile(renamedFilePath);
+            queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+          } catch (error) {
+            setFileNameError(error instanceof Error ? error.message : "Could not save the file. Your unsaved edits are retained.");
+            return;
+          }
         } else if (fileDirty) {
           await saveFile.mutateAsync({
             path: selectedOrEntryFile,
@@ -2404,7 +2460,9 @@ export function PromptsTab({
         }
         onSaved?.();
       };
-      void save().catch((error) => setFileNameError(error instanceof Error ? error.message : "Could not save the file. Your unsaved edits are retained.")).finally(() => { fileSaveLock.current = false; setFileSaveInProgress(false); });
+      void save().catch(() => {
+        // Mutation errors (updateBundle, resolveCandidate, saveFile) are surfaced in their dedicated alerts.
+      }).finally(() => { fileSaveLock.current = false; setFileSaveInProgress(false); });
     } : null);
   }, [
     bundle,
@@ -2440,15 +2498,72 @@ export function PromptsTab({
       draftBaseHashRef.current = undefined;
       setCandidateRunId(null);
       resolveCandidate.reset();
+      saveFile.reset();
       setDraft(null);
       setPendingFiles([]);
       setFileNameDraft(null);
       setEditingFileName(false);
       setFileNameError(null);
-      if (pendingFiles.includes(selectedOrEntryFile)) setSelectedFile(currentEntryFile);
+      if (pendingFiles.includes(selectedOrEntryFile) || deletedFileConflict) setSelectedFile(currentEntryFile);
       setBundleDraft(null);
     } : null);
-  }, [isDirty, onCancelActionChange, resolveCandidate, pendingFiles, selectedOrEntryFile, currentEntryFile, setSelectedFile]);
+  }, [isDirty, onCancelActionChange, resolveCandidate, saveFile, pendingFiles, selectedOrEntryFile, deletedFileConflict, currentEntryFile, setSelectedFile]);
+
+  const handleRecreateDeletedFile = useCallback(() => {
+    if (fileSaveLock.current || !deletedFileConflict || activeDraft === null) return;
+    fileSaveLock.current = true;
+    setFileSaveInProgress(true);
+    setFileNameError(null);
+    const shouldClearLegacy =
+      Boolean(bundle?.legacyPromptTemplateActive) || Boolean(bundle?.legacyBootstrapPromptTemplateActive);
+    void saveFile
+      .mutateAsync({
+        path: selectedOrEntryFile,
+        content: displayValue,
+        ...(bundle?.persistence === "agent_files" ? { baseHash: null } : {}),
+        ...(selectedOrEntryFile === currentEntryFile && currentMode === "managed" ? { baseRevisionId: null } : {}),
+        clearLegacyPromptTemplate: shouldClearLegacy,
+      })
+      .then(() => {
+        onSaved?.();
+      })
+      .catch(() => {
+        // saveFile.error surfaces the failure in the editor alert.
+      })
+      .finally(() => {
+        fileSaveLock.current = false;
+        setFileSaveInProgress(false);
+      });
+  }, [
+    activeDraft,
+    bundle?.legacyBootstrapPromptTemplateActive,
+    bundle?.legacyPromptTemplateActive,
+    bundle?.persistence,
+    currentEntryFile,
+    currentMode,
+    deletedFileConflict,
+    displayValue,
+    onSaved,
+    saveFile,
+    selectedOrEntryFile,
+  ]);
+
+  const handleDiscardDeletedFileDraft = useCallback(() => {
+    draftBaseRevisionRef.current = undefined;
+    draftBaseHashRef.current = undefined;
+    setCandidateRunId(null);
+    resolveCandidate.reset();
+    saveFile.reset();
+    setDraft(null);
+    setPendingFiles([]);
+    setFileNameDraft(null);
+    setEditingFileName(false);
+    setFileNameError(null);
+    setBundleDraft(null);
+    setInstructionMode("raw");
+    setSelectedFile(currentEntryFile);
+    queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+  }, [agent.id, currentEntryFile, queryClient, resolveCandidate, saveFile, setSelectedFile]);
 
   const handleSeparatorDrag = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -2556,6 +2671,7 @@ export function PromptsTab({
                   disabled={isSaving}
                   onClick={() => {
                     if (isDirty && !window.confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE)) return;
+                    saveFile.reset();
                     let candidate = "Untitled.md";
                     let suffix = 2;
                     while (fileOptions.some(path => path.toLowerCase() === candidate.toLowerCase())) candidate = `Untitled-${suffix++}.md`;
@@ -2603,6 +2719,7 @@ export function PromptsTab({
             onSelectFile={(filePath) => {
               if (filePath === selectedOrEntryFile) return;
               if (isDirty && !window.confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE)) return;
+              saveFile.reset();
               setDraft(null);
               setPendingFiles([]);
               setFileNameDraft(null);
@@ -2698,7 +2815,9 @@ export function PromptsTab({
                     ? selectedFileSummary?.deprecated
                       ? "Deprecated virtual file"
                       : instructionFileDateLabel(selectedFileDetail ?? selectedFileSummary)
-                    : "New file in this bundle"}
+                    : deletedFileConflict
+                      ? "Removed from this bundle"
+                      : "New file in this bundle"}
                 </p>
               </div>
             </div>
@@ -2820,7 +2939,36 @@ export function PromptsTab({
           </div>}
           {(candidates.error || loadCandidate.error || resolveCandidate.error || refreshCandidateBase.error) && <p role="alert" className="text-sm text-destructive">{(candidates.error ?? loadCandidate.error ?? resolveCandidate.error ?? refreshCandidateBase.error)?.message} Your preserved edits remain available.</p>}
           {(fileNameError || (editingFileName && fileNameInvalid)) && <p role="alert" className="text-sm text-destructive">{fileNameError ?? (nameConflict ? "A file with this name already exists." : "Use letters, numbers, hyphens or underscores.")}</p>}
-          {(saveFile.error || (selectedFileExists ? fileError : null) || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? (selectedFileExists ? fileError : null) ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
+          {deletedFileConflict && (
+            <div role="alert" className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+              <p className="text-sm text-destructive">
+                {saveFile.error
+                  ? `${saveFile.error.message} ${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`
+                  : `${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleRecreateDeletedFile}
+                >
+                  Recreate file
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleDiscardDeletedFileDraft}
+                >
+                  Discard draft
+                </Button>
+              </div>
+            </div>
+          )}
+          {!deletedFileConflict && (saveFile.error || (selectedFileExists ? fileError : null) || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? (selectedFileExists ? fileError : null) ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
           {selectedFileDetail?.receipt?.materialization === "pending" && <p role="status" className="text-sm text-muted-foreground">Revision saved. The instruction file still needs to be rebuilt from the saved revision.</p>}
           {selectedFileDetail?.revision && currentMode === "managed" && bundle?.persistence !== "agent_files" && <InstructionHistory
             key={selectedOrEntryFile} agentId={agent.id} companyId={companyId} path={selectedOrEntryFile}

@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AgentInstructionsBundle } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ApiError } from "@/api/client";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -361,7 +362,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     queryClient.clear();
   });
 
-  it("keeps a dirty supporting-file draft bound to its original file even if the refreshed bundle drops that file", async () => {
+  it("retains a dirty supporting-file draft on real 409 conflict after deletion and lets the user explicitly recreate the file", async () => {
     let currentBundle = makeBundle("AGENTS.md", ["AGENTS.md", "notes/context.txt"]);
     const fileContents: Record<string, string> = {
       "AGENTS.md": "# Agents\n",
@@ -373,9 +374,45 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
       makeFileDetail(filePath, fileContents[filePath] ?? "", filePath === currentBundle.entryFile),
     );
     saveInstructionsFileMock.mockImplementation(
-      async (_id: string, payload: { path: string; content: string }) => {
+      async (_id: string, payload: { path: string; content: string; baseHash?: string | null }) => {
+        const currentHash = currentBundle.files.find((file) => file.path === payload.path)?.contentHash ?? null;
+        if ((payload.baseHash ?? null) !== currentHash) {
+          throw new ApiError("This file changed since it was read. Reload before saving.", 409, {
+            error: "This file changed since it was read. Reload before saving.",
+            code: "AGENT_FILE_CONFLICT",
+            details: {
+              code: "AGENT_FILE_CONFLICT",
+              path: payload.path,
+              currentHash,
+            },
+          });
+        }
         fileContents[payload.path] = payload.content;
-        return makeFileDetail(payload.path, payload.content, payload.path === currentBundle.entryFile);
+        const nextFile = {
+          ...makeFileDetail(payload.path, payload.content, payload.path === currentBundle.entryFile),
+          contentHash: `hash-${payload.path}-recreated`,
+        };
+        currentBundle = {
+          ...currentBundle,
+          files: [
+            ...currentBundle.files.filter((file) => file.path !== payload.path),
+            {
+              path: nextFile.path,
+              size: nextFile.size,
+              language: nextFile.language,
+              markdown: nextFile.markdown,
+              isEntryFile: nextFile.isEntryFile,
+              editable: nextFile.editable,
+              deprecated: nextFile.deprecated,
+              virtual: nextFile.virtual,
+              binary: nextFile.binary,
+              contentHash: nextFile.contentHash,
+              createdAt: nextFile.createdAt,
+              updatedAt: nextFile.updatedAt,
+            },
+          ],
+        };
+        return nextFile;
       },
     );
 
@@ -387,6 +424,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     });
 
     let latestSaveAction: (() => void) | null = null;
+    let latestDirty = false;
 
     await act(async () => {
       root.render(
@@ -396,7 +434,9 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
               <PromptsTab
                 agent={agent}
                 companyId="company-1"
-                onDirtyChange={() => {}}
+                onDirtyChange={(dirty) => {
+                  latestDirty = dirty;
+                }}
                 onSaveActionChange={(save) => {
                   latestSaveAction = save;
                 }}
@@ -442,9 +482,13 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
       valueSetter?.call(textarea, "Draft after external removal");
       textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    await waitForCondition(() => {
+      expect(latestDirty).toBe(true);
+    });
 
     // External operator switches entryFile to SOUL.md and deletes notes/context.txt.
     currentBundle = makeBundle("SOUL.md", ["SOUL.md"]);
+    delete fileContents["notes/context.txt"];
     await act(async () => {
       await queryClient.refetchQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
     });
@@ -452,12 +496,16 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     await waitForCondition(() => {
       expect(container.textContent).toContain("SOUL.md");
       expect(container.textContent).toContain("context.txt");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("notes/context.txt was deleted");
     });
     expect(container.querySelector('button[aria-label="Stop editing notes/context.txt"]')).toBeTruthy();
     expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(
       "Draft after external removal",
     );
+    expect(saveInstructionsFileMock).not.toHaveBeenCalled();
 
+    // Normal Save submits the original baseHash (never silently recreating the deleted file)
+    // and receives the real HTTP 409 AGENT_FILE_CONFLICT contract.
     expect(latestSaveAction).toBeTruthy();
     await act(async () => {
       latestSaveAction!();
@@ -465,15 +513,182 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
 
     await waitForCondition(() => {
       expect(saveInstructionsFileMock).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "This file changed since it was read. Reload before saving.",
+      );
     });
-    expect(saveInstructionsFileMock).toHaveBeenCalledWith(
+    expect(saveInstructionsFileMock).toHaveBeenNthCalledWith(
+      1,
       "agent-1",
       expect.objectContaining({
         path: "notes/context.txt",
         content: "Draft after external removal",
+        baseHash: "hash-notes/context.txt",
       }),
       "company-1",
     );
+    // Draft is preserved after the 409 response.
+    expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(
+      "Draft after external removal",
+    );
+    expect(latestDirty).toBe(true);
+
+    // Explicit user recovery: click "Recreate file" to save with baseHash: null.
+    const recreateButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Recreate file",
+    );
+    expect(recreateButton).toBeTruthy();
+    await act(async () => {
+      recreateButton!.click();
+    });
+
+    await waitForCondition(() => {
+      expect(saveInstructionsFileMock).toHaveBeenCalledTimes(2);
+      expect(latestDirty).toBe(false);
+    });
+    expect(saveInstructionsFileMock).toHaveBeenNthCalledWith(
+      2,
+      "agent-1",
+      expect.objectContaining({
+        path: "notes/context.txt",
+        content: "Draft after external removal",
+        baseHash: null,
+      }),
+      "company-1",
+    );
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(fileContents["notes/context.txt"]).toBe("Draft after external removal");
+
+    act(() => root.unmount());
+    queryClient.clear();
+  });
+
+  it("lets the user discard a deleted supporting-file draft after a 409 conflict without recreating the file", async () => {
+    let currentBundle = makeBundle("AGENTS.md", ["AGENTS.md", "notes/context.txt"]);
+    const fileContents: Record<string, string> = {
+      "AGENTS.md": "# Agents\n",
+      "notes/context.txt": "Original supporting notes",
+    };
+
+    instructionsBundleMock.mockImplementation(async () => currentBundle);
+    instructionsFileMock.mockImplementation(async (_id: string, filePath: string) =>
+      makeFileDetail(filePath, fileContents[filePath] ?? "", filePath === currentBundle.entryFile),
+    );
+    saveInstructionsFileMock.mockImplementation(
+      async (_id: string, payload: { path: string; content: string; baseHash?: string | null }) => {
+        const currentHash = currentBundle.files.find((file) => file.path === payload.path)?.contentHash ?? null;
+        if ((payload.baseHash ?? null) !== currentHash) {
+          throw new ApiError("This file changed since it was read. Reload before saving.", 409, {
+            error: "This file changed since it was read. Reload before saving.",
+            code: "AGENT_FILE_CONFLICT",
+            details: {
+              code: "AGENT_FILE_CONFLICT",
+              path: payload.path,
+              currentHash,
+            },
+          });
+        }
+        return makeFileDetail(payload.path, payload.content, payload.path === currentBundle.entryFile);
+      },
+    );
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestSaveAction: (() => void) | null = null;
+    let latestDirty = false;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider>
+            <TooltipProvider>
+              <PromptsTab
+                agent={agent}
+                companyId="company-1"
+                onDirtyChange={(dirty) => {
+                  latestDirty = dirty;
+                }}
+                onSaveActionChange={(save) => {
+                  latestSaveAction = save;
+                }}
+                onCancelActionChange={() => {}}
+                onSavingChange={() => {}}
+              />
+            </TooltipProvider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    await waitForCondition(() => {
+      const notesRow = Array.from(
+        container.querySelectorAll<HTMLElement>(".agent-instruction-file-row"),
+      ).find((row) => row.textContent?.includes("context.txt"));
+      expect(notesRow).toBeTruthy();
+    });
+
+    const notesRow = Array.from(
+      container.querySelectorAll<HTMLElement>(".agent-instruction-file-row"),
+    ).find((row) => row.textContent?.includes("context.txt"));
+    await act(async () => {
+      notesRow!.click();
+    });
+
+    await waitForCondition(() => {
+      expect(container.querySelector('button[aria-label="Edit notes/context.txt"]')).toBeTruthy();
+    });
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="Edit notes/context.txt"]') as HTMLButtonElement).click();
+    });
+
+    await waitForCondition(() => {
+      expect(container.querySelector("textarea")).toBeTruthy();
+    });
+
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      valueSetter?.call(textarea, "Draft to discard");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await waitForCondition(() => {
+      expect(latestDirty).toBe(true);
+    });
+
+    // File is deleted on the server before the client bundle refreshes; Save hits 409 directly.
+    currentBundle = makeBundle("AGENTS.md", ["AGENTS.md"]);
+    delete fileContents["notes/context.txt"];
+
+    await act(async () => {
+      latestSaveAction!();
+    });
+
+    await waitForCondition(() => {
+      expect(saveInstructionsFileMock).toHaveBeenCalledTimes(1);
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("notes/context.txt was deleted");
+    });
+    expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe("Draft to discard");
+
+    const discardButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Discard draft",
+    );
+    expect(discardButton).toBeTruthy();
+    await act(async () => {
+      discardButton!.click();
+    });
+
+    await waitForCondition(() => {
+      expect(latestDirty).toBe(false);
+      expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeTruthy();
+    });
+    expect(saveInstructionsFileMock).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
 
     act(() => root.unmount());
     queryClient.clear();
