@@ -277,7 +277,7 @@ if (args[0] === "pull" && pulls <= Number(process.env.PROBE_PULL_FAILURES)) {
 if (args[0] === "run") process.exit(Number(process.env.PROBE_RUN_STATUS));
 `, { mode: 0o755 });
   writeFileSync(path.join(directory, "sleep"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PROBE_SLEEPS"\n', { mode: 0o755 });
-  const workflow = readFileSync(path.join(root, ".github/workflows/docker.yml"), "utf8");
+  const workflow = readFileSync(path.join(root, ".github/retired-workflows/docker.yml"), "utf8");
   const step = workflow.split("      - name: Verify PID 1 reaps orphaned processes\n")[1].split(/\n      #|\n      - name:/)[0];
   const script = step.split("        run: |\n")[1].replace(/^          /gm, "");
   const result = spawnSync("bash", ["-c", script], {
