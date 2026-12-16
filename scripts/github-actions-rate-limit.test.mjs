@@ -287,3 +287,46 @@ test("listRunnerImageRuns uses provided ETag-capable actions reader", async () =
   assert.deepEqual(await listRunnerImageRuns(sha, { api }), [{ id: 7 }]);
   assert.deepEqual(seen, [undefined, 'W/"runner-runs-1"']);
 });
+
+test("listAttemptJobs enforces total_count consistency, steps down on 502/504, and surfaces terminal errors", async () => {
+  const { listAttemptJobs } = await import("./github-actions-reader.mjs");
+  const allJobs = Array.from({ length: 12 }, (_, idx) => ({ id: idx + 1 }));
+  const seenPerPages = [];
+  const jobs = await listAttemptJobs({
+    repository: "paperclipai/paperclip",
+    runId: 42,
+    attempt: 3,
+    requireTotal: true,
+    api: async (path) => {
+      const params = new URL(`https://api.github.com${path}`).searchParams;
+      const perPage = Number(params.get("per_page"));
+      const page = Number(params.get("page"));
+      seenPerPages.push(`${perPage}:${page}`);
+      if (perPage === 25) throw Object.assign(new Error("GitHub Actions read failed (HTTP 504)."), { status: 504 });
+      if (perPage === 10 && page === 2) throw Object.assign(new Error("GitHub Actions read failed (HTTP 502)."), { status: 502 });
+      return { total_count: allJobs.length, jobs: allJobs.slice((page - 1) * perPage, page * perPage) };
+    },
+  });
+  assert.equal(jobs.length, 12);
+  assert.deepEqual(seenPerPages, ["25:1", "10:1", "10:2", "5:1", "5:2", "5:3"]);
+
+  await assert.rejects(listAttemptJobs({
+    repository: "paperclipai/paperclip",
+    runId: 42,
+    attempt: 3,
+    requireTotal: true,
+    api: async () => { throw Object.assign(new Error("GitHub Actions read failed (HTTP 403)."), { status: 403 }); },
+  }), /HTTP 403/);
+
+  await assert.rejects(listAttemptJobs({
+    repository: "paperclipai/paperclip",
+    runId: 42,
+    attempt: 3,
+    requireTotal: true,
+    perPages: [5],
+    api: async (path) => {
+      const page = Number(new URL(`https://api.github.com${path}`).searchParams.get("page"));
+      return { total_count: page === 1 ? 8 : 9, jobs: allJobs.slice((page - 1) * 5, page * 5) };
+    },
+  }), /Job listing is incomplete/);
+});
