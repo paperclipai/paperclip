@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "slug": "growthbook",
+  "name": "GrowthBook",
+  "description": "Inspect and manage GrowthBook feature flags, experiments, metrics, and SDK endpoints via GrowthBook's hosted MCP server.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/growthbook.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.growthbook.io/*"
+  ],
+  "docsUrl": "https://docs.growthbook.io/integrations/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect with a GrowthBook Secret API key for instant, zero-redirect access to GrowthBook's hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.growthbook.io/mcp"
+      },
+      "guidanceMd": "Paste a GrowthBook Secret API key (`secret_...`) from `Settings -> API Keys` in GrowthBook. Paperclip authenticates against `https://mcp.growthbook.io/mcp` using `Authorization: Bearer <api_key>`.",
+      "riskTier": "S3",
+      "label": "Use a GrowthBook API key",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "GrowthBook API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "secret_...",
+          "secret": true,
+          "helperMd": "GrowthBook Secret API key permissions follow the role assigned to the key in GrowthBook Settings -> API Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.growthbook.io/settings/keys",
+        "docs": "https://docs.growthbook.io/integrations/mcp"
+      },
+      "warnings": [
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
+      ]
+    },
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "oauthClientRegistration": "dcr",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Sign in to GrowthBook in your browser for hosted MCP access.",
+      "defaults": {
+        "serverUrl": "https://mcp.growthbook.io/mcp",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "email",
+          "offline_access"
+        ]
+      },
+      "guidanceMd": "Sign in to GrowthBook in your browser to authorize Paperclip against `https://mcp.growthbook.io/mcp`.",
+      "riskTier": "S3",
+      "label": "Sign in with GrowthBook",
+      "consoleLinks": {
+        "docs": "https://docs.growthbook.io/integrations/mcp"
+      },
+      "warnings": [
+        "All read and write actions start Allowed; adjust any tool to Ask first or Blocked on the Permissions screen."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "growthbook_api_read",
+      "growthbook_list_skills",
+      "growthbook_read_skill"
+    ],
+    "write": [],
+    "destructive": [
+      "growthbook_api_write"
+    ]
+  },
+  "agentInstructions": {
+    "id": "growthbook-default-v1",
+    "version": 1,
+    "title": "GrowthBook operational guidance",
+    "text": "## GrowthBook connector guidance\n\n- **Check built-in GrowthBook skills first**: Use `growthbook_list_skills` and `growthbook_read_skill` when you need exact REST API paths or payload shapes before calling `growthbook_api_read` or `growthbook_api_write`.\n- **Inspect flags and experiments read-only first**: Use `growthbook_api_read` (e.g., `/api/v1/features`, `/api/v1/experiments`, `/api/v1/environments`) to inspect current state before proposing edits.\n- **Guard production flag changes**: Do not toggle feature flags, modify rollout rules, or delete resources via `growthbook_api_write` unless explicitly requested by the user."
+  }
+}

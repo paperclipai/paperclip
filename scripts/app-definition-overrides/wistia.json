@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "slug": "wistia",
+  "name": "Wistia",
+  "description": "Connect Wistia to inspect video projects, media libraries, account analytics, create folders, and update media metadata.",
+  "categories": [
+    "content",
+    "analytics"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/wistia.svg"
+  },
+  "urlPatterns": [
+    "https://*.wistia.com/*",
+    "https://wistia.com/*"
+  ],
+  "docsUrl": "https://docs.wistia.com/docs/data-api",
+  "tags": [
+    "video",
+    "media",
+    "hosting",
+    "analytics",
+    "marketing",
+    "rest"
+  ],
+  "agentInstructions": {
+    "id": "wistia-default-v1",
+    "version": 1,
+    "title": "Wistia agent instructions",
+    "text": "Before creating a Wistia project or updating a video's metadata, inspect existing projects (`wistia_list_projects`) or the target media (`wistia_list_medias`, `wistia_get_media`) first to confirm exact hashed IDs and avoid duplicate folders. If `wistia_create_project` or `wistia_update_media` returns an error or `wistia_outcome_unknown`, re-check `wistia_list_projects` or `wistia_get_media` before retrying."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.wistia.com/docs/data-api",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "wistia_get_account",
+      "wistia_list_projects",
+      "wistia_get_project",
+      "wistia_list_medias",
+      "wistia_get_media",
+      "wistia_get_account_stats"
+    ],
+    "write": [
+      "wistia_create_project",
+      "wistia_update_media"
+    ],
+    "destructive": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API Token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Wistia with a vaulted API token over Paperclip's reviewed Wistia Data REST v1 adapter.",
+      "defaults": {
+        "serverUrl": "https://api.wistia.com/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Wistia API Token",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "Paste your Wistia API token",
+          "helperMd": "Create an API token in Wistia under Account → Settings → API Access with Read all data and Upload/Update permissions."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Create an API token in Wistia under **Account → Settings → API Access** and paste it below. Paperclip stores the token in the encrypted vault and sends it as an `Authorization: Bearer` header to `https://api.wistia.com/v1`.",
+      "consoleLinks": {
+        "docs": "https://docs.wistia.com/docs/data-api"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

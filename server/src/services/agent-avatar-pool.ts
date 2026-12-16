@@ -2,8 +2,60 @@ import { Worker } from "node:worker_threads";
 import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 type Job = { request: AgentAvatarRequest; resolve: (png: Buffer) => void; reject: (error: Error) => void };
+
+export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 5 * 60_000;
+
+const bundledWorkerChunk = () => import("./agent-avatar-worker.js");
+
+export function shouldUseTsxWorkerBootstrap(options: {
+  isTypeScriptSource: boolean;
+  hasTypeScriptDependencies?: boolean;
+  execArgv?: readonly string[];
+}): boolean {
+  if (!options.isTypeScriptSource && !options.hasTypeScriptDependencies) return false;
+  const execArgv = options.execArgv ?? process.execArgv;
+  return !execArgv.some((arg) => arg.includes("tsx"));
+}
+
+function resolveWorkerTarget(): { url: URL; isTypeScriptSource: boolean; hasTypeScriptDependencies: boolean } {
+  const isTypeScriptSource = new URL(import.meta.url).pathname.endsWith(".ts");
+  if (isTypeScriptSource) {
+    return {
+      url: new URL("./agent-avatar-worker.ts", import.meta.url),
+      isTypeScriptSource: true,
+      hasTypeScriptDependencies: true,
+    };
+  }
+  const chunkMatch = /\bimport\(\s*(["'])([^"']+)\1\s*\)/.exec(String(bundledWorkerChunk));
+  const chunkSpecifier = chunkMatch?.[2];
+  if (chunkSpecifier?.endsWith(".mjs")) {
+    return {
+      url: new URL(import.meta.resolve(chunkSpecifier)),
+      isTypeScriptSource: false,
+      hasTypeScriptDependencies: false,
+    };
+  }
+  let hasTypeScriptDependencies = false;
+  try {
+    hasTypeScriptDependencies = new URL(import.meta.resolve("@paperclipai/shared")).pathname.endsWith(".ts");
+  } catch {
+    hasTypeScriptDependencies = false;
+  }
+  return {
+    url: new URL("./agent-avatar-worker.js", import.meta.url),
+    isTypeScriptSource: false,
+    hasTypeScriptDependencies,
+  };
+}
+
+let cachedWorkerTarget: ReturnType<typeof resolveWorkerTarget> | undefined;
+
 /** Lazy, bounded workers isolate geometry/rasterization from the API event loop. */
-export function createAgentAvatarPool(concurrency = 2, maxQueue = 64) {
+export function createAgentAvatarPool(
+  concurrency = 2,
+  maxQueue = 64,
+  idleTimeoutMs = DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+) {
   const queue: Job[] = [];
   let active = 0;
   const idle: Worker[] = [];
@@ -11,12 +63,10 @@ export function createAgentAvatarPool(concurrency = 2, maxQueue = 64) {
   const workers = new Set<Worker>();
   let closed = false;
   function spawn() {
-    const source = new URL(import.meta.url).pathname.endsWith(".ts");
-    const url = new URL(source ? "./agent-avatar-worker.ts" : "./agent-avatar-worker.js", import.meta.url);
-    const loaderInherited = process.execArgv.some((arg) => arg.includes("tsx"));
-    const worker = source || !loaderInherited
-      ? new Worker(`import(${JSON.stringify(import.meta.resolve('tsx/esm/api'))}).then(({tsImport}) => tsImport(${JSON.stringify(url.href)}, ${JSON.stringify(import.meta.url)}));`, { eval: true })
-      : new Worker(url);
+    const target = (cachedWorkerTarget ??= resolveWorkerTarget());
+    const worker = shouldUseTsxWorkerBootstrap(target)
+      ? new Worker(`import(${JSON.stringify(import.meta.resolve('tsx/esm/api'))}).then(({tsImport}) => tsImport(${JSON.stringify(target.url.href)}, ${JSON.stringify(import.meta.url)}));`, { eval: true })
+      : new Worker(target.url);
     workers.add(worker);
     // Idle worker failures must not become uncaught events or leave dead slots.
     worker.on("error", () => {});
@@ -56,7 +106,7 @@ export function createAgentAvatarPool(concurrency = 2, maxQueue = 64) {
             const index = idle.indexOf(worker);
             if (index >= 0) idle.splice(index, 1);
             timers.delete(worker); workers.delete(worker); void worker.terminate();
-          }, 30_000);
+          }, Math.max(1, idleTimeoutMs));
           timer.unref(); timers.set(worker, timer);
         }
         drain();

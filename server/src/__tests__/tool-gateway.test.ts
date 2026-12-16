@@ -66,6 +66,7 @@ import {
   signToolArguments,
   summarizeToolValue,
 } from "../services/tool-content-guards.js";
+import { credentialDestinations } from "../services/connection-credential-destination.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
 import { secretService } from "../services/secrets.js";
@@ -253,6 +254,7 @@ async function createRemoteMcpTool(
     healthStatus: input.healthStatus ?? "ok",
     config: { url: input.url ?? "https://mcp.example.test/mcp", ...(input.connectionConfig ?? {}) },
     transportConfig: { url: input.url ?? "https://mcp.example.test/mcp", ...(input.connectionConfig ?? {}) },
+    credentialDestinations: credentialDestinations({ url: input.url ?? "https://mcp.example.test/mcp", ...input.connectionConfig }),
     credentialRefs: input.credentialRefs ?? [],
     credentialSecretRefs: input.credentialSecretRefs ?? [],
   }).returning();

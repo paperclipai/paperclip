@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AGGREGATOR_APP_CATALOG, COMPOSIO_APP_TOOLKITS, findComposioCatalogApp, findAggregatorApp } from "./aggregator-app-catalog.js";
+import { AGGREGATOR_APP_CATALOG, COMPOSIO_APP_TOOLKITS, aggregatorAppIdentity, findComposioCatalogApp, findAggregatorApp } from "./aggregator-app-catalog.js";
 
 describe("public aggregator app catalog", () => {
   it("indexes the full snapshots and merges provider routes for the same app", () => {
@@ -48,5 +48,24 @@ describe("public aggregator app catalog", () => {
     const app = findAggregatorApp("composio", composioToolkit)!;
     expect(findAggregatorApp("arcade", arcadeToolkit)).toBe(app);
     expect(app.routes.map((route) => route.provider)).toEqual(["composio", "arcade"]);
+  });
+
+  it.each([
+    ["cal", "cal-com"],
+    ["cloudflare_api_key", "cloudflare"],
+    ["hubspot-cms-api", "hubspot"],
+    ["hubspot-crm-api", "hubspot"],
+    ["loops_so", "loops"],
+    ["onesignal_rest_api", "onesignal"],
+    ["plausible_analytics", "plausible"],
+    ["toggl_track", "toggl"],
+    ["bunnycdn", "bunny-net"],
+    ["fillout_forms", "fillout"],
+    ["fixer_io", "fixer"],
+    ["ipinfo_io", "ipinfo"],
+    ["polygon", "polygon-io"],
+    ["urlscanio", "urlscan"],
+  ])("maps aggregator toolkit variant %s onto native connector identity %s so Browse hides duplicates", (variant, nativeSlug) => {
+    expect(aggregatorAppIdentity(variant)).toBe(aggregatorAppIdentity(nativeSlug));
   });
 });

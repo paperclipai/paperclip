@@ -1,3 +1,4 @@
+import { openAsBlob } from "node:fs";
 import { extname } from "node:path";
 import {
   slugifyRecordColumnKey,
@@ -74,6 +75,14 @@ export interface RecordToolLoadedFile {
   contentType: string;
 }
 
+export interface RecordToolStreamedFile {
+  filePath: string;
+  filename: string;
+  contentType: string;
+  spoolLeaseToken?: string;
+  cleanup: () => Promise<void>;
+}
+
 export interface RecordToolInput {
   name: RecordToolName;
   arguments: unknown;
@@ -86,6 +95,7 @@ export interface RecordToolInput {
   runId?: string | null;
   companyPrefix?: string | null;
   readFile?: (file: RecordToolFileReaderInput) => Promise<RecordToolLoadedFile>;
+  openFile?: (file: RecordToolFileReaderInput) => Promise<RecordToolStreamedFile>;
 }
 
 interface RecordToolContext extends RecordToolInput {
@@ -802,56 +812,97 @@ async function updateRecord(ctx: RecordToolContext) {
   return formatRecordDetail(finalDetail, ctx.companyPrefix);
 }
 
+const RECORD_ATTACHMENT_UPLOAD_TIMEOUT_MS = 10 * 60_000;
+
 async function attachRecordFile(ctx: RecordToolContext) {
   const parsed = attachRecordFileToolInput.parse(ctx.arguments ?? {});
   if (Boolean(parsed.path) === Boolean(parsed.artifactId)) {
-    throw badRequest("Specify exactly one of path (workspace file) or artifactId (existing company artifact).");
+    throw badRequest("Specify exactly one of path (workspace file) or artifactId (existing company artifact).", {
+      code: "invalid_attach_record_file_source",
+    });
   }
-  if (!ctx.readFile) {
-    throw badRequest("File uploads are not available in this execution environment.");
+  if (!ctx.openFile && !ctx.readFile) {
+    throw badRequest("File uploads are not available in this execution environment.", {
+      code: "record_file_upload_unavailable",
+    });
   }
-  const loaded = await ctx.readFile({
+  const sourceRef: RecordToolFileReaderInput = {
     ...(parsed.path ? { path: parsed.path } : {}),
     ...(parsed.artifactId ? { artifactId: parsed.artifactId } : {}),
-  });
-  const recordId = await resolveRecordId(ctx.call, ctx.companyId, parsed.record, parsed.database, false);
-  const ext = extname(loaded.filename).toLowerCase();
-  const contentType =
-    parsed.contentType ||
-    (loaded.contentType && loaded.contentType !== "application/octet-stream" ? loaded.contentType : undefined) ||
-    RECORD_TOOL_MIME_BY_EXT[ext] ||
-    "application/octet-stream";
-
-  const form = new FormData();
-  if (parsed.column) form.set("column", parsed.column);
-  if (parsed.expectedGeneration !== undefined) {
-    form.set("expectedGeneration", String(parsed.expectedGeneration));
-  }
-  form.set("file", new Blob([new Uint8Array(loaded.bytes)], { type: contentType }), loaded.filename);
-
-  const response = await fetchPaperclipApiMultipart({
-    apiUrl: ctx.apiUrl,
-    token: ctx.token,
-    path: recordApiPath(ctx.companyId, recordId, "/attachments"),
-    form,
-    headers: ctx.runId ? { "X-Paperclip-Run-Id": ctx.runId } : undefined,
-    fetcher: ctx.fetcher,
-  });
-  const result = (await response.json().catch(() => ({}))) as UploadRecordAttachmentResponse & {
-    error?: string;
-    code?: string;
   };
-  if (!response.ok) {
-    throw new HttpError(
-      response.status,
-      typeof result?.error === "string" ? result.error : `Record file upload failed (${response.status})`,
-      typeof result?.code === "string" ? { code: result.code } : undefined,
-    );
+
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    const recordId = await resolveRecordId(ctx.call, ctx.companyId, parsed.record, parsed.database, false);
+    let filename: string;
+    let sourceContentType: string | undefined;
+    let fileBlob: Blob;
+    let spoolLeaseToken: string | undefined;
+
+    if (ctx.openFile) {
+      const streamed = await ctx.openFile(sourceRef);
+      cleanup = streamed.cleanup;
+      filename = streamed.filename;
+      sourceContentType = streamed.contentType;
+      spoolLeaseToken = streamed.spoolLeaseToken;
+      const ext = extname(filename).toLowerCase();
+      const contentType =
+        parsed.contentType ||
+        (sourceContentType && sourceContentType !== "application/octet-stream" ? sourceContentType : undefined) ||
+        RECORD_TOOL_MIME_BY_EXT[ext] ||
+        "application/octet-stream";
+      fileBlob = await openAsBlob(streamed.filePath, { type: contentType });
+    } else {
+      const loaded = await ctx.readFile!(sourceRef);
+      filename = loaded.filename;
+      sourceContentType = loaded.contentType;
+      const ext = extname(filename).toLowerCase();
+      const contentType =
+        parsed.contentType ||
+        (sourceContentType && sourceContentType !== "application/octet-stream" ? sourceContentType : undefined) ||
+        RECORD_TOOL_MIME_BY_EXT[ext] ||
+        "application/octet-stream";
+      fileBlob = new Blob([new Uint8Array(loaded.bytes)], { type: contentType });
+    }
+
+    const form = new FormData();
+    if (parsed.column) form.set("column", parsed.column);
+    if (parsed.expectedGeneration !== undefined) {
+      form.set("expectedGeneration", String(parsed.expectedGeneration));
+    }
+    form.set("file", fileBlob, filename);
+
+    const headers: Record<string, string> = {};
+    if (ctx.runId) headers["X-Paperclip-Run-Id"] = ctx.runId;
+    if (spoolLeaseToken) headers["X-Paperclip-Spool-Lease"] = spoolLeaseToken;
+
+    const response = await fetchPaperclipApiMultipart({
+      apiUrl: ctx.apiUrl,
+      token: ctx.token,
+      path: recordApiPath(ctx.companyId, recordId, "/attachments"),
+      form,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      timeoutMs: RECORD_ATTACHMENT_UPLOAD_TIMEOUT_MS,
+      fetcher: ctx.fetcher,
+    });
+    const result = (await response.json().catch(() => ({}))) as UploadRecordAttachmentResponse & {
+      error?: string;
+      code?: string;
+    };
+    if (!response.ok) {
+      throw new HttpError(
+        response.status,
+        typeof result?.error === "string" ? result.error : `Record file upload failed (${response.status})`,
+        typeof result?.code === "string" ? { code: result.code } : undefined,
+      );
+    }
+    return {
+      attachment: result.attachment,
+      record: formatRecordDetail(result.record, ctx.companyPrefix),
+    };
+  } finally {
+    await cleanup?.().catch(() => undefined);
   }
-  return {
-    attachment: result.attachment,
-    record: formatRecordDetail(result.record, ctx.companyPrefix),
-  };
 }
 
 export async function callRecordTool(

@@ -1,3 +1,4 @@
+import { isCloudSupportSession, SUPPORT_SESSION_CREDENTIALS_MESSAGE } from "../services/cloud-support-session.js";
 import {cloudEventAuthoritySchema} from "../services/public-mcp/cloud-event-authority.js";
 import { HttpError } from "../errors.js";
 import { verifyMcpDeviceMintContext } from "../services/public-mcp/device-mint-authority.js";
@@ -259,6 +260,8 @@ export function publicMcpManagementRoutes(oauth: PublicMcpOAuth, agentOAuth?: Pu
     res.json(await (await requestOAuth(String(req.params.id), req.path.startsWith("/dot-mcp/"))).describeDotPairing(String(req.params.id), parsed.data.pairingCode));
   });
   router.post(["/mcp/requests/:id/dot-pairing", "/dot-mcp/requests/:id/dot-pairing"], sameOrigin, authRateLimit(), async (req, res) => {
+    // The code itself approves the connection, so the service never sees who opened the page.
+    if (isCloudSupportSession(req.actor)) throw new McpOAuthError("access_denied", SUPPORT_SESSION_CREDENTIALS_MESSAGE, 403);
     const parsed = z.object({ pairingCode: z.string().regex(/^[A-Za-z0-9_-]{32}$/) }).strict().safeParse(req.body);
     if (!parsed.success) throw new McpOAuthError("invalid_request", "Enter the one-use code from the Dot setup prompt.");
     res.json(await (await requestOAuth(String(req.params.id), req.path.startsWith("/dot-mcp/"))).consentDotPairing(String(req.params.id), parsed.data.pairingCode));
