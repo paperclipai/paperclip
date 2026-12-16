@@ -44,6 +44,7 @@ const UPSTREAM_REF = 'refs/lockfile-trust/upstream-master';
 export const REFRESH_BRANCH = 'chore/refresh-lockfile';
 export const REFRESH_PR_AUTHOR = 'github-actions[bot]';
 export const REFRESH_BOT_AUTHOR = 'paperclip-lockfile-bot[bot]';
+export const REFRESH_APP_PR_AUTHOR = 'paperclip-lockfile-bot[bot]';
 // GitHub commits and signs Dependabot commits as web-flow. A verified signature proves only who
 // committed, and anyone can set the author field, so require GitHub as the committer as well.
 export const GITHUB_COMMITTER_LOGIN = 'web-flow';
