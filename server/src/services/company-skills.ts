@@ -6974,7 +6974,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
     }
 
-    if (folder?.project && skill.markdown && options.materializeMissing !== false) {
+    if (folder?.project && skill.markdown && options.materializeMissing !== false && await isSkillPathOutside(folder)) {
       const leftOut: LeftOutSkillFile[] = [];
       const files = await readSkillInventory(folder, [{ path: "SKILL.md", kind: "skill" }], skill.markdown, leftOut);
       if (files.length > 0) {

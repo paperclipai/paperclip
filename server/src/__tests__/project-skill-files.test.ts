@@ -209,6 +209,15 @@ describe.skipIf(!support.supported)("project skill files", () => {
     expect(left.join()).toContain("points outside the project");
   });
 
+  it("does not claim an outside folder when the skill folder is simply gone and no version is saved", async () => {
+    await fs.rm(skillDir, { recursive: true, force: true });
+    left = [];
+    await companySkillService(db).listRuntimeSkillEntries(companyId, {
+      onFilesLeftOut: async (message: string) => { left.push(message); },
+    } as Parameters<ReturnType<typeof companySkillService>["listRuntimeSkillEntries"]>[1]);
+    expect(left.join()).not.toContain("points outside the project");
+  });
+
   it.each(LINKS)("changes nothing outside when %s leads outside", async (place, file, link) => {
     await link();
     const before = await fs.stat(path.join(outside, file === "SKILL.md" ? file : "references/note.md"), { bigint: true });
