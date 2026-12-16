@@ -266,13 +266,14 @@ export function AgentInstructionFileView({
       return (
         <div
           data-testid="instructions-markdown-editor"
+          className="agent-instruction-markdown-editor px-(--agent-identity-panel-gap) pb-(--agent-identity-panel-gap) pt-1"
           onPointerDownCapture={onEditorInteract}
           onKeyDownCapture={onEditorInteract}
           onInputCapture={onEditorInteract}
           onPasteCapture={onEditorInteract}
           onDropCapture={onEditorInteract}
         >
-          <Suspense fallback={<div className="px-(--agent-identity-panel-gap) py-5">{editorSkeleton}</div>}>
+          <Suspense fallback={<div className="py-5">{editorSkeleton}</div>}>
             <LazyMarkdownEditor
               key={filePath}
               value={value}
@@ -284,7 +285,7 @@ export function AgentInstructionFileView({
               imageUploadHandler={onUploadImage}
               imagePreviewHandler={imagePreviewHandler}
               className="min-h-(--sz-420px)"
-              contentClassName="min-h-(--sz-420px) px-(--agent-identity-panel-gap) py-4"
+              contentClassName="min-h-(--sz-420px)"
             />
           </Suspense>
         </div>

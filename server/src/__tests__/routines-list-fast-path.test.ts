@@ -556,4 +556,129 @@ describeEmbeddedPostgres("routineService.list fast path", () => {
     expect(planText).not.toContain("Seq Scan on heartbeat_runs");
     expect(planText).not.toContain("Seq Scan on routine_runs");
   });
+
+  it("listAutocomplete returns only { id, title, status } with exact filter and company-isolation parity against list", async () => {
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const projectId = randomUUID();
+    const agentId = randomUUID();
+    const t0 = new Date("2026-01-01T00:00:00.000Z");
+    const t1 = new Date("2026-01-02T00:00:00.000Z");
+    const t2 = new Date("2026-01-03T00:00:00.000Z");
+
+    await db.insert(companies).values([
+      { id: companyId, name: "Primary Co", issuePrefix: "PRI" },
+      { id: otherCompanyId, name: "Other Co", issuePrefix: "OTH" },
+    ]);
+    await db.insert(projects).values({ id: projectId, companyId, name: "Core Project" });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Worker Agent",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+
+    const activeId = randomUUID();
+    const archivedId = randomUUID();
+    const otherId = randomUUID();
+
+    await db.insert(routines).values([
+      {
+        id: activeId,
+        companyId,
+        projectId,
+        assigneeAgentId: agentId,
+        title: "Daily Digest",
+        description: "D".repeat(16_384),
+        status: "active",
+        variables: [{ name: "target", label: "Target", type: "text", defaultValue: "x".repeat(4096), required: false, options: [] }],
+        env: { API_KEY: { type: "plain", value: "v".repeat(2048) } },
+        updatedAt: t2,
+        createdAt: t0,
+      },
+      {
+        id: archivedId,
+        companyId,
+        projectId: null,
+        assigneeAgentId: null,
+        title: "Archived Check",
+        description: "Old description",
+        status: "archived",
+        updatedAt: t1,
+        createdAt: t0,
+      },
+      {
+        id: otherId,
+        companyId: otherCompanyId,
+        title: "Other Company Routine",
+        description: "Should never leak",
+        status: "active",
+        updatedAt: t2,
+        createdAt: t0,
+      },
+    ]);
+
+    await db.insert(routineRuns).values({
+      id: randomUUID(),
+      companyId,
+      routineId: activeId,
+      source: "manual",
+      status: "completed",
+      triggerPayload: { huge: "p".repeat(8192) },
+      triggeredAt: t2,
+      createdAt: t2,
+      updatedAt: t2,
+    });
+
+    let executeCount = 0;
+    let selectCount = 0;
+    const countingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return (...args: unknown[]) => {
+            executeCount += 1;
+            return (target.execute as (...a: unknown[]) => unknown)(...args);
+          };
+        }
+        if (prop === "select") {
+          return (...args: unknown[]) => {
+            selectCount += 1;
+            return (target.select as (...a: unknown[]) => unknown)(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const svc = routineService(countingDb);
+    const autocomplete = await svc.listAutocomplete(companyId);
+
+    // Narrow single Drizzle select; never hits the heavy multi-CTE raw SQL execute path
+    expect(selectCount).toBe(1);
+    expect(executeCount).toBe(0);
+
+    // Exact narrow projection: only id, title, status (no description/variables/env/triggers/lastRun/activeIssue)
+    expect(autocomplete).toEqual([
+      { id: activeId, title: "Daily Digest", status: "active" },
+      { id: archivedId, title: "Archived Check", status: "archived" },
+    ]);
+    for (const item of autocomplete) {
+      expect(Object.keys(item).sort()).toEqual(["id", "status", "title"]);
+    }
+
+    // Exact parity with svc.list across unfiltered and filtered queries
+    const fullList = await svc.list(companyId);
+    expect(autocomplete.map((r) => ({ id: r.id, title: r.title, status: r.status }))).toEqual(
+      fullList.map((r) => ({ id: r.id, title: r.title, status: r.status })),
+    );
+
+    const filteredAuto = await svc.listAutocomplete(companyId, { projectId, status: "active" });
+    const filteredFull = await svc.list(companyId, { projectId, status: "active" });
+    expect(filteredAuto).toEqual(
+      filteredFull.map((r) => ({ id: r.id, title: r.title, status: r.status })),
+    );
+  });
 });

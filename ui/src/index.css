@@ -1551,6 +1551,47 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
+.tc-question-markdown {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown > :first-child { margin-top: 0; }
+.tc-question-markdown > :last-child { margin-bottom: 0; }
+.tc-question-markdown img {
+  max-height: var(--question-markdown-image-max-h);
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  margin-block: var(--question-markdown-image-margin-y);
+}
+.tc-question-markdown-inline {
+  display: inline;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown-inline p {
+  display: inline;
+  margin: 0;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown-inline img {
+  display: inline-block;
+  max-height: var(--question-markdown-inline-image-max-h);
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  vertical-align: middle;
+  margin-block: var(--question-markdown-inline-image-margin-y);
+}
 
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
@@ -2957,6 +2998,10 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --link-preview-width: 22rem;
   --link-preview-viewport-inset: 1rem;
   --link-preview-offset: 0.5rem;
+  --question-markdown-image-max-h: calc(var(--spacing) * 44);
+  --question-markdown-image-margin-y: calc(var(--spacing) * 1.5);
+  --question-markdown-inline-image-max-h: calc(var(--spacing) * 16);
+  --question-markdown-inline-image-margin-y: calc(var(--spacing) * 0.5);
 }
 .dark { --link-preview-conflicts: var(--color-orange-400); }
 .link-preview-status[data-state="open"] { color: var(--link-preview-open); }
@@ -6008,6 +6053,13 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+.agent-instruction-markdown-editor .mdxeditor-toolbar {
+  padding-inline: 0;
+  margin-bottom: calc(var(--spacing) * 3);
+}
+.agent-instruction-markdown-editor .mdxeditor-toolbar > :first-child {
+  margin-inline-start: 0;
+}
 
 .agent-pause-status {
   --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
@@ -6287,7 +6339,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   --routine-actions-width: calc(var(--spacing) * 20);
   --routine-select-width: calc(var(--spacing) * 6);
 }
-.routine-table { min-width: max-content; }
+.routine-table { width: 100%; min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
 
 /* Animated connecting card for managed Slack setup. */

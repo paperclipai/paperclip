@@ -185,7 +185,8 @@ Requires a board user with company access. Returns live database, controller lea
 | `activeControllerLeases` | number | Count of unexpired non-terminal native runner controller leases |
 | `liveProviderSandboxes` | number | Count of active, retained, pending-cleanup, or failed-cleanup environment leases |
 | `terminationReceipts` | number | Count of released/destroyed environment leases with termination receipts |
-| `unconfirmedLeases` | array | Details for leases still awaiting confirmed teardown or with failed cleanup |
+| `unconfirmedLeaseCount` | number | Exact total count of company-scoped environment leases still awaiting confirmed teardown or with failed cleanup |
+| `unconfirmedLeases` | array | Bounded details for up to the 25 most recently updated unconfirmed leases (`updated_at DESC, id DESC`); use `unconfirmedLeaseCount` for the exact total |
 | `verifiedStopped` | boolean | `true` only when admission is blocked and every active run, retry, browser session, controller lease, and unconfirmed sandbox count is zero |
 | `checkedAt` | string | ISO timestamp when the proof snapshot was read |
 

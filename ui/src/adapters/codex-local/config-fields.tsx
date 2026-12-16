@@ -86,6 +86,7 @@ export function CodexLocalConfigFields({
   hideInstructionsFile,
   managedSandboxOnly,
   availableHarnesses,
+  perTurnOnly = false,
   hideRunnerHarness,
 }: AdapterConfigFieldsProps) {
   const harnessPolicy = useMemo(() => createCloudHarnessPolicy(availableHarnesses), [availableHarnesses]);
@@ -593,7 +594,15 @@ export function CodexLocalConfigFields({
           )}
         </Field>
       )}
-      {runnerManaged && !isExternal && !isCursorCloud && (
+      {runnerManaged && !isExternal && !isCursorCloud && perTurnOnly && (
+        <Field configSection="runPolicy"
+          label="Runner lifecycle"
+          hint="Turn by turn suspends after each run. A saved warm choice is kept and applies in an environment that supports it."
+        >
+          <p className="text-sm text-muted-foreground">Turn by turn in this environment</p>
+        </Field>
+      )}
+      {runnerManaged && !isExternal && !isCursorCloud && !perTurnOnly && (
         <Field configSection="runPolicy"
           label="Runner lifecycle"
           hint="Automatic keeps Codex and OpenCode warm on this computer for 5 minutes after a run, so a follow-up starts faster, and runs other harnesses turn by turn. Turn by turn suspends after each run. Warm keeps the same provider process available between governed runs."
@@ -615,7 +624,7 @@ export function CodexLocalConfigFields({
           />
         </Field>
       )}
-      {runnerManaged && !isExternal && !isCursorCloud && runnerLifecycleMode === "warm" && (
+      {runnerManaged && !isExternal && !isCursorCloud && !perTurnOnly && runnerLifecycleMode === "warm" && (
         <Field configSection="runPolicy"
           label="Warm idle timeout (ms)"
           hint="After this much inactivity, runnerd checkpoints and suspends the provider session. The maximum is 24 hours."

@@ -171,6 +171,33 @@ export function buildProjectWorkspaceSummaries(input: {
     });
   }
 
+  for (const executionWorkspace of input.executionWorkspaces) {
+    const key = `execution:${executionWorkspace.id}`;
+    if (summaries.has(key)) continue;
+    if (executionWorkspace.status === "archived") continue;
+    if (executionWorkspace.mode === "shared_workspace") continue;
+    const runtimeSummary = runtimeServiceSummary(executionWorkspace.runtimeServices);
+    summaries.set(key, {
+      key,
+      kind: "execution_workspace",
+      workspaceId: executionWorkspace.id,
+      workspaceName: executionWorkspace.name,
+      cwd: executionWorkspace.cwd ?? null,
+      branchName: executionWorkspace.branchName ?? executionWorkspace.baseRef ?? null,
+      lastUpdatedAt: maxDate(executionWorkspace.lastUsedAt, executionWorkspace.updatedAt),
+      projectWorkspaceId: executionWorkspace.projectWorkspaceId ?? null,
+      executionWorkspaceId: executionWorkspace.id,
+      executionWorkspaceStatus: executionWorkspace.status,
+      ...runtimeSummary,
+      hasRuntimeConfig: Boolean(
+        executionWorkspace.config?.workspaceRuntime
+        ?? projectWorkspacesById.get(executionWorkspace.projectWorkspaceId ?? "")?.runtimeConfig?.workspaceRuntime,
+      ),
+      linkedIssueCount: 0,
+      issues: [],
+    });
+  }
+
   for (const projectWorkspace of input.project.workspaces) {
     const key = `project:${projectWorkspace.id}`;
     if (summaries.has(key)) continue;

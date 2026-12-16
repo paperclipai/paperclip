@@ -1,0 +1,262 @@
+// @vitest-environment jsdom
+
+import type { AnchorHTMLAttributes, ReactNode } from "react";
+import { flushSync } from "react-dom";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Agent, AgentSkillSnapshot, CompanySkillListItem } from "@paperclipai/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ApiError } from "@/api/client";
+import { AgentSkillsTab } from "./AgentSkillsTab";
+
+const mockAgentsApi = vi.hoisted(() => ({
+  skills: vi.fn(),
+  syncSkills: vi.fn(),
+}));
+
+const mockCompanySkillsApi = vi.hoisted(() => ({
+  list: vi.fn(),
+  versions: vi.fn(),
+}));
+
+const mockInstanceSettingsApi = vi.hoisted(() => ({
+  getExperimental: vi.fn(),
+}));
+
+vi.mock("../../api/agents", () => ({
+  agentsApi: mockAgentsApi,
+}));
+
+vi.mock("../../api/companySkills", () => ({
+  companySkillsApi: mockCompanySkillsApi,
+}));
+
+vi.mock("../../api/instanceSettings", () => ({
+  instanceSettingsApi: mockInstanceSettingsApi,
+}));
+
+vi.mock("@/lib/router", () => ({
+  Link: ({
+    children,
+    to,
+    ...props
+  }: {
+    children?: ReactNode;
+    to: string;
+  } & AnchorHTMLAttributes<HTMLAnchorElement>) => (
+    <a href={to} {...props}>
+      {children}
+    </a>
+  ),
+}));
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+async function flushReact() {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+  flushSync(() => {});
+}
+
+function makeAgent(adapterType: string): Agent {
+  return {
+    id: "agent-1",
+    companyId: "company-1",
+    name: "Worker",
+    urlKey: "worker",
+    role: "engineer",
+    title: null,
+    icon: null,
+    status: "idle",
+    reportsTo: null,
+    capabilities: null,
+    adapterType,
+    adapterConfig: adapterType === "paperclip_runner" ? { provider: "codex" } : {},
+    runtimeConfig: {},
+    budgetMonthlyCents: 0,
+    spentMonthlyCents: 0,
+    pauseReason: null,
+    pausedAt: null,
+    permissions: { canCreateAgents: false },
+    lastHeartbeatAt: null,
+    metadata: null,
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  };
+}
+
+function makeLibrarySkills(count: number): CompanySkillListItem[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: `skill-${idx + 1}`,
+    companyId: "company-1",
+    key: `org/skill-${idx + 1}`,
+    slug: `skill-${idx + 1}`,
+    name: `Skill ${idx + 1}`,
+    description: `Description for skill ${idx + 1}`,
+    tagline: null,
+    sourceType: "managed",
+    sourceLocator: null,
+    sourceRef: null,
+    trustLevel: "markdown_only",
+    compatibility: "compatible",
+    fileInventory: [],
+    metadata: null,
+    folderId: null,
+    categories: [],
+    iconUrl: null,
+    color: null,
+    authorName: null,
+    sourceLabel: null,
+    starCount: 0,
+    installCount: 0,
+    attachedAgentCount: 0,
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+  })) as unknown as CompanySkillListItem[];
+}
+
+function makeSnapshot(desiredSkills: string[]): AgentSkillSnapshot {
+  return {
+    adapterType: "paperclip_runner",
+    supported: true,
+    mode: "ephemeral",
+    desiredSkills,
+    desiredSkillEntries: desiredSkills.map((key) => ({ key, versionId: null })),
+    entries: [],
+    warnings: [],
+  };
+}
+
+describe("AgentSkillsTab Pinned vs Library UX", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBetaSkills: false });
+    mockCompanySkillsApi.versions.mockResolvedValue([]);
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    flushSync(() => root.unmount());
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  async function renderTab(agent: Agent, libraryCount: number, desiredCount: number) {
+    const library = makeLibrarySkills(libraryCount);
+    const desired = library.slice(0, desiredCount).map((skill) => skill.key);
+    mockCompanySkillsApi.list.mockResolvedValue(library);
+    mockAgentsApi.skills.mockResolvedValue(makeSnapshot(desired));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    return { queryClient, library, desired };
+  }
+
+  it("frames sections as Pinned (always-on) and Library (on-demand) for Native Runner agents", async () => {
+    await renderTab(makeAgent("paperclip_runner"), 4, 2);
+
+    expect(container.textContent).toContain("Pinned (always-on)");
+    expect(container.textContent).toContain("Library (on-demand)");
+    expect(container.textContent).toContain("2 pinned");
+    expect(container.textContent).toContain("search_skills");
+    expect(container.textContent).not.toContain("Enabled on this agent");
+  });
+
+  it("keeps Enabled/Available framing for legacy adapters without on-demand search", async () => {
+    await renderTab(makeAgent("claude_local"), 4, 2);
+
+    expect(container.textContent).toContain("Enabled on this agent");
+    expect(container.textContent).toContain("Available from the library");
+    expect(container.textContent).not.toContain("Pinned (always-on)");
+  });
+
+  it("keeps Enabled/Available framing for paperclip_runner muse agents without on-demand search", async () => {
+    const museAgent: Agent = {
+      ...makeAgent("paperclip_runner"),
+      adapterConfig: { provider: "muse" },
+    };
+    await renderTab(museAgent, 4, 2);
+
+    expect(container.textContent).toContain("Enabled on this agent");
+    expect(container.textContent).toContain("Available from the library");
+    expect(container.textContent).not.toContain("Pinned (always-on)");
+    expect(container.textContent).not.toContain("search_skills");
+  });
+
+  it("shows a non-blocking soft warning banner above 10 pinned skills with an unpin action", async () => {
+    mockAgentsApi.syncSkills.mockResolvedValue(makeSnapshot([]));
+    await renderTab(makeAgent("paperclip_runner"), 13, 11);
+
+    expect(container.textContent).toContain("11 skills pinned");
+    expect(container.textContent).toContain("10");
+
+    const unpinButton = [...container.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("Unpin all to library"),
+    );
+    expect(unpinButton).toBeTruthy();
+
+    flushSync(() => {
+      unpinButton!.click();
+    });
+    await flushReact();
+
+    expect(container.textContent).toContain("0 pinned");
+    expect(container.textContent).not.toContain("11 skills pinned");
+  });
+
+  it("does not show the over-budget warning banner at 10 pinned skills", async () => {
+    await renderTab(makeAgent("paperclip_runner"), 12, 10);
+
+    expect(container.textContent).not.toContain("Unpin all to library");
+  });
+
+  it("surfaces HTTP 422 agent_skill_limit_exceeded errors cleanly", async () => {
+    const limitMessage = "Too many pinned skills for AWS AgentCore (50 selected; maximum is 49).";
+    mockAgentsApi.syncSkills.mockRejectedValue(
+      new ApiError(limitMessage, 422, {
+        error: limitMessage,
+        code: "agent_skill_limit_exceeded",
+        provider: "aws_agentcore",
+        limit: 49,
+        current: 50,
+      }),
+    );
+
+    await renderTab(makeAgent("paperclip_runner"), 3, 1);
+
+    const toggle = container.querySelectorAll("button[role='switch']")[1] as HTMLButtonElement | undefined;
+    expect(toggle).toBeTruthy();
+    flushSync(() => {
+      toggle!.click();
+    });
+
+    // Wait past the 250ms autosave debounce
+    await new Promise((resolve) => window.setTimeout(resolve, 350));
+    await flushReact();
+
+    expect(container.textContent).toContain("Skill limit exceeded");
+    expect(container.textContent).toContain(limitMessage);
+  });
+});

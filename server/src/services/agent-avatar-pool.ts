@@ -1,9 +1,11 @@
+import os from "node:os";
 import { Worker } from "node:worker_threads";
 import type { AgentAvatarRequest } from "./agent-avatars.js";
 
 type Job = { request: AgentAvatarRequest; resolve: (png: Buffer) => void; reject: (error: Error) => void };
 
 export const DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS = 5 * 60_000;
+export const DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY = Math.min(4, Math.max(2, os.availableParallelism()));
 
 const bundledWorkerChunk = () => import("./agent-avatar-worker.js");
 
@@ -52,7 +54,7 @@ let cachedWorkerTarget: ReturnType<typeof resolveWorkerTarget> | undefined;
 
 /** Lazy, bounded workers isolate geometry/rasterization from the API event loop. */
 export function createAgentAvatarPool(
-  concurrency = 2,
+  concurrency = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
   maxQueue = 64,
   idleTimeoutMs = DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
 ) {
