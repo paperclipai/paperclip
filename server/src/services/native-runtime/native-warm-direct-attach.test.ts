@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import * as runtimeApi from "../../runtime-api.js";
+import { ToolGatewayHttpError } from "../tool-gateway.js";
 import * as antigravityConnectionPolicy from "./antigravity-connection-policy.js";
 import * as antigravityRelease from "./antigravity-release.js";
 import { antigravityExecution } from "./antigravity.test-fixture.js";
@@ -18,6 +19,7 @@ import {
   computeWarmPluginCredentialKey,
   createTransferableAssignedMcpHandle,
   executePaperclipNativeSession,
+  explainFastPathWarmSessionAttach,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
 
@@ -180,16 +182,30 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     });
   }
 
-  it("fails closed when refreshTools or toolRefreshOnResume is requested", () => {
+  it("fails closed on explicit refreshTools or assignment mismatch, while admitting harnesses with toolRefreshOnResume capability", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[0]);
     expect(canFastPathWarmSessionAttach({ ...fixture.input, refreshTools: true })).toBe(false);
-    expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(false);
+    expect(explainFastPathWarmSessionAttach({ ...fixture.input, refreshTools: true })).toBe("refresh_tools");
+    // `toolRefreshOnResume` is a harness capability flag (true for Codex/Claude), not a per-run refresh request.
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBe(true);
+    expect(explainFastPathWarmSessionAttach({ ...fixture.input, toolRefreshOnResume: true })).toBeNull();
+    // Any actual MCP/assignment change still fails closed on assigned_mcp_key_mismatch.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...fixture.input,
+        toolRefreshOnResume: true,
+        currentAssignedMcpKey: "different-assignment-key",
+      }),
+    ).toBe("assigned_mcp_key_mismatch");
   });
 
-  it("fails closed when assigned MCP token, workMode, pinnedMcpDigest, or skills change", () => {
+  it("allows per-run MCP token rotation via rebind while failing closed when gateway URL, workMode, pinnedMcpDigest, or skills change", () => {
     const profile = ALL_FIVE_HARNESSES[2]; // claude
     const fixture = makePluginFastPathFixture(profile);
 
+    // Every heartbeat_run mints a fresh PAPERCLIP_NATIVE_MCP_TOKEN. Token
+    // rotation must keep the catalog key stable so tryFastPathWarmAttach can
+    // validate and rebind the new run's token without re-discovering 100+ tools.
     const rotatedTokenKey = computeWarmAssignedMcpKey({
       companyId: "company-1",
       workMode: "standard",
@@ -199,8 +215,20 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       pinnedSkillKeys: ["paperclip", "github"],
       runnerEnvironment: { ...fixture.runnerEnvironment, PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v2" },
     });
-    expect(rotatedTokenKey).not.toBe(fixture.assignedMcpKey);
-    expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: rotatedTokenKey })).toBe(false);
+    expect(rotatedTokenKey).toBe(fixture.assignedMcpKey);
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: rotatedTokenKey })).toBe(true);
+
+    const changedGatewayUrlKey = computeWarmAssignedMcpKey({
+      companyId: "company-1",
+      workMode: "standard",
+      providerKind: profile.providerKind,
+      providerAgent: profile.providerAgent,
+      pinnedMcpDigest: "sha256:mcp-v1",
+      pinnedSkillKeys: ["paperclip", "github"],
+      runnerEnvironment: { ...fixture.runnerEnvironment, PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_other" },
+    });
+    expect(changedGatewayUrlKey).not.toBe(fixture.assignedMcpKey);
+    expect(canFastPathWarmSessionAttach({ ...fixture.input, currentAssignedMcpKey: changedGatewayUrlKey })).toBe(false);
 
     const planningModeKey = computeWarmAssignedMcpKey({
       companyId: "company-1",
@@ -304,7 +332,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(canFastPathWarmSessionAttach(fixture.input)).toBe(false);
   });
 
-  it("fails closed for non-plugin warm sessions that use managed AI credential home or writeback", () => {
+  it("admits non-plugin warm sessions when managed AI credential identity matches and fails closed on mismatch", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[1]); // codex
     const nonPluginBase = {
       ...fixture.input,
@@ -313,30 +341,40 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentTargetKind: "local" as const,
+      managedAiCredentialHome: "/tmp/codex-home",
+      managedAiAccountIdentity: "acct-1",
+      managedAiCredentialIdentity: "cred-gen-1",
+      hasManagedAiCredentialWriteback: true,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
         targetKind: "local" as const,
         managedAiCredentialHome: "/tmp/codex-home",
+        managedAiAccountIdentity: "acct-1",
+        managedAiCredentialIdentity: "cred-gen-1",
+        hasManagedAiCredentialWriteback: true,
+        hasAntigravityOrGrokOrCursorCloud: false,
       },
     };
     expect(canFastPathWarmSessionAttach(nonPluginBase)).toBe(true);
+    // Disposable per-run temp home paths may rotate across managed turns when writeback + stable identities match.
+    expect(canFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialHome: "/tmp/codex-home-turn-2" })).toBe(true);
+    // Without writeback, a changed credential home still fails closed.
     expect(
-      canFastPathWarmSessionAttach({
+      explainFastPathWarmSessionAttach({
         ...nonPluginBase,
-        managedAiCredentialHome: "/tmp/codex-home",
+        hasManagedAiCredentialWriteback: false,
+        managedAiCredentialHome: "/tmp/codex-home-2",
+        warmAttachState: { ...nonPluginBase.warmAttachState, hasManagedAiCredentialWriteback: false },
       }),
-    ).toBe(false);
-    expect(
-      canFastPathWarmSessionAttach({
-        ...nonPluginBase,
-        hasManagedAiCredentialWriteback: true,
-      }),
-    ).toBe(false);
+    ).toBe("managed_ai_credential_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiAccountIdentity: "acct-2" })).toBe("managed_ai_credential_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialIdentity: "cred-gen-2" })).toBe("managed_ai_credential_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, hasManagedAiCredentialWriteback: false })).toBe("managed_ai_credential_mismatch");
   });
 
-  it("fails closed for non-plugin-task remote sandboxes so per-run backup and attachment callbacks run in full setup", () => {
-    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[3]); // opencode
+  it("admits non-plugin-task remote sandboxes with managed AI credentials when guards match and fails closed otherwise", () => {
+    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[0]); // codex
     const directSandboxInput = {
       ...fixture.input,
       currentUsesPluginTask: false,
@@ -344,24 +382,36 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentRemoteCwd: "/workspace",
+      currentRemoteLeaseId: "lease-sandbox-1",
+      currentRemoteProviderLeaseId: "provider-sandbox-1",
       requiresRemoteOpencodeArtifactStorage: false,
+      managedAiAccountIdentity: "acct-codie-1",
+      managedAiCredentialIdentity: "cred-codie-gen-1",
+      hasManagedAiCredentialWriteback: true,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
         remoteCwd: "/workspace",
+        remoteLeaseId: "lease-sandbox-1",
+        remoteProviderLeaseId: "provider-sandbox-1",
+        hasRemoteCheckpoint: true,
+        hasRemoteCredentialTarget: true,
+        hasAntigravityOrGrokOrCursorCloud: false,
+        managedAiAccountIdentity: "acct-codie-1",
+        managedAiCredentialIdentity: "cred-codie-gen-1",
+        hasManagedAiCredentialWriteback: true,
       },
     };
-    expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(false);
-    expect(
-      canFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        currentTargetKind: "local",
-        warmAttachState: {
-          ...directSandboxInput.warmAttachState,
-          targetKind: "local",
-        },
-      }),
-    ).toBe(true);
+    expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(true);
+    expect(explainFastPathWarmSessionAttach(directSandboxInput)).toBeNull();
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCheckpoint: false } })).toBe("remote_checkpoint_missing");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCredentialTarget: false } })).toBe("remote_credential_target_missing");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, requiresRemoteOpencodeArtifactStorage: true })).toBe("remote_opencode_artifact_storage");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasAntigravityOrGrokOrCursorCloud: true } })).toBe("remote_antigravity_grok_or_cursor_cloud");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteCwd: "/other-workspace" })).toBe("remote_cwd_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteLeaseId: "lease-sandbox-2" })).toBe("remote_lease_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderLeaseId: "provider-sandbox-2" })).toBe("remote_lease_mismatch");
+    expect(canFastPathWarmSessionAttach({ ...directSandboxInput, currentTargetKind: "local", warmAttachState: { ...directSandboxInput.warmAttachState, targetKind: "local", hasRemoteCheckpoint: false, hasRemoteCredentialTarget: false } })).toBe(true);
   });
 });
 
@@ -622,6 +672,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       useRunnerd: true,
       runnerIngressAuthorized: true,
       managedGitHub: true,
+      toolRefreshOnResume: true,
       managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
       managedAiCredentialIdentity: "grant-google:user-1:gen-1",
     };
@@ -673,5 +724,245 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
     expect(createMcpSpy).toHaveBeenCalledTimes(2);
     expect(prepareCredsSpy).toHaveBeenCalledTimes(2);
     expect(mcpCloseCalls[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it("rebinds rotated PAPERCLIP_NATIVE_MCP_TOKEN on warm attach without re-discovery, falls back on digest mismatch, and propagates auth errors", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-direct-attach-rebind-"));
+    tempDirs.push(root);
+    await mkdir(join(root, "state"), { recursive: true });
+    await mkdir(join(root, "instructions"), { recursive: true });
+    await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
+    vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
+    vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+    vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
+
+    const listToolsForNamedGateway = vi.fn(async () => [
+      {
+        name: "assigned_echo",
+        description: "Echo input",
+        inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+      },
+    ]);
+    const validateNamedGatewayToken = vi.fn(async (input: {
+      gatewayPublicId?: string | null;
+      bearerToken: string;
+      expectedAssignmentDigest: string;
+    }) => {
+      if (input.bearerToken === "tok_bad") {
+        throw new ToolGatewayHttpError(401, "Invalid MCP gateway token", "invalid_gateway_token");
+      }
+      if (input.bearerToken === "tok_v3") {
+        return false;
+      }
+      return true;
+    });
+    const executeTool = vi.fn(async (input: {
+      gatewayPublicId?: string | null;
+      sessionToken?: string;
+      toolName: string;
+    }) => ({
+      status: "completed" as const,
+      result: {
+        content: [{ type: "text", text: `ok:${input.sessionToken ?? ""}` }],
+        isError: false,
+      },
+    }));
+
+    vi.spyOn(assignedMcpModule, "getAssignedMcpGateway").mockReturnValue({
+      listToolsForNamedGateway,
+      validateNamedGatewayToken,
+      executeTool,
+    } as never);
+
+    // Wrap the real createAssignedMcpTools to capture each rebound catalog returned to the authority
+    const realCreateAssignedMcpTools = assignedMcpModule.createAssignedMcpTools;
+    const reboundCatalogs: Array<Awaited<ReturnType<typeof assignedMcpModule.createAssignedMcpTools>>> = [];
+    vi.spyOn(assignedMcpModule, "createAssignedMcpTools").mockImplementation(async (...args) => {
+      const catalog = await realCreateAssignedMcpTools(...args);
+      if (catalog.rebindForRun) {
+        const origRebind = catalog.rebindForRun.bind(catalog);
+        catalog.rebindForRun = async (next) => {
+          const rebound = await origRebind(next);
+          if (rebound) reboundCatalogs.push(rebound);
+          return rebound;
+        };
+      }
+      return catalog;
+    });
+
+    const suffix = "direct-attach-rebind";
+    const turn1 = createWarmExecution(root, suffix, `run-${suffix}-1`);
+    const turn2 = createWarmExecution(root, suffix, `run-${suffix}-2`);
+    const turn3 = createWarmExecution(root, suffix, `run-${suffix}-3`);
+    const turn4 = createWarmExecution(root, suffix, `run-${suffix}-4`);
+    const warmSession = { close: vi.fn(async () => undefined) };
+    const createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
+    vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation(ownerInput => ({
+      ...createOwner(ownerInput),
+      rebind: vi.fn(),
+    }));
+
+    mockRunnerState.execute.mockReset().mockImplementation(async (options: {
+      input: NativeExecutionInput;
+      existingSession?: unknown;
+      onSession?: (session: unknown) => Promise<void>;
+    }) => {
+      const stateRoot = scopedRunnerdStateRoot(options.input);
+      await mkdir(join(stateRoot, "control-plane"), { recursive: true });
+      const identity = {
+        companyId: options.input.binding.companyId,
+        agentId: options.input.binding.agentId,
+        issueId: options.input.binding.issueId,
+        runId: options.input.binding.runId,
+        sessionId: options.input.session.normalizedSessionId,
+        normalizedSessionId: options.input.session.normalizedSessionId,
+        executionWorkspaceId: options.input.binding.executionWorkspaceId,
+        runnerInstanceId: `runner-${suffix}`,
+        environmentLeaseId: "lease-direct-1",
+      };
+      await writeFile(
+        join(stateRoot, "control-plane", "control-plane-state.json"),
+        JSON.stringify({
+          schema: "paperclip.runner.durable.control-plane-state.v1",
+          identity,
+          commands: [{ status: "completed" }],
+          committedEvents: [{ eventType: "run.terminal", envelope: identity }],
+        }),
+        "utf8",
+      );
+      await options.onSession?.(warmSession);
+      return {
+        result: { summary: "done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: `turn-${options.input.binding.runId}`,
+        normalizedSessionId: options.input.session.normalizedSessionId,
+        providerSessionId: "provider-session-1",
+        driverKind: "acpx_runtime",
+        driverVersion: "1",
+        nativeEventCount: 1,
+        highestContiguousSourceSeq: 1,
+        usage: null,
+      };
+    });
+
+    const runnerTask = vi.fn(async (op: { kind: string }) => {
+      if (op.kind === "describe") {
+        return {
+          kind: "description",
+          taskId: "task-direct-1",
+          warmTaskVersion: 1,
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          releaseResumeVersion: 1,
+          executionContextVersion: 1,
+          githubCredentialBrokerVersion: 1,
+          runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+        };
+      }
+      return { kind: "accepted", taskId: "task-direct-1" };
+    });
+
+    const makeTarget = (outcome: "created" | "resumed") => ({
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      environmentId: "env-unikraft",
+      remoteCwd: "/workspace",
+      leaseId: "lease-direct-1",
+      sandboxLeaseAcquisition: { outcome, providerLeaseId: "task-direct-1" },
+      runnerTask: runnerTask as never,
+    });
+
+    const baseEnv = {
+      GEMINI_API_KEY: "fixture-gemini-key",
+      PAPERCLIP_NATIVE_MCP_URL: "https://control.paperclip.test/mcp/gateways/gw_123",
+      PAPERCLIP_NATIVE_MCP_NAME: "paperclip",
+      PAPERCLIP_GITHUB_BROKER_URL: "https://control.paperclip.test/github",
+    };
+
+    const sharedOptions = {
+      runnerInstanceId: `runner-${suffix}`,
+      useRunnerd: true,
+      runnerIngressAuthorized: true,
+      managedGitHub: true,
+      toolRefreshOnResume: true,
+      managedAiAccountIdentity: "grant-google:user-1:secret-1:0",
+      managedAiCredentialIdentity: "grant-google:user-1:gen-1",
+    };
+
+    // Turn 1 (cold): discovers tools once using tok_v1
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v1", PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-1" },
+      runnerExecutionTarget: makeTarget("created") as never,
+      db: createLeaseDb(turn1),
+      execution: turn1,
+    });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    expect(validateNamedGatewayToken).toHaveBeenCalledTimes(0);
+
+    // Turn 2 (warm attach with rotated tok_v2): validates & rebinds without re-discovering tools
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v2", PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-2" },
+      runnerExecutionTarget: makeTarget("resumed") as never,
+      db: createLeaseDb(turn2, turn1),
+      execution: turn2,
+    });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+    expect(validateNamedGatewayToken).toHaveBeenCalledTimes(1);
+    expect(validateNamedGatewayToken).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        gatewayPublicId: "gw_123",
+        bearerToken: "tok_v2",
+        expectedAssignmentDigest: "runtimeContext" in turn2 ? turn2.runtimeContext.mcp.digest : undefined,
+      }),
+    );
+    expect(reboundCatalogs).toHaveLength(1);
+    const assignedDef = reboundCatalogs[0]!.definitions().find(
+      def => typeof def.name === "string" && def.name.includes("assigned_echo"),
+    );
+    expect(assignedDef).toBeDefined();
+    const toolResult = await reboundCatalogs[0]!.execute({ tool: String(assignedDef!.name), arguments: { msg: "hello" } });
+    expect(executeTool).toHaveBeenCalledWith(
+      expect.objectContaining({
+        gatewayPublicId: "gw_123",
+        sessionToken: "tok_v2",
+        tool: "assigned_echo",
+        parameters: { msg: "hello" },
+      }),
+    );
+    expect(toolResult).toMatchObject({ content: [{ type: "text", text: "ok:tok_v2" }] });
+
+    // Turn 3 (warm attach with tok_v3 where digest mismatches -> validateNamedGatewayToken returns false):
+    // falls back to full discovery (listToolsForNamedGateway called a 2nd time with tok_v3)
+    await executePaperclipNativeSession({
+      ...sharedOptions,
+      runnerEnvironment: { ...baseEnv, PAPERCLIP_NATIVE_MCP_TOKEN: "tok_v3", PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-3" },
+      runnerExecutionTarget: makeTarget("resumed") as never,
+      db: createLeaseDb(turn3, turn2),
+      execution: turn3,
+    });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(2);
+    expect(listToolsForNamedGateway).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        gatewayPublicId: "gw_123",
+        bearerToken: "tok_v3",
+      }),
+    );
+
+    // Turn 4 (warm attach with invalid/revoked tok_bad -> validateNamedGatewayToken throws 401):
+    // auth error propagates out instead of silently falling back
+    await expect(
+      executePaperclipNativeSession({
+        ...sharedOptions,
+        runnerEnvironment: { ...baseEnv, PAPERCLIP_NATIVE_MCP_TOKEN: "tok_bad", PAPERCLIP_GITHUB_BROKER_TOKEN: "gh-tok-4" },
+        runnerExecutionTarget: makeTarget("resumed") as never,
+        db: createLeaseDb(turn4, turn3),
+        execution: turn4,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(listToolsForNamedGateway).toHaveBeenCalledTimes(2);
   });
 });

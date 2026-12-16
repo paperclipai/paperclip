@@ -22,6 +22,10 @@ export async function hostProcessesRestricted(): Promise<boolean> {
   return restriction ? await restriction() : false;
 }
 
+export async function serverEnvironmentForRuns(): Promise<NodeJS.ProcessEnv> {
+  return await hostProcessesRestricted() ? {} : process.env;
+}
+
 export async function assertHostProcessAllowed(): Promise<void> {
   if (await hostProcessesRestricted()) throw new HostProcessRestrictedError();
 }

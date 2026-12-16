@@ -350,9 +350,43 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       measure: async (phase, work) => { phases.push(phase); return work(); },
       prepareInstructions: async () => { throw initiating; },
     })).rejects.toBe(initiating);
-    expect(phases).toEqual(["instructions"]);
+    expect(phases).toEqual(["instructions", "runtime_selection"]);
     expect(await coordinators(run.id)).toEqual([]);
+    expect(await db.select().from(completionContracts).where(eq(completionContracts.companyId, run.companyId))).toEqual([]);
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+  });
+
+  it("passes asynchronously prepared runtimeConfig and instructionCopy into buildNativeRuntimeContext after overlap resolves", async () => {
+    const { input } = await fixture();
+    let releaseInstructions!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseInstructions = resolve; });
+    const preparedCopy = {
+      executionRoot: "/tmp/prepared-instructions",
+      entryFile: "AGENTS.md",
+      kind: "agent_files" as const,
+    };
+    const pending = prepareAndSelectHeartbeatRuntime(db, input, {
+      measure: async (_phase, work) => work(),
+      prepareInstructions: async () => {
+        await gate;
+        return {
+          runtimeConfig: { instructionsFilePath: "/tmp/prepared-instructions/AGENTS.md" },
+          instructionCopy: preparedCopy as never,
+        };
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+    releaseInstructions();
+    const selected = await pending;
+    expect(selected.selected).toBe(true);
+    expect(buildNativeRuntimeContext).toHaveBeenCalledWith(expect.objectContaining({
+      runtimeConfig: expect.objectContaining({ instructionsFilePath: "/tmp/prepared-instructions/AGENTS.md" }),
+      instructionWorkingCopy: expect.objectContaining({
+        rootPath: "/tmp/prepared-instructions",
+        entryPath: "AGENTS.md",
+      }),
+    }));
   });
 
   it.each([false, true])("checkpoints the real instruction copy under the selected agent-default warm policy (changed: %s)", async changed => {

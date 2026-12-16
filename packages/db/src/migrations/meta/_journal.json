@@ -3848,8 +3848,15 @@
     {
       "idx": 551,
       "version": "7",
-      "when": 1797400706448,
-      "tag": "0551_stale_bug",
+      "when": 1797401319363,
+      "tag": "0551_regular_puck",
+      "breakpoints": true
+    },
+    {
+      "idx": 552,
+      "version": "7",
+      "when": 1797430598164,
+      "tag": "0552_classy_ink",
       "breakpoints": true
     }
   ]

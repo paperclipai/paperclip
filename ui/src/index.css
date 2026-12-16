@@ -2465,7 +2465,8 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   top: auto;
 }
 
-.paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="skill"]::before {
+.paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="skill"]::before,
+a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   display: inline-block;
   width: 1em;
   height: 1em;
@@ -2474,6 +2475,17 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   background-color: currentColor;
   -webkit-mask: var(--skill-mention-icon) center / contain no-repeat;
   mask: var(--skill-mention-icon) center / contain no-repeat;
+}
+
+.paperclip-markdown a.paperclip-mention-chip[data-mention-kind="skill"] {
+  color: var(--skill-mention-foreground);
+  border-color: color-mix(in oklab, var(--skill-mention-foreground) 25%, var(--border) 75%);
+  background: color-mix(in oklab, var(--skill-mention-foreground) 8%, transparent);
+}
+
+.paperclip-markdown a.paperclip-mention-chip[data-mention-kind="skill"]::before {
+  margin-inline-end: 0;
+  vertical-align: middle;
 }
 
 .paperclip-mdxeditor-content ul,
@@ -5996,6 +6008,13 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+.agent-instruction-markdown-editor .mdxeditor-toolbar {
+  padding-inline: 0;
+  margin-bottom: calc(var(--spacing) * 3);
+}
+.agent-instruction-markdown-editor .mdxeditor-toolbar > :first-child {
+  margin-inline-start: 0;
+}
 
 .agent-pause-status {
   --pause-travel-duration: calc(var(--motion-duration-instant) * 3);

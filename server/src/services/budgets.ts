@@ -370,10 +370,12 @@ async function readAdmissionScopes(db: Db, companyId: string, agentId: string | 
     { scopeType: "company", scopeId: companyId }, ...(agentId ? [{ scopeType: "agent" as const, scopeId: agentId }] : []),
     ...(context?.projectId ? [{ scopeType: "project" as const, scopeId: context.projectId }] : []),
   ];
-  const records = await Promise.all(scopes.map(scope => resolveScopeRecord(db, scope.scopeType, scope.scopeId)));
+  const [records, policies] = await Promise.all([
+    Promise.all(scopes.map(scope => resolveScopeRecord(db, scope.scopeType, scope.scopeId))),
+    db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
+      budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null))),
+  ]);
   if (records.some(scope => scope.companyId !== companyId)) throw notFound("Budget scope not found");
-  const policies = await db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, companyId),
-    budgetPoliciesForRun(companyId, agentId, context?.projectId ?? null)));
   return { scopes, records, policies };
 }
 
@@ -416,20 +418,34 @@ export async function policyBlocks(db: Db, policy: PolicyRow) {
  * charge targets already-admitted work through the normal durable Stop path. */
 export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
   companyId: string; agentId: string; runId: string; projectId: string | null; reservationId: string;
+  reservationAmountCents?: typeof budgetReservations.$inferSelect["amountCents"];
   /** See AdmissionContext.admittedRecovery. */
   admittedRecovery?: boolean;
 }): Promise<string | null> {
   return withBudgetSpan("budget.admission.evaluate", async () => {
-    const [reservation] = await db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
-      eq(budgetReservations.id, input.reservationId), eq(budgetReservations.companyId, input.companyId),
-      eq(budgetReservations.runId, input.runId), eq(budgetReservations.agentId, input.agentId),
-      sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
-      eq(budgetReservations.state, "held"),
-    ));
-    if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
-    const policies = await db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
-      eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true), eq(budgetPolicies.metric, "billed_cents"),
-      sql`${budgetPolicies.amount} > 0`, budgetPoliciesForRun(input.companyId, input.agentId, input.projectId)));
+    const policiesQuery = () =>
+      db.select().from(budgetPolicies).where(and(eq(budgetPolicies.companyId, input.companyId),
+        eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true), eq(budgetPolicies.metric, "billed_cents"),
+        sql`${budgetPolicies.amount} > 0`, budgetPoliciesForRun(input.companyId, input.agentId, input.projectId)));
+    let reservationAmountCents = input.reservationAmountCents;
+    let policies: PolicyRow[];
+    if (reservationAmountCents !== undefined) {
+      policies = await policiesQuery();
+    } else {
+      const [[reservation], loadedPolicies] = await Promise.all([
+        db.select({ amountCents: budgetReservations.amountCents }).from(budgetReservations).where(and(
+          eq(budgetReservations.id, input.reservationId), eq(budgetReservations.companyId, input.companyId),
+          eq(budgetReservations.runId, input.runId), eq(budgetReservations.agentId, input.agentId),
+          sql`${budgetReservations.projectId} is not distinct from ${input.projectId}::uuid`,
+          eq(budgetReservations.state, "held"),
+        )),
+        policiesQuery(),
+      ]);
+      if (!reservation) return "Provider dispatch no longer owns a held budget reservation";
+      reservationAmountCents = reservation.amountCents;
+      policies = loadedPolicies;
+    }
+    if (policies.length === 0) return null;
     const observations = await computeObservedSpends(db, policies);
     for (const [index, policy] of policies.entries()) {
       const observed = observations[index];
@@ -438,7 +454,7 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
       // other runs' holds filling the budget must not refuse it.
       if (input.admittedRecovery) continue;
       const capacity = compareCents(addCents(observed.ledgerCents, observed.effectiveHeldCents), policy.amount);
-      if (capacity > 0 || (compareCents(reservation.amountCents, 0) === 0 && capacity >= 0))
+      if (capacity > 0 || (compareCents(reservationAmountCents, 0) === 0 && capacity >= 0))
         return "Available budget is reserved by unfinished runs";
     }
     return null;

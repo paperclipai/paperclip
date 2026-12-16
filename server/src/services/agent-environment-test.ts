@@ -1,3 +1,4 @@
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { managedSandboxFloorActiveForAdapter } from "./managed-sandbox-host-floor.js";
 import { adapterNeedsNoManagedSandbox, adapterStartsNoHostProcess } from "../adapters/registry.js";
 import { join } from "node:path";
@@ -611,7 +612,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     const result = adapterType === "paperclip_runner" && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask
       ? await probePluginRunnerEnvironment(context, { identity: managed.identity, accountIdentity: managed.sessionIdentity,
           home: managed.home ? join(managed.home, "provider") : undefined })
-      : await requireServerAdapter(adapterType).testEnvironment(context);
+      : await withRemoteCommandAdapter(adapterType, () => requireServerAdapter(adapterType).testEnvironment(context));
     if (result.status === "fail") return result;
     // Antigravity's native admission checks the selected managed account and
     // exact model without a billable turn. Do not invoke another Google CLI.
@@ -660,7 +661,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     let providerTestPassed = false;
     if (!result.checks.some(check => check.code.includes("hello_probe"))) {
       const providerAdapter = context.config.managedAiRouting ? aiRoutingHarness(adapterType, context.config.provider, context.config.acpxAgent) : { anthropic: "claude_local", openai: "codex_local", openrouter: "opencode_local", xai: "grok_local", google: "gemini_local" }[binding.provider];
-      const probe = await requireServerAdapter(providerAdapter).testEnvironment({ ...context, adapterType: providerAdapter, config: { ...context.config, engine: "cli" } });
+      const probe = await withRemoteCommandAdapter(providerAdapter, () => requireServerAdapter(providerAdapter).testEnvironment({ ...context, adapterType: providerAdapter, config: { ...context.config, engine: "cli" } }));
       providerTestPassed = probe.status === "pass";
       result.checks.push(...probe.checks);
       result.status = probe.status === "fail" ? "fail" : result.status === "warn" || probe.status === "warn" ? "warn" : "pass";

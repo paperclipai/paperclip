@@ -1,3 +1,4 @@
+import { SERVER_ENVIRONMENT_MARKER_KEY } from "./remote-command-environment.js";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -3470,7 +3471,8 @@ export function buildInvocationEnvForLogs(
       redactCommandTextForLogs(resolvedCommand);
   }
 
-  for (const key of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG"]) {
+  for (const key of ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_LOGS_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "PAPERCLIP_OBSERVABILITY_CODEX_CONFIG",
+    "OPENCODE_CONFIG_CONTENT", "ANTHROPIC_CUSTOM_HEADERS"]) {
     if (key in merged) merged[key] = "[REDACTED]";
   }
   return redactEnvForLogs(merged);
@@ -5057,6 +5059,7 @@ export async function runChildProcess(
     for (const key of SERVICE_MANAGER_VARS) {
       delete rawMerged[key];
     }
+    delete rawMerged[SERVER_ENVIRONMENT_MARKER_KEY];
 
     const mergedEnv = ensurePathInEnv(rawMerged);
     if (opts.localProcessSandbox?.homeDir) {

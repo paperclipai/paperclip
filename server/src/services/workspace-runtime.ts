@@ -1,3 +1,4 @@
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import { logger } from "../middleware/logger.js";
 import { formatCommandForDisplay } from "./workspace-command-display.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -3047,7 +3048,7 @@ function buildWorkspaceCommandEnv(input: {
   agent: ExecutionWorkspaceAgentRef;
   created: boolean;
 }) {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = withoutServerEnvironmentMarker(process.env);
   env.PAPERCLIP_WORKSPACE_CWD = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_PATH = input.worktreePath;
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH = input.worktreePath;
@@ -3435,7 +3436,7 @@ function buildExecutionWorkspaceCleanupEnv(input: {
   };
   projectWorkspaceCwd?: string | null;
 }) {
-  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(process.env);
+  const env: NodeJS.ProcessEnv = sanitizeRuntimeServiceBaseEnv(withoutServerEnvironmentMarker(process.env));
   env.PAPERCLIP_WORKSPACE_CWD = input.workspace.cwd ?? "";
   env.PAPERCLIP_WORKSPACE_PATH = input.workspace.cwd ?? "";
   env.PAPERCLIP_WORKSPACE_WORKTREE_PATH =
@@ -5428,7 +5429,7 @@ function resolveWorkspaceCommandExecution(input: {
     input.workspace.cwd,
   );
   const env = {
-    ...sanitizeRuntimeServiceBaseEnv(process.env),
+    ...sanitizeRuntimeServiceBaseEnv(withoutServerEnvironmentMarker(process.env)),
     ...input.adapterEnv,
     ...renderRuntimeServiceEnv({
       envConfig: parseObject(input.command.env),
@@ -6590,7 +6591,7 @@ async function spawnLocalRuntimeService(input: StartLocalRuntimeServiceInput): P
     runtimeEnvOverrides[key] = value;
   }
   const env: Record<string, string> = {
-    ...sanitizeRuntimeServiceBaseEnv(process.env),
+    ...sanitizeRuntimeServiceBaseEnv(withoutServerEnvironmentMarker(process.env)),
     ...runtimeEnvOverrides,
   } as Record<string, string>;
   // Managed Paperclip worktrees are development environments, so their UI
