@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
 import {
   chatActions, chatConversations, chatDeliveries, chatEndpoints,
-  chatEndpointResources, chatGitHubConfigurations, chatMessageLinks, heartbeatRuns, issues,
+  chatEndpointResources, chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, heartbeatRuns, issues,
   fastResponseRequests, chatPublications,
   type Db,
 } from "@paperclipai/db";
@@ -114,9 +114,10 @@ export async function writeGitHubResponseComment(
         eq(chatGitHubReviews.summaryId, String(mainTarget.result.id)),
         ne(chatGitHubReviews.deliveryId, source.delivery.id),
       )).limit(1) : [];
-  const detachedReply = Boolean(protectedReview && !input.acknowledgement && !input.status);
+  const hasDetachedReply = Boolean(response.result?.id && response.result.id !== mainTarget.result?.id);
+  const detachedReply = Boolean(protectedReview && !input.acknowledgement && (!input.status || hasDetachedReply));
   const sharedTarget = shared && !detachedReply;
-  const target = sharedTarget ? mainTarget : response.result?.id === mainTarget.result?.id
+  const target = sharedTarget ? mainTarget : detachedReply && response.result?.id === mainTarget.result?.id
     ? { ...response, result: null }
     : response;
   const versionAt = input.versionAt ?? source.delivery.createdAt;
