@@ -877,9 +877,7 @@ async function startServerWithDatabaseTeardown(
     logger.info(toolOAuthBackfill, "Backfilled legacy tool OAuth credentials into company secrets");
   }
   const recordedDestinations = await recordExistingCredentialDestinations(db as any);
-  if (recordedDestinations > 0) {
-    logger.info({ recordedDestinations }, "Recorded the addresses saved connection credentials belong to");
-  }
+  logger.info(recordedDestinations, "Recorded the addresses saved connection credentials belong to");
   const taggedConnectionTokens = await tagConnectionOAuthTokenSecrets(db as any);
   if (taggedConnectionTokens > 0) {
     logger.info({ taggedConnectionTokens }, "Labelled connection OAuth tokens as server-only secrets");

@@ -28,6 +28,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspac
 import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
+import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
@@ -9491,14 +9492,28 @@ export function issueRoutes(
           loadFailures: (failureOpts) => timing.time("failures", async () => {
             if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
             const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
-            failureOpts?.onCandidateRuns?.(runs);
             if (runs.length === 0) return [];
-            const [decisions, hiddenRuns, redact] = await Promise.all([
-              getHeartbeatRunReadDecisions(db, access, req.actor, runs),
+            const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
+            const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+            const redactPromise = runRedactions.prepareRedactorForRuns(
+              companyId,
+              runs.map((run) => run.id),
+              viewerUserId,
+              preloadedRegistries ? { preloadedRegistries } : undefined,
+            );
+            redactPromise.catch(() => {});
+            const [decisions, hiddenRuns] = await Promise.all([
+              getHeartbeatRunReadDecisions(db, access, req.actor, runs, {
+                verifiedCompanyScopeReadId: companyId,
+              }),
               runsHiddenFromSupportSession(db, req.actor, companyId, runs.map((run) => run.id)),
-              runRedactions.prepareRedactorForRuns(companyId, runs.map((run) => run.id), getActorInfo(req).actorId),
             ]);
-            return redact(runs.map((run, index) => decisions[index] && !hiddenRuns.has(run.id) ? run : redactHeartbeatRunListRow(run)));
+            const authorizedRuns = runs.map((run, index) =>
+              decisions[index] && !hiddenRuns.has(run.id) ? run : redactHeartbeatRunListRow(run),
+            );
+            failureOpts?.onCandidateRuns?.(authorizedRuns);
+            const redact = await redactPromise;
+            return redact(authorizedRuns);
           }),
           loadContext: (ids, projection) => timing.time(projection === "index" ? "parents" : "failure_context", () => readCompact({
             readCondition, issueIds: ids, listProjection: projection, sortField: "id", sortDir: "asc", limit: 100, includeRoutineExecutions: true,

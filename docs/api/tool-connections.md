@@ -160,3 +160,17 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## Get Effective Tool Profiles for an Agent
+
+```
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}
+GET /api/companies/{companyId}/tools/profiles/effective/agents/{agentId}?view=summary
+```
+
+The caller needs company access and `connections:profiles`. Returns the effective active tool profiles, entries, bindings, `allowedTools`, `allowedToolNames`, and `installedConnections` for `agentId`.
+
+`view` is optional (`full` or `summary`, default `full`):
+
+- `full` (default, or when `view` is omitted): hydrates full `ToolCatalogEntry` records for `allowedTools`, including `description`, `inputSchema`, `outputSchema`, `annotations`, and `icons`.
+- `summary` (`?view=summary`): returns scalar `ToolCatalogEntry` metadata (`id`, `companyId`, `applicationId`, `connectionId`, `entryKind`, `name`, `toolName`, `title`, `riskLevel`, `isReadOnly`, `isWrite`, `isDestructive`, `status`, `addedAt`, `version`, `versionHash`, `schemaHash`, review/quarantine fields, and timestamps) with lightweight defaults (`description: null`, `inputSchema: {}`, `outputSchema: null`, `annotations: {}`, `icons: null`) so UI callers avoid transferring large tool schemas.

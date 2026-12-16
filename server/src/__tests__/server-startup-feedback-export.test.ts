@@ -481,7 +481,9 @@ vi.mock("../services/routine-run-status.js", async importOriginal => ({
 
 vi.mock("../services/index.js", () => ({
   tagConnectionOAuthTokenSecrets: vi.fn(async () => 0),
-  recordExistingCredentialDestinations: vi.fn(async () => 0),
+  recordExistingCredentialDestinations: vi.fn(async () => ({
+    recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {},
+  })),
   backfillLegacyToolOAuthTokens: vi.fn(async () => ({
     scannedConnections: 0,
     migratedConnections: 0,

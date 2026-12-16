@@ -1,5 +1,5 @@
 import { runWorkPreview } from "./heartbeat/run-work-preview.js";
-import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
+import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
@@ -28,7 +28,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { inUuidArray, textAsUuid } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -40,6 +40,7 @@ export interface ActivityFilters {
   entityId?: string;
   limit?: number;
   readCondition?: SQL<boolean>;
+  skillCondition?: SQL;
   dashboardUserId?: string | null;
 }
 
@@ -586,55 +587,53 @@ export function activityService(db: Db) {
 
   return {
     list: async (filters: ActivityFilters) => {
-      const conditions = [
-        eq(activityLog.companyId, filters.companyId),
-        await skillAccessService(db).activityCondition(filters.companyId, filters.entityType),
-        dashboardActivityCondition(filters.dashboardUserId),
-        dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`,
-      ];
+      if (filters.entityType === "case") return [];
       const limit = normalizeActivityLimit(filters.limit);
+      const limitLiteral = sqlPositiveIntLiteral(limit);
+      const joinsIssues = !filters.entityType || filters.entityType === "issue";
+      const needsDashboardActivityFilter = !filters.entityType || isDashboardActivity(filters.entityType);
+      const needsConversationFilter = !filters.entityType
+        || ["issue", "issue_comment", "issue_document"].includes(filters.entityType);
+      const skillCondition = filters.skillCondition
+        ?? await skillAccessService(db).activityCondition(filters.companyId, filters.entityType);
+      const conditions: SQL[] = [
+        eq(activityLog.companyId, filters.companyId),
+        skillCondition,
+        ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
+        ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
+        ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+      ];
+      if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
+      if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
+      if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+      if (joinsIssues) {
+        conditions.push(or(
+          sql`${activityLog.entityType} != 'issue'`,
+          and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
+        )!);
+      }
 
-      if (filters.agentId) {
-        conditions.push(eq(activityLog.agentId, filters.agentId));
-      }
-      if (filters.entityType) {
-        conditions.push(eq(activityLog.entityType, filters.entityType));
-      }
-      if (filters.entityId) {
-        conditions.push(eq(activityLog.entityId, filters.entityId));
-      }
+      const optionalIssuesJoinSql = joinsIssues
+        ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
+            and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
+        : sql``;
+      const matchedSubquery = sql`(
+        select inner_matched.matched_id,
+          row_number() over (order by inner_matched.matched_created_at desc, inner_matched.matched_id desc) as ord
+        from (
+          select ${activityLog.id} as matched_id, ${activityLog.createdAt} as matched_created_at
+          from ${activityLog}
+          ${optionalIssuesJoinSql}
+          where ${and(...conditions)}
+          order by ${activityLog.createdAt} desc
+          limit ${limitLiteral}
+        ) inner_matched
+      ) as matched`;
 
-      if (filters.entityType && filters.entityType !== "issue") {
-        return db
-          .select()
-          .from(activityLog)
-          .where(and(...conditions))
-          .orderBy(desc(activityLog.createdAt))
-          .limit(limit);
-      }
-
-      return db
-        .select({ activityLog })
-        .from(activityLog)
-        .leftJoin(
-          issues,
-          and(
-            eq(activityLog.entityType, sql`'issue'`),
-            sql`${issues.id} = ${issueEntityUuid}`,
-          ),
-        )
-        .where(
-          and(
-            ...conditions,
-            or(
-              sql`${activityLog.entityType} != 'issue'`,
-              and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
-            ),
-          ),
-        )
-        .orderBy(desc(activityLog.createdAt))
-        .limit(limit)
+      return db.select({ activityLog }).from(activityLog)
+        .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
+        .where(eq(activityLog.companyId, filters.companyId))
+        .orderBy(sql`matched.ord asc`)
         .then((rows) => rows.map((r) => r.activityLog));
     },
 
@@ -698,8 +697,8 @@ export function activityService(db: Db) {
       const agentIds = [...new Set(rows.filter(row => row.actorType === "agent" && UUID_PATTERN.test(row.actorId)).map(row => row.actorId))];
       const userIds = [...new Set(rows.filter(row => row.actorType === "user" && row.actorId !== "local-board").map(row => row.actorId))];
       const [agentRows, userRows] = await Promise.all([
-        agentIds.length ? db.select({ id: agents.id, companyId: agents.companyId, name: agents.name }).from(agents).where(inArray(agents.id, agentIds)) : [],
-        userIds.length ? db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, userIds)) : [],
+        agentIds.length ? db.select({ id: agents.id, companyId: agents.companyId, name: agents.name }).from(agents).where(inUuidArray(agents.id, agentIds)) : [],
+        userIds.length ? db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(sql`${authUsers.id} = any(${sql.param(userIds)}::text[])`) : [],
       ]);
       const agentNames = new Map(agentRows.map(row => [`${row.companyId}:${row.id}`, row.name]));
       const userNames = new Map(userRows.filter(row => row.name?.trim()).map(row => [row.id, row.name!.trim()]));
