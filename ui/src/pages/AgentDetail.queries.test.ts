@@ -4,8 +4,11 @@ import { queryKeys } from "../lib/queryKeys";
 import {
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
+  agentOverviewCompanySkillsCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
   selectAgentOverviewRecentIssues,
+  selectAgentOverviewSkillNames,
 } from "./agent-detail/overview-queries";
 
 describe("AgentDetail overview query bounds", () => {
@@ -92,5 +95,77 @@ describe("AgentDetail overview query bounds", () => {
       "issue-older",
     ]);
     expect(selectAgentOverviewRecentIssues(undefined)).toEqual([]);
+  });
+
+  it("keeps company skills cache-only on AgentDetail overview so it never triggers GET /companies/:id/skills", () => {
+    const listCompanySkills = vi.fn().mockResolvedValue([]);
+    const options = agentOverviewCompanySkillsCacheQueryOptions({
+      companyId: "company-1",
+      listCompanySkills,
+    });
+
+    expect(options.enabled).toBe(false);
+    expect(options.queryKey).toEqual(queryKeys.companySkills.list("company-1"));
+    expect(options.staleTime).toBeGreaterThanOrEqual(60_000);
+    expect(options.refetchOnWindowFocus).toBe(false);
+    expect(listCompanySkills).not.toHaveBeenCalled();
+  });
+
+  it("applies overview freshness settings to the agent skills snapshot query", async () => {
+    const getAgentSkills = vi.fn().mockResolvedValue({
+      adapterType: "codex_local",
+      supported: true,
+      mode: "ephemeral",
+      desiredSkills: [],
+      entries: [],
+      warnings: [],
+    });
+    const options = agentOverviewSkillsSnapshotQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      enabled: true,
+      getAgentSkills,
+    });
+
+    expect(options.enabled).toBe(true);
+    expect(options.queryKey).toEqual(queryKeys.agents.skills("agent-1"));
+    expect(options.staleTime).toBeGreaterThan(0);
+    expect(options.refetchOnWindowFocus).toBe(false);
+    await options.queryFn();
+    expect(getAgentSkills).toHaveBeenCalledWith("agent-1", "company-1");
+  });
+
+  it("resolves overview skill names from cached company skills, falling back to snapshot runtimeName and key", () => {
+    const snapshot = {
+      desiredSkills: [
+        "paperclipai/paperclip/paperclip",
+        "company/c1/triage-helper",
+        "custom/orphan-skill",
+      ],
+      entries: [
+        { key: "paperclipai/paperclip/paperclip", runtimeName: "paperclip" },
+        { key: "company/c1/triage-helper", runtimeName: "triage-helper" },
+      ],
+    };
+
+    // Uncached: resolves human-readable runtimeName without fetching company skills.
+    expect(selectAgentOverviewSkillNames(snapshot, undefined)).toEqual([
+      "paperclip",
+      "triage-helper",
+      "custom/orphan-skill",
+    ]);
+
+    // Cached: prefers canonical company skill display name when already in React Query cache.
+    expect(
+      selectAgentOverviewSkillNames(snapshot, [
+        { key: "company/c1/triage-helper", name: "Triage Helper" },
+      ]),
+    ).toEqual([
+      "paperclip",
+      "Triage Helper",
+      "custom/orphan-skill",
+    ]);
+
+    expect(selectAgentOverviewSkillNames(undefined, undefined)).toEqual([]);
   });
 });
