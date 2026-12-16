@@ -6,14 +6,32 @@ import type { IssuePluginChatEmbed, PaperclipPluginManifestV1 } from "@paperclip
 export const RUNTIME_ACTIVITY_EVENT = "runtime.activity.recorded";
 export interface TaskPanelActivation { pluginKey: string; slotId: string }
 
+interface DeclaredActivity {
+  namespace: string;
+  activityKey: string;
+}
+
 function activationLookupKey(namespace: string, activityKey: string): string {
   return `${namespace}\u0000${activityKey}`;
+}
+
+function matchesDeclaredActivitiesSql(
+  activityExpr: ReturnType<typeof sql>,
+  declaredPayloads: readonly DeclaredActivity[],
+) {
+  return sql`${activityExpr} IN (${sql.join(
+    declaredPayloads.map((payload) => sql`${JSON.stringify(payload)}::jsonb`),
+    sql`, `,
+  )})`;
 }
 
 async function loadDeclaredAgentSlotActivations(
   db: Db,
   kind: "taskSidePanel" | "chatEmbed",
-): Promise<Map<string, TaskPanelActivation[]>> {
+): Promise<{
+  byActivation: Map<string, TaskPanelActivation[]>;
+  declaredPayloads: DeclaredActivity[];
+}> {
   const installedPlugins = await db
     .select({
       pluginKey: plugins.pluginKey,
@@ -23,6 +41,7 @@ async function loadDeclaredAgentSlotActivations(
     .where(ne(plugins.status, "uninstalled"));
 
   const byActivation = new Map<string, TaskPanelActivation[]>();
+  const declaredPayloads: DeclaredActivity[] = [];
   for (const plugin of installedPlugins) {
     const slots = (plugin.manifest as PaperclipPluginManifestV1 | null | undefined)?.ui?.slots ?? [];
     for (const slot of slots) {
@@ -32,11 +51,18 @@ async function loadDeclaredAgentSlotActivations(
       const key = activationLookupKey(activation.namespace, activation.activityKey);
       const list = byActivation.get(key);
       const entry = { pluginKey: plugin.pluginKey, slotId: slot.id };
-      if (list) list.push(entry);
-      else byActivation.set(key, [entry]);
+      if (list) {
+        list.push(entry);
+      } else {
+        byActivation.set(key, [entry]);
+        declaredPayloads.push({
+          namespace: activation.namespace,
+          activityKey: activation.activityKey,
+        });
+      }
     }
   }
-  return byActivation;
+  return { byActivation, declaredPayloads };
 }
 
 export function runtimeActivity(payload: Record<string, unknown> | null): { namespace: string; activityKey: string } | null {
@@ -48,12 +74,13 @@ export function runtimeActivity(payload: Record<string, unknown> | null): { name
 
 /** Core maps authenticated runtime facts to installed UI declarations. */
 export async function readTaskPanelActivations(db: Db, companyId: string, runId: string): Promise<TaskPanelActivation[]> {
-  const byActivation = await loadDeclaredAgentSlotActivations(db, "taskSidePanel");
+  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(db, "taskSidePanel");
   if (byActivation.size === 0) return [];
 
+  const activityExpr = sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`;
   const rows = await db
     .selectDistinct({
-      payload: sql<Record<string, unknown>>`${heartbeatRunEvents.payload}->'prpEvent'->'payload'`,
+      payload: activityExpr,
     })
     .from(heartbeatRunEvents)
     .where(and(
@@ -62,8 +89,9 @@ export async function readTaskPanelActivations(db: Db, companyId: string, runId:
       eq(heartbeatRunEvents.eventType, RUNTIME_ACTIVITY_EVENT),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}`,
+      matchesDeclaredActivitiesSql(activityExpr, declaredPayloads),
     ))
-    .limit(256);
+    .limit(128);
 
   const seen = new Set<string>();
   const activations: TaskPanelActivation[] = [];
@@ -93,7 +121,7 @@ export async function readIssuePluginChatEmbeds(
   companyId: string,
   issueId: string,
 ): Promise<IssuePluginChatEmbed[]> {
-  const byActivation = await loadDeclaredAgentSlotActivations(db, "chatEmbed");
+  const { byActivation, declaredPayloads } = await loadDeclaredAgentSlotActivations(db, "chatEmbed");
   if (byActivation.size === 0) return [];
 
   const matchingRuns = await union(
@@ -136,6 +164,7 @@ export async function readIssuePluginChatEmbeds(
       eq(heartbeatRunEvents.eventType, RUNTIME_ACTIVITY_EVENT),
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'sourceKind' = 'runner'`,
       sql`${heartbeatRunEvents.payload}->'prpEvent'->>'eventType' = ${RUNTIME_ACTIVITY_EVENT}`,
+      matchesDeclaredActivitiesSql(activityExpr, declaredPayloads),
     ))
     .groupBy(heartbeatRunEvents.runId, activityExpr)
     .orderBy(sql`max(${heartbeatRunEvents.createdAt}) desc`, sql`max(${heartbeatRunEvents.seq}) desc`)
