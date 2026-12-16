@@ -38,7 +38,8 @@ async function hasEarlierMessageFromAnotherPerson(
   reply: SlackThreadReply,
 ): Promise<boolean> {
   const event = chatDeliveries.normalizedEvent;
-  const earlierMessageId = sql`(${event}->'message'->>'providerMessageId')`;
+  const deliveryKey = sql`${chatDeliveries.providerEventId} collate "C"`;
+  const threadStart = `${reply.threadId}:`;
   const earlierSenderId = sql`coalesce(${event}->'principal'->>'externalId', ${event}->'filtering'->>'externalSenderId')`;
   const [earlierMessage] = await database
     .select({ id: chatDeliveries.id })
@@ -46,8 +47,8 @@ async function hasEarlierMessageFromAnotherPerson(
     .where(
       and(
         eq(chatDeliveries.endpointId, reply.endpointId),
-        sql`starts_with(${chatDeliveries.providerEventId}, ${`${reply.threadId}:`})`,
-        sql`${earlierMessageId} collate "C" < ${reply.messageId}`,
+        sql`${deliveryKey} > ${threadStart}`,
+        sql`${deliveryKey} < ${threadStart + reply.messageId}`,
         sql`${earlierSenderId} <> ${reply.senderId}`,
       ),
     )

@@ -498,6 +498,9 @@ export const chatDeliveries = pgTable(
       table.endpointId,
       table.deduplicationKey,
     ),
+    index("chat_deliveries_thread_message_idx")
+      .on(table.endpointId, sql`${table.providerEventId} collate "C"`)
+      .concurrently(),
     // Review checks find their delivery by the GitHub webhook delivery id.
     index("chat_deliveries_github_automatic_delivery_idx")
       .on(table.endpointId, sql`(${table.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId')`)
