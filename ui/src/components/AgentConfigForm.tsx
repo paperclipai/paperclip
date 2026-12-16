@@ -42,7 +42,7 @@ import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
 import type { AdapterModel } from "../api/agents";
 import { agentsApi } from "../api/agents";
 import { ApiError } from "../api/client";
-import { describeError } from "@/api/errors";
+import { describeError, isTransientError } from "@/api/errors";
 import { environmentsApi } from "../api/environments";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { secretsApi } from "../api/secrets";
@@ -4171,7 +4171,12 @@ function SubmittedBrowserCodeLoginPanel({
   retryActionRef.current = retryAction;
   const onRetryReadyRef = useRef(onRetryReady);
   onRetryReadyRef.current = onRetryReady;
-  const onboardingFailed = Boolean(startError || isFailure || timedOut || statusQuery.isError || promptQuery.isError);
+  // Returning from Claude triggers a status refresh. A connection interruption
+  // does not invalidate the login or its code: keep the field and let polling
+  // recover. The server deadline still bounds the attempt during an outage.
+  const onboardingFailed = Boolean(startError || isFailure || timedOut ||
+    (statusQuery.isError && !isTransientError(statusQuery.error)) ||
+    (promptQuery.isError && !isTransientError(promptQuery.error)));
   const retryReady = onboardingFailed && !retryLogin.isPending && !startLogin.isPending;
   useEffect(() => {
     onRetryReadyRef.current?.(retryReady ? () => retryActionRef.current() : null);
