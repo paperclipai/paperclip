@@ -79,5 +79,5 @@ export function MarkdownUrlLink({ href, children, title, style, knownState, exte
       {renderLinkBody(label, leadingIcon, trailingIcon)}
     </a>;
   };
-  return target ? <LinkPreview target={target}>{(preview, describedBy) => render(preview?.state ?? knownState ?? "unknown", describedBy, preview)}</LinkPreview> : render();
+  return target ? <LinkPreview target={target} knownState={knownState}>{(preview, describedBy) => render(preview?.state ?? knownState ?? "unknown", describedBy, preview)}</LinkPreview> : render();
 }

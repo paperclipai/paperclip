@@ -11,8 +11,43 @@ export interface LinkPreviewStore {
 
 const MAX_ROWS_PER_VIEWER = 1_000;
 const EXPIRED_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const DEFAULT_PRUNE_EVERY_WRITES = 50;
+const MAX_TRACKED_PRUNE_SCOPES = 1_000;
 
-export function createLinkPreviewStore(db: Db): LinkPreviewStore {
+function readTryLockAcquired(result: unknown): boolean {
+  if (Array.isArray(result)) {
+    const first = result[0] as { acquired?: unknown } | undefined;
+    return first?.acquired !== false;
+  }
+  if (result && typeof result === "object" && "rows" in result && Array.isArray((result as { rows: unknown }).rows)) {
+    const first = (result as { rows: Array<{ acquired?: unknown }> }).rows[0];
+    return first?.acquired !== false;
+  }
+  return true;
+}
+
+export function createLinkPreviewStore(
+  db: Db,
+  options: { pruneEveryWrites?: number } = {},
+): LinkPreviewStore {
+  const pruneEveryWrites = Math.max(1, options.pruneEveryWrites ?? DEFAULT_PRUNE_EVERY_WRITES);
+  const writesSincePrune = new Map<string, number>();
+
+  function shouldPruneScope(scopeKey: string): boolean {
+    const nextCount = (writesSincePrune.get(scopeKey) ?? 0) + 1;
+    writesSincePrune.delete(scopeKey);
+    if (nextCount >= pruneEveryWrites) {
+      writesSincePrune.set(scopeKey, 0);
+      return true;
+    }
+    writesSincePrune.set(scopeKey, nextCount);
+    while (writesSincePrune.size > MAX_TRACKED_PRUNE_SCOPES) {
+      const oldest = writesSincePrune.keys().next().value;
+      if (oldest !== undefined) writesSincePrune.delete(oldest);
+    }
+    return false;
+  }
+
   return {
     async read(scope, targets) {
       if (!targets.length) return new Map();
@@ -42,18 +77,25 @@ export function createLinkPreviewStore(db: Db): LinkPreviewStore {
         metadata: preview ? { title: preview.title, author: preview.author, updatedAt: preview.updatedAt } : {},
         checkedAt: new Date(checkedAt), expiresAt: new Date(entry.expiresAt),
       };
+      // Monotonic single-statement upsert avoids cross-URL advisory lock contention on every lookup.
+      await db.insert(linkPreviews).values(values).onConflictDoUpdate({
+        target: [linkPreviews.companyId, linkPreviews.viewerId, linkPreviews.canonicalUrl],
+        set: values,
+        setWhere: lte(linkPreviews.checkedAt, values.checkedAt),
+      });
+
+      const lockKey = JSON.stringify(["link-previews", values.companyId, values.viewerId]);
+      if (!shouldPruneScope(lockKey)) return;
+
       await db.transaction(async tx => {
-        // Serialize only this cache scope, including across server replicas.
-        // The row cap must hold when several distinct URLs are saved together.
-        const lockKey = JSON.stringify(["link-previews", values.companyId, values.viewerId]);
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
-        await tx.insert(linkPreviews).values(values).onConflictDoUpdate({
-          target: [linkPreviews.companyId, linkPreviews.viewerId, linkPreviews.canonicalUrl],
-          set: values, setWhere: lte(linkPreviews.checkedAt, values.checkedAt),
-        });
-        const scopeCondition = and(eq(linkPreviews.companyId, values.companyId), eq(linkPreviews.viewerId, values.viewerId));
-        // Cleanup runs on writes, without a worker or extra page-read queries.
-        // The identity index covers this scope, whose retained size is bounded.
+        const lockResult = await tx.execute(
+          sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) AS acquired`,
+        );
+        if (!readTryLockAcquired(lockResult)) return;
+        const scopeCondition = and(
+          eq(linkPreviews.companyId, values.companyId),
+          eq(linkPreviews.viewerId, values.viewerId),
+        );
         await tx.delete(linkPreviews).where(and(scopeCondition, or(
           lt(linkPreviews.expiresAt, new Date(checkedAt - EXPIRED_RETENTION_MS)),
           inArray(linkPreviews.id, tx.select({ id: linkPreviews.id }).from(linkPreviews).where(scopeCondition)

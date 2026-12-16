@@ -143,4 +143,80 @@ describe("GitHub link preview boundary", () => {
     await provider.resolve(target, scope, new AbortController().signal);
     expect(fetcher.mock.calls.filter(([url]) => url === "https://api.github.com/graphql")).toHaveLength(2);
   });
+  it("assigns 30-minute TTLs to terminal PR states and 5-minute TTLs to active PR states", async () => {
+    for (const [fields, expectedState, expectedMaxAgeMs] of [
+      [{ state: "closed", merged: true }, "merged", 30 * 60_000],
+      [{ state: "closed", merged: false }, "closed", 30 * 60_000],
+      [{ state: "open", draft: false }, "open", 5 * 60_000],
+      [{ state: "open", draft: true }, "draft", 5 * 60_000],
+      [{ state: "open", mergeable: false }, "conflicts", 5 * 60_000],
+    ] as const) {
+      const provider = createGitHubLinkPreviewProvider(db, {
+        fetch: async () => Response.json({ title: "PR", updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" }, ...fields }),
+        credentialProvider: () => null,
+      });
+      const result = await provider.resolve(target, scope, new AbortController().signal);
+      expect(result.preview?.state).toBe(expectedState);
+      expect(result.maxAgeMs).toBe(expectedMaxAgeMs);
+    }
+  });
+  it("reuses repository visibility probeCache across distinct PR lookups in the same repo", async () => {
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/repos/acme/web") {
+        return Response.json({ private: false });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const provider = createGitHubLinkPreviewProvider(db, {
+      fetch: fetcher,
+      credentialProvider: () => ({ token: "gho_user", source: "managed_connection", secretName: null }),
+    });
+    const secondTarget = recognizeLinkPreview("https://github.com/acme/web/pull/43")!;
+    await provider.resolve(target, scope, new AbortController().signal);
+    await provider.resolve(secondTarget, scope, new AbortController().signal);
+    expect(fetcher.mock.calls.filter(([url]) => url === "https://api.github.com/repos/acme/web")).toHaveLength(1);
+  });
+  it("caches viewer credentials for 30s with singleflight dedup without leaking across viewers or caching errors", async () => {
+    const realDb = {} as unknown as Db;
+    const secondTarget = recognizeLinkPreview("https://github.com/acme/web/pull/43")!;
+    vi.mocked(resolveManagedGitHubCredential)
+      .mockResolvedValueOnce({ configured: true }) // first fails -> must not cache error
+      .mockResolvedValue({
+        configured: true,
+        credential: { token: "alice-token", source: "managed_connection", secretName: null },
+      });
+    const fetcher = vi.fn(async (url: string) => {
+      if (url === "https://api.github.com/graphql") {
+        return Response.json({ data: { repository: { pullRequest: { mergeQueueEntry: null } } } });
+      }
+      return Response.json({ title: "PR", state: "closed", merged: true, updated_at: "2026-11-10T12:00:00Z", user: { login: "alice" } });
+    });
+    const provider = createGitHubLinkPreviewProvider(realDb, { fetch: fetcher });
+
+    // First call rejects inside credential resolution -> quiet null preview, error not cached.
+    expect((await provider.resolve(target, scope, new AbortController().signal)).preview).toBeNull();
+    expect(resolveManagedGitHubCredential).toHaveBeenCalledTimes(1);
+
+    // Concurrent calls for Alice share a single credential resolution, then warm reuse hits the 30s cache.
+    const [resA, resB] = await Promise.all([
+      provider.resolve(target, scope, new AbortController().signal),
+      provider.resolve(secondTarget, scope, new AbortController().signal),
+    ]);
+    expect(resA.preview?.state).toBe("merged");
+    expect(resB.preview?.state).toBe("merged");
+    expect(resolveManagedGitHubCredential).toHaveBeenCalledTimes(2);
+
+    await provider.resolve(target, scope, new AbortController().signal);
+    expect(resolveManagedGitHubCredential).toHaveBeenCalledTimes(2);
+
+    // Bob resolves independently under his own viewer scope.
+    await provider.resolve(target, { companyId: "company-a", userId: "bob" }, new AbortController().signal);
+    expect(resolveManagedGitHubCredential).toHaveBeenCalledTimes(3);
+    expect(resolveManagedGitHubCredential).toHaveBeenLastCalledWith(
+      realDb,
+      {},
+      "company-a",
+      { responsibleUserId: "bob", allowStandingDelegation: false },
+    );
+  });
 });

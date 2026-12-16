@@ -1,9 +1,94 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { LINK_PREVIEW_BATCH_LIMIT, type LinkPreviewBatchResult, type LinkPreviewResult, type LinkPreviewTarget } from "@paperclipai/shared";
+import {
+  LINK_PREVIEW_BATCH_LIMIT,
+  type LinkPreviewBatchResult,
+  type LinkPreviewResult,
+  type LinkPreviewState,
+  type LinkPreviewTarget,
+} from "@paperclipai/shared";
 import { linkPreviewQueryOptions, type LinkPreviewLoader } from "./link-preview-query";
 
 export const MAX_PAGE_LINK_PREVIEWS = 200;
 const PAGE_CONCURRENCY = 3;
+const VIEWPORT_ROOT_MARGIN = "200px";
+
+export type LinkPreviewRegistrationTarget = LinkPreviewTarget & {
+  readonly knownState?: LinkPreviewState;
+};
+
+export function isTerminalLinkPreviewState(state: LinkPreviewState | undefined): boolean {
+  return state === "merged" || state === "closed";
+}
+
+type SharedViewportObserver = {
+  observer: IntersectionObserver;
+  callbacks: Map<Element, () => void>;
+};
+
+const sharedViewportObservers = new WeakMap<object, SharedViewportObserver>();
+
+/**
+ * Registers a link preview once its anchor enters within 200px of the viewport.
+ * Falls back to immediate registration in environments without IntersectionObserver (such as JSDOM).
+ */
+export function observeLinkPreviewNearViewport(
+  element: Element | null,
+  register: () => () => void,
+): () => void {
+  const ObserverCtor = typeof IntersectionObserver !== "undefined" ? IntersectionObserver : undefined;
+  if (!ObserverCtor || !element) {
+    return register();
+  }
+
+  let unregister: (() => void) | undefined;
+  let stopped = false;
+
+  let shared = sharedViewportObservers.get(ObserverCtor);
+  if (!shared) {
+    const callbacks = new Map<Element, () => void>();
+    const observer = new ObserverCtor(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting && entry.intersectionRatio <= 0) continue;
+          const callback = callbacks.get(entry.target);
+          if (!callback) continue;
+          callbacks.delete(entry.target);
+          observer.unobserve(entry.target);
+          if (callbacks.size === 0) {
+            observer.disconnect();
+            sharedViewportObservers.delete(ObserverCtor);
+          }
+          callback();
+        }
+      },
+      { rootMargin: VIEWPORT_ROOT_MARGIN },
+    );
+    shared = { observer, callbacks };
+    sharedViewportObservers.set(ObserverCtor, shared);
+  }
+
+  const activeShared = shared;
+  activeShared.callbacks.set(element, () => {
+    if (stopped) return;
+    unregister = register();
+  });
+  activeShared.observer.observe(element);
+
+  return () => {
+    stopped = true;
+    if (activeShared.callbacks.delete(element)) {
+      activeShared.observer.unobserve(element);
+      if (activeShared.callbacks.size === 0) {
+        activeShared.observer.disconnect();
+        if (sharedViewportObservers.get(ObserverCtor) === activeShared) {
+          sharedViewportObservers.delete(ObserverCtor);
+        }
+      }
+    }
+    unregister?.();
+    unregister = undefined;
+  };
+}
 
 export interface LinkPreviewPageEnvironment {
   loaded(): boolean;
@@ -35,11 +120,19 @@ export const browserLinkPreviewEnvironment: LinkPreviewPageEnvironment = {
   },
 };
 
+type RegisteredLinkEntry = {
+  target: LinkPreviewTarget;
+  count: number;
+  eagerCount: number;
+  hydrated: boolean;
+  attempted: boolean;
+};
+
 /** One registry per authenticated company. Work is proportional to mounted unique links. */
 export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPreviewLoader & {
   readCached(targets: LinkPreviewTarget[]): Promise<LinkPreviewBatchResult>;
 }, environment: LinkPreviewPageEnvironment = browserLinkPreviewEnvironment) {
-  const links = new Map<string, { target: LinkPreviewTarget; count: number; hydrated: boolean; attempted: boolean }>();
+  const links = new Map<string, RegisteredLinkEntry>();
   let disposed = false;
   let hydrationTimer: ReturnType<typeof setTimeout> | undefined;
   let hydrating = false;
@@ -49,12 +142,12 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
   const busy = () => client.isFetching({ predicate: query => query.queryKey[0] !== "link-preview" }) > 0;
   function scheduleIdle() {
     if (disposed || cancelIdle || hydrating || active >= PAGE_CONCURRENCY || !environment.loaded() || busy()
-      || ![...links.values()].some(link => link.hydrated && !link.attempted)) return;
+      || ![...links.values()].some(link => link.hydrated && !link.attempted && link.eagerCount > 0)) return;
     cancelIdle = environment.idle(() => {
       cancelIdle = undefined;
       if (disposed || !environment.loaded() || busy()) return;
       for (const link of links.values()) {
-        if (!link.hydrated || link.attempted) continue;
+        if (!link.hydrated || link.attempted || link.eagerCount <= 0) continue;
         if (active >= PAGE_CONCURRENCY) break;
         link.attempted = true;
         active++;
@@ -69,7 +162,7 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
       for (const link of links.values()) {
         if (!link.hydrated && client.getQueryData(linkPreviewQueryOptions(context, link.target).queryKey) !== undefined) link.hydrated = true;
       }
-      const batch: Array<{ target: LinkPreviewTarget; count: number; hydrated: boolean; attempted: boolean }> = [];
+      const batch: RegisteredLinkEntry[] = [];
       let bytes = 0;
       for (const link of links.values()) {
         if (link.hydrated) continue;
@@ -115,17 +208,22 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
   });
   const offLoad = environment.onLoad(scheduleIdle);
   return {
-    register(target: LinkPreviewTarget) {
-      let link = links.get(target.canonicalUrl);
+    register(rawTarget: LinkPreviewRegistrationTarget) {
+      const { knownState, ...cleanTarget } = rawTarget;
+      const eager = !isTerminalLinkPreviewState(knownState);
+      let link = links.get(cleanTarget.canonicalUrl);
       if (!link && links.size < MAX_PAGE_LINK_PREVIEWS) {
-        link = { target, count: 0, hydrated: false, attempted: false };
-        links.set(target.canonicalUrl, link);
+        link = { target: cleanTarget, count: 0, eagerCount: 0, hydrated: false, attempted: false };
+        links.set(cleanTarget.canonicalUrl, link);
       }
       if (!link) return () => {};
       link.count++;
+      if (eager) link.eagerCount++;
       scheduleHydration();
+      if (eager && link.hydrated && !link.attempted) scheduleIdle();
       return () => {
-        if (--link.count === 0) links.delete(target.canonicalUrl);
+        if (eager && link.eagerCount > 0) link.eagerCount--;
+        if (--link.count === 0) links.delete(cleanTarget.canonicalUrl);
         if (!links.size) { cancelIdle?.(); cancelIdle = undefined; }
       };
     },
