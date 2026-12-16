@@ -1584,6 +1584,7 @@ export function createPostgresRunDispatchAdapter(
 
       const [scope] = await tx.select({ companyStatus: companies.status, agentStatus: agents.status,
         lifecycleState: agents.lifecycleState, reservationId: budgetReservations.id,
+        reservationAmountCents: budgetReservations.amountCents,
         projectId: budgetReservations.projectId, currentProjectId: projects.id, projectPausedAt: projects.pausedAt })
         .from(companies).innerJoin(agents, and(eq(agents.companyId, companies.id), eq(agents.id, run.agentId)))
         .leftJoin(budgetReservations, and(eq(budgetReservations.companyId, companies.id), eq(budgetReservations.runId, run.id),
@@ -1621,6 +1622,7 @@ export function createPostgresRunDispatchAdapter(
       }
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,
         runId: run.id, projectId: scope.projectId, reservationId: input.reservationId,
+        reservationAmountCents: scope.reservationAmountCents ?? undefined,
         admittedRecovery: Boolean(input.recoveryLeaseOwner) });
       if (budgetBlock) return { dispatched: false as const, admissionBlockReason: budgetBlock };
       if (input.recoveryLeaseOwner) {

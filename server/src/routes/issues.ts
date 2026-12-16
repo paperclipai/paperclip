@@ -21352,13 +21352,17 @@ export function issueRoutes(
               ? { schemaBlocks: validatedCommentSchemaBlocks }
               : {}),
           }, tx);
-          if (!existing) await logActivity(tx as unknown as Db, {
-            companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
-            action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-            details: { commentId: saved.id, identifier: issue.identifier },
-          }, publications);
-          if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
-            responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
+          if (!existing) {
+            await Promise.all([
+              logActivity(tx as unknown as Db, {
+                companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+                action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+                details: { commentId: saved.id, identifier: issue.identifier },
+              }, publications),
+              enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
+                responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration }),
+            ]);
+          }
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
