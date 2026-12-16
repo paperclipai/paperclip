@@ -6,6 +6,7 @@ import { AGGREGATOR_APP_CATALOG, aggregatorAppIdentity } from "@paperclipai/shar
 import { instanceSettingsService } from "./instance-settings.js";
 import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
 import { aiConnectionRouterService } from "./ai-connection-router.js";
+import { aiProviderPluginService } from "./ai-provider-plugin.js";
 
 export interface PluginNotice { issueId: string; pluginName: string; email: string }
 
@@ -23,8 +24,9 @@ export async function availablePluginNames(db: Db) {
     && (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug)));
   const plugins = await loadPluginAppCatalog(db);
   const routers = await aiConnectionRouterService(db).catalog();
+  const aiProviders = await aiProviderPluginService(db).catalog();
   const names = new Map<string, string>();
-  for (const entry of [...native, ...plugins.definitions, ...routers]) {
+  for (const entry of [...native, ...plugins.definitions, ...routers, ...aiProviders]) {
     if (entry.availability?.available === false) continue;
     for (const alias of [entry.name, entry.slug]) names.set(alias.toLowerCase(), entry.name);
   }

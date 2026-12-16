@@ -19,6 +19,7 @@ import {
   userSecretDefinitions,
   connectionGrants,
   connectionGrantMembers,
+  plugins,
   toolApplications,
   toolConnections,
   toolConnectionInstalls,
@@ -597,7 +598,7 @@ export function aiConnectionService(db: Db) {
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
-    if (metadata.routing?.auth === "none") return "";
+    if (metadata.routing?.auth === "none" || metadata.routing?.kind === "plugin") return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
     );
@@ -716,7 +717,14 @@ export function aiConnectionService(db: Db) {
         input.provider
     )
       throw unprocessable("Reconnect cannot change providers");
-    if (reconnect && !isDeepStrictEqual((reconnect.connection.config.ai as AiConnectionMetadata).routing, routing))
+    const existingRouting = reconnect
+      ? (reconnect.connection.config.ai as AiConnectionMetadata).routing
+      : undefined;
+    const routingMatchesReconnect =
+      existingRouting?.kind === "plugin" && routing?.kind === "plugin"
+        ? existingRouting.pluginKey === routing.pluginKey && existingRouting.protocol === routing.protocol
+        : isDeepStrictEqual(existingRouting, routing);
+    if (reconnect && !routingMatchesReconnect)
       throw unprocessable("Reconnect must retain this connection’s routing. Create another connection to change its destination.");
     if (
       reconnect &&
@@ -858,7 +866,16 @@ export function aiConnectionService(db: Db) {
           throw forbidden("Agent does not belong to this company");
       }
       const source = aiConnectionCatalogSlug(input.provider, routing);
-      const providerName = getAppStoreDefinition(source)?.name ?? AI_CONNECTION_CAPABILITIES[input.provider].name;
+      let pluginProviderName: string | undefined;
+      if (routing?.kind === "plugin" && routing.pluginKey) {
+        const [pluginRow] = await tx
+          .select({ manifestJson: plugins.manifestJson })
+          .from(plugins)
+          .where(eq(plugins.pluginKey, routing.pluginKey))
+          .limit(1);
+        pluginProviderName = pluginRow?.manifestJson?.aiProvider?.name;
+      }
+      const providerName = pluginProviderName ?? getAppStoreDefinition(source)?.name ?? AI_CONNECTION_CAPABILITIES[input.provider].name;
       const key = `app-gallery:${source}`;
       await tx
         .insert(toolApplications)
