@@ -23,6 +23,7 @@ export { joinRequests } from "./join_requests.js";
 export { budgetPolicies } from "./budget_policies.js";
 export { budgetIncidents } from "./budget_incidents.js";
 export { budgetResumeClaims } from "./budget_resume_claims.js";
+export { budgetRunAttempts } from "./budget_run_attempts.js";
 export { agentConfigRevisions } from "./agent_config_revisions.js";
 export { agentApiKeys } from "./agent_api_keys.js";
 export { agentRuntimeState } from "./agent_runtime_state.js";
@@ -152,7 +153,7 @@ export { documentAnnotationComments } from "./document_annotation_comments.js";
 export { documentAnnotationCommentReactions } from "./document_annotation_comment_reactions.js";
 export { documentAnnotationAnchorSnapshots } from "./document_annotation_anchor_snapshots.js";
 export { heartbeatRuns, workspaceRestoreFailureCodesSql } from "./heartbeat_runs.js";
-export { heartbeatRunEvents } from "./heartbeat_run_events.js";
+export { heartbeatRunEvents, workPreviewEventTypesSql } from "./heartbeat_run_events.js";
 export { providerTraceRecords } from "./provider_trace_records.js";
 export { completionContracts } from "./completion_contracts.js";
 export { nativeRunResults } from "./native_run_results.js";
@@ -316,3 +317,60 @@ export {
 export { channels, channelAccessMembers } from "./channels.js";
 export { companySchemas } from "./company_schemas.js";
 export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./headless_board.js";
+export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
+export {
+  recordDatabases,
+  recordColumns,
+  records,
+  recordRelations,
+  recordIssueLinks,
+  recordViews,
+  recordDatabasePermissions,
+  recordAttachments,
+  type RecordDatabaseRow,
+  type NewRecordDatabaseRow,
+  type RecordColumnRow,
+  type NewRecordColumnRow,
+  type CompanyRecordRow,
+  type NewCompanyRecordRow,
+  type RecordRelationRow,
+  type NewRecordRelationRow,
+  type RecordIssueLinkRow,
+  type NewRecordIssueLinkRow,
+  type RecordViewRow,
+  type NewRecordViewRow,
+  type RecordDatabasePermissionRow,
+  type NewRecordDatabasePermissionRow,
+  type RecordAttachmentRow,
+  type NewRecordAttachmentRow,
+} from "./records.js";
+export {
+  requirements,
+  databaseRequirementRules,
+  recordRequirements,
+  coordinationDependencyEdges,
+  issueRequirementLinks,
+  responsibilityDatabaseLinks,
+  responsibilityPermissions,
+  routineEventTriggers,
+  routineTriggerEventBuffer,
+  type StoredRecordReviewPhase,
+  type RequirementRow,
+  type NewRequirementRow,
+  type DatabaseRequirementRuleRow,
+  type NewDatabaseRequirementRuleRow,
+  type RecordRequirementRow,
+  type NewRecordRequirementRow,
+  type CoordinationDependencyEdgeRow,
+  type NewCoordinationDependencyEdgeRow,
+  type IssueRequirementLinkRow,
+  type NewIssueRequirementLinkRow,
+  type ResponsibilityDatabaseLinkRow,
+  type NewResponsibilityDatabaseLinkRow,
+  type ResponsibilityPermissionRow,
+  type NewResponsibilityPermissionRow,
+  type RoutineEventTriggerRow,
+  type NewRoutineEventTriggerRow,
+  type RoutineTriggerEventBufferRow,
+  type NewRoutineTriggerEventBufferRow,
+} from "./coordination.js";

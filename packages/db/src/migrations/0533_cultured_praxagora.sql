@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_context_issue_created_idx" ON "heartbeat_runs" USING btree ("company_id",(coalesce("context_snapshot"->>'issueId', "context_snapshot"->>'taskId')),"created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST);

@@ -65,6 +65,27 @@ describe("buildCodexLocalConfig", () => {
       .toThrow("antigravity requires an explicit provider model");
   });
 
+  it.each(["antigravity", "copilot", "cursor", "pi", "kimi"] as const)(
+    "allows incomplete setup drafts for %s without inventing a Claude model",
+    (acpxAgent) => {
+      const draft = buildPaperclipRunnerConfig(
+        makeValues({ model: "", adapterSchemaValues: { provider: "acpx", acpxAgent } }),
+        { allowIncompleteModel: true },
+      );
+      expect(draft).toMatchObject({ provider: "acpx", acpxAgent });
+      expect(draft).not.toHaveProperty("model");
+    },
+  );
+
+  it("allows incomplete setup drafts for cursor_cloud without throwing", () => {
+    const draft = buildPaperclipRunnerConfig(
+      makeValues({ model: "", adapterSchemaValues: { provider: "cursor_cloud" } }),
+      { allowIncompleteModel: true },
+    );
+    expect(draft).toMatchObject({ provider: "cursor_cloud", lifecycleMode: "per_turn" });
+    expect(draft).not.toHaveProperty("model");
+  });
+
   it("preserves explicitly disabled hosted search in native Codex configuration", () => {
     expect(buildPaperclipRunnerConfig(makeValues({ search: false }))).toHaveProperty("search", false);
     expect(buildPaperclipRunnerConfig(makeValues({ search: true }))).not.toHaveProperty("search");

@@ -10,7 +10,7 @@ async function getJson<T>(page: Page, url: string): Promise<T> {
 }
 const ONBOARDING_DRAFT_STORAGE_KEY = "paperclip-onboarding-state";
 
-async function openOnboarding(page: Page) {
+export async function openOnboarding(page: Page) {
   // Reset the draft before the onboarding document mounts. Clearing it in
   // the previous live document races that wizard's draft-persistence effect.
   // The one-shot marker prevents subsequent navigation from clearing the

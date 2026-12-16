@@ -492,7 +492,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     } finally { await coordinator.stop(); vi.useRealTimers(); }
   });
 
-  it.each(["hangup", "revocation", "feature disable", "endpoint pause", "connection disable", "task reassignment"] as const)("wakes live recovery from a real start and settles after %s", async reason => {
+  it.each(["hangup", "revocation", "endpoint pause", "connection disable", "task reassignment"] as const)("wakes live recovery from a real start and settles after %s", async reason => {
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     const f = await nativeServiceFixture();
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
@@ -516,7 +516,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       expect(f.transport.inspectSession).not.toHaveBeenCalled();
       if (reason === "hangup") f.transport.inspectSession.mockResolvedValue({ status: "ended", endedAt: new Date().toISOString() });
       if (reason === "revocation") await db.update(companyMemberships).set({ status: "removed" }).where(eq(companyMemberships.principalId, f.callerId));
-      if (reason === "feature disable") await instanceSettingsService(db).updateExperimental({ enableChatConnectors: false });
       if (reason === "endpoint pause") {
         const chat = chatChannelService(db, { heartbeat: { wakeup: vi.fn() } });
         try { await chat.configure(f.endpointId, { action: "pause" }, f.callerId); }
@@ -621,7 +620,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const f = await fixture(), scope = { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId };
     expect(await liveVoiceExecutionGuidance(db, scope)).toBeNull();
     await f.store.runTool(f.toolInput("submit_request", { text: "Inspect disk space" }));
-    expect(await liveVoiceExecutionGuidance(db, scope)).toContain("Get a useful spoken response to them as quickly as possible");
+    const liveGuidance = await liveVoiceExecutionGuidance(db, scope);
+    expect(liveGuidance).toContain("Get a useful spoken response to them as quickly as possible");
+    expect(liveGuidance).toContain("every 10 to 20 seconds");
     await db.update(chatEndpoints).set({status: "verifying"}).where(eq(chatEndpoints.id, f.endpointId));
     expect(await liveVoiceExecutionGuidance(db, scope)).toContain("Live voice request");
     await db.update(chatEndpoints).set({status: "active"}).where(eq(chatEndpoints.id, f.endpointId));
@@ -1519,11 +1520,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await f.push(); expect(f.transport.sendCallMessage).toHaveBeenCalledTimes(2);
   });
 
-  it("does not push when experimental connectors are disabled", async () => {
+  it("continues pushing voice replies when experimental chat connectors are disabled", async () => {
     const f = await pushFixture();
     await instanceSettingsService(db).updateExperimental({enableChatConnectors: false});
     await f.push();
-    expect(f.transport.sendCallMessage).not.toHaveBeenCalled();
+    expect(f.transport.sendCallMessage).toHaveBeenCalledOnce();
     await instanceSettingsService(db).updateExperimental({enableChatConnectors: true});
   });
 
@@ -1660,7 +1661,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(f.response.systemPrompt).toContain("inspect its actual environment");
     expect(f.response.systemPrompt).toContain("How much disk space do you have on your computer?");
     expect(f.response.systemPrompt).toContain("What is the capital of France?");
-    expect(f.response.idleRePrompts).toMatchObject({enabled: true, delayMs: 5000, maxPrompts: 10, messages: ["I'm still working on it."]});
+    expect(f.response.idleRePrompts).toMatchObject({enabled: true, delayMs: 25_000, maxPrompts: 10, hangupOnExhausted: false, messages: ["I'm still working on it."]});
     expect(f.call.intakeIssueId).toBeNull();
     const first = await f.tool("submit_request", {text: "Help me draft a public inquiry"}, toolId);
     expect(first).toMatchObject({status: "accepted", authorization: "guest_intake"});
@@ -1670,6 +1671,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(task).toMatchObject({status: "todo", assigneeAgentId: f.agentId, responsibleUserId: null, sourceTrust: {disposition: "quarantined", preset: "low_trust_review"}, executionPolicy: {authorizationPolicy: {trustBoundary: {issueIds: [task.id], allowedAgentIds: [f.agentId], allowedToolClasses: [], allowedSecretBindingIds: []}}}});
     const [conversation] = await db.select().from(chatConversations).where(eq(chatConversations.issueId, task.id));
     expect(conversation.communicationGuidance).toContain("Keep your existing identity, runtime, tools");
+    expect(conversation.communicationGuidance).toContain("every 10 to 20 seconds");
     expect(conversation.communicationGuidance).toContain("own low-trust task");
     expect(await f.tool("submit_request", {text: "Help me draft a public inquiry"}, toolId)).toEqual(first);
     await expect(f.tool("submit_request", {text: "Changed replay"}, toolId)).rejects.toMatchObject({status: 409});
@@ -2265,7 +2267,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await assigned()).toEqual([]);
     await db.update(toolConnections).set({ enabled: true }).where(eq(toolConnections.id, f.connectionId));
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: false });
-    expect(await assigned()).toEqual([]);
+    expect(await assigned()).toHaveLength(1);
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     expect(await assigned()).toHaveLength(1);
     await db.delete(toolProfileBindings).where(eq(toolProfileBindings.targetId, f.agentId));

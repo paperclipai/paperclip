@@ -103,72 +103,123 @@ export function registerPluginLifecycleDelivery(
           }
           const inbox = pluginLifecycleInbox(db, plugin.id);
           let afterId: string | undefined;
-          // Visit independent resources past a failed or deferred head.
           for (;;) {
             if (signal.aborted) return;
             const events = await inbox.list(companyId, 100, afterId, types);
+            if (events.length === 0) break;
+            const activeEvents: typeof events = [];
             for (const event of events) {
-              if (signal.aborted) return;
               const retryKey = `${plugin.id}:${event.id}`;
               if (retryAt.has(retryKey)) { pending = true; continue; }
-              if (!manager.isRunning(plugin.id)) { pending = true; break; }
-              let stage = "eligibility";
-              try {
-                // Recheck enablement for each invocation; a disable during a batch must stop delivery.
-                const [enabled] = await db.select({ manifest: plugins.manifestJson }).from(plugins)
-                  .leftJoin(pluginCompanySettings, and(eq(pluginCompanySettings.pluginId, plugins.id), eq(pluginCompanySettings.companyId, companyId)))
-                  .where(and(eq(plugins.id, plugin.id), eq(plugins.status, "ready"),
-                    or(isNull(pluginCompanySettings.enabled), eq(pluginCompanySettings.enabled, true))));
-                if (!enabled?.manifest.resourceLifecycle?.includes(event.resourceType) || !enabled.manifest.capabilities.includes("events.subscribe")) break;
-                if (event.resourceType === "project" && isWorkspaceProvider(enabled.manifest)) {
-                  stage = "ownership";
-                  const [project] = await db.select({ policy: projects.executionWorkspacePolicy }).from(projects)
-                    .where(and(eq(projects.id, event.resourceId), eq(projects.companyId, companyId)));
-                  if (project && parseProjectExecutionWorkspacePolicy(project.policy)?.storageProviderPluginId !== plugin.id) {
-                    await inbox.acknowledge(companyId, event.id);
-                    wake();
-                    continue;
-                  }
-                }
-                if (event.resourceType === "agent_runtime" && enabled.manifest.capabilities.includes("agents.lifecycle.manage")) {
-                  stage = "ownership";
-                  const [agent] = await db.select({ requiredPluginIds: agents.lifecycleRequiredPluginIds }).from(agents)
-                    .where(and(eq(agents.id, event.resourceId), eq(agents.companyId, companyId)));
-                  if (agent && !agent.requiredPluginIds?.includes(plugin.id)) {
-                    await inbox.acknowledge(companyId, event.id);
-                    wake();
-                    continue;
-                  }
-                }
-                stage = "credentials";
-                const credentials = event.resourceType === "project" && enabled.manifest.capabilities.includes("projects.instance-secrets")
-                  ? await projectInstanceSecretService(db, plugin.id).prepare(event) : undefined;
-                stage = "callback";
-                const result = await manager.call(plugin.id, "resourceLifecycle", credentials ? { ...event, instanceSecrets: credentials.instanceSecrets } : event, 30_000);
-                stage = "result";
-                if (result?.eventId !== event.id || !["acknowledged", "retry", "deferred"].includes(result.status)) {
-                  throw new Error("Invalid resource lifecycle result");
-                }
-                if (signal.aborted) return;
-                if (result.status === "acknowledged") {
-                  stage = "acknowledgment";
-                  if (result.instanceSecrets !== undefined && !credentials) throw new Error("Project instance secrets outside callback scope");
-                  await inbox.acknowledge(companyId, event.id, credentials ? { snapshot: credentials.snapshot, changes: result.instanceSecrets ?? {} } : undefined);
-                  // An acknowledgment exposes the next event for this resource. Drain immediately.
-                  wake();
-                } else if (result.status === "retry") {
-                  retryAt.set(retryKey, Date.now() + retryMs);
-                  pending = true;
-                }
-              } catch (error) {
-                retryAt.set(retryKey, Date.now() + retryMs);
-                // Provider error messages/data may contain secrets; retain only routing
-                // identifiers, the failed stage, and the protocol's numeric error code.
-                const code = (error as { code?: unknown } | null)?.code;
-                logger.warn({ pluginId: plugin.id, companyId, eventId: event.id, stage,
-                  ...(typeof code === "number" ? { rpcCode: code } : {}) }, "Resource lifecycle delivery failed; retry scheduled");
-                // Failed RPCs and uncertain acknowledgments leave durable work for replay.
+              activeEvents.push(event);
+            }
+            if (activeEvents.length > 0) {
+              if (!manager.isRunning(plugin.id)) {
                 pending = true;
+              } else {
+                const loadEnabled = async () => {
+                  const [row] = await db.select({ manifest: plugins.manifestJson }).from(plugins)
+                    .leftJoin(pluginCompanySettings, and(eq(pluginCompanySettings.pluginId, plugins.id), eq(pluginCompanySettings.companyId, companyId)))
+                    .where(and(eq(plugins.id, plugin.id), eq(plugins.status, "ready"),
+                      or(isNull(pluginCompanySettings.enabled), eq(pluginCompanySettings.enabled, true))));
+                  return row;
+                };
+                let enabled = await loadEnabled();
+                if (enabled?.manifest.capabilities.includes("events.subscribe")) {
+                  let needsRecheck = false;
+                  const projectPolicies = isWorkspaceProvider(enabled.manifest)
+                    ? await (async () => {
+                      const ids = [...new Set(activeEvents.filter(e => e.resourceType === "project").map(e => e.resourceId))];
+                      if (ids.length === 0) return new Map<string, unknown>();
+                      const rows = await db.select({ id: projects.id, policy: projects.executionWorkspacePolicy }).from(projects)
+                        .where(and(eq(projects.companyId, companyId), inArray(projects.id, ids)));
+                      return new Map(rows.map(r => [r.id, r.policy]));
+                    })()
+                    : undefined;
+                  const agentRequiredPlugins = enabled.manifest.capabilities.includes("agents.lifecycle.manage")
+                    ? await (async () => {
+                      const ids = [...new Set(activeEvents.filter(e => e.resourceType === "agent_runtime").map(e => e.resourceId))];
+                      if (ids.length === 0) return new Map<string, string[] | null>();
+                      const rows = await db.select({ id: agents.id, requiredPluginIds: agents.lifecycleRequiredPluginIds }).from(agents)
+                        .where(and(eq(agents.companyId, companyId), inArray(agents.id, ids)));
+                      return new Map(rows.map(r => [r.id, r.requiredPluginIds]));
+                    })()
+                    : undefined;
+                  const pendingSkipIds: string[] = [];
+                  const flushSkipped = async (): Promise<boolean> => {
+                    if (pendingSkipIds.length === 0) return true;
+                    const batch = pendingSkipIds.splice(0);
+                    try {
+                      await inbox.acknowledgeMany(companyId, batch);
+                      wake();
+                      return true;
+                    } catch (error) {
+                      if ((error as { status?: unknown } | null)?.status === 403) return false;
+                      const code = (error as { code?: unknown } | null)?.code;
+                      for (const eventId of batch) {
+                        retryAt.set(`${plugin.id}:${eventId}`, Date.now() + retryMs);
+                        logger.warn({ pluginId: plugin.id, companyId, eventId, stage: "ownership",
+                          ...(typeof code === "number" ? { rpcCode: code } : {}) }, "Resource lifecycle delivery failed; retry scheduled");
+                      }
+                      pending = true;
+                      return true;
+                    }
+                  };
+                  for (const event of activeEvents) {
+                    if (signal.aborted) return;
+                    if (!manager.isRunning(plugin.id)) { pending = true; break; }
+                    if (needsRecheck) {
+                      enabled = await loadEnabled();
+                      needsRecheck = false;
+                    }
+                    if (!enabled?.manifest.resourceLifecycle?.includes(event.resourceType) || !enabled.manifest.capabilities.includes("events.subscribe")) break;
+                    if (event.resourceType === "project" && projectPolicies && isWorkspaceProvider(enabled.manifest)) {
+                      if (projectPolicies.has(event.resourceId) && parseProjectExecutionWorkspacePolicy(projectPolicies.get(event.resourceId))?.storageProviderPluginId !== plugin.id) {
+                        pendingSkipIds.push(event.id);
+                        continue;
+                      }
+                    }
+                    if (event.resourceType === "agent_runtime" && agentRequiredPlugins && enabled.manifest.capabilities.includes("agents.lifecycle.manage")) {
+                      if (agentRequiredPlugins.has(event.resourceId) && !agentRequiredPlugins.get(event.resourceId)?.includes(plugin.id)) {
+                        pendingSkipIds.push(event.id);
+                        continue;
+                      }
+                    }
+                    if (!(await flushSkipped())) break;
+                    const retryKey = `${plugin.id}:${event.id}`;
+                    let stage = "credentials";
+                    try {
+                      const credentials = event.resourceType === "project" && enabled.manifest.capabilities.includes("projects.instance-secrets")
+                        ? await projectInstanceSecretService(db, plugin.id).prepare(event) : undefined;
+                      stage = "callback";
+                      needsRecheck = true;
+                      const result = await manager.call(plugin.id, "resourceLifecycle", credentials ? { ...event, instanceSecrets: credentials.instanceSecrets } : event, 30_000);
+                      stage = "result";
+                      if (result?.eventId !== event.id || !["acknowledged", "retry", "deferred"].includes(result.status)) {
+                        throw new Error("Invalid resource lifecycle result");
+                      }
+                      if (signal.aborted) return;
+                      if (result.status === "acknowledged") {
+                        stage = "acknowledgment";
+                        if (result.instanceSecrets !== undefined && !credentials) throw new Error("Project instance secrets outside callback scope");
+                        await inbox.acknowledge(companyId, event.id, credentials ? { snapshot: credentials.snapshot, changes: result.instanceSecrets ?? {} } : undefined);
+                        wake();
+                      } else if (result.status === "retry") {
+                        retryAt.set(retryKey, Date.now() + retryMs);
+                        pending = true;
+                      }
+                    } catch (error) {
+                      retryAt.set(retryKey, Date.now() + retryMs);
+                      const code = (error as { code?: unknown } | null)?.code;
+                      logger.warn({ pluginId: plugin.id, companyId, eventId: event.id, stage,
+                        ...(typeof code === "number" ? { rpcCode: code } : {}) }, "Resource lifecycle delivery failed; retry scheduled");
+                      pending = true;
+                    }
+                  }
+                  if (!signal.aborted) {
+                    await flushSkipped();
+                  }
+                }
               }
             }
             if (events.length < 100) break;

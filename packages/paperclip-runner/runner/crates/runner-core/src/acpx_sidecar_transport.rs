@@ -143,10 +143,10 @@ pub struct AcpxSidecarTransport {
 
 // A fresh Pi process verifies and copies its native closure before ACP admission.
 // Reopen/recovery uses the same path. Ordinary sidecar requests retain their bound.
-// A cold Claude session.open exceeded 30 s on a loaded host; it shares Pi's
-// 60 s bound, matching the controller's cold admission budget.
+// Cold Claude and Antigravity session.open handshakes exceeded 30 s on loaded hosts;
+// they share Pi's 60 s bound, matching the controller's cold admission budget.
 fn session_open_timeout(agent: &str, ordinary: Duration) -> Duration {
-    if agent == "pi" || agent == "claude" {
+    if agent == "pi" || agent == "claude" || agent == "antigravity" {
         Duration::from_secs(60)
     } else {
         ordinary
@@ -395,11 +395,13 @@ impl AcpxSidecarTransport {
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
+                "USER",
+                "LOGNAME",
             ]);
         }
         if agent == "claude" && std::env::var_os("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME").is_some()
         {
-            keys.push("PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME");
+            keys.extend_from_slice(&["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "USER", "LOGNAME"]);
         }
         if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
             let conflicting: &[&str] = match agent {
@@ -500,6 +502,30 @@ impl AcpxSidecarTransport {
 
     pub(crate) fn buffered_events(&self) -> impl ExactSizeIterator<Item = &AcpxSidecarEvent> {
         self.buffered_events.iter().map(|(event, _)| event)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_events_for_test(&mut self, count: usize) -> Result<(), LocalRunnerError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.buffered_events.len() < count {
+            let line = self
+                .receive_stdout_line(
+                    deadline.saturating_duration_since(Instant::now()),
+                    "test event readiness",
+                )?
+                .ok_or_else(|| {
+                    LocalRunnerError::invalid("test sidecar frames were not received")
+                })?;
+            match parse_frame(&line)? {
+                ParsedFrame::Event(event) => self.buffer_event(event, line.len())?,
+                ParsedFrame::Response(_) => {
+                    return Err(LocalRunnerError::invalid(
+                        "test sidecar responded before its first request",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn request(
@@ -1616,9 +1642,9 @@ mod tests {
     }
 
     #[test]
-    fn only_pi_and_claude_cold_open_get_the_longer_admission_budget() {
+    fn only_pi_claude_and_antigravity_cold_open_get_the_longer_admission_budget() {
         let ordinary = Duration::from_secs(30);
-        for agent in ["pi", "claude"] {
+        for agent in ["pi", "claude", "antigravity"] {
             assert_eq!(
                 session_open_timeout(agent, ordinary),
                 Duration::from_secs(60)

@@ -12,7 +12,9 @@ export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 export const QUERY_CACHE_MAX_ISSUES = 20;
 const MAX_LINK_PREVIEWS = 100;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
-const REVISION_PREFIX = "paperclip:query-cache-revision:";
+export const QUERY_CACHE_WRITE_BYTES_PER_SECOND = 100_000;
+const UNCHANGED_RECORD_REFRESH = 60 * 60 * 1000;
+export const REVISION_PREFIX = "paperclip:query-cache-revision:";
 const controllers = new WeakMap<QueryClient, { clear: () => void; open?: (issueId: string) => void }>();
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
@@ -151,6 +153,48 @@ export function recordTaskOpen(client: QueryClient, issue: { id: string }) {
   controllers.get(client)?.open?.(issue.id);
 }
 
+/**
+ * Revokes the saved reads of every account except `keepUserId` (all of them
+ * when it is null) through the same protocol as sign-out: each revoked account
+ * gets a new revision and a published clear token, so no tab can restore or
+ * re-save its records, and the records are removed. Use it when the server
+ * reports another account, or none, than the one whose reads are saved.
+ */
+export function revokeSavedReads(
+  keepUserId: string | null,
+  previousOwners: Iterable<string> = [],
+  storage: CacheStorage | null = browserStorage(),
+) {
+  if (!storage) return;
+  try {
+    // A tab's own session listener can remove a previous owner's records
+    // before this runs, so the caller names that owner explicitly: its
+    // revision and clear token are still published to the other tabs.
+    const users = new Set<string>(previousOwners);
+    // The active owner is read before anything is removed: its records may
+    // already be gone, but its revision and clear token must still change.
+    const active = storage.getItem(QUERY_CACHE_ACTIVE);
+    if (active) users.add(active);
+    for (const key of storageKeys(storage)) {
+      if (!key.startsWith(QUERY_CACHE_PREFIX) || key === QUERY_CACHE_ACTIVE) continue;
+      const encoded = key.slice(QUERY_CACHE_PREFIX.length).split(":")[0];
+      try { users.add(decodeURIComponent(encoded!)); } catch { storage.removeItem(key); }
+    }
+    for (const userId of users) {
+      if (userId === keepUserId) continue;
+      const token = createUuid();
+      try {
+        storage.setItem(`${REVISION_PREFIX}${encodeURIComponent(userId)}`, token);
+        storage.setItem(QUERY_CACHE_CLEARED, JSON.stringify({ token, userId }));
+      } catch { /* Records are still removed below. */ }
+      removeUserRecords(storage, userId);
+    }
+    if (active !== null && active !== keepUserId) storage.removeItem(QUERY_CACHE_ACTIVE);
+  } catch {
+    // Storage can be unavailable (private windows). Nothing was saved then.
+  }
+}
+
 export function clearPersistedQueryCache(client: QueryClient) {
   controllers.get(client)?.clear();
 }
@@ -216,14 +260,18 @@ export function startPersistedQueryCache(client: QueryClient, options: {
   now?: () => number;
   eventTarget?: Window | null;
   debounceMs?: number;
+  writeBytesPerSecond?: number;
 }): { flush: () => void; clear: () => void; dispose: () => void } {
   const storage = options.storage === undefined ? browserStorage() : options.storage;
   const buildId = options.buildId;
   const now = options.now ?? Date.now;
   const target = options.eventTarget === undefined ? (typeof window === "undefined" ? null : window) : options.eventTarget;
+  const page: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener"> | null = target?.document ?? null;
   let owner: string | null = null;
   let ownerRevision: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let dirty = false;
+  let nextWriteAt = Number.NEGATIVE_INFINITY;
   let suspended = false;
   let disposed = false;
   let sessionEpoch = 0;
@@ -435,6 +483,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
 
   const flush = () => {
     cancelTimer();
+    dirty = false;
     if (observeStorage()) return;
     if (!storage || disposed || suspended || hasUnverifiedSession(client)) return;
     const session = client.getQueryData(queryKeys.auth.session);
@@ -504,6 +553,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const task = chatTaskOf(query);
       return task === null || savedChatTasks.has(task);
     });
+    let written = 0;
     try {
       const expected = new Set([QUERY_CACHE_ACTIVE]);
       for (const companyId of [null, ...companies]) {
@@ -517,10 +567,16 @@ export function startPersistedQueryCache(client: QueryClient, options: {
             const at = visits.get(identity);
             return at === undefined ? [] : [[identity, at]];
           }));
-          const serialized = JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt: now(),
+          const envelope = (savedAt: number) => JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt,
             state: { mutations: [], queries: records }, visits: savedVisits } satisfies Envelope);
+          const previous = entries.find(entry => entry.companyId === companyId);
+          if (previous && now() - previous.savedAt < UNCHANGED_RECORD_REFRESH) {
+            const unchanged = envelope(previous.savedAt);
+            if (unchanged.length <= MAX_RECORD_BYTES && storage.getItem(key) === unchanged) return true;
+          }
+          const serialized = envelope(now());
           if (serialized.length > MAX_RECORD_BYTES) return false;
-          try { storage.setItem(key, serialized); return true; } catch { return false; }
+          try { storage.setItem(key, serialized); written += serialized.length; return true; } catch { return false; }
         };
         // Saved chat is optional: when it does not fit, keep the rest of the record.
         if (!write(scoped) && !write(scoped.filter(query => taskChatFirstFrameRef(query.queryKey) === null))) storage.removeItem(key);
@@ -532,7 +588,28 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       const active = storage.getItem(QUERY_CACHE_ACTIVE);
       if (ownerRevision !== revisionFor(userId) || (active && active !== userId)) { suspendAccount(); return; }
       if (active !== userId) storage.setItem(QUERY_CACHE_ACTIVE, userId);
-    } catch {}
+    } catch {} finally {
+      nextWriteAt = now() + written * 1000 / (options.writeBytesPerSecond ?? QUERY_CACHE_WRITE_BYTES_PER_SECOND);
+    }
+  };
+  const schedule = () => {
+    dirty = true;
+    if (page?.visibilityState === "hidden") { cancelTimer(); return; }
+    if (timer !== undefined) return;
+    timer = setTimeout(flush, Math.max(options.debounceMs ?? 250, nextWriteAt - now()));
+  };
+  const dropsSavedCompany = (query: Query) => {
+    if (!owner || !storage || hashKey(query.queryKey) !== hashKey(queryKeys.companies.list(owner))) return false;
+    const companies = object(query.state.data)?.companies;
+    if (!Array.isArray(companies)) return false;
+    const kept = new Set(companies.flatMap(company => {
+      const id = object(company)?.id;
+      return typeof id === "string" ? [recordKey(owner!, id)] : [];
+    }));
+    const prefix = `${QUERY_CACHE_PREFIX}${encodeURIComponent(owner)}:`;
+    try {
+      return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
+    } catch { return true; }
   };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (disposed) return;
@@ -620,8 +697,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (userId) scrubSaved(userId, saved);
       flush(); return;
     }
-    cancelTimer();
-    timer = setTimeout(flush, options.debounceMs ?? 250);
+    if (event.type === "updated" && event.action.type === "success" && dropsSavedCompany(event.query)) { flush(); return; }
+    schedule();
   });
   const onStorage = (event: StorageEvent) => {
     if (owner && event.key === revisionKey(owner) && event.newValue !== ownerRevision) { suspendAccount(); return; }
@@ -633,14 +710,21 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     observeStorage();
   };
   const onPageHide = () => flush();
+  const onVisibilityChange = () => {
+    if (!dirty) return;
+    if (page?.visibilityState === "hidden") flush();
+    else schedule();
+  };
   target?.addEventListener("storage", onStorage);
   target?.addEventListener("pagehide", onPageHide);
+  page?.addEventListener("visibilitychange", onVisibilityChange);
   const dispose = () => {
     disposed = true;
     cancelTimer();
     unsubscribe();
     target?.removeEventListener("storage", onStorage);
     target?.removeEventListener("pagehide", onPageHide);
+    page?.removeEventListener("visibilitychange", onVisibilityChange);
     controllers.delete(client);
   };
   const open = (issueId: string) => {

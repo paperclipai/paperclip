@@ -1,4 +1,6 @@
+import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -452,33 +454,39 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         input.credentialSecretRefs ?? [],
       );
-      if (input.isDefault) {
-        await db
-          .update(connectionGrants)
-          .set({ isDefault: false, updatedAt: new Date() })
-          .where(
-            and(
-              eq(connectionGrants.connectionId, connection.id),
-              eq(connectionGrants.kind, "organization"),
-            ),
-          );
-      }
       const binding = actorBinding(actor);
-      const [grant] = await db
-        .insert(connectionGrants)
-        .values({
-          companyId: connection.companyId,
-          connectionId: connection.id,
-          kind: "organization",
-          providerTenant: input.providerTenant,
-          credentialSecretRefs: input.credentialSecretRefs ?? [],
-          status: "active",
-          isDefault: input.isDefault ?? false,
-          createdByAgentId:
-            binding.actorType === "agent" ? binding.actorId : null,
-          createdByUserId: connectionActorUserId(actor),
-        })
-        .returning();
+      const grant = await db.transaction(async (tx) => {
+        const { connection: locked } = await lockGrantsThenConnection(tx, connection, "organization");
+        if (!locked) throw notFound("Tool connection not found");
+        await assertSecretsIssuedForAddress(tx, locked.companyId, { connectionId: locked.id, config: locked.config }, input.credentialSecretRefs ?? []);
+        if (input.isDefault) {
+          await tx
+            .update(connectionGrants)
+            .set({ isDefault: false, updatedAt: new Date() })
+            .where(
+              and(
+                eq(connectionGrants.connectionId, connection.id),
+                eq(connectionGrants.kind, "organization"),
+              ),
+            );
+        }
+        const [created] = await tx
+          .insert(connectionGrants)
+          .values({
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            kind: "organization",
+            providerTenant: input.providerTenant,
+            credentialSecretRefs: input.credentialSecretRefs ?? [],
+            status: "active",
+            isDefault: input.isDefault ?? false,
+            createdByAgentId:
+              binding.actorType === "agent" ? binding.actorId : null,
+            createdByUserId: connectionActorUserId(actor),
+          })
+          .returning();
+        return created;
+      });
       if (!grant) throw new Error("Failed to create connection installation");
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
@@ -554,9 +562,7 @@ replaceConnectionGrantMembers: async (
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
-        await tx.select({ id: agents.id }).from(agents)
-          .where(and(eq(agents.companyId, connection.companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
-          .orderBy(agents.id).for("no key update");
+        await lockAgentRuntimeEvents(tx, connection.companyId, { allActive: true });
         const removedDelegations = lockedGrant.kind === "agent" ? [] : await tx
           .delete(connectionGrantDelegations)
           .where(

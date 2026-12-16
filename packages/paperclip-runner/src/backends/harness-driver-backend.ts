@@ -1,8 +1,9 @@
-import type {
-  HarnessDriver,
-  HarnessSession,
-  HarnessSessionRecoveryOptions,
-  PersistedHarnessSession,
+import {
+  withRecoveryCause,
+  type HarnessDriver,
+  type HarnessSession,
+  type HarnessSessionRecoveryOptions,
+  type PersistedHarnessSession,
 } from "../contracts/harness-driver.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type {
@@ -10,6 +11,7 @@ import type {
   NativeSessionBackend,
   NativeSessionBackendDescriptor,
   NativeSessionRecoveryOptions,
+  NativeSessionRecoveryResult,
   NativeSessionSnapshotOptions,
   OpenNativeSessionInput,
   PersistedNativeSession,
@@ -82,7 +84,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
   async recoverSession(
     snapshot: PersistedNativeSession,
     options: NativeSessionRecoveryOptions,
-  ) {
+  ): Promise<NativeSessionRecoveryResult> {
     if (this.#driver.recoverSession === undefined) {
       return { recovered: false, reason: "driver does not support recovery" };
     }
@@ -168,13 +170,13 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       recoveryOptions,
     );
     if (!recovered.recovered || recovered.session === undefined) {
-      return {
+      return withRecoveryCause({
         recovered: false,
         reason: recovered.reason,
         ...(recovered.failureClass ? { failureClass: recovered.failureClass } : {}),
         ...(recovered.resumeStateUnavailable ? { resumeStateUnavailable: true as const } : {}),
         ...(recovered.runnerExitConfirmed ? { runnerExitConfirmed: true as const } : {}),
-      };
+      }, recovered.cause);
     }
     try {
       assertProviderSessionIdentity(

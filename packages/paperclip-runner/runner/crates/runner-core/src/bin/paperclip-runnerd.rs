@@ -132,7 +132,7 @@ fn build_metadata() -> serde_json::Value {
             "minimumVersion": 1,
             "maximumVersion": 2
         },
-        "prpTransportModes": ["dial_ws_loopback", "dial_wss", "listen_ws"]
+        "prpTransportModes": ["dial_ws_loopback", "dial_wss", "listen_ws", "listen_ws_loopback"]
     });
     if cfg!(unix) {
         metadata["privateHostControlVersion"] = json!(1);
@@ -407,9 +407,9 @@ fn durable_connect_url(args: &[String], run_id: &str) -> Result<String, LocalRun
                 ));
             }
             let path = value(args, "--listen-path")?;
-            if address != "0.0.0.0" {
+            if address != "0.0.0.0" && address != "127.0.0.1" {
                 return Err(LocalRunnerError::invalid(
-                    "runner listener requires --listen-address 0.0.0.0",
+                    "runner listener requires --listen-address 0.0.0.0 or 127.0.0.1",
                 ));
             }
             if path != format!("/api/runner/v1/connect/{run_id}") {
@@ -833,6 +833,36 @@ mod tests {
             "wss://example.test/connect".to_owned(),
         ]);
         assert!(durable_connect_url(&mixed, "run_1").is_err());
+
+        let loopback: Vec<String> = [
+            "--listen-address",
+            "127.0.0.1",
+            "--listen-port",
+            "43128",
+            "--listen-path",
+            "/api/runner/v1/connect/run_1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            durable_connect_url(&loopback, "run_1").unwrap(),
+            "listen://127.0.0.1:43128/api/runner/v1/connect/run_1"
+        );
+        for address in ["192.168.1.50", "127.0.0.2", "::1", "localhost"] {
+            let invalid: Vec<String> = [
+                "--listen-address",
+                address,
+                "--listen-port",
+                "43128",
+                "--listen-path",
+                "/api/runner/v1/connect/run_1",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert!(durable_connect_url(&invalid, "run_1").is_err());
+        }
     }
 
     #[test]
@@ -873,7 +903,12 @@ mod tests {
         );
         assert_eq!(
             metadata["prpTransportModes"],
-            json!(["dial_ws_loopback", "dial_wss", "listen_ws"])
+            json!([
+                "dial_ws_loopback",
+                "dial_wss",
+                "listen_ws",
+                "listen_ws_loopback"
+            ])
         );
     }
 

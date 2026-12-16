@@ -53,7 +53,9 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
     if (!storage) continue;
     let group = groups.find(value => value.storageProviderPluginId === storage.pluginId);
     if (!group) {
-      group = { storageProviderPluginId: storage.pluginId, environments: [] };
+      group = { storageProviderPluginId: storage.pluginId,
+        requiresGitAuthorization: Boolean(providers.find(provider => provider.id === storage.pluginId)?.manifestJson.capabilities.includes("projects.git-credentials")),
+        environments: [] };
       groups.push(group);
     }
     group.environments.push({ id: environment.id, name: environment.name });

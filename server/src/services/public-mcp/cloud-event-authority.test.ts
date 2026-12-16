@@ -1,10 +1,17 @@
 import {beforeEach,describe,expect,it,vi} from "vitest";
 import type {Db} from "@paperclipai/db";
-const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOrigin:string},instanceId:null as string|null,settingsReads:0}));
+const current=vi.hoisted(()=>({identity:null as null|{stackId:string;canonicalOrigin:string},instanceId:null as string|null,settingsReads:0,
+  readDotAuthority: vi.fn(),
+}));
 vi.mock("../cloud-runtime-identity.js",()=>({getCloudRuntimeIdentity:()=>current.identity}));
-vi.mock("../paperclip-cloud-connector.js",()=>({paperclipCloudConnectorConfigFromEnv:()=>current.instanceId?{instanceId:current.instanceId}:null}));
+vi.mock("../paperclip-cloud-connector.js",()=>({
+  paperclipCloudConnectorConfigFromEnv:()=>current.instanceId?{instanceId:current.instanceId,baseUrl:"https://connector.example.test"}:null,
+  createPaperclipCloudConnector:()=>({dotSubscriptionAuthority:current.readDotAuthority}),
+}));
 vi.mock("../instance-settings.js",()=>({instanceSettingsService:()=>({getExperimentalReadOnly:async()=>{current.settingsReads++;return{};}})}));
 import {cloudEventAuthoritySchema,cloudEventValidationOrigin} from "./cloud-event-authority.js";
+import {authorizeDotCloudEvent} from "./dot-cloud-event-authority.js";
+import type {McpPrincipal} from "./oauth.js";
 import {mcpClientMirrorGeneration} from "./client-mirror-contract.js";
 const origin="https://tenant.example.test",central="https://my.example.test",config={origin,resource:origin+"/mcp/paperclip"},authority={token:"opaque-wrapper",expiresAt:Date.now()+60_000,transport:"tenant-personal-v1" as const};
 function fixture(patch:Record<string,unknown>={}){
@@ -13,7 +20,7 @@ function fixture(patch:Record<string,unknown>={}){
   return{db:{select:()=>{reads++;return{from:()=>({where:async()=>[row]})};}}as unknown as Db,reads:()=>reads};
 }
 describe("hosted event authority transport selection",()=>{
-  beforeEach(()=>{current.identity={stackId:"stack",canonicalOrigin:origin};current.instanceId="instance";current.settingsReads=0;});
+  beforeEach(()=>{current.identity={stackId:"stack",canonicalOrigin:origin};current.instanceId="instance";current.settingsReads=0;current.readDotAuthority.mockReset();});
   it("absent marker preserves the existing fixed central origin without tenant metadata reads",async()=>{
     const f=fixture();expect(await cloudEventValidationOrigin(f.db,config,central,{token:"central-wrapper",expiresAt:authority.expiresAt})).toBe(central);expect(f.reads()).toBe(0);expect(current.settingsReads).toBe(0);
   });
@@ -34,4 +41,40 @@ describe("hosted event authority transport selection",()=>{
   it("foreign issuer, authorization origin and Dot resource never reuse a personal marker",async()=>{
     for(const value of [{...config,origin:"https://old.example.test"},{...config,authorizationOrigin:"https://foreign.example.test"},{...config,resource:origin+"/mcp/runner"}])await expect(cloudEventValidationOrigin(fixture().db,value,central,authority)).rejects.toThrow();
   });
+  it("validates hosted Dot subscription authority against the exact current local grant", async () => {
+    const userId = "operator";
+    const companyId = "11111111-1111-4111-8111-111111111111";
+    const grantId = "22222222-2222-4222-8222-222222222222";
+    const resource = `${origin}/mcp/runner`;
+    const grant: McpPrincipal["grant"] = {
+      id: grantId, userId, companyId, clientId: "tenant-client", purpose: "agent", agentId: null,
+      scopes: ["paperclip:agent"], resource, revokedAt: null, revocationRevision: 0, revocationIndexReceipt: null,
+      createdAt: new Date(),
+    };
+    const principal: McpPrincipal = {
+      grant,
+      actor: { type: "none", source: "mcp_oauth", companyId },
+      company: { id: companyId, name: "Test company", issuePrefix: "TEST", status: "active" },
+    };
+    const oauth = { config: { origin, resource }, authorizeGrant: vi.fn().mockResolvedValue(principal) };
+    const proof = { token: "dot-proof", expiresAt: Date.now() + 60_000, transport: "tenant-dot-v1" as const };
+    const authority = {
+      version: 1, stackId: "stack", instanceId: "instance", userId, companyId, grantId,
+      clientId: "cloud-client", upstreamClientId: grant.clientId, resource, expiresAt: proof.expiresAt,
+    };
+    current.readDotAuthority.mockResolvedValueOnce(authority);
+    await authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now);
+    expect(current.readDotAuthority).toHaveBeenCalledWith({ subject: userId, companyId, serialized: JSON.stringify({ proof: proof.token, resource }) });
+    expect(oauth.authorizeGrant).toHaveBeenCalledWith(grantId);
+
+    current.readDotAuthority.mockResolvedValueOnce({ ...authority, upstreamClientId: "another-client" });
+    await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now)).rejects.toMatchObject({ code: -32602 });
+    expect(oauth.authorizeGrant).toHaveBeenCalledTimes(1);
+
+    current.readDotAuthority.mockResolvedValueOnce(authority);
+    oauth.authorizeGrant.mockRejectedValueOnce(new Error("revoked while Cloud validated the proof"));
+    await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now)).rejects.toMatchObject({ code: -32602 });
+    expect(oauth.authorizeGrant).toHaveBeenCalledTimes(2);
+  });
+
 });

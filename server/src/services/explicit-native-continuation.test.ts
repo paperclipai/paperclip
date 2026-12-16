@@ -3213,6 +3213,66 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     ));
     expect(action).toMatchObject({ status: "active", cause: "native_workspace_sync_out_retry_exhausted" });
   });
+  it.each(["replacement", "operator_stop", "already_received", "other_conversation", "blank_conversation"])(
+    "orders a deferred GitHub review wake across a stopped run (%s)", async scenario => {
+      const f = await seed();
+      const queueId = randomUUID();
+      const conversationId = scenario === "blank_conversation" ? " " : randomUUID();
+      const requestedAt = new Date("2026-09-11T09:45:00Z");
+      await db.update(issueComments).set({ createdAt: requestedAt }).where(eq(issueComments.id, f.commentId));
+      const operator = scenario === "operator_stop";
+      await db.update(heartbeatRuns).set({
+        status: "cancelled",
+        startedAt: new Date("2026-09-11T09:00:00Z"),
+        errorCode: operator ? "cancelled" : "github_review_superseded",
+        contextSnapshot: { issueId: f.issueId, source: "chat:github", chatConversationId: conversationId,
+          wakeCommentId: scenario === "already_received" ? f.commentId : randomUUID() },
+        resultJson: { cancellation: { source: operator ? "operator" : "control_plane", expected: true,
+          initiator: { type: operator ? "user" : "system" }, reason: "Stopped",
+          recordedAt: "2026-09-11T09:59:00Z" } },
+      }).where(eq(heartbeatRuns.id, f.sourceRunId));
+      const request = createDurableChatWakeupRequest({
+        id: queueId, ...f, requestedByActorType: "user", requestedByActorId: f.actorId,
+        requestedAt, resumeDeferred: true, authorize: async () => {},
+      });
+      await db.insert(agentWakeupRequests).values({
+        id: queueId, companyId: f.companyId, agentId: f.agentId, source: "assignment",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: f.actorId,
+        idempotencyKey: request.idempotencyKey,
+        payload: { issueId: f.issueId, _paperclipWakeContext: { source: "chat:github",
+          chatConversationId: scenario === "other_conversation" ? randomUUID() : conversationId,
+          wakeCommentIds: [f.commentId] } },
+      });
+      const refusals: string[] = [];
+      const outcome = await db.transaction(tx => admitExplicitNativeContinuation({
+        ...f, db: tx as unknown as Db, durableChatRequest: request, dryRun: true, onBlocked: reason => refusals.push(reason),
+      }));
+      if (scenario === "replacement") {
+        expect({ outcome, refusals }).toMatchObject({ outcome: { previousRunId: f.sourceRunId, commentId: f.commentId }, refusals: [] });
+        // Exercise normal dispatch without starting a provider in this fixture.
+        await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" });
+        const heartbeat = heartbeatService(db);
+        const resume = () => heartbeat.wakeup(f.agentId, {
+          source: "assignment", triggerDetail: "system", reason: "External chat message received",
+          requestedByActorType: "user", requestedByActorId: f.actorId,
+          payload: { issueId: f.issueId, wakeCommentId: f.commentId, mutation: "chat_message_received" },
+          contextSnapshot: { issueId: f.issueId, wakeCommentId: f.commentId, source: "chat:github", chatConversationId: conversationId },
+          durableChatRequest: request,
+        });
+        await resume();
+        await resume();
+        const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, queueId));
+        expect(runs).toHaveLength(1);
+        expect(runs[0]).toMatchObject({ status: "queued", contextSnapshot: {
+          issueId: f.issueId, forceFreshSession: true, previousRunId: f.sourceRunId, wakeCommentId: f.commentId,
+        } });
+        const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queueId));
+        expect(receipt.runId).toBe(runs[0].id);
+      } else {
+        expect({ outcome, refusals }).toEqual({ outcome: null, refusals: ["message_predates_stop"] });
+      }
+    });
+
   it.each(["linked", "revoked", "unlinked", "wrong_author"])(
     "admits a fresh Slack message after failure only with current linked-user authority (%s)", async scenario => {
       const f = await seed();

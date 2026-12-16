@@ -599,6 +599,30 @@ describe("plugin task side-panel declarations", () => {
   });
 });
 
+describe("plugin chat-embed declarations", () => {
+  const activation = { namespace: "example.runtime", activityKey: "view.opened" };
+  const slot = { type: "detailTab", id: "browser", displayName: "Browser", exportName: "BrowserTab", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/browser/availability", activation, preferInline: true } };
+  const route = { routeKey: "browser.availability", method: "GET", path: slot.chatEmbed.availabilityPath, auth: "board", capability: "api.routes.register", companyResolution: { from: "agent", param: "entityId" } };
+  const manifest = { id: "example.live-view", apiVersion: 1, version: "1.0.0", displayName: "Live view", description: "Live view", author: "Tests", categories: ["ui"], capabilities: ["ui.detailTab.register", "api.routes.register"], entrypoints: { worker: "worker.js", ui: "ui.js" }, ui: { slots: [slot] }, apiRoutes: [route] };
+  it("accepts a chatEmbed backed by an authorized board GET route and required activation", () => {
+    expect(pluginManifestV1Schema.parse(manifest).ui?.slots?.[0]?.chatEmbed).toEqual(slot.chatEmbed);
+  });
+  it("rejects chatEmbed without activation, on non-agent slots, or without matching board GET route", () => {
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, chatEmbed: { availabilityPath: slot.chatEmbed.availabilityPath } }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, entityTypes: ["issue"] }).success).toBe(false);
+    expect(pluginUiSlotDeclarationSchema.safeParse({ ...slot, type: "page" }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes: [] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...manifest, apiRoutes: [{ ...route, auth: "agent" }] }).success).toBe(false);
+  });
+  it("requires a declared board POST route when chatEmbed specifies closePath", () => {
+    const closePath = "/agents/:entityId/browser/close";
+    const closeRoute = { ...route, routeKey: "browser.close", method: "POST", path: closePath };
+    const withClose = { ...manifest, ui: { slots: [{ ...slot, chatEmbed: { ...slot.chatEmbed, closePath } }] } };
+    expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes: [route] }).success).toBe(false);
+    expect(pluginManifestV1Schema.safeParse({ ...withClose, apiRoutes: [route, closeRoute] }).success).toBe(true);
+  });
+});
+
 
 describe("agent environment slot requirements", () => {
   const slot = { type: "detailTab", id: "view", displayName: "View", exportName: "View", entityTypes: ["agent"], agentEnvironmentDriver: "tasks" };

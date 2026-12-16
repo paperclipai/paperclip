@@ -52,8 +52,10 @@ describe("generated Antigravity swarm credential facts", () => {
     expect(GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD).toBe("paperclip");
     const digest = antigravityAccountDigest("owner@example.test");
     expect(readGeneratedAntigravitySwarmCredentialFacts({ swarmChannel: "stable", accountSha256: digest })).toEqual({ swarmChannel: "stable", accountSha256: digest });
+    expect(readGeneratedAntigravitySwarmCredentialFacts({ usePaidCredits: false })).toEqual({ usePaidCredits: false });
+    expect(readGeneratedAntigravitySwarmCredentialFacts({ swarmChannel: "stable", usePaidCredits: true })).toEqual({ swarmChannel: "stable", usePaidCredits: true });
     expect(readGeneratedAntigravitySwarmCredentialFacts({})).toEqual({});
-    for (const invalid of [{ swarmChannel: "daily" }, { accountSha256: digest.toUpperCase() }, { accountSha256: "ab" }, { extra: true }, [], null]) {
+    for (const invalid of [{ swarmChannel: "daily" }, { accountSha256: digest.toUpperCase() }, { accountSha256: "ab" }, { usePaidCredits: "false" }, { extra: true }, [], null]) {
       expect(readGeneratedAntigravitySwarmCredentialFacts(invalid)).toBeNull();
     }
     expect(antigravitySwarmBinding({ PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: JSON.stringify({ [GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD]: { swarmChannel: "stable" } }) }))

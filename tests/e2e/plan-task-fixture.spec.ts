@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
+import { everydayTasks } from "../runner-e2e/everyday-cases.js";
 import { createPlanTaskThroughUi, createTaskFromPromptThroughUi } from "../runner-e2e/plan-task-ui.js";
 
 test("planning fixture creates the exact assignment through the current composer without providers", async ({ page, request }) => {
@@ -26,6 +27,44 @@ test("planning fixture creates the exact assignment through the current composer
     const runs = await request.get(`/api/companies/${company.id}/heartbeat-runs?limit=100`);
     expect(runs.ok()).toBe(true);
     expect(await runs.json()).toEqual([]);
+  } finally {
+    expect((await request.delete(`/api/companies/${company.id}`)).ok()).toBe(true);
+  }
+});
+
+test("Skill Studio fixture preserves the fenced checklist in the saved task", async ({ page, request }) => {
+  const companyResponse = await request.post("/api/companies", { data: { name: `Skill Studio setup ${randomUUID()}` } });
+  expect(companyResponse.ok()).toBe(true);
+  const company = await companyResponse.json();
+  try {
+    const agentResponse = await request.post(`/api/companies/${company.id}/agents`, { data: {
+      name: "Skill Studio Fixture Lead", role: "general", adapterType: "process", adapterConfig: { command: "false" },
+      runtimeConfig: { heartbeat: { enabled: false } },
+    } });
+    expect(agentResponse.ok()).toBe(true);
+    const agent = await agentResponse.json();
+    expect((await request.post(`/api/agents/${agent.id}/pause`)).ok()).toBe(true);
+
+    const fixture = everydayTasks.find(task => task.id === "create-skill-studio")!;
+    const prompt = fixture.buildPrompt("fixture");
+    const created = await createTaskFromPromptThroughUi({ page, companyId: company.id, issuePrefix: company.issuePrefix,
+      agentName: agent.name, prompt });
+    const response = await request.get(`/api/issues/${created.id}`);
+    expect(response.ok()).toBe(true);
+    const issue = await response.json();
+    expect(issue.description).toBe(prompt);
+    expect(issue.description.match(/^```markdown\n([\s\S]+?)\n```$/m)?.[1]).toBe([
+      "---",
+      "name: release-readiness-checklist",
+      "description: A bounded checklist for validating a release before handoff.",
+      "---",
+      "",
+      "# Release Readiness Checklist",
+      "",
+      "1. Verify checks.",
+      "2. Review evidence.",
+      "3. Record the handoff.",
+    ].join("\n"));
   } finally {
     expect((await request.delete(`/api/companies/${company.id}`)).ok()).toBe(true);
   }

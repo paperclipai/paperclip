@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Request, RequestHandler } from "express";
 import { isPostHogDirectDeliveryEnabled, resolveCloudPostHogConfig } from "../cloud-posthog-config.js";
-import { scopedTelemetryCompanyId, scopedTelemetryPerson, scopedTelemetryTaskId } from "../../telemetry-company-scope.js";
+import {
+  scopedTelemetryCompanyId,
+  scopedTelemetryPerson,
+  scopedTelemetryRunId,
+  scopedTelemetryTaskId,
+} from "../../telemetry-company-scope.js";
 
 /**
  * Request-scoped analytics context for Paperclip Cloud direct delivery.
@@ -27,9 +32,10 @@ export type PostHogEventContext = {
   userId?: string;
   attributedVia?: PostHogAttribution;
   companyId?: string;
-  // The task an event is about. Cloud-only: never part of the
+  // The task and run an event is about. Cloud-only: never part of the
   // telemetry contract or the self-hosted collector payload.
   taskId?: string;
+  runId?: string;
   sessionId?: string;
   windowId?: string;
 };
@@ -130,5 +136,7 @@ export function capturePostHogEventContext(): PostHogEventContext | undefined {
   }
   const scopedTaskId = scopedTelemetryTaskId();
   if (scopedTaskId) context.taskId = scopedTaskId;
+  const scopedRunId = scopedTelemetryRunId();
+  if (scopedRunId) context.runId = scopedRunId;
   return Object.keys(context).length > 0 ? context : undefined;
 }

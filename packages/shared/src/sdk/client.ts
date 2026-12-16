@@ -39,6 +39,7 @@ import {
   sameOriginUrl,
 } from "./env.js";
 import { parseSseEventStream } from "./sse.js";
+import { createRecordsClient } from "./records.js";
 import {
   PaperclipError,
   type ApproveRejectInput,
@@ -218,7 +219,9 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         headers.set(k, v);
       }
     }
-    if (init.body !== undefined && !headers.has("content-type")) {
+    const isMultipartForm =
+      typeof FormData !== "undefined" && init.body instanceof FormData;
+    if (init.body !== undefined && !isMultipartForm && !headers.has("content-type")) {
       headers.set("content-type", "application/json");
     }
 
@@ -449,6 +452,8 @@ function createHandle(state: InternalClientState): PaperclipHandle {
         { method: "GET" },
       );
     },
+
+    records: createRecordsClient({ resolveCompanyId, requestJson }),
 
     channels: {
       async list(prefix) {

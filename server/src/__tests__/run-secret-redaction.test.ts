@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import type { Db } from "@paperclipai/db";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../services/run-secret-redaction.js";
 
 const secret = "q2a-exact-secret-value";
 
@@ -92,8 +92,11 @@ describe("registered run secret redaction", () => {
   });
 });
 
-const { resolveVersion } = vi.hoisted(() => ({ resolveVersion: vi.fn(async ({ material }) => material.value as string) }));
-vi.mock("../secrets/provider-registry.js", () => ({ getSecretProvider: () => ({ resolveVersion }) }));
+const { resolveVersion, createSecret } = vi.hoisted(() => ({
+  resolveVersion: vi.fn(async ({ material }) => material.value as string),
+  createSecret: vi.fn(async ({ value }: { value: string }) => ({ material: { value } })),
+}));
+vi.mock("../secrets/provider-registry.js", () => ({ getSecretProvider: () => ({ resolveVersion, createSecret }) }));
 
 describe("batched run secret redaction", () => {
   beforeEach(() => { resolveVersion.mockClear(); });
@@ -162,6 +165,49 @@ describe("batched run secret redaction", () => {
     expect(select).toHaveBeenCalledTimes(1);
     expect(fallback).toEqual([{ id: "a", text: REDACTED_EVENT_VALUE }, { id: "b", text: REDACTED_EVENT_VALUE }]);
   });
+
+  it("batches issue secret redactions in one non-empty-registry SQL query and isolates secrets per issue", async () => {
+    const sharedEntry = { fingerprintSha256: "shared-fp", material: { value: secret } };
+    const onlyBEntry = { fingerprintSha256: "only-b-fp", material: { value: "only-b-secret" } };
+    const dualBoundEntry = { fingerprintSha256: "dual-fp", material: { value: "dual-bound-secret" } };
+    const { registry, select, where } = fixture([
+      { contextIssueId: "issue-a", paperclipIssueId: null, contextSnapshot: { paperclipSecretRedactions: [sharedEntry] } },
+      { contextIssueId: null, paperclipIssueId: "issue-b", contextSnapshot: { paperclipSecretRedactions: [sharedEntry, onlyBEntry] } },
+      { contextIssueId: "issue-a", paperclipIssueId: "issue-c", contextSnapshot: { paperclipSecretRedactions: [dualBoundEntry] } },
+    ]);
+
+    const emptyRedactor = await registry.prepareRedactorForIssues("company-1", []);
+    expect(select).not.toHaveBeenCalled();
+    expect(emptyRedactor("issue-a", { body: secret, paperclipSecretRedactions: ["strip-me"] })).toEqual({ body: secret });
+
+    const redact = await registry.prepareRedactorForIssues("company-1", ["issue-a", "issue-b", "issue-c", "issue-a"]);
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(resolveVersion).toHaveBeenCalledTimes(3);
+
+    const dialect = new PgDialect();
+    const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
+    expect(predicate.sql).toContain("jsonb_typeof");
+    expect(predicate.sql).toContain("jsonb_array_length");
+
+    expect(redact("issue-a", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${REDACTED_EVENT_VALUE} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
+    });
+    expect(redact("issue-b", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${REDACTED_EVENT_VALUE} and ${REDACTED_EVENT_VALUE} and dual-bound-secret`,
+    });
+    expect(redact("issue-c", { body: `${secret} and only-b-secret and dual-bound-secret` })).toEqual({
+      body: `${secret} and only-b-secret and ${REDACTED_EVENT_VALUE}`,
+    });
+  });
+
+  it("filters single-issue valuesForIssue SQL to rows with non-empty paperclipSecretRedactions arrays", async () => {
+    const { registry, where } = fixture([]);
+    expect(await registry.redactionValuesForIssue("company-1", "issue-a")).toEqual([]);
+    const dialect = new PgDialect();
+    const predicate = dialect.sqlToQuery(where.mock.calls[0][0]!);
+    expect(predicate.sql).toContain("jsonb_typeof");
+    expect(predicate.sql).toContain("jsonb_array_length");
+  });
 });
 
 describe("bounded task notification redaction", () => {
@@ -193,5 +239,65 @@ describe("bounded task notification redaction", () => {
     expect(await registry.redactForIssueNotification("company", "task", { body: secret })).toEqual({ body: REDACTED_EVENT_VALUE });
     expect(limit).toHaveBeenCalledTimes(2);
     expect(resolveVersion).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("output secret store registerAndResolveAll", () => {
+  beforeEach(() => {
+    resolveVersion.mockClear();
+    createSecret.mockClear();
+  });
+
+  it("registers new secrets and resolves prior secrets in a single transaction without decrypting newly registered values", async () => {
+    const priorEntry = { fingerprintSha256: "prior-fp", material: { value: "prior-secret-val" } };
+    let storedSnapshot: Record<string, unknown> = {
+      paperclipOutputSecretRedactions: [priorEntry],
+    };
+    const topLevelSelect = vi.fn();
+    const txUpdateSet = vi.fn((patch: { contextSnapshot: Record<string, unknown> }) => {
+      storedSnapshot = patch.contextSnapshot;
+      return { where: async () => [] };
+    });
+    const tx = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            for: () => Promise.resolve([{ contextSnapshot: storedSnapshot }]),
+          }),
+        }),
+      }),
+      update: () => ({ set: txUpdateSet }),
+    };
+    const transaction = vi.fn(async (fn: (client: typeof tx) => Promise<void>) => fn(tx));
+    const db = { select: topLevelSelect, transaction };
+
+    const store = createRunOutputSecretStore(db as unknown as Db);
+    const resolved = await store.registerAndResolveAll("company-1", "run-1", ["fresh-secret-a", "fresh-secret-b"]);
+
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(topLevelSelect).not.toHaveBeenCalled();
+    expect(createSecret).toHaveBeenCalledTimes(2);
+    // Only the pre-existing entry needs decryption; newly provided values are already in memory.
+    expect(resolveVersion).toHaveBeenCalledTimes(1);
+    expect(resolved).toEqual(["prior-secret-val", "fresh-secret-a", "fresh-secret-b"]);
+    expect(Array.isArray(storedSnapshot.paperclipOutputSecretRedactions)).toBe(true);
+    expect((storedSnapshot.paperclipOutputSecretRedactions as unknown[]).length).toBe(3);
+  });
+
+  it("falls back to valuesForRun without opening a write transaction when given no new values", async () => {
+    const priorEntry = { fingerprintSha256: "prior-fp", material: { value: "prior-only-secret" } };
+    const transaction = vi.fn();
+    const where = vi.fn(async () => [{ contextSnapshot: { paperclipOutputSecretRedactions: [priorEntry] } }]);
+    const db = {
+      transaction,
+      select: () => ({ from: () => ({ where }) }),
+    };
+
+    const store = createRunOutputSecretStore(db as unknown as Db);
+    const resolved = await store.registerAndResolveAll("company-1", "run-1", []);
+
+    expect(transaction).not.toHaveBeenCalled();
+    expect(where).toHaveBeenCalledTimes(1);
+    expect(resolved).toEqual(["prior-only-secret"]);
   });
 });

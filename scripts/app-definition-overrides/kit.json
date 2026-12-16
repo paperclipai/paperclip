@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "kit",
+  "name": "Kit",
+  "description": "Manage Kit (ConvertKit) subscribers, tags, signup forms, sequences, and broadcasts via Kit's V4 REST API.",
+  "categories": [
+    "communication",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/kit.png"
+  },
+  "urlPatterns": [
+    "https://app.kit.com/*",
+    "https://api.kit.com/*",
+    "https://kit.com/*"
+  ],
+  "docsUrl": "https://developers.kit.com/v4",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Kit V4 API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Kit directly with a vaulted V4 API key (`X-Kit-Api-Key` header).",
+      "defaults": {
+        "serverUrl": "https://api.kit.com/v4"
+      },
+      "guidanceMd": "Open Kit Settings -> Developer (https://app.kit.com/account_settings/developer_settings), create a V4 API key, and paste it here. Paperclip stores the key in its encrypted vault and sends it in the `X-Kit-Api-Key` header.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Kit V4 API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Kit V4 API key",
+          "secret": true,
+          "helperMd": "Create a Kit V4 API key under Settings -> Developer. Paperclip invokes only reviewed read endpoints and subscriber/tag writes; destructive unsubscribe/deletion actions are excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-Kit-Api-Key",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://app.kit.com/account_settings/developer_settings",
+        "docs": "https://developers.kit.com/v4"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "kit-default-v1",
+    "version": 1,
+    "text": "Use Kit (ConvertKit) to inspect subscribers, tags, forms, sequences, and broadcasts, or upsert subscribers and manage tags:\n- Start with read-only tools (`kit_get_account`, `kit_list_subscribers`, `kit_get_subscriber`, `kit_list_tags`, `kit_list_forms`, `kit_list_sequences`, `kit_list_broadcasts`) before mutating subscriber or tag state.\n- If `kit_upsert_subscriber`, `kit_create_tag`, or `kit_tag_subscriber` fails or returns `kit_outcome_unknown`, check `kit_list_subscribers` or `kit_list_tags` before retrying to avoid duplicate tags or unintended updates."
+  }
+}

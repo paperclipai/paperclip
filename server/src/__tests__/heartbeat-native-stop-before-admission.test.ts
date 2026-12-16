@@ -22,7 +22,7 @@ vi.mock("../services/budget-reservations.js", async importOriginal => {
 });
 
 const support = await getRecoveryPostgresSupport({});
-const operatorStopReason = "Cancelled by a board operator";
+const operatorStopReason = "Cancelled by a user";
 
 function nativeBackend(db: ReturnType<typeof createDb>, opened: string[]):
   NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
