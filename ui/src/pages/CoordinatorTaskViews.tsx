@@ -37,6 +37,11 @@ export function CoordinatorTaskViews() {
   const prefetchView = useCallback((next: TaskViewKey) => {
     if (next === "mine") void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
   }, [queryClient, selectedCompanyId, userId]);
+  const selectView = useCallback((next: TaskViewKey) => {
+    startTransition(() => {
+      navigate(`/issues?view=${next}`);
+    });
+  }, [navigate]);
   const key = JSON.stringify(["paperclip:coordinator-task-view:v2", selectedCompanyId, userId]);
   const [preference, setPreference] = useState(() => ({ key, view: loadView(key, userId) }));
   const savedView = preference.key === key ? preference.view : loadView(key, userId);
@@ -54,11 +59,6 @@ export function CoordinatorTaskViews() {
     next.set("view", view);
     return <Navigate to={`/issues?${next.toString()}${location.hash}`} replace />;
   }
-  const selectView = useCallback((next: TaskViewKey) => {
-    startTransition(() => {
-      navigate(`/issues?view=${next}`);
-    });
-  }, [navigate]);
   const views = <TaskViewsMenu coordinator value={view} onChange={selectView} onPrefetchView={prefetchView} />;
   if (definition.surface === "issues") {
     return (
