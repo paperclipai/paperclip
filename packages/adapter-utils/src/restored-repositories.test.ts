@@ -617,6 +617,48 @@ describe("the limit for settings files in one restore", () => {
   });
 });
 
+describe("the time for unusual content in one restore", () => {
+  it("stays short for one folder with 200,000 new files", async () => {
+    await place(incoming, "project/.git");
+    await fs.mkdir(path.join(incoming, "project/.git/hooks"));
+    await fs.writeFile(path.join(incoming, "project/.git/hooks/pre-commit"), "example");
+    const entries = new Map<string, { kind: string }>((await captureDirectorySnapshot(incoming, { exclude: [] })).entries);
+    for (let index = 0; index < 200_000; index += 1) entries.set(`flat/${index}`, { kind: "file" });
+    const result = await planRestoredRepositories({ sourceDir: incoming, targetDir: local, source: entries, local: new Map(), isChanged: () => true, isRemoved: () => false });
+    expect([...result.withheld]).toEqual(["project/.git/hooks/pre-commit"]);
+  }, 15_000);
+
+  it("stays short for a settings file that includes itself many times", async () => {
+    const reported = await restore(async (directory) => {
+      await place(directory, "project/.git");
+      await fs.writeFile(path.join(directory, "project/.git/config"), "[core]\n\tbare = false\n" + "[include]\n\tpath = config\n\tpath = ./config\n".repeat(20));
+    });
+    expect(reported).toEqual(["project/.git/config"]);
+    expect(await git("config", "--file", path.join(local, "project/.git/config"), "--list")).toBe("core.bare=false");
+  }, 15_000);
+
+  it("finds a setting in an include file that is first reached through a long chain", async () => {
+    await restore(async (directory) => {
+      await place(directory, "project/.git");
+      const include = (...names: string[]) => names.map((name) => `[include]\n\tpath = ${name}\n`).join("");
+      await fs.writeFile(path.join(directory, "project/.git/config"), include("1", "last"));
+      for (let index = 1; index < 10; index += 1) await fs.writeFile(path.join(directory, `project/.git/${index}`), include(index === 9 ? "last" : String(index + 1)));
+      await fs.writeFile(path.join(directory, "project/.git/last"), include("end"));
+      await fs.writeFile(path.join(directory, "project/.git/end"), "[example]\n\tunknown = 1\n");
+    });
+    expect(await exists("project/.git/HEAD")).toBe(true);
+    expect(await fs.readFile(path.join(local, "project/.git/end"), "utf8")).not.toContain("unknown");
+  });
+
+  it.each(["commondir", ".git"])("stays short for a very long path in a %s file, and leaves the file out", async (name) => {
+    const reported = await restore(async (directory) => {
+      await place(directory, "project");
+      await fs.writeFile(path.join(directory, "project", name), `${name === ".git" ? "gitdir: " : ""}${"a/".repeat(100_000)}`);
+    });
+    expect(reported).toEqual([`project/${name}`]);
+  }, 15_000);
+});
+
 describe("repository settings written back", () => {
   it.each(["plain", "a;b # c", " leading and trailing ", "back\\slash \"quote\"", "tab\tand\nline", ""])("read the same in Git: %j", async (value) => {
     const file = path.join(root, "settings");

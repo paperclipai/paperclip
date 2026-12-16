@@ -24,6 +24,8 @@ const MAX_LINKS = 40;
 const MAX_INCLUDES = 10;
 const MAX_ATTEMPTS = 3;
 const MAX_TEXT_BYTES = 1024 * 1024;
+const MAX_TARGET_LENGTH = 4096;
+const MAX_TARGET_PARTS = 256;
 const PARALLEL = 8;
 
 type Kind = "file" | "dir" | "symlink" | "other";
@@ -100,6 +102,7 @@ abstract class WorkspaceView {
   }
 
   async locate(directory: string, target: string): Promise<Place> {
+    if (target.length > MAX_TARGET_LENGTH || target.split(/[\\/]+/).length > MAX_TARGET_PARTS) return { inside: null, outside: `${directory} ${target} is too long` };
     let position = directory ? directory.split("/") : [];
     let missing = false;
     const pending = [target];
@@ -235,7 +238,11 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
   const childrenInSource = (directory: string) => {
     if (!sourceChildren) {
       sourceChildren = new Map();
-      for (const [relative] of source) sourceChildren.set(parentOf(relative), [...sourceChildren.get(parentOf(relative)) ?? [], baseName(relative)]);
+      for (const [relative] of source) {
+        const siblings = sourceChildren.get(parentOf(relative));
+        if (siblings) siblings.push(baseName(relative));
+        else sourceChildren.set(parentOf(relative), [baseName(relative)]);
+      }
     }
     return sourceChildren.get(directory) ?? [];
   };
@@ -287,10 +294,22 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
       const place = target === null ? null : await view.locate(directory, target);
       return { place, input: { paths: [relative], same: null, effects: async () => place?.inside != null ? [] : [`pointer ${place?.outside ?? "unreadable"}`] } };
     };
-    const addSettings = async (found: Input[], owner: string, directory: string, name: string, depth = 0): Promise<void> => {
+    const addSettings = async (found: Input[], owner: string, folder: string, file: string): Promise<void> => {
+      const pending = [{ directory: folder, name: file, depth: 0 }];
+      const seen = new Set<string>();
+      for (const item of pending) {
+        const id = JSON.stringify([item.directory, item.name]);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        for (const include of await addSettingsFile(found, owner, item.directory, item.name)) {
+          if (item.depth < MAX_INCLUDES) pending.push({ ...include, depth: item.depth + 1 });
+        }
+      }
+    };
+    const addSettingsFile = async (found: Input[], owner: string, directory: string, name: string): Promise<Array<{ directory: string; name: string }>> => {
       const place = await view.locate(directory, name);
       const entry = place.inside === null ? null : await view.entry(place.inside);
-      if (place.inside !== null && !entry) return;
+      if (place.inside !== null && !entry) return [];
       const text = await readText(entry);
       const settingsAt = place.inside === null ? "" : parentOf(place.inside);
       found.push({
@@ -314,10 +333,10 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
           return effects;
         },
       });
-      if (text === null || depth >= MAX_INCLUDES || !/include/i.test(text)) return;
-      for (const { key, value } of await readSettings(entry, text) ?? []) {
-        if (/^include(if\..*)?\.path$/.test(key) && !value.startsWith("~")) await addSettings(found, owner, settingsAt, value, depth + 1);
-      }
+      if (text === null || !/include/i.test(text)) return [];
+      return (await readSettings(entry, text) ?? [])
+        .filter(({ key, value }) => /^include(if\..*)?\.path$/.test(key) && !value.startsWith("~"))
+        .map(({ value }) => ({ directory: settingsAt, name: value }));
     };
     const addHooks = async (found: Input[], hooks: string) => {
       const folder = await view.locate(parentOf(hooks), baseName(hooks));
