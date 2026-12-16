@@ -992,7 +992,9 @@ type WarmAttachReusableState = {
     installRemoteArtifact?: PaperclipRunnerToolAuthority["binding"]["installRemoteArtifact"];
   };
   remoteCwd?: string;
+  remoteTransport?: "ssh" | "sandbox";
   remoteEnvironmentId?: string | null;
+  remoteProviderKey?: string;
   remoteLeaseId?: string;
   remoteProviderLeaseId?: string;
   createRemoteCheckpoint?: (runCtx: {
@@ -1045,7 +1047,9 @@ export function explainFastPathWarmSessionAttach(input: {
   currentRetainedPluginTaskOwner?: unknown;
   currentPluginCredentialKey?: string;
   currentRemoteCwd?: string;
+  currentRemoteTransport?: "ssh" | "sandbox";
   currentRemoteEnvironmentId?: string | null;
+  currentRemoteProviderKey?: string;
   currentRemoteLeaseId?: string;
   currentRemoteProviderLeaseId?: string;
   requiresRemoteOpencodeArtifactStorage: boolean;
@@ -1064,7 +1068,9 @@ export function explainFastPathWarmSessionAttach(input: {
     pluginTaskOwner?: unknown;
     pluginTaskCredentialKey?: string;
     remoteCwd?: string;
+    remoteTransport?: "ssh" | "sandbox";
     remoteEnvironmentId?: string | null;
+    remoteProviderKey?: string;
     remoteLeaseId?: string;
     remoteProviderLeaseId?: string;
     hasRemoteCheckpoint?: boolean;
@@ -1114,7 +1120,9 @@ export function explainFastPathWarmSessionAttach(input: {
     if (input.requiresRemoteOpencodeArtifactStorage) return "remote_opencode_artifact_storage";
     if (state.hasAntigravityOrGrokOrCursorCloud) return "remote_antigravity_grok_or_cursor_cloud";
     if (!input.currentRemoteCwd || state.remoteCwd !== input.currentRemoteCwd) return "remote_cwd_mismatch";
+    if (state.remoteTransport !== input.currentRemoteTransport) return "remote_transport_mismatch";
     if (state.remoteEnvironmentId !== input.currentRemoteEnvironmentId) return "remote_environment_mismatch";
+    if (state.remoteProviderKey !== input.currentRemoteProviderKey) return "remote_provider_key_mismatch";
     if (!state.hasRemoteCheckpoint) return "remote_checkpoint_missing";
     const priorProviderLeaseId = state.remoteProviderLeaseId?.trim() || undefined;
     const currentProviderLeaseId = input.currentRemoteProviderLeaseId?.trim() || undefined;
@@ -1124,7 +1132,7 @@ export function explainFastPathWarmSessionAttach(input: {
       if (!priorProviderLeaseId || !currentProviderLeaseId || priorProviderLeaseId !== currentProviderLeaseId) {
         return "remote_provider_lease_mismatch";
       }
-      if ((priorLeaseId || currentLeaseId) && (!priorLeaseId || !currentLeaseId)) {
+      if (!priorLeaseId || !currentLeaseId) {
         return "remote_lease_mismatch";
       }
     } else if (priorLeaseId !== currentLeaseId) {
@@ -14117,7 +14125,9 @@ async function executePaperclipNativeSessionAttempt(
         currentRetainedPluginTaskOwner: existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession) : undefined,
         currentPluginCredentialKey,
         currentRemoteCwd: remoteTarget?.remoteCwd,
+        currentRemoteTransport: remoteTarget?.transport,
         currentRemoteEnvironmentId: remoteTarget?.environmentId ?? null,
+        currentRemoteProviderKey: !usesPluginTask && remoteTarget?.transport === "sandbox" ? (remoteTarget.providerKey ?? undefined) : undefined,
         currentRemoteLeaseId: !usesPluginTask && remoteTarget?.transport === "sandbox" ? (remoteTarget.leaseId ?? undefined) : undefined,
         currentRemoteProviderLeaseId: !usesPluginTask && remoteTarget?.transport === "sandbox" ? (remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined) : undefined,
         requiresRemoteOpencodeArtifactStorage,
@@ -14297,6 +14307,9 @@ async function executePaperclipNativeSessionAttempt(
       const cloudArtifactRoot = input.execution.provider.kind === "cursor_cloud"
         ? join(runnerdStateRoot(input.execution), "cursor-cloud", "artifacts")
         : undefined;
+      if (!usesPluginTask && remoteTarget?.transport === "sandbox" && !remoteTarget.runner) {
+        return missFastPath("remote_runner_missing");
+      }
       const activeRemoteCommandRunner =
         !usesPluginTask && remoteTarget?.transport === "sandbox" && remoteTarget.runner
           ? remoteTarget.runner
@@ -21948,7 +21961,9 @@ async function createRunnerdBackendWithinSessionClaim(
     targetKind: target.kind,
     usesPluginTask: false,
     remoteCwd: remoteTarget?.remoteCwd,
+    remoteTransport: remoteTarget?.transport,
     remoteEnvironmentId: remoteTarget?.environmentId ?? null,
+    remoteProviderKey: remoteTarget?.transport === "sandbox" ? (remoteTarget.providerKey ?? undefined) : undefined,
     remoteLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.leaseId ?? undefined) : undefined,
     remoteProviderLeaseId: remoteTarget?.transport === "sandbox" ? (remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? undefined) : undefined,
     createRemoteCheckpoint: remoteTarget && remoteCommandRunner ? createRunCheckpointRemoteRunner : undefined,

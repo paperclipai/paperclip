@@ -382,7 +382,9 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentRemoteCwd: "/workspace",
+      currentRemoteTransport: "sandbox" as const,
       currentRemoteEnvironmentId: "env-sandbox-1",
+      currentRemoteProviderKey: "paperclip-sandbox",
       currentRemoteLeaseId: "lease-sandbox-1",
       currentRemoteProviderLeaseId: "provider-sandbox-1",
       requiresRemoteOpencodeArtifactStorage: false,
@@ -393,7 +395,9 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
         remoteCwd: "/workspace",
+        remoteTransport: "sandbox" as const,
         remoteEnvironmentId: "env-sandbox-1",
+        remoteProviderKey: "paperclip-sandbox",
         remoteLeaseId: "lease-sandbox-1",
         remoteProviderLeaseId: "provider-sandbox-1",
         hasRemoteCheckpoint: true,
@@ -413,11 +417,20 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, requiresRemoteOpencodeArtifactStorage: true })).toBe("remote_opencode_artifact_storage");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, hasAntigravityOrGrokOrCursorCloud: true } })).toBe("remote_antigravity_grok_or_cursor_cloud");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteCwd: "/other-workspace" })).toBe("remote_cwd_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteTransport: "ssh" })).toBe("remote_transport_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteEnvironmentId: "env-sandbox-2" })).toBe("remote_environment_mismatch");
+    expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderKey: "other-sandbox" })).toBe("remote_provider_key_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderLeaseId: "provider-sandbox-2" })).toBe("remote_provider_lease_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteProviderLeaseId: undefined })).toBe("remote_provider_lease_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, warmAttachState: { ...directSandboxInput.warmAttachState, remoteProviderLeaseId: undefined } })).toBe("remote_provider_lease_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...directSandboxInput, currentRemoteLeaseId: undefined })).toBe("remote_lease_mismatch");
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        currentRemoteLeaseId: undefined,
+        warmAttachState: { ...directSandboxInput.warmAttachState, remoteLeaseId: undefined },
+      }),
+    ).toBe("remote_lease_mismatch");
     expect(
       explainFastPathWarmSessionAttach({
         ...directSandboxInput,
