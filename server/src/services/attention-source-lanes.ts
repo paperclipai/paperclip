@@ -804,71 +804,27 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const sharedLivenessFactsPromise = includeAllSources
       ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
           let settled = false;
-          let pendingProbes = 2;
-          const startLiveness = (loadActiveChatEndpoints: boolean) => {
+          let remaining = 2;
+          const start = (loadActiveChatEndpoints: boolean) => {
             if (settled) return;
             settled = true;
             loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints }).then(resolve, reject);
           };
-          const onEmpty = () => {
-            if (settled) return;
-            pendingProbes -= 1;
-            if (pendingProbes === 0) {
-              settled = true;
-              resolve(null);
-            }
-          };
-          const onProbeError = (error: unknown) => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-          };
-          reviewsPromise.then((rows) => {
-            if (rows.length > 0) {
-              const hasExternalWaitCandidate = rows.some(
-                (row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null,
-              );
-              startLiveness(hasExternalWaitCandidate);
-            } else {
-              onEmpty();
-            }
-          }, onProbeError);
-          fastBlockedRootsPromise.then((rows) => {
-            if (rows.length > 0) {
-              // Reviews may still be in flight, so include active chat endpoints in
-              // the single bundled query in case suspect reviews also need them.
-              startLiveness(true);
-            } else {
-              onEmpty();
-            }
-          }, onProbeError);
+          const doneEmpty = () => { if (!settled && --remaining === 0) { settled = true; resolve(null); } };
+          const fail = (err: unknown) => { if (!settled) { settled = true; reject(err); } };
+          reviewsPromise.then((rows) => rows.length > 0 ? start(rows.some((r) => r.lastStatusDecisionId !== null && r.assigneeAgentId !== null)) : doneEmpty(), fail);
+          fastBlockedRootsPromise.then((rows) => rows.length > 0 ? start(true) : doneEmpty(), fail);
         })
       : Promise.resolve(null);
-    // Attach a no-op rejection handler so an early failure in another lane or
-    // an empty suspect-review result never leaves an unhandled rejection;
-    // consumers still await `sharedLivenessFactsPromise` directly when needed.
+    // Avoid unhandled rejections when another lane fails or no consumer needs the bundle.
     void sharedLivenessFactsPromise.catch(() => undefined);
 
     const blockedLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
-      if (!includeAllSources || pre.fastBlockedRoots.length === 0) {
-        return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
-          activeRuns: [],
-          activeWakes: [],
-          pendingInteractions: pre.pendingInteractionFacts,
-          pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
-          livenessEscalationIssues: [],
-          activeRecoveryActions: pre.activeRecoveryActionFacts,
-          agents: pre.preloadedAgents ?? [],
-        });
-      }
-      const shared = await sharedLivenessFactsPromise;
+      const shared = includeAllSources && pre.fastBlockedRoots.length > 0 ? await sharedLivenessFactsPromise : null;
       return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
-        activeRuns: shared?.activeRuns ?? [],
-        activeWakes: shared?.activeWakes ?? [],
-        pendingInteractions: pre.pendingInteractionFacts,
-        pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
-        livenessEscalationIssues: shared?.livenessEscalationIssues ?? [],
-        activeRecoveryActions: pre.activeRecoveryActionFacts,
+        activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
+        pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
+        livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
         agents: pre.preloadedAgents ?? [],
       });
     });
@@ -876,13 +832,9 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     // Start review liveness as soon as the review pre-lane and shared liveness
     // facts complete, in parallel with blocker graph traversal and issue hydration.
     const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
-      if (pre.suspectReviewRows.length === 0) {
-        return new Map<string, { state: string }>();
-      }
+      if (pre.suspectReviewRows.length === 0) return new Map<string, { state: string }>();
       const shared = await sharedLivenessFactsPromise;
-      const hasExternalWaitSuspects = pre.suspectReviewRows.some(
-        (row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null,
-      );
+      const hasExternalWaitSuspects = pre.suspectReviewRows.some((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null);
       return timing.time("lane_review_liveness", (setAttrs) => {
         setAttrs({ "attention.read.review_liveness.input_count": pre.suspectReviewRows.length });
         return issueService(readDb).listReviewAttention(companyId, pre.suspectReviewRows, readDb, {
