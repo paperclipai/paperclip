@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "slug": "descope",
+  "name": "Descope",
+  "description": "Search and manage Descope users, tenants, roles, and RBAC permissions via the Descope Management REST API.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/descope.png"
+  },
+  "urlPatterns": [
+    "https://app.descope.com/*",
+    "https://api.descope.com/*"
+  ],
+  "docsUrl": "https://docs.descope.com/api/management",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.descope.com/api/management",
+    "read": [
+      "descope_search_users",
+      "descope_get_user",
+      "descope_list_tenants",
+      "descope_list_roles",
+      "descope_list_permissions"
+    ],
+    "write": [
+      "descope_create_user",
+      "descope_create_tenant"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "descope-default-v1",
+    "version": 1,
+    "text": "Use Descope to inspect users, tenants, roles, and permissions, and create users or tenants only when explicitly requested by the task. Prefer read tools first to check whether a user or tenant already exists before creating a new one. Send only the minimum user or tenant metadata required for the task and never transmit secrets or credentials. When a call fails with HTTP 403 (insufficient Management Key permissions) or a write times out with an unknown outcome, report the error clearly and inspect state before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Descope",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your Descope project with a Project ID and Management Key.",
+      "defaults": {
+        "serverUrl": "https://api.descope.com/v1/mgmt"
+      },
+      "guidanceMd": "In the Descope Console, copy your Project ID from Project Settings and create a Management Key under Company → Management Keys. Paperclip stores the Management Key in its encrypted vault and authenticates requests against `https://api.descope.com/v1/mgmt`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Descope Management Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "K...",
+          "secret": true,
+          "helperMd": "Create a Management Key in Descope Console → Company → Management Keys."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "projectId",
+          "label": "Descope Project ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "P...",
+          "helperMd": "Copy your Project ID from Descope Console → Project Settings.",
+          "validation": {
+            "pattern": "^[A-Za-z0-9_-]{8,64}$",
+            "maxLength": 64
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://app.descope.com/settings/company/managementkeys",
+        "docs": "https://docs.descope.com/api/management"
+      }
+    }
+  ]
+}

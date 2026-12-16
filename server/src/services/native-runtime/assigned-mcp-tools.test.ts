@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import { withRunExecutionTiming } from "../execution-preparation-timing.js";
 import { ToolGatewayHttpError, toolResultErrorDetails, toolResultErrorMessage, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
   ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES, ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES, assignedSchemaAdmissionCacheSize,
@@ -845,5 +849,51 @@ describe("assigned MCP runner tools", () => {
     await expect(assigned.execute(call)).rejects.toThrow("assigned_mcp_tool_execution_incomplete");
     f.executeTool.mockResolvedValueOnce({ status: "replayed", result: { memory: "synthetic" } });
     await expect(assigned.execute(call)).resolves.toEqual({ memory: "synthetic" });
+  });
+
+  it("emits granular assigned_mcp sub-spans on cold build and skips admit_schemas on warm reuse", async () => {
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
+    try {
+      expect(context.setGlobalContextManager(manager)).toBe(true);
+      expect(trace.setGlobalTracerProvider(provider)).toBe(true);
+      const companyId = `company-spans-${randomUUID()}`;
+      const f = fixture([
+        { ...descriptor("span:alpha"), parametersSchema: { type: "object", description: randomUUID(), properties: { q: { type: "string" } } } },
+        { ...descriptor("span:beta"), parametersSchema: { type: "object", description: randomUUID(), properties: { id: { type: "integer" } } } },
+      ]);
+      const cold = await withRunExecutionTiming(`run-cold-${randomUUID()}`, () =>
+        createAssignedMcpTools({ ...f, companyId }),
+      );
+      const coldSpanNames = exporter.getFinishedSpans().map((span) => span.name);
+      expect(coldSpanNames).toEqual(expect.arrayContaining([
+        "assigned_mcp.list_tools",
+        "assigned_mcp.prepare_listing",
+        "assigned_mcp.resolve_catalog",
+        "assigned_mcp.admit_schemas",
+      ]));
+      cold.close();
+
+      exporter.reset();
+      const warm = await withRunExecutionTiming(`run-warm-${randomUUID()}`, () =>
+        createAssignedMcpTools({ ...f, companyId }),
+      );
+      const warmSpanNames = exporter.getFinishedSpans().map((span) => span.name);
+      expect(warmSpanNames).toEqual(expect.arrayContaining([
+        "assigned_mcp.list_tools",
+        "assigned_mcp.prepare_listing",
+        "assigned_mcp.resolve_catalog",
+      ]));
+      expect(warmSpanNames).not.toContain("assigned_mcp.admit_schemas");
+      warm.close();
+    } finally {
+      vi.unstubAllEnvs();
+      trace.disable();
+      context.disable();
+      manager.disable();
+      await provider.shutdown();
+    }
   });
 });

@@ -60,6 +60,7 @@ import {
   issues,
   toolActionRequests,
   toolOauthStates,
+  workspaceOperations,
 } from "@paperclipai/db";
 import {
   trackInteractionResolved,
@@ -180,6 +181,7 @@ import {
   ensureAssignmentIssueAccessGrant,
   readAcceptedPlanConfirmationTarget,
   runWorkspaceIsFinalized,
+  TERMINAL_HEARTBEAT_RUN_STATUSES,
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
@@ -2611,7 +2613,9 @@ export function issueThreadInteractionService(
   // source-run predicate as accept so another run cannot hold a ready card back.
   async function withAcceptanceReadiness(
     interactions: IssueThreadInteraction[],
-    issueWorkspace?: { companyId: string; executionWorkspaceId: string | null },
+    issueWorkspaceOrMap?:
+      | { companyId: string; executionWorkspaceId: string | null }
+      | ReadonlyMap<string, { companyId: string; executionWorkspaceId: string | null }>,
   ): Promise<IssueThreadInteraction[]> {
     interactions = await projectGitHubInteractionErrors(db, interactions);
     const guarded = interactions.filter((interaction) =>
@@ -2624,35 +2628,140 @@ export function issueThreadInteractionService(
           && !interaction.payload.toolAction && !interaction.payload.projectGitAuthorization)),
     );
     if (guarded.length === 0) return interactions;
-    const workspace = issueWorkspace ?? await db
-      .select({
-        companyId: issues.companyId,
-        executionWorkspaceId: issues.executionWorkspaceId,
-      })
-      .from(issues)
-      .where(and(
-        eq(issues.id, guarded[0].issueId),
-        eq(issues.companyId, guarded[0].companyId),
-      ))
-      .then((rows) => rows[0]);
-    if (!workspace?.executionWorkspaceId) return interactions;
 
-    // Only pending confirmations need checks, once per source run even if that
-    // run produced several cards. Historical interactions need no workspace queries.
-    const { companyId, executionWorkspaceId } = workspace;
-    const sourceRunIds = [...new Set(guarded.map((interaction) => interaction.sourceRunId!))];
-    const pendingRunIds = new Set<string>();
-    await Promise.all(sourceRunIds.map(async (runId) => {
-      if (!await runWorkspaceIsFinalized(db, companyId, executionWorkspaceId, runId)) {
-        pendingRunIds.add(runId);
+    const workspaceByIssueId = new Map<string, { companyId: string; executionWorkspaceId: string | null }>();
+    if (issueWorkspaceOrMap && "companyId" in issueWorkspaceOrMap) {
+      for (const interaction of guarded) {
+        workspaceByIssueId.set(interaction.issueId, issueWorkspaceOrMap);
       }
-    }));
+    } else if (issueWorkspaceOrMap) {
+      for (const [id, ws] of issueWorkspaceOrMap.entries()) {
+        workspaceByIssueId.set(id, ws);
+      }
+    }
+
+    const missingIssueIds = [...new Set(
+      guarded
+        .map((interaction) => interaction.issueId)
+        .filter((issueId) => !workspaceByIssueId.has(issueId)),
+    )];
+    if (missingIssueIds.length > 0) {
+      const missingCompanies = [...new Set(guarded.map((interaction) => interaction.companyId))];
+      const fetchedWorkspaces = await db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          executionWorkspaceId: issues.executionWorkspaceId,
+        })
+        .from(issues)
+        .where(and(
+          inArray(issues.id, missingIssueIds),
+          inArray(issues.companyId, missingCompanies),
+        ));
+      for (const row of fetchedWorkspaces) {
+        workspaceByIssueId.set(row.id, {
+          companyId: row.companyId,
+          executionWorkspaceId: row.executionWorkspaceId,
+        });
+      }
+    }
+
+    // Batch workspace finalization checks across all guarded interactions in the
+    // page so N workspace-backed confirmation cards execute 1 workspace_operations
+    // query (+ at most 1 heartbeat_runs query when a finalize is still marked running)
+    // instead of N per-issue queries.
+    const pairsByCompany = new Map<string, Map<string, { executionWorkspaceId: string; runId: string }>>();
+    for (const interaction of guarded) {
+      const workspace = workspaceByIssueId.get(interaction.issueId);
+      if (!workspace?.executionWorkspaceId || workspace.companyId !== interaction.companyId) continue;
+      const runId = interaction.sourceRunId!;
+      let companyPairs = pairsByCompany.get(workspace.companyId);
+      if (!companyPairs) {
+        companyPairs = new Map();
+        pairsByCompany.set(workspace.companyId, companyPairs);
+      }
+      companyPairs.set(`${workspace.executionWorkspaceId}:${runId}`, {
+        executionWorkspaceId: workspace.executionWorkspaceId,
+        runId,
+      });
+    }
+    if (pairsByCompany.size === 0) return interactions;
+
+    const pendingTriples = new Set<string>();
+    for (const [companyId, companyPairs] of pairsByCompany.entries()) {
+      const pairs = [...companyPairs.values()];
+      const uniqueRunIds = [...new Set(pairs.map((pair) => pair.runId))];
+      const uniqueWorkspaceIds = [...new Set(pairs.map((pair) => pair.executionWorkspaceId))];
+      const opRows = await db
+        .select({
+          executionWorkspaceId: workspaceOperations.executionWorkspaceId,
+          heartbeatRunId: workspaceOperations.heartbeatRunId,
+          phase: workspaceOperations.phase,
+          status: workspaceOperations.status,
+        })
+        .from(workspaceOperations)
+        .where(and(
+          eq(workspaceOperations.companyId, companyId),
+          inArray(workspaceOperations.heartbeatRunId, uniqueRunIds),
+          inArray(workspaceOperations.executionWorkspaceId, uniqueWorkspaceIds),
+        ))
+        .orderBy(
+          asc(workspaceOperations.startedAt),
+          asc(workspaceOperations.createdAt),
+          asc(workspaceOperations.id),
+        );
+
+      const opsByPair = new Map<string, Array<{ phase: string; status: string }>>();
+      for (const row of opRows) {
+        if (!row.executionWorkspaceId || !row.heartbeatRunId) continue;
+        const key = `${row.executionWorkspaceId}:${row.heartbeatRunId}`;
+        const list = opsByPair.get(key);
+        if (list) list.push(row);
+        else opsByPair.set(key, [row]);
+      }
+
+      const runningFinalizePairs: Array<{ executionWorkspaceId: string; runId: string }> = [];
+      for (const pair of pairs) {
+        const pairOps = opsByPair.get(`${pair.executionWorkspaceId}:${pair.runId}`);
+        if (!pairOps || pairOps.length === 0) continue;
+        let latestFinalize: { status: string } | null = null;
+        for (const op of pairOps) {
+          if (op.phase === "workspace_finalize") latestFinalize = op;
+        }
+        if (!latestFinalize) {
+          pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
+        } else if (latestFinalize.status === "running") {
+          runningFinalizePairs.push(pair);
+        }
+      }
+
+      if (runningFinalizePairs.length > 0) {
+        const runningRunIds = [...new Set(runningFinalizePairs.map((pair) => pair.runId))];
+        const runRows = await db
+          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+          .from(heartbeatRuns)
+          .where(inArray(heartbeatRuns.id, runningRunIds));
+        const runStatusById = new Map(runRows.map((row) => [row.id, row.status]));
+        for (const pair of runningFinalizePairs) {
+          const runStatus = runStatusById.get(pair.runId);
+          const isTerminalOrMissing = !runStatus || TERMINAL_HEARTBEAT_RUN_STATUSES.has(runStatus);
+          if (!isTerminalOrMissing) {
+            pendingTriples.add(`${companyId}:${pair.executionWorkspaceId}:${pair.runId}`);
+          }
+        }
+      }
+    }
+
+    if (pendingTriples.size === 0) return interactions;
     const guardedIds = new Set(guarded.map((interaction) => interaction.id));
-    return interactions.map((interaction) =>
-      guardedIds.has(interaction.id) && pendingRunIds.has(interaction.sourceRunId!)
+    return interactions.map((interaction) => {
+      if (!guardedIds.has(interaction.id)) return interaction;
+      const workspace = workspaceByIssueId.get(interaction.issueId);
+      if (!workspace?.executionWorkspaceId) return interaction;
+      return pendingTriples.has(`${workspace.companyId}:${workspace.executionWorkspaceId}:${interaction.sourceRunId!}`)
         ? { ...interaction, acceptanceBlocker: "workspace_sync_pending" }
-        : interaction,
-    );
+        : interaction;
+    });
   }
 
   async function getForIssue(
@@ -4900,7 +5009,9 @@ export function issueThreadInteractionService(
         db
           .select()
           .from(issueThreadInteractions)
-          .where(eq(issueThreadInteractions.issueId, issueId))
+          .where(known?.companyId
+            ? and(eq(issueThreadInteractions.companyId, known.companyId), eq(issueThreadInteractions.issueId, issueId))
+            : eq(issueThreadInteractions.issueId, issueId))
           .orderBy(
             asc(issueThreadInteractions.createdAt),
             asc(issueThreadInteractions.id),
@@ -4920,6 +5031,38 @@ export function issueThreadInteractionService(
         .filter((row) => !isHeldRoutineSuggestion(row, issue?.status))
         .map((row) => hydrateInteractionForIssue(row, issue));
       return withAcceptanceReadiness(interactions, issue);
+    },
+
+    listForIssues: async (
+      companyId: string,
+      issuesList: ReadonlyArray<{ id: string; status: string; companyId: string; executionWorkspaceId: string | null }>,
+    ) => {
+      const issueById = new Map(issuesList.map((issue) => [issue.id, issue]));
+      const uniqueIds = [...issueById.keys()];
+      const byIssue = new Map<string, IssueThreadInteraction[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          inArray(issueThreadInteractions.issueId, uniqueIds),
+        ))
+        .orderBy(
+          asc(issueThreadInteractions.createdAt),
+          asc(issueThreadInteractions.id),
+        );
+      const hydratedItems: IssueThreadInteraction[] = [];
+      for (const row of rows) {
+        const issue = issueById.get(row.issueId);
+        if (isHeldRoutineSuggestion(row, issue?.status)) continue;
+        hydratedItems.push(hydrateInteractionForIssue(row, issue));
+      }
+      const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
+      for (const item of readyItems) {
+        byIssue.get(item.issueId)?.push(item);
+      }
+      return byIssue;
     },
 
     getById: async (interactionId: string) => {
@@ -4954,27 +5097,20 @@ export function issueThreadInteractionService(
         .from(issues)
         .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
-      const hydratedByIssue = new Map<string, IssueThreadInteraction[]>();
+      const hydratedItems: IssueThreadInteraction[] = [];
       for (const row of rows) {
         const issue = issueById.get(row.issueId);
         if (isHeldRoutineSuggestion(row, issue?.status)) continue;
         try {
-          const item = hydrateInteractionForIssue(row, issue);
-          const group = hydratedByIssue.get(row.issueId);
-          if (group) group.push(item);
-          else hydratedByIssue.set(row.issueId, [item]);
+          hydratedItems.push(hydrateInteractionForIssue(row, issue));
         } catch (error) {
           if (!(error instanceof z.ZodError)) throw error;
           // Skip unparseable legacy rows rather than failing the whole batch;
           // callers fall back to per-issue reads when an inline interaction is absent.
         }
       }
-      const readyGroups = await Promise.all(
-        [...hydratedByIssue.entries()].map(([issueId, group]) =>
-          withAcceptanceReadiness(group, issueById.get(issueId)),
-        ),
-      );
-      return new Map(readyGroups.flat().map((item) => [item.id, item]));
+      const readyItems = await withAcceptanceReadiness(hydratedItems, issueById);
+      return new Map(readyItems.map((item) => [item.id, item]));
     },
 
     recordSecretProposalExecutionResult: async (

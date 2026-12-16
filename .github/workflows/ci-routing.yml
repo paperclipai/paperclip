@@ -118,6 +118,7 @@ jobs:
               || fail_closed 'could not inspect live master branch'
             live_master_sha="$(jq -r '.object.sha // empty' <<< "$master_ref_json")"
             is_commit_sha "$live_master_sha" || fail_closed 'live master branch has no valid commit SHA'
+            printf '%s\n' "$live_master_sha" > "$RUNNER_TEMP/trusted-master-sha"
 
             candidate_comparison="$(gh api \
               -H 'Accept: application/vnd.github+json' \
@@ -183,6 +184,7 @@ jobs:
           trusted_sha="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" \
             || fail_closed 'could not resolve trusted CODEOWNERS revision'
           is_commit_sha "$trusted_sha" || fail_closed 'invalid trusted CODEOWNERS revision'
+          printf '%s\n' "$trusted_sha" > "$RUNNER_TEMP/trusted-master-sha"
           owner_helper="$RUNNER_TEMP/aws-ci-owners.mjs"
           if ! gh api "/repos/paperclipai/paperclip/contents/scripts/ci-profile/authorize.mjs?ref=$trusted_sha" \
               --jq '.content' > "$owner_helper.base64" ||
@@ -233,17 +235,19 @@ jobs:
           live_base_ref_sha="$(jq -r '.object.sha // empty' <<< "$base_ref_json")"
           is_commit_sha "$live_base_ref_sha" || fail_closed 'current base branch has no valid commit SHA'
 
-          base_comparison="$(gh api \
-            -H 'Accept: application/vnd.github+json' \
-            -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$live_base_ref_sha" 2>/dev/null)" \
-            || fail_closed 'could not compare the triggering and current base branches'
-          jq -e \
-            --arg event_base_sha "$EVENT_BASE_SHA" '
-              .merge_base_commit.sha == $event_base_sha and
-              (.status == "ahead" or .status == "identical")
-            ' <<< "$base_comparison" >/dev/null 2>&1 \
-            || fail_closed 'current base branch does not descend from the triggering base snapshot'
+          if [[ "$EVENT_BASE_SHA" != "$live_base_ref_sha" ]]; then
+            base_comparison="$(gh api \
+              -H 'Accept: application/vnd.github+json' \
+              -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$live_base_ref_sha" 2>/dev/null)" \
+              || fail_closed 'could not compare the triggering and current base branches'
+            jq -e \
+              --arg event_base_sha "$EVENT_BASE_SHA" '
+                .merge_base_commit.sha == $event_base_sha and
+                (.status == "ahead" or .status == "identical")
+              ' <<< "$base_comparison" >/dev/null 2>&1 \
+              || fail_closed 'current base branch does not descend from the triggering base snapshot'
+          fi
 
           event_merge_json="$(gh api \
             -H 'Accept: application/vnd.github+json' \
@@ -349,13 +353,22 @@ jobs:
           fi
           # Fetch only from canonical master, never the PR ref. Pin both the
           # authorization program and CODEOWNERS to the same trusted revision.
-          if ! TRUSTED_PROFILE_SHA="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" ||
-             [[ ! "$TRUSTED_PROFILE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
-             ! gh api -H 'Accept: application/vnd.github.raw+json' \
-               "/repos/paperclipai/paperclip/contents/scripts/ci-profile/authorize.mjs?ref=$TRUSTED_PROFILE_SHA" \
-               > "$RUNNER_TEMP/ci-profile-authorize.mjs"; then
-            echo 'profile_ci=false' >> "$GITHUB_OUTPUT"
-            exit 0
+          cached_sha=""
+          if [[ -f "$RUNNER_TEMP/trusted-master-sha" ]]; then
+            cached_sha="$(tr -d '[:space:]' < "$RUNNER_TEMP/trusted-master-sha")"
+          fi
+          if [[ "$cached_sha" =~ ^[0-9a-f]{40}$ && -s "$RUNNER_TEMP/aws-ci-owners.mjs" ]]; then
+            TRUSTED_PROFILE_SHA="$cached_sha"
+            cp "$RUNNER_TEMP/aws-ci-owners.mjs" "$RUNNER_TEMP/ci-profile-authorize.mjs"
+          else
+            if ! TRUSTED_PROFILE_SHA="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" ||
+               [[ ! "$TRUSTED_PROFILE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+               ! gh api -H 'Accept: application/vnd.github.raw+json' \
+                 "/repos/paperclipai/paperclip/contents/scripts/ci-profile/authorize.mjs?ref=$TRUSTED_PROFILE_SHA" \
+                 > "$RUNNER_TEMP/ci-profile-authorize.mjs"; then
+              echo 'profile_ci=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           export TRUSTED_PROFILE_SHA
           node "$RUNNER_TEMP/ci-profile-authorize.mjs"
@@ -473,31 +486,68 @@ jobs:
           if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
             [[ "${EVENT_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ && "$EVENT_HEAD_SHA" == "$EVENT_MERGE_SHA" ]] || fallback
           fi
-          trusted="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" || fallback
+          trusted=""
+          if [[ -f "$RUNNER_TEMP/trusted-master-sha" ]]; then
+            trusted="$(tr -d '[:space:]' < "$RUNNER_TEMP/trusted-master-sha")"
+          fi
+          if [[ ! "$trusted" =~ ^[0-9a-f]{40}$ ]]; then
+            trusted="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" || fallback
+          fi
           [[ "$trusted" =~ ^[0-9a-f]{40}$ ]] || fallback
           directory="$(mktemp -d)"
           trap 'rm -rf "$directory"' EXIT
-          for file in .github/scripts/ci-plan.mjs .github/scripts/ci-inputs.mjs .github/scripts/ci-diff.mjs .github/ci-task-matrix.json turbo.json; do
-            gh api -H 'Accept: application/vnd.github.raw+json' \
-              "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
-              > "$directory/${file##*/}" || fallback
-          done
+          fetch_trusted_blobs() {
+            local target_dir="$1"
+            shift
+            local -a gql_args=()
+            local -a pairs=()
+            local query_vars="" query_fields="" idx=0 pair dest rel
+            for pair in "$@"; do
+              dest="${pair%%=*}"
+              rel="${pair#*=}"
+              gql_args+=(-F "f${idx}=${trusted}:${rel}")
+              pairs+=("f${idx}=${dest}")
+              query_vars+="${query_vars:+,}\$f${idx}:String!"
+              query_fields+=" f${idx}:object(expression:\$f${idx}){... on Blob{text}}"
+              idx=$((idx + 1))
+            done
+            gh api graphql "${gql_args[@]}" \
+              -f "query=query(${query_vars}){repository(owner:\"paperclipai\",name:\"paperclip\"){${query_fields}}}" \
+              > "$directory/.gql-bundle.json" || return 1
+            node --input-type=module - "$target_dir" "$directory/.gql-bundle.json" "${pairs[@]}" <<'NODE' || return 1
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import path from 'node:path';
+          const dir = process.argv[2];
+          const repo = JSON.parse(readFileSync(process.argv[3], 'utf8'))?.data?.repository;
+          for (const entry of process.argv.slice(4)) {
+            const sep = entry.indexOf('=');
+            const key = entry.slice(0, sep);
+            const dest = entry.slice(sep + 1);
+            const text = repo?.[key]?.text;
+            if (typeof text !== 'string') process.exit(1);
+            writeFileSync(path.join(dir, dest), text);
+          }
+          NODE
+            rm -f "$directory/.gql-bundle.json"
+          }
+          fetch_trusted_blobs "$directory" \
+            "ci-plan.mjs=.github/scripts/ci-plan.mjs" \
+            "ci-inputs.mjs=.github/scripts/ci-inputs.mjs" \
+            "ci-diff.mjs=.github/scripts/ci-diff.mjs" \
+            "ci-task-matrix.json=.github/ci-task-matrix.json" \
+            "turbo.json=turbo.json" || fallback
           # Read the exact tested merge and base trees. A bare tree diff has no API file cap,
           # and fetching both endpoints directly supports multi-PR squash merge groups.
           git init --bare "$directory/repository.git" >/dev/null || fallback
           if [[ "${EVENT_NAME:-}" == 'merge_group' ]]; then
             mkdir -p "$directory/trusted/scripts/ci" "$directory/trusted/.github/scripts" || fallback
-            for file in \
-              scripts/ci/merge-queue-health.mjs \
-              scripts/cloud-source-verification.mjs \
-              scripts/github-actions-reader.mjs \
-              scripts/cloud-release-admission.mjs \
-              scripts/cloud-readiness-runner-loss.mjs \
-              .github/scripts/runner-loss-rerun.mjs; do
-              gh api -H 'Accept: application/vnd.github.raw+json' \
-                "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
-                > "$directory/trusted/$file" || fallback
-            done
+            fetch_trusted_blobs "$directory/trusted" \
+              "scripts/ci/merge-queue-health.mjs=scripts/ci/merge-queue-health.mjs" \
+              "scripts/cloud-source-verification.mjs=scripts/cloud-source-verification.mjs" \
+              "scripts/github-actions-reader.mjs=scripts/github-actions-reader.mjs" \
+              "scripts/cloud-release-admission.mjs=scripts/cloud-release-admission.mjs" \
+              "scripts/cloud-readiness-runner-loss.mjs=scripts/cloud-readiness-runner-loss.mjs" \
+              ".github/scripts/runner-loss-rerun.mjs=.github/scripts/runner-loss-rerun.mjs" || fallback
             verified_base="$(GITHUB_TOKEN="$GH_TOKEN" node "$directory/trusted/scripts/ci/merge-queue-health.mjs" --print-verified-base)" || fallback
             [[ "$verified_base" =~ ^[0-9a-f]{40}$ ]] || fallback
             export EVENT_BASE_SHA="$verified_base"

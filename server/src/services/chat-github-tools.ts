@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { githubReviewAssessmentSchema } from "@paperclipai/shared";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   chatDeliveries,
   chatMessageLinks,
@@ -239,8 +239,10 @@ export async function githubBotToolsForSession(
     ToolGatewaySession,
     "companyId" | "agentId" | "issueId" | "runId"
   >,
+  candidateConnectionIds?: ReadonlySet<string>,
 ): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.issueId || !session.runId) return [];
+  if (candidateConnectionIds?.size === 0) return [];
   const rows = await db
     // A PR task can also own inline finding threads. They share one endpoint
     // and catalog, so discovery must not emit a tool once per conversation.
@@ -273,6 +275,7 @@ export async function githubBotToolsForSession(
         eq(chatConversations.issueId, session.issueId),
         eq(chatEndpoints.assignedAgentId, session.agentId),
         eq(chatEndpoints.provider, "github"),
+        ...(candidateConnectionIds ? [inArray(chatEndpoints.connectionId, [...candidateConnectionIds])] : []),
         eq(toolConnections.enabled, true),
         eq(toolConnections.status, "active"),
         eq(toolCatalogEntries.status, "active"),

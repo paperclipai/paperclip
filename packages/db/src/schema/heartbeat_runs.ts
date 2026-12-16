@@ -367,5 +367,27 @@ export const heartbeatRuns = pgTable(
       .on(table.agentId, table.status, table.createdAt.desc(), table.startedAt.desc())
       .where(sql`${table.status} IN ('queued', 'running')`)
       .concurrently(),
+    companyBoundIssueUpdatedIdx: index("heartbeat_runs_company_bound_issue_updated_idx")
+      .on(
+        table.companyId,
+        sql`(coalesce(${table.nativeIssueId}::text, ${table.issueId}::text, case when jsonb_typeof(${table.contextSnapshot}->'issueId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'issueId'), '') end, case when jsonb_typeof(${table.contextSnapshot}->'taskId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'taskId'), '') end))`,
+        table.updatedAt.desc(),
+      )
+      .where(
+        sql`coalesce(${table.nativeIssueId}::text, ${table.issueId}::text, case when jsonb_typeof(${table.contextSnapshot}->'issueId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'issueId'), '') end, case when jsonb_typeof(${table.contextSnapshot}->'taskId') = 'string' then nullif(btrim(${table.contextSnapshot}->>'taskId'), '') end) is not null`,
+      )
+      .concurrently(),
+    companyCostPendingIdx: index("heartbeat_runs_company_cost_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`${table.costAccountingPending} = true`)
+      .concurrently(),
+    companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
+      .on(table.companyId, table.retryOfRunId)
+      .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
+      .concurrently(),
+    companyLiveRecoveryActionIdx: index("heartbeat_runs_company_live_recovery_action_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'recoveryActionId')`)
+      .where(sql`${table.status} IN ('queued', 'running') AND (${table.contextSnapshot} ->> 'recoveryActionId') IS NOT NULL`)
+      .concurrently(),
   }),
 );

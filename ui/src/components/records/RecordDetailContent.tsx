@@ -56,6 +56,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
@@ -398,7 +399,7 @@ export function RecordDetailContent({
   ) : null;
 
   return (
-    <div className="space-y-5">
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -422,7 +423,7 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <div className="space-y-2">
+      <div className="record-page-column space-y-2">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             {!canUpdate ? (
@@ -506,7 +507,7 @@ export function RecordDetailContent({
       </div>
 
       {error ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        <div className="record-page-column flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <span>{error}</span>
           {conflictError && onReloadConflict ? (
             <Button type="button" variant="outline" size="xs" onClick={onReloadConflict}>
@@ -516,7 +517,7 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <section aria-label="Record properties" className="space-y-0.5">
+      <section aria-label="Record properties" className="record-page-column space-y-0.5">
         {scalarColumns.map((col) => (
           <div
             key={col.id}
@@ -560,28 +561,37 @@ export function RecordDetailContent({
         />
       </section>
 
+      <RecordRequirementsSection
+        companyId={companyId}
+        recordId={record.id}
+        recordGeneration={record.generation}
+        documentRevision={record.document?.latestRevisionNumber ?? null}
+        readOnly={!canUpdate}
+      />
+
       {relationColumns.length > 0 ? (
-        <section
-          aria-label="Related records"
-          className="space-y-5 border-t border-border/60 pt-4"
-        >
-          {relationColumns.map((col) => (
-            <RecordRelationTableSection
-              key={col.id}
-              companyId={companyId}
-              record={record}
-              column={col}
-              items={getRecordRelationItems(record, col)}
-              userLabels={userLabels}
-              agentLabels={agentLabels}
-              disabled={pending || !canUpdate}
-              onLink={onLinkRelation}
-            />
-          ))}
+        <section aria-label="Related records">
+          <div aria-hidden="true" className="record-page-column border-t border-border/60" />
+          <div className="space-y-5 pt-4">
+            {relationColumns.map((col) => (
+              <RecordRelationTableSection
+                key={col.id}
+                companyId={companyId}
+                record={record}
+                column={col}
+                items={getRecordRelationItems(record, col)}
+                userLabels={userLabels}
+                agentLabels={agentLabels}
+                disabled={pending || !canUpdate}
+                fullBleed={mode === "page"}
+                onLink={onLinkRelation}
+              />
+            ))}
+          </div>
         </section>
       ) : null}
 
-      <div className="border-t border-border/60 pt-4">
+      <div className="record-page-column border-t border-border/60 pt-4">
         <RecordDocumentSection
           recordId={record.id}
           body={record.body}

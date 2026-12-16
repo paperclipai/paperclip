@@ -1,3 +1,4 @@
+import { type SupportSessionActor } from "../../cloud-support-session.js";
 import { notifyGitHubWebhookRecovery } from "./webhook-recovery-notifications.js";
 import {
   emitChatChannelConnectedAfterCommit,
@@ -58,7 +59,7 @@ type GitHubInstallationLifecycleOptions = {
   nativeBotIdentityMatches: (provider: ChatProvider, current: VerifiedProviderIdentity, incoming: VerifiedProviderIdentity) => boolean;
   assertNativeBotIdentityAvailable: (endpoint: EndpointRow, identity: VerifiedProviderIdentity) => Promise<void>;
   prepareProviderInventory: (endpoint: EndpointRow, credentials: Record<string, string>) => Promise<PreparedProviderInventory>;
-  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId?: string | null) => Promise<ToolCredentialSecretRef[]>;
+  persistCredentials: (endpoint: EndpointRow, credentials: Record<string, string>, lease: CredentialMutationLeaseGuard, actorUserId: string | null | undefined, requester: SupportSessionActor | null) => Promise<ToolCredentialSecretRef[]>;
   reconcileProviderResourceRows: ReturnType<typeof createChatResourceReconciliation>["reconcileProviderResourceRows"];
   redactError: (error: unknown) => string;
   normalizedLifecycleWithRuntimeFence: (delivery: typeof chatDeliveries.$inferSelect, fence: LifecycleRuntimeFence) => Record<string, unknown>;
@@ -288,6 +289,8 @@ export function createGitHubInstallationLifecycle(db: Db, options: GitHubInstall
           currentEndpoint,
           prepared.credentials,
           credentialLease,
+          null,
+          null,
         );
         refreshRuntimeAfterLifecycle = true;
       }

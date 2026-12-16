@@ -8,6 +8,7 @@ const repositoryId = 1170821064;
 const workflows = new Set(["docker.yml", "release.yml", "cloud-readiness.yml", "cloud-migrator-artifacts.yml"]);
 export const sourceAdmissionJob = "Cloud candidate admission v1";
 export const migratorAdmissionJob = "Cloud image candidate admission v1";
+export const dockerMasterAdmitJob = "Admit master image build";
 
 function assertSha(sha) {
   if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error("Admission requires a full source SHA.");
@@ -21,11 +22,29 @@ function trusted(run, sha, workflow) {
     Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0;
 }
 
+const workflowCache = new WeakMap();
+
+async function resolveWorkflow(file, api) {
+  let byFile = workflowCache.get(api);
+  let workflow = byFile?.get(file);
+  if (!workflow) {
+    workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
+    if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) {
+      throw new Error("Release workflow identity mismatch.");
+    }
+    if (!byFile) {
+      byFile = new Map();
+      workflowCache.set(api, byFile);
+    }
+    byFile.set(file, workflow);
+  }
+  return workflow;
+}
+
 async function producer(file, sha, api, { status, listingAttempts = 1, sleep = delay } = {}) {
   assertSha(sha);
   if (!workflows.has(file)) throw new Error("Unknown release workflow.");
-  const workflow = await api(`/repos/${repository}/actions/workflows/${file}`);
-  if (workflow.path !== `.github/workflows/${file}` || !Number.isSafeInteger(workflow.id) || workflow.id < 1) throw new Error("Release workflow identity mismatch.");
+  const workflow = await resolveWorkflow(file, api);
   for (let attempt = 1; ; attempt++) {
     const list = await api(`/repos/${repository}/actions/workflows/${workflow.id}/runs?branch=master&event=push&head_sha=${sha}&per_page=100${status ? `&status=${status}` : ""}`);
     if (!Array.isArray(list.workflow_runs) || !Number.isSafeInteger(list.total_count) || list.total_count < 0 ||
@@ -51,7 +70,27 @@ export async function releaseAdmitted(sha, { api, event = "push", attempt = 1, i
     const { workflow, run } = await producer(file, sha, api, { status: "in_progress", listingAttempts: 3, sleep });
     if (!run) continue;
     const current = await api(`/repos/${repository}/actions/runs/${run.id}`);
-    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") return true;
+    if (current.id === run.id && trusted(current, sha, workflow) && current.run_attempt === run.run_attempt && current.status === "in_progress") {
+      if (file === "docker.yml") {
+        const jobs = await producerJobs(current, api);
+        const currentJobs = jobs.filter(job =>
+          job.run_id === current.id &&
+          job.run_attempt === current.run_attempt &&
+          job.head_sha === sha,
+        );
+        const admitJobs = currentJobs.filter(job => job.name === dockerMasterAdmitJob);
+        if (admitJobs.length > 0) {
+          if (!admitJobs.every(job => job.status === "completed" && job.conclusion === "success")) {
+            continue;
+          }
+        } else if (!currentJobs.some(job => ["in_progress", "completed"].includes(job.status) && job.conclusion !== "skipped")) {
+          // Require positive evidence of legacy build work when no admit job is
+          // present; an empty or queued-only job list fails closed.
+          continue;
+        }
+      }
+      return true;
+    }
   }
   return false;
 }

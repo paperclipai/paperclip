@@ -52,6 +52,7 @@ import {
   recordsService,
   resolveRecordServiceActor,
 } from "../services/index.js";
+import { RecordRequirementBlockedError } from "../services/coordination/index.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import {
   assertAuthenticated,
@@ -77,6 +78,15 @@ function respondDomainError(res: Response, err: unknown): boolean {
       error: "record_generation_conflict",
       code: "record_generation_conflict",
       record: err.record,
+    });
+    return true;
+  }
+  if (err instanceof RecordRequirementBlockedError) {
+    res.status(409).json({
+      error: err.message,
+      code: "record_requirement_blocked",
+      blockers: err.blockers,
+      details: { code: "record_requirement_blocked", blockers: err.blockers },
     });
     return true;
   }

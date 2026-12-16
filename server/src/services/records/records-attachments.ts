@@ -35,6 +35,10 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import {
+  flushCoordinationUnblocksAfterRecordTx,
+  onRecordPatchedInTx,
+} from "../coordination/index.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 
@@ -502,7 +506,8 @@ export async function attachUploadedAssetToRecord(params: {
   const { db, companyId, recordId, assetRow, columnRef, expectedGeneration, actor } =
     params;
 
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
@@ -585,6 +590,16 @@ export async function attachUploadedAssetToRecord(params: {
         });
         throw new RecordGenerationConflictError(currentDetail);
       }
+
+      const inlineCoord = await onRecordPatchedInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        beforeRow: recordRow,
+        afterRow: updatedInlineRow,
+        activeColumns,
+      });
+      newlySatisfiedIds.push(...inlineCoord.newlySatisfiedRecordRequirementIds);
 
       const detail = await hydrateCompanyRecordDetailInTx({
         tx,
@@ -707,6 +722,16 @@ export async function attachUploadedAssetToRecord(params: {
       insertedBindings.find((b) => b.assetId === assetRow.id) ??
       insertedBindings[insertedBindings.length - 1]!;
 
+    const colCoord = await onRecordPatchedInTx({
+      tx,
+      companyId,
+      database: databaseRow,
+      beforeRow: recordRow,
+      afterRow: updatedRow,
+      activeColumns,
+    });
+    newlySatisfiedIds.push(...colCoord.newlySatisfiedRecordRequirementIds);
+
     const detail = await hydrateCompanyRecordDetailInTx({
       tx,
       companyId,
@@ -726,6 +751,12 @@ export async function attachUploadedAssetToRecord(params: {
       record: detail,
     };
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return res;
 }
 
 export async function removeAttachmentFromRecord(params: {
@@ -740,7 +771,8 @@ export async function removeAttachmentFromRecord(params: {
   const { db, companyId, recordId, assetId, columnRef, expectedGeneration, actor } =
     params;
 
-  return db.transaction(async (rawTx) => {
+  const newlySatisfiedIds: string[] = [];
+  const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
@@ -881,6 +913,15 @@ export async function removeAttachmentFromRecord(params: {
         throw new RecordGenerationConflictError(currentDetail);
       }
       finalRow = saved;
+      const removeCoord = await onRecordPatchedInTx({
+        tx,
+        companyId,
+        database: databaseRow,
+        beforeRow: recordRow,
+        afterRow: finalRow,
+        activeColumns,
+      });
+      newlySatisfiedIds.push(...removeCoord.newlySatisfiedRecordRequirementIds);
     }
 
     return hydrateCompanyRecordDetailInTx({
@@ -892,4 +933,10 @@ export async function removeAttachmentFromRecord(params: {
       actor,
     });
   });
+  await flushCoordinationUnblocksAfterRecordTx({
+    db,
+    companyId,
+    newlySatisfiedRecordRequirementIds: newlySatisfiedIds,
+  });
+  return res;
 }

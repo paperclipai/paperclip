@@ -1192,4 +1192,66 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
   });
 
+  it("overlaps remote codex CLI version probe with runtime context and contract/resume wave", async () => {
+    const f = await fixture();
+    f.agent.adapterConfig = { provider: "codex", model: "gpt-6.1-sol" };
+    let active = 0;
+    let maxConcurrent = 0;
+    let releaseContext!: () => void;
+    const cliProbeStarted = new Promise<void>((resolve) => {
+      releaseContext = resolve;
+    });
+    vi.mocked(buildNativeRuntimeContext).mockImplementationOnce(async () => {
+      active += 1;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          cliProbeStarted,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_000);
+          }),
+        ]);
+        const context = nativeRuntimeContextFixture();
+        context.instructions.bundle.rootPath = instructionRoot;
+        return { ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) };
+      } finally {
+        if (timer) clearTimeout(timer);
+        active -= 1;
+      }
+    });
+    let cliProbeCount = 0;
+    f.input.workspace.executionTarget = {
+      ...sandbox,
+      runner: {
+        execute: async (cmd: { command: string }) => {
+          cliProbeCount += 1;
+          active += 1;
+          maxConcurrent = Math.max(maxConcurrent, active);
+          releaseContext();
+          try {
+            return {
+              exitCode: 0,
+              stdout: cmd.command === "sh" ? "/opt/paperclip-runner/bin/codex\n" : "codex-cli 0.160.0\n",
+              stderr: "",
+              timedOut: false,
+              signal: null,
+              pid: process.pid,
+              startedAt: new Date().toISOString(),
+            };
+          } finally {
+            active -= 1;
+          }
+        },
+      },
+    } as never;
+
+    const selected = await selectHeartbeatRuntime(db, f.input);
+    expect(selected.selected).toBe(true);
+    expect(maxConcurrent).toBe(2);
+    expect(cliProbeCount).toBe(2);
+    expect(await read(f.run.id)).toMatchObject({ runtimeMode: "native" });
+    expect(await coordinators(f.run.id)).toHaveLength(1);
+  });
+
 });

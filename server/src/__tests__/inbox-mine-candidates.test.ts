@@ -1098,6 +1098,12 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(participation.result.length).toBeGreaterThan(0);
       const participationQuery = participation.queries.find((q) => q.query.includes("participant_ids AS MATERIALIZED"));
       expect(participationQuery).toBeDefined();
+      // Literal positive integer LIMITs must be inlined so PostgreSQL generic plans see exact row bounds.
+      expect(participationQuery!.query).toContain("LIMIT 20");
+      expect(participationQuery!.query).toContain("LIMIT 2501");
+      expect(participationQuery!.query).not.toMatch(/LIMIT \$\d+/i);
+      // Early archive reactivation probes must bound by `> ea.archived_at` instead of scanning pre-archive history.
+      expect(participationQuery!.query).not.toContain("early_status_logs AS MATERIALIZED");
       const participationNodes = await explainGenericPlan(planDb, participationQuery!);
       for (const expectedIndex of [
         "issues_company_human_origin_creator_idx",
@@ -2035,6 +2041,20 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     });
     expect(JSON.parse(JSON.stringify(priorityBoundaryPage))).toEqual(
       JSON.parse(JSON.stringify(megaPriorityReference.slice(10, 30))),
+    );
+
+    const { result: unboundedMegaPriority, queries: unboundedQueries } = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, {
+        ...baseFilters,
+        sortField: undefined,
+        sortDir: undefined,
+        limit: undefined,
+        offset: 0,
+      }),
+    );
+    expect(unboundedQueries.some((q) => q.query.includes("unbounded_comments_agg AS MATERIALIZED"))).toBe(true);
+    expect(JSON.parse(JSON.stringify(unboundedMegaPriority))).toEqual(
+      JSON.parse(JSON.stringify(megaPriorityReference)),
     );
   });
 
