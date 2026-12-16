@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -25,6 +25,8 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { textAsUuid } from "../database-id-filter.ts";
 import { activityService } from "../services/activity.ts";
 import { issueReadSqlCondition } from "../services/authorization.ts";
 import { issueService } from "../services/issues.ts";
@@ -1184,6 +1186,256 @@ describeEmbeddedPostgres("activity service", () => {
       await db.delete(projectSkillSources);
       await db.delete(companySkillSources);
       await db.delete(projects);
+    }
+  });
+
+  it("validates textAsUuid without POSIX regex across valid lowercase, uppercase, malformed hyphen, length, and non-hex inputs", async () => {
+    const valid = "01234567-89ab-4cde-8f01-23456789abcd";
+    const candidates: Array<[string | null, string | null]> = [
+      [valid, valid],
+      [valid.toUpperCase(), null],
+      ["01234567-89aB-4cde-8f01-23456789abcd", null],
+      ["", null],
+      [null, null],
+      ["01234567-89ab-4cde-8f01-23456789abc", null],
+      ["01234567-89ab-4cde-8f01-23456789abcde", null],
+      ["012345678-9ab-4cde-8f01-23456789abcd", null],
+      ["-1234567-89ab-4cde-8f01-23456789abcd", null],
+      ["01234567089ab04cde08f01023456789abcd", null],
+      ["g1234567-89ab-4cde-8f01-23456789abcd", null],
+      ["01234567-89ab-4cde-8f01-23456789abc\n", null],
+      ["01234567-89ab-4cde-8f01-23456789abc ", null],
+    ];
+
+    for (const [input, expected] of candidates) {
+      const captured = await captureClientQueries(db, () =>
+        db.execute<{ parsed: string | null }>(sql`select (${textAsUuid(sql`${input}::text`)})::text as parsed`),
+      );
+      expect(captured.queries[0]!.query).not.toContain(" ~ ");
+      expect(captured.result[0]?.parsed ?? null, `input=${JSON.stringify(input)}`).toBe(expected);
+    }
+  });
+
+  it("uses Index Scan on activity_log_company_created_idx with literal LIMIT, zero regexes, and company-scoped joins under force_generic_plan", async () => {
+    const prevMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    const companyId = randomUUID();
+    const otherCompanyId = randomUUID();
+    const viewerUserId = `viewer-${companyId}`;
+    const otherUserId = `owner-${companyId}`;
+    const openIssueId = randomUUID();
+    const otherDashboardIssueId = randomUUID();
+    const ownDashboardIssueId = randomUUID();
+    const deletedIssueId = randomUUID();
+    const otherDashboardCommentId = randomUUID();
+    const otherDashboardDocId = randomUUID();
+    const otherDashboardIssueDocId = randomUUID();
+
+    try {
+      await db.insert(companies).values([
+        {
+          id: companyId,
+          name: "Generic plan activity",
+          issuePrefix: `G${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        },
+        {
+          id: otherCompanyId,
+          name: "Other tenant activity",
+          issuePrefix: `O${otherCompanyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+        },
+      ]);
+      await db.insert(issues).values([
+        { id: openIssueId, companyId, title: "Open", status: "todo", priority: "medium", visibility: "open" },
+        { id: otherDashboardIssueId, companyId, title: "Other dashboard", status: "todo", priority: "medium", originKind: "responsibility_dashboard", originId: otherUserId },
+        { id: ownDashboardIssueId, companyId, title: "Own dashboard", status: "todo", priority: "medium", originKind: "responsibility_dashboard", originId: viewerUserId },
+        ...Array.from({ length: 60 }, (_, idx) => ({
+          id: randomUUID(),
+          companyId: otherCompanyId,
+          title: `Other tenant task ${idx}`,
+          status: "todo",
+          priority: "medium",
+          visibility: "open",
+        })),
+      ]);
+      await db.insert(issueComments).values({
+        id: otherDashboardCommentId,
+        companyId,
+        issueId: otherDashboardIssueId,
+        authorUserId: otherUserId,
+        body: "Private comment",
+      });
+      await db.insert(documents).values({
+        id: otherDashboardDocId,
+        companyId,
+        title: "Private doc",
+        format: "markdown",
+        latestBody: "secret",
+        latestRevisionNumber: 1,
+      });
+      await db.insert(issueDocuments).values({
+        id: otherDashboardIssueDocId,
+        companyId,
+        issueId: otherDashboardIssueId,
+        documentId: otherDashboardDocId,
+        key: "plan",
+      });
+
+      const t0 = new Date("2026-06-01T00:00:00.000Z").getTime();
+      await db.insert(activityLog).values([
+        ...Array.from({ length: 1400 }, (_, idx) => ({
+          companyId: otherCompanyId,
+          actorType: "system" as const,
+          actorId: "system",
+          action: `other.hist.${idx}`,
+          entityType: "company",
+          entityId: otherCompanyId,
+          details: { payload: "q".repeat(512), idx },
+          createdAt: new Date(t0 + idx * 1_000),
+        })),
+        ...Array.from({ length: 350 }, (_, idx) => ({
+          companyId,
+          actorType: "system" as const,
+          actorId: "system",
+          action: `hist.${idx}`,
+          entityType: "issue",
+          entityId: openIssueId,
+          details: { payload: "p".repeat(1024), idx },
+          createdAt: new Date(t0 + idx * 1_000),
+        })),
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "latest.other_dashboard_issue",
+          entityType: "issue",
+          entityId: otherDashboardIssueId,
+          details: { secret: true },
+          createdAt: new Date(t0 + 400_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "latest.other_dashboard_comment",
+          entityType: "issue_comment",
+          entityId: otherDashboardCommentId,
+          details: { secret: true },
+          createdAt: new Date(t0 + 401_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "latest.other_dashboard_doc",
+          entityType: "issue_document",
+          entityId: otherDashboardDocId,
+          details: { secret: true },
+          createdAt: new Date(t0 + 402_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "latest.own_dashboard_issue",
+          entityType: "issue",
+          entityId: ownDashboardIssueId,
+          details: { visible: true },
+          createdAt: new Date(t0 + 403_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "latest.open_issue",
+          entityType: "issue",
+          entityId: openIssueId,
+          details: { visible: true },
+          createdAt: new Date(t0 + 404_000),
+        },
+        {
+          companyId,
+          actorType: "system",
+          actorId: "system",
+          action: "latest.deleted_issue",
+          entityType: "issue",
+          entityId: deletedIssueId,
+          details: { orphan: true },
+          createdAt: new Date(t0 + 399_000),
+        },
+      ]);
+      await db.execute(sql`analyze activity_log; analyze issues; analyze issue_comments; analyze issue_documents;`);
+
+      const actor = {
+        type: "board" as const,
+        userId: viewerUserId,
+        companyIds: [companyId],
+        source: "session" as const,
+        isInstanceAdmin: false,
+      };
+      const readCondition = await issueReadSqlCondition(db, actor);
+      const captured = await captureClientQueries(db, () =>
+        withSkillActor(actor, () =>
+          activityService(db).list({
+            companyId,
+            limit: 10,
+            readCondition,
+            dashboardUserId: viewerUserId,
+          }),
+        ),
+      );
+      expect(captured.result).toHaveLength(10);
+      expect(captured.result[0]!.action).toBe("latest.open_issue");
+      expect(captured.result[1]!.action).toBe("latest.own_dashboard_issue");
+      expect(captured.result.map((r) => r.action)).not.toContain("latest.other_dashboard_issue");
+      expect(captured.result.map((r) => r.action)).not.toContain("latest.other_dashboard_comment");
+      expect(captured.result.map((r) => r.action)).not.toContain("latest.other_dashboard_doc");
+
+      const mainQuery = captured.queries.find((q) => q.query.includes("from \"activity_log\""))!;
+      expect(mainQuery).toBeDefined();
+      expect(mainQuery.query).not.toContain(" ~ ");
+      expect(mainQuery.query).toMatch(/limit 10\b/i);
+      expect(mainQuery.query).toContain("\"issues\".\"company_id\" = \"activity_log\".\"company_id\"");
+      expect(mainQuery.query.toLowerCase()).not.toContain("when 'issue' then not exists");
+
+      const reserved = await (db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+      let plan: Awaited<ReturnType<typeof explainGenericPlan>>;
+      try {
+        const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+          let text = strings[0] ?? "";
+          vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+          return reserved.unsafe(text, vals);
+        }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof db;
+        plan = await explainGenericPlan(pinnedDb, mainQuery);
+      } finally {
+        reserved.release();
+      }
+      expect(
+        plan.some(
+          (node) =>
+            (node.type === "Index Scan Backward" || node.type === "Index Scan")
+            && node.index === "activity_log_company_created_idx",
+        ),
+      ).toBe(true);
+      expect(
+        plan.some((node) => node.type === "Sort" && node.sortKey?.some((k) => k.includes("activity_log.created_at"))),
+      ).toBe(false);
+
+      // Direct service callers without `readCondition` must still enforce personal dashboard privacy identically.
+      const withoutReadCond = await activityService(db).list({
+        companyId,
+        limit: 10,
+        dashboardUserId: viewerUserId,
+      });
+      const directActions = withoutReadCond.map((r) => r.action);
+      expect(directActions).toContain("latest.open_issue");
+      expect(directActions).toContain("latest.own_dashboard_issue");
+      expect(directActions).toContain("latest.deleted_issue");
+      expect(directActions).not.toContain("latest.other_dashboard_issue");
+      expect(directActions).not.toContain("latest.other_dashboard_comment");
+      expect(directActions).not.toContain("latest.other_dashboard_doc");
+    } finally {
+      if (prevMode === undefined) delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      else process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = prevMode;
     }
   });
 });

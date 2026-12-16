@@ -29,6 +29,7 @@ import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
+import { configureWorkspaceSnapshotArchiveCacheForTests } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteRunnerState } from "./native-runtime/native-session-executor.js";
 import { notFound } from "../errors.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -1082,14 +1083,17 @@ require('node:module').syncBuiltinESMExports();`);
       await db.update(executionWorkspaces).set({ metadata: { ...current.metadata, remoteWorkspace: { ...authority, location: null } } })
         .where(eq(executionWorkspaces.id, reserved.id));
       const files = workspaceFileResourceService(db, undefined, { remoteFiles: createRemoteWorkspaceFiles(db, { loadSavedWorkspace }) });
+      const remainingExtractionScratch = async () =>
+        (await fs.readdir(savedTemp)).filter(entry => !entry.startsWith("pc-workspace-snapshot-cache-"));
       expect(await files.readContent(ids.issue, { workspace: "execution", path: "locked/report.txt" }))
         .toMatchObject({ content: { data: "saved read-only result\n" }, resource: { source: { kind: "saved" } } });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       expect(await files.list(ids.issue, { workspace: "execution", mode: "all" })).toMatchObject({ state: "available" });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
       await expect(files.readContent(ids.issue, { workspace: "execution", path: "missing.txt" })).rejects.toMatchObject({ status: 404 });
-      expect(await fs.readdir(savedTemp)).toEqual([]);
+      expect(await remainingExtractionScratch()).toEqual([]);
     } finally {
+      await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
       if (extraction) {
         await fs.chmod(path.join(extraction.root, "locked"), 0o700).catch(() => undefined);
         await fs.rm(path.dirname(extraction.root), { recursive: true, force: true });

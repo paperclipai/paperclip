@@ -1,4 +1,5 @@
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
+import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
@@ -1529,7 +1530,32 @@ describe("remote controller restart adoption", () => {
     expect(readRemoteRunnerRecoveryError(connectedError)).toMatchObject({
       stage: "runner_state",
       reason: "state_read_failed",
+      freshRelaunchRefusedBy: ["connected", "ticket_used"],
     });
+
+    await writeControlPlane({ commands: [{ type: "run.attach", status: "completed" }, { type: "turn.start", status: "pending" }] });
+    const turnError = await verifyRemoteRunnerOrSettledExit({
+      claim,
+      target: missingStateTarget() as never,
+      identity,
+      runId: "run",
+      normalizedSessionId: "session",
+      providerAttempt: 1,
+      controlPlaneRoot: stateDir,
+    } as never).catch(caught => caught);
+    expect(readRemoteRunnerRecoveryError(turnError)?.freshRelaunchRefusedBy).toEqual(["turn_command"]);
+
+    await writeControlPlane({});
+    const rootlessError = await verifyRemoteRunnerOrSettledExit({
+      claim,
+      target: missingStateTarget() as never,
+      identity,
+      runId: "run",
+      normalizedSessionId: "session",
+      providerAttempt: 1,
+    } as never).catch(caught => caught);
+    expect(readRemoteRunnerRecoveryError(rootlessError)?.freshRelaunchRefusedBy)
+      .toEqual(["control_plane_root_missing"]);
   });
 });
 
@@ -14249,9 +14275,11 @@ describe("native warm session supervision", () => {
       const next = { ...f.current, binding: { ...f.current.binding, runId: "managed-identity-foreign-three" },
         session: { ...f.current.session, normalizedSessionId: "managed-identity-foreign-rotated" } } as NativeExecutionInputV1;
       state.execute.mockClear();
-      await expect(executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "foreign",
-        runnerExecutionTarget: f.target, instructionWorkingCopy: { ...f.copy, runId: next.binding.runId } }))
-        .rejects.toThrow("native_session_supervisor_busy");
+      const busy = await executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "foreign",
+        runnerExecutionTarget: f.target, instructionWorkingCopy: { ...f.copy, runId: next.binding.runId } }).catch(caught => caught);
+      expect(busy).toBeInstanceOf(Error);
+      expect((busy as Error).message).toBe("native_session_supervisor_busy");
+      expect(readNativeSupervisorBusyError(busy)).toEqual({ stage: "warm_retirement", owner: "task", reasons: ["other_run_preparing"] });
       expect(state.execute).not.toHaveBeenCalled();
       expect(f.close).not.toHaveBeenCalled();
       await reservation!.release();
@@ -20462,8 +20490,12 @@ describe("runnerd provider runtime wiring", () => {
           runnerExecutionTarget: { kind: "remote", transport: "sandbox", leaseId: "attachment-lease", remoteCwd: "/workspace",
             runner: { execute: vi.fn() }, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox" } } as never });
         if (mode === "attached") { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
-        else await expect(resume).rejects.toThrow(mode === "changed-template" ? "staged_attachment_binding_mismatch"
-          : mode === "changed-preparation" ? "native_attachment_admission_changed" : "staged_attachment_recovery_unproven");
+        else if (mode === "changed-admission" || mode === "changed-template-digest") {
+          await expect(resume).rejects.toMatchObject({ message: "native_runner_staged_attachment_recovery_unproven",
+            nativeStagedAttachment: { check: "restart_proof",
+              refusedBy: [mode === "changed-admission" ? "admission_changed" : "template_changed"] } });
+        } else await expect(resume).rejects.toThrow(mode === "changed-template" ? "staged_attachment_binding_mismatch"
+          : "native_attachment_admission_changed");
         expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledWith(expect.objectContaining({ binding: expect.objectContaining({
           companyId: current.binding.companyId, issueId: current.binding.issueId, agentId: current.binding.agentId, runId: current.binding.runId,
         }) }));
@@ -20471,11 +20503,13 @@ describe("runnerd provider runtime wiring", () => {
     });
 
   it.each([
-    { label: "a sandbox this run created", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/workspace", admitted: true },
-    { label: "a replacement sandbox", outcome: "replacement", providerLeaseId: "sandbox", remoteCwd: "/workspace", admitted: false },
-    { label: "another provider lease", outcome: "created", providerLeaseId: "other-sandbox", remoteCwd: "/workspace", admitted: false },
-    { label: "another remote directory", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/elsewhere", admitted: false },
-  ] as const)("binds a staged attachment restart to the claimed sandbox lease: $label", async ({ outcome, providerLeaseId, remoteCwd, admitted }) => {
+    { label: "a sandbox this run created", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/workspace", refusedBy: null },
+    { label: "a replacement sandbox", outcome: "replacement", providerLeaseId: "sandbox", remoteCwd: "/workspace", refusedBy: ["sandbox_replaced"] },
+    { label: "another provider lease", outcome: "created", providerLeaseId: "other-sandbox", remoteCwd: "/workspace", refusedBy: ["provider_lease_changed"] },
+    { label: "another remote directory", outcome: "created", providerLeaseId: "sandbox", remoteCwd: "/elsewhere", refusedBy: ["remote_cwd_changed"] },
+    { label: "a replacement sandbox elsewhere", outcome: "replacement", providerLeaseId: "other-sandbox", remoteCwd: "/elsewhere",
+      refusedBy: ["sandbox_replaced", "provider_lease_changed", "remote_cwd_changed"] },
+  ] as const)("binds a staged attachment restart to the claimed sandbox lease: $label", async ({ outcome, providerLeaseId, remoteCwd, refusedBy }) => {
     const current = scopedNativeExecution(`staged-attachment-lease-${outcome}-${providerLeaseId}-${remoteCwd.length}`);
     current.task.prompt = "Inspect attachment ref:original";
     const root = await initializeScopedRunnerRoot(current, "attachment-runner");
@@ -20503,8 +20537,12 @@ describe("runnerd provider runtime wiring", () => {
           remote: { kind: "sandbox", leaseId: "attachment-lease", providerLeaseId: "sandbox", remoteCwd: "/workspace" } } as never,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", leaseId: "attachment-lease", remoteCwd,
           runner: { execute: vi.fn() }, sandboxLeaseAcquisition: { outcome, providerLeaseId } } as never });
-      if (admitted) { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
-      else { await expect(resume).rejects.toThrow("staged_attachment_recovery_unproven"); expect(verify).not.toHaveBeenCalled(); }
+      if (!refusedBy) { await expect(resume).rejects.toBe(reached); expect(verify).toHaveBeenCalledTimes(2); }
+      else {
+        await expect(resume).rejects.toMatchObject({ message: "native_runner_staged_attachment_recovery_unproven",
+          nativeStagedAttachment: { check: "restart_proof", refusedBy } });
+        expect(verify).not.toHaveBeenCalled();
+      }
     } finally { restore.mockRestore(); header.mockRestore(); verify.mockRestore(); await controller.stop(); }
   });
 

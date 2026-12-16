@@ -1,7 +1,10 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/postgres-js";
+import * as schema from "@paperclipai/db/schema/index";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -13,11 +16,17 @@ import {
   companies,
   companyMemberships,
   createDb,
+  decisionRetention,
+  decisionTrainingExamples,
+  documents,
+  executionWorkspaces,
   issueApprovals,
   issueComments,
+  issueDocuments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  workspaceOperations,
 } from "@paperclipai/db";
 import type { AttentionAudience, AttentionFeedView, AttentionItem, RequestConfirmationToolActionPayload } from "@paperclipai/shared";
 import {
@@ -32,9 +41,24 @@ import {
   resolveAttentionStale,
 } from "../services/attention.js";
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
+import { decisionRetentionService } from "../services/decision-retention.js";
+import { planDocumentMap } from "../services/attention-feed-presentation.js";
 import { inboxDismissalService } from "../services/inbox-dismissals.js";
-import { attentionRunHistory, attentionRunHistoryQuery } from "../services/attention-provider-limits.js";
+import { attachProviderRetryChains, attentionRunHistory, attentionRunHistoryQuery } from "../services/attention-provider-limits.js";
 import { pendingUserRequestRowCondition } from "../services/issue-participation.js";
+
+const googleReviewIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    interactionsCarryingGoogleWorkspaceAction: async (...args: Parameters<typeof actual.interactionsCarryingGoogleWorkspaceAction>) => {
+      const found = await actual.interactionsCarryingGoogleWorkspaceAction(...args);
+      for (const id of args[2]) if (googleReviewIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 
 const TOOL_ACTION = {
   version: 1,
@@ -149,7 +173,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
   beforeAll(async () => {
     if (!externalUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-attention-current-");
     db = createDb(externalUrl ?? tempDb!.connectionString);
-  }, 30_000);
+  });
 
   afterEach(async () => {
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
@@ -183,6 +207,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     createdByUserId?: string | null;
     createdByAgentId?: string | null;
     assigneeAgentId?: string | null;
+    executionWorkspaceId?: string | null;
   }) {
     const id = randomUUID();
     issueSeq += 1;
@@ -194,6 +219,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       status: input.status ?? "in_progress",
       priority: "medium",
       assigneeAgentId: input.assigneeAgentId ?? null,
+      executionWorkspaceId: input.executionWorkspaceId ?? null,
       createdByUserId: input.createdByUserId ?? null,
       createdByAgentId: input.createdByAgentId ?? null,
       originKind: input.createdByAgentId ? "task_watchdog" : "manual",
@@ -208,6 +234,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     workerId: string;
     kind?: string;
     addresseeUserId?: string | null;
+    sourceRunId?: string | null;
     payload?: typeof issueThreadInteractions.$inferInsert.payload;
     ageDays?: number;
     dismissedAt?: Date | null;
@@ -223,6 +250,7 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       title: "Approve the plan",
       createdByAgentId: input.workerId,
       addresseeUserId: input.addresseeUserId ?? null,
+      sourceRunId: input.sourceRunId ?? null,
       payload: input.payload ?? { version: 1, prompt: "Approve this plan?" },
       dismissedAt: input.dismissedAt ?? null,
       createdAt: at,
@@ -708,5 +736,451 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
       expect(logged).toContain(id);
     }
     expect(result.expired).toBe(logged.length);
+  });
+
+  function formatPreparedParams(params: unknown[]) {
+    return params.map((param) => {
+      if (typeof param === "number") return String(param);
+      if (typeof param === "boolean") return param ? "true" : "false";
+      if (param instanceof Date) return `'${param.toISOString()}'`;
+      if (Array.isArray(param)) return `'{${param.map((p) => `"${String(p).replaceAll('"', '\\"').replaceAll("'", "''")}"`).join(",")}}'`;
+      if (typeof param === "string") return `'${param.replaceAll("'", "''")}'`;
+      if (param === null) return "NULL";
+      throw new Error(`Unsupported param type: ${typeof param}`);
+    }).join(", ");
+  }
+
+  async function explainGenericQuery(stmtName: string, queryText: string, params: unknown[]) {
+    const formatted = formatPreparedParams(params);
+    const executeSql = params.length > 0 ? `EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmtName}(${formatted})` : `EXPLAIN (ANALYZE, BUFFERS) EXECUTE ${stmtName}`;
+    return db.transaction(async (tx) => {
+      await tx.execute(sql.raw("SET LOCAL plan_cache_mode = force_generic_plan"));
+      await tx.execute(sql.raw(`PREPARE ${stmtName} AS ${queryText}`));
+      const rows = await tx.execute(sql.raw(executeSql));
+      await tx.execute(sql.raw(`DEALLOCATE ${stmtName}`));
+      return rows.map((row) => String(Object.values(row)[0])).join("\n");
+    });
+  }
+
+  it("hydrates inline interactions on attention feed items in one batch while withholding Google Workspace reviews from support sessions", async () => {
+    const { companyId, workerId } = await seedCompany("HYD");
+    const issueA = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const issueB = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+
+    const ordinaryId = await insertInteraction({
+      companyId,
+      issueId: issueA,
+      workerId,
+      addresseeUserId: SCOTT,
+      kind: "ask_user_questions",
+      payload: {
+        version: 1,
+        questions: [{ id: "q1", prompt: "Pick deployment ring", selectionMode: "single", options: [{ id: "canary", label: "Canary" }] }],
+      },
+    });
+    const googleId = await insertInteraction({
+      companyId,
+      issueId: issueB,
+      workerId,
+      addresseeUserId: SCOTT,
+      kind: "request_confirmation",
+      payload: {
+        version: 1,
+        prompt: "Send email via Gmail?",
+        toolAction: {
+          ...TOOL_ACTION,
+          actionRequestId: randomUUID(),
+          invocationId: randomUUID(),
+          applicationId: randomUUID(),
+          argumentsHash: "a".repeat(64),
+        },
+      },
+    });
+
+    const finalizedConfirmationIds: string[] = [];
+    let pendingSyncConfirmationId = "";
+    for (let index = 0; index < 8; index++) {
+      const [workspace] = await db.insert(executionWorkspaces).values({
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: `ws-${index}`,
+      }).returning();
+      const extraIssueId = await insertIssue({
+        companyId,
+        createdByUserId: SCOTT,
+        assigneeAgentId: workerId,
+        executionWorkspaceId: workspace!.id,
+      });
+      const [sourceRun] = await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: workerId,
+        issueId: extraIssueId,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: index === 0 ? "running" : "succeeded",
+      }).returning();
+      await db.insert(workspaceOperations).values({
+        companyId,
+        executionWorkspaceId: workspace!.id,
+        heartbeatRunId: sourceRun!.id,
+        issueId: extraIssueId,
+        phase: "workspace_prepare",
+        status: "succeeded",
+      });
+      if (index > 0) {
+        await db.insert(workspaceOperations).values({
+          companyId,
+          executionWorkspaceId: workspace!.id,
+          heartbeatRunId: sourceRun!.id,
+          issueId: extraIssueId,
+          phase: "workspace_finalize",
+          status: "succeeded",
+        });
+      }
+      const confirmationId = await insertInteraction({
+        companyId,
+        issueId: extraIssueId,
+        workerId,
+        addresseeUserId: SCOTT,
+        sourceRunId: sourceRun!.id,
+        kind: "request_confirmation",
+        payload: {
+          version: 1,
+          prompt: `Confirm workspace changes ${index}?`,
+        },
+      });
+      if (index === 0) pendingSyncConfirmationId = confirmationId;
+      else finalizedConfirmationIds.push(confirmationId);
+    }
+
+    googleReviewIds.add(googleId);
+    try {
+      const queries: string[] = [];
+      const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
+      const svc = attentionService(observedDb);
+
+      // Normal owner session: all 10 interactions across 10 issues hydrate in one batched listByIds + readiness pass.
+      queries.length = 0;
+      const ownerFeed = await svc.list(companyId, {
+        userId: SCOTT,
+        view: "mine",
+        all: true,
+        allowUnscopedAll: true,
+        actor: { type: "board", source: "cloud_tenant", userId: SCOTT, companyIds: [companyId], isInstanceAdmin: false },
+      });
+      expect(ownerFeed.items).toHaveLength(10);
+      const ownerOrdinary = ownerFeed.items.find((item) => item.subject.id === ordinaryId);
+      const ownerGoogle = ownerFeed.items.find((item) => item.subject.id === googleId);
+      expect(ownerOrdinary?.interaction).toMatchObject({ id: ordinaryId, kind: "ask_user_questions" });
+      expect(ownerGoogle?.interaction).toMatchObject({ id: googleId, kind: "request_confirmation" });
+      expect(ownerFeed.items.find((item) => item.subject.id === pendingSyncConfirmationId)?.interaction).toMatchObject({
+        id: pendingSyncConfirmationId,
+        acceptanceBlocker: "workspace_sync_pending",
+      });
+      for (const readyId of finalizedConfirmationIds) {
+        const readyInteraction = ownerFeed.items.find((item) => item.subject.id === readyId)?.interaction;
+        expect(readyInteraction).toMatchObject({ id: readyId, kind: "request_confirmation" });
+        expect(readyInteraction?.acceptanceBlocker).toBeUndefined();
+      }
+      // Constant query count across 10 workspace-backed issues, never N+1 on interactions or workspace_operations.
+      const interactionSelects = queries.filter((q) => q.includes('"issue_thread_interactions"') && q.trimStart().toLowerCase().startsWith("select"));
+      expect(interactionSelects.length).toBeLessThanOrEqual(3);
+      const workspaceOpSelects = queries.filter((q) => q.includes('"workspace_operations"') && q.trimStart().toLowerCase().startsWith("select"));
+      expect(workspaceOpSelects).toHaveLength(1);
+
+      // Cloud support session: ordinary interaction stays hydrated, Google Workspace review interaction is withheld.
+      const supportFeed = await svc.list(companyId, {
+        userId: SCOTT,
+        view: "mine",
+        all: true,
+        allowUnscopedAll: true,
+        actor: {
+          type: "board",
+          source: "cloud_tenant",
+          supportSession: true,
+          userId: SCOTT,
+          companyIds: [companyId],
+          isInstanceAdmin: false,
+        } as never,
+      });
+      const supportOrdinary = supportFeed.items.find((item) => item.subject.id === ordinaryId);
+      const supportGoogle = supportFeed.items.find((item) => item.subject.id === googleId);
+      expect(supportOrdinary?.interaction).toMatchObject({ id: ordinaryId, kind: "ask_user_questions" });
+      expect(supportGoogle?.interaction).toBeUndefined();
+
+      // Summary reads skip presentation hydration completely.
+      const summaryFeed = await svc.list(companyId, {
+        userId: SCOTT,
+        all: true,
+        allowUnscopedAll: true,
+        summaryOnly: true,
+      });
+      expect(summaryFeed.items.every((item) => item.interaction === undefined)).toBe(true);
+    } finally {
+      googleReviewIds.clear();
+    }
+  });
+
+  it("uses decision_retention_company_source_uq with source_kind and batches changed activity updates in one SQL UPDATE", async () => {
+    const { companyId } = await seedCompany("RET");
+    const baseTime = Date.parse("2026-11-10T10:00:00.000Z");
+
+    const bulkRetention = Array.from({ length: 1500 }, (_, i) => ({
+      id: randomUUID(),
+      companyId,
+      sourceKind: i % 2 === 0 ? "approval" : "issue_thread_interaction",
+      sourceId: randomUUID(),
+      sourceActivityAt: new Date(baseTime - i * 1000),
+      version: 1,
+    }));
+    for (let start = 0; start < bulkRetention.length; start += 500) {
+      await db.insert(decisionRetention).values(bulkRetention.slice(start, start + 500));
+    }
+    await db.execute(sql`analyze ${decisionRetention}`);
+
+    const targets = bulkRetention.slice(0, 12).map((row) => ({
+      sourceKind: row.sourceKind as AttentionItem["sourceKind"],
+      subject: { id: row.sourceId },
+      activityAt: row.sourceActivityAt.toISOString(),
+    }));
+
+    const logged: Array<{ query: string; params: unknown[] }> = [];
+    const observedDb = drizzle(db.$client, {
+      schema,
+      logger: { logQuery(query, params) { logged.push({ query, params }); } },
+    }) as typeof db;
+    const retention = decisionRetentionService(observedDb);
+
+    // Steady-state fast path: 1 SELECT using (company_id, source_kind, source_id).
+    const steady = await retention.syncItems(companyId, targets);
+    expect(steady.size).toBe(12);
+    expect(logged).toHaveLength(1);
+    const selectPlan = await explainGenericQuery("q_retention_sync_select", logged[0]!.query, logged[0]!.params);
+    expect(selectPlan).toContain("decision_retention_company_source_uq");
+    expect(selectPlan).toContain("source_kind");
+    expect(selectPlan).not.toContain("Seq Scan on decision_retention");
+
+    // Mutated activity timestamps across all 12 items: 1 bulk UPDATE instead of 12 serial UPDATEs,
+    // returning all current retention flags (keep + archive metadata) alongside the bumped version.
+    const archivedAt = new Date(baseTime + 30_000);
+    await db
+      .update(decisionRetention)
+      .set({
+        keep: true,
+        archivedAt,
+        archivedReason: "resolved_elsewhere",
+        archivedByType: "user",
+        archivedByUserId: SCOTT,
+        archiveVersion: 3,
+      })
+      .where(and(
+        eq(decisionRetention.companyId, companyId),
+        eq(decisionRetention.sourceKind, targets[0]!.sourceKind),
+        eq(decisionRetention.sourceId, targets[0]!.subject.id),
+      ));
+
+    logged.length = 0;
+    const bumpedAt = new Date(baseTime + 60_000).toISOString();
+    const updated = await retention.syncItems(
+      companyId,
+      targets.map((item) => ({ ...item, activityAt: bumpedAt })),
+    );
+    expect(updated.size).toBe(12);
+    for (const item of targets) {
+      const row = updated.get(`${item.sourceKind}:${item.subject.id}`);
+      expect(row?.version).toBe(2);
+      expect(row?.sourceActivityAt.toISOString()).toBe(bumpedAt);
+    }
+    const flaggedRow = updated.get(`${targets[0]!.sourceKind}:${targets[0]!.subject.id}`);
+    expect(flaggedRow).toMatchObject({
+      keep: true,
+      archivedReason: "resolved_elsewhere",
+      archivedByType: "user",
+      archivedByUserId: SCOTT,
+      archiveVersion: 3,
+      version: 2,
+    });
+    expect(flaggedRow?.archivedAt?.toISOString()).toBe(archivedAt.toISOString());
+    const updateStatements = logged.filter((entry) => entry.query.trimStart().toLowerCase().startsWith("update"));
+    expect(updateStatements).toHaveLength(1);
+  });
+
+  it("uses composite index on decision_training_examples, UUID PK on agent_wakeup_requests, and 4KB prefix slice in planDocumentMap", async () => {
+    const { companyId, workerId } = await seedCompany("IDX");
+    const taskId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+
+    // 1. Seed large plan document (> 40 KB) and verify planDocumentMap slices at 4,096 chars.
+    const largePlanBody = `# Rollout Plan\n\nShip canary traffic first, then ramp to 100%.\n\n${"Detailed verification step. ".repeat(1800)}`;
+    expect(largePlanBody.length).toBeGreaterThan(40_000);
+    const [planDoc] = await db.insert(documents).values({
+      companyId,
+      title: "Rollout Plan",
+      format: "markdown",
+      latestBody: largePlanBody,
+    }).returning();
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: taskId,
+      documentId: planDoc!.id,
+      key: "plan",
+    });
+
+    const planMap = await planDocumentMap(db, companyId, [taskId]);
+    const loadedPlan = planMap.get(taskId);
+    expect(loadedPlan?.title).toBe("Rollout Plan");
+    expect(loadedPlan?.body.length).toBe(4096);
+
+    const planInteractionId = await insertInteraction({
+      companyId,
+      issueId: taskId,
+      workerId,
+      addresseeUserId: SCOTT,
+      kind: "request_confirmation",
+      payload: {
+        version: 1,
+        prompt: "Approve rollout plan?",
+        target: { type: "issue_document", key: "plan" },
+      } as never,
+    });
+
+    // 2. Seed 1,500 decision_training_examples rows in this company + 1 matching row for planInteractionId.
+    const cutoff = new Date();
+    const trainingRows = Array.from({ length: 1500 }, () => ({
+      id: randomUUID(),
+      companyId,
+      sourceKind: "interaction" as const,
+      sourceId: randomUUID(),
+      issueId: taskId,
+      cutoffAt: cutoff,
+      snapshot: {} as never,
+      createdByUserId: "other-reviewer",
+    }));
+    trainingRows.push({
+      id: randomUUID(),
+      companyId,
+      sourceKind: "interaction" as const,
+      sourceId: planInteractionId,
+      issueId: taskId,
+      cutoffAt: cutoff,
+      snapshot: {} as never,
+      createdByUserId: SCOTT,
+    });
+    for (let start = 0; start < trainingRows.length; start += 500) {
+      await db.insert(decisionTrainingExamples).values(trainingRows.slice(start, start + 500));
+    }
+    await db.execute(sql`analyze ${decisionTrainingExamples}`);
+
+    const logged: Array<{ query: string; params: unknown[] }> = [];
+    const observedDb = drizzle(db.$client, {
+      schema,
+      logger: { logQuery(query, params) { logged.push({ query, params }); } },
+    }) as typeof db;
+
+    const feed = await attentionService(observedDb).list(companyId, {
+      userId: SCOTT,
+      view: "mine",
+      all: true,
+      allowUnscopedAll: true,
+    });
+    const planItem = feed.items.find((item) => item.subject.id === planInteractionId);
+    expect(planItem?.trainingExampleId).toBe(trainingRows[trainingRows.length - 1]!.id);
+    expect(planItem?.detail).toMatchObject({
+      kind: "plan_approval",
+      planTitle: "Rollout Plan",
+      summaryExcerpt: expect.stringContaining("Rollout Plan Ship canary traffic first"),
+    });
+
+    const trainingQuery = logged.find((entry) => entry.query.includes('"decision_training_examples"'));
+    expect(trainingQuery).toBeDefined();
+    const trainingPlan = await explainGenericQuery("q_training_examples", trainingQuery!.query, trainingQuery!.params);
+    expect(trainingPlan).toContain("decision_training_examples_source_author_uq");
+    expect(trainingPlan).not.toContain("decision_training_examples_company_created_at_idx");
+    expect(trainingPlan).not.toContain("Seq Scan on decision_training_examples");
+
+    // 3. Seed 1,500 agent_wakeup_requests rows and verify attachProviderRetryChains uses agent_wakeup_requests_pkey.
+    const [initialRun] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: workerId, issueId: taskId, scopeKind: "issue", runtimeMode: "native",
+      status: "failed", errorCode: "native_provider_usage_limit",
+    }).returning();
+    const retryRequestId = randomUUID();
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: workerId, issueId: taskId, scopeKind: "issue", runtimeMode: "native",
+      status: "failed", errorCode: "native_provider_usage_limit",
+      contextSnapshot: { issueId: taskId, previousRunId: initialRun!.id, taskRetryRequestId: retryRequestId },
+    }).returning();
+
+    const wakeupNoise = Array.from({ length: 1500 }, () => ({
+      id: randomUUID(),
+      companyId,
+      agentId: workerId,
+      source: "on_demand",
+      reason: "task_retry",
+      requestedByActorType: "user",
+      requestedByActorId: SCOTT,
+      runId: retryRun!.id,
+      payload: { issueId: taskId },
+    }));
+    for (let start = 0; start < wakeupNoise.length; start += 500) {
+      await db.insert(agentWakeupRequests).values(wakeupNoise.slice(start, start + 500));
+    }
+    await db.insert(agentWakeupRequests).values({
+      id: retryRequestId,
+      companyId,
+      agentId: workerId,
+      source: "on_demand",
+      reason: "task_retry",
+      requestedByActorType: "user",
+      requestedByActorId: SCOTT,
+      runId: retryRun!.id,
+      payload: {
+        issueId: taskId,
+        taskRetry: {
+          schema: "paperclip.task-retry.v1",
+          generationId: retryRequestId,
+          sourceRunId: initialRun!.id,
+          actorId: SCOTT,
+          strategy: "evaluate",
+          initiatedBy: "provider_limit_reset",
+        },
+      },
+    });
+    await db.execute(sql`analyze ${agentWakeupRequests}; analyze ${heartbeatRuns}`);
+
+    let capturedRetrySql: SQL | null = null;
+    const execSpy = vi.spyOn(db, "execute").mockImplementation((async (query: unknown) => {
+      capturedRetrySql = query as SQL;
+      return [] as never;
+    }) as unknown as typeof db.execute);
+    try {
+      await attachProviderRetryChains(
+        db,
+        companyId,
+        [{
+          audience: FOR_SCOTT,
+          providerLimit: {
+            grouping: "retry_chain",
+            runId: retryRun!.id,
+            episode: "ep",
+            attempts: 1,
+            resetAt: null,
+            retryAt: null,
+            state: "needs_retry",
+            agentId: workerId,
+            agentName: "Worker",
+          },
+        } as AttentionItem],
+        new Map(),
+      );
+    } finally {
+      execSpy.mockRestore();
+    }
+
+    expect(capturedRetrySql).not.toBeNull();
+    const dialect = new PgDialect();
+    const { sql: retryQueryText, params: retryParams } = dialect.sqlToQuery(capturedRetrySql!);
+    expect(retryQueryText).not.toContain("wake.id::text");
+    const retryPlan = await explainGenericQuery("q_provider_retry_chain", retryQueryText, retryParams);
+    expect(retryPlan).toContain("agent_wakeup_requests_pkey");
   });
 });

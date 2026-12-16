@@ -1181,7 +1181,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     /** The `activeIncidents` of `overview`, without the spend of every policy. */
     openIncidents: listOpenIncidents,
 
-    overview: async (companyId: string): Promise<BudgetOverview> => {
+    overview: async (
+      companyId: string,
+      scopeFilter?: { scopeType: BudgetScopeType; scopeId: string },
+    ): Promise<BudgetOverview> => {
       const monthWindow = currentUtcMonthWindow(now);
       const nowIso = now.toISOString();
       const monthStartIso = monthWindow.start.toISOString();
@@ -1189,6 +1192,19 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       const rolling24hStartIso = new Date(now.getTime() - rollingWindowDurationMs("rolling_24h")!).toISOString();
       const rolling72hStartIso = new Date(now.getTime() - rollingWindowDurationMs("rolling_72h")!).toISOString();
       const rolling7dStartIso = new Date(now.getTime() - rollingWindowDurationMs("rolling_7d")!).toISOString();
+
+      const scopeRecordFilter = (alias: SQL) =>
+        scopeFilter
+          ? sql`AND ${alias}.scope_type = ${scopeFilter.scopeType} AND ${alias}.scope_id = ${scopeFilter.scopeId}::uuid`
+          : sql``;
+      const agentOnlyFilter = (agentColumn: SQL) =>
+        scopeFilter?.scopeType === "agent" ? sql`AND ${agentColumn} = ${scopeFilter.scopeId}::uuid` : sql``;
+      const costEventScopeFilterSql =
+        scopeFilter?.scopeType === "agent"
+          ? sql`AND ce.agent_id = ${scopeFilter.scopeId}::uuid`
+          : scopeFilter?.scopeType === "project"
+            ? sql`AND ce.project_id = ${scopeFilter.scopeId}::uuid`
+            : sql``;
 
       const projectedLiveCost = overviewNumericCentsSql(sql`hr.usage_json->'budgetExposure'->>'costCents'`);
       const legacyLiveCost = sql`case
@@ -1200,6 +1216,71 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           ${overviewNumericCentsSql(sql`hr.usage_json->>'costUsd'`, true)}
         )
         else null end`;
+      const pendingRunLiveCostExpr = sql`CASE
+        WHEN hr.cost_accounted_at IS NULL
+          AND coalesce(hr.usage_json->>'billingType', '') NOT IN ('subscription_included', 'subscription')
+        THEN CASE
+          WHEN jsonb_typeof(hr.usage_json->'budgetExposure') = 'object'
+            AND jsonb_typeof(hr.usage_json->'budgetExposure'->'sourceId') = 'string'
+            AND jsonb_typeof(hr.usage_json->'budgetExposure'->'sequence') = 'number'
+          THEN coalesce(${projectedLiveCost}, 0)
+          ELSE coalesce(${projectedLiveCost}, ${legacyLiveCost}, 0)
+        END
+        ELSE 0
+      END`;
+      const unpricedNotExemptExpr = sql`NOT (
+        (ce.idempotency_key = 'heartbeat:' || ce.heartbeat_run_id::text || ':final'
+          AND EXISTS (
+            SELECT 1 FROM ${heartbeatRuns} AS lost_receipt_run
+            WHERE lost_receipt_run.id = ce.heartbeat_run_id
+              AND lost_receipt_run.company_id = ce.company_id
+              AND (
+                lost_receipt_run.usage_json->>'accountingReceiptUnavailable' = 'true'
+                OR lost_receipt_run.usage_json->>'accountingClosureTimedOut' = 'true'
+                OR lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
+                OR coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') LIKE '%lost on restore%'
+              )
+          ))
+        OR ce.cost_cents > 0
+        OR (ce.billing_type IN ('metered_api', 'api', 'subscription')
+          AND ce.input_tokens = 0
+          AND ce.cached_input_tokens = 0
+          AND ce.output_tokens = 0)
+      )`;
+      const lifetimeScopedTotalsSql = (scopeType: "agent" | "project", scopeColumn: SQL) => sql`
+        SELECT ${scopeColumn} AS scope_id, coalesce(sum(ce.cost_cents), 0)::text AS total
+        FROM ${costEvents} AS ce
+        WHERE EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = ${scopeType} AND window_kind = 'lifetime')
+          AND ce.company_id = ${companyId}
+          AND ${scopeColumn} = ANY(ARRAY(
+            SELECT scope_id FROM billable_policies WHERE scope_type = ${scopeType} AND window_kind = 'lifetime'
+          ))
+        GROUP BY ${scopeColumn}
+      `;
+      const unpricedCandidateBranchSql = (extraWhere: SQL) => sql`
+        SELECT ce.id, ce.agent_id, ce.project_id, ce.occurred_at
+        FROM ${costEvents} AS ce
+        WHERE ce.company_id = ${companyId}
+          AND ce.cost_status = 'unpriced'
+          AND ce.billing_type <> 'subscription_included'
+          ${extraWhere}
+          AND ${unpricedNotExemptExpr}
+      `;
+      const pendingRunsBranchSql = (statusPredicateSql: SQL) => sql`
+        SELECT
+          hr.agent_id,
+          hr.usage_json->'ledgerScope'->>'projectId' AS project_id,
+          hr.status,
+          hr.finished_at,
+          coalesce(hr.usage_json->>'accountingLateReceiptPending', 'false') = 'true' AS late_receipt_debt,
+          ${pendingRunLiveCostExpr} AS live_cost
+        FROM ${heartbeatRuns} AS hr
+        WHERE EXISTS (SELECT 1 FROM billable_policies)
+          AND hr.company_id = ${companyId}
+          ${agentOnlyFilter(sql`hr.agent_id`)}
+          AND hr.cost_accounting_pending = true
+          AND ${statusPredicateSql}
+      `;
       const browserHoldExpr = sql`bur.result->'paperclipBudgetHold'`;
       const hasBrowserHoldExpr = sql`coalesce(jsonb_typeof(${browserHoldExpr}) = 'object'
         and ${browserHoldExpr}->>'invocationId' = bur.invocation_id::text, false)`;
@@ -1261,6 +1342,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           LEFT JOIN ${agents} AS a ON bp.scope_type = 'agent' AND bp.scope_id = a.id
           LEFT JOIN ${projects} AS p ON bp.scope_type = 'project' AND bp.scope_id = p.id
           WHERE bp.company_id = ${companyId}
+            ${scopeRecordFilter(sql`bp`)}
         ),
         billable_policies AS (
           SELECT id, scope_type, scope_id, window_kind, unpriced_usage_policy, w_start, w_end
@@ -1272,94 +1354,128 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           FROM policy_rows
           WHERE metric = 'attempted_runs'
         ),
+        mtd_rollups AS MATERIALIZED (
+          SELECT
+            CASE
+              WHEN grouping(ce.agent_id) = 1 AND grouping(ce.project_id) = 1 THEN 'company'
+              WHEN grouping(ce.agent_id) = 0 THEN 'agent'
+              ELSE 'project'
+            END AS scope_kind,
+            CASE
+              WHEN grouping(ce.agent_id) = 1 AND grouping(ce.project_id) = 1 THEN ${companyId}::uuid
+              WHEN grouping(ce.agent_id) = 0 THEN ce.agent_id
+              ELSE ce.project_id
+            END AS scope_id,
+            coalesce(sum(ce.cost_cents), 0)::text AS total
+          FROM ${costEvents} AS ce
+          WHERE EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND ce.company_id = ${companyId}
+            ${costEventScopeFilterSql}
+            AND ce.occurred_at >= ${monthStartIso}::timestamptz
+            AND ce.occurred_at < ${monthEndIso}::timestamptz
+          GROUP BY GROUPING SETS ((), (ce.agent_id), (ce.project_id))
+          HAVING (grouping(ce.agent_id) = 1 AND grouping(ce.project_id) = 1)
+            OR (grouping(ce.agent_id) = 0 AND ce.agent_id IS NOT NULL)
+            OR (grouping(ce.project_id) = 0 AND ce.project_id IS NOT NULL)
+        ),
+        lifetime_company_total AS (
+          SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
+          FROM ${costEvents} AS ce
+          WHERE EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'company' AND window_kind = 'lifetime')
+            AND ce.company_id = ${companyId}
+        ),
+        lifetime_agent_totals AS (${lifetimeScopedTotalsSql("agent", sql`ce.agent_id`)}),
+        lifetime_project_totals AS (${lifetimeScopedTotalsSql("project", sql`ce.project_id`)}),
+        rolling_events AS MATERIALIZED (
+          SELECT ce.agent_id, ce.project_id, ce.occurred_at, ce.cost_cents
+          FROM ${costEvents} AS ce
+          WHERE EXISTS (
+              SELECT 1 FROM billable_policies
+              WHERE window_kind IN ('rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND ce.company_id = ${companyId}
+            ${costEventScopeFilterSql}
+            AND ce.occurred_at >= (
+              SELECT min(w_start) FROM billable_policies
+              WHERE window_kind IN ('rolling_24h', 'rolling_72h', 'rolling_7d')
+            )
+            AND ce.occurred_at < ${nowIso}::timestamptz
+        ),
         ledger_totals AS (
-          SELECT bp.id AS policy_id, s.total
+          SELECT bp.id AS policy_id, coalesce(mr.total, '0') AS total
           FROM billable_policies AS bp
-          CROSS JOIN LATERAL (
-            SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
-            FROM ${costEvents} AS ce
-            WHERE ce.company_id = ${companyId}
-              AND ce.occurred_at >= bp.w_start
-              AND ce.occurred_at < bp.w_end
-          ) AS s
-          WHERE bp.scope_type = 'company'
+          LEFT JOIN mtd_rollups AS mr
+            ON mr.scope_kind = bp.scope_type
+            AND mr.scope_id = bp.scope_id
+          WHERE bp.window_kind NOT IN ('lifetime', 'rolling_24h', 'rolling_72h', 'rolling_7d')
           UNION ALL
-          SELECT bp.id AS policy_id, s.total
+          SELECT bp.id AS policy_id, coalesce(lct.total, '0') AS total
           FROM billable_policies AS bp
-          CROSS JOIN LATERAL (
-            SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
-            FROM ${costEvents} AS ce
-            WHERE ce.company_id = ${companyId}
-              AND ce.agent_id = bp.scope_id
-              AND ce.occurred_at >= bp.w_start
-              AND ce.occurred_at < bp.w_end
-          ) AS s
-          WHERE bp.scope_type = 'agent'
+          LEFT JOIN lifetime_company_total AS lct ON true
+          WHERE bp.window_kind = 'lifetime' AND bp.scope_type = 'company'
           UNION ALL
-          SELECT bp.id AS policy_id, s.total
+          SELECT bp.id AS policy_id, coalesce(lat.total, '0') AS total
           FROM billable_policies AS bp
-          CROSS JOIN LATERAL (
-            SELECT coalesce(sum(ce.cost_cents), 0)::text AS total
-            FROM ${costEvents} AS ce
-            WHERE ce.company_id = ${companyId}
-              AND ce.project_id = bp.scope_id
-              AND ce.occurred_at >= bp.w_start
-              AND ce.occurred_at < bp.w_end
-          ) AS s
-          WHERE bp.scope_type = 'project'
+          LEFT JOIN lifetime_agent_totals AS lat ON lat.scope_id = bp.scope_id
+          WHERE bp.window_kind = 'lifetime' AND bp.scope_type = 'agent'
+          UNION ALL
+          SELECT bp.id AS policy_id, coalesce(lpt.total, '0') AS total
+          FROM billable_policies AS bp
+          LEFT JOIN lifetime_project_totals AS lpt ON lpt.scope_id = bp.scope_id
+          WHERE bp.window_kind = 'lifetime' AND bp.scope_type = 'project'
+          UNION ALL
+          SELECT
+            bp.id AS policy_id,
+            (
+              SELECT coalesce(sum(re.cost_cents), 0)::text
+              FROM rolling_events AS re
+              WHERE re.occurred_at >= bp.w_start
+                AND re.occurred_at < bp.w_end
+                AND (
+                  bp.scope_type = 'company'
+                  OR (bp.scope_type = 'agent' AND re.agent_id = bp.scope_id)
+                  OR (bp.scope_type = 'project' AND re.project_id = bp.scope_id)
+                )
+            ) AS total
+          FROM billable_policies AS bp
+          WHERE bp.window_kind IN ('rolling_24h', 'rolling_72h', 'rolling_7d')
         ),
         unpriced_events AS MATERIALIZED (
-          SELECT ce.agent_id, ce.project_id, ce.occurred_at
-          FROM ${costEvents} AS ce
-          WHERE EXISTS (SELECT 1 FROM billable_policies)
-            AND ce.company_id = ${companyId}
-            AND ce.cost_status = 'unpriced'
-            AND ce.billing_type <> 'subscription_included'
-            AND ce.occurred_at >= (SELECT min(w_start) FROM billable_policies)
-            AND ce.occurred_at < (SELECT max(w_end) FROM billable_policies)
-            AND NOT (
-              (ce.idempotency_key = 'heartbeat:' || ce.heartbeat_run_id::text || ':final'
-                AND EXISTS (
-                  SELECT 1 FROM ${heartbeatRuns} AS lost_receipt_run
-                  WHERE lost_receipt_run.id = ce.heartbeat_run_id
-                    AND lost_receipt_run.company_id = ce.company_id
-                    AND (
-                      lost_receipt_run.usage_json->>'accountingReceiptUnavailable' = 'true'
-                      OR lost_receipt_run.usage_json->>'accountingClosureTimedOut' = 'true'
-                      OR lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
-                      OR coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') LIKE '%lost on restore%'
-                    )
-                ))
-              OR ce.cost_cents > 0
-              OR (ce.billing_type IN ('metered_api', 'api', 'subscription')
-                AND ce.input_tokens = 0
-                AND ce.cached_input_tokens = 0
-                AND ce.output_tokens = 0)
-            )
+          ${unpricedCandidateBranchSql(sql`
+            AND EXISTS (SELECT 1 FROM billable_policies WHERE window_kind <> 'lifetime')
+            AND NOT EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'company' AND window_kind = 'lifetime')
+            ${costEventScopeFilterSql}
+            AND ce.occurred_at >= (SELECT min(w_start) FROM billable_policies WHERE window_kind <> 'lifetime')
+            AND ce.occurred_at < (SELECT max(w_end) FROM billable_policies WHERE window_kind <> 'lifetime')
+          `)}
+          UNION
+          ${unpricedCandidateBranchSql(sql`
+            AND EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'company' AND window_kind = 'lifetime')
+          `)}
+          UNION
+          ${unpricedCandidateBranchSql(sql`
+            AND EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'agent' AND window_kind = 'lifetime')
+            AND NOT EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'company' AND window_kind = 'lifetime')
+            AND ce.agent_id = ANY(ARRAY(
+              SELECT scope_id FROM billable_policies WHERE scope_type = 'agent' AND window_kind = 'lifetime'
+            ))
+          `)}
+          UNION
+          ${unpricedCandidateBranchSql(sql`
+            AND EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'project' AND window_kind = 'lifetime')
+            AND NOT EXISTS (SELECT 1 FROM billable_policies WHERE scope_type = 'company' AND window_kind = 'lifetime')
+            AND ce.project_id = ANY(ARRAY(
+              SELECT scope_id FROM billable_policies WHERE scope_type = 'project' AND window_kind = 'lifetime'
+            ))
+          `)}
         ),
         pending_runs AS MATERIALIZED (
-          SELECT
-            hr.agent_id,
-            hr.usage_json->'ledgerScope'->>'projectId' AS project_id,
-            hr.status,
-            hr.finished_at,
-            coalesce(hr.usage_json->>'accountingLateReceiptPending', 'false') = 'true' AS late_receipt_debt,
-            CASE
-              WHEN hr.cost_accounted_at IS NULL
-                AND coalesce(hr.usage_json->>'billingType', '') NOT IN ('subscription_included', 'subscription')
-              THEN CASE
-                WHEN jsonb_typeof(hr.usage_json->'budgetExposure') = 'object'
-                  AND jsonb_typeof(hr.usage_json->'budgetExposure'->'sourceId') = 'string'
-                  AND jsonb_typeof(hr.usage_json->'budgetExposure'->'sequence') = 'number'
-                THEN coalesce(${projectedLiveCost}, 0)
-                ELSE coalesce(${projectedLiveCost}, ${legacyLiveCost}, 0)
-              END
-              ELSE 0
-            END AS live_cost
-          FROM ${heartbeatRuns} AS hr
-          WHERE EXISTS (SELECT 1 FROM billable_policies)
-            AND hr.company_id = ${companyId}
-            AND hr.cost_accounting_pending = true
+          ${pendingRunsBranchSql(sql`hr.status IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')`)}
+          UNION ALL
+          ${pendingRunsBranchSql(sql`hr.status IN ('queued', 'running', 'scheduled_retry')`)}
         ),
         unknown_browser_runs AS MATERIALIZED (
           SELECT
@@ -1375,6 +1491,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             ON i.id = bus.issue_id AND i.company_id = bus.company_id
           WHERE EXISTS (SELECT 1 FROM billable_policies WHERE unpriced_usage_policy <> 'allow')
             AND bus.company_id = ${companyId}
+            ${agentOnlyFilter(sql`bus.agent_id`)}
             AND (
               (${hasBrowserHoldExpr}
                 AND ${browserHoldExpr}->>'state' = 'held'
@@ -1602,6 +1719,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           LEFT JOIN ${projects} AS p ON bi.scope_type = 'project' AND bi.scope_id = p.id
           WHERE bi.company_id = ${companyId}
             AND bi.status = 'open'
+            ${scopeRecordFilter(sql`bi`)}
         )
         SELECT
           EXISTS (SELECT 1 FROM ${companies} WHERE id = ${companyId}) AS company_exists,
@@ -2265,7 +2383,8 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
   return {
     listPolicies: (companyId: string) => withAccountingReadSnapshot(db, companyId,
       tx => budgetServiceInTransaction(tx).listPolicies(companyId)),
-    overview: (companyId: string) => budgetServiceInTransaction(db).overview(companyId),
+    overview: (companyId: string, scopeFilter?: { scopeType: BudgetScopeType; scopeId: string }) =>
+      budgetServiceInTransaction(db).overview(companyId, scopeFilter),
     dashboardCounts: async (companyId: string): Promise<BudgetDashboardCounts> => {
       const rows = (await db.execute(sql`
         WITH incident_counts AS (

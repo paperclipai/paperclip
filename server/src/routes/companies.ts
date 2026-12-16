@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { assertSupportSessionMayMintCredentials, isCloudSupportSession } from "../services/cloud-support-session.js";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { and, count as countFn, eq } from "drizzle-orm";
@@ -544,7 +545,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       from: parseDateQuery(req.query.from, "from"),
       to: parseDateQuery(req.query.to, "to"),
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
-      includePayload: parseBooleanQuery(req.query.includePayload),
+      // The payload packages the transcript of a run.
+      includePayload: parseBooleanQuery(req.query.includePayload) && !isCloudSupportSession(req.actor),
     });
     res.json(traces);
   });
@@ -581,7 +583,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
    * Export routes stay open either way — they are the tenant's
    * data-portability escape hatch.
    */
-  const importFloor = (_req: Request, _res: Response, next: NextFunction) => {
+  const importFloor = (req: Request, _res: Response, next: NextFunction) => {
     if (isCloudManagedInstance()) {
       throw forbidden("Company import is disabled on cloud-managed instances", {
         code: "cloud_managed",
@@ -592,6 +594,8 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
         code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE,
       });
     }
+    // An import can create webhook triggers and agents.
+    assertSupportSessionMayMintCredentials(req.actor);
     next();
   };
   // COMPANY_IMPORT_TRANSFERS_ROUTE_PATH nests under the import path, so these

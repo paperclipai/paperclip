@@ -618,16 +618,23 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
   }
   async function claim(input: {
     assertAuthority: () => Promise<void>;
+    newRun?: boolean;
     signal?: AbortSignal;
   }) {
     const deadline = Date.now() + HEAD_VISIBILITY_WAIT_MS;
-    let current = await head(input.signal);
+    let skippedInitialHead = input.newRun === true;
+    let current = skippedInitialHead ? null : await head(input.signal);
     for (let wait = 250; ; wait = Math.min(wait * 2, 4_000)) {
       try {
         return await claimFrom(current, input);
       } catch (error) {
         if (!(error instanceof ObjectJournalConflictError) || Date.now() + wait > deadline) throw error;
         if (!current) {
+          if (skippedInitialHead) {
+            skippedInitialHead = false;
+            current = await head(input.signal);
+            if (current) continue;
+          }
           await delay(wait, undefined, { signal: input.signal });
           current = await head(input.signal);
           continue;
@@ -650,9 +657,12 @@ export function createObjectByteJournal(options: ObjectByteJournalOptions) {
     signal?: AbortSignal;
   }) {
     if (current?.head.deleted) throw new ObjectJournalConflictError();
+    const alreadyQualified = qualifiedProviders.has(provider);
     await input.assertAuthority();
-    await qualifyConditionalWrites(provider, prefix, input.signal);
-    await input.assertAuthority();
+    if (!alreadyQualified) {
+      await qualifyConditionalWrites(provider, prefix, input.signal);
+      await input.assertAuthority();
+    }
     const value: ObjectJournalHead = {
       v: 1,
       owner: randomUUID(),

@@ -1724,7 +1724,7 @@ async function prepareHeartbeatWorkspaceLocked(
   const environmentAcquireStartedAtMs = workspaceAcquireStartedAtMs ?? Date.now();
   let acquiredEnvironment: Awaited<
     ReturnType<typeof envOrchestrator.acquireForRun>
-  >;
+  > | undefined;
   try {
     await controllerLease.assertOwned();
     const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
@@ -1776,6 +1776,7 @@ async function prepareHeartbeatWorkspaceLocked(
     input.signal?.throwIfAborted();
     acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
       ...environmentAcquisitionInput(persistedExecutionWorkspace, executionWorkspace.projectId, executionWorkspace.additionalWorkspaces),
+      deferActivityLog: true,
       ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
         leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
         providerLeaseId: sandboxRecovery.providerLeaseId,
@@ -1792,6 +1793,7 @@ async function prepareHeartbeatWorkspaceLocked(
       attributes: { adapter: agent.adapterType },
     });
   } catch (error) {
+    await acquiredEnvironment?.activityLogPromise?.catch(() => {});
     nativeRunnerPreparationSpans.push({
       name: "environment.acquire",
       parentName: "task.provider_session",
@@ -1803,7 +1805,12 @@ async function prepareHeartbeatWorkspaceLocked(
     throw error;
   }
   const selectedEnvironment = acquiredEnvironment.environment;
-  assertAllowedEnvironment(selectedEnvironment);
+  try {
+    assertAllowedEnvironment(selectedEnvironment);
+  } catch (error) {
+    await acquiredEnvironment.activityLogPromise?.catch(() => {});
+    throw error;
+  }
   let activeEnvironmentLease = {
     environment: acquiredEnvironment.environment,
     lease: acquiredEnvironment.lease,
@@ -1852,6 +1859,7 @@ async function prepareHeartbeatWorkspaceLocked(
       assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
       duplexObservabilityRecorder,
     }));
+    await acquiredEnvironment.activityLogPromise;
     nativeRunnerPreparationSpans.push({
       name: "environment.workspace.realize",
       parentName: "task.provider_session",
@@ -1860,6 +1868,7 @@ async function prepareHeartbeatWorkspaceLocked(
       attributes: { driver: selectedEnvironment.driver },
     });
   } catch (error) {
+    await acquiredEnvironment.activityLogPromise?.catch(() => {});
     nativeRunnerPreparationSpans.push({
       name: "environment.workspace.realize",
       parentName: "task.provider_session",

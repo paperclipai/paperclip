@@ -1,5 +1,5 @@
 {
-  "id": "ee479b61-55a7-43d9-afad-d4e015c93740",
+  "id": "a9ecb5f1-85ff-4cf1-add3-b58af4d1c260",
   "prevId": "88cad7ef-b0bb-475b-ad5c-a38e062cb09b",
   "version": "7",
   "dialect": "postgresql",
@@ -1649,40 +1649,6 @@
           ],
           "isUnique": false,
           "where": "\"activity_log\".\"entity_type\" = 'issue' AND \"activity_log\".\"agent_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "activity_log_company_agent_files_updated_idx": {
-          "name": "activity_log_company_agent_files_updated_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "entity_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
-            },
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": false,
-              "nulls": "first"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"activity_log\".\"entity_type\" = 'agent' AND \"activity_log\".\"action\" IN ('agent.files_updated', 'agent.instructions_file_updated')",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -24192,6 +24158,24 @@
         "dispatch_lease_expires_at": {
           "name": "dispatch_lease_expires_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "internal_url": {
+          "name": "internal_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "process_role": {
+          "name": "process_role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cohort_id": {
+          "name": "cohort_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }

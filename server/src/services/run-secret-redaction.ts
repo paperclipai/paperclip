@@ -25,6 +25,11 @@ const REGISTRY_KEY = "paperclipSecretRedactions";
 const OUTPUT_SECRET_KEY = "paperclipOutputSecretRedactions";
 // Project only the registry: run contexts can contain megabytes of prompt data.
 const registrySnapshot = sql`jsonb_build_object('paperclipSecretRedactions', ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions')`;
+const hasRegisteredSecretRedactions = sql<boolean>`case
+  when jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
+  then jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
+  else false
+end`;
 
 export function runSecretRedactionVersionSql() {
   return sql<string>`md5(coalesce((${heartbeatRuns.contextSnapshot}->${REGISTRY_KEY})::text, ''))`;
@@ -237,12 +242,78 @@ export function createRunSecretRedactionRegistry(db: Db) {
       .from(heartbeatRuns)
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
+        hasRegisteredSecretRedactions,
         or(
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`,
         ),
       ));
     return valuesForRuns(rows);
+  }
+
+  async function prepareRedactorForIssues(companyId: string, issueIds: readonly string[]) {
+    const uniqueIds = [...new Set(issueIds.filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      return <T>(_issueId: string, value: T): T => redactRegisteredSecretValues(value, []);
+    }
+    const requestedSet = new Set(uniqueIds);
+    const rows = await db
+      .select({
+        contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+        paperclipIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id'`,
+        contextSnapshot: registrySnapshot,
+      })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          hasRegisteredSecretRedactions,
+          or(
+            sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])`,
+            sql`(${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])`,
+          ),
+        ),
+      );
+    const entriesByIssue = new Map<string, Map<string, RegistryEntry>>();
+    const addEntries = (issueId: string | null | undefined, entries: RegistryEntry[]) => {
+      if (!issueId || !requestedSet.has(issueId) || entries.length === 0) return;
+      let map = entriesByIssue.get(issueId);
+      if (!map) {
+        map = new Map();
+        entriesByIssue.set(issueId, map);
+      }
+      for (const entry of entries) {
+        if (!map.has(entry.fingerprintSha256)) {
+          map.set(entry.fingerprintSha256, entry);
+        }
+      }
+    };
+    for (const row of rows) {
+      const entries = registryEntries(row.contextSnapshot);
+      if (entries.length === 0) continue;
+      addEntries(row.contextIssueId, entries);
+      addEntries(row.paperclipIssueId, entries);
+    }
+    const resolved = new Map<string, Promise<string>>();
+    const valuesByIssue = new Map(
+      await Promise.all(
+        [...entriesByIssue.entries()].map(async ([issueId, entryMap]) => {
+          const values = await Promise.all(
+            [...entryMap.values()].map((entry) => {
+              let pending = resolved.get(entry.fingerprintSha256);
+              if (!pending) {
+                pending = provider.resolveVersion({ material: entry.material, externalRef: null });
+                resolved.set(entry.fingerprintSha256, pending);
+              }
+              return pending;
+            }),
+          );
+          return [issueId, values.sort((left, right) => right.length - left.length)] as const;
+        }),
+      ),
+    );
+    return <T>(issueId: string, value: T): T =>
+      redactRegisteredSecretValues(value, valuesByIssue.get(issueId) ?? []);
   }
 
   async function notificationValuesForIssue(companyId: string, issueId: string) {
@@ -325,6 +396,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
     register: (companyId: string, runId: string, value: string) =>
       registerEncryptedValues(db, REGISTRY_KEY, companyId, runId, [value]),
     prepareRedactorForRuns,
+    prepareRedactorForIssues,
     redactForRuns: async <T extends { id: string }>(
       companyId: string,
       runs: T[],
