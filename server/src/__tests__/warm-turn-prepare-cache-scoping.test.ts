@@ -4,6 +4,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   chatEndpoints,
+  companySecretBindings,
+  companySecrets,
   connectionGrantDelegations,
   connectionGrants,
   projectAccessMembers,
@@ -16,6 +18,7 @@ import {
 } from "@paperclipai/db";
 import * as agentObservability from "../services/agent-observability.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
+import { secretService } from "../services/secrets.js";
 import {
   WarmTurnPrepareCache,
   diffFingerprints,
@@ -439,5 +442,202 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     });
     const afterOwnBinding = await readFp();
     expect(diffFingerprints(afterCompanyEntry, afterOwnBinding)).toEqual(["toolProfileBindingsRev"]);
+  });
+
+  it("ignores OAuth refresh, health-check, grant-usage, and other-agent churn on secretsRev, toolConnectionsRev, and connectionGrantsRev while invalidating on real config changes", async () => {
+    const f = await harness.seedFixture();
+    const { db } = harness;
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "Other OAuth Bot",
+      adapterType: "paperclip_runner",
+      status: "idle",
+      adapterConfig: { provider: "codex" },
+      runtimeConfig: {},
+    });
+    const secretsSvc = secretService(db);
+    const createdSecret = await secretsSvc.create(
+      f.companyId,
+      { name: "OAuth Token Secret", provider: "local_encrypted", value: "token-v1" },
+      { userId: f.userId },
+    );
+    const [app] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      name: "OAuth App",
+      type: "mcp_http",
+    }).returning();
+    const [conn] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: app!.id,
+      name: "OAuth Conn",
+      uid: `oauth-conn-${randomUUID().slice(0, 8)}`,
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+    }).returning();
+    const [orgGrant] = await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "organization",
+      status: "active",
+      providerTenant: {
+        oauth: {
+          strategy: "oauth2",
+          scopes: ["read"],
+          accessTokenExpiresAt: "2026-12-16T12:00:00Z",
+          refreshedAt: "2026-12-16T11:00:00Z",
+          refreshLease: { id: "lease-1", expiresAt: "2026-12-16T11:01:00Z" },
+        },
+        github: {
+          userId: "123",
+          login: "octocat",
+          installationCount: 1,
+          repositoryCount: 1,
+          repositorySelection: "all",
+          installationIds: ["1"],
+          installationOwnerLogins: ["octocat"],
+          accessRevision: "rev-1",
+          lastAccessRefreshAt: "2026-12-16T11:00:00Z",
+          lastWebhookAt: "2026-12-16T11:00:00Z",
+        },
+      },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "user",
+      subjectUserId: f.userId,
+      status: "active",
+      providerTenant: { oauth: null as never },
+    });
+
+    const readFp = async () => {
+      const res = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        issueId: f.issueId,
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error("fingerprint read failed");
+      return res.fingerprint;
+    };
+
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    const turn1 = await harness.runPrepare(f, cache);
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+
+    const base = await readFp();
+
+    await secretsSvc.rotate(
+      createdSecret.id,
+      { value: "token-v2-refreshed", preserveAiSessionEpoch: true },
+      { userId: f.userId },
+    );
+    await db.update(companySecrets)
+      .set({ lastResolvedAt: new Date(Date.now() + 5_000), updatedAt: new Date(Date.now() + 5_000) })
+      .where(eq(companySecrets.id, createdSecret.id));
+    await db.insert(companySecretBindings).values({
+      companyId: f.companyId,
+      secretId: createdSecret.id,
+      targetType: "agent",
+      targetId: otherAgentId,
+      configPath: "env.OTHER_BOT_KEY",
+    });
+    await db.update(toolConnections)
+      .set({
+        healthStatus: "healthy",
+        healthMessage: "ok",
+        healthCheckedAt: new Date(Date.now() + 5_000),
+        lastHealthAt: new Date(Date.now() + 5_000),
+        lastCatalogRefreshAt: new Date(Date.now() + 5_000),
+        lastError: null,
+        updatedAt: new Date(Date.now() + 5_000),
+      })
+      .where(eq(toolConnections.id, conn!.id));
+    await db.update(connectionGrants)
+      .set({
+        lastUsedAt: new Date(Date.now() + 5_000),
+        updatedAt: new Date(Date.now() + 5_000),
+        providerTenant: {
+          oauth: {
+            strategy: "oauth2",
+            scopes: ["read"],
+            accessTokenExpiresAt: "2026-12-16T13:00:00Z",
+            refreshedAt: "2026-12-16T12:00:00Z",
+            refreshLease: { id: "lease-2", expiresAt: "2026-12-16T12:01:00Z" },
+          },
+          github: {
+            userId: "123",
+            login: "octocat",
+            installationCount: 1,
+            repositoryCount: 1,
+            repositorySelection: "all",
+            installationIds: ["1"],
+            installationOwnerLogins: ["octocat"],
+            accessRevision: "rev-1",
+            lastAccessRefreshAt: "2026-12-16T12:00:00Z",
+            lastWebhookAt: "2026-12-16T12:00:00Z",
+          },
+        },
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "agent",
+      subjectAgentId: otherAgentId,
+      status: "active",
+    });
+
+    expect(diffFingerprints(base, await readFp())).toEqual([]);
+
+    const turn2 = await harness.runPrepare(f, cache);
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+
+    await secretsSvc.rotate(
+      createdSecret.id,
+      { value: "token-v3-manual-rotate" },
+      { userId: f.userId },
+    );
+    const afterManualRotate = await readFp();
+    expect(diffFingerprints(base, afterManualRotate)).toEqual(["secretsRev"]);
+
+    await db.insert(companySecretBindings).values({
+      companyId: f.companyId,
+      secretId: createdSecret.id,
+      targetType: "agent",
+      targetId: f.agentId,
+      configPath: "env.OWN_BOT_KEY",
+    });
+    const afterOwnSecretBinding = await readFp();
+    expect(diffFingerprints(afterManualRotate, afterOwnSecretBinding)).toEqual(["secretsRev"]);
+
+    await db.update(toolConnections)
+      .set({ agentInstructions: { text: "Updated standing guidance" } as never, updatedAt: new Date(Date.now() + 10_000) })
+      .where(eq(toolConnections.id, conn!.id));
+    const afterConnConfigChange = await readFp();
+    expect(diffFingerprints(afterOwnSecretBinding, afterConnConfigChange)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(connectionGrants)
+      .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 10_000) })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterGrantStatusChange = await readFp();
+    expect(diffFingerprints(afterConnConfigChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: conn!.id,
+      kind: "agent",
+      subjectAgentId: f.agentId,
+      status: "active",
+    });
+    const afterOwnAgentGrant = await readFp();
+    expect(diffFingerprints(afterGrantStatusChange, afterOwnAgentGrant)).toEqual(["connectionGrantsRev"]);
   });
 });

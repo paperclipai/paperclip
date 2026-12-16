@@ -845,6 +845,24 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
   };
+  const canStoreWarmCache = Boolean(
+    warmEligible &&
+    !hasStoredVersions &&
+    warmCacheKey &&
+    preAiResolvedConfig &&
+    preAiSecretKeys &&
+    preAiIdentityRedactorValues,
+  );
+  const storeStartedAtMs = Date.now();
+  const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
+  const afterFpPromise = canStoreWarmCache && warmCacheKey && beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
+    ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+        ...warmCacheKey,
+        selectedEnvironmentId,
+        wakeCommentIds,
+      })
+    : Promise.resolve(null);
+  afterFpPromise.catch(() => null);
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
@@ -872,22 +890,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         : ({ mode: "enabled" } as const);
   const observabilityMode: WarmTurnObservabilityCacheMode = observabilityCache.mode;
   if (
-    warmEligible &&
-    !hasStoredVersions &&
+    canStoreWarmCache &&
     warmCacheKey &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
     preAiIdentityRedactorValues
   ) {
-    const storeStartedAtMs = Date.now();
-    const beforeFp = warmBeforeFingerprintResult.status === "fulfilled" ? warmBeforeFingerprintResult.value : null;
-    const afterFp = beforeFp && beforeFp.ok && beforeFp.wakeCommentSkillMentions === 0
-      ? await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
-          ...warmCacheKey,
-          selectedEnvironmentId,
-          wakeCommentIds,
-        })
-      : null;
+    const afterFp = await afterFpPromise;
     const changedFields = beforeFp?.ok && afterFp?.ok
       ? diffFingerprints(beforeFp.fingerprint, afterFp.fingerprint)
       : undefined;
