@@ -19,6 +19,7 @@ import {
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
 import { normalizeKey } from "../identifiers.js";
+import { isCompanyManagedProfile } from "./native-assignment.js";
 import { createRequestPromiseMemo } from "../../../lib/request-promise-memo.js";
 import { toProfile, toProfileEntry, toProfileBinding, profileCatalogColumns, profileReviewCatalogColumns, pendingNewToolsForProfile, countPendingNewToolsForProfile, createCatalogById, createProfileCatalogStats, buildProfileDetails, profileSummaryEntryColumns, summarizeProfile } from "./projection.js";
 
@@ -400,7 +401,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         defaultAction: toolProfiles.defaultAction,
         createdAt: toolProfiles.createdAt,
         newToolsReviewedAt: toolProfiles.newToolsReviewedAt,
-      }).from(toolProfiles).where(eq(toolProfiles.companyId, companyId)).orderBy(desc(toolProfiles.updatedAt));
+      }).from(toolProfiles).where(and(eq(toolProfiles.companyId, companyId), isCompanyManagedProfile)).orderBy(desc(toolProfiles.updatedAt));
       if (!profiles.length) return [];
       const ids = profiles.map(profile => profile.id);
       const [entryGroups, bindings, catalog, companyAgents] = await Promise.all([
@@ -459,7 +460,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         const profiles = await db
           .select()
           .from(toolProfiles)
-          .where(eq(toolProfiles.companyId, companyId))
+          .where(and(eq(toolProfiles.companyId, companyId), isCompanyManagedProfile))
           .orderBy(desc(toolProfiles.updatedAt));
         if (profiles.length === 0) return [];
         const profileIds = profiles.map((profile) => profile.id);
