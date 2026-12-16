@@ -595,9 +595,11 @@ describe("managed GitHub launcher environment", () => {
       installCommand: `cp ${ssh.shellQuote(path.join(fixture.bin, "claude"))} ${ssh.shellQuote(path.join(fixture.bin, "fixture-cli"))}`,
     });
     expect(fixture.runner.execute.mock.calls).toHaveLength(3);
-    for (const [input] of fixture.runner.execute.mock.calls) {
-      expect(input.env).toEqual({ ...env, BASH_ENV: "", ENV: "" });
-    }
+    expect(fixture.runner.execute.mock.calls.map(([input]) => input.env)).toEqual([
+      env,
+      { ...env, BASH_ENV: "", ENV: "" },
+      env,
+    ]);
   });
 
   it("checks command availability with the launch environment, not the provider default", async () => {
