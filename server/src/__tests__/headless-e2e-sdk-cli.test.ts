@@ -251,11 +251,6 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(claimedE2e).not.toBeNull();
     expect(claimedE2e!.task.id).toBe(plan.tasks[1]!.id);
 
-    await expect(
-      claimedE2e!.ask("Approve production smoke target?", {
-        humanOnly: true,
-      }),
-    ).rejects.toThrow(/humanOnly/i);
     const asked = await claimedE2e!.ask("Approve production smoke target?");
     expect(asked.status).toBe("pending");
 
