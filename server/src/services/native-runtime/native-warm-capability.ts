@@ -1,3 +1,4 @@
+import { agentHarnessName } from "@paperclipai/shared";
 import { resolvePaperclipRunnerProviderProfile, type PaperclipRunnerProviderProfile } from "./provider-profile.js";
 
 type WarmProviderSelection = { backend: PaperclipRunnerProviderProfile["backend"]; acpxAgent?: unknown };
@@ -138,4 +139,30 @@ export function defaultsRemoteSandboxRunToWarm(input: {
   return input.reusableLeaseSupported
     && defaultsToWarmFollowUp(input.profile, "remote_sandbox")
     && (input.managedAi === null || supportsManagedNativeWarmSession(input.profile, input.managedAi.attribution));
+}
+
+/** Harnesses proven to stay warm on a plugin Runner-task driver without a declaration. */
+const PROVEN_WARM_TASK_HARNESSES = ["claude_local", "codex_local"];
+
+/**
+ * The harnesses (`supportedAdapters` names) a plugin Runner-task driver may keep
+ * warm: the proven ones and those it declares in `warmAdapters`. A new run of any
+ * other harness uses one turn at a time whatever lifecycle is saved, also when an
+ * older or not yet refreshed plugin manifest carries no declaration.
+ */
+export function warmHarnessesForTaskDriver(driver: { warmTaskVersion?: 1; warmAdapters?: readonly string[] }): string[] {
+  return driver.warmTaskVersion === 1 ? [...new Set([...PROVEN_WARM_TASK_HARNESSES, ...driver.warmAdapters ?? []])] : [];
+}
+
+/**
+ * The harness name of a new Runner run on a plugin environment, for the driver's
+ * warm list. Undefined for a run that recovers with its admitted lifecycle.
+ */
+export function newTaskHostRunHarness(driver: string, run: {
+  adapterType?: string | null;
+  adapterConfig?: Record<string, unknown>;
+  admittedLifecycleMode?: "warm" | "per_turn";
+}): string | undefined {
+  return driver === "plugin" && run.adapterType === "paperclip_runner" && !run.admittedLifecycleMode
+    ? agentHarnessName(run.adapterType, run.adapterConfig) : undefined;
 }

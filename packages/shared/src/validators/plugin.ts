@@ -174,6 +174,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   freshWorkspaceVersion: z.literal(1).optional(),
   creationOperationVersion: z.literal(1).optional(),
   warmTaskVersion: z.literal(1).optional(),
+  warmAdapters: z.array(z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,63}$/)).max(64).optional(),
   sessionHandoffVersion: z.literal(1).optional(),
   protectedEnvironmentKeys: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/)).max(64).optional(),
   driverKey: z.string().min(1).regex(
@@ -204,6 +205,18 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   supportsSetupTokenLogin: z.boolean().optional(),
   configSchema: jsonSchemaSchema,
 }).strict().superRefine((driver, ctx) => {
+  if (driver.warmAdapters) {
+    if (new Set(driver.warmAdapters).size !== driver.warmAdapters.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Warm adapters must be unique", path: ["warmAdapters"] });
+    }
+    const unsupported = driver.supportedAdapters ? driver.warmAdapters.filter((adapter) => !driver.supportedAdapters!.includes(adapter)) : [];
+    if (unsupported.length > 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Warm adapters must be listed in supportedAdapters (${unsupported.join(", ")})`, path: ["warmAdapters"] });
+    }
+    if (driver.supportsTasks !== true || driver.warmTaskVersion !== 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a Runner task environment driver with warmTaskVersion 1 declares warm adapters", path: ["warmAdapters"] });
+    }
+  }
   if (driver.supportedAdapters) {
     const adapters = driver.supportedAdapters;
     if (new Set(adapters).size !== adapters.length) {

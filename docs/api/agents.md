@@ -122,6 +122,17 @@ instance default when it has none):
 reports the list on the `paperclip_runner` entry as `supportedAdapters`, and
 adapters outside it as having no supported runners.
 
+The same entry reports `warmAdapters`: the harnesses this environment can keep
+warm between runs, with the names that `supportedAdapters` uses. A new run of any
+other harness uses one turn at a time, whatever lifecycle the agent has saved.
+
+- `claude_local` and `codex_local` are in the list when the driver supports warm
+  tasks. The driver adds others with `warmAdapters` in its own declaration.
+- An empty list means that the driver supports no warm tasks, so every harness
+  uses one turn at a time.
+- The field is absent when the environment does not run Paperclip Runner tasks
+  through a plugin. The agent's saved lifecycle then applies as usual.
+
 ## Pause Agent
 
 ```
