@@ -6,6 +6,7 @@ import {
   agents, applyPendingMigrations, companies, createDb, heartbeatRuns, toolApplications, toolCatalogEntries,
   toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
 } from "@paperclipai/db";
+import type { ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView } from "@paperclipai/shared";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -217,7 +218,7 @@ describeDatabase("effective tool assignments", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { toolCatalogEntries }, capture);
-      let singleEffective: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      let singleEffective: ToolProfileEffectiveSummary;
       try {
         singleEffective = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
       } finally {
@@ -493,7 +494,7 @@ describeDatabase("effective tool assignments", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
-      let emptySummary: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      let emptySummary: ToolProfileEffectiveSummaryView;
       try {
         emptySummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
       } finally {
@@ -550,7 +551,7 @@ describeDatabase("effective tool assignments", () => {
       const events: Array<Record<string, unknown>> = [], now = Date.now();
       const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
       installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
-      let allowedSummary: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      let allowedSummary: ToolProfileEffectiveSummaryView;
       try {
         allowedSummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
       } finally {

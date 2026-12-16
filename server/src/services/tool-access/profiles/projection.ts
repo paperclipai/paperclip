@@ -1,5 +1,5 @@
 import { toolApplications, toolCatalogEntries, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolCatalogEntry, ToolProfile, ToolProfileBinding, ToolProfileEffectiveSummary, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import type { ToolCatalogSummaryEntry, ToolProfile, ToolProfileBinding, ToolProfileEffectiveSummaryView, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
 
 export function toProfile(row: typeof toolProfiles.$inferSelect): ToolProfile {
   return {
@@ -83,21 +83,10 @@ export type ProfileEffectiveSummaryCatalogEntry = Pick<
   keyof typeof profileEffectiveSummaryCatalogColumns
 >;
 
-export type ProfileEffectiveSummaryTool = {
-  id: string;
-  connectionId: string;
-  toolName: string;
-  title: string | null;
-  riskLevel: ToolCatalogEntry["riskLevel"];
-  isReadOnly: boolean;
-  isWrite: boolean;
-  isDestructive: boolean;
-};
-
 export function toSummaryCatalogEntry(
   row: ProfileEffectiveSummaryCatalogEntry,
-): ToolCatalogEntry {
-  const summary: ProfileEffectiveSummaryTool = {
+): ToolCatalogSummaryEntry {
+  return {
     id: row.id,
     connectionId: row.connectionId,
     toolName: row.toolName,
@@ -107,12 +96,11 @@ export function toSummaryCatalogEntry(
     isWrite: row.isWrite,
     isDestructive: row.isDestructive,
   };
-  return summary as ToolCatalogEntry;
 }
 
 export function projectEffectiveToolProfileSummary(
-  result: ToolProfileEffectiveSummary,
-): ToolProfileEffectiveSummary {
+  result: ToolProfileEffectiveSummaryView,
+): ToolProfileEffectiveSummaryView {
   return {
     ...result,
     profiles: result.profiles.map((profile) => ({

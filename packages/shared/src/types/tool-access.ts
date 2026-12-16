@@ -931,12 +931,34 @@ export interface ToolProfileNewToolsReviewResult {
   reviewedCatalogEntryIds: string[];
 }
 
+export type ToolCatalogSummaryEntry = Pick<
+  ToolCatalogEntry,
+  | "id"
+  | "connectionId"
+  | "toolName"
+  | "title"
+  | "riskLevel"
+  | "isReadOnly"
+  | "isWrite"
+  | "isDestructive"
+>;
+
 export interface ToolProfileEffectiveSummary {
   agentId: string;
   profiles: ToolProfileWithDetails[];
   entries: ToolProfileEntry[];
   bindings: ToolProfileBinding[];
   allowedTools: ToolCatalogEntry[];
+  allowedToolNames: string[];
+  installedConnections: ToolConnection[];
+}
+
+export interface ToolProfileEffectiveSummaryView {
+  agentId: string;
+  profiles: ToolProfileWithDetails[];
+  entries: ToolProfileEntry[];
+  bindings: ToolProfileBinding[];
+  allowedTools: ToolCatalogSummaryEntry[];
   allowedToolNames: string[];
   installedConnections: ToolConnection[];
 }

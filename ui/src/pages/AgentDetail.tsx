@@ -309,6 +309,14 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
 const OVERVIEW_ACTIVITY_LIMIT = 200;
 export const OVERVIEW_RECENT_TASKS_LIMIT = 5;
+
+export function selectAgentOverviewRecentIssues<T>(issues: readonly T[] | undefined): T[] {
+  // The server ranks participant issues by canonical activity (latest of
+  // updatedAt, comment time, and activity time) when queried with
+  // sortField: "updated", sortDir: "desc". Preserve that order for display so
+  // selection and rendering follow the same clock.
+  return issues ? issues.slice(0, OVERVIEW_RECENT_TASKS_LIMIT) : [];
+}
 const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
 
 export function agentOverviewRecentIssuesQueryOptions(input: {
@@ -594,7 +602,7 @@ export function AgentDetail() {
   });
 
   const assignedIssues = useMemo(
-    () => [...(allIssues ?? [])].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    () => selectAgentOverviewRecentIssues(allIssues),
     [allIssues],
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);

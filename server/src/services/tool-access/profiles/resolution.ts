@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, or, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveSummary, ToolProfileEffectiveSummaryView, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { readConnectionAccessBoundaries } from "../connection-access-boundary.js";
 import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveSummaryCatalogColumns, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
@@ -314,55 +314,72 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       .orderBy(asc(toolCatalogEntries.toolName));
   }
 
-  return {
-    getConnectionAssignmentsForAgent,
-    getEffectiveProfilesForAgent: async (
-      companyId: string,
-      agentId: string,
-      options?: { view?: "summary" | "full" },
-    ): Promise<ToolProfileEffectiveSummary> => {
-      const resolved = await resolveEffectiveProfiles(
-        companyId,
-        agentId,
-        () => loadActiveProfileCatalog(companyId),
-        (entry) => entry.id,
-      );
-      const allowedIds = resolved.allowedTools;
-      if (allowedIds.length === 0) {
-        const emptyResult = { ...resolved, allowedTools: [] };
-        return options?.view === "summary"
-          ? projectEffectiveToolProfileSummary(emptyResult)
-          : emptyResult;
-      }
-      if (options?.view === "summary") {
-        const summaryRows = await db
-          .select(profileEffectiveSummaryCatalogColumns)
-          .from(toolCatalogEntries)
-          .where(and(
-            eq(toolCatalogEntries.companyId, companyId),
-            inArray(toolCatalogEntries.id, allowedIds),
-          ));
-        const rowsById = new Map(summaryRows.map((row) => [row.id, row]));
-        const allowedTools = allowedIds
-          .map((id) => rowsById.get(id))
-          .filter((row): row is NonNullable<typeof row> => row !== undefined)
-          .map(toSummaryCatalogEntry);
-        return projectEffectiveToolProfileSummary({ ...resolved, allowedTools });
-      }
-      const fullRows = await db
-        .select()
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options: { view: "summary" },
+  ): Promise<ToolProfileEffectiveSummaryView>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options?: { view?: "full" },
+  ): Promise<ToolProfileEffectiveSummary>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options?: { view?: "summary" | "full" },
+  ): Promise<ToolProfileEffectiveSummary | ToolProfileEffectiveSummaryView>;
+  async function getEffectiveProfilesForAgent(
+    companyId: string,
+    agentId: string,
+    options?: { view?: "summary" | "full" },
+  ): Promise<ToolProfileEffectiveSummary | ToolProfileEffectiveSummaryView> {
+    const resolved = await resolveEffectiveProfiles(
+      companyId,
+      agentId,
+      () => loadActiveProfileCatalog(companyId),
+      (entry) => entry.id,
+    );
+    const allowedIds = resolved.allowedTools;
+    if (allowedIds.length === 0) {
+      const emptyResult = { ...resolved, allowedTools: [] };
+      return options?.view === "summary"
+        ? projectEffectiveToolProfileSummary(emptyResult)
+        : emptyResult;
+    }
+    if (options?.view === "summary") {
+      const summaryRows = await db
+        .select(profileEffectiveSummaryCatalogColumns)
         .from(toolCatalogEntries)
         .where(and(
           eq(toolCatalogEntries.companyId, companyId),
           inArray(toolCatalogEntries.id, allowedIds),
         ));
-      const rowsById = new Map(fullRows.map((row) => [row.id, row]));
+      const rowsById = new Map(summaryRows.map((row) => [row.id, row]));
       const allowedTools = allowedIds
         .map((id) => rowsById.get(id))
         .filter((row): row is NonNullable<typeof row> => row !== undefined)
-        .map(toCatalogEntry);
-      return { ...resolved, allowedTools };
-    },
+        .map(toSummaryCatalogEntry);
+      return projectEffectiveToolProfileSummary({ ...resolved, allowedTools });
+    }
+    const fullRows = await db
+      .select()
+      .from(toolCatalogEntries)
+      .where(and(
+        eq(toolCatalogEntries.companyId, companyId),
+        inArray(toolCatalogEntries.id, allowedIds),
+      ));
+    const rowsById = new Map(fullRows.map((row) => [row.id, row]));
+    const allowedTools = allowedIds
+      .map((id) => rowsById.get(id))
+      .filter((row): row is NonNullable<typeof row> => row !== undefined)
+      .map(toCatalogEntry);
+    return { ...resolved, allowedTools };
+  }
+
+  return {
+    getConnectionAssignmentsForAgent,
+    getEffectiveProfilesForAgent,
 
     getEffectiveToolAssignmentsForAgent: (companyId: string, agentId: string) =>
       resolveEffectiveProfiles(

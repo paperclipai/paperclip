@@ -5,6 +5,7 @@ import {
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
+  selectAgentOverviewRecentIssues,
 } from "./AgentDetail";
 
 describe("AgentDetail overview query bounds", () => {
@@ -74,5 +75,20 @@ describe("AgentDetail overview query bounds", () => {
       HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
       {},
     );
+  });
+
+  it("preserves server canonical activity ordering even when a newer-activity task has an older updatedAt", () => {
+    const serverOrdered = [
+      { id: "issue-commented-recently", updatedAt: "2026-01-01T00:00:00.000Z" },
+      { id: "issue-updated-later-no-comment", updatedAt: "2026-01-10T00:00:00.000Z" },
+      { id: "issue-older", updatedAt: "2026-01-05T00:00:00.000Z" },
+    ];
+
+    expect(selectAgentOverviewRecentIssues(serverOrdered).map((issue) => issue.id)).toEqual([
+      "issue-commented-recently",
+      "issue-updated-later-no-comment",
+      "issue-older",
+    ]);
+    expect(selectAgentOverviewRecentIssues(undefined)).toEqual([]);
   });
 });
