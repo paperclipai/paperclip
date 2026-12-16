@@ -334,4 +334,31 @@ describe("CommandPalette query bounds and search debouncing", () => {
     });
     expect(api.listLabels).toHaveBeenCalledWith(COMPANY_ID);
   });
+
+  it("does not send an unresolved label: token as literal quick search while labels are still loading", async () => {
+    vi.useFakeTimers();
+    api.listLabels.mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    api.listCompactIssues.mockClear();
+
+    await setPaletteQuery("label:bug");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    expect(api.listLabels).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).not.toHaveBeenCalled();
+  });
 });

@@ -263,6 +263,69 @@ describe("buildProjectWorkspaceSummaries", () => {
     expect(summaries[0]?.key).toBe("project:workspace-default");
   });
 
+  it("surfaces active non-shared execution workspaces with zero linked issues while excluding archived and shared workspaces", () => {
+    const summaries = buildProjectWorkspaceSummaries({
+      project: { workspaces: [], primaryWorkspace: null },
+      issues: [],
+      executionWorkspaces: [
+        createExecutionWorkspace({
+          id: "exec-orphaned",
+          mode: "isolated_workspace",
+          status: "active",
+          name: "orphaned-worktree",
+          sourceIssueId: "issue-recovered",
+        }),
+        createExecutionWorkspace({
+          id: "exec-archived",
+          mode: "isolated_workspace",
+          status: "archived",
+          name: "archived-worktree",
+        }),
+        createExecutionWorkspace({
+          id: "exec-shared-null",
+          mode: "shared_workspace",
+          status: "active",
+          projectWorkspaceId: null,
+          name: "shared-default",
+        }),
+      ],
+    });
+
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]).toMatchObject({
+      key: "execution:exec-orphaned",
+      kind: "execution_workspace",
+      workspaceName: "orphaned-worktree",
+      linkedIssueCount: 0,
+      issues: [],
+    });
+  });
+
+  it("excludes default shared execution workspaces when projectWorkspaceId falls back to the linked issue", () => {
+    const summaries = buildProjectWorkspaceSummaries({
+      project,
+      issues: [
+        createIssue({
+          id: "issue-shared-fallback",
+          projectWorkspaceId: primaryWorkspace.id,
+          executionWorkspaceId: "exec-shared-fallback",
+        }),
+      ],
+      executionWorkspaces: [
+        createExecutionWorkspace({
+          id: "exec-shared-fallback",
+          mode: "shared_workspace",
+          status: "active",
+          projectWorkspaceId: null,
+          name: "shared-fallback",
+        }),
+      ],
+    });
+
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.key).toBe("project:workspace-default");
+  });
+
   it("sorts workspaces with running services first and marks live service urls", () => {
     const summaries = buildProjectWorkspaceSummaries({
       project,

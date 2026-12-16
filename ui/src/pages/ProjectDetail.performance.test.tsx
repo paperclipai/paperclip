@@ -541,9 +541,107 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     });
 
     await vi.waitFor(() => {
-      expect(container.querySelector("[data-project-workspaces]")).not.toBeNull();
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-orphaned");
     });
     expect(container.querySelector("[data-navigate]")).toBeNull();
+  });
+
+  it("discovers Workspaces tab on a cold Configuration route for a non-primary project workspace linked to a task", async () => {
+    const secondaryWorkspace = makeWorkspace({
+      id: "workspace-secondary",
+      name: "secondary-checkout",
+      isPrimary: false,
+      runtimeConfig: null,
+      runtimeServices: [],
+    });
+    const secondaryProject = makeProject({
+      workspaces: [secondaryWorkspace],
+      primaryWorkspace: makeWorkspace({ id: "workspace-primary-other", isPrimary: true }),
+    });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
+    route.pathname = "/ACME/projects/platform-core/configuration";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [secondaryProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(secondaryProject);
+    api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listIssues.mockResolvedValue([
+      createIssue({
+        id: "issue-secondary-ws",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        projectWorkspaceId: secondaryWorkspace.id,
+        executionWorkspaceId: null,
+        title: "Secondary workspace task",
+      }),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Workspaces");
+    });
+    expect(api.listIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
+  });
+
+  it("does not show a false-positive Workspaces tab for a default shared execution workspace whose projectWorkspaceId falls back to the issue", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
+    route.pathname = "/ACME/projects/platform-core/configuration";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listExecutionWorkspaces.mockResolvedValue([
+      {
+        id: "exec-shared-null-ws",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        projectWorkspaceId: null,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        name: "default-shared",
+        status: "active",
+        deliveryState: "unknown",
+        cwd: "/workspace",
+        repoUrl: null,
+        baseRef: null,
+        branchName: null,
+        providerType: "local_fs",
+        providerRef: null,
+        sourceIssueId: "issue-shared-1",
+        derivedFromExecutionWorkspaceId: null,
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+        openedAt: new Date("2026-04-02T00:00:00.000Z"),
+        closedAt: null,
+        cleanupEligibleAt: null,
+        cleanupReason: null,
+        config: null,
+        metadata: null,
+        runtimeServices: [],
+        createdAt: new Date("2026-04-02T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      } satisfies ExecutionWorkspace,
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
+    });
+    expect(container.textContent).not.toContain("Workspaces");
+    expect(api.listIssues).not.toHaveBeenCalled();
   });
 
   it("scans large execution workspace lists in O(N) with memoization for both last-match and no-match cases", async () => {

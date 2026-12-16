@@ -67,6 +67,7 @@ const QUICK_SEARCH_DEBOUNCE_MS = 160;
 const PALETTE_QUERY_STALE_TIME_MS = 30_000;
 const LABELS_QUERY_STALE_TIME_MS = 60_000;
 const LABEL_OPERATOR_RE = /(?:^|\s)label:/i;
+const EMPTY_LABELS: Awaited<ReturnType<typeof issuesApi.listLabels>> = [];
 
 /** True when every char of `needle` appears in `haystack` in order (fuzzy). */
 function isSubsequence(needle: string, haystack: string): boolean {
@@ -147,12 +148,14 @@ export function CommandPalette() {
   );
 
   const hasLabelOperator = LABEL_OPERATOR_RE.test(query);
-  const { data: labels = [] } = useQuery({
+  const labelsQuery = useQuery({
     queryKey: queryKeys.issues.labels(selectedCompanyId!),
     queryFn: () => issuesApi.listLabels(selectedCompanyId!),
     enabled: !!selectedCompanyId && open && hasLabelOperator,
     staleTime: LABELS_QUERY_STALE_TIME_MS,
   });
+  const labels = labelsQuery.data ?? EMPTY_LABELS;
+  const waitingForLabels = hasLabelOperator && labelsQuery.data === undefined;
 
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -173,7 +176,7 @@ export function CommandPalette() {
   const [debouncedQuickSearchQuery, setDebouncedQuickSearchQuery] = useState("");
 
   useEffect(() => {
-    if (!open || quickSearchQuery.length === 0) {
+    if (!open || waitingForLabels || quickSearchQuery.length === 0) {
       setDebouncedQuickSearchQuery("");
       return;
     }
@@ -181,7 +184,7 @@ export function CommandPalette() {
       setDebouncedQuickSearchQuery(quickSearchQuery);
     }, QUICK_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [open, quickSearchQuery]);
+  }, [open, waitingForLabels, quickSearchQuery]);
 
   const { data: issues = [] } = useQuery({
     queryKey: [...queryKeys.issues.list(selectedCompanyId!), "command-palette", TASK_LIMIT],
@@ -208,7 +211,7 @@ export function CommandPalette() {
         },
         { signal },
       ),
-    enabled: !!selectedCompanyId && open && debouncedQuickSearchQuery.length > 0,
+    enabled: !!selectedCompanyId && open && !waitingForLabels && debouncedQuickSearchQuery.length > 0,
     staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 

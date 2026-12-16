@@ -227,15 +227,6 @@ function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean 
   );
 }
 
-function hasActiveNonDefaultExecutionWorkspace(project: Project | null | undefined, executionWorkspaces: readonly ExecutionWorkspace[]): boolean {
-  const primaryId = project?.primaryWorkspace?.id ?? project?.workspaces?.find((w) => w.isPrimary)?.id ?? project?.workspaces?.[0]?.id ?? null;
-  return executionWorkspaces.some((ws) =>
-    ws.status !== "archived"
-    && !(ws.mode === "shared_workspace" && (ws.projectWorkspaceId ?? null) === primaryId)
-    && (Boolean(ws.sourceIssueId) || ws.mode !== "shared_workspace"),
-  );
-}
-
 /* ── List (issues) tab content ── */
 
 function useProjectCollectionSupport(companyId: string) {
@@ -407,6 +398,7 @@ export function ProjectDetail() {
   const needsFullWorkspaceSummaries = activeTab === "workspaces";
   const needsFallbackWorkspaceProbe =
     Boolean(project) && isolatedWorkspacesEnabled && !intrinsicWorkspaceTab && activeTab !== "workspaces";
+  const canReuseTasksTabForWorkspaceProbe = activeTab === "list" && showAgentCreatedTasks;
   const workspaceTabExecutionWorkspacesQuery = useQuery({
     queryKey: resolvedProjectId && resolvedCompanyId
       ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: resolvedProjectId })
@@ -421,7 +413,11 @@ export function ProjectDetail() {
     isLoading: isWorkspaceTabExecutionWorkspacesLoading,
   } = workspaceTabExecutionWorkspacesQuery;
   const workspaceTabExecutionWorkspacesView = useQueryView(workspaceTabExecutionWorkspacesQuery);
-  const shouldFetchUnfilteredWorkspaceIssues = needsFullWorkspaceSummaries;
+  // Only fetch the unfiltered project issues list on the Workspaces tab itself, or when a
+  // project has non-primary project workspaces whose visibility depends on issue links.
+  const shouldFetchUnfilteredWorkspaceIssues =
+    needsFullWorkspaceSummaries ||
+    (needsFallbackWorkspaceProbe && hasNonPrimaryProjectWorkspaces && !canReuseTasksTabForWorkspaceProbe);
   const workspaceTabIssuesQuery = useQuery({
     queryKey: resolvedProjectId && resolvedCompanyId
       ? queryKeys.issues.listByProject(resolvedCompanyId, resolvedProjectId)
@@ -444,18 +440,14 @@ export function ProjectDetail() {
       executionWorkspaces: workspaceTabExecutionWorkspaces,
     });
   }, [project, isolatedWorkspacesEnabled, candidateWorkspaceIssues, workspaceTabExecutionWorkspaces]);
-  const hasFallbackExecutionWorkspace = useMemo(
-    () => hasActiveNonDefaultExecutionWorkspace(project, workspaceTabExecutionWorkspaces),
-    [project, workspaceTabExecutionWorkspaces],
-  );
-  // Keep the same visibility rule before and after opening Workspaces so an active isolated
-  // workspace with no remaining linked tasks never bounces the user back to Tasks.
-  const showWorkspacesTab =
-    isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0 || hasFallbackExecutionWorkspace);
+  const showWorkspacesTab = isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0);
   const workspaceTabReconnecting =
     workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
-  const fallbackIssuesLoading =
-    activeTab === "list" && hasNonPrimaryProjectWorkspaces ? projectIssuesQuery.isLoading : false;
+  const fallbackIssuesLoading = shouldFetchUnfilteredWorkspaceIssues
+    ? isWorkspaceTabIssuesLoading
+    : activeTab === "list" && hasNonPrimaryProjectWorkspaces
+      ? projectIssuesQuery.isLoading
+      : false;
   const workspaceTabDecisionLoaded = needsFullWorkspaceSummaries
     ? experimentalSettingsQuery.isFetched &&
       (!isolatedWorkspacesEnabled ||
