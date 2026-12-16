@@ -1,3 +1,4 @@
+import { Ajv2020 } from "ajv/dist/2020.js";
 import type {
   AppendedEventReceipt,
   CompleteControlPlaneRunInput,
@@ -37,6 +38,12 @@ import {
   type CapabilityWakeContext,
 } from "./capability-control-plane-types.js";
 import { parseFrontmatterMarkdown, validateSkillFrontmatter } from "./skill-frontmatter.generated.js";
+import {
+  FinishTaskInputError,
+  mergeMockSchemaBlocks,
+  parseMockSchemaRef,
+  type CapabilitySchemaBlock,
+} from "./finish-task-payload.js";
 
 const DEFAULT_WAKE: CapabilityWakeContext = { reason: "manual", payload: {} };
 
@@ -1139,9 +1146,64 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
       }
       case "finish_task": {
         requireText(command.summary, "completion summary");
+        const collectedBlocks: CapabilitySchemaBlock[] = clone(command.schemaBlocks ?? []);
+        let parsedRef: ReturnType<typeof parseMockSchemaRef> | null = null;
+        if (task.resultSchemaRef) {
+          try {
+            parsedRef = parseMockSchemaRef(task.resultSchemaRef);
+          } catch (err) {
+            throw new CapabilityMockControlPlaneError(
+              "semantic_rule_violation",
+              err instanceof Error ? err.message : `Invalid resultSchemaRef '${task.resultSchemaRef}'.`,
+            );
+          }
+        }
+        if (command.output !== undefined) {
+          if (!parsedRef) {
+            throw new CapabilityMockControlPlaneError(
+              "semantic_rule_violation",
+              "Structured output requires resultSchemaRef (<name>@<version>) on the task, or pass explicit schemaBlocks: [{ schema, version, data }] instead.",
+            );
+          }
+          collectedBlocks.push({
+            schema: parsedRef.name,
+            version: parsedRef.version,
+            data: clone(command.output),
+          });
+        }
+        if (parsedRef && task.resultSchema) {
+          const matchingBlocks = collectedBlocks.filter(
+            (block) => block.schema === parsedRef.name && block.version === parsedRef.version,
+          );
+          if (matchingBlocks.length > 0) {
+            const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: false });
+            const validate = ajv.compile(task.resultSchema);
+            for (const block of matchingBlocks) {
+              if (!validate(block.data)) {
+                const detail = (validate.errors ?? [])
+                  .map((err) => `${err.instancePath || "/"} ${err.message ?? "invalid"}`.trim())
+                  .join("; ");
+                throw new CapabilityMockControlPlaneError(
+                  "semantic_rule_violation",
+                  `Structured result failed validation for schema '${parsedRef.ref}': ${detail || "validation failed"}`,
+                );
+              }
+            }
+          }
+        }
         this.#transitionTask(run, task, "done", command.kind);
         task.completedAt = this.#now();
-        const comment = this.#appendComment(task.id, run.actorId, command.summary);
+        let persistedBlocks: CapabilitySchemaBlock[] = [];
+        if (collectedBlocks.length > 0) {
+          persistedBlocks = mergeMockSchemaBlocks(undefined, collectedBlocks);
+          task.schemaBlocks = mergeMockSchemaBlocks(task.schemaBlocks, persistedBlocks);
+        }
+        const comment = this.#appendComment(
+          task.id,
+          run.actorId,
+          command.summary,
+          persistedBlocks.length > 0 ? persistedBlocks : undefined,
+        );
         entityRefs.push(`comment:${comment.id}`);
         break;
       }
@@ -1387,12 +1449,18 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
     return document;
   }
 
-  #appendComment(taskId: string, authorActorId: string | null, body: string) {
+  #appendComment(
+    taskId: string,
+    authorActorId: string | null,
+    body: string,
+    schemaBlocks?: CapabilitySchemaBlock[],
+  ) {
     const comment = {
       id: this.#id("comment"),
       taskId,
       authorActorId,
       body,
+      ...(schemaBlocks && schemaBlocks.length > 0 ? { schemaBlocks: clone(schemaBlocks) } : {}),
       createdAt: this.#now(),
     };
     this.#state.comments.push(comment);

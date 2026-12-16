@@ -79,7 +79,7 @@ export const issueSummariesQuerySchema = z.object({
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const MAX_ISSUE_KV_LABELS = 64;
-const MAX_ISSUE_SCHEMA_BLOCKS = 32;
+export const MAX_ISSUE_SCHEMA_BLOCKS = 32;
 
 export const issueKvLabelsSchema = z
   .record(writableKvLabelKeySchema, kvLabelValueSchema)
@@ -1141,6 +1141,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     kvLabels: issueKvLabelsPatchSchema.optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    summary: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    output: z.record(z.string(), z.unknown()).optional(),
     commentClientRequestId: z.string().uuid().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),

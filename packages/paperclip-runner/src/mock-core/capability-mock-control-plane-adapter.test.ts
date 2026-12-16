@@ -1706,4 +1706,100 @@ describe("CapabilityMockControlPlaneAdapter", () => {
       activeTask: { id: "task-1", status: "in_progress" },
     });
   });
+
+  it("validates finish_task output/schemaBlocks and preserves legacy summary-only behavior", async () => {
+    const legacy = seeded();
+    await legacy.start();
+    await legacy.openFixtureRun(OPEN);
+    await legacy.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-legacy",
+      command: { kind: "finish_task", summary: "Legacy summary-only completion." },
+    });
+    const legacyTask = legacy.snapshot().tasks.find((task) => task.id === "task-1");
+    expect(legacyTask?.status).toBe("done");
+    expect(legacyTask?.schemaBlocks).toBeUndefined();
+    expect(legacy.snapshot().comments[0]?.schemaBlocks).toBeUndefined();
+
+    const missingRefAdapter = seeded();
+    await missingRefAdapter.start();
+    await missingRefAdapter.openFixtureRun(OPEN);
+    await expect(
+      missingRefAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-missing-ref",
+        command: { kind: "finish_task", summary: "Done", output: { severity: "low" } },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("resultSchemaRef"),
+    });
+    expect(missingRefAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    const schemaAdapter = seeded({
+      tasks: [
+        {
+          id: "task-1",
+          companyId: "company-1",
+          identifier: "MCK-1",
+          title: "Structured fixture task",
+          description: null,
+          status: "todo",
+          priority: "medium",
+          workMode: "standard",
+          resultSchemaRef: "finding@1",
+          resultSchema: {
+            type: "object",
+            required: ["severity", "title"],
+            additionalProperties: false,
+            properties: {
+              severity: { enum: ["low", "medium", "high"] },
+              title: { type: "string", minLength: 1 },
+            },
+          },
+          parentId: null,
+          assigneeActorId: "actor-1",
+          checkoutRunId: null,
+          executionRunId: null,
+          startedAt: null,
+          completedAt: null,
+        },
+      ],
+    });
+    await schemaAdapter.start();
+    await schemaAdapter.openFixtureRun(OPEN);
+    await expect(
+      schemaAdapter.applyCommand({
+        runId: "run-1",
+        idempotencyKey: "finish-invalid-output",
+        command: {
+          kind: "finish_task",
+          summary: "Done",
+          output: { severity: "critical", title: "" },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: "semantic_rule_violation",
+      message: expect.stringContaining("finding@1"),
+    });
+    expect(schemaAdapter.snapshot().tasks[0]?.status).toBe("in_progress");
+
+    await schemaAdapter.applyCommand({
+      runId: "run-1",
+      idempotencyKey: "finish-valid-output",
+      command: {
+        kind: "finish_task",
+        summary: "Found structured finding",
+        output: { severity: "high", title: "Lock order issue" },
+      },
+    });
+    const completedTask = schemaAdapter.snapshot().tasks[0];
+    expect(completedTask?.status).toBe("done");
+    expect(completedTask?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Lock order issue" } },
+    ]);
+    expect(schemaAdapter.snapshot().comments[0]?.schemaBlocks).toEqual([
+      { schema: "finding", version: 1, data: { severity: "high", title: "Lock order issue" } },
+    ]);
+  });
 });

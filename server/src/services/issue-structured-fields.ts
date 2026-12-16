@@ -1,15 +1,18 @@
 import type { Request } from "express";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { channels, issueComments } from "@paperclipai/db";
 import {
+  canonicalizeJsonSchema,
   isUuidLike,
   MAX_ISSUE_KV_LABELS,
+  MAX_ISSUE_SCHEMA_BLOCKS,
   parseLabelFilterExpr,
   parseSchemaRef,
   validateAgainstJsonSchema,
   type LabelFilterExpr,
   type SchemaBlock,
+  type SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import type { ActivityPublication } from "./activity-log.js";
@@ -32,6 +35,7 @@ import {
   validateSchemaBlocks,
 } from "./headless-schemas.js";
 import { dedupeSchemaBlocks, scanSchemaFences } from "./schema-fence-scanner.js";
+import { isLowTrustQuarantined } from "./source-trust.js";
 
 const MAX_KV_LABEL_FILTER_EXPRESSIONS = 16;
 
@@ -351,27 +355,45 @@ export async function resolveStructuredIssueCreateFields(
   };
 }
 
-export async function assertAgentResultSchemaSatisfiedOnDone(
+export function mergeSchemaBlocksBounded(
+  existing: readonly SchemaBlock[] | null | undefined,
+  incoming: readonly SchemaBlock[],
+  options: { maxBlocks?: number } = {},
+): SchemaBlock[] {
+  const maxBlocks = options.maxBlocks ?? MAX_ISSUE_SCHEMA_BLOCKS;
+  const combined = [...(existing ?? []), ...incoming];
+  if (combined.length === 0) return [];
+  const dedupedReversed: SchemaBlock[] = [];
+  const seen = new Set<string>();
+  for (let i = combined.length - 1; i >= 0; i -= 1) {
+    const block = combined[i]!;
+    const key = `${block.schema}@${block.version}:${canonicalizeJsonSchema(block.data)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dedupedReversed.push(block);
+    if (dedupedReversed.length >= maxBlocks) break;
+  }
+  return dedupedReversed.reverse();
+}
+
+export async function resolveValidatedIssueOutputBlock(
   dbOrTx: DbOrTx,
   args: {
     companyId: string;
-    issue: {
-      id: string;
-      description: string | null;
-      schemaBlocks?: SchemaBlock[] | null;
-      resultSchemaRef?: string | null;
-    };
-    nextResultSchemaRef?: string | null;
-    nextDescription?: string | null;
-    nextIssueSchemaBlocks?: SchemaBlock[];
-    incomingCommentBody?: string;
-    incomingCommentSchemaBlocks?: SchemaBlock[];
+    resultSchemaRef: string | null | undefined;
+    output: Record<string, unknown>;
   },
-): Promise<void> {
-  const effectiveRef =
-    args.issue.resultSchemaRef ??
-    (args.nextResultSchemaRef !== undefined ? args.nextResultSchemaRef : null);
-  if (!effectiveRef) return;
+): Promise<SchemaBlock> {
+  const effectiveRef = args.resultSchemaRef;
+  if (!effectiveRef) {
+    throw unprocessable(
+      "Task output requires resultSchemaRef (<name>@<version>) on the task, or pass explicit schemaBlocks: [{ schema, version, data }] instead",
+      {
+        code: "result_schema_ref_required",
+        requiredResultSchema: null,
+      },
+    );
+  }
 
   let parsedRef: ReturnType<typeof parseSchemaRef>;
   try {
@@ -404,42 +426,140 @@ export async function assertAgentResultSchemaSatisfiedOnDone(
     throw err;
   }
 
+  const check = validateAgainstJsonSchema(schemaView.jsonSchema, args.output);
+  if (!check.valid) {
+    throw unprocessable(
+      `Result schema '${parsedRef.ref}' validation failed: ${check.errors.join("; ")}`,
+      {
+        code: "result_schema_validation_failed",
+        requiredResultSchema: parsedRef.ref,
+        jsonSchema: schemaView.jsonSchema,
+        errors: check.errors,
+      },
+    );
+  }
+
+  return {
+    schema: parsedRef.name,
+    version: parsedRef.version,
+    data: args.output,
+  };
+}
+
+export async function assertAgentResultSchemaSatisfiedOnDone(
+  dbOrTx: DbOrTx,
+  args: {
+    companyId: string;
+    issue: {
+      id: string;
+      description: string | null;
+      schemaBlocks?: SchemaBlock[] | null;
+      resultSchemaRef?: string | null;
+      sourceTrust?: SourceTrustMetadata | null;
+    };
+    nextResultSchemaRef?: string | null;
+    nextDescription?: string | null;
+    nextIssueSchemaBlocks?: SchemaBlock[];
+    incomingCommentBody?: string;
+    incomingCommentSchemaBlocks?: SchemaBlock[];
+    actorSourceTrust?: SourceTrustMetadata | null;
+  },
+): Promise<{ materializableBlock: SchemaBlock | null }> {
+  const effectiveRef =
+    args.issue.resultSchemaRef ??
+    (args.nextResultSchemaRef !== undefined ? args.nextResultSchemaRef : null);
+  if (!effectiveRef) return { materializableBlock: null };
+
+  let parsedRef: ReturnType<typeof parseSchemaRef>;
+  try {
+    parsedRef = parseSchemaRef(effectiveRef);
+  } catch (err) {
+    throw unprocessable(
+      err instanceof Error
+        ? err.message
+        : `Invalid resultSchemaRef '${effectiveRef}'`,
+      {
+        code: "result_schema_validation_failed",
+        requiredResultSchema: effectiveRef,
+        jsonSchema: null,
+      },
+    );
+  }
+
+  let schemaView: Awaited<ReturnType<typeof getCompanySchema>>;
+  try {
+    schemaView = await getCompanySchema(dbOrTx, args.companyId, parsedRef.ref);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) {
+      throw unprocessable(`Result schema '${parsedRef.ref}' is not registered`, {
+        code: "result_schema_validation_failed",
+        requiredResultSchema: parsedRef.ref,
+        jsonSchema: null,
+        errors: [`Schema '${parsedRef.ref}' is not registered`],
+      });
+    }
+    throw err;
+  }
+
+  const actorQuarantined = isLowTrustQuarantined(args.actorSourceTrust);
+  const hideQuarantined = !actorQuarantined;
   const validationErrors: string[] = [];
-  const hasMatchingValidBlock = (candidates: readonly SchemaBlock[]): boolean => {
+  const findMatchingValidBlock = (candidates: readonly SchemaBlock[]): SchemaBlock | null => {
     for (const block of candidates) {
       if (block.schema !== parsedRef.name || block.version !== parsedRef.version) {
         continue;
       }
       const check = validateAgainstJsonSchema(schemaView.jsonSchema, block.data);
-      if (check.valid) return true;
+      if (check.valid) return block;
       validationErrors.push(...check.errors);
     }
-    return false;
+    return null;
   };
 
-  const immediateCandidates: SchemaBlock[] = [
-    ...(args.nextIssueSchemaBlocks !== undefined
-      ? args.nextIssueSchemaBlocks
-      : Array.isArray(args.issue.schemaBlocks)
-        ? args.issue.schemaBlocks
-        : []),
-    ...(args.nextDescription !== undefined
-      ? scanSchemaFences(args.nextDescription, { strict: true })
-      : scanSchemaFences(args.issue.description, { strict: false })),
+  // Prefer incoming completion payload over older existing blocks when materializing.
+  const incomingCommentCandidates: SchemaBlock[] = [
     ...(args.incomingCommentSchemaBlocks ?? []),
     ...(args.incomingCommentBody
       ? scanSchemaFences(args.incomingCommentBody, { strict: true })
       : []),
   ];
+  const matchedIncomingComment = findMatchingValidBlock(incomingCommentCandidates);
+  if (matchedIncomingComment) {
+    return {
+      materializableBlock: actorQuarantined ? null : matchedIncomingComment,
+    };
+  }
 
-  if (hasMatchingValidBlock(immediateCandidates)) {
-    return;
+  const issueTrustSafe =
+    args.nextIssueSchemaBlocks !== undefined ||
+    !hideQuarantined ||
+    !isLowTrustQuarantined(args.issue.sourceTrust);
+  if (issueTrustSafe) {
+    const issueCandidates: SchemaBlock[] = [
+      ...(args.nextIssueSchemaBlocks !== undefined
+        ? args.nextIssueSchemaBlocks
+        : Array.isArray(args.issue.schemaBlocks)
+          ? args.issue.schemaBlocks
+          : []),
+      ...(args.nextDescription !== undefined
+        ? scanSchemaFences(args.nextDescription, { strict: true })
+        : scanSchemaFences(args.issue.description, { strict: false })),
+    ];
+    const matchedIssueBlock = findMatchingValidBlock(issueCandidates);
+    if (matchedIssueBlock) {
+      const canPromote =
+        !actorQuarantined &&
+        (!isLowTrustQuarantined(args.issue.sourceTrust) ||
+          args.nextIssueSchemaBlocks !== undefined);
+      return { materializableBlock: canPromote ? matchedIssueBlock : null };
+    }
   }
 
   const storedComments = await dbOrTx
     .select({
       body: issueComments.body,
       schemaBlocks: issueComments.schemaBlocks,
+      sourceTrust: issueComments.sourceTrust,
     })
     .from(issueComments)
     .where(
@@ -449,15 +569,20 @@ export async function assertAgentResultSchemaSatisfiedOnDone(
         isNull(issueComments.deletedAt),
       ),
     )
-    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+    .orderBy(desc(issueComments.createdAt), desc(issueComments.id));
 
   for (const comment of storedComments) {
+    if (hideQuarantined && isLowTrustQuarantined(comment.sourceTrust)) {
+      continue;
+    }
     const commentCandidates: SchemaBlock[] = [
       ...(Array.isArray(comment.schemaBlocks) ? comment.schemaBlocks : []),
       ...scanSchemaFences(comment.body, { strict: false }),
     ];
-    if (hasMatchingValidBlock(commentCandidates)) {
-      return;
+    const matchedCommentBlock = findMatchingValidBlock(commentCandidates);
+    if (matchedCommentBlock) {
+      const commentSafe = !actorQuarantined && !isLowTrustQuarantined(comment.sourceTrust);
+      return { materializableBlock: commentSafe ? matchedCommentBlock : null };
     }
   }
 

@@ -25,7 +25,7 @@ import {
 } from "./native-schema-fences.js";
 
 type CandidatePayloadOutcome =
-  | { kind: "valid" }
+  | { kind: "valid"; block: SchemaBlock }
   | { kind: "invalid"; errors: string[] };
 
 function evaluateStructuredBlocksForRef(
@@ -44,7 +44,7 @@ function evaluateStructuredBlocksForRef(
       continue;
     }
     const validation = validateAgainstJsonSchema(jsonSchema, block.data);
-    if (validation.valid) return { kind: "valid" };
+    if (validation.valid) return { kind: "valid", block };
     firstInvalid ??= validation.errors;
   }
   return firstInvalid ? { kind: "invalid", errors: firstInvalid } : null;
@@ -86,7 +86,16 @@ function evaluateFencedMarkdownForRef(
       continue;
     }
     const validation = validateAgainstJsonSchema(jsonSchema, parsedJson);
-    if (validation.valid) return { kind: "valid" };
+    if (validation.valid) {
+      return {
+        kind: "valid",
+        block: {
+          schema: fenceRef.name,
+          version: fenceRef.version,
+          data: parsedJson,
+        },
+      };
+    }
     firstInvalid ??= validation.errors;
   }
   return firstInvalid ? { kind: "invalid", errors: firstInvalid } : null;
@@ -102,7 +111,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   },
   result: unknown,
   createError: (message: string) => E,
-): Promise<void> {
+): Promise<SchemaBlock | null> {
   const [issueRow] = await db
     .select({
       resultSchemaRef: issues.resultSchemaRef,
@@ -117,7 +126,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     .where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId)))
     .limit(1);
 
-  if (!issueRow?.resultSchemaRef || issueRow.conversationAgentId) return;
+  if (!issueRow?.resultSchemaRef || issueRow.conversationAgentId) return null;
 
   let parsedRef: ParsedSchemaRef;
   try {
@@ -171,17 +180,18 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
         },
       })
     : null;
-  const hideQuarantined = !isLowTrustQuarantined(readerSourceTrust);
+  const actorQuarantined = isLowTrustQuarantined(readerSourceTrust);
+  const hideQuarantined = !actorQuarantined;
 
   const invalidHolder: { errors: string[] | null; untrustedOrPriorSkipped: boolean } = {
     errors: null,
     untrustedOrPriorSkipped: false,
   };
-  const recordOutcome = (outcome: CandidatePayloadOutcome | null): boolean => {
-    if (!outcome) return false;
-    if (outcome.kind === "valid") return true;
+  const recordOutcome = (outcome: CandidatePayloadOutcome | null): SchemaBlock | null => {
+    if (!outcome) return null;
+    if (outcome.kind === "valid") return outcome.block;
     invalidHolder.errors ??= outcome.errors;
-    return false;
+    return null;
   };
 
   // 1. Run's final completion summary text (when checked before final comment insertion).
@@ -189,8 +199,11 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     isPlainRecord(result) && typeof result.summary === "string"
       ? result.summary
       : null;
-  if (recordOutcome(evaluateFencedMarkdownForRef(resultSummary, parsedRef, schemaJson))) {
-    return;
+  const matchedSummary = recordOutcome(
+    evaluateFencedMarkdownForRef(resultSummary, parsedRef, schemaJson),
+  );
+  if (matchedSummary) {
+    return actorQuarantined ? null : matchedSummary;
   }
 
   // 2. Non-deleted comments produced by this run (or bound continuation run / promoted trust).
@@ -234,15 +247,18 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       }
       continue;
     }
-    if (
-      recordOutcome(
-        evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson),
-      )
-    ) {
-      return;
+    const commentBlockSafe = !actorQuarantined && !isLowTrustQuarantined(comment.sourceTrust);
+    const matchedCommentBlocks = recordOutcome(
+      evaluateStructuredBlocksForRef(comment.schemaBlocks, parsedRef, schemaJson),
+    );
+    if (matchedCommentBlocks) {
+      return commentBlockSafe ? matchedCommentBlocks : null;
     }
-    if (recordOutcome(evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson))) {
-      return;
+    const matchedCommentFence = recordOutcome(
+      evaluateFencedMarkdownForRef(comment.body, parsedRef, schemaJson),
+    );
+    if (matchedCommentFence) {
+      return commentBlockSafe ? matchedCommentFence : null;
     }
   }
 
@@ -266,6 +282,7 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
   const runUpdatedSchemaBlocks = Boolean(runFieldEdits?.updatedSchemaBlocks);
   const runUpdatedDescription = Boolean(runFieldEdits?.updatedDescription);
   const issuePromoted = issueRow.sourceTrust?.disposition === "promoted";
+  const issueBlockSafe = !actorQuarantined && !isLowTrustQuarantined(issueRow.sourceTrust);
   if (hideQuarantined && isLowTrustQuarantined(issueRow.sourceTrust)) {
     if (
       evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson)?.kind === "valid" ||
@@ -274,21 +291,23 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
       invalidHolder.untrustedOrPriorSkipped = true;
     }
   } else {
-    if (
-      (runUpdatedSchemaBlocks || issuePromoted) &&
-      recordOutcome(
-        evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson),
-      )
-    ) {
-      return;
+    const matchedIssueBlocks =
+      runUpdatedSchemaBlocks || issuePromoted
+        ? recordOutcome(
+            evaluateStructuredBlocksForRef(issueRow.schemaBlocks, parsedRef, schemaJson),
+          )
+        : null;
+    if (matchedIssueBlocks) {
+      return issueBlockSafe ? matchedIssueBlocks : null;
     }
-    if (
-      (runUpdatedDescription || issuePromoted) &&
-      recordOutcome(
-        evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
-      )
-    ) {
-      return;
+    const matchedIssueDescription =
+      runUpdatedDescription || issuePromoted
+        ? recordOutcome(
+            evaluateFencedMarkdownForRef(issueRow.description, parsedRef, schemaJson),
+          )
+        : null;
+    if (matchedIssueDescription) {
+      return issueBlockSafe ? matchedIssueDescription : null;
     }
   }
 
@@ -314,8 +333,11 @@ export async function assertNativeResultSchemaSatisfied<E extends Error>(
     const prpEvent = payload && isPlainRecord(payload.prpEvent) ? payload.prpEvent : null;
     const inner = prpEvent && isPlainRecord(prpEvent.payload) ? prpEvent.payload : null;
     const text = inner && typeof inner.text === "string" ? inner.text : null;
-    if (recordOutcome(evaluateFencedMarkdownForRef(text, parsedRef, schemaJson))) {
-      return;
+    const matchedEventBlock = recordOutcome(
+      evaluateFencedMarkdownForRef(text, parsedRef, schemaJson),
+    );
+    if (matchedEventBlock) {
+      return actorQuarantined ? null : matchedEventBlock;
     }
   }
 

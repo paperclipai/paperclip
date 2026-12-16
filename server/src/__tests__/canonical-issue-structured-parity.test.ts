@@ -532,7 +532,7 @@ describeEmbeddedPostgres(
         })
         .expect(403);
 
-      // Valid fenced block in closure comment -> 200 done + persisted on comment
+      // Valid fenced block in closure comment -> 200 done + persisted on comment and materialized onto issue.schemaBlocks
       const validDoneRes = await request(app)
         .patch(`/api/issues/${directIssueId}`)
         .set("Authorization", `Bearer ${workerToken}`)
@@ -545,6 +545,13 @@ describeEmbeddedPostgres(
         .expect(200);
       expect(validDoneRes.body.status).toBe("done");
       expect(validDoneRes.body.comment.schemaBlocks).toEqual([
+        {
+          schema: "audit-verdict",
+          version: 1,
+          data: { approved: true, checksRun: 5 },
+        },
+      ]);
+      expect(validDoneRes.body.schemaBlocks).toEqual([
         {
           schema: "audit-verdict",
           version: 1,
@@ -767,6 +774,83 @@ describeEmbeddedPostgres(
         .expect(200);
       expect(agentClearedChannel.body.channelId).toBeNull();
       expect(agentClearedChannel.body.scope).toBe("agent");
+
+      // 7. PATCH /api/issues/:id supports structured output + summary and rejects missing resultSchemaRef / invalid output before mutating status or channels
+      const noSchemaTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Task without resultSchemaRef",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+        })
+        .expect(201);
+      const noSchemaRun = await bindRunningAgentRun(noSchemaTask.body.id as string, workerAgentId);
+      const missingRefOutputRes = await request(app)
+        .patch(`/api/issues/${noSchemaTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", noSchemaRun.id)
+        .send({
+          status: "done",
+          summary: "Tried output without ref",
+          output: { approved: true, checksRun: 2 },
+          channel: "orphan/output-never-created",
+        })
+        .expect(422);
+      expect(missingRefOutputRes.body.code).toBe("result_schema_ref_required");
+      expect(
+        await db.select({ status: issues.status }).from(issues).where(eq(issues.id, noSchemaTask.body.id)),
+      ).toEqual([{ status: "in_progress" }]);
+      expect(
+        await db.select({ id: channels.id }).from(channels).where(eq(channels.path, "orphan/output-never-created")),
+      ).toHaveLength(0);
+
+      const outputTask = await request(app)
+        .post(`/api/companies/${companyId}/issues`)
+        .set("x-test-user-id", ownerUserId)
+        .send({
+          title: "Structured output + summary task",
+          assigneeAgentId: workerAgentId,
+          status: "todo",
+          resultSchemaRef: "audit-verdict@1",
+        })
+        .expect(201);
+      const outputRun = await bindRunningAgentRun(outputTask.body.id as string, workerAgentId);
+      const badOutputRes = await request(app)
+        .patch(`/api/issues/${outputTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", outputRun.id)
+        .send({
+          status: "done",
+          summary: "Invalid verdict",
+          output: { approved: true, checksRun: 0 },
+        })
+        .expect(422);
+      expect(badOutputRes.body.code).toBe("result_schema_validation_failed");
+      expect(
+        await db.select({ status: issues.status }).from(issues).where(eq(issues.id, outputTask.body.id)),
+      ).toEqual([{ status: "in_progress" }]);
+
+      const validOutputRes = await request(app)
+        .patch(`/api/issues/${outputTask.body.id}`)
+        .set("Authorization", `Bearer ${workerToken}`)
+        .set("x-paperclip-run-id", outputRun.id)
+        .send({
+          status: "done",
+          summary: "Audit complete with structured output.",
+          output: { approved: true, checksRun: 3 },
+        })
+        .expect(200);
+      expect(validOutputRes.body.status).toBe("done");
+      expect(validOutputRes.body.schemaBlocks).toEqual([
+        { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 3 } },
+      ]);
+      expect(validOutputRes.body.comment).toMatchObject({
+        body: "Audit complete with structured output.",
+        schemaBlocks: [
+          { schema: "audit-verdict", version: 1, data: { approved: true, checksRun: 3 } },
+        ],
+      });
     });
   },
 );

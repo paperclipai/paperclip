@@ -87,6 +87,77 @@ export const finishTaskAction = {
             "description": "Completion summary.",
             "minLength": 1,
             "maxLength": 20000
+          },
+          "output": {
+            "type": "object",
+            "description": "Optional structured JSON object output for the completed task. When the task defines resultSchemaRef (<name>@<version>), output is validated against that schema and saved on the task's schemaBlocks.",
+            "additionalProperties": true
+          },
+          "schemaBlocks": {
+            "type": "array",
+            "description": "Optional explicit structured <name>@<version> blocks validated against company or built-in JSON schemas.",
+            "maxItems": 64,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "schema": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "description": "Schema name without @version (for example 'test-report')."
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Positive integer schema version (for example 1)."
+                    },
+                    "dataJson": {
+                      "type": "string",
+                      "minLength": 2,
+                      "maxLength": 65536,
+                      "description": "JSON-encoded object matching the schema."
+                    }
+                  },
+                  "required": [
+                    "schema",
+                    "version",
+                    "dataJson"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "schema": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "minLength": 1,
+                      "maxLength": 64,
+                      "description": "Schema name without @version (for example 'test-report')."
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "Positive integer schema version (for example 1)."
+                    },
+                    "data": {
+                      "type": "object",
+                      "description": "Structured JSON object payload matching the schema.",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "schema",
+                    "version",
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
           }
         },
         "required": [
@@ -174,6 +245,69 @@ export const finishTaskAction = {
           "summary": {
             "type": "string",
             "minLength": 1
+          },
+          "output": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "schemaBlocks": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "schema": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "dataJson": {
+                      "type": "string",
+                      "minLength": 2,
+                      "maxLength": 65536
+                    }
+                  },
+                  "required": [
+                    "schema",
+                    "version",
+                    "dataJson"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "schema": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  },
+                  "required": [
+                    "schema",
+                    "version",
+                    "data"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
           }
         },
         "required": [

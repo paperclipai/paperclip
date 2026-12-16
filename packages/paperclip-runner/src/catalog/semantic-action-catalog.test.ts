@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { createTaskAction } from "../protocol-actions/create-task.js";
+import { finishTaskAction } from "../protocol-actions/finish-task.js";
 import { createProjectAction } from "../protocol-actions/create-project.js";
 import { readDocumentAction } from "../protocol-actions/read-document.js";
 import { writeDocumentAction } from "../protocol-actions/write-document.js";
@@ -221,6 +222,43 @@ describe("semantic action catalog", () => {
     );
 
     expect(generated).toBe(canonicalPaperclipSemanticActionCatalog());
+  });
+
+  it("keeps finish_task optional output and schemaBlocks aligned across action, scenario, and semantic catalog", () => {
+    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
+    for (const schema of [
+      finishTaskAction.live.descriptor.inputSchema,
+      paperclipSemanticAction("finish_task")!.inputSchema,
+    ]) {
+      const validate = ajv.compile(schema);
+      expect(validate({ idempotencyKey: "fin-1", summary: "Done" })).toBe(true);
+      expect(validate({ idempotencyKey: "fin-2", summary: "Done", output: { passed: true, total: 1 } })).toBe(true);
+      expect(validate({
+        idempotencyKey: "fin-3",
+        summary: "Done",
+        schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "low", title: "Ok" } }],
+      })).toBe(true);
+      expect(validate({
+        idempotencyKey: "fin-4",
+        summary: "Done",
+        schemaBlocks: [{ schema: "finding", version: 1, dataJson: '{"severity":"low","title":"Ok"}' }],
+      })).toBe(true);
+      expect(validate({ idempotencyKey: "fin-5", summary: "Done", output: ["not-object"] })).toBe(false);
+      expect(validate({
+        idempotencyKey: "fin-6",
+        summary: "Done",
+        schemaBlocks: [{ schema: "finding", version: 1, data: {}, dataJson: "{}" }],
+      })).toBe(false);
+      expect(validate({ idempotencyKey: "fin-7", summary: "Done", undeclared: true })).toBe(false);
+    }
+    const validateScenario = ajv.compile(finishTaskAction.scenario.descriptor.inputSchema);
+    expect(validateScenario({ summary: "Done" })).toBe(true);
+    expect(validateScenario({ summary: "Done", output: { ok: true } })).toBe(true);
+    expect(validateScenario({
+      summary: "Done",
+      schemaBlocks: [{ schema: "finding", version: 1, dataJson: "{}" }],
+    })).toBe(true);
+    expect(validateScenario({ summary: "Done", output: "bad" })).toBe(false);
   });
 
   it("does not carry executable authorization or binding hooks", () => {
