@@ -3044,10 +3044,6 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         try {
           const parsed = JSON.parse(raw) as LiveEvent;
           if (transcripts.receive(parsed, recoverQueries)) {
-            if ((parsed as { type: string }).type === "live.resync") {
-              refreshPendingTaskBrowserReads(queryClient);
-              void queryClient.invalidateQueries({ type: "active", predicate: isLiveReconciledQuery }, { cancelRefetch: false });
-            }
             return;
           }
           if (!getPageVisibility().visible) return;
