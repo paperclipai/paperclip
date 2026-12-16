@@ -711,7 +711,7 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       const historyParams = mocks.attentionHistory.mock.calls[0]?.[1] as { limit?: number; scope?: string; since?: string };
       expect(historyParams.limit).toBe(30);
       expect(historyParams.scope).toBe("mine");
-      expect(historyParams.since).toBe("2026-12-03T15:00:00.000Z");
+      expect(historyParams.since).toBe("2026-12-03T15:00:30.456Z");
 
       // 3. Unmounting and remounting CoordinatorNeedsYou within staleTime reuses both feed and recent history (1x each).
       await act(async () => {
@@ -751,13 +751,26 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
       expect(mocks.attentionList).toHaveBeenCalledTimes(1);
       expect(mocks.attentionHistory).toHaveBeenCalledTimes(1);
 
-      // 5. Explicit invalidation refreshes both feed and recent history immediately.
+      // 5. Explicit invalidation refreshes both feed and recent history immediately,
+      //    and recent history uses a strictly newer `since` so a post-answer refetch
+      //    never coalesces onto a pre-answer in-flight request.
       await act(async () => {
         await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
       });
       await flush();
       expect(mocks.attentionList).toHaveBeenCalledTimes(2);
       expect(mocks.attentionHistory).toHaveBeenCalledTimes(2);
+      const secondHistoryParams = mocks.attentionHistory.mock.calls[1]?.[1] as { since?: string };
+      expect(secondHistoryParams.since).not.toBe(historyParams.since);
+
+      // Even if a subsequent refetch fires within the exact same millisecond, `since` still advances.
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: queryKeys.attention("company-1") });
+      });
+      await flush();
+      expect(mocks.attentionHistory).toHaveBeenCalledTimes(3);
+      const thirdHistoryParams = mocks.attentionHistory.mock.calls[2]?.[1] as { since?: string };
+      expect(Date.parse(thirdHistoryParams.since!)).toBeGreaterThan(Date.parse(secondHistoryParams.since!));
     } finally {
       focusManager.setFocused(undefined);
       dateNowSpy.mockRestore();

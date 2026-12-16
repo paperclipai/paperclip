@@ -1,7 +1,7 @@
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
-import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -80,14 +80,6 @@ function documentKeyLabel(key: string) {
 const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
 const RECENT_HISTORY_LIMIT = 30;
 const RECENT_HISTORY_STALE_TIME_MS = 60_000;
-const RECENT_HISTORY_SINCE_BUCKET_MS = 60_000;
-
-function recentHistorySinceIso(nowMs = Date.now()): string {
-  const bucketedMs =
-    Math.floor((nowMs - COORDINATOR_RECENT_DECISION_MS) / RECENT_HISTORY_SINCE_BUCKET_MS) *
-    RECENT_HISTORY_SINCE_BUCKET_MS;
-  return new Date(bucketedMs).toISOString();
-}
 
 const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   mine: "You're caught up.",
@@ -230,18 +222,23 @@ export function CoordinatorNeedsYou() {
   const onCardRestored = useCallback((item: AttentionItem) => (archivedView ? hideCard : showCard)(item), [archivedView, hideCard, showCard]);
   const closeActions = useAttentionCloseActions(selectedCompanyId, { userLabelMap, onClosed: onCardClosed, onRestored: onCardRestored });
   const agentQuery = useQuery({ queryKey: queryKeys.agents.list(selectedCompanyId!), queryFn: () => agentsApi.list(selectedCompanyId!), enabled: !!selectedCompanyId });
+  const lastRecentSinceMsRef = useRef(0);
   // History has one home, the main-pane Decision history view (PAP-775, IA3/IA4).
   // The newest page is read here only so an answered card can turn into its
   // receipt in place before it leaves, and so a card already answered elsewhere
-  // never shows twice.
+  // never shows twice. `since` stays strictly monotonic across refetches so a
+  // post-answer `recent.refetch()` never coalesces onto a pre-answer in-flight GET.
   const recent = useQuery({
     queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
-    queryFn: () =>
-      attentionApi.history(selectedCompanyId!, {
+    queryFn: () => {
+      const sinceMs = Math.max(Date.now() - COORDINATOR_RECENT_DECISION_MS, lastRecentSinceMsRef.current + 1);
+      lastRecentSinceMsRef.current = sinceMs;
+      return attentionApi.history(selectedCompanyId!, {
         limit: RECENT_HISTORY_LIMIT,
         scope: DEFAULT_DECISION_HISTORY_SCOPE,
-        since: recentHistorySinceIso(),
-      }),
+        since: new Date(sinceMs).toISOString(),
+      });
+    },
     enabled: !!selectedCompanyId && !historyOpen && !waitingOpen,
     staleTime: RECENT_HISTORY_STALE_TIME_MS,
     refetchOnWindowFocus: false,
