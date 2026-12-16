@@ -678,6 +678,8 @@ describeDatabase("catalog publication", () => {
     ]);
 
     const enrichmentTables = new Set<unknown>([toolConnectionInstalls, toolCallEvents, connectionGrants]);
+    const isLateralEventSource = (table: unknown) =>
+      typeof table === "object" && table !== null && "queryChunks" in table;
     let inFlight = 0;
     let maxInFlight = 0;
     const queriedTables: unknown[] = [];
@@ -688,7 +690,10 @@ describeDatabase("catalog publication", () => {
       builder.from = ((table: Parameters<typeof originalFrom>[0]) => {
         queriedTables.push(table);
         const query = originalFrom(table);
-        if (enrichmentTables.has(table) && typeof query.execute === "function") {
+        if (
+          (enrichmentTables.has(table) || isLateralEventSource(table)) &&
+          typeof query.execute === "function"
+        ) {
           const origExecute = query.execute.bind(query);
           query.execute = (async (...execArgs: Parameters<typeof origExecute>) => {
             inFlight += 1;
@@ -708,7 +713,9 @@ describeDatabase("catalog publication", () => {
     try {
       queriedTables.length = 0;
       const { connections: listed, total } = await toolAccessService(db).listConnectionsWithTotal(companyId, viewerId);
-      expect(maxInFlight).toBeGreaterThanOrEqual(4);
+      // Installs + LATERAL tool_call_events + single batched connection_grants query run concurrently.
+      expect(maxInFlight).toBe(3);
+      expect(queriedTables.filter((table) => table === connectionGrants)).toHaveLength(1);
       expect(total).toBe(listed.length);
       expect(queriedTables.filter((table) => table === toolConnections)).toHaveLength(1);
       expect(listed.some((c) => c.id === foreignDraftConn.id)).toBe(true);
@@ -743,6 +750,7 @@ describeDatabase("catalog publication", () => {
       expect(aiOnlyListed).toHaveLength(1);
       expect(aiOnlyListed[0]!.lastUsedAt).toBeNull();
       expect(queriedTables).not.toContain(toolCallEvents);
+      expect(queriedTables.some(isLateralEventSource)).toBe(false);
     } finally {
       selectSpy.mockRestore();
     }
