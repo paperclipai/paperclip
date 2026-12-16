@@ -16,6 +16,22 @@ it("offers both preset densities for immediate painting from the browser cache",
   expect(image.getAttribute("decoding")).toBe("sync");
 });
 
+it("requests sized 1x and 2x thumbnail URLs for custom avatar assets", () => {
+  const custom = {
+    ...appearanceForPalette("violet-ember"),
+    customAvatarAssetId: "22222222-2222-4222-8222-222222222222",
+  };
+  const container = document.createElement("div");
+  container.innerHTML = renderToStaticMarkup(<AgentAvatar appearance={custom} size={24} />);
+  const image = container.querySelector("img")!;
+
+  expect(image.getAttribute("src")).toBe("/api/assets/22222222-2222-4222-8222-222222222222/content?size=32");
+  expect(image.srcset).toBe(
+    "/api/assets/22222222-2222-4222-8222-222222222222/content?size=32 1x, /api/assets/22222222-2222-4222-8222-222222222222/content?size=48 2x",
+  );
+  expect(image.getAttribute("decoding")).toBe("async");
+});
+
 it("eagerly loads repeat mounts only after the preset has loaded", () => {
   const appearance = appearanceForPalette("cherry-pop");
   const custom = { ...appearance, customAvatarAssetId: "22222222-2222-4222-8222-222222222222" };
