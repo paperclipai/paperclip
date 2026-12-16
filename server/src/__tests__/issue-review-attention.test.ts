@@ -29,6 +29,7 @@ import {
   createAttentionReadTiming,
   type AttentionReviewLivenessSubPhase,
 } from "../services/attention-read-timing.js";
+import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
 import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
 import { issueService } from "../services/issues.js";
 
@@ -785,15 +786,17 @@ describeEmbeddedPostgres("issue review attention", () => {
     }
 
     // Preloaded facts skip `approvals` and `recovery_actions` queries inside
-    // `lane_review_liveness` while tracing active sub-phases without bloating Server-Timing.
+    // `lane_review_liveness` while running the 1-query consolidated bundle even
+    // when `traceReviewLiveness` is active.
     expect(observedSubPhases).toContain("load_issues");
-    expect(observedSubPhases).toContain("active_runs");
-    expect(observedSubPhases).toContain("wakes");
+    expect(observedSubPhases).toContain("consolidated_facts");
     expect(observedSubPhases).toContain("classify");
     expect(observedSubPhases).not.toContain("approvals");
     expect(observedSubPhases).not.toContain("recovery_actions");
+    expect(observedSubPhases).not.toContain("active_runs");
+    expect(observedSubPhases).not.toContain("wakes");
     expect(baseTiming.header()).toContain("attention_lane_review_liveness;dur=");
-    expect(baseTiming.header()).not.toContain("active_runs");
+    expect(baseTiming.header()).not.toContain("consolidated_facts");
   });
 
   it("skips all database queries for terminal and non-review issues", async () => {
@@ -990,11 +993,155 @@ describeEmbeddedPostgres("issue review attention", () => {
     const consolidatedWithoutHints = await svc.listReviewAttention(companyId, unhintedInputs, db, {
       readExternalReviewWaits: mockReadExternalWaits,
     });
-    const tracedWithExternalWaits = await svc.listReviewAttention(companyId, unhintedInputs, db, {
-      readExternalReviewWaits: mockReadExternalWaits,
-      traceSubPhase: async (_subPhase, work) => work(() => undefined),
+    let tracedQueryCount = 0;
+    let capturedTracedSql = "";
+    let capturedTracedParams: unknown[] = [];
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      tracedQueryCount += 1;
+      if (typeof args[0] === "string" && args[0].includes("_active_runs")) {
+        capturedTracedSql = args[0];
+        capturedTracedParams = Array.isArray(args[1]) ? args[1] : [];
+      }
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let tracedWithExternalWaits: Awaited<ReturnType<typeof svc.listReviewAttention>>;
+    try {
+      tracedWithExternalWaits = await svc.listReviewAttention(companyId, hintedInputs, db, {
+        readExternalReviewWaits: mockReadExternalWaits,
+        traceSubPhase: async (_subPhase, work) => work(() => undefined),
+      });
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+    expect(tracedQueryCount).toBe(1);
+    expect(capturedTracedSql).toContain("_active_runs");
+    const historicalRuns = Array.from({ length: 100 }, () => ({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      status: "succeeded",
+      contextSnapshot: { issueId: activeRunId },
+    }));
+    await db.insert(heartbeatRuns).values(historicalRuns);
+    await db.insert(agentWakeupRequests).values(
+      historicalRuns.map((run) => ({
+        companyId,
+        agentId,
+        source: "automation",
+        reason: "issue_assigned",
+        status: "completed",
+        runId: run.id,
+        payload: { issueId: stalledId },
+      })),
+    );
+    await db.$client.unsafe("VACUUM ANALYZE heartbeat_runs, agent_wakeup_requests");
+    const literal = (value: unknown) =>
+      Array.isArray(value)
+        ? `'{${value.map((item) => String(item).replaceAll('"', '\\"').replaceAll("'", "''")).join(",")}}'`
+        : `'${String(value).replaceAll("'", "''")}'`;
+    const genericPlanJson = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL enable_seqscan = off");
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE review_attention_bundle AS ${capturedTracedSql}`);
+      const plan = await tx.unsafe(
+        `EXPLAIN (FORMAT JSON) EXECUTE review_attention_bundle(${capturedTracedParams.map(literal).join(", ")})`,
+      );
+      await tx.unsafe("DEALLOCATE review_attention_bundle");
+      return JSON.stringify(plan);
     });
+    expect(genericPlanJson).toContain("heartbeat_runs_company_live_ctx_issue_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
+
     expect(consolidatedWithHints).toEqual(consolidatedWithoutHints);
     expect(consolidatedWithHints).toEqual(tracedWithExternalWaits);
+  });
+
+  it("loads idle external chat issue ids in a single SQL round-trip and matches heartbeat_runs_company_live_ctx_issue_idx", async () => {
+    const { companyId, agentId } = await seed();
+    const idleIssueId = await insertReview({ companyId, agentId, identifier: "RVA-IDLE-1" });
+    const activeIssueId = await insertReview({ companyId, agentId, identifier: "RVA-ACTIVE-1" });
+    const slackApplicationId = randomUUID();
+    const slackConnectionId = randomUUID();
+    const endpointId = randomUUID();
+    await db.insert(toolApplications).values({
+      id: slackApplicationId,
+      companyId,
+      applicationKey: `chat:slack:${endpointId}`,
+      name: "Slack",
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: slackConnectionId,
+      companyId,
+      applicationId: slackApplicationId,
+      name: "Slack",
+      uid: `chat-slack-${endpointId}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId,
+      connectionId: slackConnectionId,
+      provider: "slack",
+      publicId: randomUUID(),
+      providerAccountId: "T-slack",
+      status: "active",
+      assignedAgentId: agentId,
+      allowDirectMessages: true,
+      allowGroupChats: true,
+      allowUnlinkedPeople: false,
+    });
+    await db.insert(chatConversations).values([
+      {
+        companyId,
+        endpointId,
+        issueId: idleIssueId,
+        externalConversationId: "C-IDLE",
+        externalThreadId: "T-IDLE",
+        externalLabel: "Idle Slack",
+        state: "waiting",
+      },
+      {
+        companyId,
+        endpointId,
+        issueId: activeIssueId,
+        externalConversationId: "C-ACT",
+        externalThreadId: "T-ACT",
+        externalLabel: "Active Slack",
+        state: "waiting",
+      },
+    ]);
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "running",
+      contextSnapshot: { taskId: activeIssueId },
+    });
+
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const origUnsafe = db.$client.unsafe;
+    (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+      queries.push({
+        sql: typeof args[0] === "string" ? args[0] : "",
+        params: Array.isArray(args[1]) ? args[1] : [],
+      });
+      return Reflect.apply(origUnsafe, this, args);
+    };
+    let idleIds: string[];
+    try {
+      idleIds = await loadIdleExternalChatIssueIds(db, companyId);
+    } finally {
+      (db.$client as unknown as { unsafe: unknown }).unsafe = origUnsafe;
+    }
+
+    expect(idleIds).toEqual([idleIssueId]);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]!.params).not.toContain("slack");
+    expect(queries[0]!.params).not.toContain("waiting");
+    expect(queries[0]!.sql).toContain("coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')");
   });
 });

@@ -100,6 +100,7 @@ export function parsePluginSidePanelId(panelId: string | null | undefined): {
 
 export function PluginChatEmbedProvider({
   issue,
+  issueQueryRef,
   enabled = true,
   activeSidePanelPluginId = null,
   dockableSidePanelIds,
@@ -108,6 +109,7 @@ export function PluginChatEmbedProvider({
   children,
 }: {
   issue: Issue | null | undefined;
+  issueQueryRef?: string | null;
   enabled?: boolean;
   activeSidePanelPluginId?: string | null;
   dockableSidePanelIds?: ReadonlySet<string>;
@@ -119,6 +121,7 @@ export function PluginChatEmbedProvider({
   const savedTask = enabled && Boolean(issue && !issue.id.startsWith("chat:"));
   const companyId = issue?.companyId ?? null;
   const issueId = savedTask ? issue!.id : null;
+  const liveRunsQueryRef = savedTask ? (issueQueryRef || issue!.id) : "pending";
   const projectId = issue?.projectId ?? null;
 
   const { slots: declaredSlots, errorMessage } = usePluginSlots({
@@ -143,19 +146,19 @@ export function PluginChatEmbedProvider({
   const connected = useTaskRunLiveUpdates({
     companyId: slotsReady ? companyId : null,
     issueId: issueId ?? undefined,
-    issueQueryRef: issueId ?? "pending",
+    issueQueryRef: liveRunsQueryRef,
     assigneeAgentId: issue?.assigneeAgentId,
   });
 
   const { data: liveRuns } = useQuery({
-    queryKey: queryKeys.issues.liveRuns(issueId ?? "pending"),
+    queryKey: queryKeys.issues.liveRuns(liveRunsQueryRef),
     queryFn: () =>
       readFromIssueChatBootstrap(
         queryClient,
-        queryKeys.issues.liveRuns(issueId!),
-        issueId!,
+        queryKeys.issues.liveRuns(liveRunsQueryRef),
+        liveRunsQueryRef,
         (item) => item.liveRuns,
-        () => heartbeatsApi.liveRunsForIssue(issueId!),
+        () => heartbeatsApi.liveRunsForIssue(liveRunsQueryRef),
       ),
     enabled: slotsReady,
     refetchInterval: connected ? false : 3000,

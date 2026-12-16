@@ -23,6 +23,7 @@ import {
 } from "@paperclipai/db";
 import { budgetService, computeObservedSpends } from "../services/budgets.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 vi.mock("../services/activity-log.js", () => ({
   logActivity: vi.fn(),
@@ -409,6 +410,146 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
 
     const deletedPolicy = overview.policies.find((p) => p.scopeId === deletedAgentId);
     expect(deletedPolicy?.scopeName).toBe("Deleted agent");
+
+    // Scoped overview returns only the requested scope's policies and active incidents in 1 statement
+    const beforeScoped = databaseStatementCount();
+    const scopedAgentOverview = await service.overview(companyId, { scopeType: "agent", scopeId: agentIds[0]! });
+    expect(databaseStatementCount() - beforeScoped).toBe(1);
+    const expectedAgentPolicies = overview.policies.filter(
+      (p) => p.scopeType === "agent" && p.scopeId === agentIds[0],
+    );
+    expect(scopedAgentOverview.policies).toEqual(expectedAgentPolicies);
+    expect(scopedAgentOverview.activeIncidents).toEqual([]);
+
+    const scopedCompanyOverview = await service.overview(companyId, { scopeType: "company", scopeId: companyId });
+    expect(scopedCompanyOverview.policies).toEqual(
+      overview.policies.filter((p) => p.scopeType === "company" && p.scopeId === companyId),
+    );
+    expect(scopedCompanyOverview.activeIncidents).toEqual(overview.activeIncidents);
+
+    // Generic plan inspection: single-pass MTD scan, company-scoped pending_runs indexes, bounded unpriced_events
+    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
+      out.push(node);
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+      }
+      return out;
+    };
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      expect(captured.queries).toHaveLength(1);
+      const planNodes = await explainGenericPlan(planDb, captured.queries[0]!);
+      expect(planNodes.some((n) => n.index === "heartbeat_runs_cost_accounting_pending_idx")).toBe(false);
+      expect(planNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs")).toBe(false);
+      expect(planNodes.some((n) => n.index === "heartbeat_runs_cost_data_quality_idx")).toBe(true);
+      expect(
+        planNodes.some(
+          (n) =>
+            n.index === "heartbeat_runs_company_status_last_output_idx" ||
+            n.index === "heartbeat_runs_company_status_process_started_idx" ||
+            n.index === "heartbeat_runs_company_live_ctx_issue_idx",
+        ),
+      ).toBe(true);
+
+      const rawNodes = flattenRawPlan(await explainGenericPlanTree(planDb, captured.queries[0]!));
+      const costEventScans = rawNodes.filter((n) => n["Relation Name"] === "cost_events");
+      const totalCostEventLoops = costEventScans.reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      // Must stay O(1) (at most 1 scan per distinct window/scope-kind class, <= 8 total) rather than 50+ per-policy lateral loops
+      expect(totalCostEventLoops).toBeLessThanOrEqual(8);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("does not scan historical unpriced cost_events of non-lifetime scopes when a lifetime project policy exists", async () => {
+    const fixedNow = new Date("2026-06-15T12:00:00.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+
+    const companyId = randomUUID();
+    const agentA = randomUUID();
+    const mtdProject = randomUUID();
+    const lifetimeProject = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Unpriced Scope Co", issuePrefix: "USC" });
+    await db.insert(agents).values({ id: agentA, companyId, name: "Agent A", role: "engineer", status: "active" });
+    await db.insert(projects).values([
+      { id: mtdProject, companyId, name: "MTD Project", status: "in_progress" },
+      { id: lifetimeProject, companyId, name: "Lifetime Project", status: "in_progress" },
+    ]);
+
+    // 500 historical unpriced events on mtdProject (prior months), 1 historical unpriced event on lifetimeProject
+    await db.execute(sql`
+      insert into cost_events (
+        company_id, agent_id, project_id, provider, biller, billing_type,
+        cost_status, model, input_tokens, cached_input_tokens, output_tokens, cost_cents, occurred_at
+      )
+      select
+        ${companyId}::uuid,
+        ${agentA}::uuid,
+        ${mtdProject}::uuid,
+        'openai',
+        'openai',
+        'unknown',
+        'unpriced',
+        'gpt-5',
+        100,
+        0,
+        50,
+        0,
+        '2026-01-15T00:00:00.000Z'::timestamptz + (g || ' minutes')::interval
+      from generate_series(1, 500) g
+    `);
+    await db.insert(costEvents).values({
+      companyId,
+      agentId: agentA,
+      projectId: lifetimeProject,
+      provider: "openai",
+      biller: "openai",
+      billingType: "unknown",
+      costStatus: "unpriced",
+      model: "gpt-5",
+      inputTokens: 100,
+      cachedInputTokens: 0,
+      outputTokens: 50,
+      costCents: 0,
+      occurredAt: new Date("2026-02-01T00:00:00.000Z"),
+    });
+
+    await db.insert(budgetPolicies).values([
+      { companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 10000, unpricedUsagePolicy: "block" },
+      { companyId, scopeType: "agent", scopeId: agentA, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 5000, unpricedUsagePolicy: "block" },
+      { companyId, scopeType: "project", scopeId: lifetimeProject, metric: "billed_cents", windowKind: "lifetime", amount: 20000, unpricedUsagePolicy: "block" },
+    ]);
+    await db.execute(sql`analyze budget_policies, cost_events`);
+
+    const flattenRawPlan = (node: Record<string, unknown>, out: Record<string, unknown>[] = []) => {
+      out.push(node);
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) flattenRawPlan(child as Record<string, unknown>, out);
+      }
+      return out;
+    };
+
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    try {
+      const captured = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const companySummary = captured.result.policies.find((p) => p.scopeType === "company")!;
+      const agentSummary = captured.result.policies.find((p) => p.scopeType === "agent")!;
+      const projectSummary = captured.result.policies.find((p) => p.scopeType === "project")!;
+      expect(companySummary.unpricedEventCount).toBe(0);
+      expect(agentSummary.unpricedEventCount).toBe(0);
+      expect(projectSummary.unpricedEventCount).toBe(1);
+
+      const rawNodes = flattenRawPlan(await explainGenericPlanTree(planDb, captured.queries[0]!));
+      const unpricedCte = rawNodes.find(
+        (n) => typeof n["Subplan Name"] === "string" && String(n["Subplan Name"]).includes("unpriced_events"),
+      );
+      expect(unpricedCte).toBeDefined();
+      expect(Number(unpricedCte!["Actual Rows"] ?? 0)).toBe(1);
+    } finally {
+      await planDb.$client.end();
+    }
   });
 
   it("handles empty companies and missing companies in 1 SQL statement", async () => {

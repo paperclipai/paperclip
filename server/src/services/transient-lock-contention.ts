@@ -24,3 +24,22 @@ export async function retryTransientLockContention<T>(write: () => Promise<T>, a
     }
   }
 }
+
+export const DEADLOCK_DETECTED_CODE = "40P01";
+
+/**
+ * Runs a whole transaction again when PostgreSQL chose it as a deadlock victim.
+ * The victim's transaction rolled back completely, so the next attempt starts
+ * from committed state. The caller must reset any in-memory state that an
+ * attempt changes; `attempt` starts at 1. Other errors are not retried.
+ */
+export async function retryDeadlockVictim<T>(transaction: (attempt: number) => Promise<T>, attempts = 3): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await transaction(attempt);
+    } catch (error) {
+      if (attempt >= attempts || postgresErrorCode(error) !== DEADLOCK_DETECTED_CODE) throw error;
+      await new Promise(resolve => setTimeout(resolve, 50 * attempt + Math.floor(Math.random() * 50)));
+    }
+  }
+}
