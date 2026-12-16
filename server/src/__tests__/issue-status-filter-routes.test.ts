@@ -2,7 +2,9 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
+import type { Db } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import type { StorageService } from "../storage/types.js";
 
 const mockIssueService = vi.hoisted(() => ({
   list: vi.fn(),
@@ -26,23 +28,6 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   })),
   listCompanyIds: vi.fn(async () => ["company-1"]),
 }));
-
-const mockDb = vi.hoisted(() => {
-  const q: any = {};
-  q.select = vi.fn(() => q);
-  q.from = vi.fn(() => q);
-  q.innerJoin = vi.fn(() => q);
-  q.leftJoin = vi.fn(() => q);
-  q.where = vi.fn(() => q);
-  q.orderBy = vi.fn(() => q);
-  q.limit = vi.fn(() => q);
-  q.offset = vi.fn(() => q);
-  q.then = (resolve: (rows: unknown[]) => unknown, reject?: (e: unknown) => unknown) =>
-    Promise.resolve([]).then(resolve, reject);
-  q.execute = vi.fn(async () => []);
-  q.transaction = vi.fn(async (fn: (tx: unknown) => unknown) => fn(q));
-  return q;
-});
 
 vi.mock("../services/index.js", async (importActual) => {
   const actual = await importActual<typeof import("../services/index.js")>();
@@ -102,7 +87,7 @@ const createApp = () => {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as any).actor = {
+    req.actor = {
       type: "board",
       userId: "local-board",
       companyIds: ["company-1"],
@@ -111,7 +96,7 @@ const createApp = () => {
     };
     next();
   });
-  app.use("/api", issueRoutes(mockDb as any, {} as any));
+  app.use("/api", issueRoutes({} as Db, {} as StorageService));
   app.use(errorHandler);
   return app;
 };
@@ -164,7 +149,10 @@ describe.each(endpoints)("GET $path – status filters", ({ path, baseQuery, ser
   const get = (query: Record<string, string | readonly string[]>) =>
     request(app).get(path).query({ ...baseQuery, ...query });
 
-  const capturedFilters = () => service.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
+  const capturedFilters = (): Record<string, unknown> | undefined => {
+    const [[, filters] = []] = service.mock.calls;
+    return filters;
+  };
 
   it.each(invalidQueries)("returns 400 for %s", async (_case, query) => {
     const res = await get(query);
