@@ -38,6 +38,8 @@ import { cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { InteractionPreparationNotice } from "./InteractionPreparationNotice";
 import { InteractionAudienceLine } from "./InteractionAudienceLine";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "./MarkdownBody";
+import { ImageGalleryModal, type GalleryMediaItem } from "./ImageGalleryModal";
+import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { PromptText } from "./PromptText";
 import { Button } from "./ui/button";
 import { Checkbox } from "./ui/checkbox";
@@ -1159,6 +1161,7 @@ function QuestionOptionButton({
   selected,
   selectionMode,
   onClick,
+  onImageClick,
 }: {
   id: string;
   compact?: boolean;
@@ -1167,6 +1170,7 @@ function QuestionOptionButton({
   selected: boolean;
   selectionMode: "single" | "multi";
   onClick: () => void;
+  onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
   return (
     <div
@@ -1210,6 +1214,7 @@ function QuestionOptionButton({
         <MarkdownBody
           mediaMode="render"
           linkIssueReferences={true}
+          onImageClick={onImageClick}
           className="tc-question-markdown-inline"
         >
           {label}
@@ -1227,6 +1232,7 @@ function QuestionOptionButton({
           <MarkdownBody
             mediaMode="render"
             linkIssueReferences={true}
+            onImageClick={onImageClick}
             className="tc-question-markdown"
           >
             {description}
@@ -1290,6 +1296,19 @@ function AskUserQuestionsCard({
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const resolutionErrorMessage = useResolutionErrorMessage();
+  const openGallery = useContext(IssueGalleryContext);
+  const [lightboxImage, setLightboxImage] = useState<GalleryMediaItem | null>(null);
+  const lightboxTriggerRef = useRef<HTMLImageElement | null>(null);
+  function handleImageClick(src: string, element: HTMLImageElement) {
+    if (openGallery?.(src)) return;
+    lightboxTriggerRef.current = element;
+    setLightboxImage({
+      id: src,
+      contentPath: src,
+      contentType: "image/*",
+      originalFilename: element.alt || "Image",
+    });
+  }
 
   useEffect(() => {
     if (interaction.status !== "pending") retireQuestionDraft(draftKey);
@@ -1453,6 +1472,7 @@ function AskUserQuestionsCard({
                   <MarkdownBody
                     mediaMode="render"
                     linkIssueReferences={true}
+                    onImageClick={handleImageClick}
                     className="tc-question-markdown"
                   >
                     {question.helpText}
@@ -1484,6 +1504,7 @@ function AskUserQuestionsCard({
                       selected={optionSelected}
                       selectionMode={question.selectionMode}
                       onClick={() => toggleOption(question.id, option.id, question.selectionMode, isFreeText)}
+                      onImageClick={handleImageClick}
                     />
                   );
                 })}
@@ -1526,6 +1547,7 @@ function AskUserQuestionsCard({
                       <MarkdownBody
                         mediaMode="render"
                         linkIssueReferences={true}
+                        onImageClick={handleImageClick}
                         className="tc-question-markdown"
                       >
                         {question.helpText}
@@ -1562,6 +1584,7 @@ function AskUserQuestionsCard({
                           selectionMode={question.selectionMode}
                           onClick={() =>
                             toggleOption(question.id, option.id, question.selectionMode, isFreeText)}
+                          onImageClick={handleImageClick}
                         />
                         {isFreeText && optionSelected ? writtenField(question) : null}
                       </div>
@@ -1708,6 +1731,17 @@ function AskUserQuestionsCard({
           ) : null}
         </div>
       )}
+      {lightboxImage ? (
+        <ImageGalleryModal
+          items={[lightboxImage]}
+          initialIndex={0}
+          open
+          returnFocusRef={lightboxTriggerRef}
+          onOpenChange={(open) => {
+            if (!open) setLightboxImage(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

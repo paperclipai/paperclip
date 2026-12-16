@@ -576,7 +576,7 @@ export function createToolDefinitions(client: PaperclipApiClient): ToolDefinitio
     ),
     makeTool(
       "paperclipRequestConfirmation",
-      "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews for visual assets.",
+      "Create a request_confirmation interaction on an issue. Include Markdown links in prompt or detailsMarkdown to any Paperclip Records (using their returned href), documents, issues, PRs, or URLs needed to review before deciding, and embed ![alt](url) image previews in detailsMarkdown for visual assets.",
       createRequestConfirmationToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {

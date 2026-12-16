@@ -1564,11 +1564,11 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 .tc-question-markdown > :first-child { margin-top: 0; }
 .tc-question-markdown > :last-child { margin-bottom: 0; }
 .tc-question-markdown img {
-  max-height: 11rem;
+  max-height: var(--question-markdown-image-max-h);
   width: auto;
   max-width: 100%;
   object-fit: contain;
-  margin-block: 0.375rem;
+  margin-block: var(--question-markdown-image-margin-y);
 }
 .tc-question-markdown-inline {
   display: inline;
@@ -1585,12 +1585,12 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .tc-question-markdown-inline img {
   display: inline-block;
-  max-height: 4rem;
+  max-height: var(--question-markdown-inline-image-max-h);
   width: auto;
   max-width: 100%;
   object-fit: contain;
   vertical-align: middle;
-  margin-block: 0.125rem;
+  margin-block: var(--question-markdown-inline-image-margin-y);
 }
 
 @keyframes tc-cursor-blink {
@@ -2998,6 +2998,10 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   --link-preview-width: 22rem;
   --link-preview-viewport-inset: 1rem;
   --link-preview-offset: 0.5rem;
+  --question-markdown-image-max-h: calc(var(--spacing) * 44);
+  --question-markdown-image-margin-y: calc(var(--spacing) * 1.5);
+  --question-markdown-inline-image-max-h: calc(var(--spacing) * 16);
+  --question-markdown-inline-image-margin-y: calc(var(--spacing) * 0.5);
 }
 .dark { --link-preview-conflicts: var(--color-orange-400); }
 .link-preview-status[data-state="open"] { color: var(--link-preview-open); }
