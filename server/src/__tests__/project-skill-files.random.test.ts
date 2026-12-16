@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  copySkillFolderEntry, isWrittenInProject, listSkillFolder, readSkillFolderFile, removeFromSkillFolder, skillFolderInProject, walkSkillFolder,
+  copySkillFolderEntry, isWrittenInProject, listSkillFolder, readSkill, readSkillFolderFile, removeFromSkillFolder, skillFolderInProject, walkSkillFolder,
   writeSkillFolderFile, type SkillFolder,
 } from "../services/project-skill-files.js";
 
@@ -203,7 +203,7 @@ describe("skills in random layouts of projects, nested projects and links", () =
         if (action === "read") seen.push((await readSkillFolderFile(folder, "SKILL.md")).bytes.toString());
         if (action === "list") {
           const files: string[] = [];
-          await listSkillFolder(folder, null, [], true).catch((error) => { isListRefused = true; seen.push(String(error)); });
+          await listSkillFolder(folder, null, readSkill("continue")).catch((error) => { isListRefused = true; seen.push(String(error)); });
           await walkSkillFolder(folder, "", files, []);
           for (const file of files) seen.push((await readSkillFolderFile(folder, file)).bytes.toString());
         }

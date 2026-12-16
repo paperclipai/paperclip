@@ -10,6 +10,9 @@ import { unprocessable } from "../errors.js";
 export type ProjectFolder = { root: FolderRoot; relative: string };
 export type SkillFolder = { directory: string; project: ProjectFolder | null; realDirectory?: string };
 export type LeftOutSkillFile = { path: string; reason: "outside" | "link" | "changed" };
+export type SkillReading = { mode: "strict" | "continue"; leftOut: LeftOutSkillFile[] };
+
+export const readSkill = (mode: SkillReading["mode"]): SkillReading => ({ mode, leftOut: [] });
 
 const toPortable = (value: string) => value.split(path.sep).join("/");
 
@@ -221,7 +224,7 @@ export async function copySkillFolderEntry(folder: SkillFolder, relative: string
 
 function leftOutReason(error: unknown): LeftOutSkillFile["reason"] | null {
   if (isOutsideFolderError(error)) return error.leadsOutside ? "outside" : "link";
-  return ["ENOENT", "ENOTDIR", "EISDIR", "EINVAL"].includes(String((error as NodeJS.ErrnoException)?.code)) ? "changed" : null;
+  return ["ENOENT", "ENOTDIR", "EISDIR", "EINVAL", "ELOOP"].includes(String((error as NodeJS.ErrnoException)?.code)) ? "changed" : null;
 }
 
 export function leaveOutSkillFile(leftOut: LeftOutSkillFile[], relative: string, error: unknown): void {
@@ -231,17 +234,17 @@ export function leaveOutSkillFile(leftOut: LeftOutSkillFile[], relative: string,
 }
 
 export async function walkSkillFolder(
-  folder: SkillFolder, current: string, files: string[], links: string[], leftOut?: LeftOutSkillFile[],
+  folder: SkillFolder, current: string, files: string[], links: string[], reading = readSkill("strict"),
 ): Promise<void> {
   const entries = await listSkillFolderEntries(folder, current).catch((error) => {
-    if (!leftOut) throw error;
-    leaveOutSkillFile(leftOut, current || ".", error);
+    if (reading.mode === "strict") throw error;
+    leaveOutSkillFile(reading.leftOut, current || ".", error);
     return [];
   });
   for (const { name, kind } of entries) {
     if (name === ".git" || name === "node_modules") continue;
     const relative = current ? `${current}/${name}` : name;
-    if (kind === "folder") await walkSkillFolder(folder, relative, files, links, leftOut);
+    if (kind === "folder") await walkSkillFolder(folder, relative, files, links, reading);
     else if (kind === "file") files.push(relative);
     else if (kind === "link") links.push(relative);
   }
@@ -253,23 +256,35 @@ async function leftOutLink(folder: SkillFolder, relative: string): Promise<LeftO
 }
 
 export async function listSkillFolder(
-  folder: SkillFolder, subdirectories: readonly string[] | null, leftOut: LeftOutSkillFile[] = [], isRun = false,
+  folder: SkillFolder, subdirectories: readonly string[] | null, reading = readSkill("strict"),
 ): Promise<string[] | null> {
+  const { mode, leftOut } = reading;
   if (await isSkillPathOutside(folder, "SKILL.md")) leftOut.push(await leftOutLink(folder, "SKILL.md"));
   else if (await kindOf(folder, "SKILL.md") !== "file") {
-    if (!isRun) return null;
+    if (mode === "strict") return null;
     leftOut.push({ path: "SKILL.md", reason: "changed" });
   }
   const files = ["SKILL.md"];
   const links: string[] = [];
-  const changed = isRun ? leftOut : undefined;
-  if (!subdirectories) await walkSkillFolder(folder, "", files, links, changed);
+  if (!subdirectories) await walkSkillFolder(folder, "", files, links, reading);
   else for (const name of subdirectories) {
     if (await isSkillPathOutside(folder, name)) links.push(name);
-    else if (await kindOf(folder, name) === "folder") await walkSkillFolder(folder, name, files, links, changed);
+    else if (await kindOf(folder, name) === "folder") await walkSkillFolder(folder, name, files, links, reading);
   }
   if (folder.project) for (const link of links) if (link !== "SKILL.md") leftOut.push(await leftOutLink(folder, link));
   return [...new Set(files)];
+}
+
+const skillChangedError = () =>
+  unprocessable("The skill changed while Paperclip read it. Import it again.", { code: "skill_changed" });
+
+export function skillImportError(error: unknown): unknown {
+  return leftOutReason(error) === "changed" ? skillChangedError() : skillFileLinkError(error);
+}
+
+export async function assertSkillFilesUnchanged(folder: SkillFolder, files: string[]): Promise<void> {
+  if (!folder.project) return;
+  for (const file of files) if ((await findInProject(folder, file)).kind !== "file") throw skillChangedError();
 }
 
 export function skillLinksError(name: string, links: LeftOutSkillFile[]): unknown {

@@ -15,6 +15,7 @@ import { prepareClaudePromptBundle } from "../../../packages/adapters/claude-loc
 import { errorHandler } from "../middleware/index.js";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { companySkillService } from "../services/company-skills.js";
+import { leaveOutSkillFile } from "../services/project-skill-files.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -354,15 +355,47 @@ describe.skipIf(!support.supported)("project skill files", () => {
         expect(reports.flat().join()).toContain(message);
       }, 30_000);
 
-    it.each(CHANGES.slice(0, 2))("an import is refused: $what", async ({ after, change }) => {
-      await db.delete(companySkills).where(eq(companySkills.id, skillId));
-      actor = admin();
-      changeAfterListing(after, change);
-      const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source: skillDir });
-      expect(isChanged).toBe(true);
-      expect(response.status).toBe(422);
-      expect((await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).filter(({ name }) => name === "Example")).toEqual([]);
-    });
+    it.each(CHANGES.flatMap((entry) => (["SKILL.md", "folder", "scan"] as const).map((source) => ({ ...entry, source })))
+      .filter(({ source, after }) => source !== "SKILL.md" || after !== "references"))(
+      "an import never saves a list with a missing or linked file: $what (from: $source)", async ({ after, change, source }) => {
+        actor = admin();
+        const original = path.join(path.dirname(workspace), "original");
+        await fs.cp(skillDir, original, { recursive: true });
+        const [{ projectId }] = await db.select().from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId)) as [{ projectId: string }];
+        let refused = 0;
+        for (let moment = 1; ; moment += 1) {
+          await db.delete(companySkills).where(eq(companySkills.companyId, companyId));
+          await fs.rm(skillDir, { recursive: true, force: true });
+          await fs.cp(original, skillDir, { recursive: true });
+          changeAfterListing(after, change, moment);
+          const response = source === "scan"
+            ? await request(app()).post(`/api/companies/${companyId}/skills/scan-projects`).send({ projectIds: [projectId], mode: "import" })
+            : await request(app()).post(`/api/companies/${companyId}/skills/import`)
+              .send({ source: source === "folder" ? path.dirname(skillDir) : path.join(skillDir, "SKILL.md") });
+          vi.restoreAllMocks();
+          if (!isChanged) {
+            expect(moment).toBeGreaterThan(1);
+            break;
+          }
+          expect(source === "scan" ? [200] : [201, 422], `moment ${moment}: ${JSON.stringify(response.body)}`).toContain(response.status);
+          const saved = (await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).filter(({ name }) => name === "Example");
+          if (saved.length === 0) refused += 1;
+          expect(JSON.stringify(saved)).not.toContain(OUTSIDE);
+          for (const { path: name } of saved.flatMap(({ fileInventory }) => fileInventory as Array<{ path: string }>)) {
+            const target = path.join(skillDir, name);
+            expect(await fs.realpath(target).catch(() => null), `moment ${moment} saved ${name}`).toBe(target);
+            expect((await fs.stat(target)).isFile(), `moment ${moment} saved ${name}`).toBe(true);
+          }
+        }
+        expect(refused).toBeGreaterThan(0);
+      }, 60_000);
+  });
+
+  it("a folder that became a loop of links counts as changed", () => {
+    const leftOut: Parameters<typeof leaveOutSkillFile>[0] = [];
+    leaveOutSkillFile(leftOut, "references", Object.assign(new Error("loop"), { code: "ELOOP" }));
+    expect(leftOut).toEqual([{ path: "references", reason: "changed" }]);
+    expect(() => leaveOutSkillFile(leftOut, "references", Object.assign(new Error("disk"), { code: "EIO" }))).toThrow("disk");
   });
 
   it("keeps one saved version when nothing changes", async () => {
