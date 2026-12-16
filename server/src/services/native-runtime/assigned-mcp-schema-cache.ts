@@ -3,7 +3,7 @@ import { admitToolInputSchema, canonicalToolInputSchema } from "../../vendor/pap
 export const ASSIGNED_SCHEMA_LISTING_BUDGET_BYTES = 768 * 1024;
 export const ASSIGNED_SCHEMA_ADMISSION_CACHE_ENTRIES = 1024;
 export const ASSIGNED_SCHEMA_ADMISSION_CACHE_BYTES = 16 * 1024 * 1024;
-export const ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES = 512;
+export const ASSIGNED_RAW_SCHEMA_CACHE_ENTRIES = 2048;
 export const ASSIGNED_RAW_SCHEMA_CACHE_BYTES = 8 * 1024 * 1024;
 
 type AssignedSchemaOutcome =
@@ -86,14 +86,22 @@ function cloneFrozenSchemaTopLevel(schema: Readonly<Record<string, unknown>>): R
   return Object.freeze({ ...schema });
 }
 
-export function freezeRawAssignedSchema(key: string, raw: Record<string, unknown>, bytes: number): Readonly<Record<string, unknown>> {
+export function freezeRawAssignedSchemaSync(
+  key: string,
+  raw: Record<string, unknown>,
+  bytes: number,
+  serialized?: string,
+): { schema: Readonly<Record<string, unknown>>; cacheHit: boolean } {
   const cached = frozenRawSchemas.get(key);
   if (cached) {
     frozenRawSchemas.delete(key);
     frozenRawSchemas.set(key, cached);
-    return cloneFrozenSchemaTopLevel(cached.schema);
+    return { schema: cloneFrozenSchemaTopLevel(cached.schema), cacheHit: true };
   }
-  const frozen = deepFreeze(structuredClone(raw));
+  const cloned = serialized !== undefined
+    ? (JSON.parse(serialized) as Record<string, unknown>)
+    : structuredClone(raw);
+  const frozen = deepFreeze(cloned);
   if (bytes <= ASSIGNED_RAW_SCHEMA_CACHE_BYTES) {
     frozenRawSchemas.set(key, { schema: frozen, bytes });
     frozenRawSchemaBytes += bytes;
@@ -103,9 +111,18 @@ export function freezeRawAssignedSchema(key: string, raw: Record<string, unknown
       frozenRawSchemas.delete(oldestKey);
       if (oldest) frozenRawSchemaBytes -= oldest.bytes;
     }
-    return cloneFrozenSchemaTopLevel(frozen);
+    return { schema: cloneFrozenSchemaTopLevel(frozen), cacheHit: false };
   }
-  return frozen;
+  return { schema: frozen, cacheHit: false };
+}
+
+export function freezeRawAssignedSchema(
+  key: string,
+  raw: Record<string, unknown>,
+  bytes: number,
+  serialized?: string,
+): Readonly<Record<string, unknown>> {
+  return freezeRawAssignedSchemaSync(key, raw, bytes, serialized).schema;
 }
 
 export function admitAssignedToolSchemaSync(
