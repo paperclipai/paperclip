@@ -205,10 +205,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const { mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(sourceWorkspaceConfig, input.policy, selectedEnvironmentId);
   const executionRunConfig =
     stripWorkspaceRuntimeFromExecutionRunConfig(mergedConfig);
-  const executionWorkspaceId = input.environment.existingExecutionWorkspace?.id
-    ?? (typeof context.executionWorkspaceId === "string" ? context.executionWorkspaceId : null);
   const warmCacheKey: WarmTurnPrepareCacheKey | null = issueId
-    ? { companyId: agent.companyId, agentId: agent.id, issueId, executionWorkspaceId }
+    ? { companyId: agent.companyId, agentId: agent.id, issueId }
     : null;
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
   const hasStoredSkillVersions = Object.prototype.hasOwnProperty.call(run.contextSnapshot ?? {}, "skillVersions");
