@@ -35,6 +35,7 @@ import {
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
+import { attentionIssueCondition } from "./issue-visibility.js";
 
 export type DecisionMutationActor = {
   actorType: "agent" | "user" | "system";
@@ -283,6 +284,13 @@ async function sourceIssueId(
         .where(and(eq(joinRequests.companyId, companyId), eq(joinRequests.id, sourceId)))
         .then((rows) => rows[0] ?? null);
       return { exists: Boolean(row), issueId: null };
+    }
+    case "mention": {
+      const row = await db.select({ id: issues.id })
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, sourceId), attentionIssueCondition()))
+        .then((rows) => rows[0] ?? null);
+      return { exists: Boolean(row), issueId: row?.id ?? null };
     }
     case "budget_alert": {
       const row = await db.select({ id: budgetIncidents.id })
