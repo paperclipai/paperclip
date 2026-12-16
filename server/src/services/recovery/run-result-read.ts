@@ -5,6 +5,7 @@ const recoveryResultKeys = [
   "errorFamily", "workspaceValidation", "configurationIncomplete",
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
   "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
+  "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
 ] as const;
 
 export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`

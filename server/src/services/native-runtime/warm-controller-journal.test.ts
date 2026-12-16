@@ -8,10 +8,18 @@ vi.mock("./native-runner-checkpoint.js", () => ({
   loadNativeRunnerCheckpoint: vi.fn(async (_db: unknown, binding: { runId: string }) => {
     const state = checkpoints.get(binding.runId);
     if (state === undefined) return null;
-    const parsed = JSON.parse(state) as { identity: unknown; commands: Array<{ controllerSeq: number }> };
+    const parsed = JSON.parse(state) as { identity: unknown; compactedThroughControllerSeq?: number; commands: Array<{ controllerSeq: number }> };
     return {
       recoveryEvidence: { normalizedSessionId: "session" },
-      records: new Map<string, string>([["header", JSON.stringify({ schema: "paperclip.runner.controller-checkpoint.v2", state: { identity: parsed.identity } })],
+      records: new Map<string, string>([["header", JSON.stringify({
+        schema: "paperclip.runner.controller-checkpoint.v2",
+        state: {
+          identity: parsed.identity,
+          ...(parsed.compactedThroughControllerSeq !== undefined
+            ? { compactedThroughControllerSeq: parsed.compactedThroughControllerSeq }
+            : {}),
+        },
+      })],
         ...parsed.commands.map(entry => [`command:${entry.controllerSeq}`, JSON.stringify(entry)] as [string, string])]),
       restoreSessionDirectory(root: string) {
         mkdirSync(join(root, "control-plane"), { recursive: true });
@@ -34,8 +42,14 @@ function command(controllerSeq: number, type: string, commandId = `command_prp_$
     payload: {}, status: "completed", result: null };
 }
 
-function control(commands: ReturnType<typeof command>[]) {
-  return JSON.stringify({ schema: "paperclip.runner.durable.control-plane-state.v1", identity, commands, committedEvents: [] });
+function control(commands: ReturnType<typeof command>[], compactedThroughControllerSeq?: number) {
+  return JSON.stringify({
+    schema: "paperclip.runner.durable.control-plane-state.v2",
+    identity,
+    ...(compactedThroughControllerSeq !== undefined ? { compactedThroughControllerSeq } : {}),
+    commands,
+    committedEvents: [],
+  });
 }
 
 const opened = [command(1, "run.prepare"), command(2, "session.open"), command(3, "turn.start")];
@@ -115,5 +129,38 @@ describe("warm controller journal", () => {
     writeFileSync(statePath, control(opened.slice(0, 2)));
     const live = runner(processedClose.slice(0, 3));
     await expect(reconcileControllerJournalWithRunner({ ...input(), runnerState: live })).resolves.toBe("unchanged");
+  });
+
+  it("refreshes a retired owner's projection when the canonical journal compacted earlier settled commands", async () => {
+    writeFileSync(statePath, control(opened));
+    // Canonical compacted seq 2 (session.open) while keeping anchors (seq 1 run.prepare, seq 3 turn.start) and adding close commands.
+    const compactedClosed = [opened[0], opened[2], command(4, "runner.drain", drainId), command(5, "runner.suspend", suspendId)];
+    checkpoints.set("run-a", control(compactedClosed, 2));
+    await expect(refreshRetiredWarmOwnerProjection(input())).resolves.toBe("refreshed");
+    expect(projectedTypes()).toEqual(["run.prepare", "turn.start", "runner.drain", "runner.suspend"]);
+  });
+
+  it("refreshes even when compacted canonical journal has the same length as the uncompacted projection", async () => {
+    writeFileSync(statePath, control(opened));
+    // Same length (3) as opened, but seq 2 was compacted and seq 4 was appended.
+    const sameLengthCompacted = [opened[0], opened[2], command(4, "runner.drain", drainId)];
+    checkpoints.set("run-a", control(sameLengthCompacted, 2));
+    await expect(refreshRetiredWarmOwnerProjection(input())).resolves.toBe("refreshed");
+    expect(projectedTypes()).toEqual(["run.prepare", "turn.start", "runner.drain"]);
+  });
+
+  it("still holds a compacted canonical journal when an overlapping sequence diverges", async () => {
+    writeFileSync(statePath, control(opened));
+    const divergedCompacted = [opened[0], command(3, "turn.start", "command_diverged"), command(4, "runner.drain", drainId)];
+    checkpoints.set("run-a", control(divergedCompacted, 2));
+    await expect(refreshRetiredWarmOwnerProjection(input())).rejects.toThrow("native_runner_checkpoint_projection_held:retired_owner_journal_diverged");
+  });
+
+  it("reconciles a behind projection against a compacted canonical journal with settled close commands", async () => {
+    writeFileSync(statePath, control(opened));
+    const compactedClosed = [opened[0], opened[2], command(4, "runner.drain", drainId), command(5, "runner.suspend", suspendId)];
+    checkpoints.set("run-a", control(compactedClosed, 2));
+    await expect(reconcileControllerJournalWithRunner({ ...input(), runnerState: runner(processedClose) })).resolves.toBe("reconciled");
+    expect(projectedTypes()).toEqual(["run.prepare", "turn.start", "runner.drain", "runner.suspend"]);
   });
 });

@@ -143,12 +143,162 @@ describeDatabase("effective tool assignments", () => {
     } });
     const service = toolAccessService(measuredDb);
     const full = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
+    const summary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
     const assignments = await service.getEffectiveToolAssignmentsForAgent(f.company.id, f.agent.id);
     expect(assignments.allowedTools.map(tool => tool.id)).toEqual(full.allowedTools.map(tool => tool.id));
-    expect(observed).toHaveLength(2);
-    expect(observed[1].rows).toBe(observed[0].rows);
-    expect(observed[1].bytes).toBeLessThan(observed[0].bytes / 100);
+    expect(summary.allowedTools.map(tool => tool.id)).toEqual(full.allowedTools.map(tool => tool.id));
+    expect(observed).toHaveLength(4);
+    expect(observed[0].rows).toBe(2);
+    expect(observed[0].bytes).toBeLessThan(observed[1].bytes / 100);
+    expect(observed[2].rows).toBe(2);
+    expect(observed[2].bytes).toBeLessThan(observed[1].bytes / 50);
+    expect(observed[3].rows).toBe(observed[0].rows);
+    expect(observed[3].bytes).toBeLessThan(observed[1].bytes / 100);
     expect(full.allowedTools[0].inputSchema).toEqual(f.read.inputSchema);
+  });
+
+  it("hydrates only allowed catalog rows in full mode, skips hydration when zero tools are allowed, and avoids duplicate agent checks", async () => {
+    const f = await fixture();
+    const unallowedMarker = `unallowed_schema_${randomBytes(32 * 1024).toString("base64")}`;
+    await db.insert(toolCatalogEntries).values(
+      Array.from({ length: 80 }, (_, index) => ({
+        companyId: f.company.id,
+        applicationId: f.application.id,
+        connectionId: f.connection.id,
+        name: `extra_${index}`,
+        toolName: `extra_${index}`,
+        versionHash: `extra_${index}`,
+        riskLevel: "write" as const,
+        description: unallowedMarker,
+        inputSchema: { type: "object", description: unallowedMarker },
+        outputSchema: { description: unallowedMarker },
+        annotations: { description: unallowedMarker },
+      })),
+    );
+    const service = toolAccessService(db);
+
+    {
+      const events: Array<Record<string, unknown>> = [], now = Date.now();
+      const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+      installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
+      let emptyEffective: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      try {
+        emptyEffective = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
+      } finally {
+        capture.flush();
+      }
+      expect(emptyEffective!.allowedTools).toEqual([]);
+      const catalogSelects = events.filter(
+        event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "tool_catalog_entries",
+      );
+      expect(catalogSelects).toHaveLength(1);
+      expect(Number(catalogSelects[0].responseValueBytes)).toBeLessThan(32 * 1024);
+      expect(JSON.stringify(events)).not.toContain(unallowedMarker.slice(0, 64));
+      const agentSelects = events.filter(
+        event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "agents",
+      );
+      const totalAgentCalls = agentSelects.reduce((sum, entry) => sum + Number(entry.calls ?? 0), 0);
+      expect(totalAgentCalls).toBeLessThanOrEqual(2);
+    }
+
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: f.profile.id,
+      selectorType: "catalog_entry",
+      effect: "include",
+      catalogEntryId: f.read.id,
+    });
+    {
+      const events: Array<Record<string, unknown>> = [], now = Date.now();
+      const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+      installDatabaseResponseCapture(db, { toolCatalogEntries }, capture);
+      let singleEffective: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      try {
+        singleEffective = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id);
+      } finally {
+        capture.flush();
+      }
+      expect(singleEffective!.allowedTools.map(tool => tool.id)).toEqual([f.read.id]);
+      expect(singleEffective!.allowedTools[0].inputSchema).toEqual(f.read.inputSchema);
+      expect(JSON.stringify(events)).not.toContain(unallowedMarker.slice(0, 64));
+    }
+  });
+
+  it("serves ?view=summary without reading TOASTed schemas or descriptions while preserving ToolCatalogEntry scalar metadata", async () => {
+    const f = await fixture();
+    const allowedMarker = `allowed_toast_${randomBytes(48 * 1024).toString("base64")}`;
+    await db
+      .update(toolCatalogEntries)
+      .set({
+        title: "Read Item Title",
+        description: allowedMarker,
+        inputSchema: { type: "object", description: allowedMarker },
+        outputSchema: { description: allowedMarker },
+        annotations: { description: allowedMarker },
+        isReadOnly: true,
+      })
+      .where(eq(toolCatalogEntries.id, f.read.id));
+    await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.id, f.profile.id));
+
+    const [{ default: express }, { default: request }, { toolAccessRoutes }, { errorHandler }] = await Promise.all([
+      import("express"),
+      import("supertest"),
+      import("../routes/tool-access.js"),
+      import("../middleware/error-handler.js"),
+    ]);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: "local-board",
+        source: "local_implicit",
+        isInstanceAdmin: true,
+        companyIds: [f.company.id],
+      };
+      next();
+    });
+    app.use("/api", toolAccessRoutes(db));
+    app.use(errorHandler);
+
+    const events: Array<Record<string, unknown>> = [], now = Date.now();
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+    installDatabaseResponseCapture(db, { toolCatalogEntries }, capture);
+    let summaryRes: Awaited<ReturnType<ReturnType<typeof request>["get"]>>;
+    try {
+      summaryRes = await request(app).get(
+        `/api/companies/${f.company.id}/tools/profiles/effective/agents/${f.agent.id}?view=summary`,
+      );
+    } finally {
+      capture.flush();
+    }
+
+    expect(summaryRes!.status).toBe(200);
+    expect(JSON.stringify(events)).not.toContain(allowedMarker.slice(0, 64));
+    const readTool = summaryRes!.body.allowedTools.find((tool: { id: string }) => tool.id === f.read.id);
+    expect(readTool).toMatchObject({
+      id: f.read.id,
+      companyId: f.company.id,
+      applicationId: f.application.id,
+      connectionId: f.connection.id,
+      toolName: "read_item",
+      title: "Read Item Title",
+      riskLevel: "read",
+      isReadOnly: true,
+      description: null,
+      inputSchema: {},
+      outputSchema: null,
+      annotations: {},
+      icons: null,
+    });
+
+    const fullRes = await request(app).get(
+      `/api/companies/${f.company.id}/tools/profiles/effective/agents/${f.agent.id}`,
+    );
+    expect(fullRes.status).toBe(200);
+    const fullReadTool = fullRes.body.allowedTools.find((tool: { id: string }) => tool.id === f.read.id);
+    expect(fullReadTool.description).toBe(allowedMarker);
+    expect(fullReadTool.inputSchema).toEqual({ type: "object", description: allowedMarker });
   });
   it("scopes catalog reads, omits rule payloads, and keeps current full definitions", async () => {
     const f = await fixture();

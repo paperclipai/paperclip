@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { idleAdmissionMiddleware } from "../middleware/idle-admission.js";
 import {
   posthogAssetsOrigin,
   posthogUiHost,
@@ -488,6 +489,87 @@ describe("PostHog proxy forwarding", () => {
       await new Promise<void>((resolve) => broken.close(() => resolve()));
     }
     expect(errors).toEqual([]);
+  });
+
+  it("streams through idleAdmissionMiddleware without emitting MaxListenersExceededWarning and frees in-flight slots on client abort", async () => {
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error) => {
+      if (warning.name === "MaxListenersExceededWarning") warnings.push(warning);
+    };
+    process.on("warning", onWarning);
+    try {
+      const app = express();
+      app.use(idleAdmissionMiddleware);
+      app.use("/_ph", posthogProxyRoutes(upstreamUrl));
+
+      const res = await request(app)
+        .post("/_ph/e/")
+        .set("Content-Type", "application/json")
+        .send(JSON.stringify({ event: "$pageview" }));
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ status: 1 });
+      expect(warnings).toEqual([]);
+
+      let upstreamArrived!: () => void;
+      const upstreamReached = new Promise<void>((resolve) => { upstreamArrived = resolve; });
+      let upstreamClosed!: () => void;
+      const upstreamAborted = new Promise<void>((resolve) => { upstreamClosed = resolve; });
+      let holdUpstream = true;
+      let activeResponse: express.Response | undefined;
+      let closeListenersDuringUpstream = -1;
+      const slowUpstream = http.createServer((req, upstreamRes) => {
+        if (!holdUpstream) {
+          upstreamRes.writeHead(200, { "content-type": "application/json" });
+          upstreamRes.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        closeListenersDuringUpstream = activeResponse?.listenerCount("close") ?? -1;
+        upstreamArrived();
+        req.on("close", () => upstreamClosed());
+      });
+      await new Promise<void>((resolve) => slowUpstream.listen(0, "127.0.0.1", resolve));
+      const slowUrl = `http://127.0.0.1:${(slowUpstream.address() as AddressInfo).port}`;
+      const abortApp = express();
+      abortApp.use(idleAdmissionMiddleware);
+      abortApp.use((_req, response, next) => {
+        activeResponse = response;
+        next();
+      });
+      abortApp.use(
+        "/_ph",
+        posthogProxyRoutes(slowUrl, {
+          maxBodyBytes: 1024,
+          maxInFlightPerClient: 8,
+          maxInFlight: 1,
+          requestDeadlineMs: 60_000,
+        }),
+      );
+      const server = abortApp.listen(0, "127.0.0.1");
+      await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+      const port = (server.address() as AddressInfo).port;
+      try {
+        const clientReq = http.get({ host: "127.0.0.1", port, path: "/_ph/static/array.js" });
+        clientReq.on("error", () => {});
+        await upstreamReached;
+        expect(closeListenersDuringUpstream).toBe(2);
+        clientReq.destroy();
+        await upstreamAborted;
+        holdUpstream = false;
+        const followUp = await request(server).get("/_ph/static/array.js");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(followUp.status).toBe(200);
+        expect(warnings).toEqual([]);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        slowUpstream.closeAllConnections();
+        await new Promise<void>((resolve) => slowUpstream.close(() => resolve()));
+      }
+    } finally {
+      process.off("warning", onWarning);
+    }
   });
 });
 

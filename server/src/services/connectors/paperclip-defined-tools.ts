@@ -1,3 +1,4 @@
+import { isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import {
   googleWorkspacePaperclipToolTitle,
   googleWorkspaceRestShippedSchemaHashes,
@@ -25,7 +26,7 @@ const PAPERCLIP_DEFINED_TOOL_SOURCES: ReadonlyArray<{
   authoredTitle: (toolName: string) => string | null;
 }> = [
   {
-    matches: (connection) => connection.config.sourceTemplateKey === "google-workspace",
+    matches: (connection) => isGoogleWorkspaceUnifiedSlug(typeof connection.config.sourceTemplateKey === "string" ? connection.config.sourceTemplateKey : null),
     definition: googleWorkspaceRestToolDefinition,
     shippedSchemaHashes: googleWorkspaceRestShippedSchemaHashes,
     authoredTitle: googleWorkspacePaperclipToolTitle,

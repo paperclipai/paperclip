@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials } from "./cloud-support-session.js";
 import { createHash, randomBytes } from "node:crypto";
 import type { Request } from "express";
 import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
@@ -286,6 +287,7 @@ export function headlessIdentityService(
     if (!req.actor || req.actor.type === "none") {
       throw unauthorized("Authentication required");
     }
+    assertSupportSessionMayMintCredentials(req.actor);
     if (req.actor.type !== "board") {
       throw boardAccessRequired(req);
     }
@@ -385,7 +387,7 @@ export function headlessIdentityService(
       } else {
         if (company.requireBoardApprovalForNewAgents) {
           throw conflict(
-            "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
+            "Direct agent creation requires approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
             { code: "board_approval_required" },
           );
         }

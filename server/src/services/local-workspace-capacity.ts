@@ -25,7 +25,6 @@ export async function assertLocalWorkspaceCapacity(directory: string) {
   throw Object.assign(new Error(`Insufficient ${resource} on the workspace filesystem at ${directory}`), { code: "ENOSPC" });
 }
 
-
 export async function assertLocalWorkspaceCapacityIfMissing(directory: string) {
   try {
     await lstat(directory);

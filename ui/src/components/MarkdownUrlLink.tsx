@@ -2,6 +2,7 @@ import { cloneElement, isValidElement, type CSSProperties, type ReactNode } from
 import { CircleDot, ExternalLink, GitPullRequest } from "lucide-react";
 import { GithubIcon } from "./icons/github-icon";
 import { parseGitHubLink } from "@/lib/github-link";
+import { resolveLinkPreviewDisplayState } from "@/lib/link-preview-page-loader";
 import { recognizeLinkPreview, type LinkPreviewState, type LinkPreview as Preview } from "@paperclipai/shared";
 import { LinkPreview, linkPreviewStateIcon, linkPreviewStateLabel } from "./LinkPreview";
 
@@ -79,5 +80,9 @@ export function MarkdownUrlLink({ href, children, title, style, knownState, exte
       {renderLinkBody(label, leadingIcon, trailingIcon)}
     </a>;
   };
-  return target ? <LinkPreview target={target}>{(preview, describedBy) => render(preview?.state ?? knownState ?? "unknown", describedBy, preview)}</LinkPreview> : render();
+  return target ? (
+    <LinkPreview target={target} knownState={knownState}>
+      {(preview, describedBy) => render(resolveLinkPreviewDisplayState(knownState, preview?.state), describedBy, preview)}
+    </LinkPreview>
+  ) : render();
 }

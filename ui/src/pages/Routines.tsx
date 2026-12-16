@@ -30,6 +30,7 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
 import { PageTabBar } from "../components/PageTabBar";
 import { RoutineTableRow, nextRoutineStatus } from "../components/RoutineList";
+import { routineEditPath, routinePath } from "../components/routine-page/routine-routes";
 import {
   RoutineRunVariablesDialog,
   type RoutineRunDialogSubmitData,
@@ -40,7 +41,6 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { RoutinesToolbar, type RoutineGroupBy } from "@/components/RoutinesToolbar";
 import { auditSectionHref } from "./audit/audit-navigation";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
-import { routinePath } from "../components/routine-page/routine-routes";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import type { RoutineListItem } from "@paperclipai/shared";
@@ -727,7 +727,8 @@ export function Routines() {
                           agentById={agentById}
                           runningRoutineId={runningRoutineId}
                           statusMutationRoutineId={statusMutationRoutineId}
-                          href={`/routines/${routine.id}`}
+                          href={routinePath(routine.id)}
+                          configureHref={routineEditPath(routine.id)}
                           runNowButton
                           divider={false}
                           onRunNow={handleRunNow}

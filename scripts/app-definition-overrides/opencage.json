@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "slug": "opencage",
+  "name": "OpenCage",
+  "description": "Forward and reverse geocode worldwide addresses and coordinates with timezone, currency, and country annotations via the OpenCage Geocoding API.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/opencage.png"
+  },
+  "urlPatterns": [
+    "https://opencagedata.com/*",
+    "https://api.opencagedata.com/*"
+  ],
+  "docsUrl": "https://opencagedata.com/api",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://opencagedata.com/api",
+    "read": [
+      "opencage_forward_geocode",
+      "opencage_reverse_geocode",
+      "opencage_get_rate_limit"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "opencage-default-v1",
+    "version": 1,
+    "text": "Use this read-only OpenCage integration to forward-geocode addresses into coordinates, reverse-geocode coordinates into structured addresses with timezone and currency metadata, and inspect remaining daily quota. Keep result limits bounded and report API errors or daily quota limits honestly without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect OpenCage",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect OpenCage using your API key for global forward/reverse geocoding and location metadata.",
+      "defaults": {
+        "serverUrl": "https://api.opencagedata.com/geocode/v1"
+      },
+      "guidanceMd": "Copy an API key from your OpenCage Dashboard (https://opencagedata.com/dashboard) and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "OpenCage API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your OpenCage API key",
+          "secret": true,
+          "helperMd": "Find or create an API key at https://opencagedata.com/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://opencagedata.com/dashboard",
+        "docs": "https://opencagedata.com/api"
+      }
+    }
+  ]
+}

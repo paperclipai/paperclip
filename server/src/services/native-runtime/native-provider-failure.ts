@@ -44,6 +44,31 @@ export function nativeProviderUsageLimitFromEvent(
   return category === "quota_exhausted" || category === "rate_limit";
 }
 
+/**
+ * The provider failure a failed attempt records, and the message it shows.
+ *
+ * A turn can fail with a typed usage limit and the attempt then end on a later
+ * error, such as a busy agent-directory checkpoint after the turn. That error
+ * carries no provider failure, so the limit the stream already reported stays
+ * the run's failure and explanation; the later error stays in the stderr tail.
+ */
+export function nativeAttemptProviderFailure(input: {
+  sourceFailureCode: string;
+  errorFailure: ProviderFailure | null;
+  observedUsageLimit: ProviderFailure | null;
+  errorMessage: string;
+}): { providerFailure: ProviderFailure | null; message: string } {
+  if (input.errorFailure) return { providerFailure: input.errorFailure, message: input.errorMessage };
+  if (input.sourceFailureCode !== "native_provider_usage_limit" || !input.observedUsageLimit) {
+    return { providerFailure: null, message: input.errorMessage };
+  }
+  const observedMessage = input.observedUsageLimit.message.trim();
+  return {
+    providerFailure: input.observedUsageLimit,
+    message: observedMessage || input.errorMessage,
+  };
+}
+
 /** An API-key Codex turn whose configured model the Responses API answers with 404. */
 export const NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC = {
   provider: "codex",
@@ -341,6 +366,8 @@ export function createNativeProviderFailureObservation(
   let overloadedTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
+  /** The first typed usage limit a failed turn reported in this attempt. */
+  let usageLimitFailure: ProviderFailure | null = null;
   /** A driver-classified, action-required model rejection; `forTerminal` classifies it, so it is not "unclassified". */
   const modelUnavailableTurn = (turnId: string) => {
     const failure = providerFailures.get(turnId);
@@ -352,6 +379,9 @@ export function createNativeProviderFailureObservation(
         && event.payload.status === "failed") {
         const failure = readProviderFailure(record(event.payload.error).providerFailure);
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
+        if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
+          usageLimitFailure = failure;
+        }
         // Antigravity's owned patch types Google's 503 as a transient overload:
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
@@ -400,6 +430,10 @@ export function createNativeProviderFailureObservation(
       if (response.type !== "error" || response.status !== 400 || error.type !== "invalid_request_error" ||
           error.message !== `The '${provider.model}' model is not supported when using Codex with a ChatGPT account.`) return;
       rejectedTurnId = event.turnId;
+    },
+    /** The typed usage limit a failed turn reported, for an attempt that ends on a later error. */
+    usageLimitFailure(): ProviderFailure | null {
+      return usageLimitFailure;
     },
     providerFailureForTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;

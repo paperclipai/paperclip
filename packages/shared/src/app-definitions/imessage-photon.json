@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "imessage-photon",
   "name": "iMessage Photon",
-  "description": "Message a Paperclip agent from Apple Messages using Photon Cloud. Pro supports DMs; dedicated lines also support groups.",
+  "description": "Text a Paperclip agent from Apple Messages using Photon Cloud. Pro supports direct messages; dedicated lines also support groups.",
   "categories": [
     "communication"
   ],

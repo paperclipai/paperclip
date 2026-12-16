@@ -31,7 +31,14 @@ describe("captureException OAuth provider failures", () => {
 
     const error = recordOAuthProviderFailure(
       new HttpError(502, "OAuth dynamic client registration failed", { registrationUrl: "https://private.example.test/register" }),
-      { operation: "dynamic_client_registration", httpStatus: 400, providerError: null },
+      {
+        operation: "dynamic_client_registration",
+        httpStatus: 400,
+        providerError: null,
+        responseBody: "not_json",
+        responseContentType: "html",
+        connector: "custom",
+      },
     );
     sentry.captureException(error, { runId: "run-1" });
     const unrelated = new Error("unrelated");
@@ -40,8 +47,24 @@ describe("captureException OAuth provider failures", () => {
     expect(captureException.mock.calls[0]).toEqual([
       error,
       {
-        tags: { run_id: "run-1", oauth_operation: "dynamic_client_registration", oauth_provider_status: "400" },
-        contexts: { oauth_provider_failure: { operation: "dynamic_client_registration", httpStatus: 400, providerError: null } },
+        tags: {
+          run_id: "run-1",
+          oauth_operation: "dynamic_client_registration",
+          oauth_provider_status: "400",
+          oauth_provider_response: "not_json",
+          oauth_provider_content_type: "html",
+          oauth_connector: "custom",
+        },
+        contexts: {
+          oauth_provider_failure: {
+            operation: "dynamic_client_registration",
+            httpStatus: 400,
+            providerError: null,
+            responseBody: "not_json",
+            responseContentType: "html",
+            connector: "custom",
+          },
+        },
         fingerprint: ["{{ default }}"],
       },
     ]);

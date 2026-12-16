@@ -5,6 +5,7 @@ import { and, desc, eq, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unprocessable } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -217,19 +218,43 @@ export function workProductService(
   const resolvePullRequestDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
   const resolveCommitDetails = opts.resolveCommitDetails ?? createGitHubCommitDiffDetailsResolver(db);
   return {
-    listForIssue: async (issueId: string, options: { refreshPullRequests?: boolean } = {}) => {
+    listPullRequestsForIssues: async (companyId: string, issueIds: string[]) => {
+      const byIssue = new Map<string, IssueWorkProduct[]>(issueIds.map((id) => [id, []]));
+      if (byIssue.size === 0) return byIssue;
       const rows = await db
         .select()
         .from(issueWorkProducts)
-        .where(eq(issueWorkProducts.issueId, issueId))
+        .where(and(
+          eq(issueWorkProducts.companyId, companyId),
+          inArray(issueWorkProducts.issueId, issueIds),
+          eq(issueWorkProducts.type, "pull_request"),
+        ))
         .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
+      for (const row of rows) {
+        byIssue.get(row.issueId)?.push(toIssueWorkProduct(row));
+      }
+      return byIssue;
+    },
+
+    listForIssues: async (companyId: string, issueIds: readonly string[]) => {
+      const uniqueIds = [...new Set(issueIds)];
+      const byIssue = new Map<string, IssueWorkProduct[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await retryIdempotentDatabaseOperation(() => db
+        .select()
+        .from(issueWorkProducts)
+        .where(and(
+          eq(issueWorkProducts.companyId, companyId),
+          inArray(issueWorkProducts.issueId, uniqueIds),
+        ))
+        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
       const products = rows.map(toIssueWorkProduct);
       const runtimeServiceIds = products
         .map((product) => (product.type === "runtime_service" ? product.runtimeServiceId : null))
         .filter((value): value is string => Boolean(value));
       const reconciled = runtimeServiceIds.length === 0
         ? products
-        : reconcileRuntimeServiceWorkProducts(products, await db
+        : reconcileRuntimeServiceWorkProducts(products, await retryIdempotentDatabaseOperation(() => db
             .select({
               id: workspaceRuntimeServices.id,
               url: workspaceRuntimeServices.url,
@@ -237,7 +262,41 @@ export function workProductService(
               healthStatus: workspaceRuntimeServices.healthStatus,
             })
             .from(workspaceRuntimeServices)
-            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)])));
+            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)]))));
+      for (const product of reconciled) {
+        byIssue.get(product.issueId)?.push(product);
+      }
+      return byIssue;
+    },
+
+    listForIssue: async (
+      issueId: string,
+      options: { refreshPullRequests?: boolean; companyId?: string } = {},
+    ) => {
+      // Both selects are read-only, so a dropped or timed-out pooled
+      // connection can replay them. The pull-request refresh is not replayed.
+      const rows = await retryIdempotentDatabaseOperation(() => db
+        .select()
+        .from(issueWorkProducts)
+        .where(options.companyId
+          ? and(eq(issueWorkProducts.companyId, options.companyId), eq(issueWorkProducts.issueId, issueId))
+          : eq(issueWorkProducts.issueId, issueId))
+        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const products = rows.map(toIssueWorkProduct);
+      const runtimeServiceIds = products
+        .map((product) => (product.type === "runtime_service" ? product.runtimeServiceId : null))
+        .filter((value): value is string => Boolean(value));
+      const reconciled = runtimeServiceIds.length === 0
+        ? products
+        : reconcileRuntimeServiceWorkProducts(products, await retryIdempotentDatabaseOperation(() => db
+            .select({
+              id: workspaceRuntimeServices.id,
+              url: workspaceRuntimeServices.url,
+              status: workspaceRuntimeServices.status,
+              healthStatus: workspaceRuntimeServices.healthStatus,
+            })
+            .from(workspaceRuntimeServices)
+            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)]))));
       return options.refreshPullRequests
         ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
         : reconciled;
@@ -324,7 +383,7 @@ export function workProductService(
               return null;
             });
           emitArtifactCreatedAfterCommit({ companyId, type: created.type, provider: created.provider, creationFlow: "direct",
-            task, runOwnerUserId: null });
+            taskId: issueId, task, runOwnerUserId: null });
         }
         return created;
       });

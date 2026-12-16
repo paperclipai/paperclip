@@ -3,12 +3,15 @@ import request from "supertest";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
+import { unprocessable } from "../errors.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 
 const mockAgentService = vi.hoisted(() => ({
   create: vi.fn(),
   getById: vi.fn(),
   update: vi.fn(),
   resolveByReference: vi.fn(),
+  getConfigRevision: vi.fn(),
 }));
 
 const mockBuiltInAgentService = vi.hoisted(() => ({
@@ -383,6 +386,24 @@ describe("agent instructions bundle routes", () => {
     expect(mockAuthorizeInstructionRead).not.toHaveBeenCalled();
   });
 
+  it("accepts only instruction path fields on the instructions-path route", async () => {
+    const app = await createApp({ ...boardActor(), isInstanceAdmin: true });
+    for (const adapterConfigKey of ["cwd", "command"]) {
+      const res = await request(app)
+        .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-path")
+        .send({ path: "/srv/example/AGENTS.md", adapterConfigKey });
+      expect(res.status, adapterConfigKey).toBeGreaterThanOrEqual(400);
+      expect(res.status, adapterConfigKey).toBeLessThan(500);
+    }
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+
+    const ok = await request(app)
+      .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-path")
+      .send({ path: "/srv/example/AGENTS.md", adapterConfigKey: "instructionsFilePath" });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalled();
+  });
+
   it("rejects a company admin that requests a new external instruction root", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => ({
       ...config,
@@ -410,6 +431,120 @@ describe("agent instructions bundle routes", () => {
     expect(bundleRes.status, JSON.stringify(bundleRes.body)).toBe(403);
     expect(mockAgentService.update).not.toHaveBeenCalled();
     expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
+  });
+
+  it("keeps instructions in managed storage on a Cloud managed instance, also for an instance admin", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentInstructionsService.updateBundle.mockRejectedValue(
+      unprocessable("This instance keeps agent instructions in managed storage."),
+    );
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const agent = "/api/agents/11111111-1111-4111-8111-111111111111";
+      const bundle = await request(app).patch(`${agent}/instructions-bundle`).send({ mode: "external", rootPath: "/srv/example" });
+      expect(bundle.status, JSON.stringify(bundle.body)).toBe(422);
+      const patch = await request(app).patch(agent).send({ adapterConfig: {
+        instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" } });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(422);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    ["an outside path", "/srv/outside/AGENTS.md"],
+    ["a relative path without a folder", "AGENTS.md"],
+    ["a value that is not text", 123],
+  ])("refuses a patch to an adapter whose own instruction key holds %s", async (_label, value) => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+    const { findServerAdapter, registerServerAdapter, unregisterServerAdapter } = await import("../adapters/registry.js");
+    registerServerAdapter({ ...findServerAdapter("http")!, type: "example_custom_key", instructionsPathKey: "customPathKey" });
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const patch = async (adapterConfig: Record<string, unknown>) => requestApp(await createApp(), (baseUrl) => request(baseUrl)
+        .patch("/api/agents/11111111-1111-4111-8111-111111111111?companyId=company-1")
+        .send({ adapterType: "example_custom_key", replaceAdapterConfig: true, adapterConfig }));
+      const refused = await patch({ customPathKey: value });
+      expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+      expect(refused.body.error).toBe("This instance keeps agent instructions in managed storage.");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      const blank = await patch({ customPathKey: "" });
+      expect(blank.status, JSON.stringify(blank.body)).toBe(200);
+    } finally { restoreFloor(); unregisterServerAdapter("example_custom_key"); }
+  });
+
+  it.each([
+    ["instructionsFilePath", "AGENTS.md"],
+    ["instructionsFilePath", 123],
+    ["instructionsRootPath", { nested: true }],
+    ["agentsMdPath", { nested: true }],
+  ])("refuses an unusable %s on create, hire, patch and rollback, but not an edit that leaves it as saved", async (key, value) => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    const id = "11111111-1111-4111-8111-111111111111";
+    const db = { select: vi.fn(() => ({ from: vi.fn(() => ({ where: vi.fn(async () => [{ id: "company-1", requireBoardApprovalForNewAgents: false }]) })) })) };
+    const send = async (method: "post" | "patch", url: string, body: object) =>
+      requestApp(await createApp(boardActor(), db), (baseUrl) => request(baseUrl)[method](url).send(body));
+    const unusable = { model: "gpt-5.4", [key]: value };
+    mockAgentService.getConfigRevision.mockResolvedValue({ afterConfig: { adapterType: "codex_local", adapterConfig: unusable } });
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+    try {
+      const body = { name: "Agent", adapterType: "codex_local", adapterConfig: unusable };
+      for (const [method, url, payload] of [
+        ["post", "/api/companies/company-1/agents", body],
+        ["post", "/api/companies/company-1/agent-hires", body],
+        ["patch", `/api/agents/${id}`, { adapterConfig: unusable }],
+        ["post", `/api/agents/${id}/config-revisions/44444444-4444-4444-8444-444444444444/rollback`, {}],
+      ] as const) {
+        const refused = await send(method, url, payload);
+        expect(refused.status, `${url} ${JSON.stringify(refused.body)}`).toBe(422);
+        expect(refused.body.error, url).toBe("This instance keeps agent instructions in managed storage.");
+      }
+      expect(mockAgentService.create).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: unusable });
+      const unrelated = await send("patch", `/api/agents/${id}`, { adapterConfig: { model: "gpt-5.5" } });
+      expect(unrelated.status, JSON.stringify(unrelated.body)).toBe(200);
+    } finally { restoreFloor(); }
+  });
+
+  it("refuses rolling back to a revision with an outside instruction root on a Cloud managed instance", async () => {
+    mockAgentService.getConfigRevision.mockResolvedValue({
+      afterConfig: {
+        adapterType: "codex_local",
+        adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: "/srv/outside", instructionsEntryFile: "AGENTS.md" },
+      },
+    });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const res = await request(app)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/config-revisions/44444444-4444-4444-8444-444444444444/rollback")
+        .send({});
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("lets a saved external bundle switch back to managed on a Cloud managed instance", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent(),
+      adapterConfig: { instructionsBundleMode: "external", instructionsRootPath: "/srv/example", instructionsEntryFile: "AGENTS.md" },
+    });
+    mockAgentInstructionsService.updateBundle.mockResolvedValue({
+      bundle: { mode: "managed", rootPath: "/managed/root", entryFile: "AGENTS.md" },
+      adapterConfig: { instructionsBundleMode: "managed" },
+    });
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-server-token");
+    try {
+      const app = await createApp();
+      const agent = "/api/agents/11111111-1111-4111-8111-111111111111";
+      const res = await request(app).patch(`${agent}/instructions-bundle`).send({ mode: "managed" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentInstructionsService.updateBundle).toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("rejects external instruction roots through the generic agent patch", async () => {

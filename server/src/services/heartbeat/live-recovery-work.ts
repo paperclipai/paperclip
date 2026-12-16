@@ -61,10 +61,10 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
               scope?.leaseId ? eq(environmentLeases.id, scope.leaseId) : undefined,
               scope?.runId ? eq(environmentLeases.heartbeatRunId, scope.runId) : undefined,
               cursor ? gt(environmentLeases.id, cursor) : undefined,
-              kind === "orphanLease" ? and(eq(environmentLeases.status, "active"),
+              kind === "orphanLease" ? and(sql`${environmentLeases.status} = 'active'`,
                 or(isNull(environmentLeases.heartbeatRunId), inArray(heartbeatRuns.status, TERMINAL)))
-                : sql`${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,schema}' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
-                  and ${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending'`,
+                : sql`${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'schema' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
+                  and ${environmentLeases.metadata}->'legacyShutdownWorkspaceSettlement'->>'state' = 'pending'`,
             )).orderBy(asc(environmentLeases.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, runId: row.runId,
             dueAt: kind === "orphanLease"
@@ -78,26 +78,46 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
           const page = await loadSettled(scope, cursor);
           if (page.complete) cursors.delete(key); else cursors.set(key, page.rows.at(-1)!.id);
           return { complete: page.complete, rows: applySettledOutcomes(key, scope, page.rows, page.complete) };
-        } else {
-          const candidates = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        } else if (kind === "native") {
+          const candidates = await db.select({ id: nativeRunFinalizations.runId, companyId: nativeRunFinalizations.companyId,
             nextAttemptAt: nativeRunFinalizations.nextAttemptAt, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
-            .from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-              eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId)))
+            .from(nativeRunFinalizations)
+            .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+              eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId)))
+            .where(and(scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
+              scope?.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
+              cursor ? gt(nativeRunFinalizations.runId, cursor) : undefined,
+              sql`${nativeRunFinalizations.phase} = 'retryable_failure'`,
+              isNull(nativeRunFinalizations.resultId),
+              eq(heartbeatRuns.runtimeMode, "native"),
+              inArray(heartbeatRuns.status, ["running", "failed"]),
+              legacyWorkspaceRecoveryNotMigrated(),
+              sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`,
+            )).orderBy(asc(nativeRunFinalizations.runId)).limit(100);
+          rows = candidates.map(row => ({ id: row.id, companyId: row.companyId,
+            dueAt: Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) }));
+        } else if (kind === "question") {
+          const candidates = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+            .from(heartbeatRuns)
             .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
               scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
               cursor ? gt(heartbeatRuns.id, cursor) : undefined,
-              kind === "native" ? and(eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["running", "failed"]),
-                legacyWorkspaceRecoveryNotMigrated(),
-                eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId),
-                sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`)
-                : kind === "question" ? and(or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
-                    pendingFailedNativeRetryCancellationCondition()),
-                  sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
-                  : and(eq(heartbeatRuns.status, "running"),
-                    sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
+              sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`,
+              sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry', 'failed')`,
+              or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+                pendingFailedNativeRetryCancellationCondition()),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);
-          rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: kind === "native"
-            ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now() }));
+          rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: Date.now() }));
+        } else {
+          const candidates = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId })
+            .from(heartbeatRuns)
+            .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+              scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
+              cursor ? gt(heartbeatRuns.id, cursor) : undefined,
+              sql`${heartbeatRuns.status} = 'running'`,
+              sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`,
+            )).orderBy(asc(heartbeatRuns.id)).limit(100);
+          rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: Date.now() }));
         }
         const complete = rows.length < 100;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);

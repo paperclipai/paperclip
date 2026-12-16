@@ -1,3 +1,5 @@
+import { managedSandboxFloorActiveForAdapter } from "./managed-sandbox-host-floor.js";
+import { adapterNeedsNoManagedSandbox, adapterStartsNoHostProcess } from "../adapters/registry.js";
 import { join } from "node:path";
 import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-probe.js";
 import { pluginRunnerAiConnectionRequiredTestResult } from "./plugin-runner-ai-connection.js";
@@ -16,7 +18,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
-import { prepareManagedAiRuntime, assertManagedAiProjectAuth } from "./ai-connection-runtime.js";
+import { prepareManagedAiRuntime, assertManagedAiProjectAuth, ManagedProjectAuthCheckUnavailableError } from "./ai-connection-runtime.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "./runner-revision-mismatch.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { isAiKeyVerificationFailureCode } from "./ai-api-key-failures.js";
@@ -46,7 +48,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   // A null agent override inherits the instance default, just like dispatch.
   // Resolve this before secrets or probes so a default remote environment can
   // never accidentally validate the account on the control-plane host.
-  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, copilot = false) {
+  async function resolveAdapterTestEnvironmentId(companyId: string, environmentId: string | null | undefined, adapterType: string, copilot = false) {
     if (copilot && (await instanceSettings.getGeneral()).executionMode === "kubernetes") {
       const kubernetes = await environmentsSvc.findKubernetesEnvironment(companyId);
       if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
@@ -55,7 +57,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     if (environmentId) return environmentId;
     const settings = await instanceSettings.get();
     if (settings.defaultEnvironmentId) return settings.defaultEnvironmentId;
-    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly === true) {
+    if (await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(adapterType), startsNoHostProcess: adapterStartsNoHostProcess(adapterType) })) {
       const managed = await environmentsSvc.findManagedSandboxEnvironment(companyId);
       if (!managed) {
         throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
@@ -131,7 +133,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     let environment = requestedEnvironment;
     if (requestedEnvironment.driver === "local") {
       const managedSandboxOnly =
-        (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true;
+        await managedSandboxFloorActiveForAdapter(instanceSettings, { needsNoManagedSandbox: adapterNeedsNoManagedSandbox(input.adapterType), startsNoHostProcess: adapterStartsNoHostProcess(input.adapterType) });
       if (managedSandboxOnly) {
         const managedSandboxEnvironment = await environmentsSvc.findManagedSandboxEnvironment(
           input.companyId,
@@ -597,6 +599,11 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     try { await assertManagedAiProjectAuth(context.config, binding.provider, target); }
     catch (error) {
       if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult(adapterType);
+      // An unreachable or slow environment is a retryable test result, not a server fault.
+      if (error instanceof ManagedProjectAuthCheckUnavailableError) {
+        return { adapterType, status: "fail", testedAt: new Date().toISOString(), checks: [{ code: "environment_project_auth_check_unavailable", level: "error", retryable: true,
+          message: `Paperclip could not check the selected environment's project authentication settings (${error.outcome}). Check that the environment is reachable, then retry.` }] };
+      }
       if (error instanceof HttpError || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) throw error;
       return { adapterType, status: "fail", testedAt: new Date().toISOString(), checks: [{ code: "runner_environment_unavailable", level: "error", retryable: true,
         message: "The selected plugin environment could not describe its Runner. Check the environment's computer and plugin status, then retry." }] };

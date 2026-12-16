@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
+import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -10,6 +11,12 @@ import type { heartbeatRuns } from "@paperclipai/db";
  * a budget stop, or a provider usage limit that is waiting as designed. Every
  * other code, including codes that do not exist yet, gets the fallback.
  */
+import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
+import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
+
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
   "cancelled", "operator_cancelled", "operator_interrupted", "issue_cancelled", "issue_paused", "agent_paused",
@@ -20,7 +27,7 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "permission_denied", "responsible_user_unauthorized", "oauth_access_projection_disabled",
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
   // A configuration choice the person must change.
-  "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted",
+  "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.
@@ -41,6 +48,22 @@ export const PERMANENT_FAILURE_CODES = [
   "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  ...TRUST_PRESET_DENY_REASONS,
+] as const;
+
+/**
+ * Infrastructure wait codes that own their own dedicated bounded retry lane
+ * (`runner_revision_wait`, `runtime_update_wait`, `storage_unavailable_wait`).
+ * Once that bounded wait exhausts, generic fresh-continuation must not override
+ * the exhaustion, force a fresh session, or reset the retry counter into an
+ * unbounded loop.
+ */
+export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
+  RUNNER_REVISION_MISMATCH_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
+  STORAGE_UNAVAILABLE_CODE,
 ] as const;
 
 export const RESTART_CLASS_FAILURE_CODES = [
@@ -81,6 +104,7 @@ type ClassifiedRun = Pick<typeof heartbeatRuns.$inferSelect, "status" | "errorCo
 const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
+  "managed_project_auth_check_unavailable",
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
@@ -90,11 +114,15 @@ const object = (value: unknown): Record<string, unknown> =>
 
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
-    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code);
+    && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code)
+    && !(DEDICATED_WAIT_RETRY_FAILURE_CODES as readonly string[]).includes(code);
 }
 
-export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson">): boolean {
+export function continuationCauseIsSystemOwned(
+  run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
+): boolean {
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
+  if (isProviderAccessActionRequired(run)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -147,7 +175,8 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
   return sql`(${column("status")} in (${list(UNFINISHED_RUN_STATUSES)}) and ${code} is not null and ${code} <> ''
-    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES])})
+    and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES, ...DEDICATED_WAIT_RETRY_FAILURE_CODES])})
+    and not (${providerAccessFailureSql(alias)})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;

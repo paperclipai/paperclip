@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "slug": "polygon-io",
+  "name": "Polygon.io",
+  "description": "Query market status, exchange holidays, OHLCV price bars, reference tickers, company details, and financial news in Polygon.io (Massive).",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/polygon-io.png"
+  },
+  "urlPatterns": [
+    "https://api.polygon.io/*",
+    "https://polygon.io/*",
+    "https://massive.com/*"
+  ],
+  "docsUrl": "https://polygon.io/docs/rest/quickstart",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://polygon.io/docs/rest/quickstart",
+    "read": [
+      "polygon_io_get_market_status",
+      "polygon_io_list_upcoming_holidays",
+      "polygon_io_get_previous_close",
+      "polygon_io_get_aggregates",
+      "polygon_io_list_tickers",
+      "polygon_io_get_ticker_details",
+      "polygon_io_list_news"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "polygon-io-default-v1",
+    "version": 1,
+    "text": "When using Polygon.io, keep requests lean because free plans are rate-limited to 5 requests per minute. Use uppercase ticker symbols (for example AAPL, X:BTCUSD, C:EURUSD), pass narrow date ranges and small limit values on aggregate and news queries, and stop and report cleanly on HTTP 403 (plan entitlement) or 429 (rate limit)."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use a Polygon.io API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to Polygon.io's REST API with your API key from the Polygon.io / Massive Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.polygon.io"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Polygon.io API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Polygon.io API key",
+          "secret": true,
+          "helperMd": "Copy your API key from the Polygon.io / Massive Dashboard (https://massive.com/dashboard). Paperclip sends it as a Bearer token to https://api.polygon.io."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your API key from the Polygon.io / Massive Dashboard (https://massive.com/dashboard), then paste it here. Paperclip stores it in the vault and sends it to https://api.polygon.io.",
+      "warnings": [
+        "Free Basic plans are rate-limited to 5 API calls per minute and include end-of-day data; real-time or intraday data requires a paid Polygon.io plan.",
+        "Discovered read actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://massive.com/dashboard",
+        "docs": "https://polygon.io/docs/rest/quickstart"
+      },
+      "riskTier": "S1",
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Query market data, tickers, and financial news",
+        "description": "Inspect market status, holidays, OHLCV bars, ticker details, and financial news."
+      }
+    }
+  ]
+}

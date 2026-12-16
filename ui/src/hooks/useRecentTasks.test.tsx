@@ -12,13 +12,56 @@ import {
   readRecentTasks,
   recordRecentTask,
   recordStartedRoutineRunTask,
-  settleRecentTaskVisit,
-  RECENT_TASKS_UPDATED_EVENT,
+  removeRecentTask,
+  resetRecentTasksForTests,
 } from "@/lib/recent-tasks";
 import { RECENT_TASK_SUMMARY_CONCURRENCY, useRecentTasks } from "./useRecentTasks";
 
-const { getIssue, summaries } = vi.hoisted(() => ({ getIssue: vi.fn(), summaries: vi.fn() }));
+const { getIssue, summaries, server } = vi.hoisted(() => {
+  /** A fake of the server-side Recents store, keyed by company. */
+  const rows = new Map<string, Map<string, number>>();
+  let clock = 1_000;
+  const scope = (companyId: string) => {
+    let value = rows.get(companyId);
+    if (!value) rows.set(companyId, value = new Map());
+    return value;
+  };
+  const list = (companyId: string) => ({
+    entries: [...scope(companyId).entries()].sort((a, b) => b[1] - a[1])
+      .map(([issueId, at]) => ({ issueId, recordedAt: new Date(at).toISOString() })),
+  });
+  return {
+    getIssue: vi.fn(),
+    summaries: vi.fn(),
+    server: {
+      rows,
+      reset() { rows.clear(); clock = 1_000; },
+      /** Simulates another client of the same person recording a task. */
+      touch(companyId: string, issueId: string) { scope(companyId).set(issueId, ++clock); },
+      api: {
+        list: vi.fn(async (companyId: string) => list(companyId)),
+        record: vi.fn(async (companyId: string, data: { issueId: string; touch?: boolean }) => {
+          const current = scope(companyId);
+          if (data.touch === false) {
+            if (current.has(data.issueId)) return { entry: null };
+            current.set(data.issueId, Math.min(...current.values(), clock) - 1);
+          } else current.set(data.issueId, ++clock);
+          return { entry: { issueId: data.issueId, recordedAt: new Date(current.get(data.issueId)!).toISOString() } };
+        }),
+        importEntries: vi.fn(async (companyId: string, data: { entries: Array<{ issueId: string; recordedAt: string }> }) => {
+          const current = scope(companyId);
+          for (const entry of data.entries) {
+            current.set(entry.issueId, Math.max(current.get(entry.issueId) ?? 0, new Date(entry.recordedAt).getTime()));
+          }
+          return list(companyId);
+        }),
+        remove: vi.fn(async (companyId: string, issueId: string) => { scope(companyId).delete(issueId); }),
+      },
+    },
+  };
+});
 vi.mock("@/api/issues", () => ({ issuesApi: { get: getIssue, summaries } }));
+vi.mock("@/api/recentTasks", () => ({ recentTasksApi: server.api }));
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -27,9 +70,7 @@ const task = (updatedAt: number, title: string, status: "todo" | "done" = "todo"
   updatedAt: new Date(updatedAt), hiddenAt: null, projectId: null, isParticipantForMe: true,
 });
 const storageKey = getRecentTasksStorageKey("company-1", "user-1");
-// Node 24 uses jsdom Storage; newer Node versions use the setup's storage shim.
-// jsdom's Storage proxy does not support spying on instance methods.
-const storageMethods = window.localStorage instanceof window.Storage ? window.Storage.prototype : window.localStorage;
+const ids = () => readRecentTasks(storageKey, "company-1").map(entry => entry.id);
 
 describe("recent task synchronization", () => {
   let container: HTMLDivElement;
@@ -56,13 +97,18 @@ describe("recent task synchronization", () => {
   }
 
   async function flush() {
-    await act(async () => {
-      for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-    });
+    // The server list, the mirror update, and the summary batch each commit a render.
+    for (let round = 0; round < 3; round += 1) {
+      await act(async () => {
+        for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
   }
 
   beforeEach(() => {
     localStorage.clear();
+    resetRecentTasksForTests();
+    server.reset();
     getIssue.mockReset();
     summaries.mockReset();
     container = document.createElement("div");
@@ -116,7 +162,6 @@ describe("recent task synchronization", () => {
     recordRecentTask(older, "user-1");
     const staleClient = client(older);
     const freshClient = client(newer);
-    const setItem = vi.spyOn(storageMethods, "setItem");
     await act(async () => root.render(<>
       <QueryClientProvider client={staleClient}><RecentTasks name="stale" /></QueryClientProvider>
       <QueryClientProvider client={freshClient}><RecentTasks name="fresh" /></QueryClientProvider>
@@ -124,7 +169,6 @@ describe("recent task synchronization", () => {
     await flush();
     expect(container.querySelector('[data-tab="stale"]')?.textContent).toBe("New title:done");
     expect(container.querySelector('[data-tab="fresh"]')?.textContent).toBe("New title:done");
-    expect(setItem).toHaveBeenCalledTimes(1);
     expect(getIssue).not.toHaveBeenCalled();
     const settledRenders = renders;
     await flush();
@@ -137,51 +181,6 @@ describe("recent task synchronization", () => {
     await flush();
     expect(container.querySelector('[data-tab="stale"]')?.textContent).toBe("Renamed:done");
     expect(readRecentTasks(storageKey, "company-1")[0]?.snapshotUpdatedAt).toBe(30);
-    expect(setItem).toHaveBeenCalledTimes(2);
-  });
-
-  it("receives storage updates without republishing cached data", async () => {
-    const cached = task(20, "Cached", "done");
-    recordRecentTask(cached, "user-1");
-    await act(async () => root.render(
-      <QueryClientProvider client={client(cached)}><RecentTasks name="receiver" /></QueryClientProvider>,
-    ));
-    await flush();
-    // Simulate a concurrent write from another tab with an older snapshot.
-    const incoming = { ...readRecentTasks(storageKey, "company-1")[0], title: "Older", snapshotUpdatedAt: 10 };
-    localStorage.setItem(storageKey, JSON.stringify([incoming]));
-    const setItem = vi.spyOn(storageMethods, "setItem");
-    const publish = vi.fn();
-    window.addEventListener(RECENT_TASKS_UPDATED_EVENT, publish);
-    try {
-      await act(async () => { window.dispatchEvent(new StorageEvent("storage", { key: storageKey })); });
-      await flush();
-      expect(container.textContent).toBe("Cached:done");
-      expect(setItem).not.toHaveBeenCalled();
-      expect(publish).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, publish);
-    }
-  });
-
-  it("ignores writes from the old application after migration", async () => {
-    const legacyKey = "paperclip.recentTasks:company-1:user-1";
-    localStorage.setItem(legacyKey, JSON.stringify([{ ...task(10, "Legacy"), recordedAt: 100 }]));
-    await act(async () => root.render(
-      <QueryClientProvider client={client(task(20, "Current", "done"))}><RecentTasks name="current" /></QueryClientProvider>,
-    ));
-    await flush();
-    expect(container.textContent).toBe("Current:done");
-    const settledRenders = renders;
-    await act(async () => {
-      localStorage.setItem(legacyKey, "[]");
-      window.dispatchEvent(new StorageEvent("storage", { key: legacyKey }));
-      window.dispatchEvent(new CustomEvent(RECENT_TASKS_UPDATED_EVENT, { detail: { storageKey: legacyKey, entries: [] } }));
-    });
-    await flush();
-    expect(renders).toBe(settledRenders);
-    expect(container.textContent).toBe("Current:done");
-    expect(readRecentTasks(storageKey, "company-1")[0]?.recordedAt).toBe(100);
   });
 
   it.each([403, 500])("retains snapshots when the batch fails with %s", async (status) => {
@@ -227,16 +226,17 @@ describe("recent task synchronization", () => {
     summaries.mockResolvedValue([cancelled]);
     await refresh();
     expect(container.textContent).toBe("Recent task:cancelled");
-    expect(readRecentTasks(storageKey, "company-1")[0]?.recordedAt).toBe(10);
-
-    await act(async () => recordRecentTask(cancelled, "user-1", 30));
-    expect(readRecentTasks(storageKey, "company-1")[0]?.recordedAt).toBe(30);
 
     summaries.mockResolvedValue([{ ...cancelled, isArchivedForMe: true }]);
     await refresh();
     expect(container.textContent).toBe("");
     expect(container.querySelector("[data-pins]")?.getAttribute("data-pins")).toBe("Recent task");
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+    // Archiving from the Recents menu removes it from the shared list too.
+    await act(async () => removeRecentTask("company-1", opened.id, "user-1"));
+    await flush();
+    expect(ids()).toEqual([]);
+    expect(server.api.remove).toHaveBeenCalledWith("company-1", opened.id);
+    expect(server.rows.get("company-1")?.has(opened.id)).toBe(false);
   });
 
   it("keeps loaded navigation state on a failed refresh without storing personal unread projections", async () => {
@@ -311,7 +311,7 @@ describe("recent task synchronization", () => {
     }
   });
 
-  it("hides unverified visits and removes automated history only after a successful participation read", async () => {
+  it("hides unverified visits and ineligible automated history without deleting it", async () => {
     const personal = { ...task(10, "My work"), isParticipantForMe: true };
     const automated = { ...task(20, "Routine scan"), id: "routine", isParticipantForMe: false };
     recordRecentTask(personal, "user-1");
@@ -324,19 +324,20 @@ describe("recent task synchronization", () => {
     await act(async () => { resolve([personal, automated]); });
     await flush();
     expect(container.textContent).toBe("My work:todo");
-    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual([personal.id]);
+    // The shared list keeps it: eligibility can change later (for example after a read).
+    expect(ids().sort()).toEqual([personal.id, automated.id].sort());
     expect(readRecentTasks(storageKey, "company-1")[0]).not.toHaveProperty("isParticipantForMe");
   });
 
-  it("does not trust a participation flag from local storage or a full-detail cache", async () => {
-    localStorage.setItem(storageKey, JSON.stringify([{ ...task(10, "Imported review"), recordedAt: 10 }]));
+  it("does not trust a participation flag from an imported entry or a full-detail cache", async () => {
+    localStorage.setItem("paperclip.recentTasks.v3:company-1:user-1", JSON.stringify([{ ...task(10, "Imported review"), id: "11111111-1111-4111-8111-111111111111", recordedAt: 10 }]));
     const cache = client();
-    cache.setQueryData(queryKeys.issues.detail("issue-1"), task(20, "Cached review"));
-    summaries.mockResolvedValue([{ ...task(30, "Review finished"), isParticipantForMe: false }]);
+    const importedId = "11111111-1111-4111-8111-111111111111";
+    cache.setQueryData(queryKeys.issues.detail(importedId), { ...task(20, "Cached review"), id: importedId });
+    summaries.mockResolvedValue([{ ...task(30, "Review finished"), id: importedId, isParticipantForMe: false }]);
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="imported" /></QueryClientProvider>));
     await flush();
     expect(container.textContent).toBe("");
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
   });
 
   it("admits an automated task after the viewer participates despite a cached negative result", async () => {
@@ -346,12 +347,11 @@ describe("recent task synchronization", () => {
     const cache = client();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="joined" /></QueryClientProvider>));
     await flush();
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
+    expect(container.textContent).toBe("");
     summaries.mockResolvedValue([{ ...automated, isParticipantForMe: true }]);
     await act(async () => { recordRecentTask(automated, "user-1", 100); });
     await flush();
     expect(container.textContent).toBe("Review:todo");
-    expect(readRecentTasks(storageKey, "company-1")[0]?.recordedAt).toBe(100);
   });
 
   it("shows a task from the viewer's manual routine run at the top before it is opened", async () => {
@@ -366,60 +366,43 @@ describe("recent task synchronization", () => {
     await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="started" /></QueryClientProvider>));
     await flush();
     expect(container.textContent).toBe("Daily scan:todo,My work:todo");
-    expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({ id: "routine-task", title: "Daily scan", identifier: "TASK-2", recordedAt: 100 });
+    expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({ id: "routine-task", title: "Daily scan", identifier: "TASK-2" });
   });
 
-  it("drops a routine run task when the server does not confirm the viewer started it", async () => {
+  it("hides a routine run task when the server does not confirm the viewer started it", async () => {
     recordStartedRoutineRunTask("company-1", "routine-task", "user-1", 100);
     summaries.mockResolvedValue([{ ...task(20, "Coalesced run"), id: "routine-task", isParticipantForMe: false, isRecentEligibleForMe: false }]);
     await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="coalesced" /></QueryClientProvider>));
     await flush();
     expect(container.textContent).toBe("");
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
   });
 
-  it("moves an existing entry up when the viewer runs its routine again without losing its snapshot", () => {
+  it("moves an existing entry up when the viewer runs its routine again without losing its snapshot", async () => {
     recordRecentTask({ ...task(10, "Older"), id: "older" }, "user-1", 50);
     recordRecentTask({ ...task(10, "Existing"), id: "existing" }, "user-1", 60);
     recordStartedRoutineRunTask("company-1", "older", "user-1", 200);
     expect(readRecentTasks(storageKey, "company-1").map(entry => [entry.id, entry.title, entry.recordedAt]))
       .toEqual([["older", "Older", 200], ["existing", "Existing", 60]]);
+    await flush();
+    // The server confirms the order with its own time.
+    expect(server.api.record).toHaveBeenLastCalledWith("company-1", { issueId: "older", touch: true });
+    expect(ids()).toEqual(["older", "existing"]);
   });
 
-  it("keeps an opened automatic task until its read is saved, then shows it", async () => {
+  it("shows an opened automatic task once its read makes it eligible", async () => {
     const opened = { ...task(10, "Routine result"), id: "opened", isParticipantForMe: false };
-    recordRecentTask(opened, "user-1", 100, { awaitingRead: true });
+    recordRecentTask(opened, "user-1", 100);
     // The summary read races ahead of the read state that makes it eligible.
     summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: false }]);
     const cache = client();
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="race" /></QueryClientProvider>));
     await flush();
     expect(container.textContent).toBe("");
-    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual(["opened"]);
+    expect(ids()).toEqual(["opened"]);
     summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: true }]);
-    await act(async () => {
-      settleRecentTaskVisit("company-1", "opened", "user-1");
-      await cache.invalidateQueries({ queryKey: queryKeys.issues.summaries("company-1") });
-    });
+    await act(async () => { await cache.invalidateQueries({ queryKey: queryKeys.issues.summaries("company-1") }); });
     await flush();
     expect(container.textContent).toBe("Routine result:todo");
-    expect(readRecentTasks(storageKey, "company-1")[0]).toMatchObject({ recordedAt: 100 });
-    expect(readRecentTasks(storageKey, "company-1")[0]).not.toHaveProperty("awaitingRead");
-  });
-
-  it("prunes an opened task after its read settles without making it eligible", async () => {
-    const opened = { ...task(10, "Failed read"), id: "opened", isParticipantForMe: false };
-    recordRecentTask(opened, "user-1", 100, { awaitingRead: true });
-    summaries.mockResolvedValue([{ ...opened, isRecentEligibleForMe: false }]);
-    const cache = client();
-    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="failed" /></QueryClientProvider>));
-    await flush();
-    await act(async () => {
-      settleRecentTaskVisit("company-1", "opened", "user-1");
-      await cache.invalidateQueries({ queryKey: queryKeys.issues.summaries("company-1") });
-    });
-    await flush();
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
   });
 
   it("fetches a 25-task history in one request", async () => {
@@ -459,7 +442,8 @@ describe("recent task synchronization", () => {
   });
 
   it("limits how many summary chunks are in flight at once", async () => {
-    const count = ISSUE_SUMMARIES_MAX_IDS * 5;
+    // The server keeps at most four chunks of history (RECENT_TASKS_MAX_ENTRIES).
+    const count = ISSUE_SUMMARIES_MAX_IDS * 4;
     const tasks = Array.from({ length: count }, (_, i) => ({ ...task(i + 1, `Task ${i}`), id: `issue-${String(i).padStart(3, "0")}` }));
     tasks.forEach(issue => recordRecentTask(issue, "user-1"));
     const pending: Array<() => void> = [];
@@ -474,11 +458,11 @@ describe("recent task synchronization", () => {
       pending.splice(0).forEach(resolve => resolve());
       await flush();
     }
-    expect(summaries).toHaveBeenCalledTimes(5);
+    expect(summaries).toHaveBeenCalledTimes(4);
     expect(readRecentTasks(storageKey, "company-1")).toHaveLength(count);
   });
 
-  it("prunes successful omissions without resurrecting cached full details", async () => {
+  it("hides successful omissions without resurrecting cached full details", async () => {
     const missing = task(10, "Removed");
     recordRecentTask(missing, "user-1");
     const cache = client();
@@ -486,7 +470,6 @@ describe("recent task synchronization", () => {
     summaries.mockResolvedValue([]);
     await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="missing" /></QueryClientProvider>));
     await flush();
-    expect(readRecentTasks(storageKey, "company-1")).toEqual([]);
     expect(container.textContent).toBe("");
   });
 
@@ -516,61 +499,55 @@ describe("recent task synchronization", () => {
     await act(async () => { resolveOld([task(30, "Old response")]); });
     await flush();
     expect(container.textContent).toBe("New account task:todo");
-    expect(readRecentTasks(getRecentTasksStorageKey("company-1", "user-2"), "company-1")[0]?.id).toBe("issue-2");
-    expect(summaries.mock.calls.map(call => call[1])).toEqual([["issue-1"], ["issue-2"]]);
+    expect(readRecentTasks(getRecentTasksStorageKey("company-1", "user-2"), "company-1").map(entry => entry.id)).toContain("issue-2");
   });
 
-  it("refreshes a cached omission when the user revisits an accessible task", async () => {
-    const first = task(10, "First");
-    const second = { ...task(20, "Second"), id: "issue-2" };
-    recordRecentTask(first, "user-1");
-    recordRecentTask(second, "user-1");
-    summaries.mockResolvedValue([second]);
-    const cache = client();
-    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="revisited" /></QueryClientProvider>));
-    await flush();
-    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual([second.id]);
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
-    expect(cache.getQueryState(queryKeys.issues.summaryBatch("company-1", "user-1", [second.id]))?.status).toBe("success");
+  it("shows the same list on every client of the same person", async () => {
+    const first = { ...task(10, "First"), id: "first" };
+    const second = { ...task(20, "Second"), id: "second" };
     summaries.mockResolvedValue([first, second]);
-    await act(async () => { recordRecentTask(first, "user-1", 30); });
+    server.touch("company-1", first.id);
+    server.touch("company-1", second.id);
+    // A fresh client (another browser) starts with nothing local.
+    const cache = client();
+    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="other-device" /></QueryClientProvider>));
     await flush();
-    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id).sort()).toEqual([first.id, second.id]);
-    expect(summaries.mock.calls.filter(call => call[1].length === 2)).toHaveLength(2);
+    expect(container.textContent).toBe("Second:todo,First:todo");
+
+    // Another client opens the older task; a live event invalidates this client's list.
+    server.touch("company-1", first.id);
+    await act(async () => { await cache.invalidateQueries({ queryKey: queryKeys.recentTasks.all("company-1") }); });
+    await flush();
+    // Display reorders are debounced; the mirror already has the shared order.
+    expect(ids()).toEqual(["first", "second"]);
+
+    // A removal elsewhere leaves this client too.
+    server.rows.get("company-1")!.delete(second.id);
+    await act(async () => { await cache.invalidateQueries({ queryKey: queryKeys.recentTasks.all("company-1") }); });
+    await flush();
+    expect(container.textContent).toBe("First:todo");
   });
 
-  it("keeps a revisited task when refreshing its cached omission fails", async () => {
-    const first = task(10, "First");
-    const second = { ...task(20, "Second"), id: "issue-2" };
-    recordRecentTask(first, "user-1");
-    recordRecentTask(second, "user-1");
-    summaries.mockResolvedValue([second]);
-    const cache = client();
-    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="retry-failed" /></QueryClientProvider>));
+  it("imports Recents kept in this browser once, then reads only the server list", async () => {
+    const legacyId = "22222222-2222-4222-8222-222222222222";
+    const legacyKey = "paperclip.recentTasks.v3:company-1:user-1";
+    localStorage.setItem(legacyKey, JSON.stringify([{ ...task(10, "Legacy"), id: legacyId, recordedAt: 500 }]));
+    summaries.mockResolvedValue([{ ...task(10, "Legacy"), id: legacyId }]);
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="import" /></QueryClientProvider>));
     await flush();
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
-    summaries.mockRejectedValue(new ApiError("Unavailable", 500, null));
-    await act(async () => { recordRecentTask(first, "user-1", 30); });
-    await flush();
-    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id).sort()).toEqual([first.id, second.id]);
-    expect(cache.getQueryState(queryKeys.issues.summaryBatch("company-1", "user-1", [first.id, second.id]))?.status).toBe("error");
-    expect(summaries.mock.calls.filter(call => call[1].length === 2)).toHaveLength(2);
+    expect(server.api.importEntries).toHaveBeenCalledTimes(1);
+    expect(server.api.importEntries.mock.calls[0]?.[1]).toEqual({ entries: [{ issueId: legacyId, recordedAt: new Date(500).toISOString() }] });
+    expect(localStorage.getItem(legacyKey)).toBeNull();
+    expect(container.textContent).toBe("Legacy:todo");
   });
 
-  it("prunes a revisited task when a fresh response repeats the cached omission", async () => {
-    const first = task(10, "First");
-    const second = { ...task(20, "Second"), id: "issue-2" };
-    recordRecentTask(first, "user-1");
-    recordRecentTask(second, "user-1");
-    const rows = [second];
-    summaries.mockResolvedValue(rows);
-    const cache = client();
-    await act(async () => root.render(<QueryClientProvider client={cache}><RecentTasks name="still-missing" /></QueryClientProvider>));
+  it("keeps the browser copy when the import fails", async () => {
+    const legacyKey = "paperclip.recentTasks.v3:company-1:user-1";
+    const value = JSON.stringify([{ ...task(10, "Legacy"), id: "33333333-3333-4333-8333-333333333333", recordedAt: 500 }]);
+    localStorage.setItem(legacyKey, value);
+    server.api.importEntries.mockRejectedValueOnce(new ApiError("Unavailable", 503, null));
+    await act(async () => root.render(<QueryClientProvider client={client()}><RecentTasks name="import-failed" /></QueryClientProvider>));
     await flush();
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
-    await act(async () => { recordRecentTask(first, "user-1", 30); });
-    await flush();
-    expect(summaries.mock.calls.filter(call => call[1].length === 2)).toHaveLength(2);
-    expect(readRecentTasks(storageKey, "company-1").map(entry => entry.id)).toEqual([second.id]);
+    expect(localStorage.getItem(legacyKey)).toBe(value);
   });
 });

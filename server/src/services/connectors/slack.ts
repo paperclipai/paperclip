@@ -1,5 +1,11 @@
 import { authorizeSlackDocument } from "./slack-document.js";
 import { slackDelivery } from "./slack-delivery.js";
+import {
+  collectSlackMessageFiles,
+  extractSlackForwardedMessages,
+  toSlackFileView,
+  toSlackForwardedMessageView,
+} from "./slack-forwarded-messages.js";
 import { slackMessage } from "./slack-message.js";
 import { executeSlackWrite } from "./slack-writes.js";
 import { slackBotCatalogIsCurrent, syncSlackBotTools } from "./slack-catalog.js";
@@ -16,6 +22,7 @@ import {
 import { and, eq } from "drizzle-orm";
 import { badRequest, forbidden } from "../../errors.js";
 import {
+  invalidateSlackPreparationAuthority,
   resolveSlackTaskAuthority,
   slackEndpointCandidates,
   type SlackTaskBinding,
@@ -38,49 +45,71 @@ async function slackAssignedEndpoint(
   endpoint: { id: string; connectionId: string },
 ) {
   if (!binding.runId || !binding.issueId) return [];
+  let cachedAuthority: Awaited<ReturnType<typeof resolveSlackTaskAuthority>> | null | undefined;
   const authorize = async () => {
+    if (cachedAuthority !== undefined) return cachedAuthority;
     try {
-      return await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthority(db, binding as SlackTaskBinding));
+      cachedAuthority = await measureRunPhase("connectors.slack.authority", () => resolveSlackTaskAuthority(db, binding as SlackTaskBinding));
+      return cachedAuthority;
     } catch (error) {
-      if (error && typeof error === "object" && "status" in error && error.status === 403) return null;
+      if (error && typeof error === "object" && "status" in error && error.status === 403) {
+        cachedAuthority = null;
+        return null;
+      }
       throw error;
     }
   };
-  if (!await slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId })) {
+  const readEnabledProfile = () =>
+    measureRunPhase("connectors.slack.profile", () => db
+      .select({ id: toolProfiles.id })
+      .from(toolProfiles)
+      .innerJoin(
+        toolProfileBindings,
+        and(
+          eq(toolProfileBindings.profileId, toolProfiles.id),
+          eq(toolProfileBindings.companyId, binding.companyId),
+          eq(toolProfileBindings.targetType, "agent"),
+          eq(toolProfileBindings.targetId, binding.agentId),
+        ),
+      )
+      .innerJoin(
+        toolProfileEntries,
+        and(
+          eq(toolProfileEntries.profileId, toolProfiles.id),
+          eq(toolProfileEntries.connectionId, endpoint.connectionId),
+          eq(toolProfileEntries.effect, "include"),
+        ),
+      )
+      .where(
+        and(
+          eq(toolProfiles.companyId, binding.companyId),
+          eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
+          eq(toolProfiles.status, "active"),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null));
+  const [catalogCurrent, initialProfile] = await Promise.all([
+    slackBotCatalogIsCurrent(db, { ...endpoint, companyId: binding.companyId }),
+    readEnabledProfile(),
+  ]);
+  let enabledProfile = initialProfile;
+  if (!catalogCurrent) {
     const authority = await authorize();
     if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];
     await measureRunTransaction(db, "connectors.slack.catalog", (tx) =>
       syncSlackBotTools(tx, authority.endpoint, authority.userId, true),
     );
+    // Syncing the Slack bot catalog can update the authorization revision and
+    // create the default profile; re-resolve fresh authority afterwards.
+    cachedAuthority = undefined;
+    invalidateSlackPreparationAuthority(db, {
+      companyId: binding.companyId,
+      agentId: binding.agentId,
+      runId: binding.runId,
+    });
+    if (!enabledProfile) enabledProfile = await readEnabledProfile();
   }
-  const [enabledProfile] = await measureRunPhase("connectors.slack.profile", () => db
-    .select({ id: toolProfiles.id })
-    .from(toolProfiles)
-    .innerJoin(
-      toolProfileBindings,
-      and(
-        eq(toolProfileBindings.profileId, toolProfiles.id),
-        eq(toolProfileBindings.companyId, binding.companyId),
-        eq(toolProfileBindings.targetType, "agent"),
-        eq(toolProfileBindings.targetId, binding.agentId),
-      ),
-    )
-    .innerJoin(
-      toolProfileEntries,
-      and(
-        eq(toolProfileEntries.profileId, toolProfiles.id),
-        eq(toolProfileEntries.connectionId, endpoint.connectionId),
-        eq(toolProfileEntries.effect, "include"),
-      ),
-    )
-    .where(
-      and(
-        eq(toolProfiles.companyId, binding.companyId),
-        eq(toolProfiles.profileKey, `slack-bot:${endpoint.id}`),
-        eq(toolProfiles.status, "active"),
-      ),
-    )
-    .limit(1));
   if (!enabledProfile) return [];
   const authority = await authorize();
   if (!authority || authority.endpoint.connectionId !== endpoint.connectionId) return [];
@@ -112,24 +141,44 @@ export async function slackAssignedResource(
   }, endpoint));
 }
 
-const messageView = (message: SlackObject, team: string, channel: string) => ({
-  ts: message.ts,
-  threadTs: message.thread_ts,
-  user: message.user,
-  text: message.text,
-  subtype: message.subtype,
-  replyCount: message.reply_count,
-  files: objects(message.files).map((file) => ({
-    id: file.id,
-    name: file.name,
-    mimetype: file.mimetype,
-    size: file.size,
-  })),
-  sourceUrl:
-    typeof message.ts === "string"
-      ? `https://app.slack.com/client/${team}/${channel}/thread/${channel}-${message.thread_ts ?? message.ts}`
-      : undefined,
-});
+const messageView = (
+  message: SlackObject,
+  team: string,
+  channel: string,
+  precomputed?: {
+    forwardedMessages: ReturnType<typeof extractSlackForwardedMessages>["forwardedMessages"];
+    omittedForwardedMessages: number;
+    files: ReturnType<typeof collectSlackMessageFiles>;
+  },
+) => {
+  const extracted = precomputed ? null : extractSlackForwardedMessages(message);
+  const forwardedMessages =
+    precomputed?.forwardedMessages ?? extracted!.forwardedMessages;
+  const omittedForwardedMessages =
+    precomputed?.omittedForwardedMessages ?? extracted!.omittedForwardedMessages;
+  const files = (
+    precomputed?.files ?? collectSlackMessageFiles(message, forwardedMessages)
+  ).map(toSlackFileView);
+  return {
+    ts: message.ts,
+    threadTs: message.thread_ts,
+    user: message.user,
+    text: message.text,
+    subtype: message.subtype,
+    replyCount: message.reply_count,
+    files,
+    ...(forwardedMessages.length > 0
+      ? {
+          forwardedMessages: forwardedMessages.map(toSlackForwardedMessageView),
+        }
+      : {}),
+    ...(omittedForwardedMessages > 0 ? { omittedForwardedMessages } : {}),
+    sourceUrl:
+      typeof message.ts === "string"
+        ? `https://app.slack.com/client/${team}/${channel}/thread/${channel}-${message.thread_ts ?? message.ts}`
+        : undefined,
+  };
+};
 
 export async function executeSlackTool(
   db: Db,
@@ -259,33 +308,44 @@ export async function executeSlackTool(
           : {}),
       });
       const messages = objects(result.messages);
+      const needle = String(args.query).toLocaleLowerCase();
+      const extracted = messages.map((m) => {
+        const { forwardedMessages, omittedForwardedMessages } =
+          extractSlackForwardedMessages(m);
+        const files = collectSlackMessageFiles(m, forwardedMessages);
+        return { message: m, forwardedMessages, omittedForwardedMessages, files };
+      });
       const candidates =
         args.contentType === "files"
-          ? messages.filter((m) =>
-              objects(m.files).some((f) =>
+          ? extracted.filter(({ files }) =>
+              files.some((f) =>
                 [f.name, f.title].some(
                   (v) =>
                     typeof v === "string" &&
-                    v
-                      .toLocaleLowerCase()
-                      .includes(String(args.query).toLocaleLowerCase()),
+                    v.toLocaleLowerCase().includes(needle),
                 ),
               ),
             )
-          : messages;
+          : extracted;
       const found = candidates.filter(
-        (m) =>
+        ({ message: m, forwardedMessages }) =>
           (args.contentType === "files" ||
             (typeof m.text === "string" &&
-              m.text
-                .toLocaleLowerCase()
-                .includes(String(args.query).toLocaleLowerCase()))) &&
+              m.text.toLocaleLowerCase().includes(needle)) ||
+            forwardedMessages.some((fwd) =>
+              fwd.text.toLocaleLowerCase().includes(needle),
+            )) &&
           (!args.author || m.user === args.author),
       );
       const selected = found.slice(0, Number(args.limit ?? 20));
       matches.push(
-        ...selected.map((m) =>
-          messageView(m, authority.endpoint.providerAccountId!, channel),
+        ...selected.map(
+          ({ message: m, forwardedMessages, omittedForwardedMessages, files }) =>
+            messageView(m, authority.endpoint.providerAccountId!, channel, {
+              forwardedMessages,
+              omittedForwardedMessages,
+              files,
+            }),
         ),
       );
       inspected.push({
@@ -293,7 +353,7 @@ export async function executeSlackTool(
         matched: selected.length,
         omittedMatches: found.length - selected.length,
         ...(found.length > selected.length
-          ? { continueWith: { channel, latest: selected.at(-1)?.ts } }
+          ? { continueWith: { channel, latest: selected.at(-1)?.message.ts } }
           : {}),
         count: messages.length,
         oldest: messages.at(-1)?.ts ?? null,

@@ -223,7 +223,7 @@ export async function openAntigravitySwarmRuntime(
   if (options.readOnly === true) {
     throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_UNAVAILABLE", "Swarm is not available while planning: helpers change files, and a planning run must not. Approve the plan first, then send /swarm.");
   }
-  if (options.restoringSession === true) {
+  if (options.resumeIdentity !== undefined) {
     // Typed so the server starts a fresh conversation instead of showing Retry:
     // a swarm's helpers are gone after an interruption and reload resets mode and model.
     throw new AntigravitySavedStateIncompatibleError("a swarm always starts in a fresh session");
@@ -555,8 +555,16 @@ export async function openAntigravitySwarmRuntime(
       if (cancelled || stopReason === "cancelled") return stopped();
       const refusal = classifyAntigravityRefusalText(transcript);
       if (refusal) {
-        input.onTerminalSessionFailure?.({ category: refusal.kind === "authentication" ? "access" : "limit", title: refusal.message,
-          provider: { kind: refusal.kind, ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}), ...(refusal.status ? { status: refusal.status } : {}) } });
+        input.onTerminalSessionFailure?.({
+          category: refusal.kind === "authentication" ? "access" : "limit",
+          title: refusal.message,
+          provider: {
+            kind: refusal.kind,
+            ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}),
+            ...(refusal.status ? { status: refusal.status } : {}),
+            ...(refusal.retryAfterSeconds !== undefined ? { retryAfterSeconds: refusal.retryAfterSeconds } : {}),
+          },
+        });
         return failed(refusal.kind === "authentication" ? "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED" : "ANTIGRAVITY_SWARM_PROVIDER_REFUSED", refusal.message);
       }
       // The CLI reports its own failures (for example a toolbox it could not build)
