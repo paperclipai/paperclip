@@ -13897,6 +13897,7 @@ export function issueService(db: Db) {
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
         actorUserId?: string | null;
+        companyId?: string;
       } = {},
     ): Promise<
       Awaited<ReturnType<typeof withIssueLabels>>[number] & {
@@ -13905,25 +13906,28 @@ export function issueService(db: Db) {
         };
       }
     > => {
-      const issueCompany = await db
-        .select({ companyId: issues.companyId })
-        .from(issues)
-        .where(eq(issues.id, id))
-        .then((rows) => rows[0] ?? null);
-      if (!issueCompany) throw notFound("Issue not found");
-      await assertAssignableAgent(db, issueCompany.companyId, agentId, {
-        kind: "work",
-      });
-
+      const companyId =
+        options.companyId ??
+        (
+          await db
+            .select({ companyId: issues.companyId })
+            .from(issues)
+            .where(eq(issues.id, id))
+            .then((rows) => rows[0] ?? null)
+        )?.companyId;
+      if (!companyId) throw notFound("Issue not found");
       const now = new Date();
-      const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
-        issueCompany.companyId,
-        id,
-      );
+      const [, activePauseHold, dependencyReadiness] = await Promise.all([
+        assertAssignableAgent(db, companyId, agentId, {
+          kind: "work",
+        }),
+        treeControlSvc.getActivePauseHoldGate(companyId, id),
+        listIssueDependencyReadinessMap(db, companyId, [id]),
+      ]);
       if (
         activePauseHold &&
         !(await isTreeHoldInteractionCheckoutAllowed(
-          issueCompany.companyId,
+          companyId,
           checkoutRunId,
           activePauseHold,
         ))
@@ -13944,18 +13948,13 @@ export function issueService(db: Db) {
       await clearExecutionRunIfTerminal(id);
       await clearCheckoutRunIfTerminal(id);
 
-      const dependencyReadiness = await listIssueDependencyReadinessMap(
-        db,
-        issueCompany.companyId,
-        [id],
-      );
       const readiness = dependencyReadiness.get(id);
       const unresolvedBlockerIssueIds =
         readiness?.unresolvedBlockerIssueIds ?? [];
       if (unresolvedBlockerIssueIds.length > 0) {
         const unresolvedBlockers = await listUnresolvedBlockerDetails(
           db,
-          issueCompany.companyId,
+          companyId,
           unresolvedBlockerIssueIds,
           readiness?.pendingFinalizeBlockerIssueIds,
         );
@@ -13985,7 +13984,7 @@ export function issueService(db: Db) {
         : isNull(issues.executionRunId);
       const checkoutResult = await db.transaction(async tx => {
         await assertAgentInteraction(tx as unknown as Db, {
-          companyId: issueCompany.companyId, actorAgentId: agentId, operation: "assign",
+          companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
         const checkoutPrevious = options.actorUserId
@@ -14016,13 +14015,15 @@ export function issueService(db: Db) {
               originKind: checkoutPrevious.originKind,
             })
           : undefined;
-        await notifyStatusCardIssueChange(tx, issueCompany.companyId);
-        await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyRunDispatch(tx, { companyId: issueCompany.companyId, issueId: id });
-        await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-        await notifyRoutineExecutionStatus(tx, id);
+        await Promise.all([
+          notifyStatusCardIssueChange(tx, companyId),
+          notifyIssueAttentionRetentionWork(tx, { companyId, issueId: id }),
+          notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors),
+          notifyRunDispatch(tx, { companyId, issueId: id }),
+          notifyDeferredExecutionEligibility(tx, { companyId }),
+          notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
+          notifyRoutineExecutionStatus(tx, id),
+        ]);
         const row = await tx
           .update(issues)
           .set({
@@ -14109,7 +14110,7 @@ export function issueService(db: Db) {
         checkoutRunId
       ) {
         const adopted = await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, issueCompany.companyId);
+          await notifyStatusCardIssueChange(tx, companyId);
           return tx
           .update(issues)
           .set({
@@ -14175,7 +14176,7 @@ export function issueService(db: Db) {
         const executionRun = await db.select().from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, current.executionRunId)).then(rows => rows[0] ?? null);
         const stale = !executionRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status);
-        if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId: issueCompany.companyId }, executionRun)) {
+        if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId }, executionRun)) {
           const now = new Date();
           const adoptionSet: Record<string, unknown> = {
             assigneeAgentId: agentId,
@@ -14192,16 +14193,18 @@ export function issueService(db: Db) {
           const staleExecutionRunId = current.executionRunId;
           const adopted = await db.transaction(async tx => {
             await tx.execute(sql`select ${issues.id} from ${issues} where ${issues.id} = ${id}
-              and ${issues.companyId} = ${issueCompany.companyId} for update`);
+              and ${issues.companyId} = ${companyId} for update`);
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
-              { companyId: issueCompany.companyId, runId: staleExecutionRunId, issueId: id })) return null;
-            await notifyStatusCardIssueChange(tx, issueCompany.companyId);
-            await notifyIssueAttentionRetentionWork(tx, { companyId: issueCompany.companyId, issueId: id });
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-            await notifyRunDispatch(tx, { companyId: issueCompany.companyId });
-            await notifyDeferredExecutionEligibility(tx, { companyId: issueCompany.companyId });
-            await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-            await notifyRoutineExecutionStatus(tx, id);
+              { companyId, runId: staleExecutionRunId, issueId: id })) return null;
+            await Promise.all([
+              notifyStatusCardIssueChange(tx, companyId),
+              notifyIssueAttentionRetentionWork(tx, { companyId, issueId: id }),
+              notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors),
+              notifyRunDispatch(tx, { companyId }),
+              notifyDeferredExecutionEligibility(tx, { companyId }),
+              notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers),
+              notifyRoutineExecutionStatus(tx, id),
+            ]);
             return tx
               .update(issues)
               .set(adoptionSet)
