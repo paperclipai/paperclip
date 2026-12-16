@@ -3087,7 +3087,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string);
+    const view = req.query.view === "summary" ? "summary" : "full";
+    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
     const profiles = await filterConnectionManagementRows(db, req, "connections:profiles", effective.profiles, profile => ({ profileId: profile.id }));
     const connectionIds = [...new Set([...effective.allowedTools.map(tool => tool.connectionId), ...effective.installedConnections.map(connection => connection.id)])];
     const connections = await filterConnectionManagementRows(db, req, "connections:profiles", connectionIds, connectionId => ({ connectionId }));

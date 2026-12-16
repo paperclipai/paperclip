@@ -2916,9 +2916,25 @@ export function accessRoutes(
         companyIds = restrictions.companyId
           ? actorCompanyIds.filter((cid) => cid === restrictions.companyId)
           : actorCompanyIds;
-        memberships = accessSnapshot.memberships.filter((m) =>
-          companyIds.includes(m.companyId),
-        );
+        const hasChannelRestriction = Array.isArray(restrictions.scopes?.channels);
+        const allowedActions = restrictions.scopes?.actions;
+        memberships = (accessSnapshot.memberships ?? [])
+          .filter((m) => companyIds.includes(m.companyId))
+          .map((m) => {
+            if (!Array.isArray(m.permissionKeys)) return m;
+            if (hasChannelRestriction) {
+              return { ...m, permissionKeys: [] };
+            }
+            if (Array.isArray(allowedActions)) {
+              return {
+                ...m,
+                permissionKeys: m.permissionKeys.filter((key) =>
+                  allowedActions.some((pattern) => actionMatchesScopePattern(key, pattern)),
+                ),
+              };
+            }
+            return m;
+          });
       }
     }
 

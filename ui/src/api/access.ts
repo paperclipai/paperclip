@@ -242,6 +242,7 @@ export type CurrentBoardAccess = {
     companyId: string;
     membershipRole: HumanCompanyRole | "member" | null;
     status: "pending" | "active" | "suspended" | "archived";
+    permissionKeys?: PermissionKey[];
   }>;
   source: string;
   keyId: string | null;

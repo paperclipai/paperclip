@@ -331,13 +331,42 @@ export function AuditFeed({
   const [exporting, setExporting] = useState(false);
   const [downgradeRecoveryAttempted, setDowngradeRecoveryAttempted] = useState(false);
 
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(companyId),
+    staleTime: 60_000,
+  });
+  const lacksAgentAuditPermission = useMemo(() => {
+    const access = boardAccess.data;
+    if (!access) return false;
+    if (access.source === "local_implicit" || access.isInstanceAdmin) return false;
+    if (!Array.isArray(access.memberships)) return false;
+    const membership =
+      access.memberships.find((m) => m.companyId === companyId && m.status === "active") ?? null;
+    if (!membership) return true;
+    if (!Array.isArray(membership.permissionKeys)) return false;
+    return !membership.permissionKeys.includes("audit:view_agent_actions");
+  }, [boardAccess.data, companyId]);
+
+  // The per-agent tab keeps the legacy privileged scope because it always
+  // carries an attribution filter and must not silently downgrade to the basic
+  // tier. Everywhere else the mode picks the scope, defaulting to all actors.
+  const resolvedMode: AuditFeedMode = lockedAgentId || lockedRunId ? "agents" : mode ?? "all";
+  const hasLockedScope = Boolean(lockedAgentId || lockedRunId || lockedEntity);
+  const skipLockedDirectoryReads = Boolean(
+    hasLockedScope && resolvedMode === "agents" && (boardAccess.isLoading || lacksAgentAuditPermission),
+  );
+
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
+    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
     queryFn: () => accessApi.listUserDirectory(companyId),
+    enabled: Boolean(companyId) && !skipLockedDirectoryReads,
   });
 
   const agentMap = useMemo(
@@ -348,12 +377,6 @@ export function AuditFeed({
     () => buildCompanyUserProfileMap(userDirectory.data?.users),
     [userDirectory.data],
   );
-
-  // The per-agent tab keeps the legacy privileged scope because it always
-  // carries an attribution filter and must not silently downgrade to the basic
-  // tier. Everywhere else the mode picks the scope, defaulting to all actors.
-  const resolvedMode: AuditFeedMode = lockedAgentId || lockedRunId ? "agents" : mode ?? "all";
-  const hasLockedScope = Boolean(lockedAgentId || lockedRunId || lockedEntity);
 
   const filters: AuditActionFilters = {
     actorScope: resolvedMode,
@@ -378,6 +401,9 @@ export function AuditFeed({
   const hasPrivilegedFilters = Boolean(
     !hasLockedScope && (agent !== ALL || responsibleUser !== ALL),
   );
+  const requiresPrivilegedPermission = resolvedMode === "agents" || hasPrivilegedFilters;
+  const boardAccessPendingForPrivileged = boardAccess.isLoading && requiresPrivilegedPermission;
+  const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
 
   const feed = useInfiniteQuery({
     queryKey: queryKeys.audit.agentActions(companyId, {
@@ -393,6 +419,7 @@ export function AuditFeed({
     }),
     queryFn: ({ pageParam }) =>
       auditApi.listAgentActions(companyId, { ...filters, limit: PAGE_SIZE, cursor: pageParam ?? undefined }),
+    enabled: Boolean(companyId) && !boardAccessPendingForPrivileged && !clientPermissionDenied,
     initialPageParam: null as string | null,
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     // The shared retry policy already covers this: a 403 never retries, a
@@ -400,7 +427,8 @@ export function AuditFeed({
   });
 
   const feedView = useQueryView(feed);
-  const permissionDenied = feed.error instanceof ApiError && feed.error.status === 403;
+  const permissionDenied =
+    clientPermissionDenied || (feed.error instanceof ApiError && feed.error.status === 403);
   const hasBasicPage = feed.data?.pages.some((page) => page.accessTier === "basic") ?? false;
   const hasFullPage = feed.data?.pages.some((page) => page.accessTier === "full") ?? false;
 
@@ -415,7 +443,8 @@ export function AuditFeed({
   }, [feed.data, hasBasicPage]);
   // Access may be revoked between cursor requests. Treat the least-privileged
   // page as authoritative until every cached page has been fetched again.
-  const accessTier = hasBasicPage ? "basic" : feed.data?.pages[0]?.accessTier;
+  const accessTier =
+    hasBasicPage || lacksAgentAuditPermission ? "basic" : feed.data?.pages[0]?.accessTier;
   const hasMixedAccessTiers = hasBasicPage && hasFullPage;
   const canUseAdvancedControls = lockedAgentId || lockedRunId
     ? true
