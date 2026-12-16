@@ -126,24 +126,14 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
   ): Promise<boolean> {
     const query = provider === "composio"
       ? sql`
-          select (
-            exists (
-              select 1
-              from ${toolCatalogEntries}
-              where ${toolCatalogEntries.companyId} = ${connection.companyId}
-                and ${toolCatalogEntries.connectionId} = ${connection.id}
-                and ${toolCatalogEntries.status} = 'active'
-                and ${toolCatalogEntries.name} = 'COMPOSIO_MANAGE_CONNECTIONS'
-                and ${toolCatalogEntries.toolName} = 'COMPOSIO_MANAGE_CONNECTIONS'
-            )
-            or exists (
-              select 1
-              from ${toolCatalogEntries}
-              where ${toolCatalogEntries.companyId} = ${connection.companyId}
-                and ${toolCatalogEntries.connectionId} = ${connection.id}
-                and ${toolCatalogEntries.status} = 'active'
-                and ${toolCatalogEntries.toolName} = 'COMPOSIO_MANAGE_CONNECTIONS'
-            )
+          select exists (
+            select 1
+            from ${toolCatalogEntries}
+            where ${toolCatalogEntries.companyId} = ${connection.companyId}
+              and ${toolCatalogEntries.connectionId} = ${connection.id}
+              and ${toolCatalogEntries.status} = 'active'
+              and ${toolCatalogEntries.name} = 'COMPOSIO_MANAGE_CONNECTIONS'
+              and ${toolCatalogEntries.toolName} = 'COMPOSIO_MANAGE_CONNECTIONS'
           ) as "hasDiscoveryTool"
         `
       : sql`
@@ -165,14 +155,6 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
                 and ${toolCatalogEntries.status} = 'active'
                 and ${toolCatalogEntries.name} = 'execute'
                 and ${toolCatalogEntries.toolName} = 'execute'
-            )
-            or exists (
-              select 1
-              from ${toolCatalogEntries}
-              where ${toolCatalogEntries.companyId} = ${connection.companyId}
-                and ${toolCatalogEntries.connectionId} = ${connection.id}
-                and ${toolCatalogEntries.status} = 'active'
-                and ${toolCatalogEntries.toolName} in ('integrations', 'execute')
             )
           ) as "hasDiscoveryTool"
         `;

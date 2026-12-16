@@ -254,7 +254,9 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     const planDb = createDb(connectionString, { maxConnections: 1 });
     try {
       const catalogPlan = await explainGenericPlan(planDb, catalogQueries[0]!);
-      expect(catalogPlan.some((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
+      const catalogScanNodes = catalogPlan.filter((node) => node.relation === "tool_catalog_entries");
+      expect(catalogScanNodes.length).toBeGreaterThan(0);
+      expect(catalogScanNodes.every((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
       expect(catalogPlan.some((node) => node.type === "Aggregate" || node.type === "Unique")).toBe(false);
     } finally {
       await planDb.$client.end();
@@ -286,5 +288,26 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     expect(installQueries).toHaveLength(0);
     // managementGuard performs 2 authz lookups; composioAppManager + listAggregatorApps share 1 row lookup (down from 3 + 5 annotation queries).
     expect(connectionQueries.length).toBeLessThanOrEqual(3);
+
+    // Even when the discovery tool is disabled/missing on a 200+ tool gateway, every catalog probe stays bounded on tool_catalog_entries_connection_name_uq.
+    await db
+      .update(toolCatalogEntries)
+      .set({ status: "disabled" })
+      .where(eq(toolCatalogEntries.connectionId, f.connection.id));
+    const missCapture = await captureClientQueries(db, () =>
+      f.access.listAggregatorApps(f.connection.id, f.actor),
+    );
+    expect(missCapture.result.discovery.availability).toBe("unsupported");
+    const missCatalogQuery = missCapture.queries.find((q) => q.query.includes('"tool_catalog_entries"'));
+    expect(missCatalogQuery).toBeDefined();
+    const missPlanDb = createDb(connectionString, { maxConnections: 1 });
+    try {
+      const missPlan = await explainGenericPlan(missPlanDb, missCatalogQuery!);
+      const missScans = missPlan.filter((node) => node.relation === "tool_catalog_entries");
+      expect(missScans.length).toBeGreaterThan(0);
+      expect(missScans.every((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
+    } finally {
+      await missPlanDb.$client.end();
+    }
   });
 });

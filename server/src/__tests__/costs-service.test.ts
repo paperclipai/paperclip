@@ -17,7 +17,7 @@ import {
   issues,
   projects,
 } from "@paperclipai/db";
-import { costService } from "../services/costs.ts";
+import { costService, createCostEventInTransaction } from "../services/costs.ts";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -1849,6 +1849,220 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     expect(summary.estimatedDebitCents).toBe(2_000_000_000);
     expect(byKindRow?.debitCents).toBe(4_000_000_000);
     expect(byKindRow?.netCents).toBe(4_000_000_000);
+  });
+
+  it("computes multi-row finance byBiller and byKind breakdowns with exact decimals, tie-break ordering, provider_cost_report exclusion, and tx write invalidation", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Finance Breakdown Co",
+      issuePrefix: `F${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+      budgetMonthlyCents: 1000,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Finance Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const occurredAt = new Date("2026-04-10T12:00:00.000Z");
+    await db.insert(financeEvents).values([
+      // openai USD: debit 500.25 (invoice) + debit 100.5 (overage, estimated) - credit 50.25 (refund) => net 550.5, 3 events, 3 kinds
+      { companyId, biller: "openai", eventKind: "invoice", amountCents: 500.25, currency: "USD", direction: "debit", estimated: false, occurredAt },
+      { companyId, biller: "openai", eventKind: "overage", amountCents: 100.5, currency: "USD", direction: "debit", estimated: true, occurredAt },
+      { companyId, biller: "openai", eventKind: "refund", amountCents: 50.25, currency: "USD", direction: "credit", estimated: false, occurredAt },
+      // anthropic USD & aws USD tie at net 200 to prove ASC tie-breaking on biller ('anthropic' before 'aws')
+      { companyId, biller: "aws", eventKind: "compute", amountCents: 200, currency: "USD", direction: "debit", estimated: false, occurredAt },
+      { companyId, biller: "anthropic", eventKind: "invoice", amountCents: 200, currency: "USD", direction: "debit", estimated: true, occurredAt },
+      // anthropic EUR: separate currency bucket (net 300)
+      { companyId, biller: "anthropic", eventKind: "compute", amountCents: 300, currency: "EUR", direction: "debit", estimated: false, occurredAt },
+      // provider_cost_report must be excluded from both byBiller and byKind
+      {
+        companyId,
+        biller: "openai",
+        eventKind: "invoice",
+        amountCents: 9999,
+        currency: "USD",
+        direction: "debit",
+        estimated: false,
+        metadataJson: { source: "provider_cost_report" },
+        occurredAt,
+      },
+    ]);
+
+    const range = {
+      from: new Date("2026-04-01T00:00:00.000Z"),
+      to: new Date("2026-04-15T23:59:59.999Z"),
+    };
+
+    const [byBiller, byKind] = await Promise.all([
+      finance.byBiller(companyId, range),
+      finance.byKind(companyId, range),
+    ]);
+
+    expect(byBiller).toEqual([
+      {
+        currency: "USD",
+        biller: "openai",
+        debitCents: 600.75,
+        debitCentsExact: "600.7500000",
+        creditCents: 50.25,
+        creditCentsExact: "50.2500000",
+        estimatedDebitCents: 100.5,
+        estimatedDebitCentsExact: "100.5000000",
+        eventCount: 3,
+        kindCount: 3,
+        netCents: 550.5,
+        netCentsExact: "550.5000000",
+      },
+      {
+        currency: "EUR",
+        biller: "anthropic",
+        debitCents: 300,
+        debitCentsExact: "300.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        kindCount: 1,
+        netCents: 300,
+        netCentsExact: "300.0000000",
+      },
+      {
+        currency: "USD",
+        biller: "anthropic",
+        debitCents: 200,
+        debitCentsExact: "200.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 200,
+        estimatedDebitCentsExact: "200.0000000",
+        eventCount: 1,
+        kindCount: 1,
+        netCents: 200,
+        netCentsExact: "200.0000000",
+      },
+      {
+        currency: "USD",
+        biller: "aws",
+        debitCents: 200,
+        debitCentsExact: "200.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        kindCount: 1,
+        netCents: 200,
+        netCentsExact: "200.0000000",
+      },
+    ]);
+
+    expect(byKind).toEqual([
+      {
+        currency: "USD",
+        eventKind: "invoice",
+        debitCents: 700.25,
+        debitCentsExact: "700.2500000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 200,
+        estimatedDebitCentsExact: "200.0000000",
+        eventCount: 2,
+        billerCount: 2,
+        netCents: 700.25,
+        netCentsExact: "700.2500000",
+      },
+      {
+        currency: "EUR",
+        eventKind: "compute",
+        debitCents: 300,
+        debitCentsExact: "300.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: 300,
+        netCentsExact: "300.0000000",
+      },
+      {
+        currency: "USD",
+        eventKind: "compute",
+        debitCents: 200,
+        debitCentsExact: "200.0000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: 200,
+        netCentsExact: "200.0000000",
+      },
+      {
+        currency: "USD",
+        eventKind: "overage",
+        debitCents: 100.5,
+        debitCentsExact: "100.5000000",
+        creditCents: 0,
+        creditCentsExact: "0",
+        estimatedDebitCents: 100.5,
+        estimatedDebitCentsExact: "100.5000000",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: 100.5,
+        netCentsExact: "100.5000000",
+      },
+      {
+        currency: "USD",
+        eventKind: "refund",
+        debitCents: 0,
+        debitCentsExact: "0",
+        creditCents: 50.25,
+        creditCentsExact: "50.2500000",
+        estimatedDebitCents: 0,
+        estimatedDebitCentsExact: "0",
+        eventCount: 1,
+        billerCount: 1,
+        netCents: -50.25,
+        netCentsExact: "-50.2500000",
+      },
+    ]);
+
+    // A direct transactional cost write (createCostEventInTransaction on tx) while a summary read is in flight
+    // bumps the company generation so a read started after commit never joins the stale pre-commit promise.
+    const inFlightBeforeCommit = costs.summary(companyId, range);
+    await db.transaction(async (tx) => {
+      await createCostEventInTransaction(tx as unknown as typeof db, companyId, {
+        agentId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "reported",
+        model: "gpt-5",
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        costCents: 42,
+        occurredAt,
+      });
+    });
+    const afterCommit = await costs.summary(companyId, range);
+    await inFlightBeforeCommit;
+    expect(afterCommit.spendCents).toBe(42);
+    expect(afterCommit.eventCount).toBe(1);
   });
 
   it("skips historical activity_log scans in byProject when window receipts are modern and resolves legacy fallback via run_id + issues_pkey", async () => {

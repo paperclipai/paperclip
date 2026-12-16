@@ -12,29 +12,11 @@ import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
+import { accountingWindowKey, bumpAccountingWriteGeneration, coalesceInflightAccountingRead } from "./finance.js";
 export type { CostDateRange } from "./cost-date-range.js";
 
 const METERED_BILLING_TYPE = "metered_api";
 const SUBSCRIPTION_BILLING_TYPES = ["subscription_included", "subscription_overage"] as const;
-const inflightCostReads = new WeakMap<object, Map<string, Promise<unknown>>>();
-
-function coalesceInflightCostRead<T>(db: Db, key: string, load: () => Promise<T>): Promise<T> {
-  const bucket = inflightCostReads.get(db) ?? new Map<string, Promise<unknown>>();
-  if (!inflightCostReads.has(db)) inflightCostReads.set(db, bucket);
-  const existing = bucket.get(key) as Promise<T> | undefined;
-  if (existing) return existing;
-  const promise = load().finally(() => {
-    if (bucket.get(key) === promise) bucket.delete(key);
-  });
-  bucket.set(key, promise);
-  return promise;
-}
-
-function costWindowKey(method: string, companyId: string, rawRange: CostDateRange | undefined, resolved: CostDateRange): string {
-  const fromToken = resolved.from?.toISOString() ?? "all";
-  const toToken = rawRange ? (resolved.to?.toISOString() ?? "open") : "mtd";
-  return `${method}:${companyId}:${fromToken}:${toToken}`;
-}
 
 // Pre-receipt Codex events stored cache reads inside input; Pi/OpenCode used
 // provider-qualified model IDs and already excluded cache reads. Normalize each
@@ -155,6 +137,7 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
     runId: event.heartbeatRunId, action: "cost.reported", entityType: "cost_event", entityId: event.id,
     details: { costCents: event.costCents, costCentsExact: values.costCents, model: event.model, costStatus: event.costStatus },
   }, publications);
+  bumpAccountingWriteGeneration(companyId);
   return { ...event, costCentsExact: values.costCents };
 }
 
@@ -163,13 +146,13 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
       if (data.idempotencyKey?.startsWith("heartbeat:")) throw unprocessable("The heartbeat idempotency namespace is reserved for run receipts");
       const event = await withOperationAccountingTransaction(db, companyId, (tx, publications) => createCostEventInTransaction(tx, companyId, data, publications, actor));
-      inflightCostReads.get(db)?.clear();
+      bumpAccountingWriteGeneration(companyId);
       return event;
     },
 
     summary: async (companyId: string, range?: CostDateRange) => {
       const resolvedRange = resolveCostDateRange(range);
-      return coalesceInflightCostRead(db, costWindowKey("summary", companyId, range, resolvedRange), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:summary", range, resolvedRange), async () => {
         const eventFrom = resolvedRange?.from
           ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
           : sql``;
@@ -409,7 +392,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byUser: async (companyId: string, range?: CostDateRange): Promise<CostByUserReport> => {
       const bounds = resolveCostDateRange(range);
-      return coalesceInflightCostRead(db, costWindowKey("byUser", companyId, range, bounds), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:byUser", range, bounds), async () => {
       const eventFrom = bounds.from
         ? sql`and ${costEvents.occurredAt} >= ${bounds.from.toISOString()}::timestamptz`
         : sql``;
@@ -577,7 +560,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byAgent: async (companyId: string, rawRange?: CostDateRange) => {
       const range = resolveCostDateRange(rawRange);
-      return coalesceInflightCostRead(db, costWindowKey("byAgent", companyId, rawRange, range), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:byAgent", rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -659,7 +642,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byProvider: async (companyId: string, rawRange?: CostDateRange) => {
       const range = resolveCostDateRange(rawRange);
-      return coalesceInflightCostRead(db, costWindowKey("byProvider", companyId, rawRange, range), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:byProvider", rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -698,7 +681,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byBiller: async (companyId: string, rawRange?: CostDateRange) => {
       const range = resolveCostDateRange(rawRange);
-      return coalesceInflightCostRead(db, costWindowKey("byBiller", companyId, rawRange, range), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:byBiller", rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -739,7 +722,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
      * last 5 hours, last 24 hours, last 7 days.
      * purely internal consumption data, no external rate-limit sources.
      */
-    windowSpend: async (companyId: string) => coalesceInflightCostRead(db, `windowSpend:${companyId}`, async () => {
+    windowSpend: async (companyId: string) => coalesceInflightAccountingRead(db, companyId, "costs:windowSpend", async () => {
       const windows = [
         { label: "5h", hours: 5 },
         { label: "24h", hours: 24 },
@@ -790,7 +773,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byAgentModel: async (companyId: string, rawRange?: CostDateRange) => {
       const range = resolveCostDateRange(rawRange);
-      return coalesceInflightCostRead(db, costWindowKey("byAgentModel", companyId, rawRange, range), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:byAgentModel", rawRange, range), async () => {
       const conditions: ReturnType<typeof eq>[] = [eq(costEvents.companyId, companyId)];
       if (range?.from) conditions.push(gte(costEvents.occurredAt, range.from));
       if (range?.to) conditions.push(lte(costEvents.occurredAt, range.to));
@@ -852,7 +835,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
     byProject: async (companyId: string, range?: CostDateRange) => {
       const resolvedRange = resolveCostDateRange(range);
-      return coalesceInflightCostRead(db, costWindowKey("byProject", companyId, range, resolvedRange), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("costs:byProject", range, resolvedRange), async () => {
       const eventFrom = resolvedRange?.from
         ? sql`and ${costEvents.occurredAt} >= ${resolvedRange.from.toISOString()}::timestamptz`
         : sql``;

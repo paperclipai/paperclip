@@ -73,27 +73,52 @@ export async function createFinanceEventInTransaction(tx: Db, publications: Acti
         action: "finance_event.reported", entityType: "finance_event", entityId: event.id,
         details: { amountCents: event.amountCents, amountCentsExact: values.amountCents, currency: event.currency, biller: event.biller, eventKind: event.eventKind, direction: event.direction },
       }, publications);
+      bumpAccountingWriteGeneration(companyId);
       return { ...event, amountCentsExact: values.amountCents };
 }
 
-const inflightFinanceReads = new WeakMap<object, Map<string, Promise<unknown>>>();
+const inflightAccountingReads = new WeakMap<object, Map<string, Promise<unknown>>>();
+const accountingWriteGenerations = new Map<string, number>();
 
-function coalesceInflightFinanceRead<T>(db: Db, key: string, load: () => Promise<T>): Promise<T> {
-  const bucket = inflightFinanceReads.get(db) ?? new Map<string, Promise<unknown>>();
-  if (!inflightFinanceReads.has(db)) inflightFinanceReads.set(db, bucket);
-  const existing = bucket.get(key) as Promise<T> | undefined;
+export function bumpAccountingWriteGeneration(companyId: string): void {
+  const next = (accountingWriteGenerations.get(companyId) ?? 0) + 1;
+  if (accountingWriteGenerations.size >= 4096 && !accountingWriteGenerations.has(companyId)) {
+    const oldestKey = accountingWriteGenerations.keys().next().value;
+    if (oldestKey !== undefined) accountingWriteGenerations.delete(oldestKey);
+  }
+  accountingWriteGenerations.set(companyId, next);
+}
+
+export function coalesceInflightAccountingRead<T>(
+  db: Db,
+  companyId: string,
+  key: string,
+  load: () => Promise<T>,
+): Promise<T> {
+  let bucket = inflightAccountingReads.get(db);
+  if (!bucket) {
+    bucket = new Map<string, Promise<unknown>>();
+    inflightAccountingReads.set(db, bucket);
+  }
+  const generation = accountingWriteGenerations.get(companyId) ?? 0;
+  const scopedKey = `${companyId}:g${generation}:${key}`;
+  const existing = bucket.get(scopedKey) as Promise<T> | undefined;
   if (existing) return existing;
   const promise = load().finally(() => {
-    if (bucket.get(key) === promise) bucket.delete(key);
+    if (bucket.get(scopedKey) === promise) bucket.delete(scopedKey);
   });
-  bucket.set(key, promise);
+  bucket.set(scopedKey, promise);
   return promise;
 }
 
-function financeWindowKey(method: string, companyId: string, rawRange: FinanceDateRange | undefined, resolved: FinanceDateRange): string {
+export function accountingWindowKey(
+  method: string,
+  rawRange: FinanceDateRange | undefined,
+  resolved: FinanceDateRange,
+): string {
   const fromToken = resolved.from?.toISOString() ?? "all";
   const toToken = rawRange ? (resolved.to?.toISOString() ?? "open") : "mtd";
-  return `${method}:${companyId}:${fromToken}:${toToken}`;
+  return `${method}:${fromToken}:${toToken}`;
 }
 
 export function financeService(db: Db) {
@@ -133,7 +158,7 @@ export function financeService(db: Db) {
 
   async function loadBreakdown(companyId: string, rawRange?: FinanceDateRange) {
     const resolved = resolveCostDateRange(rawRange);
-    return coalesceInflightFinanceRead(db, financeWindowKey("breakdown", companyId, rawRange, resolved), async () => {
+    return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("finance:breakdown", rawRange, resolved), async () => {
       const eventFrom = resolved.from
         ? sql`and ${financeEvents.occurredAt} >= ${resolved.from.toISOString()}::timestamptz`
         : sql``;
@@ -176,7 +201,6 @@ export function financeService(db: Db) {
             (sum(debit_num) - sum(credit_num))::text as "netCentsExact"
           from base
           group by biller, currency
-          order by (sum(debit_num) - sum(credit_num))::double precision desc, biller asc
         ),
         kind_rows as (
           select
@@ -194,11 +218,10 @@ export function financeService(db: Db) {
             (sum(debit_num) - sum(credit_num))::text as "netCentsExact"
           from base
           group by event_kind, currency
-          order by (sum(debit_num) - sum(credit_num))::double precision desc, event_kind asc
         )
         select
-          coalesce((select json_agg(row_to_json(b)) from biller_rows b), '[]'::json) as "byBiller",
-          coalesce((select json_agg(row_to_json(k)) from kind_rows k), '[]'::json) as "byKind"
+          coalesce((select json_agg(row_to_json(b) order by b."netCents" desc, b.biller asc) from biller_rows b), '[]'::json) as "byBiller",
+          coalesce((select json_agg(row_to_json(k) order by k."netCents" desc, k."eventKind" asc) from kind_rows k), '[]'::json) as "byKind"
       `);
       const row = Array.from(rows)[0];
       return {
@@ -211,13 +234,13 @@ export function financeService(db: Db) {
   return {
     createEvent: async (companyId: string, data: Omit<typeof financeEvents.$inferInsert, "companyId" | "receiptHash" | "amountCents"> & { amountCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
       const created = await withAccountingTransaction(db, companyId, (tx, publications) => createFinanceEventInTransaction(tx, publications, companyId, data, actor));
-      inflightFinanceReads.get(db)?.clear();
+      bumpAccountingWriteGeneration(companyId);
       return created;
     },
 
     summary: async (companyId: string, range?: FinanceDateRange) => {
       const resolved = resolveCostDateRange(range);
-      return coalesceInflightFinanceRead(db, financeWindowKey("summary", companyId, range, resolved), async () => {
+      return coalesceInflightAccountingRead(db, companyId, accountingWindowKey("finance:summary", range, resolved), async () => {
         const conditions = rangeConditions(companyId, resolved);
         const rows = await db
           .select({
@@ -266,7 +289,7 @@ export function financeService(db: Db) {
 
     list: async (companyId: string, range?: FinanceDateRange, limit: number = 100) => {
       const resolved = resolveCostDateRange(range);
-      return coalesceInflightFinanceRead(db, `${financeWindowKey("list", companyId, range, resolved)}:${limit}`, async () => {
+      return coalesceInflightAccountingRead(db, companyId, `${accountingWindowKey("finance:list", range, resolved)}:${limit}`, async () => {
         const conditions = rangeConditions(companyId, resolved);
         return db
           .select({ ...getTableColumns(financeEvents), amountCentsExact: sql<string>`${financeEvents.amountCents}::text` })
