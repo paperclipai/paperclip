@@ -251,6 +251,33 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
 
 View and roll back agent configuration changes.
 
+### Read, preview, or download an instruction file
+
+```
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}&raw=true
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}&download=true
+```
+
+Returns JSON file metadata and UTF-8 content by default (or empty `content` with
+`binary: true` for binary files and files larger than 1 MiB).
+
+For **managed** bundles (`instructionsBundleMode: "managed"`):
+
+- `raw=true` streams raw file bytes inline (`Content-Disposition: inline`,
+  RFC 5987 encoded for non-ASCII filenames) with `X-Content-Type-Options: nosniff`
+  and `Cache-Control: private, no-store` by default (or `private, max-age=60`
+  when versioned with `v={contentHash}`) for supported media types:
+  `.png`, `.jpg`/`.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico`, `.svg`
+  (additionally served with `Content-Security-Policy: default-src 'none'; sandbox`),
+  `.mp4`, `.webm`, `.mp3`, `.wav`, `.ogg`, and `.pdf`.
+- Any other file extension requested with `raw=true` falls back to
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- `download=true` takes precedence over `raw=true` and always serves
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- For **external** bundles, `raw=true` and `download=true` are not streamed and
+  the endpoint returns the standard JSON file detail.
+
 ### Rename an instruction file
 
 Use `PUT /api/agents/{id}/instructions-bundle/file` with `path`, `renameTo`,

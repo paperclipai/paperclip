@@ -184,6 +184,12 @@ export const agentsApi = {
     api.post<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/restore"), data),
   downloadInstructionsFile: (id: string, relativePath: string, companyId?: string) =>
     `/api${agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&download=true`)}`,
+  rawInstructionsFile: (id: string, relativePath: string, companyId?: string, contentHash?: string | null) =>
+    `/api${agentPath(
+      id,
+      companyId,
+      `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&raw=true${contentHash ? `&v=${encodeURIComponent(contentHash)}` : ""}`,
+    )}`,
   deleteInstructionsFile: (id: string, relativePath: string, companyId?: string, baseHash?: string) =>
     api.delete<AgentInstructionsBundle>(
       agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}${baseHash ? `&baseHash=${baseHash}` : ""}`),
