@@ -246,14 +246,17 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     expect(readyEvent).not.toBeNull();
     expect(readyEvent!.issueId).toBe(plan.tasks[1]!.id);
 
-    // 6. Claim "e2e", ask a humanOnly question (stateless pool auto-releases lease & blocks!), then approve
+    // 6. Claim "e2e", ask a question (stateless pool auto-releases lease & blocks!), then approve
     const claimedE2e = await pc.as("worker-b").tasks.claim({ channel: "ci/", ready: true });
     expect(claimedE2e).not.toBeNull();
     expect(claimedE2e!.task.id).toBe(plan.tasks[1]!.id);
 
-    const asked = await claimedE2e!.ask("Approve production smoke target?", {
-      humanOnly: true,
-    });
+    await expect(
+      claimedE2e!.ask("Approve production smoke target?", {
+        humanOnly: true,
+      }),
+    ).rejects.toThrow(/humanOnly/i);
+    const asked = await claimedE2e!.ask("Approve production smoke target?");
     expect(asked.status).toBe("pending");
 
     // Human approves -> requeues to todo!
@@ -406,8 +409,6 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
       "--choices",
       "yes,no",
       "--human-only",
-      "--as",
-      "pool-runner",
     ]);
     await runCli(["approve", createdTask.identifier, "--answer", "yes"]);
     const afterApproveRead = await runCli(["read", createdTask.identifier]);
@@ -499,7 +500,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     const channel = `runner-pool-${randomUUID()}`;
     const pc = paperclip({ apiBase, homeDir: tempHomeDir });
     const createdTask = await pc.tasks.create(channel, { title: "Execute child wrapper test" });
-    await pc.as("pool-runner").ask(createdTask.identifier, "Proceed with wrapper run?", { humanOnly: true });
+    await pc.ask(createdTask.identifier, "Proceed with wrapper run?", { humanOnly: true });
     await pc.approve(createdTask.identifier, { answer: "yes" });
     // `pc tasks run` claims the task, injects PAPERCLIP_* env vars, runs child with shell: false, and completes it!
     await runCli([

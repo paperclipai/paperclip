@@ -4101,15 +4101,6 @@ export class PaperclipRunnerToolAuthority {
       interactionKind as keyof typeof interactionKinds
     ];
     if (!kind) throw new Error("paperclip_runner_interaction_kind_invalid");
-    if (
-      kind === "ask_user_questions" &&
-      (input.resolverPolicy === "human_only" || input.resolverPolicy === "board_only")
-    ) {
-      throw unprocessable(
-        'Agents cannot set resolverPolicy to "human_only" for interactionKind "questions"; omit resolverPolicy.',
-        { code: "interaction_agent_human_only_disallowed" },
-      );
-    }
     const prompt = requiredString(input.prompt);
     const idempotencyKey = requiredString(input.idempotencyKey);
     let publication: Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;

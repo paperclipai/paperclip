@@ -5453,17 +5453,6 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
-      if (
-        data.kind === "ask_user_questions" &&
-        actor.agentId &&
-        !options.allowAgentHumanOnlyQuestion &&
-        (data.resolverPolicy === "human_only" || data.resolverPolicy === "board_only")
-      ) {
-        throw unprocessable(
-          'Agents cannot set resolverPolicy to "human_only" on ask_user_questions; omit resolverPolicy.',
-          { code: "interaction_agent_human_only_disallowed" },
-        );
-      }
       if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
         if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
           throw unprocessable("Project GitHub authorization requires its own human consent card");
@@ -5609,6 +5598,18 @@ export function issueThreadInteractionService(
             return interaction;
           }
         }
+      }
+
+      if (
+        data.kind === "ask_user_questions" &&
+        actor.agentId &&
+        !options.allowAgentHumanOnlyQuestion &&
+        (data.resolverPolicy === "human_only" || data.resolverPolicy === "board_only")
+      ) {
+        throw unprocessable(
+          'Agents cannot set resolverPolicy to "human_only" on ask_user_questions; omit resolverPolicy.',
+          { code: "interaction_agent_human_only_disallowed" },
+        );
       }
 
       if (data.sourceCommentId) {
