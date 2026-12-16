@@ -16,15 +16,32 @@ export function QuestionAnswerValue({ choices, written, plain = false, onAccent 
   const openGallery = useContext(IssueGalleryContext);
   const [image, setImage] = useState<GalleryMediaItem | null>(null);
   const trigger = useRef<HTMLImageElement | null>(null);
+  const handleImageClick = (src: string, element: HTMLImageElement) => {
+    if (openGallery?.(src)) return;
+    trigger.current = element;
+    setImage({ id: src, contentPath: src, contentType: "image/*", originalFilename: element.alt || "Screenshot" });
+  };
   if (!choices.length && !written) return <>No answer</>;
   return <>
-    {choices.length > 0 && <span>{choices.join(", ")}</span>}
+    {choices.length > 0 && (
+      <span className="inline-flex flex-wrap items-center gap-x-1">
+        {choices.map((choice, index) => (
+          <span key={`${index}-${choice}`} className="inline">
+            {index > 0 ? ", " : null}
+            <MarkdownBody
+              className={cn("tc-question-markdown-inline", onAccent && "paperclip-markdown-on-accent")}
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={handleImageClick}
+            >
+              {choice}
+            </MarkdownBody>
+          </span>
+        ))}
+      </span>
+    )}
     {written && (plain ? <div className="whitespace-pre-wrap">{written}</div> :
-      <MarkdownBody className={onAccent ? "paperclip-markdown-on-accent" : undefined} softBreaks linkIssueReferences={false} onImageClick={(src, element) => {
-        if (openGallery?.(src)) return;
-        trigger.current = element;
-        setImage({ id: src, contentPath: src, contentType: "image/*", originalFilename: element.alt || "Screenshot" });
-      }}>{written}</MarkdownBody>)}
+      <MarkdownBody className={cn("tc-question-markdown", onAccent && "paperclip-markdown-on-accent")} softBreaks mediaMode="render" linkIssueReferences={true} onImageClick={handleImageClick}>{written}</MarkdownBody>)}
     {image && <ImageGalleryModal items={[image]} initialIndex={0} open returnFocusRef={trigger}
       onOpenChange={open => { if (!open) setImage(null); }} />}
   </>;
@@ -56,9 +73,15 @@ export function QuestionResponseSummary({
                   {question.header}
                 </span>
               ) : null}
-              <span className="block text-sm">
-                {question.prompt}
-              </span>
+              <div className="block text-sm">
+                <MarkdownBody
+                  className={cn("tc-question-markdown", onAccent && "paperclip-markdown-on-accent")}
+                  mediaMode="render"
+                  linkIssueReferences={true}
+                >
+                  {question.prompt}
+                </MarkdownBody>
+              </div>
             </dt>
             <dd className="mt-0.5">
               <QuestionAnswerValue onAccent={onAccent} choices={selectedLabels} written={answer?.text ?? answer?.customText} plain={hasTextConstraints(question)} />
