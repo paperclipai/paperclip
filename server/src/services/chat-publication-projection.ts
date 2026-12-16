@@ -49,7 +49,9 @@ const KNOWN_CREDENTIAL_RE =
 const LABELED_CREDENTIAL_RE =
   /\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b(\s*(?:=|:)\s*)(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s,;}\]]+)/gi;
 const HTML_LABELED_CREDENTIAL_RE =
-  /\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b(\s*(?:=|:)\s*)(?!\[REDACTED\])(?:"[^"<>\r\n]*"|'[^'<>\r\n]*'|`[^`<>\r\n]*`|[^\s,;}\]<>]+)/gi;
+  /\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|client[-_ ]?secret|webhook[-_ ]?secret|token|secret|password|passwd|credential)\b(\s*(?:=|:)\s*(?:<(?:code|span|strong|em|b|i|mark|kbd|samp)(?:\s[^<>]*)?>\s*)*)(?!\[REDACTED\])(?:"[^"<>\r\n]*"|'[^'<>\r\n]*'|`[^`<>\r\n]*`|[^\s,;}\]<>]+)/gi;
+const HTML_HIDDEN_SECTION_RE =
+  /<h([1-6])(?:\s[^>]*)?>\s*(?:analysis|thinking|reasoning|chain[- ]of[- ]thought|internal(?: notes?)?|tool (?:trace|calls?|results?)|debug(?: logs?)?|raw logs?)\s*:?\s*<\/h\1>[\s\S]*?(?=<h[1-6]\b|<\/(?:section|article|main|body)>|$)/gi;
 const CONNECTION_STRING_RE =
   /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqps?|ftp|sftp):\/\/[^\s<>()]+/gi;
 
@@ -313,6 +315,7 @@ export function projectSafeHtmlArtifactPublication(input: string): string {
     if (pattern.source === "<!--[\\s\\S]*?-->") continue;
     output = output.replace(pattern, "");
   }
+  output = output.replace(HTML_HIDDEN_SECTION_RE, "");
   output = output.replace(PLAIN_HTTP_URL_RE, (href) => {
     const trailing = href.match(/[.,;:!?]+$/)?.[0] ?? "";
     const candidate = trailing ? href.slice(0, -trailing.length) : href;
@@ -320,7 +323,12 @@ export function projectSafeHtmlArtifactPublication(input: string): string {
   });
   output = output
     .replace(HTML_UNSAFE_SCHEME_RE, "[link removed]")
-    .replace(HTML_NON_IMAGE_DATA_URI_RE, "[link removed]");
+    .replace(HTML_NON_IMAGE_DATA_URI_RE, "[link removed]")
+    .replace(
+      HTML_LABELED_CREDENTIAL_RE,
+      (_match, label: string, separator: string) =>
+        `${label}${separator}[REDACTED]`,
+    );
   return sanitizeCredentialText(output, HTML_LABELED_CREDENTIAL_RE);
 }
 
