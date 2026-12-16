@@ -42,8 +42,8 @@ import { auditSectionHref } from "./audit/audit-navigation";
 import { RoutineCreateDialog } from "../components/routine-page/RoutineCreateDialog";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import type { RoutineListItem } from "@paperclipai/shared";
-import type { FolderListItem } from "@paperclipai/shared";
+import type { FolderListItem, FolderListResult, RoutineListItem } from "@paperclipai/shared";
+import type { RoutineViewState } from "../lib/routine-list-view";
 import { Tabs } from "@/components/ui/tabs";
 import {
   AllUnfiledBanner,
@@ -176,6 +176,41 @@ export function buildRoutineSections(
   ];
 }
 
+export function mergeRoutineSearchRows(
+  routines: RoutineListItem[],
+  serverMatches: readonly RoutineListItem[] | undefined,
+  routineViewState: RoutineViewState,
+  routineFolders: FolderListResult | undefined,
+  folderSelection: string,
+) {
+  const base = selectRoutineRows(routines, routineViewState, routineFolders, folderSelection);
+  if (!routineViewState.query.trim() || !serverMatches?.length) return base;
+  const baseIds = new Set(base.sortedRoutines.map((routine) => routine.id));
+  let hasExtra = false;
+  for (const match of serverMatches) {
+    if (!baseIds.has(match.id)) {
+      hasExtra = true;
+      break;
+    }
+  }
+  if (!hasExtra) return base;
+  const combinedMatchedIds = new Set(baseIds);
+  for (const match of serverMatches) {
+    combinedMatchedIds.add(match.id);
+  }
+  const merged = selectRoutineRows(
+    routines.filter((routine) => combinedMatchedIds.has(routine.id)),
+    { ...routineViewState, query: "" },
+    routineFolders,
+    folderSelection,
+  );
+  return {
+    visibleRoutines: base.visibleRoutines,
+    sortedRoutines: merged.sortedRoutines,
+    railFolderResult: base.railFolderResult,
+  };
+}
+
 
 export function Routines() {
   const { selectedCompanyId } = useCompany();
@@ -206,18 +241,30 @@ export function Routines() {
   }, [setBreadcrumbs]);
 
   const trimmedQuery = query.trim();
+  const [debouncedQuery, setDebouncedQuery] = useState(trimmedQuery);
+  useEffect(() => {
+    if (trimmedQuery === "") {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmedQuery);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [trimmedQuery]);
   const routinesQuery = useQuery({
     queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list"],
     queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
   });
   const searchRoutinesQuery = useQuery({
-    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", trimmedQuery],
-    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: trimmedQuery }),
-    enabled: !!selectedCompanyId && trimmedQuery.length > 0,
+    queryKey: [...queryKeys.routines.list(selectedCompanyId!), "list", "search", debouncedQuery],
+    queryFn: () => routinesApi.list(selectedCompanyId!, { view: "list", q: debouncedQuery }),
+    enabled: !!selectedCompanyId && debouncedQuery.length > 0,
     staleTime: 15_000,
     placeholderData: (previous) => previous,
   });
+  const searchRoutinesView = useQueryView(searchRoutinesQuery);
   const { data: routines, isLoading } = routinesQuery;
   const routinesView = useQueryView(routinesQuery);
   const foldersQuery = useQuery({
@@ -434,28 +481,17 @@ export function Routines() {
   );
   const userById = useMemo(() => buildCompanyUserProfileMap(companyMembers?.users), [companyMembers]);
   const filterOptions = useMemo(() => buildRoutineFilterOptions({ projects: projects ?? [], agents: agents ?? [], userById, routines: routines ?? [] }), [projects, agents, userById, routines]);
-  const { visibleRoutines, sortedRoutines, railFolderResult } = useMemo(() => {
-    const base = selectRoutineRows(routines ?? [], routineViewState, routineFolders, folderSelection);
-    const serverMatches = trimmedQuery.length > 0 ? searchRoutinesQuery.data : undefined;
-    if (!serverMatches?.length) return base;
-    const baseIds = new Set(base.sortedRoutines.map((routine) => routine.id));
-    const extraMatchedIds = new Set(
-      serverMatches.map((routine) => routine.id).filter((id) => !baseIds.has(id)),
-    );
-    if (extraMatchedIds.size === 0) return base;
-    const combinedMatchedIds = new Set([...baseIds, ...extraMatchedIds]);
-    const merged = selectRoutineRows(
-      (routines ?? []).filter((routine) => combinedMatchedIds.has(routine.id)),
-      { ...routineViewState, query: "" },
-      routineFolders,
-      folderSelection,
-    );
-    return {
-      visibleRoutines: base.visibleRoutines,
-      sortedRoutines: merged.sortedRoutines,
-      railFolderResult: base.railFolderResult,
-    };
-  }, [routines, routineViewState, routineFolders, folderSelection, trimmedQuery, searchRoutinesQuery.data]);
+  const { visibleRoutines, sortedRoutines, railFolderResult } = useMemo(
+    () =>
+      mergeRoutineSearchRows(
+        routines ?? [],
+        debouncedQuery.length > 0 && debouncedQuery === trimmedQuery ? searchRoutinesQuery.data : undefined,
+        routineViewState,
+        routineFolders,
+        folderSelection,
+      ),
+    [routines, routineViewState, routineFolders, folderSelection, debouncedQuery, trimmedQuery, searchRoutinesQuery.data],
+  );
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, routineExecutionIssues),
     [liveRuns, routineExecutionIssues],
@@ -648,6 +684,16 @@ export function Routines() {
           action="load routines"
           onRetry={routinesView.retry}
           retrying={routinesView.isFetching}
+        />
+      ) : null}
+
+      {debouncedQuery.length > 0 && searchRoutinesView.kind === "error" ? (
+        <QueryErrorState
+          error={searchRoutinesView.error}
+          action="search routines"
+          size="inline"
+          onRetry={searchRoutinesView.retry}
+          retrying={searchRoutinesView.isFetching}
         />
       ) : null}
 

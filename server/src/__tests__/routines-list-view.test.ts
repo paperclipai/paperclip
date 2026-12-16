@@ -260,8 +260,8 @@ describeEmbeddedPostgres("routineService.list view=list projection", () => {
     expect(fullRes.body[0].description).toBe(fixture.largeDescription);
     expect(JSON.stringify(listRes.body).length).toBeLessThan(JSON.stringify(fullRes.body).length / 3);
 
-    // Server-side q filter still matches routine descriptions while returning view=list projection
-    const searchRes = await request(app).get(`/api/companies/${fixture.companyId}/routines?view=list&q=instruction-line`);
+    // Server-side q filter still matches routine descriptions and multi-term title+description queries
+    const searchRes = await request(app).get(`/api/companies/${fixture.companyId}/routines?view=list&q=nightly%20instruction-line`);
     expect(searchRes.status).toBe(200);
     expect(searchRes.body).toHaveLength(1);
     expect(searchRes.body[0].id).toBe(fixture.routineId);

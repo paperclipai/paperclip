@@ -7,13 +7,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FolderListResult, RoutineListItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { routineViewStorageKey } from "@/lib/routine-list-view";
+import { defaultRoutineView, routineViewStorageKey } from "@/lib/routine-list-view";
 import { routinesApi } from "@/api/routines";
 import { foldersApi } from "@/api/folders";
 import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
 import { accessApi } from "@/api/access";
-import { Routines } from "./Routines";
+import { mergeRoutineSearchRows, Routines } from "./Routines";
 
 vi.mock("@/lib/router", async () => {
   const router = await import("react-router-dom");
@@ -364,5 +364,64 @@ describe("Routines grouped table and collapsible folders sidebar", () => {
       expect(container.textContent).toContain("Daily check");
     });
     expect(container.textContent).not.toContain("Unfiled cleanup");
+  });
+
+  it("shows an inline retry error when server routine search fails", async () => {
+    const slimRoutines = mockRoutines.map((routine) => ({ ...routine, description: null }));
+    vi.mocked(routinesApi.list).mockImplementation(async (_companyId, filters) => {
+      if (filters?.q) throw new Error("search backend unavailable");
+      return slimRoutines;
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/routines?q=runbook-secret"]}>
+            <Routines />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("search backend unavailable");
+      expect(container.textContent).toContain("Retry");
+    });
+  });
+
+  it("merges server search matches linearly across hundreds of routines", () => {
+    const COUNT = 300;
+    const largeRoutines: RoutineListItem[] = Array.from({ length: COUNT }, (_, index) => ({
+      ...baseMockRoutine,
+      id: `routine-${index}`,
+      projectId: "proj-1",
+      title: index % 2 === 0 ? `Routine ${index}` : `Weekly digest ${index}`,
+      description: null,
+      responsibleUserId: "user-1",
+      folderId: index % 2 === 0 ? "folder-eng" : "folder-ops",
+    }));
+    const serverMatches = largeRoutines.filter((_, index) => index % 3 === 0);
+    let idReads = 0;
+    const trackedRoutines = largeRoutines.map(
+      (routine) =>
+        new Proxy(routine, {
+          get(target, prop, receiver) {
+            if (prop === "id") idReads += 1;
+            return Reflect.get(target, prop, receiver);
+          },
+        }),
+    );
+
+    const result = mergeRoutineSearchRows(
+      trackedRoutines,
+      serverMatches,
+      { ...defaultRoutineView, query: "weekly operations" },
+      mockFolders,
+      "all",
+    );
+
+    expect(result.sortedRoutines).toHaveLength(serverMatches.length);
+    // Linear work budget: bounded small constant factor of COUNT
+    expect(idReads).toBeLessThanOrEqual(COUNT * 4);
   });
 });
