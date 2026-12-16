@@ -21,6 +21,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase, recordPreDispatchPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
+import { boundRunIssueId } from "../run-task-binding.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
   configuredPaperclipApiBaseUrl,
@@ -655,7 +656,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runId: run.id,
               expectedAssignmentDigest: expectedNativeMcpDigest,
               runIdentity: {
-                issueId: run.nativeIssueId ?? run.issueId ?? issueId ?? null,
+                issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
                 responsibleUserId: run.responsibleUserId ?? null,
                 activeIdentityContextId: run.activeIdentityContextId ?? null,
               },
@@ -955,7 +956,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         agent,
         runId: run.id,
         runIdentity: {
-          issueId: run.nativeIssueId ?? run.issueId ?? issueId ?? null,
+          issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
           responsibleUserId: run.responsibleUserId ?? null,
           activeIdentityContextId: run.activeIdentityContextId ?? null,
         },
