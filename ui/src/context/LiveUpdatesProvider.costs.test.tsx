@@ -249,6 +249,73 @@ describe("LiveUpdatesProvider costs invalidation throttling", () => {
     unsubByAgent();
   });
 
+  it("keeps a pending refresh until a slow in-flight costs request settles past the throttle timer", async () => {
+    const abortedSignals: boolean[] = [];
+    let resolveSlowRead!: (value: { total: number }) => void;
+
+    const summaryQueryFn = vi.fn(({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener("abort", () => abortedSignals.push(true));
+      if (summaryQueryFn.mock.calls.length === 1) {
+        return new Promise<{ total: number }>((resolve) => {
+          resolveSlowRead = resolve;
+        });
+      }
+      return Promise.resolve({ total: 99 });
+    });
+
+    const observer = new QueryObserver(client, {
+      queryKey: ["costs", COMPANY, "summary"],
+      queryFn: summaryQueryFn,
+      staleTime: Infinity,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    expect(summaryQueryFn).toHaveBeenCalledTimes(1);
+
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+    const gate = makeGate();
+
+    // A cost_event arrives while the slow initial read is still in-flight.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/activity/costs",
+      makeLiveEvent("activity.logged", { entityType: "cost_event", entityId: "ce-slow-1", action: "cost.recorded" }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+
+    // Advance past the throttle window while the initial request is STILL unresolved.
+    await vi.advanceTimersByTimeAsync(COSTS_THROTTLE_MS);
+    expect(abortedSignals).toHaveLength(0);
+    expect(summaryQueryFn).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy.mock.calls.filter((call) => isCostsInvalidationCall(call))).toHaveLength(0);
+
+    // Another cost_event arriving while awaiting settle coalesces into the same post-settle refresh.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/activity/costs",
+      makeLiveEvent("activity.logged", { entityType: "cost_event", entityId: "ce-slow-2", action: "cost.recorded" }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+
+    // Now the slow initial read finishes with pre-event data; the deferred refresh must fire once.
+    resolveSlowRead({ total: 10 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const costsCalls = invalidateSpy.mock.calls.filter((call) => isCostsInvalidationCall(call));
+    expect(costsCalls).toHaveLength(1);
+    expect(costsCalls[0]?.[0]).toEqual({ queryKey: ["costs", COMPANY] });
+    expect(costsCalls[0]?.[1]).toEqual({ cancelRefetch: false });
+    expect(summaryQueryFn).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData(["costs", COMPANY, "summary"])).toEqual({ total: 99 });
+
+    unsubscribe();
+  });
+
   it("coalesces rapid terminal run and cost_event bursts into leading + single trailing invalidation per company", async () => {
     const invalidateSpy = vi.spyOn(client, "invalidateQueries");
     const gate = makeGate();

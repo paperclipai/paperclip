@@ -1386,6 +1386,8 @@ type CostsInvalidationState = {
   lastInvalidatedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
   pendingClient: ReturnType<typeof useQueryClient> | null;
+  awaitingSettle: boolean;
+  generation: number;
 };
 const costsInvalidations = new WeakMap<object, Map<string, CostsInvalidationState>>();
 
@@ -1401,26 +1403,30 @@ function getCostsInvalidationStoreKey(queryClient: ReturnType<typeof useQueryCli
 function inspectCostsQueries(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
-): { hasFetching: boolean; latestUpdatedAt: number } {
+): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } {
   if (typeof queryClient.getQueryCache !== "function") {
-    return { hasFetching: false, latestUpdatedAt: 0 };
+    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
   }
   const cache = queryClient.getQueryCache();
   if (!cache || typeof cache.findAll !== "function") {
-    return { hasFetching: false, latestUpdatedAt: 0 };
+    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
   }
   const queries = cache.findAll({ queryKey: ["costs", companyId] });
   let hasFetching = false;
+  const fetchingPromises: Array<Promise<unknown>> = [];
   let latestUpdatedAt = 0;
   for (const query of queries) {
     if (query.state.fetchStatus === "fetching") {
       hasFetching = true;
+      if (query.promise) {
+        fetchingPromises.push(query.promise);
+      }
     }
     if (query.state.dataUpdatedAt > latestUpdatedAt) {
       latestUpdatedAt = query.state.dataUpdatedAt;
     }
   }
-  return { hasFetching, latestUpdatedAt };
+  return { hasFetching, fetchingPromises, latestUpdatedAt };
 }
 
 function scheduleCostsInvalidation(
@@ -1437,6 +1443,8 @@ function scheduleCostsInvalidation(
     lastInvalidatedAt: 0,
     timer: null,
     pendingClient: null,
+    awaitingSettle: false,
+    generation: 0,
   };
   byCompany.set(companyId, state);
 
@@ -1447,7 +1455,7 @@ function scheduleCostsInvalidation(
     ? COSTS_INVALIDATION_THROTTLE_MS
     : Math.max(0, lastRefresh + COSTS_INVALIDATION_THROTTLE_MS - now);
 
-  if (remainingMs === 0 && state.timer === null) {
+  if (remainingMs === 0 && state.timer === null && !state.awaitingSettle) {
     state.lastInvalidatedAt = now;
     queryClient.invalidateQueries(
       { queryKey: ["costs", companyId] },
@@ -1457,17 +1465,40 @@ function scheduleCostsInvalidation(
   }
 
   state.pendingClient = queryClient;
-  if (state.timer !== null) return;
+  if (state.timer !== null || state.awaitingSettle) return;
 
-  state.timer = setTimeout(() => {
-    state.timer = null;
+  const flushCostsInvalidation = () => {
     const clientToInvalidate = state.pendingClient ?? queryClient;
+    const { fetchingPromises } = inspectCostsQueries(clientToInvalidate, companyId);
+    if (fetchingPromises.length > 0) {
+      // Keep the refresh pending until the in-flight request settles so slow
+      // reads are neither cancelled nor allowed to hide newer cost events.
+      state.awaitingSettle = true;
+      const gen = state.generation;
+      void Promise.allSettled(fetchingPromises).then(() => {
+        if (byCompany.get(companyId) !== state || state.generation !== gen) return;
+        state.awaitingSettle = false;
+        const settledClient = state.pendingClient ?? clientToInvalidate;
+        state.pendingClient = null;
+        state.lastInvalidatedAt = Date.now();
+        settledClient.invalidateQueries(
+          { queryKey: ["costs", companyId] },
+          { cancelRefetch: false },
+        );
+      });
+      return;
+    }
     state.pendingClient = null;
     state.lastInvalidatedAt = Date.now();
     clientToInvalidate.invalidateQueries(
       { queryKey: ["costs", companyId] },
       { cancelRefetch: false },
     );
+  };
+
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    flushCostsInvalidation();
   }, remainingMs);
 }
 
@@ -1481,6 +1512,8 @@ function clearPendingCostsInvalidations(
   if (companyId) {
     const state = byCompany.get(companyId);
     if (!state) return;
+    state.generation += 1;
+    state.awaitingSettle = false;
     if (state.timer !== null) {
       clearTimeout(state.timer);
       state.timer = null;
@@ -1490,6 +1523,8 @@ function clearPendingCostsInvalidations(
     return;
   }
   for (const state of byCompany.values()) {
+    state.generation += 1;
+    state.awaitingSettle = false;
     if (state.timer !== null) {
       clearTimeout(state.timer);
       state.timer = null;
