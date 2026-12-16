@@ -281,53 +281,19 @@ function setsEqual<T>(left: Set<T>, right: Set<T>) {
   return true;
 }
 
-type SummaryScalarRun = HeartbeatRun & {
-  inputTokens?: number | string | null;
-  cachedInputTokens?: number | string | null;
-  outputTokens?: number | string | null;
-  totalTokens?: number | string | null;
-  costUsd?: number | string | null;
-};
-
-function parseFiniteNonNegativeNumber(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value >= 0 ? value : null;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (trimmed.length === 0) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-  }
-  return null;
-}
-
 export function runMetrics(run: HeartbeatRun) {
-  const summaryRun = run as SummaryScalarRun;
   const usage = (run.usageJson ?? null) as Record<string, unknown> | null;
   const result = (run.resultJson ?? null) as Record<string, unknown> | null;
   const usageUnavailable = hasUnavailableProviderAccounting(result);
-  const input = usage
-    ? usageNumber(usage, "inputTokens", "input_tokens")
-    : (parseFiniteNonNegativeNumber(summaryRun.inputTokens) ?? 0);
-  const output = usage
-    ? usageNumber(usage, "outputTokens", "output_tokens")
-    : (parseFiniteNonNegativeNumber(summaryRun.outputTokens) ?? 0);
-  const cached = usage
-    ? usageNumber(
-        usage,
-        "cachedInputTokens",
-        "cached_input_tokens",
-        "cache_read_input_tokens",
-      )
-    : (parseFiniteNonNegativeNumber(summaryRun.cachedInputTokens) ?? 0);
-  const totalTokens = usage
-    ? visibleRunTokenTotal(usage)
-    : (parseFiniteNonNegativeNumber(summaryRun.totalTokens) ?? (input + output));
-  const cost =
-    usage || result
-      ? visibleRunCostUsd(usage, result)
-      : (parseFiniteNonNegativeNumber(summaryRun.costUsd) ?? 0);
+  const input = usageNumber(usage, "inputTokens", "input_tokens");
+  const output = usageNumber(usage, "outputTokens", "output_tokens");
+  const cached = usageNumber(
+    usage,
+    "cachedInputTokens",
+    "cached_input_tokens",
+    "cache_read_input_tokens",
+  );
+  const cost = visibleRunCostUsd(usage, result);
   const provider = asNonEmptyString(usage?.provider) ?? null;
   const model = asNonEmptyString(usage?.model) ?? null;
   return {
@@ -336,7 +302,7 @@ export function runMetrics(run: HeartbeatRun) {
     output: usageUnavailable ? null : output,
     cached: usageUnavailable ? null : cached,
     cost: usageUnavailable ? null : cost,
-    totalTokens: usageUnavailable ? null : totalTokens,
+    totalTokens: usageUnavailable ? null : visibleRunTokenTotal(usage),
     provider,
     model,
   };

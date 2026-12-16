@@ -131,10 +131,22 @@ describe("AgentDetail overview query bounds", () => {
         costUsd: 0.09,
         sourceResolvedWatchdogFold: {
           sourceIssueId: "issue-1",
+          sourceIssueIdentifier: "ISS-1",
           sourceIssueStatus: "done",
           sameRunEvidenceKind: "issue_comment",
           sameRunEvidenceId: "comment-1",
           sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+          silenceStartedAt: "2026-01-01T00:00:00Z",
+          silenceAgeMs: 300_000,
+          evaluationIssueId: "eval-issue-1",
+          evaluationIssueIdentifier: "ISS-2",
+          cleanup: {
+            attempted: true,
+            outcome: "terminated",
+            adapterType: "claude_local",
+            pid: 4242,
+            processGroupId: 4240,
+          },
         },
       },
       costUsd: 0.09,
@@ -169,8 +181,29 @@ describe("AgentDetail overview query bounds", () => {
       provider: "anthropic",
       model: "claude-sonnet-4-6",
     });
-    expect(readSourceResolvedWatchdogFold(summaryAnthropicRun.resultJson)).not.toBeNull();
-    expect(readSourceResolvedWatchdogFold(hydratedAnthropicRun.resultJson)).not.toBeNull();
+    const summaryFold = readSourceResolvedWatchdogFold(summaryAnthropicRun.resultJson);
+    const hydratedFold = readSourceResolvedWatchdogFold(hydratedAnthropicRun.resultJson);
+    expect(summaryFold).toEqual(hydratedFold);
+    expect(summaryFold).toEqual({
+      sourceIssueId: "issue-1",
+      sourceIssueIdentifier: "ISS-1",
+      sourceIssueStatus: "done",
+      sameRunEvidenceKind: "issue_comment",
+      sameRunEvidenceId: "comment-1",
+      sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+      silenceStartedAt: "2026-01-01T00:00:00Z",
+      silenceAgeMs: 300_000,
+      evaluationIssueId: "eval-issue-1",
+      evaluationIssueIdentifier: "ISS-2",
+      cleanup: {
+        attempted: true,
+        outcome: "terminated",
+        adapterType: "claude_local",
+        pid: 4242,
+        processGroupId: 4240,
+        error: null,
+      },
+    });
 
     // Subscription-included summary row preserves $0 cost (does not leak nominal resultJson.costUsd)
     const subscriptionRun = {
@@ -224,25 +257,20 @@ describe("AgentDetail overview query bounds", () => {
       model: null,
     });
 
-    // Legacy summary fallback when usageJson and resultJson are both null (numeric and Postgres ::numeric strings)
-    const legacyScalarRun = {
-      id: "run-legacy-summary-str",
+    // Empty/unpopulated rows without usageJson or resultJson return zero metrics without guessing from untyped scalars
+    const emptyRun = {
+      id: "run-empty",
       usageJson: null,
       resultJson: null,
-      inputTokens: "1200",
-      outputTokens: "300",
-      cachedInputTokens: "400",
-      totalTokens: null,
-      costUsd: "0.0175",
     } as unknown as HeartbeatRun;
 
-    expect(runMetrics(legacyScalarRun)).toEqual({
+    expect(runMetrics(emptyRun)).toEqual({
       usageUnavailable: false,
-      input: 1200,
-      output: 300,
-      cached: 400,
-      cost: 0.0175,
-      totalTokens: 1500,
+      input: 0,
+      output: 0,
+      cached: 0,
+      cost: 0,
+      totalTokens: 0,
       provider: null,
       model: null,
     });

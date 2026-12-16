@@ -515,11 +515,23 @@ describePostgres("heartbeat run state database wiring", () => {
           costUsd: 0.09,
           sourceResolvedWatchdogFold: {
             sourceIssueId: issue.id,
+            sourceIssueIdentifier: "ISS-1",
             sourceIssueStatus: "done",
             sameRunEvidenceKind: "issue_comment",
             sameRunEvidenceId: "comment-1",
             sameRunEvidenceAt: "2026-01-01T00:05:00Z",
-            cleanup: { attempted: true, outcome: "terminated", error: "huge-unused-detail" },
+            silenceStartedAt: "2026-01-01T00:00:00Z",
+            silenceAgeMs: 300_000,
+            evaluationIssueId: "eval-issue-1",
+            evaluationIssueIdentifier: "ISS-2",
+            cleanup: {
+              attempted: true,
+              outcome: "terminated",
+              adapterType: "claude_local",
+              pid: 4242,
+              processGroupId: 4240,
+              error: null,
+            },
           },
         },
       },
@@ -583,10 +595,22 @@ describePostgres("heartbeat run state database wiring", () => {
       costUsd: 0.09,
       sourceResolvedWatchdogFold: {
         sourceIssueId: issue.id,
+        sourceIssueIdentifier: "ISS-1",
         sourceIssueStatus: "done",
         sameRunEvidenceKind: "issue_comment",
         sameRunEvidenceId: "comment-1",
         sameRunEvidenceAt: "2026-01-01T00:05:00Z",
+        silenceStartedAt: "2026-01-01T00:00:00Z",
+        silenceAgeMs: 300_000,
+        evaluationIssueId: "eval-issue-1",
+        evaluationIssueIdentifier: "ISS-2",
+        cleanup: {
+          attempted: true,
+          outcome: "terminated",
+          adapterType: "claude_local",
+          pid: 4242,
+          processGroupId: 4240,
+        },
       },
     });
     expect(priced.resultJson).not.toHaveProperty("stdout");
@@ -602,6 +626,29 @@ describePostgres("heartbeat run state database wiring", () => {
 
     const fallbackResult = rows.find(row => row.id === fallbackResultRun.id)!;
     expect(fallbackResult.resultJson).toEqual({ result: "Completed without summary field" });
+  });
+
+  it("redacts registered secrets crossing the summary=true 120-character excerpt boundary before truncating", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const secretValue = "sk-boundary-secret-0123456789abcdef";
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "succeeded",
+      resultJson: {
+        summary: `${"A".repeat(100)} ${secretValue} trailing text`,
+      },
+    }).returning();
+    await createRunSecretRedactionRegistry(db).register(companyId, run.id, secretValue);
+
+    const rows = await state.listRuns(companyId, agent.id, 100, { summary: true });
+    const summaryRow = rows.find(row => row.id === run.id)!;
+    const summaryText = String((summaryRow.resultJson as Record<string, unknown> | null)?.summary ?? "");
+    expect(summaryText.length).toBeLessThanOrEqual(120);
+    expect(summaryText).toContain("***REDACTED***");
+    expect(summaryText).not.toContain("sk-boundary-secret");
+    expect(JSON.stringify(summaryRow)).not.toContain("sk-boundary-secret");
   });
 
   it("preserves controller lease cancellation when a large result is bounded", async () => {
