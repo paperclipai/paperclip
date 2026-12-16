@@ -229,8 +229,6 @@ describe("AgentInstructionFileView", () => {
       expect(editor).not.toBeNull();
       expect(editor?.getAttribute("data-formatting-toolbar")).toBe("true");
       expect(editor?.getAttribute("data-placeholder")).toContain("Type / to insert a skill");
-      // Borderless MarkdownEditor zeroes contentEditable padding via !important,
-      // so panel padding must live on the wrapper rather than contentClassName.
       const contentClassName = editor?.getAttribute("data-content-class-name") ?? "";
       expect(contentClassName).not.toMatch(/\bp[xytrbl]?-/);
     } finally {
