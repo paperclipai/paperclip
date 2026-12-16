@@ -130,7 +130,7 @@ export type ExecutionPhase =
   | "environment.acquire.config" | "environment.acquire.resume_rpc" | "environment.acquire.create_rpc" | "environment.acquire.db_record"
   | "environment.realize.remote_target" | "environment.realize.remote_prepare" | "environment.realize.remote_persist"
   | "environment.realize.supports_tasks" | "environment.realize.lease_metadata_pre" | "environment.realize.driver_realize" | "environment.realize.provision" | "environment.realize.persist_metadata" | "environment.realize.resolve_target"
-  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"
+  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.secret_store" | "execution.dispatch_admission" | "execution.budget_reservation" | "execution.dispatch_gate"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
   | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
@@ -197,6 +197,14 @@ const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
 const MAX_RECORDED_RUNS = 256;
+
+const PRE_DISPATCH_EXECUTION_PHASES = new Set<ExecutionPhase>([
+  "execution.mcp_handoff",
+  "execution.secret_store",
+  "execution.budget_reservation",
+  "execution.dispatch_gate",
+  "execution.dispatch_admission",
+]);
 
 function isPreparationPhaseName(name: string): boolean {
   return name.startsWith("heartbeat.prepare.");
@@ -265,7 +273,8 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
     // No tracer: still scope the run so nested measureRunPhase steps reach the run log.
     const previous = ownership.getStore();
     const owned: RunScope = { runId, phase: name, parent: undefined, ended: false,
-      details: !independent && previous?.runId === runId ? previous.details : new Map<string, number>() };
+      details: !independent && previous?.runId === runId ? previous.details : new Map<string, number>(),
+      recordRunId };
     return withDatabaseOperation(name, () => ownership.run(owned, async () => {
       try { return await work(); } finally { owned.ended = true; }
     }));
@@ -315,7 +324,10 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
     if (count >= 16) return work();
     owned.details.set(phase, count + 1);
     // A step inside a preparation phase reaches the run log with or without a tracer.
-    const recordedRunId = isPreparationPhaseName(owned.phase) ? owned.runId : owned.recordRunId ?? null;
+    const recordedRunId =
+      isPreparationPhaseName(owned.phase) || PRE_DISPATCH_EXECUTION_PHASES.has(phase)
+        ? owned.runId
+        : owned.recordRunId ?? null;
     const startedAtMs = Date.now();
     let outcome: RecordedPreparationPhase["outcome"] = "failed";
     try {

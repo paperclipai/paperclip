@@ -149,6 +149,7 @@ export interface HeartbeatRuntimeSelectionInput {
     issueAssigneeOverrides: { adapterConfig: Record<string, unknown> | null } | null;
     resolvedConfig: Record<string, unknown>;
     managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
+    preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
   trace: { providerTraceRequested: boolean; providerTraceCapture: { metadata: { id: string } } | null };
@@ -314,6 +315,20 @@ export async function prepareAndSelectHeartbeatRuntime(
   },
 ): Promise<HeartbeatRuntimeSelectionResult> {
   const nativeLifecyclePolicy = resolveRuntimeLifecyclePolicy(input);
+  if (input.nativeRuntimeResolution.kind === "native") {
+    const preparedInstructionsPromise = preparation.measure("instructions", () =>
+      preparation.prepareInstructions(nativeLifecyclePolicy),
+    );
+    preparedInstructionsPromise.catch(() => {});
+    try {
+      return await preparation.measure("runtime_selection", () => selectHeartbeatRuntime(db, {
+        ...input,
+        config: { ...input.config, nativeLifecyclePolicy, preparedInstructionsPromise },
+      }));
+    } finally {
+      await preparedInstructionsPromise.catch(() => {});
+    }
+  }
   const prepared = await preparation.measure("instructions", () => preparation.prepareInstructions(nativeLifecyclePolicy));
   return preparation.measure("runtime_selection", () => selectHeartbeatRuntime(db, {
     ...input,
@@ -693,14 +708,19 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
           )
         : Promise.resolve(undefined),
-      measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
-        db,
-        agent,
-        runId: run.id,
-        runtimeConfig,
-        runtimeSkillEntries,
-        instructionWorkingCopy: instructionCopy ? { rootPath: instructionCopy.executionRoot, entryPath: instructionCopy.entryFile, ...(isAgentDirectoryCopy(instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
-      })),
+      (async () => {
+        const prepared = input.config.preparedInstructionsPromise
+          ? await input.config.preparedInstructionsPromise
+          : { runtimeConfig, instructionCopy };
+        return measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+          db,
+          agent,
+          runId: run.id,
+          runtimeConfig: prepared.runtimeConfig,
+          runtimeSkillEntries,
+          instructionWorkingCopy: prepared.instructionCopy ? { rootPath: prepared.instructionCopy.executionRoot, entryPath: prepared.instructionCopy.entryFile, ...(isAgentDirectoryCopy(prepared.instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
+        }));
+      })(),
       persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId })
         : Promise.resolve(null),
@@ -719,11 +739,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           }))
         : Promise.resolve(null),
     ]);
-    const [completionContractResult, resumeStateResult, freshInputsResult] = await Promise.allSettled([
+    const [completionContractResult, resumeStateResult, freshInputsResult, preparedInstructionsResult] = await Promise.allSettled([
       loadCompletionContract(),
       loadResumeState(),
       persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshExecutionInputs(),
+      input.config.preparedInstructionsPromise ?? Promise.resolve({ runtimeConfig, instructionCopy }),
     ]);
+    if (preparedInstructionsResult.status === "rejected") throw preparedInstructionsResult.reason;
     if (completionContractResult.status === "rejected") throw completionContractResult.reason;
     if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
     if (freshInputsResult.status === "rejected") throw freshInputsResult.reason;

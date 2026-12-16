@@ -619,12 +619,48 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         nativeExecution.runtimeContext.mcp.bindingId
           ? nativeExecution.runtimeContext.mcp.digest
           : null;
-      const nativeMcpServers = "homeMode" in nativeExecution && nativeExecution.homeMode === "preconfigured" ? [] : await measureRunPhase("execution.mcp_handoff", () => buildPaperclipRuntimeMcpServers({
-        db,
-        agent,
-        runId: run.id,
-        expectedAssignmentDigest: expectedNativeMcpDigest,
-      }));
+      let sessionGoalControl = parseNativeSessionGoalControl(
+        context.runnerGoalControl,
+      );
+      if (runGoalControlRequestId && !sessionGoalControl) {
+        throw new Error("session_goal_control_payload_invalid");
+      }
+      const outputSecretStore = createRunOutputSecretStore(db);
+      const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
+      const [mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+        "homeMode" in nativeExecution && nativeExecution.homeMode === "preconfigured"
+          ? Promise.resolve([])
+          : measureRunPhase("execution.mcp_handoff", () => buildPaperclipRuntimeMcpServers({
+              db,
+              agent,
+              runId: run.id,
+              expectedAssignmentDigest: expectedNativeMcpDigest,
+            })),
+        sessionGoalControl !== null && taskKey !== null
+          ? isRunnerGoalActionCompleted(
+              db,
+              {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                issueId: taskKey,
+              },
+              sessionGoalControl.requestId,
+            )
+          : Promise.resolve(false),
+        measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
+          run.companyId,
+          run.id,
+          outputSecretSources,
+        )),
+        runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
+          ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
+          : Promise.resolve(false),
+      ]);
+      if (mcpServersResult.status === "rejected") throw mcpServersResult.reason;
+      if (completedGoalControlResult.status === "rejected") throw completedGoalControlResult.reason;
+      if (secretValuesResult.status === "rejected") throw secretValuesResult.reason;
+      if (stopCleanupResult.status === "rejected") throw stopCleanupResult.reason;
+      const nativeMcpServers = mcpServersResult.value;
       if ("runtimeContext" in nativeExecution) {
         if (nativeMcpServers.length > 1)
           throw new Error(
@@ -639,28 +675,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
       }
       const nativeMcpServer = nativeMcpServers[0] ?? null;
-      let sessionGoalControl = parseNativeSessionGoalControl(
-        context.runnerGoalControl,
-      );
-      if (runGoalControlRequestId && !sessionGoalControl) {
-        throw new Error("session_goal_control_payload_invalid");
-      }
-      // A hard restart replays the heartbeat context, not a new user
-      // action. Do not repeat a completed create/replace/edit (which
-      // could reactivate or clear a goal that finished while detached).
-      const completedGoalControl =
-        sessionGoalControl !== null &&
-        taskKey !== null &&
-        (await isRunnerGoalActionCompleted(
-          db,
-          {
-            companyId: agent.companyId,
-            agentId: agent.id,
-            issueId: taskKey,
-          },
-          sessionGoalControl.requestId,
-        ));
+      const completedGoalControl = completedGoalControlResult.value;
       if (completedGoalControl) sessionGoalControl = null;
+      identityRedactor.addSecretValues(secretValuesResult.value);
+      const stopCleanup = stopCleanupResult.value;
       // Goal checkpoints already publish their task session. Goal-less turns
       // need the same durable pointer before cleanup can delay host completion.
       const taskSessionPublication = taskKey && !sessionGoalControl &&
@@ -676,7 +694,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           }
         : undefined;
       input.effects.onTaskSessionPublicationReady(taskSessionPublication);
-      const nativeDispatchAtMs = Date.now();
       const runCreatedAtMs = run.createdAt.getTime();
       const runStartedAtMs = (run.startedAt ?? run.createdAt).getTime();
       const wakeComments = Array.isArray(
@@ -691,33 +708,24 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       });
       if (wakeIngressSpan)
         nativeRunnerPreparationSpans.unshift(wakeIngressSpan);
-      // Named preparation phases (workspace, configuration, runner staging)
-      // that ran before dispatch, as run-log spans under task.prepare.
-      nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
-        name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
-        ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
-      })));
-      nativeRunnerPreparationSpans.push(
-        ...buildNativeHeartbeatPreparationSpans({
-          runCreatedAtMs,
-          runStartedAtMs,
-          attemptStartedAtMs,
-          environmentAcquireStartedAtMs,
-          environmentRealizeEndedAtMs,
-          nativeDispatchAtMs,
-        }),
-      );
-      const outputSecretStore = createRunOutputSecretStore(db);
-      identityRedactor.addSecretValues(await outputSecretStore.registerAndResolveAll(
-        run.companyId,
-        run.id,
-        identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0),
-      ));
-      const stopCleanup = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
-        && await readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner);
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
+            const nativeDispatchAtMs = Date.now();
+            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+              name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
+              ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
+            })));
+            nativeRunnerPreparationSpans.push(
+              ...buildNativeHeartbeatPreparationSpans({
+                runCreatedAtMs,
+                runStartedAtMs,
+                attemptStartedAtMs,
+                environmentAcquireStartedAtMs,
+                environmentRealizeEndedAtMs,
+                nativeDispatchAtMs,
+              }),
+            );
             return executePaperclipNativeSession({
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
               db,

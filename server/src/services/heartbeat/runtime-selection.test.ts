@@ -350,7 +350,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       measure: async (phase, work) => { phases.push(phase); return work(); },
       prepareInstructions: async () => { throw initiating; },
     })).rejects.toBe(initiating);
-    expect(phases).toEqual(["instructions"]);
+    expect(phases).toEqual(["instructions", "runtime_selection"]);
     expect(await coordinators(run.id)).toEqual([]);
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
   });
