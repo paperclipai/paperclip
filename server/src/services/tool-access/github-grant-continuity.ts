@@ -221,20 +221,25 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
             previousGitHub?.webhookHealth ?? metadata.webhookHealth,
         },
       };
-      const [updated] = await measureRunPhase("connectors.github.grant_write", () => tx
-        .update(connectionGrants)
-        .set({
-          providerTenant,
-          status: "active",
-          updatedAt: now(),
-        })
-        .where(
-          and(
-            eq(connectionGrants.id, grant.id),
-            eq(connectionGrants.companyId, grant.companyId),
-          ),
-        )
-        .returning());
+      const writeGrant = () =>
+        measureRunPhase("connectors.github.grant_write", () => tx
+          .update(connectionGrants)
+          .set({
+            providerTenant,
+            status: "active",
+            updatedAt: now(),
+          })
+          .where(
+            and(
+              eq(connectionGrants.id, grant.id),
+              eq(connectionGrants.companyId, grant.companyId),
+            ),
+          )
+          .returning());
+      const [updated] =
+        currentGrant.status === "active" && !syncBindings
+          ? await withIgnoredAssignedMcpBackgroundRefreshInvalidation(writeGrant)
+          : await writeGrant();
       if (!updated) throw notFound("GitHub authorization not found");
       return { updated, previousGitHub, syncBindings };
     });

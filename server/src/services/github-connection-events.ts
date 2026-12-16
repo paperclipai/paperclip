@@ -8,6 +8,7 @@ import { reconcilePendingSlackCloudEnrollments } from "./chat-channels/slack/clo
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { dispatchGitHubBotCloudEvent } from "./chat-github-cloud-ingress.js";
 import { dispatchSlackCloudEvent } from "./chat-channels/slack/cloud-ingress.js";
 import { chatEndpoints } from "@paperclipai/db";
@@ -441,8 +442,14 @@ export function githubConnectionEventService(
       },
     };
     await notifyGitHubCredentialChange(database, { companyId: binding.companyId, config: { sourceTemplateKey: "github" } });
-    await database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
-      .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    const updateGrant = () =>
+      database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
+        .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
+    if (!unavailable) {
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
+    } else {
+      await updateGrant();
+    }
     await notifyToolConnectionHealth(database, { companyId: binding.companyId, id: binding.connectionId });
     const nextHealthStatus = unavailable ? "failed" : "ok";
     const [currentConnection] = await database
