@@ -707,7 +707,10 @@ export async function planDocumentMap(
     .select({
       issueId: issueDocuments.issueId,
       title: documents.title,
-      body: sql<string>`left(${documents.latestBody}, 1024)`,
+      // Slice the first 4 KB TOAST prefix, strip closed fenced code blocks and
+      // any trailing block cut off by the slice before taking 1 KB so an opening
+      // code sample over 1 KB neither hides following prose nor leaks raw code.
+      body: sql<string>`left(regexp_replace(regexp_replace(left(${documents.latestBody}, 4096), '(\`\`\`.*?\`\`\`|~~~.*?~~~)', ' ', 'g'), '(\`\`\`|~~~).*$', ' '), 1024)`,
     })
     .from(issueDocuments)
     .innerJoin(documents, eq(issueDocuments.documentId, documents.id))

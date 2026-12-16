@@ -1016,8 +1016,12 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     const { companyId, workerId } = await seedCompany("IDX");
     const taskId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
 
-    // 1. Seed large plan document (> 40 KB) and verify planDocumentMap slices at 1,024 chars without joining issues.
-    const largePlanBody = `# Rollout Plan\n\nShip canary traffic first, then ramp to 100%.\n\n${"Detailed verification step. ".repeat(1800)}`;
+    // 1. Seed large plan document (> 40 KB) whose opening includes a 1,500-char fenced code block
+    //    followed by prose explanation, and verify planDocumentMap strips the code block, preserves
+    //    the following explanation, caps wire transfer to 1,024 chars, and avoids joining issues.
+    const fencedExample = "```ts\n" + "const exampleStep = `configure_canary_ring`;\n".repeat(35) + "```";
+    expect(fencedExample.length).toBeGreaterThan(1500);
+    const largePlanBody = `# Rollout Plan\n\n${fencedExample}\n\nShip canary traffic first, then ramp to 100%.\n\n${"Detailed verification step. ".repeat(1800)}`;
     expect(largePlanBody.length).toBeGreaterThan(40_000);
     const [planDoc] = await db.insert(documents).values({
       companyId,
@@ -1041,8 +1045,28 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     const loadedPlan = planMap.get(taskId);
     expect(loadedPlan?.title).toBe("Rollout Plan");
     expect(loadedPlan?.body.length).toBe(1024);
+    expect(loadedPlan?.body).not.toContain("configure_canary_ring");
+    expect(loadedPlan?.body).toContain("Ship canary traffic first, then ramp to 100%.");
     expect(planLogged).toHaveLength(1);
     expect(planLogged[0]!.query).not.toContain('"issues"');
+
+    // Also verify a >5 KB fenced code block cut off at the 4 KB inner slice never leaks code into the excerpt.
+    const cutOffTaskId = await insertIssue({ companyId, createdByUserId: SCOTT, assigneeAgentId: workerId });
+    const [cutOffDoc] = await db.insert(documents).values({
+      companyId,
+      title: "Cut Off Fence Plan",
+      format: "markdown",
+      latestBody: `# Summary First\n\n\`\`\`sql\n${"SELECT * FROM huge_example_table;\n".repeat(200)}\`\`\`\n\nTrailing note.`,
+    }).returning();
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: cutOffTaskId,
+      documentId: cutOffDoc!.id,
+      key: "plan",
+    });
+    const cutOffPlan = (await planDocumentMap(db, companyId, [cutOffTaskId])).get(cutOffTaskId);
+    expect(cutOffPlan?.body).not.toContain("huge_example_table");
+    expect(cutOffPlan?.body).toContain("Summary First");
 
     const planInteractionId = await insertInteraction({
       companyId,
