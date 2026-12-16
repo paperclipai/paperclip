@@ -660,14 +660,8 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       "heartbeat_runs_company_active_status_created_idx",
     ] as const;
 
-    const journalRaw = await readFile(
-      new URL("../../../packages/db/src/migrations/meta/_journal.json", import.meta.url),
-      "utf8",
-    );
-    const journal = JSON.parse(journalRaw) as { entries: Array<{ idx: number; tag: string }> };
-    const latestEntry = [...journal.entries].sort((a, b) => a.idx - b.idx).at(-1)!;
     const migrationSql = await readFile(
-      new URL(`../../../packages/db/src/migrations/${latestEntry.tag}.sql`, import.meta.url),
+      new URL("../../../packages/db/src/migrations/0549_mature_corsair.sql", import.meta.url),
       "utf8",
     );
     const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
@@ -715,12 +709,13 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
     // Seed 1,500 settled heartbeat_runs + 15 running + 15 queued runs (> limit 10) for production listCompanyLiveRuns
     await db.$client`
       INSERT INTO heartbeat_runs (
-        company_id, agent_id, scope_kind, runtime_mode, status, cost_accounting_pending, created_at, finished_at
+        company_id, agent_id, scope_kind, runtime_mode, status, cost_accounting_pending, created_at, finished_at, usage_json
       )
       SELECT
         ${companyId}::uuid, ${agentId}::uuid, 'company', 'legacy', 'succeeded', false,
         now() - ((1600 - g) * interval '1 minute'),
-        now() - ((1600 - g) * interval '1 minute') + interval '5 seconds'
+        now() - ((1600 - g) * interval '1 minute') + interval '5 seconds',
+        jsonb_build_object('summary', repeat('settled-run-', 30))
       FROM generate_series(1, 1500) g
     `;
     const activeSeed = Array.from({ length: 30 }, (_, idx) => ({
