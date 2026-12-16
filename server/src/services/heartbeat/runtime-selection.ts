@@ -668,7 +668,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           })
         : Promise.resolve(null),
       persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
-        ? readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId })
+        ? measureRunPhase("runtime_selection.workspace_migration", () =>
+            readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId }),
+          )
         : Promise.resolve(null),
       precomputedCodexModel
         ? measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
@@ -734,10 +736,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
       })),
       agent.adapterType === "paperclip_runner"
-        ? resolveAntigravitySwarmRun(db, {
-            companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
-            context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
-          })
+        ? measureRunPhase("runtime_selection.antigravity_swarm", () =>
+            resolveAntigravitySwarmRun(db, {
+              companyId: agent.companyId, issueId: issueRef.id, runId: run.id, retryOfRunId: run.retryOfRunId, agent,
+              context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
+            }),
+          )
         : Promise.resolve(false as const),
       nativeRuntimeResolution.profile.backend === "muse_external"
         ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
