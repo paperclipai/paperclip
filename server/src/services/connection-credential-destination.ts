@@ -148,6 +148,12 @@ async function catalogApp(
   const [application] = await db.select({ key: toolApplications.applicationKey, metadata: toolApplications.metadata }).from(toolApplications)
     .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, connection.companyId)))
     .limit(1);
+  return appFromApplication(application, connection);
+}
+
+type ApplicationLabels = { key: string | null; metadata: unknown };
+
+function appFromApplication(application: ApplicationLabels | null | undefined, connection: Settings): AppDefinition | null {
   const labels = [connection.config.sourceTemplateKey, connection.transportConfig?.sourceTemplateKey];
   for (const slug of [
     /^app-gallery:([^:]+)/.exec(application?.key ?? "")?.[1],
@@ -173,9 +179,12 @@ async function matchesCatalog(
   db: DestinationDb,
   connection: Pick<Connection, "companyId" | "applicationId" | "transport"> & Settings,
 ): Promise<boolean> {
+  return !credentialDestinations(connection.config).endpoint || matchesApp(await catalogApp(db, connection), connection);
+}
+
+function matchesApp(app: AppDefinition | null, connection: Pick<Connection, "transport"> & Settings): boolean {
   const { endpoint, tokenEndpoint } = credentialDestinations(connection.config);
   if (!endpoint) return true;
-  const app = await catalogApp(db, connection);
   const origins = app && catalogOrigins(app, connection);
   if (!app || !origins) return true;
   if (!origins.includes(endpoint) && !providerHost(app, connection)) return false;
@@ -248,37 +257,56 @@ async function recordDestinations(
  * does not match the gallery stays unrecorded, and its credential stays unused.
  */
 export async function recordExistingCredentialDestinations(db: Db): Promise<CredentialDestinationSummary> {
-  const rows = await db.select().from(toolConnections).where(and(
-    ne(toolConnections.status, "archived"), inArray(toolConnections.transport, ["mcp_remote", "rest_api"]),
-  ));
+  const rows = await db.select({
+    connection: toolConnections,
+    application: { key: toolApplications.applicationKey, metadata: toolApplications.metadata },
+  }).from(toolConnections).leftJoin(toolApplications, and(
+    eq(toolApplications.id, toolConnections.applicationId), eq(toolApplications.companyId, toolConnections.companyId),
+  )).where(and(ne(toolConnections.status, "archived"), inArray(toolConnections.transport, ["mcp_remote", "rest_api"])));
+  const found = rows.map(({ connection, application }) => {
+    const app = appFromApplication(application, connection);
+    return { connection, app, outcome: startupOutcome(connection, app) };
+  });
+  const moved = found.filter(({ outcome }) => outcome === "moved" || outcome === "differs").map(({ connection }) => connection);
+  const withCredential = await connectionsHoldingSecret(db, moved);
+
   const summary: CredentialDestinationSummary = { recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {} };
-  for (const connection of rows) {
-    const destinations = credentialDestinations(connection.config);
-    let reason: SkipReason;
-    if (connection.credentialDestinations) {
-      summary.alreadyRecorded += 1;
-      if (await holdsMovedCredential(db, connection)) summary.needAttention += await showAddressChanged(db, connection);
-      continue;
-    } else if (Object.keys(destinations).length === 0) {
-      reason = "no_address";
-    } else if (await matchesCatalog(db, connection)) {
-      if (await recordDestinations(db, connection, destinations)) {
-        summary.recorded += 1;
-        continue;
-      }
-      reason = "changed_during_startup";
-    } else if (await holdsSecret(db, connection)) {
-      reason = "address_differs_from_catalog";
-      summary.needAttention += await showAddressChanged(db, connection);
-    } else {
-      reason = "address_differs_without_credential";
-    }
-    summary.skipped += 1;
+  const skip = (reason: SkipReason, connection: Connection, app: AppDefinition | null) => {
     const byApp = summary.skippedByReason[reason] ??= {};
-    const app = await appType(db, connection);
-    byApp[app] = (byApp[app] ?? 0) + 1;
-  }
+    const type = appType(connection, app);
+    summary.skipped += 1;
+    byApp[type] = (byApp[type] ?? 0) + 1;
+  };
+  await inBatches(found, async ({ connection, app, outcome }) => {
+    const holdsCredential = withCredential.has(connection.id);
+    if (outcome === "record") {
+      if (await recordDestinations(db, connection, credentialDestinations(connection.config))) summary.recorded += 1;
+      else skip("changed_during_startup", connection, app);
+    } else if (outcome === "no_address") {
+      skip("no_address", connection, app);
+    } else if (outcome === "differs") {
+      skip(holdsCredential ? "address_differs_from_catalog" : "address_differs_without_credential", connection, app);
+    } else {
+      summary.alreadyRecorded += 1;
+    }
+    if (holdsCredential && await needsAttentionForAddress(db, connection)) summary.needAttention += 1;
+  });
   return summary;
+}
+
+const STARTUP_WRITES = 10;
+
+async function inBatches<T>(items: T[], run: (item: T) => Promise<void>): Promise<void> {
+  for (let start = 0; start < items.length; start += STARTUP_WRITES) {
+    await Promise.all(items.slice(start, start + STARTUP_WRITES).map(run));
+  }
+}
+
+function startupOutcome(connection: Connection, app: AppDefinition | null): "recorded" | "moved" | "no_address" | "record" | "differs" {
+  const current = credentialDestinations(connection.config);
+  if (connection.credentialDestinations) return sameDestinations(connection.credentialDestinations, current) ? "recorded" : "moved";
+  if (Object.keys(current).length === 0) return "no_address";
+  return matchesApp(app, connection) ? "record" : "differs";
 }
 
 type SkipReason = "no_address" | "changed_during_startup" | "address_differs_from_catalog" | "address_differs_without_credential";
@@ -291,20 +319,15 @@ export interface CredentialDestinationSummary {
   skippedByReason: Partial<Record<SkipReason, Record<string, number>>>;
 }
 
-async function appType(db: DestinationDb, connection: Connection): Promise<string> {
+function appType(connection: Connection, app: AppDefinition | null): string {
   if (isPluginAppSlug(connectionSourceSlug(connection))) return "plugin";
-  const app = await catalogApp(db, connection);
   if (!app) return "custom";
   return CONNECTABLE_APP_DEFINITIONS.some(({ slug }) => slug === app.slug) ? app.slug : "plugin";
 }
 
-async function holdsMovedCredential(db: DestinationDb, connection: Connection): Promise<boolean> {
-  return await addressChanged(db, connection) && await holdsSecret(db, connection);
-}
-
-async function showAddressChanged(db: Db, connection: Connection): Promise<number> {
-  if (connection.status !== "active") return 0;
-  if (connection.healthStatus === "error" && connection.healthMessage === ADDRESS_CHANGED_MESSAGE) return 1;
+async function needsAttentionForAddress(db: Db, connection: Connection): Promise<boolean> {
+  if (connection.status !== "active") return false;
+  if (connection.healthStatus === "error" && connection.healthMessage === ADDRESS_CHANGED_MESSAGE) return true;
   const checkedAt = new Date();
   const updated = await writeToolConnectionHealthChange(db, connection, (tx) => tx.update(toolConnections).set({
     healthStatus: "error",
@@ -317,7 +340,7 @@ async function showAddressChanged(db: Db, connection: Connection): Promise<numbe
     eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId),
     eq(toolConnections.status, "active"), eq(toolConnections.config, connection.config),
   )).returning({ id: toolConnections.id }));
-  return updated.length;
+  return updated.length > 0;
 }
 
 /**
@@ -387,14 +410,24 @@ function keepsAddress(existing: Settings, next: Settings): boolean {
 
 /** True when a token, key or external sign-in is saved on the connection or on anyone's grant. */
 async function holdsSecret(db: DestinationDb, connection: Connection): Promise<boolean> {
+  return (await connectionsHoldingSecret(db, [connection])).has(connection.id);
+}
+
+async function connectionsHoldingSecret(db: DestinationDb, connections: Connection[]): Promise<Set<string>> {
   // A client that Paperclip registered itself is replaced along with its server.
-  const ownRefs = connection.credentialSecretRefs.filter((ref) => connection.ownership !== "dcr" || ref.configPath !== "oauth.client_secret");
-  if (connection.credentialRefs.length || ownRefs.length || connection.externalCredential) return true;
-  const grants = await db.select({ refs: connectionGrants.credentialSecretRefs, external: connectionGrants.externalCredential })
-    .from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id),
-    ));
-  return grants.some((grant) => grant.refs.length > 0 || grant.external);
+  const holdsOwn = (connection: Connection) => connection.credentialRefs.length > 0 || Boolean(connection.externalCredential)
+    || connection.credentialSecretRefs.some((ref) => connection.ownership !== "dcr" || ref.configPath !== "oauth.client_secret");
+  const held = new Set(connections.filter(holdsOwn).map(({ id }) => id));
+  const rest = connections.filter(({ id }) => !held.has(id));
+  if (rest.length === 0) return held;
+  const grants = await db.select({
+    connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs, external: connectionGrants.externalCredential,
+  }).from(connectionGrants).where(and(
+    inArray(connectionGrants.companyId, [...new Set(rest.map(({ companyId }) => companyId))]),
+    inArray(connectionGrants.connectionId, rest.map(({ id }) => id)),
+  ));
+  for (const grant of grants) if (grant.refs.length > 0 || grant.external) held.add(grant.connectionId);
+  return held;
 }
 
 async function holdsCredential(db: DestinationDb, connection: Connection): Promise<boolean> {

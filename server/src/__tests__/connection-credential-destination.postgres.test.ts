@@ -484,6 +484,34 @@ const CASES: Case[] = [
     expect(misdirected()).toEqual([]);
   });
 
+  it("uses a fixed number of startup queries after the first start", async () => {
+    const queries = async () => {
+      const execute = vi.spyOn(db.$client as never as { unsafe: (...input: unknown[]) => unknown }, "unsafe");
+      try {
+        await recordExistingCredentialDestinations(db);
+        return execute.mock.calls.length;
+      } finally {
+        execute.mockRestore();
+      }
+    };
+    const counts: number[] = [];
+    for (const total of [5, 50]) {
+      await db.delete(toolConnections);
+      const { connection } = await seed(CASES[6]!);
+      const { id: _id, uid: _uid, ...copy } = await row(connection.id);
+      await db.insert(toolConnections).values(Array.from({ length: total - 1 }, (_, index) => ({
+        ...copy, name: `Copy ${index}`, uid: randomUUID(), ...(index % 2 ? { config: {} } : {}),
+      })));
+      const [first] = await db.insert(toolConnections).values({ ...copy, name: "Moved", uid: randomUUID(), credentialDestinations: { endpoint: "https://first.example.test" } }).returning();
+      expect((await recordExistingCredentialDestinations(db)).needAttention).toBe(1);
+      expect((await row(first!.id)).healthStatus).toBe("error");
+      counts.push(await queries());
+    }
+    expect(counts[0]).toBeGreaterThan(0);
+    expect(counts[0]).toBeLessThanOrEqual(2);
+    expect(counts[1]).toBe(counts[0]);
+  });
+
   it("does not take a key to a new address by detaching it first", async () => {
     const { connection, other, config } = await seed(CASES[6]!);
     const { credentialRefs, credentialSecretRefs } = connection;
