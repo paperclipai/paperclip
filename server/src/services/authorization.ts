@@ -7,7 +7,7 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { preparedStatement } from "./prepared-statements.js";
+import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { withHumanDirectedWork } from "./human-directed-work.js";
@@ -655,12 +655,70 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
-function projectPrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
+type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string;
+type PrivacyPrincipalSpec = { type: "user" | "agent"; id: PrivacyPrincipalIdValue };
+type SingleActorPrivacyShape = "none" | "user" | "agent:0" | "agent:1" | "agent:2";
+
+function privacyUuidExpr(value: PrivacyPrincipalIdValue): SQL {
+  return typeof value === "string" ? sql`${value}` : sql`${value}::uuid`;
+}
+
+function privacyTextExpr(value: PrivacyPrincipalIdValue): SQL {
+  return typeof value === "string" ? sql`${value}` : sql`${value}::text`;
+}
+
+function singleActorPrivacyBinding(actor: AuthorizationActor): {
+  shape: SingleActorPrivacyShape;
+  params: Record<string, string>;
+} {
   const principal = issuePrivacyPrincipal(actor);
+  if (!principal) {
+    return { shape: "none", params: {} };
+  }
+  if (principal.type === "user") {
+    return { shape: "user", params: { principalId: principal.id } };
+  }
+  const userIds = [
+    ...new Set([actor.onBehalfOfUserId, actor.authorizingUserId].filter((id): id is string => !!id)),
+  ];
+  if (userIds.length === 0) {
+    return { shape: "agent:0", params: { principalId: principal.id } };
+  }
+  if (userIds.length === 1) {
+    return { shape: "agent:1", params: { principalId: principal.id, userId0: userIds[0]! } };
+  }
+  return {
+    shape: "agent:2",
+    params: { principalId: principal.id, userId0: userIds[0]!, userId1: userIds[1]! },
+  };
+}
+
+function projectPrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalSpec | null): SQL<boolean> {
   return sql<boolean>`(${projects.visibility} = 'open' or ${principal ? sql`exists (
-    select 1 from ${projectAccessMembers} m where m.company_id = ${projects.companyId}
-      and m.project_id = ${projects.id} and m.subject_type = ${principal.type}
-      and m.subject_id = ${principal.id})` : sql`false`})`;
+    select 1 from ${projectAccessMembers} m where m.company_id = "projects"."company_id"
+      and m.project_id = "projects"."id" and m.subject_type = ${principal.type}
+      and m.subject_id = ${privacyTextExpr(principal.id)})` : sql`false`})`;
+}
+
+function projectPrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
+  return projectPrivacyPrincipalConditionForPrincipal(issuePrivacyPrincipal(actor));
+}
+
+function projectPrivacyConditionForShape(shape: SingleActorPrivacyShape): SQL<boolean> {
+  if (shape === "none") return projectPrivacyPrincipalConditionForPrincipal(null);
+  if (shape === "user") {
+    return projectPrivacyPrincipalConditionForPrincipal({ type: "user", id: sql.placeholder("principalId") });
+  }
+  let condition = projectPrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql.placeholder("principalId") });
+  const userCount = shape === "agent:2" ? 2 : shape === "agent:1" ? 1 : 0;
+  for (let index = 0; index < userCount; index += 1) {
+    const userPlaceholder = sql.placeholder(`userId${index}`);
+    condition = sql<boolean>`(${condition}
+      and ${projectPrivacyPrincipalConditionForPrincipal({ type: "user", id: userPlaceholder })}
+      and exists (select 1 from ${companyMemberships} m where m.company_id = "projects"."company_id"
+        and m.principal_type = 'user' and m.principal_id = ${privacyTextExpr(userPlaceholder)} and m.status = 'active'))`;
+  }
+  return condition;
 }
 
 function projectPrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
@@ -673,12 +731,16 @@ function projectPrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
 export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: AuthorizationActor, project: ProjectPrivacyRow) {
+  if (supportsPreparedStatements(db)) {
+    const { shape, params } = singleActorPrivacyBinding(actor);
+    return authorizationCanReadProjectPrivacyStatement(db, shape)
+      .execute({ ...params, projectId: project.id, companyId: project.companyId })
+      .then(rows => rows.length > 0);
+  }
   return db.select({ id: projects.id }).from(projects)
     .where(and(eq(projects.id, project.id), eq(projects.companyId, project.companyId), projectPrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
-
-type IssuePrivacyPrincipal = NonNullable<ReturnType<typeof issuePrivacyPrincipal>>;
 
 function implicitIssueOwnerCondition(
   columns: {
@@ -687,21 +749,16 @@ function implicitIssueOwnerCondition(
     assigneeUserId: SQL;
     assigneeAgentId: SQL;
   },
-  principal: IssuePrivacyPrincipal | null,
+  principal: PrivacyPrincipalSpec | null,
 ): SQL<boolean> {
   if (!principal) return sql<boolean>`false`;
   const match = principal.type === "agent"
-    ? sql`${columns.assigneeAgentId} = ${principal.id}`
-    : sql`(${columns.responsibleUserId} = ${principal.id} or ${columns.createdByUserId} = ${principal.id} or ${columns.assigneeUserId} = ${principal.id})`;
-  // Strictly true or false: callers like approvalReadSqlCondition negate this predicate.
+    ? sql`${columns.assigneeAgentId} = ${privacyUuidExpr(principal.id)}`
+    : sql`(${columns.responsibleUserId} = ${privacyTextExpr(principal.id)} or ${columns.createdByUserId} = ${privacyTextExpr(principal.id)} or ${columns.assigneeUserId} = ${privacyTextExpr(principal.id)})`;
   return sql<boolean>`coalesce(${match}, false)`;
 }
 
-/** One predicate for direct reads and SQL pushdown. Grants flow only from a task
- * to its privacy descendants, never from a child to its ancestors or siblings.
- * UNION bounds traversal even if historical data contains a cycle. */
-function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
-  const principal = issuePrivacyPrincipal(actor);
+function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalSpec | null): SQL<boolean> {
   const implicit = implicitIssueOwnerCondition({
     responsibleUserId: sql`n.responsible_user_id`,
     createdByUserId: sql`n.created_by_user_id`,
@@ -710,23 +767,23 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
   }, principal);
   const grant = principal ? sql`exists (
     select 1 from ${issueAccessGrants} g where g.issue_id = n.id
-      and g.subject_type = ${principal.type} and g.subject_id = ${principal.id}
+      and g.subject_type = ${principal.type} and g.subject_id = ${privacyTextExpr(principal.id)}
       and g.revoked_at is null
   )` : sql`false`;
   const projectMember = principal ? sql`exists (
     select 1 from ${projectAccessMembers} m
     join ${projects} p on p.id = m.project_id and p.company_id = m.company_id
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
-      and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
+      and m.subject_type = ${principal.type} and m.subject_id = ${privacyTextExpr(principal.id)}
   )` : sql`false`;
   const issueChannelMember = principal ? sql`exists (
     select 1 from ${channels} ch
     where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
       and (
-        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${principal.id}` : sql`ch.created_by_user_id = ${principal.id}`}
+        ${principal.type === "agent" ? sql`ch.created_by_agent_id = ${privacyUuidExpr(principal.id)}` : sql`ch.created_by_user_id = ${privacyTextExpr(principal.id)}`}
         or exists (
           select 1 from ${channelAccessMembers} cm
-          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${principal.id}
+          where cm.channel_id = ch.id and cm.subject_type = ${principal.type} and cm.subject_id = ${privacyTextExpr(principal.id)}
         )
       )
   )` : sql`false`;
@@ -734,12 +791,6 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     select 1 from ${channels} ch
     where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
   ) or ${issueChannelMember})`;
-  // A task with no private ancestor (open, no privacy parent, and either no
-  // project or a non-private project) — or one where this principal already
-  // holds implicit access directly on the row — satisfies the privacy check
-  // without running the recursive ancestor walk per row. Private channel gates
-  // stay outside this OR so channel privacy is always enforced, and every branch
-  // is strictly two-valued so `NOT (readable)` never collapses to NULL.
   const directImplicit = implicitIssueOwnerCondition({
     responsibleUserId: sql`${issues.responsibleUserId}`,
     createdByUserId: sql`${issues.createdByUserId}`,
@@ -756,7 +807,7 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
-      from issues p where p.id = ${issues.id} and p.company_id = ${issues.companyId}
+      from issues p where p.id = "issues"."id" and p.company_id = "issues"."company_id"
       union
       (select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -773,7 +824,7 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     )
     select 1 from privacy_ancestors n
     where ${implicit} or ${grant} or ${projectMember}
-      or (n.id = ${issues.id} and ${issueChannelMember}
+      or (n.id = "issues"."id" and ${issueChannelMember}
         and not exists (select 1 from projects pp where pp.id = n.project_id and pp.company_id = n.company_id and pp.visibility = 'private')
         and not exists (
           select 1 from privacy_ancestors restricted
@@ -790,17 +841,43 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
   )), false)`;
 }
 
+function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
+  return issuePrivacyPrincipalConditionForPrincipal(issuePrivacyPrincipal(actor));
+}
+
+function issuePrivacyConditionForShape(shape: SingleActorPrivacyShape): SQL<boolean> {
+  if (shape === "none") return issuePrivacyPrincipalConditionForPrincipal(null);
+  if (shape === "user") {
+    return issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: sql.placeholder("principalId") });
+  }
+  let condition = issuePrivacyPrincipalConditionForPrincipal({ type: "agent", id: sql.placeholder("principalId") });
+  const userCount = shape === "agent:2" ? 2 : shape === "agent:1" ? 1 : 0;
+  for (let index = 0; index < userCount; index += 1) {
+    const userPlaceholder = sql.placeholder(`userId${index}`);
+    condition = sql<boolean>`(${condition}
+      and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userPlaceholder })}
+      and exists (select 1 from ${companyMemberships} m where m.company_id = "issues"."company_id"
+        and m.principal_type = 'user' and m.principal_id = ${privacyTextExpr(userPlaceholder)} and m.status = 'active'))`;
+  }
+  return condition;
+}
+
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
   const own = issuePrivacyPrincipalCondition(actor);
   const userIds = actor.type === "agent"
     ? [...new Set([actor.onBehalfOfUserId, actor.authorizingUserId].filter((id): id is string => !!id))] : [];
-  // Shared agent grants cannot amplify either the task owner or external authorizer.
   return userIds.reduce((condition, userId) => sql<boolean>`(${condition}
     and ${issuePrivacyPrincipalCondition({ type: "board", userId, ignoreInstanceAdmin: true })}
     and exists (select 1 from ${companyMemberships} m where m.company_id = ${issues.companyId}
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
 export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
+  if (supportsPreparedStatements(db)) {
+    const { shape, params } = singleActorPrivacyBinding(actor);
+    return authorizationCanReadIssuePrivacyStatement(db, shape)
+      .execute({ ...params, issueId: issue.id, companyId: issue.companyId })
+      .then(rows => rows.length > 0);
+  }
   return db.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
@@ -951,11 +1028,95 @@ const authorizationLoadIssuePolicyStatement = preparedStatement((db: Authorizati
     .prepare("authorization_load_issue_policy"),
 );
 
+const authorizationCanReadProjectPrivacyStatement = preparedStatements(
+  (db: AuthorizationDb, shape: SingleActorPrivacyShape) =>
+    db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(
+        and(
+          eq(projects.id, sql.placeholder("projectId")),
+          eq(projects.companyId, sql.placeholder("companyId")),
+          projectPrivacyConditionForShape(shape),
+        ),
+      )
+      .limit(1)
+      .prepare(`authorization_can_read_project_privacy_${shape.replace(":", "_")}`),
+);
+
+const authorizationCanReadIssuePrivacyStatement = preparedStatements(
+  (db: AuthorizationDb, shape: SingleActorPrivacyShape) =>
+    db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(
+        and(
+          eq(issues.id, sql.placeholder("issueId")),
+          eq(issues.companyId, sql.placeholder("companyId")),
+          issuePrivacyConditionForShape(shape),
+        ),
+      )
+      .limit(1)
+      .prepare(`authorization_can_read_issue_privacy_${shape.replace(":", "_")}`),
+);
+
+const authorizationDecideBypassIssuesStatement = preparedStatement((db: AuthorizationDb) =>
+  db
+    .select({
+      id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+      conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+      checkoutRunId: issues.checkoutRunId,
+      status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+      visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
+      responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+    })
+    .from(issues)
+    .where(sql`${issues.id} = ANY(${sql.placeholder("ids")}::uuid[])`)
+    .prepare("authorization_decide_bypass_issues"),
+);
+
+const authorizationDecideSingleActorIssuesStatement = preparedStatements(
+  (db: AuthorizationDb, shape: SingleActorPrivacyShape) =>
+    db
+      .select({
+        id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+        checkoutRunId: issues.checkoutRunId,
+        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+        visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
+        responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+        readable: issuePrivacyConditionForShape(shape),
+      })
+      .from(issues)
+      .where(sql`${issues.id} = ANY(${sql.placeholder("ids")}::uuid[])`)
+      .prepare(`authorization_decide_single_actor_issues_${shape.replace(":", "_")}`),
+);
+
+const authorizationDecideSingleActorProjectsStatement = preparedStatements(
+  (db: AuthorizationDb, shape: SingleActorPrivacyShape) =>
+    db
+      .select({
+        id: projects.id, companyId: projects.companyId,
+        executionWorkspacePolicy: projects.executionWorkspacePolicy, visibility: projects.visibility,
+        readable: projectPrivacyConditionForShape(shape),
+      })
+      .from(projects)
+      .where(sql`${projects.id} = ANY(${sql.placeholder("ids")}::uuid[])`)
+      .prepare(`authorization_decide_single_actor_projects_${shape.replace(":", "_")}`),
+);
+
 export const authorizationPreparedStatements = {
   loadAgent: authorizationLoadAgentStatement,
   loadRunPolicy: authorizationLoadRunPolicyStatement,
   loadIssue: authorizationLoadIssueStatement,
   activeMembership: authorizationActiveMembershipStatement,
+  decideBypassIssues: authorizationDecideBypassIssuesStatement,
+  decideSingleActorIssues: authorizationDecideSingleActorIssuesStatement,
+  decideSingleActorProjects: authorizationDecideSingleActorProjectsStatement,
+  canReadIssuePrivacy: authorizationCanReadIssuePrivacyStatement,
+  canReadProjectPrivacy: authorizationCanReadProjectPrivacyStatement,
 };
 
 /** Filter every externally reachable task query with the same privacy predicate. */
@@ -1148,32 +1309,44 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const issueIds = [...new Set(resources.flatMap(resource => resource.type === "issue" && resource.issueId ? [resource.issueId] : []))];
     const initialProjectIds = new Set(resources.flatMap(resource => resource.type === "project" && resource.projectId ? [resource.projectId]
       : resource.type === "issue" && resource.projectId ? [resource.projectId] : []));
+    const usePrepared = supportsPreparedStatements(db);
+    const singlePrivacyBinding = usePrepared && privacyActors.length === 1
+      ? singleActorPrivacyBinding(privacyActors[0]!)
+      : null;
     const loadProjectPrivacyChunks = async (idsToLoad: string[]) => {
       for (let offset = 0; offset < idsToLoad.length; offset += 500) {
+        const chunkIds = idsToLoad.slice(offset, offset + 500);
+        if (singlePrivacyBinding) {
+          const rows = await authorizationDecideSingleActorProjectsStatement(db, singlePrivacyBinding.shape)
+            .execute({ ...singlePrivacyBinding.params, ids: chunkIds });
+          for (const row of rows) for (let index = 0; index < snapshots.length; index++) {
+            snapshots[index].projects.set(row.id, row);
+          }
+          continue;
+        }
         const rows = await db.select({ id: projects.id, companyId: projects.companyId,
           executionWorkspacePolicy: projects.executionWorkspacePolicy, visibility: projects.visibility,
           readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => projectPrivacyCondition(actor)), sql`, `)}]`,
-        }).from(projects).where(inArray(projects.id, idsToLoad.slice(offset, offset + 500)));
+        }).from(projects).where(inArray(projects.id, chunkIds));
         for (const row of rows) for (let index = 0; index < snapshots.length; index++) {
           snapshots[index].projects.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
         }
       }
     };
     if (allBypassPrivacy) {
-      // Local board and instance-admin actors bypass project/issue privacy checks
-      // in decide(), which only still needs dashboardConversationReadable fields
-      // from retained issues. Skip the expensive privacy SQL subqueries and the
-      // projects query entirely.
       for (let offset = 0; offset < issueIds.length; offset += 500) {
-        const rows = await db.select({
-          id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-          assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
-          conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
-          checkoutRunId: issues.checkoutRunId,
-          status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
-          visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
-          responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
-        }).from(issues).where(inArray(issues.id, issueIds.slice(offset, offset + 500)));
+        const chunkIds = issueIds.slice(offset, offset + 500);
+        const rows = usePrepared
+          ? await authorizationDecideBypassIssuesStatement(db).execute({ ids: chunkIds })
+          : await db.select({
+            id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+            assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+            conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+            checkoutRunId: issues.checkoutRunId,
+            status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+            visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
+            responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+          }).from(issues).where(inArray(issues.id, chunkIds));
         for (const row of rows) {
           for (let index = 0; index < snapshots.length; index++) {
             snapshots[index].issues.set(row.id, { ...row, readable: true });
@@ -1184,6 +1357,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       const discoveredProjectIds = new Set<string>();
       const loadIssuePrivacyChunks = async () => {
         for (let offset = 0; offset < issueIds.length; offset += 500) {
+          const chunkIds = issueIds.slice(offset, offset + 500);
+          if (singlePrivacyBinding) {
+            const rows = await authorizationDecideSingleActorIssuesStatement(db, singlePrivacyBinding.shape)
+              .execute({ ...singlePrivacyBinding.params, ids: chunkIds });
+            for (const row of rows) {
+              for (let index = 0; index < snapshots.length; index++) snapshots[index].issues.set(row.id, row);
+              if (row.projectId && !initialProjectIds.has(row.projectId)) discoveredProjectIds.add(row.projectId);
+            }
+            continue;
+          }
           const rows = await db.select({
             id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
             assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
@@ -1193,7 +1376,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
             responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
             readable: sql<boolean[]>`ARRAY[${sql.join(privacyActors.map(actor => issuePrivacyCondition(actor)), sql`, `)}]`,
-          }).from(issues).where(inArray(issues.id, issueIds.slice(offset, offset + 500)));
+          }).from(issues).where(inArray(issues.id, chunkIds));
           for (const row of rows) {
             for (let index = 0; index < snapshots.length; index++) snapshots[index].issues.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
             if (row.projectId && !initialProjectIds.has(row.projectId)) discoveredProjectIds.add(row.projectId);

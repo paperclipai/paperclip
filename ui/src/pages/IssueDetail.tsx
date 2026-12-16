@@ -52,6 +52,7 @@ import { TaskChatScrollNavigation, taskChatScrollEntry } from "@/components/task
 import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
+import { detailTitleClassName } from "@/lib/detailTypography";
 import {
   lazy,
   memo,
@@ -1714,8 +1715,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ...comments.flatMap(comment => [comment.createdByRunId, comment.derivedCreatedByRunId]),
     ...(inputFacts.data ?? []).flatMap(event => [event.runId, event.details?.targetRunId]),
   ].filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort(), [comments, inputFacts.data]);
+  const loadedRecentRunIds = useMemo(
+    () => new Set((Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.runs ?? []).map((run) => run.runId)),
+    [linkedRunHistory],
+  );
+  const missingObservedRunIds = useMemo(
+    () => observedRunIds.filter((id) => !loadedRecentRunIds.has(id)),
+    [observedRunIds, loadedRecentRunIds],
+  );
   const commentRuns = useIssueIdBatches(
-    [...queryKeys.issues.runs(issueQueryRef), "comment-window"], observedRunIds,
+    [...queryKeys.issues.runs(issueQueryRef), "comment-window"], missingObservedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids), !!issueId && !!conversationMode && !historyExpanded,
   );
   const linkedRuns = useMemo(() => [...new Map([
@@ -2763,7 +2772,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               initialMetadataPending ||
               activityPending ||
               linkedRunsPending ||
-              (conversationMode && observedRunIds.length > 0 && commentRuns.isPending) ||
+              (conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
             }
@@ -3520,14 +3529,26 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // The task page is loaded when its conversation content has painted: the
   // same point as the `issue-detail:navigate→content-paint` measure. An agent
   // chat with no saved task never records that mark, so it uses the generic rule.
-  const contentPaintedAt = useIssueDetailContentPaintedAt();
-  const [postPaintFallbackReady, setPostPaintFallbackReady] = useState(false);
+  const rawContentPaintedAt = useIssueDetailContentPaintedAt();
+  const lastRenderedIssueIdRef = useRef<string | undefined>(undefined);
+  const issueRenderStartedAtRef = useRef<number>(0);
+  if (lastRenderedIssueIdRef.current !== issueId) {
+    lastRenderedIssueIdRef.current = issueId;
+    issueRenderStartedAtRef.current = typeof performance !== "undefined" ? performance.now() : 0;
+  }
+  const contentPaintedAt =
+    rawContentPaintedAt !== null && rawContentPaintedAt >= issueRenderStartedAtRef.current
+      ? rawContentPaintedAt
+      : null;
+  const [postPaintFallbackIssueId, setPostPaintFallbackIssueId] = useState<string | null>(null);
+  const postPaintFallbackReady = Boolean(issueId && postPaintFallbackIssueId === issueId);
   useEffect(() => {
     if (!issueId || contentPaintedAt !== null) {
-      setPostPaintFallbackReady(false);
+      setPostPaintFallbackIssueId(null);
       return;
     }
-    const timer = window.setTimeout(() => setPostPaintFallbackReady(true), 1500);
+    const targetIssueId = issueId;
+    const timer = window.setTimeout(() => setPostPaintFallbackIssueId(targetIssueId), 1500);
     return () => window.clearTimeout(timer);
   }, [issueId, contentPaintedAt]);
   const postPaintReady = !taskChatShellEnabled || contentPaintedAt !== null || postPaintFallbackReady;
@@ -3881,9 +3902,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         },
         { signal },
       ),
-    enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady && (
-      (taskChatShellEnabled && !conversation) || (streamlinedTaskDetailEnabled && !tasksTab)
-    ),
+    enabled: !!resolvedCompanyId && !!issue?.id && !issue.id.startsWith("chat:") && postPaintReady
+      && !conversation && !issue.conversationAgentId
+      && (taskChatShellEnabled || (streamlinedTaskDetailEnabled && !tasksTab)),
   });
 
   const {
@@ -3950,7 +3971,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     queryKey: resolvedCompanyId
       ? ([...queryKeys.issues.mentionPool(resolvedCompanyId), "index"] as const)
       : ["issues", "mention-pool", "pending", "index"],
-    queryFn: ({ signal }) =>
+    queryFn: () =>
       issuesApi.listCompact(
         resolvedCompanyId!,
         {
@@ -3959,7 +3980,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           sortField: "updated",
           sortDir: "desc",
         },
-        { signal },
       ),
     enabled: !!resolvedCompanyId && mentionPoolReady,
     staleTime: 60_000,
@@ -8111,9 +8131,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               readCurrentValue={() => readCurrentIssueText(issue, "title")}
               as="h2"
               className={cn(
-                "min-w-0 text-balance",
-                proposedTaskHeader ? "text-2xl font-normal text-foreground" : "text-xl font-semibold",
-                "leading-normal",
+                "min-w-0",
+                proposedTaskHeader
+                  ? detailTitleClassName("page")
+                  : "text-xl font-semibold text-balance leading-normal",
               )}
             />
             {!proposedTaskHeader ? (

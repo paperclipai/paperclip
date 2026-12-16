@@ -3760,9 +3760,9 @@ impl CodexProvider {
     pub(crate) fn fence_local_receipt_limit(
         &mut self,
     ) -> Result<FencedProviderOutput, LocalRunnerError> {
-        if self.config.provider != "codex" {
+        if !matches!(self.config.provider.as_str(), "codex" | "opencode") {
             return Err(LocalRunnerError::invalid(
-                "local receipt-limit fence requires Codex",
+                "local receipt-limit fence requires a local provider",
             ));
         }
         self.expected_shutdown = true;

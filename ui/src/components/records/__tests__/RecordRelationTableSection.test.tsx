@@ -12,6 +12,7 @@ import type {
 } from "@paperclipai/shared";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordRelationTableSection } from "@/components/records/RecordRelationTableSection";
+import { detailTitleClassName } from "@/lib/detailTypography";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -614,5 +615,115 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     expect(drawerScroller).not.toBeNull();
     expect(drawerRelated.querySelector(".record-page-bleed")).toBeNull();
     expect(drawerRelated.querySelector(".record-page-bleed-track")).toBeNull();
+  });
+
+  it("aligns record header typography and flush-edge geometry across editable, edit-input, read-only, and drawer modes", async () => {
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const editableTitle = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === CAMPAIGN_RECORD.title,
+    );
+    expect(editableTitle).toBeDefined();
+    expect(editableTitle?.closest(".record-page-column")).not.toBeNull();
+    expect(editableTitle?.parentElement?.className).toContain("-mx-1.5");
+    expect(editableTitle?.className).toContain("block");
+    expect(editableTitle?.className).toContain("w-full");
+    expect(editableTitle?.className).toContain("px-1.5");
+    expect(editableTitle?.className).not.toContain("-mx-1.5");
+    for (const token of detailTitleClassName("page").split(" ")) {
+      expect(editableTitle?.className).toContain(token);
+    }
+
+    await act(async () => {
+      editableTitle?.click();
+    });
+
+    const editInput = container.querySelector('input[aria-label="Edit record title"]');
+    expect(editInput).not.toBeNull();
+    expect(editInput?.parentElement?.className).toContain("-mx-1.5");
+    expect(editInput?.className).toContain("px-1.5");
+    expect(editInput?.className).not.toContain("px-3");
+    expect(editInput?.className).not.toContain("md:text-sm");
+    for (const token of detailTitleClassName("page", { input: true }).split(" ")) {
+      expect(editInput?.className).toContain(token);
+    }
+
+    const readOnlyDatabase = {
+      id: "db-campaigns",
+      path: "marketing/campaigns",
+      name: "Campaigns",
+      effectivePermissions: {
+        read: true,
+        create: false,
+        update: false,
+        delete: false,
+        manage_schema: false,
+      },
+    };
+
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={readOnlyDatabase}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const heading = container.querySelector("h1");
+    expect(heading?.textContent).toBe(CAMPAIGN_RECORD.title);
+    expect(heading?.closest(".record-page-column")).not.toBeNull();
+    for (const token of detailTitleClassName("page").split(" ")) {
+      expect(heading?.className).toContain(token);
+    }
+
+    await render(
+      <RecordDetailContent
+        mode="drawer"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={readOnlyDatabase}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const drawerHeading = container.querySelector("h2");
+    expect(drawerHeading?.textContent).toBe(CAMPAIGN_RECORD.title);
+    for (const token of detailTitleClassName("drawer").split(" ")) {
+      expect(drawerHeading?.className).toContain(token);
+    }
   });
 });

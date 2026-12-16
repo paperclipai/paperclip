@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -14,6 +15,7 @@ import {
   type PeerCacheInvalidationEnvelope,
 } from "../cache-invalidation-bus.js";
 import type { ToolGatewayDescriptor, ToolGatewayService } from "../tool-gateway.js";
+import { freezeRawAssignedSchemaSync } from "./assigned-mcp-schema-cache.js";
 import {
   ASSIGNED_CATALOG_CACHE_BYTES,
   ASSIGNED_CATALOG_CACHE_ENTRIES,
@@ -926,5 +928,72 @@ describe("cross-peer assigned MCP tool cache invalidation", () => {
       gatewayPublicId: "gw-never-seen",
     });
     expect(assignedRetainedCatalogCacheStats().entries).toBe(0);
+  });
+
+  it("clones unchecked raw schemas from pre-serialized JSON without structuredClone and reports cache hits", () => {
+    const raw = { type: "object", properties: { target: { type: "string" } } };
+    const serialized = JSON.stringify(raw);
+    const bytes = Buffer.byteLength(serialized, "utf8");
+    const key = `raw-json-clone-${randomUUID()}`;
+    const cloneSpy = vi.spyOn(globalThis, "structuredClone");
+    try {
+      const first = freezeRawAssignedSchemaSync(key, raw, bytes, serialized);
+      expect(first.cacheHit).toBe(false);
+      expect(cloneSpy).not.toHaveBeenCalled();
+      expect(Object.isFrozen(first.schema)).toBe(true);
+      expect(Object.isFrozen((first.schema as { properties: Record<string, unknown> }).properties)).toBe(true);
+
+      raw.properties.target.type = "mutated";
+      expect((first.schema as { properties: { target: { type: string } } }).properties.target.type).toBe("string");
+
+      const second = freezeRawAssignedSchemaSync(key, raw, bytes, serialized);
+      expect(second.cacheHit).toBe(true);
+      expect(cloneSpy).not.toHaveBeenCalled();
+    } finally {
+      cloneSpy.mockRestore();
+    }
+  });
+
+  it("yields to unrelated event-loop callbacks during listing preparation and unchecked raw-schema misses", async () => {
+    const company = `co-yield-${randomUUID()}`;
+    const listing = Array.from({ length: 4 }, (_, index) => ({
+      ...descriptor(`yield-raw:tool_${index}`),
+      parametersSchema: sizedSchema(300 * 1024),
+    }));
+    const gateway = {
+      listToolsForNamedGateway: async () => listing,
+    } as unknown as ToolGatewayService;
+
+    let clock = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      clock += 10;
+      return clock;
+    });
+    let callbacksRun = 0;
+    let building = true;
+    const scheduleTick = () => {
+      setImmediate(() => {
+        if (!building) return;
+        callbacksRun += 1;
+        if (callbacksRun < 2) {
+          scheduleTick();
+        }
+      });
+    };
+    scheduleTick();
+    try {
+      const built = await createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: `gw-yield-${randomUUID()}`,
+        bearerToken: "token",
+        companyId: company,
+      });
+      building = false;
+      expect(callbacksRun).toBeGreaterThanOrEqual(2);
+      built.close();
+    } finally {
+      building = false;
+      nowSpy.mockRestore();
+    }
   });
 });

@@ -22,6 +22,7 @@ import { buildEffectiveRunSessionConfigMetadata, resolveTaskSessionConfigFreshne
 import { aiConnectionBindingSchema, type Environment } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
@@ -398,6 +399,46 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       onFailureSecretsResolved: () => {}, onManagedAiRuntimeAcquired: () => {}, onIdentityRedactorPrepared: () => {},
     }) };
   }
+
+  it("stops the run when instructions are saved on the host outside managed storage", async () => {
+    const f = await seed();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));
+    const outside = path.join(outsideDir, "AGENTS.md");
+    await writeFile(outside, "host-only instructions the sandbox cannot load");
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
+        instructionsRootPath: outsideDir, instructionsEntryFile: "AGENTS.md", instructionsFilePath: outside }, {}, "codex_local");
+      await expect(opening.prepare()).rejects.toMatchObject({ name: "ConfigurationIncompleteFailure",
+        resultJson: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } });
+      expect(opening.appendRunEvent).not.toHaveBeenCalled();
+    } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
+  });
+
+  it.each([true, false])("passes on a saved working folder outside managed storage only when the managed sandbox is not required (required=%s)", async required => {
+    const f = await seed();
+    const outside = await mkdtemp(path.join(tmpdir(), "paperclip-saved-folder-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: required }) });
+    try {
+      const prepared = await (await configuration(f, { model: "m", cwd: outside }, {}, "codex_local")).prepare();
+      const configs = [prepared.mergedConfig, prepared.resolvedConfig, prepared.runtimeConfig];
+      expect(configs.map((config) => config?.cwd)).toEqual(configs.map(() => required ? undefined : outside));
+    } finally { restore(); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("carries on with a warning when an outside instructions path has nothing to load", async () => {
+    const f = await seed();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), "paperclip-ext-instr-"));
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const opening = await configuration(f, { model: "m", instructionsBundleMode: "external",
+        instructionsFilePath: path.join(outsideDir, "missing.md") }, {}, "codex_local");
+      await opening.prepare().catch(() => {});
+      expect(opening.appendRunEvent).toHaveBeenCalledWith(opening.run, expect.objectContaining({
+        level: "warn", message: expect.stringContaining("did not load them"),
+        payload: { code: "INSTRUCTIONS_OUTSIDE_MANAGED_STORAGE" } }));
+    } finally { restore(); await rm(outsideDir, { recursive: true, force: true }); }
+  });
 
   it.each([undefined, true, false])("defaults existing SSH environments to remote authentication and honors the saved choice (saved=%s)", async useHostAuth => {
     const f = await seed(true);
@@ -993,6 +1034,5 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       versionId: skill.currentVersionId, sourceStatus: "available" }));
   });
 });
-
 
 enableRunFailureReporting();

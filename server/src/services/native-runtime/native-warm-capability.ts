@@ -84,29 +84,41 @@ export function supportsManagedNativeWarmSession(
   profile: WarmProviderSelection,
   attribution: { provider: string; method: string } | undefined,
 ): boolean {
-  return profile.backend === "codex_app_server" ||
-    (profile.backend === "acpx_runtime" && profile.acpxAgent === "copilot" &&
-      attribution?.provider === "github" && attribution.method === "api_key") ||
-    (profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity" &&
-      (attribution === undefined ||
-        (attribution.provider === "google" &&
-          (attribution.method === "api_key" || attribution.method === "subscription"))));
+  const validMethod = attribution?.method === "api_key" || attribution?.method === "subscription";
+  if (profile.backend === "codex_app_server") return true;
+  if (profile.backend === "opencode_server") return attribution === undefined || validMethod;
+  if (profile.backend !== "acpx_runtime") return false;
+  if (profile.acpxAgent === "copilot") {
+    return attribution?.provider === "github" && attribution.method === "api_key";
+  }
+  if (profile.acpxAgent === "antigravity") {
+    return attribution === undefined || (attribution.provider === "google" && validMethod);
+  }
+  if (profile.acpxAgent === "claude") {
+    return attribution === undefined || (attribution.provider === "anthropic" && validMethod);
+  }
+  if (profile.acpxAgent === "grok") {
+    return attribution === undefined || (attribution.provider === "xai" && validMethod);
+  }
+  return false;
 }
 
 /**
  * Harnesses measured to start a follow-up turn faster on a live runner
  * (doc/plans/2026-11-07-warm-follow-up-ttft.md, doc/plans/2026-11-08-large-workspace-speed.md).
- * Locally, ACPX harnesses like Claude relaunch their provider process on every
+ * Locally, ACPX harnesses like Claude and Grok relaunch their provider process on every
  * follow-up turn, so warm does not shorten their follow-up. Antigravity keeps
  * its `agy acp` process alive across turns (avoiding cold boot and
  * `session/resume` continuity breaks both locally and on remote sandboxes). On
  * a remote sandbox the dominant cost is a new sandbox and a full workspace
- * upload, so Claude gains from warm there too.
+ * upload, so Claude and Grok gain from warm there too.
  */
 export function defaultsToWarmFollowUp(profile: WarmProviderSelection, target: "local" | "remote_sandbox"): boolean {
   if (profile.backend === "codex_app_server" || profile.backend === "opencode_server") return true;
   if (profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity") return true;
-  return target === "remote_sandbox" && profile.backend === "acpx_runtime" && profile.acpxAgent === "claude";
+  return target === "remote_sandbox"
+    && profile.backend === "acpx_runtime"
+    && (profile.acpxAgent === "claude" || profile.acpxAgent === "grok");
 }
 
 /**

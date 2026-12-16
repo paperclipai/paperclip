@@ -1,11 +1,14 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
-  agents, companies, createDb, toolApplications, toolCatalogEntries,
+  agents, applyPendingMigrations, companies, createDb, heartbeatRuns, toolApplications, toolCatalogEntries,
   toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles, type Db,
 } from "@paperclipai/db";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -147,13 +150,15 @@ describeDatabase("effective tool assignments", () => {
     const assignments = await service.getEffectiveToolAssignmentsForAgent(f.company.id, f.agent.id);
     expect(assignments.allowedTools.map(tool => tool.id)).toEqual(full.allowedTools.map(tool => tool.id));
     expect(summary.allowedTools.map(tool => tool.id)).toEqual(full.allowedTools.map(tool => tool.id));
-    expect(observed).toHaveLength(4);
+    expect(observed).toHaveLength(5);
     expect(observed[0].rows).toBe(2);
     expect(observed[0].bytes).toBeLessThan(observed[1].bytes / 100);
     expect(observed[2].rows).toBe(2);
-    expect(observed[2].bytes).toBeLessThan(observed[1].bytes / 50);
-    expect(observed[3].rows).toBe(observed[0].rows);
-    expect(observed[3].bytes).toBeLessThan(observed[1].bytes / 100);
+    expect(observed[2].bytes).toBeLessThan(observed[1].bytes / 100);
+    expect(observed[3].rows).toBe(2);
+    expect(observed[3].bytes).toBeLessThan(observed[1].bytes / 50);
+    expect(observed[4].rows).toBe(observed[0].rows);
+    expect(observed[4].bytes).toBeLessThan(observed[1].bytes / 100);
     expect(full.allowedTools[0].inputSchema).toEqual(f.read.inputSchema);
   });
 
@@ -455,6 +460,393 @@ describeDatabase("effective tool assignments", () => {
     await db.update(toolProfiles).set({ defaultAction: "allow" }).where(eq(toolProfiles.id, f.profile.id));
     expect((await toolAccessService(db).getConnectionAssignmentsForAgent(f.company.id, f.agent.id, [other.connection.id])).allowedConnectionIds).toEqual([]);
     await expect(toolAccessService(db).getConnectionAssignmentsForAgent(f.company.id, other.agent.id, [f.connection.id])).rejects.toThrow("same company");
+  });
+
+  it("uses narrow two-step summary hydration, skips company-wide agents scan for agent-only bindings, and overlaps installed-connections resolution", async () => {
+    const f = await fixture();
+    await db.insert(agents).values(
+      Array.from({ length: 15 }, (_, index) => ({
+        companyId: f.company.id,
+        name: `Peer agent ${index}`,
+      })),
+    );
+    const unallowedSummaryMarker = `unallowed_summary_scalar_${randomBytes(512).toString("hex")}`;
+    await db.insert(toolCatalogEntries).values(
+      Array.from({ length: 200 }, (_, index) => ({
+        companyId: f.company.id,
+        applicationId: f.application.id,
+        connectionId: f.connection.id,
+        name: `summary_extra_${index}`,
+        toolName: `summary_extra_${index}`,
+        title: `${unallowedSummaryMarker}_${index}`,
+        versionHash: `${unallowedSummaryMarker}_vh_${index}`,
+        schemaHash: `${unallowedSummaryMarker}_sh_${index}`,
+        quarantineReason: unallowedSummaryMarker,
+        riskLevel: "write" as const,
+      })),
+    );
+    const service = toolAccessService(db);
+
+    // 1) Zero allowed tools in ?view=summary: 1 narrow 7-col scan, 0 summary hydration queries, 1 single agent ownership check
+    {
+      const events: Array<Record<string, unknown>> = [], now = Date.now();
+      const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+      installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
+      let emptySummary: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      try {
+        emptySummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
+      } finally {
+        capture.flush();
+      }
+      expect(emptySummary!.allowedTools).toEqual([]);
+      expect(emptySummary!.profiles).toHaveLength(1);
+      expect(emptySummary!.profiles[0]!.summary.appliesToAgentCount).toBe(1);
+      expect(emptySummary!.profiles[0]!.summary.isCompanyDefault).toBe(false);
+
+      const catalogSelects = events.filter(
+        event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "tool_catalog_entries",
+      );
+      expect(catalogSelects).toHaveLength(1);
+      // 200 rows * 4 summary-only scalar fields of ~1KB each would exceed 700KB if summary columns were scanned;
+      // narrow 7-column profileCatalogColumns stays under 40KB.
+      expect(Number(catalogSelects[0]!.responseValueBytes)).toBeLessThan(48 * 1024);
+
+      const agentSelects = events.filter(
+        event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "agents",
+      );
+      const totalAgentCalls = agentSelects.reduce((sum, entry) => sum + Number(entry.calls ?? 0), 0);
+      expect(totalAgentCalls).toBe(1);
+    }
+
+    // 2) Two allowed tools in ?view=summary: hydrates ONLY the 2 allowed IDs in sorted toolName order without reading unallowed scalar columns
+    const [alphaAllowed] = await db.insert(toolCatalogEntries).values({
+      companyId: f.company.id,
+      applicationId: f.application.id,
+      connectionId: f.connection.id,
+      name: "alpha_allowed",
+      toolName: "alpha_allowed",
+      title: "Alpha Allowed Title",
+      versionHash: "alpha_vh",
+      riskLevel: "read",
+    }).returning();
+    await db.insert(toolProfileEntries).values([
+      {
+        companyId: f.company.id,
+        profileId: f.profile.id,
+        selectorType: "catalog_entry",
+        effect: "include",
+        catalogEntryId: f.write.id,
+      },
+      {
+        companyId: f.company.id,
+        profileId: f.profile.id,
+        selectorType: "catalog_entry",
+        effect: "include",
+        catalogEntryId: alphaAllowed!.id,
+      },
+    ]);
+    {
+      const events: Array<Record<string, unknown>> = [], now = Date.now();
+      const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, event => events.push(event));
+      installDatabaseResponseCapture(db, { toolCatalogEntries, agents }, capture);
+      let allowedSummary: Awaited<ReturnType<typeof service.getEffectiveProfilesForAgent>>;
+      try {
+        allowedSummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
+      } finally {
+        capture.flush();
+      }
+      expect(allowedSummary!.allowedTools.map(tool => tool.toolName)).toEqual(["alpha_allowed", "write_item"]);
+      expect(allowedSummary!.allowedTools[0]!.title).toBe("Alpha Allowed Title");
+
+      const catalogSelects = events.filter(
+        event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "tool_catalog_entries",
+      );
+      expect(catalogSelects).toHaveLength(2);
+      const totalCatalogBytes = catalogSelects.reduce((sum, entry) => sum + Number(entry.responseValueBytes ?? 0), 0);
+      expect(totalCatalogBytes).toBeLessThan(56 * 1024);
+      const hydratedSelect = catalogSelects.find(entry => Number(entry.rows) === 2);
+      expect(hydratedSelect).toBeDefined();
+
+      const agentSelects = events.filter(
+        event => event.event === "paperclip.test_db_response_capture.entry.v1" && event.table === "agents",
+      );
+      const totalAgentCalls = agentSelects.reduce((sum, entry) => sum + Number(entry.calls ?? 0), 0);
+      expect(totalAgentCalls).toBe(1);
+    }
+
+    // 3) Company binding still counts all 16 company agents identically
+    await db
+      .update(toolProfileBindings)
+      .set({ targetType: "company", targetId: f.company.id })
+      .where(eq(toolProfileBindings.profileId, f.profile.id));
+    const companyBoundSummary = await service.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
+    expect(companyBoundSummary.profiles[0]!.summary.isCompanyDefault).toBe(true);
+    expect(companyBoundSummary.profiles[0]!.summary.appliesToAgentCount).toBe(16);
+
+    // 4) Overlap proof: resolveInstalledConnectionsForAgent starts before assertOptionalAgent settles
+    const { createToolProfileResolver } = await import("../services/tool-access/profiles/resolution.js");
+    const order: string[] = [];
+    let releaseAgentVerify!: () => void;
+    const agentVerifyGate = new Promise<void>(resolve => { releaseAgentVerify = resolve; });
+    const resolver = createToolProfileResolver(db, {
+      assertOptionalAgent: async () => {
+        order.push("assertAgent:start");
+        await agentVerifyGate;
+        order.push("assertAgent:end");
+      },
+      resolveInstalledConnectionsForAgent: async () => {
+        order.push("resolveInstalls:start");
+        return [];
+      },
+      toCatalogEntry: row => row as never,
+    });
+    await db.delete(toolProfileBindings).where(eq(toolProfileBindings.profileId, f.profile.id));
+    const pending = resolver.getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" });
+    await Promise.resolve();
+    expect(order).toContain("resolveInstalls:start");
+    releaseAgentVerify();
+    const settled = await pending;
+    expect(settled.profiles).toEqual([]);
+
+    // 5) Direct install service overlap proof when agentVerified is omitted:
+    //    returns installed connections for a valid agent and rejects foreign/missing agents without leaking rows
+    const { toolConnectionInstalls } = await import("@paperclipai/db");
+    const { createConnectionInstalls } = await import("../services/tool-access/connections/installs.js");
+    const { notFound } = await import("../errors.js");
+    await db.insert(toolConnectionInstalls).values({
+      companyId: f.company.id,
+      connectionId: f.connection.id,
+      targetType: "company",
+      targetId: f.company.id,
+    });
+    const installsService = createConnectionInstalls(db, {
+      now: () => new Date(),
+      getConnectionRow: async () => f.connection,
+      assertOptionalAgent: async (companyId, agentId, label) => {
+        if (!agentId) return;
+        const [found] = await db
+          .select({ id: agents.id })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)))
+          .limit(1);
+        if (!found) throw notFound(`${label} not found`);
+      },
+    });
+    const validInstalls = await installsService.resolveInstalledConnectionsForAgent(f.company.id, f.agent.id);
+    expect(validInstalls).toHaveLength(1);
+    expect(validInstalls[0]!.id).toBe(f.connection.id);
+    await expect(
+      installsService.resolveInstalledConnectionsForAgent(f.company.id, randomUUID()),
+    ).rejects.toThrow("Tool connection install agent not found");
+  });
+
+  it("replays pinned 0550_lovely_morgan_stark.sql concurrently and selects both new indexes sort-free under force_generic_plan", async () => {
+    const expectedIndexes = [
+      "heartbeat_runs_company_agent_created_id_idx",
+      "tool_catalog_entries_company_active_tool_name_idx",
+    ] as const;
+
+    const migrationSql = await readFile(
+      new URL("../../../packages/db/src/migrations/0550_lovely_morgan_stark.sql", import.meta.url),
+      "utf8",
+    );
+    const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
+    const journalTables = await db.$client<{ schema_name: string }[]>`
+      SELECT n.nspname AS schema_name
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relname = '__drizzle_migrations' AND c.relkind = 'r'
+    `;
+    const schemaName = journalTables[0]!.schema_name === "public" ? "public" : "drizzle";
+    const deleted = await db.$client.unsafe<{ id: number }[]>(
+      `DELETE FROM "${schemaName}"."__drizzle_migrations" WHERE hash = $1 RETURNING id`,
+      [migrationHash],
+    );
+    expect(deleted).toHaveLength(1);
+
+    await applyPendingMigrations(database.connectionString);
+
+    const indexRows = await db.$client<{ relname: string; indisvalid: boolean; indisready: boolean; indexdef: string }[]>`
+      SELECT c.relname, i.indisvalid, i.indisready, pg_get_indexdef(i.indexrelid) AS indexdef
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relname = ANY(${[...expectedIndexes]}::text[])
+      ORDER BY c.relname
+    `;
+    expect(indexRows).toHaveLength(expectedIndexes.length);
+    for (const name of expectedIndexes) {
+      expect(indexRows.find((r) => r.relname === name)).toMatchObject({
+        relname: name,
+        indisvalid: true,
+        indisready: true,
+      });
+    }
+    const runsIndexDef = indexRows.find((r) => r.relname === "heartbeat_runs_company_agent_created_id_idx")!.indexdef;
+    expect(runsIndexDef).toContain("(company_id, agent_id, created_at DESC, id DESC)");
+
+    const catalogIndexDef = indexRows.find((r) => r.relname === "tool_catalog_entries_company_active_tool_name_idx")!.indexdef;
+    expect(catalogIndexDef).toContain("(company_id, tool_name, connection_id)");
+    expect(catalogIndexDef).toContain("status = 'active'::text");
+
+    const f = await fixture();
+    // Seed multi-company active + removed/quarantined catalog entries so generic planner sees realistic company selectivity
+    await db.$client`
+      WITH peer_companies AS (
+        INSERT INTO companies (name, issue_prefix)
+        SELECT 'Catalog Plan Peer ' || c, 'CP' || lpad(c::text, 4, '0')
+        FROM generate_series(1, 30) c
+        RETURNING id
+      ),
+      peer_apps AS (
+        INSERT INTO tool_applications (company_id, name, type)
+        SELECT id, 'Peer App', 'mcp_http' FROM peer_companies
+        RETURNING id, company_id
+      ),
+      peer_conns AS (
+        INSERT INTO tool_connections (company_id, application_id, name, uid, transport, status, enabled)
+        SELECT company_id, id, 'Peer Conn', gen_random_uuid()::text, 'mcp_remote', 'active', true
+        FROM peer_apps
+        RETURNING id AS connection_id, company_id, application_id
+      ),
+      all_conns AS (
+        SELECT ${f.connection.id}::uuid AS connection_id, ${f.company.id}::uuid AS company_id, ${f.application.id}::uuid AS application_id
+        UNION ALL
+        SELECT connection_id, company_id, application_id FROM peer_conns
+      )
+      INSERT INTO tool_catalog_entries (
+        company_id, application_id, connection_id, name, tool_name, status, risk_level, version_hash
+      )
+      SELECT
+        c.company_id,
+        c.application_id,
+        c.connection_id,
+        'plan_tool_' || g,
+        'plan_tool_' || lpad(g::text, 4, '0'),
+        CASE WHEN g % 4 = 0 THEN 'active' WHEN g % 2 = 1 THEN 'removed' ELSE 'quarantined' END,
+        'read',
+        'vh_' || g
+      FROM all_conns c
+      CROSS JOIN generate_series(1, 32) g
+    `;
+
+    const peerAgents = await db.insert(agents).values(
+      Array.from({ length: 24 }, (_, idx) => ({
+        companyId: f.company.id,
+        name: `Peer Run Agent ${idx}`,
+      })),
+    ).returning({ id: agents.id });
+    const allRunAgentIds = [f.agent.id, ...peerAgents.map((a) => a.id)];
+
+    // Seed 1,250 heartbeat_runs across 25 company agents with realistic context_snapshot size
+    await db.$client`
+      WITH agent_pool AS (
+        SELECT id, row_number() OVER () - 1 AS idx
+        FROM unnest(${allRunAgentIds}::uuid[]) AS id
+      )
+      INSERT INTO heartbeat_runs (
+        company_id, agent_id, scope_kind, runtime_mode, status, cost_accounting_pending, created_at, finished_at, context_snapshot
+      )
+      SELECT
+        ${f.company.id}::uuid,
+        ap.id,
+        'company',
+        'native',
+        'succeeded',
+        false,
+        now() - ((1500 - g) * interval '1 minute'),
+        now() - ((1500 - g) * interval '1 minute') + interval '5 seconds',
+        jsonb_build_object('padding', repeat('ctx_', 120), 'seq', g)
+      FROM generate_series(1, 1250) g
+      JOIN agent_pool ap ON ap.idx = (g % ${allRunAgentIds.length})
+    `;
+
+    await db.$client.unsafe("ANALYZE tool_catalog_entries, heartbeat_runs, agents, companies");
+
+    const indexScanTypes = new Set(["Index Scan", "Index Only Scan", "Bitmap Index Scan"]);
+
+    // 1) Effective profile active catalog query uses tool_catalog_entries_company_active_tool_name_idx with 0 filtered inactive rows and no Seq Scan
+    const catalogCapture = await captureClientQueries(db, () =>
+      toolAccessService(db).getEffectiveProfilesForAgent(f.company.id, f.agent.id, { view: "summary" }),
+    );
+    const activeCatalogQuery = catalogCapture.queries.find(
+      (q) => q.query.includes('from "tool_catalog_entries"') && q.query.includes("status") && q.query.includes("order by"),
+    );
+    expect(activeCatalogQuery, "expected active tool_catalog_entries ordered query").toBeDefined();
+    const catalogPlan = await explainGenericPlan(db, activeCatalogQuery!);
+    expect(
+      catalogPlan.some((node) => node.index === "tool_catalog_entries_company_active_tool_name_idx" && indexScanTypes.has(node.type)),
+      `expected tool_catalog_entries_company_active_tool_name_idx in generic plan: ${JSON.stringify(catalogPlan)}`,
+    ).toBe(true);
+    expect(
+      catalogPlan.some((node) => node.type === "Seq Scan" && node.relation === "tool_catalog_entries"),
+      `unexpected Seq Scan on tool_catalog_entries: ${JSON.stringify(catalogPlan)}`,
+    ).toBe(false);
+    expect(
+      catalogPlan.every((node) => node.removed === 0),
+      `expected 0 inactive rows removed by filter when using active partial index: ${JSON.stringify(catalogPlan)}`,
+    ).toBe(true);
+
+    // 2) Agent listRuns(companyId, agentId, limit, { summary: true }) uses heartbeat_runs_company_agent_created_id_idx
+    //    directly under Limit (eliminating the Top-N heap sort over historical runs) with zero Seq Scan
+    const runsCapture = await captureClientQueries(db, () =>
+      heartbeatService(db).list(f.company.id, f.agent.id, 20, { summary: true }),
+    );
+    expect(runsCapture.result).toHaveLength(20);
+    const agentRunsQuery = runsCapture.queries.find((q) => q.query.includes('from "heartbeat_runs"'));
+    expect(agentRunsQuery, "expected heartbeat_runs list query").toBeDefined();
+    const runsPlan = await explainGenericPlan(db, agentRunsQuery!);
+    const runsPlanTree = await explainGenericPlanTree(db, agentRunsQuery!);
+    expect(
+      runsPlan.some((node) => node.index === "heartbeat_runs_company_agent_created_id_idx" && indexScanTypes.has(node.type)),
+      `expected heartbeat_runs_company_agent_created_id_idx in generic plan: ${JSON.stringify(runsPlan)}`,
+    ).toBe(true);
+    expect(
+      runsPlan.some((node) => node.type === "Seq Scan" && node.relation === "heartbeat_runs"),
+      `unexpected Seq Scan on heartbeat_runs: ${JSON.stringify(runsPlan)}`,
+    ).toBe(false);
+    function findNodeByType(node: Record<string, unknown>, targetType: string): Record<string, unknown> | null {
+      if (node["Node Type"] === targetType) return node;
+      if (Array.isArray(node.Plans)) {
+        for (const child of node.Plans) {
+          const found = findNodeByType(child as Record<string, unknown>, targetType);
+          if (found) return found;
+        }
+      }
+      return null;
+    }
+    const pagedLimitNode = findNodeByType(runsPlanTree, "Limit");
+    expect(pagedLimitNode, "expected Limit node in listRuns plan").not.toBeNull();
+    expect(findNodeByType(pagedLimitNode!, "Sort")).toBeNull();
+
+    // 3) Per-agent latest-run lookup uses heartbeat_runs_company_agent_created_id_idx with zero Sort and zero Seq Scan
+    const latestRunCapture = await captureClientQueries(db, () =>
+      db
+        .select({
+          id: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          createdAt: heartbeatRuns.createdAt,
+        })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.company.id), eq(heartbeatRuns.agentId, f.agent.id)))
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+        .limit(1),
+    );
+    expect(latestRunCapture.result).toHaveLength(1);
+    const latestRunPlan = await explainGenericPlan(db, latestRunCapture.queries[0]!);
+    expect(
+      latestRunPlan.some((node) => node.index === "heartbeat_runs_company_agent_created_id_idx" && indexScanTypes.has(node.type)),
+      `expected heartbeat_runs_company_agent_created_id_idx in latest-run plan: ${JSON.stringify(latestRunPlan)}`,
+    ).toBe(true);
+    expect(
+      latestRunPlan.some((node) => node.type === "Sort"),
+      `unexpected Sort node on latest-run index scan: ${JSON.stringify(latestRunPlan)}`,
+    ).toBe(false);
+    expect(
+      latestRunPlan.some((node) => node.type === "Seq Scan"),
+      `unexpected Seq Scan on latest-run index scan: ${JSON.stringify(latestRunPlan)}`,
+    ).toBe(false);
   });
 
 });

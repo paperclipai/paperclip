@@ -605,7 +605,7 @@ test("release verification builds native test binaries in a required Rust-cached
   ];
   assert.deepEqual(
     integrationRows.map((row) => row.slice(1).map(Number)),
-    Array.from({ length: 5 }, (_, index) => [index + 1, 5, index, 5]),
+    Array.from({ length: 8 }, (_, index) => [index + 1, 8, index, 8]),
   );
   assert.doesNotMatch(runnerJob, /continue-on-error/);
   assert.match(runnerJob, /timeout-minutes: 20/);

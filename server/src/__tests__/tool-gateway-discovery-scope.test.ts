@@ -17,7 +17,10 @@ import {
   toolApplications,
   toolCatalogEntries,
   toolConnections,
+  toolMcpGateways,
+  toolMcpGatewayTokens,
   toolPolicies,
+  toolProfiles,
 } from "@paperclipai/db";
 import {
   createToolGatewayService,
@@ -559,5 +562,107 @@ async function createMcpConnectionWithTools(
         .where(eq(toolApplications.id, aConn.application.id));
       expect(await gateway.resolveConnectionInstructionsForRun(bindingA)).not.toBeNull();
     });
+  });
+
+  it("validates named gateway tokens against nativeRuntimeAssignmentDigest and fails closed on mismatch, empty digest, wrong gateway, or revoked token", async () => {
+    const f = await createCompanyAgentRun(db, "ValidateToken");
+    const mcp = await createMcpConnectionWithTools(db, {
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      index: 0,
+      toolCount: 1,
+    });
+    const [profile] = await db
+      .select()
+      .from(toolProfiles)
+      .where(eq(toolProfiles.profileKey, `app:${mcp.connection.id}`));
+    expect(profile).toBeDefined();
+
+    const gateway = createToolGatewayService(db);
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Warm Rebind Gateway",
+        profileId: profile!.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+      },
+    });
+    const digest = "a".repeat(64);
+    await db
+      .update(toolProfiles)
+      .set({
+        metadata: {
+          source: "paperclip_runner",
+          agentId: f.agent.id,
+          assignmentDigest: digest,
+        },
+      })
+      .where(eq(toolProfiles.id, profile!.id));
+    await db
+      .update(toolMcpGateways)
+      .set({ metadata: { agentId: f.agent.id, nativeRuntimeAssignmentDigest: digest } })
+      .where(eq(toolMcpGateways.id, named.id));
+
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Warm Run Token",
+        subjectType: "heartbeat_run",
+        subjectId: f.run.id,
+        clientLabel: "Warm run client",
+        ownerNote: "",
+      },
+    });
+
+    // Valid token + matching digest -> true
+    expect(
+      await gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: digest,
+      }),
+    ).toBe(true);
+
+    // Valid token + mismatched digest -> false
+    expect(
+      await gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: "sha256:different-digest",
+      }),
+    ).toBe(false);
+
+    // Valid token + empty/whitespace digest -> false (fail closed)
+    expect(
+      await gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: "   ",
+      }),
+    ).toBe(false);
+
+    // Wrong gatewayPublicId -> rejects with ToolGatewayHttpError
+    await expect(
+      gateway.validateNamedGatewayToken({
+        gatewayPublicId: "gw_wrong_public_id",
+        bearerToken: token.token,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: expect.any(Number) });
+
+    // Revoked token -> rejects with ToolGatewayHttpError (401/403)
+    await db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.id, token.id));
+    await expect(
+      gateway.validateNamedGatewayToken({
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: token.token,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: expect.any(Number) });
   });
 });
