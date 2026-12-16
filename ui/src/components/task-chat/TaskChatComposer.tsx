@@ -47,6 +47,7 @@ import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
 import { useSpeechDictation } from "@/hooks/useSpeechDictation";
+import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { appendDictatedText, dictationPreviewCssContent } from "@/lib/speech-dictation";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
@@ -1868,9 +1869,12 @@ export function TaskChatComposer({
           <div
             ref={inputWrapRef}
             data-testid="task-chat-composer-input"
+            // Unsent speech must stay out of session replay, which keeps `style`
+            // values. The no-capture class arrives and leaves in the same commit
+            // as the transcript variable, so replay skips every change to it.
             className={cn(
               isCompact ? "order-2 flex min-h-8 min-w-0 flex-1 cursor-text items-center" : "min-h-(--sz-48px)",
-              dictationPreview && "paperclip-dictation-preview",
+              dictationPreview && ["paperclip-dictation-preview", ANALYTICS_NO_CAPTURE_CLASS],
             )}
             style={dictationPreview ? ({ "--dictation-preview": dictationPreview } as CSSProperties) : undefined}
             onClick={() => {
@@ -1922,7 +1926,7 @@ export function TaskChatComposer({
               plain textarea, CSS cannot draw there, so this line shows it instead. */}
           {dictationPreview ? (
             <p
-              className="paperclip-dictation-fallback truncate px-1 text-sm text-muted-foreground"
+              className={cn("paperclip-dictation-fallback truncate px-1 text-sm text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}
               aria-hidden
               data-testid="task-chat-composer-dictation-fallback"
             >
@@ -1930,7 +1934,7 @@ export function TaskChatComposer({
             </p>
           ) : null}
           {/* The preview is drawn with CSS, which assistive technology does not read. */}
-          <p className="sr-only" aria-live="polite">{dictation.listening ? dictation.interimText : ""}</p>
+          <p className={cn("sr-only", ANALYTICS_NO_CAPTURE_CLASS)} aria-live="polite">{dictation.listening ? dictation.interimText : ""}</p>
           {dictation.error ? (
             <div className="flex items-start gap-1 px-1">
               <p className="min-w-0 flex-1 text-xs text-destructive" role="alert" data-testid="task-chat-composer-dictation-error">

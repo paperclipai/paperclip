@@ -495,10 +495,15 @@ beforeEach(() => {
       const fallback = container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]');
       expect(fallback?.textContent).toBe("login");
       expect(fallback?.getAttribute("aria-hidden")).toBe("true");
+      // Session replay keeps `style` values, so every copy of unsent speech is blocked.
+      expect(input.classList.contains("ph-no-capture")).toBe(true);
+      expect(fallback?.classList.contains("ph-no-capture")).toBe(true);
+      expect(container.querySelector('p[aria-live="polite"].sr-only')?.classList.contains("ph-no-capture")).toBe(true);
       recognition.say("login bug", true);
       await flushAsync();
       expect(editable().textContent).toBe("Fix the login bug");
       expect(input.classList.contains("paperclip-dictation-preview")).toBe(false);
+      expect(input.classList.contains("ph-no-capture")).toBe(false);
       expect(container.querySelector('[data-testid="task-chat-composer-dictation-fallback"]')).toBeNull();
 
       await act(async () => sendButton().click());
