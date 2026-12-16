@@ -75,7 +75,7 @@ export const listRecordDatabasesAction = recordAction({
   title: "List record databases",
   order: 98,
   write: false,
-  description: "List company Record Databases and slash-path folders. Call first to reuse existing trackers.",
+  description: "List company Record Databases and slash-path folders.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -93,7 +93,7 @@ export const getRecordDatabaseAction = recordAction({
   title: "Read record database schema",
   order: 99,
   write: false,
-  description: "Read a Record Database's columns, options, relations, views, natural keys, and instructions.",
+  description: "Read a Record Database schema, columns, views, and instructions.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -112,7 +112,7 @@ export const createRecordDatabaseAction = recordAction({
   title: "Create record database",
   order: 100,
   write: true,
-  description: "Create a company Record Database at a slash-path with typed columns, natural keys, and sharing.",
+  description: "Create a Record Database at a slash-path with columns and natural keys.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -147,7 +147,7 @@ export const updateRecordDatabaseAction = recordAction({
   title: "Update record database",
   order: 101,
   write: true,
-  description: "Update a Record Database's metadata, columns, Table/Board views, permissions, or folder prefix.",
+  description: "Update a Record Database schema, views, permissions, or folder prefix.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -183,7 +183,7 @@ export const queryRecordsAction = recordAction({
   title: "Query or list records",
   order: 102,
   write: false,
-  description: "Filter and sort records in database, or omit database to list records linked to taskId (active task).",
+  description: "Filter and sort records in a database or linked to a task.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -212,7 +212,7 @@ export const getRecordAction = recordAction({
   title: "Read one record",
   order: 103,
   write: false,
-  description: "Read one record: properties, generation, Markdown page body, relations, files, and task links.",
+  description: "Read one record with properties, page body, relations, tasks, and requirements.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -231,7 +231,7 @@ export const upsertRecordAction = recordAction({
   title: "Upsert a record",
   order: 104,
   write: true,
-  description: "Idempotently create or update a record matched by id, recordKey, externalRef, or natural key.",
+  description: "Idempotently create or update a record by id, recordKey, externalRef, or natural key.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -262,7 +262,7 @@ export const updateRecordAction = recordAction({
   title: "Update a record",
   order: 105,
   write: true,
-  description: "Update a record's properties, Markdown page body, archive state, relations, or task links.",
+  description: "Update a record's properties, page body, relations, or task links.",
   schema: {
     type: "object",
     additionalProperties: false,
@@ -296,7 +296,7 @@ export const attachRecordFileAction = recordAction({
   title: "Attach file to record",
   order: 106,
   write: true,
-  description: "Upload a workspace file (path) or artifact (artifactId) to a record's files column or page.",
+  description: "Upload a workspace file or artifact to a record.",
   schema: {
     type: "object",
     additionalProperties: false,

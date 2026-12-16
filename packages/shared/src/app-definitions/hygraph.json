@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "slug": "hygraph",
+  "name": "Hygraph",
+  "description": "Introspect your Hygraph GraphQL schema, run read-only content queries, list and inspect assets, and execute GraphQL mutations.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/hygraph.png"
+  },
+  "urlPatterns": [
+    "https://app.hygraph.com/*",
+    "https://*.cdn.hygraph.com/*",
+    "https://*.hygraph.com/*"
+  ],
+  "docsUrl": "https://hygraph.com/docs/api-reference/content-api/queries",
+  "agentInstructions": {
+    "id": "hygraph-default-v1",
+    "version": 1,
+    "text": "Use Hygraph to inspect schemas, query content entries and assets, and run GraphQL mutations:\n- Start with `hygraph_introspect_schema` to discover the project's exact content model query/mutation field names before writing queries.\n- Use `hygraph_query` (strictly read-only), `hygraph_list_assets`, and `hygraph_get_asset` to inspect existing content before running `hygraph_mutate`.\n- If `hygraph_mutate` fails or returns `hygraph_outcome_unknown`, verify the entry state via `hygraph_query` before retrying to avoid duplicate entries."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://hygraph.com/docs/api-reference/content-api/queries",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "hygraph_introspect_schema",
+      "hygraph_query",
+      "hygraph_list_assets",
+      "hygraph_get_asset"
+    ],
+    "destructive": [
+      "hygraph_mutate"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Hygraph",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Hygraph project Content API endpoint using a Permanent Auth Token.",
+      "defaults": {
+        "serverUrl": "https://api-us-east-1.hygraph.com"
+      },
+      "guidanceMd": "Create a Permanent Auth Token in Hygraph Project Settings -> Permanent Auth Tokens and copy your Content API endpoint URL from Project Settings -> Endpoints.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Hygraph Permanent Auth Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "eyJ...",
+          "secret": true,
+          "helperMd": "Create a Permanent Auth Token in Hygraph Project Settings -> Permanent Auth Tokens and copy your Content API endpoint URL from Project Settings -> Endpoints."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "contentEndpoint",
+          "label": "Hygraph Content API endpoint",
+          "type": "text",
+          "required": true,
+          "placeholder": "https://us-west-2.cdn.hygraph.com/content/<projectId>/master",
+          "helperMd": "Copy the High Performance Content API or Content API URL from Hygraph Project Settings -> Endpoints. Every action stays pinned to this project environment.",
+          "validation": {
+            "pattern": "^https://[a-z0-9-]+\\.(?:cdn\\.)?hygraph\\.com/(?:content|v2)/[A-Za-z0-9_-]{4,64}/[A-Za-z0-9_.-]{1,64}/?$",
+            "maxLength": 256
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://app.hygraph.com/",
+        "docs": "https://hygraph.com/docs/api-reference/basics/authorization"
+      }
+    }
+  ]
+}

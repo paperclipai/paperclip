@@ -17,6 +17,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
+import { captureClientQueries, explainGenericPlan } from "../../__tests__/helpers/query-plan.js";
 import * as legacy from "../heartbeat.js";
 import { buildHostServices } from "../plugin-host-services.js";
 import * as extracted from "./run-state.js";
@@ -32,12 +33,18 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
   const scopes: unknown[][] = [];
   const columns: Record<string, unknown>[] = [];
   const offsets: number[] = [];
+  const joins: SQL[] = [];
   const execute = vi.fn(async () => [{ server_encoding: serverEncoding }]);
   const select = vi.fn((projection: Record<string, unknown> = {}) => {
     columns.push(projection);
     const query = {
       from: () => query,
-      innerJoin: () => query,
+      innerJoin: (tableOrSubquery: unknown) => {
+        if (tableOrSubquery && typeof tableOrSubquery === "object" && "queryChunks" in (tableOrSubquery as object)) {
+          joins.push(tableOrSubquery as SQL);
+        }
+        return query;
+      },
       leftJoin: () => query,
       where: (condition: SQL) => {
         scopes.push(new PgDialect().sqlToQuery(condition).params);
@@ -55,7 +62,7 @@ function readingDatabase(serverEncoding: string, ...results: unknown[][]) {
   });
   const withCte = () => ({ select });
   const declareCte = () => ({ as: (subquery: unknown) => subquery });
-  return { db: { execute, select, with: withCte, $with: declareCte } as unknown as Db, execute, select, columns, scopes, offsets };
+  return { db: { execute, select, with: withCte, $with: declareCte } as unknown as Db, execute, select, columns, scopes, offsets, joins };
 }
 
 describe("heartbeat run state module", () => {
@@ -86,17 +93,24 @@ describe("heartbeat run state module", () => {
     expect(second.scopes[0]).toEqual(["company-two", "agent-two", "claude_local", "task-two"]);
   });
 
-  it("passes offset through to the run list query only when one is set", async () => {
+  it("passes inline literal limit and offset through materialized paged_runs only when offset is set", async () => {
     const paged = readingDatabase("UTF8", [{ id: "run-3" }]);
     const pagedState = extracted.createHeartbeatRunState(paged.db);
     const page = await pagedState.listRuns("company-one", undefined, 2, { offset: 2 });
     expect(page.map((row) => row.id)).toEqual(["run-3"]);
-    expect(paged.offsets).toEqual([2]);
+    expect(paged.joins.length).toBeGreaterThan(0);
+    const pagedJoinSql = new PgDialect().sqlToQuery(paged.joins[0]!).sql.toLowerCase();
+    expect(pagedJoinSql).toContain("as materialized");
+    expect(pagedJoinSql).toContain("limit 2 offset 2");
 
     const unpaged = readingDatabase("UTF8", [{ id: "run-1" }]);
     const unpagedState = extracted.createHeartbeatRunState(unpaged.db);
     await unpagedState.listRuns("company-one");
-    expect(unpaged.offsets).toEqual([]);
+    expect(unpaged.joins.length).toBeGreaterThan(0);
+    const unpagedJoinSql = new PgDialect().sqlToQuery(unpaged.joins[0]!).sql.toLowerCase();
+    expect(unpagedJoinSql).toContain("as materialized");
+    expect(unpagedJoinSql).toContain("limit 200");
+    expect(unpagedJoinSql).not.toContain("offset");
   });
 
   it("keeps encoding caches local to each factory and preserves full-result reads", async () => {
@@ -810,5 +824,82 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.upsertTaskSession({ ...input, sessionDisplayId: "late-finalization" })).toBeNull();
     expect(await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, created.taskKey))).toEqual([]);
     host.dispose();
+  });
+
+  it("materializes paged_runs with inline literal LIMIT and extracts 200 TOASTed runs without jsonb_path_query_first or jsonb_to_record", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const toastPrompt = randomBytes(24 * 1024).toString("hex");
+    const toastStdout = randomBytes(24 * 1024).toString("hex");
+    const baseMs = Date.parse("2026-07-01T00:00:00.000Z");
+
+    const rowsToInsert = Array.from({ length: 230 }, (_, idx) => ({
+      companyId,
+      agentId: agent.id,
+      scopeKind: "issue" as const,
+      issueId: issue.id,
+      status: idx % 7 === 0 ? ("failed" as const) : ("succeeded" as const),
+      createdAt: new Date(baseMs + idx * 1000),
+      startedAt: new Date(baseMs + idx * 1000),
+      finishedAt: new Date(baseMs + idx * 1000 + 500),
+      usageJson: { inputTokens: 100 + idx, cachedInputTokens: 10, outputTokens: 25, totalTokens: 125 + idx },
+      contextSnapshot: {
+        issueId: issue.id,
+        wakeReason: "issue_assigned",
+        ...(idx === 229 ? { source: "routine.dispatch" } : {}),
+        prompt: idx < 30 || idx >= 210 ? toastPrompt : "short",
+      },
+      resultJson: {
+        summary: `${"s".repeat(520)}-${idx}`,
+        costUsd: 0.12,
+        stdout: idx < 30 || idx >= 210 ? toastStdout : "ok",
+      },
+    }));
+    for (let offset = 0; offset < rowsToInsert.length; offset += 50) {
+      await db.insert(heartbeatRuns).values(rowsToInsert.slice(offset, offset + 50));
+    }
+    await db.execute(sql`analyze heartbeat_runs;`);
+
+    const captured = await captureClientQueries(db, () => state.listRuns(companyId, agent.id, 200));
+    expect(captured.result).toHaveLength(200);
+    expect(captured.result[0]?.triggeredByRoutine).toBe(true);
+    expect((captured.result[0]?.resultJson as Record<string, unknown> | null)?.summary).toBe("s".repeat(500));
+    expect(Number(captured.result[0]?.costUsd)).toBeCloseTo(0.12);
+
+    const listQuery = captured.queries.find((q) => q.query.toLowerCase().includes("paged_runs"))!;
+    expect(listQuery).toBeDefined();
+    expect(listQuery.query.toLowerCase()).toContain("as materialized");
+    expect(listQuery.query.toLowerCase()).toContain("limit 200");
+    expect(listQuery.query.toLowerCase()).not.toMatch(/limit\s+\$\d+/);
+    expect(listQuery.query.toLowerCase()).not.toContain("jsonb_path_query_first");
+    expect(listQuery.query.toLowerCase()).not.toContain("jsonb_to_record");
+
+    const reserved = await (db.$client as unknown as { reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }> }).reserve();
+    let genericPlan: Awaited<ReturnType<typeof explainGenericPlan>>;
+    try {
+      const pinnedDb = { $client: Object.assign((strings: TemplateStringsArray, ...vals: unknown[]) => {
+        let text = strings[0] ?? "";
+        vals.forEach((_v, idx) => { text += `$${idx + 1}${strings[idx + 1] ?? ""}`; });
+        return reserved.unsafe(text, vals);
+      }, { unsafe: reserved.unsafe.bind(reserved) }) } as unknown as typeof db;
+      genericPlan = await explainGenericPlan(pinnedDb, listQuery);
+    } finally {
+      reserved.release();
+    }
+    expect(genericPlan.some((node) => node.type === "CTE Scan")).toBe(true);
+
+    const preloadedRegistries = extracted.readPreloadedHeartbeatRunRedactions(captured.result);
+    const noDb = {
+      select: vi.fn(() => {
+        throw new Error("unexpected database query");
+      }),
+    } as unknown as Db;
+    const redacted = await createRunSecretRedactionRegistry(noDb).redactForRuns(
+      companyId,
+      captured.result,
+      null,
+      { preloadedRegistries },
+    );
+    expect(redacted).toHaveLength(200);
+    expect(redacted[0]).toBe(captured.result[0]);
   });
 });

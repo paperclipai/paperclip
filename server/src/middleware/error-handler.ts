@@ -22,6 +22,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
 import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
@@ -225,7 +226,8 @@ export function errorHandler(
         req,
         !isExpectedMcpConnectionFailure(err)
           && !isOpenRouterCatalogUnavailable(err)
-          && !isExpectedOAuthProviderFailure(err),
+          && !isExpectedOAuthProviderFailure(err)
+          && !isTransientUpgradeReadinessCensusMiss(err),
       );
     }
     const secretSensitiveServerError =

@@ -219,6 +219,10 @@ export const TablesEveryCase: Story = {
       await expect(canvas.getAllByText(text).length).toBeGreaterThan(0);
     }
     await expect(canvas.getByRole("img", { name: "4 of 10 tasks done" })).toBeInTheDocument();
+    const runsSection = canvasElement.querySelector<HTMLElement>('[data-section="runs"]');
+    await expect(runsSection).not.toBeNull();
+    const recentRunLink = await within(runsSection!).findByRole("link", { name: /Weekly investor pipeline review/ });
+    await expect(recentRunLink).toHaveAttribute("href", "/PAP/issues/PAP-61");
     await userEvent.click(canvas.getByRole("button", { name: "Show 2 done" }));
     await expect(await canvas.findByText("Send the October update")).toBeInTheDocument();
     await expect(canvas.getByRole("button", { name: "Hide done" })).toBeInTheDocument();
