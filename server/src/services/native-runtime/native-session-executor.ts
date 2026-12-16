@@ -982,7 +982,7 @@ type WarmAttachReusableState = {
   release: () => void;
 };
 
-export function canFastPathWarmSessionAttach(input: {
+export function explainFastPathWarmSessionAttach(input: {
   useRunnerd: boolean;
   hasCustomBackend: boolean;
   hasExistingWarmSession: boolean;
@@ -1020,53 +1020,49 @@ export function canFastPathWarmSessionAttach(input: {
     isNativeReview: boolean;
     isReleased: () => boolean;
   };
-}): boolean {
-  if (
-    !input.useRunnerd ||
-    input.hasCustomBackend ||
-    !input.hasExistingWarmSession ||
-    input.reusingReleasedRunner ||
-    input.hasRelaunchReleased ||
-    input.hasRemoteWarmRecovery ||
-    input.hasRestartRecovery ||
-    input.refreshTools === true ||
-    input.toolRefreshOnResume === true ||
-    input.executionSchema === "paperclip.native-execution-input.v6" ||
-    input.executionSchema === "paperclip.native-execution-input.v8"
-  ) {
-    return false;
+}): string | null {
+  if (!input.useRunnerd) return "not_runnerd";
+  if (input.hasCustomBackend) return "custom_backend";
+  if (!input.hasExistingWarmSession) return "no_existing_warm_session";
+  if (input.reusingReleasedRunner) return "reusing_released_runner";
+  if (input.hasRelaunchReleased) return "relaunch_released";
+  if (input.hasRemoteWarmRecovery) return "remote_warm_recovery";
+  if (input.hasRestartRecovery) return "restart_recovery";
+  if (input.refreshTools === true) return "refresh_tools";
+  if (input.toolRefreshOnResume === true) return "tool_refresh_on_resume";
+  if (input.executionSchema === "paperclip.native-execution-input.v6" || input.executionSchema === "paperclip.native-execution-input.v8") {
+    return "unsupported_execution_schema";
   }
   const state = input.warmAttachState;
-  if (!state || state.isReleased() || state.isNativeReview) return false;
-  if (state.assignedMcpKey !== input.currentAssignedMcpKey) return false;
+  if (!state) return "no_warm_attach_state";
+  if (state.isReleased()) return "warm_state_released";
+  if (state.isNativeReview) return "native_review";
+  if (state.assignedMcpKey !== input.currentAssignedMcpKey) return "assigned_mcp_key_mismatch";
   if (state.providerKind !== input.currentProviderKind || state.providerAgent !== input.currentProviderAgent) {
-    return false;
+    return "provider_mismatch";
   }
   if (state.targetKind !== input.currentTargetKind || state.usesPluginTask !== input.currentUsesPluginTask) {
-    return false;
+    return "target_kind_mismatch";
   }
   if (input.currentUsesPluginTask) {
-    if (
-      !input.currentPluginTaskId ||
-      state.pluginTaskId !== input.currentPluginTaskId ||
-      state.pluginTaskDescription?.taskId !== input.currentPluginTaskId ||
-      !state.pluginTaskOwner ||
-      state.pluginTaskOwner !== input.currentRetainedPluginTaskOwner ||
-      !input.currentPluginCredentialKey ||
-      state.pluginTaskCredentialKey !== input.currentPluginCredentialKey
-    ) {
-      return false;
-    }
+    if (!input.currentPluginTaskId || state.pluginTaskId !== input.currentPluginTaskId) return "plugin_task_id_mismatch";
+    if (state.pluginTaskDescription?.taskId !== input.currentPluginTaskId) return "plugin_task_description_mismatch";
+    if (!state.pluginTaskOwner || state.pluginTaskOwner !== input.currentRetainedPluginTaskOwner) return "plugin_task_owner_mismatch";
+    if (!input.currentPluginCredentialKey || state.pluginTaskCredentialKey !== input.currentPluginCredentialKey) return "plugin_credential_key_mismatch";
   } else if (input.currentTargetKind === "remote") {
     // Non-plugin remote warm sessions register per-run backup owners,
     // attachment contexts, and provider-artifact admission callbacks in
     // createRunnerdBackendWithinSessionClaim; fail closed to full setup.
-    return false;
+    return "non_plugin_remote";
   }
   if (!input.currentUsesPluginTask && (input.managedAiCredentialHome !== undefined || input.hasManagedAiCredentialWriteback === true)) {
-    return false;
+    return "managed_ai_credential_home";
   }
-  return true;
+  return null;
+}
+
+export function canFastPathWarmSessionAttach(input: Parameters<typeof explainFastPathWarmSessionAttach>[0]): boolean {
+  return explainFastPathWarmSessionAttach(input) === null;
 }
 
 type WarmNativeSession = {
@@ -12213,12 +12209,14 @@ async function executePaperclipNativeSessionAttempt(
     ? await verifyStagedAttachmentRestart(input) : null;
   const rawTimeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let activeControllerTrace: NativeRunTrace | null = null;
+  let lastFastPathOutcome: { hit: boolean; missReason?: string } | null = null;
   const pendingControllerSpans: Array<{
     name: string;
     parentName: string;
     startedAtMs: number;
     endedAtMs: number;
     outcome?: "ok" | "failed";
+    attributes?: Record<string, string | number | boolean>;
   }> = [];
   const recordControllerSpan = (
     phase: Parameters<typeof rawTimeController>[0],
@@ -12226,6 +12224,7 @@ async function executePaperclipNativeSessionAttempt(
     startedAtMs: number,
     endedAtMs: number,
     outcome: "ok" | "failed",
+    attributes?: Record<string, string | number | boolean>,
   ) => {
     // Keep pre-trace and post-trace controller timings visible in run.performance.span
     // without blocking execution (deferRunLog writes run-log rows asynchronously).
@@ -12236,6 +12235,7 @@ async function executePaperclipNativeSessionAttempt(
       startedAtMs,
       endedAtMs,
       ...(outcome === "failed" ? { outcome: "failed" as const } : {}),
+      ...(attributes ? { attributes } : {}),
     };
     if (activeControllerTrace) {
       void activeControllerTrace.record(span, { deferRunLog: true }).catch(() => undefined);
@@ -12250,16 +12250,31 @@ async function executePaperclipNativeSessionAttempt(
       const startedAtMs = Date.now();
       const scope = activeControllerTrace?.start(spanName, { parentName, startedAtMs }) ?? null;
       let outcome: "ok" | "failed" = "failed";
+      let attributes: Record<string, string | number | boolean> | undefined;
       try {
         const result = await rawTimeController(phase, work);
         outcome = "ok";
+        if (phase === "assigned_mcp" && result && typeof result === "object" && "cacheMeta" in result) {
+          const meta = (result as { cacheMeta?: { cacheHit: boolean; missReason?: string } }).cacheMeta;
+          if (meta) {
+            attributes = {
+              cacheHit: meta.cacheHit,
+              ...(meta.missReason ? { missReason: meta.missReason } : {}),
+            };
+          }
+        } else if (phase === "backend_setup" && lastFastPathOutcome) {
+          attributes = {
+            fastPathHit: lastFastPathOutcome.hit,
+            ...(lastFastPathOutcome.missReason ? { fastPathMissReason: lastFastPathOutcome.missReason } : {}),
+          };
+        }
         return result;
       } finally {
         const endedAtMs = Date.now();
         if (scope && activeControllerTrace) {
-          void activeControllerTrace.end(scope, { endedAtMs, outcome, deferRunLog: true }).catch(() => undefined);
+          void activeControllerTrace.end(scope, { endedAtMs, outcome, ...(attributes ? { attributes } : {}), deferRunLog: true }).catch(() => undefined);
         } else {
-          recordControllerSpan(phase, parentName, startedAtMs, endedAtMs, outcome);
+          recordControllerSpan(phase, parentName, startedAtMs, endedAtMs, outcome, attributes);
         }
       }
     };
@@ -13991,34 +14006,33 @@ async function executePaperclipNativeSessionAttempt(
           input.execution.provider.kind === "opencode" &&
           durableNativeHarnessStorage(),
       );
-      if (
-        !canFastPathWarmSessionAttach({
-          useRunnerd: input.useRunnerd === true,
-          hasCustomBackend: input.backend !== undefined,
-          hasExistingWarmSession: existingWarmSession !== undefined,
-          reusingReleasedRunner,
-          hasRelaunchReleased: relaunchReleased !== undefined,
-          hasRemoteWarmRecovery: remoteWarmRecovery !== undefined,
-          hasRestartRecovery: input.restartRecovery !== undefined,
-          refreshTools: input.refreshTools,
-          toolRefreshOnResume: input.toolRefreshOnResume,
-          executionSchema: input.execution.schema,
-          currentAssignedMcpKey,
-          currentProviderKind: input.execution.provider.kind,
-          currentProviderAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
-          currentTargetKind: target.kind,
-          currentUsesPluginTask: usesPluginTask,
-          currentPluginTaskId,
-          currentRetainedPluginTaskOwner: existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession) : undefined,
-          currentPluginCredentialKey,
-          currentRemoteCwd: remoteTarget?.remoteCwd,
-          requiresRemoteOpencodeArtifactStorage,
-          managedAiCredentialHome: input.managedAiCredentialHome,
-          hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
-          warmAttachState: warmState,
-        }) ||
-        !warmState
-      ) {
+      const fastPathMissReason = explainFastPathWarmSessionAttach({
+        useRunnerd: input.useRunnerd === true,
+        hasCustomBackend: input.backend !== undefined,
+        hasExistingWarmSession: existingWarmSession !== undefined,
+        reusingReleasedRunner,
+        hasRelaunchReleased: relaunchReleased !== undefined,
+        hasRemoteWarmRecovery: remoteWarmRecovery !== undefined,
+        hasRestartRecovery: input.restartRecovery !== undefined,
+        refreshTools: input.refreshTools,
+        toolRefreshOnResume: input.toolRefreshOnResume,
+        executionSchema: input.execution.schema,
+        currentAssignedMcpKey,
+        currentProviderKind: input.execution.provider.kind,
+        currentProviderAgent: input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined,
+        currentTargetKind: target.kind,
+        currentUsesPluginTask: usesPluginTask,
+        currentPluginTaskId,
+        currentRetainedPluginTaskOwner: existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession) : undefined,
+        currentPluginCredentialKey,
+        currentRemoteCwd: remoteTarget?.remoteCwd,
+        requiresRemoteOpencodeArtifactStorage,
+        managedAiCredentialHome: input.managedAiCredentialHome,
+        hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
+        warmAttachState: warmState,
+      });
+      if (fastPathMissReason !== null || !warmState) {
+        lastFastPathOutcome = { hit: false, missReason: fastPathMissReason ?? "no_warm_attach_state" };
         return null;
       }
       const assignedMcpUrl = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL;
@@ -14034,20 +14048,24 @@ async function executePaperclipNativeSessionAttempt(
         !museRuntime &&
         currentAssignedMcpTokenDigest !== warmState.assignedMcpTokenDigest;
       let assignedGatewayPublicId: string | undefined;
+      const missFastPath = (reason: string): null => {
+        lastFastPathOutcome = { hit: false, missReason: reason };
+        return null;
+      };
       if (needsAssignedMcpRebind) {
         if (!assignedMcpName?.trim() || !assignedMcpUrl?.trim() || !assignedMcpToken?.trim()) {
-          return null;
+          return missFastPath("assigned_mcp_env_incomplete");
         }
         try {
           assignedGatewayPublicId = new URL(assignedMcpUrl).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1];
         } catch {
-          return null;
+          return missFastPath("assigned_mcp_url_invalid");
         }
-        if (!assignedGatewayPublicId) return null;
+        if (!assignedGatewayPublicId) return missFastPath("assigned_mcp_gateway_id_missing");
       }
       const pinnedMcpDigest = "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined;
       if (needsAssignedMcpRebind && !pinnedMcpDigest?.trim()) {
-        return null;
+        return missFastPath("assigned_mcp_digest_missing");
       }
       const [[reviewRun], reboundAssignedMcp] = await Promise.all([
         input.db
@@ -14071,10 +14089,10 @@ async function executePaperclipNativeSessionAttempt(
           : Promise.resolve(warmState.assignedMcpHandle.borrow() ?? null),
       ]);
       if (readNativeReviewAssignmentContext(reviewRun?.contextSnapshot)) {
-        return null;
+        return missFastPath("native_review_run");
       }
       if (needsAssignedMcpRebind && !reboundAssignedMcp) {
-        return null;
+        return missFastPath("assigned_mcp_rebind_declined");
       }
       executionContext?.assertOpen();
       const sessionScopeId = nativeSessionScopeKey(input.execution);
@@ -14091,7 +14109,7 @@ async function executePaperclipNativeSessionAttempt(
         : rawPluginTask;
       if (usesPluginTask) {
         if (!pluginTask || remoteTarget?.transport !== "sandbox" || !warmState.pluginTaskOwner || !warmState.pluginTaskOwnerInputBase || !warmState.pluginTaskDescription) {
-          return null;
+          return missFastPath("plugin_task_state_incomplete");
         }
         if (input.runnerIngressAuthorized !== true) throw new Error("runner_ingress_unavailable");
         const description = warmState.pluginTaskDescription;
@@ -14226,6 +14244,7 @@ async function executePaperclipNativeSessionAttempt(
         priorAuthorityEpoch.revoke();
       }
       sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
+      lastFastPathOutcome = { hit: true };
       return {
         descriptor: () => warmState.descriptor(),
         openSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_open_session")),
@@ -18616,6 +18635,7 @@ export function remoteCheckpointIncompleteFailure(
 export async function createRunnerdBackend(input: {
   executionContext?: NativeExecutionContext;
   responsibilitiesEnabled?: boolean;
+  refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
@@ -18977,6 +18997,10 @@ async function createRunnerdBackendWithinSessionClaim(
           gatewayPublicId: assignedGatewayPublicId!,
           bearerToken: assignedMcpToken,
           companyId: input.execution.binding.companyId,
+          agentId: input.execution.binding.agentId,
+          issueId: input.execution.binding.issueId,
+          expectedAssignmentDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
+          refreshTools: input.refreshTools === true || input.toolRefreshOnResume === true,
           workMode: input.execution.task.workMode,
           ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         }),
