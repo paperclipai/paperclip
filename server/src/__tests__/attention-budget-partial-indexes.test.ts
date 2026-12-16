@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -78,6 +79,11 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
   });
 
   it("creates all five partial indexes valid and ready and re-executes top-level DDL idempotently", async () => {
+    const migrationSql = await readFile(
+      new URL("../../../packages/db/src/migrations/0548_abnormal_namor.sql", import.meta.url),
+      "utf8",
+    );
+    const migrationHash = createHash("sha256").update(migrationSql).digest("hex");
     const journalTables = await db.$client<{ schema_name: string }[]>`
       SELECT n.nspname AS schema_name
       FROM pg_class c
@@ -88,12 +94,21 @@ describe.skipIf(!support.supported)("attention and budget concurrent partial ind
     const schemaName = journalTables[0]!.schema_name === "public" ? "public" : "drizzle";
     const deleted = await db.$client.unsafe<{ id: number }[]>(
       `DELETE FROM "${schemaName}"."__drizzle_migrations"
-       WHERE id = (SELECT id FROM "${schemaName}"."__drizzle_migrations" ORDER BY id DESC LIMIT 1)
+       WHERE hash = $1
        RETURNING id`,
+      [migrationHash],
     );
     expect(deleted).toHaveLength(1);
 
     await applyPendingMigrations(database.connectionString);
+
+    const [history] = await db.$client.unsafe<{ count: number }[]>(
+      `SELECT count(*)::int AS count
+       FROM "${schemaName}"."__drizzle_migrations"
+       WHERE hash = $1`,
+      [migrationHash],
+    );
+    expect(history?.count).toBe(1);
 
     const rows = await db.$client<{ relname: string; indisvalid: boolean; indisready: boolean }[]>`
       SELECT c.relname, i.indisvalid, i.indisready
