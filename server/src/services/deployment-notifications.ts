@@ -1,12 +1,26 @@
 import { createDb, type Db } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, publishDatabaseWorkHint,
-  receiveDatabaseWorkNotification, reconcileDatabaseWorkNotifications, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+  receiveDatabaseWorkNotification, reconcileDatabaseWorkNotifications, setDatabaseWorkReconnectHint,
+  subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { activeNativeExecutionRunIds, subscribeActiveNativeExecutions } from "./native-runtime/native-active-runs.js";
 import { isIdleTaskDrainActive, subscribeTaskDrainChanges } from "./task-admission.js";
 import { subscribeAllCompanyLiveEvents } from "./live-events.js";
 import { isRunStartHandoverActive, subscribeRunStartHandoverChanges } from "./run-start-handover.js";
+
+const LIVE_RECONNECT_HINT = "reconnect";
+
+// High-frequency per-run streaming events never invalidate REST queries in the
+// browser (and live.resync cannot forward transcript chunks). Skipping them
+// avoids 1 Hz pg_notify churn while failing closed for every state-changing or
+// unknown event type.
+const STREAMING_ONLY_LIVE_EVENTS = new Set<string>([
+  "heartbeat.run.event",
+  "heartbeat.run.log",
+  "heartbeat.run.tool_progress",
+  "heartbeat.run.activity",
+]);
 
 /** Temporary overlap, not steady-state horizontal scaling. Listen while startup
  * and its 120-second handoff window are active, or while this process owns a
@@ -19,9 +33,10 @@ export function deploymentNotifications(db: Db, coordinator: ReturnType<typeof c
   enableDatabaseWorkNotifications(db);
   let stopped = false, handoffEndsAt: number | null = null;
   let client: ReturnType<typeof createDb>["$client"] | null = null;
+  const handoverActive = () =>
+    handoffEndsAt === null || handoffEndsAt > Date.now() || isRunStartHandoverActive();
   const wanted = () => !stopped && !isIdleTaskDrainActive()
-    && (handoffEndsAt === null || handoffEndsAt > Date.now() || activeNativeExecutionRunIds.size > 0
-      || isRunStartHandoverActive());
+    && (handoverActive() || activeNativeExecutionRunIds.size > 0);
   async function close() {
     const previous = client; client = null;
     await previous?.end({ timeout: 1 });
@@ -75,7 +90,7 @@ export function deploymentNotifications(db: Db, coordinator: ReturnType<typeof c
     nextRunAt: () => flushAt,
   });
   const stopEvents = subscribeAllCompanyLiveEvents(event => {
-    if (stopped || !/^[a-f0-9-]{36}$/i.test(event.companyId)) return;
+    if (stopped || STREAMING_ONLY_LIVE_EVENTS.has(event.type) || !/^[a-f0-9-]{36}$/i.test(event.companyId)) return;
     companies.add(event.companyId);
     flushAt ??= Date.now() + 1000;
     publisher.wake();
@@ -92,7 +107,13 @@ export function deploymentNotifications(db: Db, coordinator: ReturnType<typeof c
       listener.wake();
     },
     subscribeCompany(companyId: string, resync: () => void) {
-      return subscribeDatabaseWork(db, `live:${companyId}`, event => { if (event === "settled") resync(); });
+      const topic = `live:${companyId}`;
+      setDatabaseWorkReconnectHint(db, topic, LIVE_RECONNECT_HINT);
+      return subscribeDatabaseWork(db, topic, (event, hints) => {
+        if (event !== "settled") return;
+        if (hints?.size === 1 && hints.has(LIVE_RECONNECT_HINT) && !handoverActive()) return;
+        resync();
+      });
     },
     async stop() {
       stopped = true;

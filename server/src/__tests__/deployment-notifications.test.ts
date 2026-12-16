@@ -3,11 +3,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createDb } from "@paperclipai/db";
-import { enableDatabaseWorkNotifications, publishDatabaseWorkHint, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, publishDatabaseWorkHint, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { deploymentNotifications } from "../services/deployment-notifications.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
+import { registerRunStartHandover, type RunStartHandover } from "../services/run-start-handover.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let a: ReturnType<typeof createDb>, b: ReturnType<typeof createDb>;
@@ -99,4 +101,88 @@ it("disconnects at the handoff deadline, reopens for active execution and become
     await eventually(async () => await listenerCount() === 0);
     expect(fixture.errors).toEqual([]);
   } finally { setNativeExecutionActive(runId, false); stopCompany(); await fixture.stop(); }
+});
+
+it("suppresses company resync on LISTEN open and reconnect outside handover, while preserving genuine hints and active-handover reconnects", async () => {
+  const fixture = await open(25), runId = randomUUID(), companyId = randomUUID();
+  let resyncs = 0, queueReconstructed = 0;
+  let handoverActive = false;
+  const handoverListeners = new Set<() => void>();
+  registerRunStartHandover({
+    isActive: () => handoverActive,
+    subscribe: (listener: () => void) => {
+      handoverListeners.add(listener);
+      return () => { handoverListeners.delete(listener); };
+    },
+  } as unknown as RunStartHandover);
+  const stopCompany = fixture.bridge.subscribeCompany(companyId, () => { resyncs++; });
+  const stopQueue = subscribeDatabaseWork(a, "test-steady-reconstruction", () => { queueReconstructed++; });
+  try {
+    fixture.bridge.markReady();
+    await eventually(async () => await listenerCount() === 0);
+    resyncs = 0;
+    queueReconstructed = 0;
+
+    // Opening LISTEN for an active run on a lone controller must not force a client resync.
+    setNativeExecutionActive(runId, true);
+    await eventually(async () => await listenerCount() === 1 && queueReconstructed > 0);
+    expect(resyncs).toBe(0);
+
+    // Reconnecting an idle-recycled LISTEN connection outside handover must not force a client resync.
+    const beforeRecycle = queueReconstructed;
+    await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
+      and application_name = 'paperclip-deployment-notifications'`);
+    await eventually(async () => queueReconstructed > beforeRecycle);
+    expect(resyncs).toBe(0);
+
+    // A genuine cross-controller hint still triggers a resync outside handover.
+    await publishDatabaseWorkHint(b, `live:${companyId}`);
+    await eventually(async () => resyncs === 1);
+
+    // Reconnecting while a run-start handover is active still triggers a resync.
+    handoverActive = true;
+    for (const listener of handoverListeners) listener();
+    const beforeHandoverReconnect = queueReconstructed;
+    await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
+      and application_name = 'paperclip-deployment-notifications'`);
+    await eventually(async () => queueReconstructed > beforeHandoverReconnect);
+    expect(resyncs).toBeGreaterThan(1);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    setNativeExecutionActive(runId, false);
+    registerRunStartHandover(null);
+    stopCompany();
+    stopQueue();
+    await fixture.stop();
+  }
+});
+
+it("skips live invalidation NOTIFY for per-run streaming events while preserving state-changing events", async () => {
+  const fixture = await open();
+  const streamingCompanyId = randomUUID();
+  const statusCompanyId = randomUUID();
+  const activityCompanyId = randomUUID();
+  const receivedTopics: string[] = [];
+  const listenMeta = await b.$client.listen(DATABASE_WORK_CHANNEL, payload => {
+    try {
+      const parsed = JSON.parse(payload) as { topic?: unknown };
+      if (typeof parsed.topic === "string") receivedTopics.push(parsed.topic);
+    } catch { /* ignore malformed */ }
+  });
+  try {
+    publishLiveEvent({ companyId: streamingCompanyId, type: "heartbeat.run.log", payload: { runId: "run-1", chunk: "line" } });
+    publishLiveEvent({ companyId: streamingCompanyId, type: "heartbeat.run.event", payload: { runId: "run-1", message: "step" } });
+    publishLiveEvent({ companyId: streamingCompanyId, type: "heartbeat.run.tool_progress", payload: { runId: "run-1", tool: "shell" } });
+    publishLiveEvent({ companyId: streamingCompanyId, type: "heartbeat.run.activity", payload: { runId: "run-1" } });
+    publishLiveEvent({ companyId: statusCompanyId, type: "heartbeat.run.status", payload: { runId: "run-1", status: "running" } });
+    publishLiveEvent({ companyId: activityCompanyId, type: "activity.logged", payload: { action: "issue.updated" } });
+
+    await eventually(async () =>
+      receivedTopics.includes(`live:${statusCompanyId}`) && receivedTopics.includes(`live:${activityCompanyId}`));
+    expect(receivedTopics).not.toContain(`live:${streamingCompanyId}`);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    await listenMeta.unlisten();
+    await fixture.stop();
+  }
 });
