@@ -1,5 +1,5 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, isAgentFilesMigrationRequired, AgentFileLimitError, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
+import { invalidateAgentFileProjection, persistDurableAgentFiles, readDurableAgentFileBytes, resolveDurableAgentFileEntry, restoreDurableAgentFiles, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead, type DurableAgentFileHead } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
@@ -1161,15 +1161,12 @@ export function agentInstructionsService(db?: Db) {
       });
     }
     if (!state.rootPath) throw notFound("Agent instructions bundle is not configured");
-    const normalizedPath = instructionPath(relativePath);
-    const entry = head.entries.find((item) => item.path === normalizedPath);
-    if (!entry) throw notFound("Instructions file not found");
-    if (entry.kind === "dir") {
-      throw unprocessable("Instructions require regular files and directories without symlinks", { code: "INSTRUCTION_PATH_INVALID" });
-    }
-    if (entry.size > MAX_AGENT_FILE_BYTES) {
-      throw new AgentFileLimitError(`Agent file "${normalizedPath}" exceeds the 256 MiB per-file limit`);
-    }
+    const resolved = resolveDurableAgentFileEntry(head, relativePath, {
+      maxBytes: MAX_AGENT_FILE_BYTES,
+      oversizedError: (normalizedPath) => new AgentFileLimitError(`Agent file "${normalizedPath}" exceeds the 256 MiB per-file limit`),
+    });
+    if (!resolved) throw notFound("Instructions file not found");
+    const { normalizedPath, entry } = resolved;
     const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, connection);
     return async (): Promise<AgentInstructionsFileDetail> => {
       if (entry.size > MAX_INSTRUCTION_BYTES) {

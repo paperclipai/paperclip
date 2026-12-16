@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { readDurableAgentFileBytes, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
+import { readDurableAgentFileBytes, resolveDurableAgentFileEntry, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -275,21 +275,15 @@ export function agentInstructionRevisionService(db: Db) {
       }), { singleflight: true }),
       async (tx, agent, _root, durableHead) => {
         await authorizeRead(tx, actor, target);
-        const entryFile = instructionPath(deriveBundleState(agent).entryFile);
-        const entry = durableHead.entries.find((item) => item.path === entryFile);
-        if (!entry) return async () => null;
-        if (entry.kind === "dir") {
-          throw unprocessable(
-            "Instructions require regular files and directories without symlinks",
-            { code: "INSTRUCTION_PATH_INVALID" },
-          );
-        }
-        if (entry.size > MAX_INSTRUCTION_BYTES) {
-          throw unprocessable(
+        const resolved = resolveDurableAgentFileEntry(durableHead, deriveBundleState(agent).entryFile, {
+          maxBytes: MAX_INSTRUCTION_BYTES,
+          oversizedError: () => unprocessable(
             "Instructions must be a regular UTF-8 file of at most 1 MiB",
             { code: "INSTRUCTION_CONTENT_INVALID" },
-          );
-        }
+          ),
+        });
+        if (!resolved) return async () => null;
+        const { normalizedPath: entryFile, entry } = resolved;
         const saved = await findSaveRecord(tx, target, entryFile, entry.sha256);
         return async () => {
           const raw = await readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES });

@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { Transform } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
-import { HttpError, notFound } from "../errors.js";
+import { HttpError, notFound, unprocessable } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
@@ -78,6 +78,23 @@ async function isLocalProjectionCurrent(head: Pick<Head, "generation"> | undefin
 export async function agentFileProjectionCurrent(db: Pick<Db, "select">, owner: { companyId: string; id: string }, root: string): Promise<boolean> {
   const [head] = await db.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(owner));
   return isLocalProjectionCurrent(head, root);
+}
+
+export function resolveDurableAgentFileEntry(
+  head: Pick<Head, "entries">,
+  relativePath: string,
+  options?: { maxBytes?: number; oversizedError?: (normalizedPath: string) => Error },
+): { normalizedPath: string; entry: Extract<DurableAgentFileEntry, { kind: "file" }> } | null {
+  const normalizedPath = instructionPath(relativePath);
+  const entry = head.entries.find((item) => item.path === normalizedPath);
+  if (!entry) return null;
+  if (entry.kind === "dir") {
+    throw unprocessable("Instructions require regular files and directories without symlinks", { code: "INSTRUCTION_PATH_INVALID" });
+  }
+  if (options?.maxBytes !== undefined && entry.size > options.maxBytes) {
+    throw options.oversizedError ? options.oversizedError(normalizedPath) : new Error("Agent file exceeds maximum readable size");
+  }
+  return { normalizedPath, entry };
 }
 
 /**
@@ -162,13 +179,16 @@ export async function withSharedAgentFileProjectionRead<T>(
     if (!current) throw notFound("Agent not found");
     const root = resolveRoot(current);
     if (!root) return { kind: "fallback" };
-    const [head] = await tx.select().from(agentFileRoots).where(where(current));
-    if (await isLocalProjectionCurrent(head, root)) {
+    const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
+    if (await isLocalProjectionCurrent(headMeta, root)) {
       return { kind: "value", value: await read(tx, current, root) };
     }
-    if (head && durableRead) {
-      const finalize = await durableRead(tx, current, root, head);
-      if (finalize !== null) return { kind: "deferred", finalize };
+    if (headMeta && durableRead) {
+      const [head] = await tx.select().from(agentFileRoots).where(where(current));
+      if (head) {
+        const finalize = await durableRead(tx, current, root, head);
+        if (finalize !== null) return { kind: "deferred", finalize };
+      }
     }
     return { kind: "fallback" };
   });
