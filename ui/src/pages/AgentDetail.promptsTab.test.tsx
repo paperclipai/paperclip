@@ -678,7 +678,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     // load error instead of an empty editable document.
     await waitForCondition(() => {
       expect(instructionsFileMock).toHaveBeenCalled();
-      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Bundle request failed");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Couldn't load instruction files");
     });
     expect(container.querySelector("textarea")).toBeNull();
     expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeNull();

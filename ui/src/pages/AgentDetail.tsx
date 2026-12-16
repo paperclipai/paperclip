@@ -2491,10 +2491,11 @@ export function PromptsTab({
   // Without the bundle the selected file cannot be matched to its saved
   // version, so an editor here would start blank and could save over it.
   if (!bundle && bundleError) {
+    const loadError = describeError(bundleError, { action: "load instruction files" });
     return (
       <div className="space-y-3">
         <p role="alert" className="text-sm text-destructive">
-          Could not load this agent's instruction files: {bundleError.message} Editing is unavailable until they load.
+          {loadError.title}. {loadError.body} Editing is unavailable until they load.
         </p>
         <Button type="button" variant="outline" size="sm" disabled={bundleFetching} onClick={() => void refetchBundle()}>
           Retry
