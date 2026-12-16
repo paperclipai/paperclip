@@ -170,20 +170,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
-    const executionContinuationPromise =
-      issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-        ? buildExecutionContinuation({
-            db,
-            companyId: agent.companyId,
-            issueId: issueRef.id,
-            agentId: agent.id,
-            runId: run.id,
-            context: continuationContext,
-            previousContextRunId: taskSession?.lastRunId,
-            summary: safeContinuationSummaryValue?.body ?? null,
-            exposeLowTrustRaw,
-          })
-        : Promise.resolve(null);
     let loopGuardNotice: string | null = null;
     if (issueRef) {
       try {
@@ -201,6 +187,20 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         );
       }
     }
+    const executionContinuationPromise =
+      issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
+        ? buildExecutionContinuation({
+            db,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            agentId: agent.id,
+            runId: run.id,
+            context: continuationContext,
+            previousContextRunId: taskSession?.lastRunId,
+            summary: safeContinuationSummaryValue?.body ?? null,
+            exposeLowTrustRaw,
+          })
+        : Promise.resolve(null);
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,
       buildPaperclipWakePayload({
