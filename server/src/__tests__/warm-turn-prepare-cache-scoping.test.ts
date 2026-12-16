@@ -475,6 +475,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       uid: `oauth-conn-${randomUUID().slice(0, 8)}`,
       transport: "mcp_remote",
       status: "active",
+      healthStatus: "healthy",
       enabled: true,
     }).returning();
     const [orgGrant] = await db.insert(connectionGrants).values({
@@ -485,11 +486,16 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       providerTenant: {
         oauth: {
           strategy: "oauth2",
-          scopes: ["read"],
+          scopes: ["read", "write"],
+          requestedScopes: ["write", "read"],
+          scope: "read write",
+          scopeSource: "token_response",
+          unrequestedScopes: [],
+          expiresAt: "2026-12-16T12:00:00Z",
           accessTokenExpiresAt: "2026-12-16T12:00:00Z",
           refreshedAt: "2026-12-16T11:00:00Z",
           refreshLease: { id: "lease-1", expiresAt: "2026-12-16T11:01:00Z" },
-        },
+        } as never,
         github: {
           userId: "123",
           login: "octocat",
@@ -501,7 +507,10 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
           accessRevision: "rev-1",
           lastAccessRefreshAt: "2026-12-16T11:00:00Z",
           lastWebhookAt: "2026-12-16T11:00:00Z",
-        },
+          bindingSync: { state: "ok", syncedAt: "2026-12-16T11:00:00Z" },
+          continuityRetry: { attempt: 0 },
+          webhookHealth: { status: "ok", lastDeliveryAt: "2026-12-16T11:00:00Z" },
+        } as never,
       },
     }).returning();
     await db.insert(connectionGrants).values({
@@ -566,11 +575,16 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
         providerTenant: {
           oauth: {
             strategy: "oauth2",
-            scopes: ["read"],
+            scopes: ["write", "read", "read"],
+            requestedScopes: ["read", "write"],
+            scope: "write read",
+            scopeSource: "refresh_response",
+            unrequestedScopes: ["offline_access"],
+            expiresAt: "2026-12-16T13:00:00Z",
             accessTokenExpiresAt: "2026-12-16T13:00:00Z",
             refreshedAt: "2026-12-16T12:00:00Z",
             refreshLease: { id: "lease-2", expiresAt: "2026-12-16T12:01:00Z" },
-          },
+          } as never,
           github: {
             userId: "123",
             login: "octocat",
@@ -582,7 +596,10 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             accessRevision: "rev-1",
             lastAccessRefreshAt: "2026-12-16T12:00:00Z",
             lastWebhookAt: "2026-12-16T12:00:00Z",
-          },
+            bindingSync: { state: "ok", syncedAt: "2026-12-16T12:00:00Z" },
+            continuityRetry: { attempt: 1, nextRetryAt: "2026-12-16T12:05:00Z" },
+            webhookHealth: { status: "degraded", lastDeliveryAt: "2026-12-16T12:00:00Z" },
+          } as never,
         },
       })
       .where(eq(connectionGrants.id, orgGrant!.id));
@@ -637,10 +654,22 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     expect(diffFingerprints(afterManualRotate, afterOwnSecretBinding)).toEqual(["secretsRev"]);
 
     await db.update(toolConnections)
-      .set({ agentInstructions: { text: "Updated standing guidance" } as never, updatedAt: new Date(Date.now() + 10_000) })
+      .set({ healthStatus: "error", updatedAt: new Date(Date.now() + 10_000) })
+      .where(eq(toolConnections.id, conn!.id));
+    const afterConnUnhealthy = await readFp();
+    expect(diffFingerprints(afterOwnSecretBinding, afterConnUnhealthy)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(toolConnections)
+      .set({ healthStatus: "healthy", updatedAt: new Date(Date.now() + 11_000) })
+      .where(eq(toolConnections.id, conn!.id));
+    const afterConnRecovered = await readFp();
+    expect(diffFingerprints(afterConnUnhealthy, afterConnRecovered)).toEqual(["toolConnectionsRev"]);
+
+    await db.update(toolConnections)
+      .set({ agentInstructions: { text: "Updated standing guidance" } as never, updatedAt: new Date(Date.now() + 12_000) })
       .where(eq(toolConnections.id, conn!.id));
     const afterConnConfigChange = await readFp();
-    expect(diffFingerprints(afterOwnSecretBinding, afterConnConfigChange)).toEqual(["toolConnectionsRev"]);
+    expect(diffFingerprints(afterConnRecovered, afterConnConfigChange)).toEqual(["toolConnectionsRev"]);
 
     await db.update(connectionGrants)
       .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 10_000) })

@@ -5,11 +5,34 @@ function record(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null;
 }
 
+export const VOLATILE_OAUTH_TENANT_KEYS = [
+  "expiresAt",
+  "accessTokenExpiresAt",
+  "refreshTokenExpiresAt",
+  "refreshedAt",
+  "refreshLease",
+  "scope",
+  "scopeSource",
+  "unrequestedScopes",
+] as const;
+
+export const VOLATILE_GITHUB_TENANT_KEYS = [
+  "lastAccessRefreshAt",
+  "bindingSync",
+  "continuityRetry",
+  "lastWebhookAt",
+  "webhookHealth",
+] as const;
+
+function omitKeys(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const result = { ...source };
+  for (const key of keys) delete result[key];
+  return result;
+}
+
 /** Refresh bookkeeping does not change the OAuth authorization being reviewed. */
 export function oauthApprovalIdentity(value: unknown): Record<string, unknown> {
-  const { expiresAt, accessTokenExpiresAt, refreshTokenExpiresAt, refreshedAt, refreshLease,
-    scope, scopeSource, unrequestedScopes,
-    ...identity } = record(value) ?? {};
+  const identity = omitKeys(record(value) ?? {}, VOLATILE_OAUTH_TENANT_KEYS);
   for (const key of ["scopes", "requestedScopes"]) {
     if (Array.isArray(identity[key])) identity[key] = [...new Set(identity[key])].sort();
   }
@@ -38,8 +61,7 @@ export function approvalGrantTenantIdentity(value: unknown, connectionOAuth: unk
   const tenant: Record<string, unknown> = { ...record(value), oauth: oauthGrantApprovalIdentity(record(value)?.oauth, connectionOAuth) };
   const github = record(tenant.github);
   if (github) {
-    const { lastAccessRefreshAt, bindingSync, continuityRetry, lastWebhookAt, webhookHealth, ...identity } = github;
-    tenant.github = identity;
+    tenant.github = omitKeys(github, VOLATILE_GITHUB_TENANT_KEYS);
   }
   return tenant;
 }
