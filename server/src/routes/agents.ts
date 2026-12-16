@@ -4,6 +4,8 @@ import { resolveLoginEnvironmentTarget } from "../services/login-environment.js"
 import { assertSupportSessionMayMintCredentials, assertSupportSessionMayReadRun, runsHiddenFromSupportSession, supportSessionGoogleDataRestricted, operationsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutGoogleOperationsForSupportSession, withoutSavedRunTextForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
+import { providerNeedsAssetInspection, validateAgentSkillLimits } from "../services/agent-skill-limits.js";
+import { composeConnectionInstructions } from "../services/connection-instructions.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
@@ -50,7 +52,7 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { toolConnections } from "@paperclipai/db";
+import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
@@ -300,6 +302,7 @@ import {
   resolveDefaultAgentInstructionsBundleRole,
 } from "../services/default-agent-instructions.js";
 import { buildOnboardingFirstAgentInstructionsBundle } from "../services/onboarding-first-task-assets.js";
+import { emitSkillAgentSynced } from "../services/skill-telemetry.js";
 import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -4140,6 +4143,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (!agent) return;
       await assertCanUpdateAgent(req, agent);
 
+      const previousDesiredSkills = new Set(
+        readPaperclipSkillSyncPreference(agent.adapterConfig as Record<string, unknown>).desiredSkills,
+      );
       const requestedSkills = normalizeDesiredSkillSelections(req.body.desiredSkills);
       const {
         adapterConfig: nextAdapterConfig,
@@ -4160,7 +4166,85 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (!desiredSkills || !desiredSkillEntries || !runtimeSkillEntries) {
         throw unprocessable("Skill sync requires desiredSkills.");
       }
+      const connectorAssignments = await resolveConnectorAssignments(db, {
+        companyId: agent.companyId,
+        agentId: agent.id,
+      });
+      const limitCheckConfig = desiredSkills.length > 0 && connectorAssignments.length > 0
+        ? await applyConnectorSkills(nextAdapterConfig, runtimeSkillEntries, connectorAssignments)
+        : null;
+      const effectiveDesiredSkills = limitCheckConfig
+        ? readPaperclipSkillSyncPreference(limitCheckConfig).desiredSkills
+        : desiredSkills;
+      const effectiveRuntimeSkillEntries = limitCheckConfig
+        ? (limitCheckConfig.paperclipRuntimeSkills as typeof runtimeSkillEntries)
+        : runtimeSkillEntries;
       const actor = getActorInfo(req);
+      let connectionInstructionsText: string | null = null;
+      if (desiredSkills.length > 0 && providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
+        const savingUserId = actor.actorType === "user" && actor.actorId ? actor.actorId : null;
+        const grantScopeCondition = savingUserId
+          ? sql`(${connectionGrants.kind} = 'organization' OR (${connectionGrants.kind} = 'agent' AND ${connectionGrants.subjectAgentId} = ${agent.id}) OR (${connectionGrants.kind} = 'user' AND ${connectionGrants.subjectUserId} = ${savingUserId}) OR EXISTS (SELECT 1 FROM connection_grant_delegations d WHERE d.company_id = ${connectionGrants.companyId} AND d.grant_id = ${connectionGrants.id} AND d.agent_id = ${agent.id}))`
+          : sql`(${connectionGrants.kind} = 'organization' OR (${connectionGrants.kind} = 'agent' AND ${connectionGrants.subjectAgentId} = ${agent.id}) OR EXISTS (SELECT 1 FROM connection_grant_delegations d WHERE d.company_id = ${connectionGrants.companyId} AND d.grant_id = ${connectionGrants.id} AND d.agent_id = ${agent.id}))`;
+        const eligibleRows = await db
+          .select({
+            connection: toolConnections,
+            grantId: connectionGrants.id,
+          })
+          .from(toolConnections)
+          .innerJoin(
+            toolConnectionInstalls,
+            and(
+              eq(toolConnectionInstalls.companyId, toolConnections.companyId),
+              eq(toolConnectionInstalls.connectionId, toolConnections.id),
+              sql`(${toolConnectionInstalls.targetType} = 'company' OR (${toolConnectionInstalls.targetType} = 'agent' AND ${toolConnectionInstalls.targetId} = ${agent.id}))`,
+            ),
+          )
+          .innerJoin(
+            connectionGrants,
+            and(
+              eq(connectionGrants.companyId, toolConnections.companyId),
+              eq(connectionGrants.connectionId, toolConnections.id),
+              eq(connectionGrants.status, "active"),
+              grantScopeCondition,
+            ),
+          )
+          .where(
+            and(
+              eq(toolConnections.companyId, agent.companyId),
+              eq(toolConnections.enabled, true),
+              eq(toolConnections.status, "active"),
+              sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
+            ),
+          );
+        if (eligibleRows.length > 0) {
+          const deduped = new Map<string, { connection: typeof toolConnections.$inferSelect; grantId: string }>();
+          for (const row of eligibleRows) {
+            if (!deduped.has(row.connection.id)) {
+              deduped.set(row.connection.id, row);
+            }
+          }
+          connectionInstructionsText =
+            composeConnectionInstructions(Array.from(deduped.values()))?.text ?? null;
+        }
+      }
+      const limitCheck = await validateAgentSkillLimits({
+        adapterType: agent.adapterType,
+        adapterConfig: nextAdapterConfig,
+        desiredSkills: effectiveDesiredSkills,
+        runtimeSkillEntries: effectiveRuntimeSkillEntries,
+        connectionInstructionsText,
+      });
+      if (!limitCheck.ok) {
+        res.status(422).json({
+          error: limitCheck.error,
+          code: limitCheck.code,
+          provider: limitCheck.provider,
+          limit: limitCheck.limit,
+          current: limitCheck.current,
+        });
+        return;
+      }
       const updated = await svc.update(agent.id, {
         adapterConfig: nextAdapterConfig,
       }, {
@@ -4182,7 +4266,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         buildActorSecretContext(req, { consumerType: "agent", consumerId: updated.id }),
         { adapterType: updated.adapterType, skipUserSecrets: true },
       );
-      const connectorAssignments = await resolveConnectorAssignments(db, { companyId: updated.companyId, agentId: updated.id });
       const runtimeSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, connectorAssignments);
       const manualSkillConfig = await applyConnectorSkills(runtimeConfig, runtimeSkillEntries, []);
       let snapshot = adapter?.syncSkills
@@ -4225,6 +4308,19 @@ function inlineAgentFileMimeType(filename: string): string | null {
           entryCount: snapshot.entries.length,
           warningCount: snapshot.warnings.length,
         },
+      });
+
+      const nextDesiredSkillSet = new Set(desiredSkills);
+      const addedCount = desiredSkills.filter((skillKey) => !previousDesiredSkills.has(skillKey)).length;
+      const removedCount = [...previousDesiredSkills].filter((skillKey) => !nextDesiredSkillSet.has(skillKey)).length;
+      const pinnedCount = desiredSkillEntries.filter((entry) => Boolean(entry.versionId)).length;
+      emitSkillAgentSynced({
+        companyId: updated.companyId,
+        actor,
+        assignedCount: desiredSkills.length,
+        addedCount,
+        removedCount,
+        pinnedCount,
       });
 
       res.json(annotateConnectorSkills(withAssignedSkillVersions(snapshot, nextAdapterConfig), connectorAssignments));

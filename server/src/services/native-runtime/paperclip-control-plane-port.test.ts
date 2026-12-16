@@ -345,7 +345,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       kind: "ask_user_questions", title: "Choose the format", resolverPolicy: "human_only", continuationPolicy: "none",
       sourceRunId: identity.runId, payload: { version: 1, title: "Choose the format", questions: [{ id: "format",
         prompt: "Which format?", required: true, selectionMode: "single", options: [{ id: "onsite", label: "On site" }] }] },
-    }, { agentId: identity.agentId, runId: identity.runId });
+    }, { agentId: identity.agentId, runId: identity.runId }, { allowAgentHumanOnlyQuestion: true });
     let releaseObserver!: () => void;
     const observerGate = new Promise<void>(resolve => { releaseObserver = resolve; });
     let terminalWasRecorded = false;
