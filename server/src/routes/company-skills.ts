@@ -373,6 +373,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
           publications.push(publication);
         },
+        checkpointActivity: () => { const mark = publications.length; return () => { publications.splice(mark); }; },
       });
       publications.forEach(publishActivity);
       return result;
