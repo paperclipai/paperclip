@@ -17,6 +17,7 @@ import {
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
   executePaperclipScript,
   isScriptDeniedTool,
+  resolveScriptReceiptEntry,
   runPaperclipScriptSchema,
   scriptInputDigest,
   type ScriptExecutionEnvelope,
@@ -4253,7 +4254,11 @@ export class PaperclipRunnerToolAuthority {
     return result;
   }
 
-  async #saveScriptToolReceipt(keys: readonly string[], receipt: Record<string, unknown>): Promise<void> {
+  async #saveScriptToolReceipt(
+    canonicalKey: string,
+    aliasKey: string | null,
+    receipt: Record<string, unknown>,
+  ): Promise<void> {
     await this.db.transaction(async (tx) => {
       const [run] = await tx
         .select()
@@ -4263,8 +4268,14 @@ export class PaperclipRunnerToolAuthority {
       if (!run) return;
       const resultJson = record(run.resultJson);
       const receipts = record(resultJson.scriptToolReceipts);
-      for (const key of keys) {
-        receipts[key] = receipt;
+      receipts[canonicalKey] = receipt;
+      if (aliasKey && aliasKey !== canonicalKey) {
+        receipts[aliasKey] = {
+          digest: receipt.digest,
+          state: receipt.state,
+          readOnly: false,
+          resultRef: canonicalKey,
+        };
       }
       await tx
         .update(heartbeatRuns)
@@ -4307,20 +4318,23 @@ export class PaperclipRunnerToolAuthority {
     if (!input.success) return null;
     const digest = scriptInputDigest(input.data);
     const receipts = record(record(run.resultJson).scriptToolReceipts);
-    const callReceipt = record(receipts[toolCallKey(call.callId)]);
-    if (callReceipt.state === "completed" && callReceipt.digest === digest && Object.hasOwn(callReceipt, "result")) {
-      return { result: callReceipt.result };
-    }
     const idempotencyKey = input.data.idempotencyKey?.trim();
-    if (idempotencyKey) {
-      const idempotencyReceipt = record(receipts[`idempotency:${idempotencyKey}`]);
+    const idempotencyReceipt = idempotencyKey
+      ? resolveScriptReceiptEntry(receipts, `idempotency:${idempotencyKey}`)
+      : null;
+    const callReceipt = resolveScriptReceiptEntry(receipts, toolCallKey(call.callId));
+    for (const receipt of [idempotencyReceipt, callReceipt]) {
+      if (!receipt) continue;
       if (
-        idempotencyReceipt.state === "completed" &&
-        idempotencyReceipt.digest === digest &&
-        Object.hasOwn(idempotencyReceipt, "result")
+        receipt.state === "completed" &&
+        receipt.digest === digest &&
+        Object.hasOwn(receipt, "result")
       ) {
-        return { result: idempotencyReceipt.result };
+        return { result: receipt.result };
       }
+      // Fail closed whenever an existing write receipt is pending, failed, or mismatched,
+      // even if issue.workMode later moved to planning/ask.
+      return null;
     }
     const effectiveReadOnly = Boolean(input.data.readOnly) || issue.workMode !== "standard";
     if (effectiveReadOnly) return this.#recoverRead(call);
@@ -4341,6 +4355,8 @@ export class PaperclipRunnerToolAuthority {
     const idempotencyKey = input.idempotencyKey?.trim();
     const callKey = toolCallKey(call.callId);
     const idempotencyReceiptKey = idempotencyKey ? `idempotency:${idempotencyKey}` : null;
+    const canonicalReceiptKey = idempotencyReceiptKey ?? callKey;
+    const aliasReceiptKey = idempotencyReceiptKey && idempotencyReceiptKey !== callKey ? callKey : null;
     const digest = scriptInputDigest(input);
 
     if (!effectiveReadOnly) {
@@ -4358,9 +4374,9 @@ export class PaperclipRunnerToolAuthority {
         }
         const resultJson = record(context.run.resultJson);
         const receipts = record(resultJson.scriptToolReceipts);
-        const checkExisting = (entry: unknown) => {
-          const existing = record(entry);
-          if (!Object.keys(existing).length) return undefined;
+        const checkExisting = (key: string) => {
+          const existing = resolveScriptReceiptEntry(receipts, key);
+          if (!existing) return undefined;
           if (existing.digest !== digest) {
             throw badRequest("paperclip_runner_tool_idempotency_conflict: Script call ID or idempotencyKey was reused with different arguments");
           }
@@ -4371,9 +4387,9 @@ export class PaperclipRunnerToolAuthority {
             "An earlier attempt of this write script did not finish. Inspect task state before retrying with a new key.",
           );
         };
-        const replayByIdempotency = idempotencyReceiptKey ? checkExisting(receipts[idempotencyReceiptKey]) : undefined;
+        const replayByIdempotency = idempotencyReceiptKey ? checkExisting(idempotencyReceiptKey) : undefined;
         if (replayByIdempotency) return replayByIdempotency;
-        const replayByCall = checkExisting(receipts[callKey]);
+        const replayByCall = checkExisting(callKey);
         if (replayByCall) return replayByCall;
         if (Object.keys(receipts).length >= 1000) {
           throw badRequest("Script execution receipt limit reached");
@@ -4384,9 +4400,14 @@ export class PaperclipRunnerToolAuthority {
           readOnly: false,
           ...(idempotencyKey ? { idempotencyKey } : {}),
         };
-        receipts[callKey] = pendingReceipt;
-        if (idempotencyReceiptKey) {
-          receipts[idempotencyReceiptKey] = pendingReceipt;
+        receipts[canonicalReceiptKey] = pendingReceipt;
+        if (aliasReceiptKey) {
+          receipts[aliasReceiptKey] = {
+            digest,
+            state: "pending",
+            readOnly: false,
+            resultRef: canonicalReceiptKey,
+          };
         }
         await tx
           .update(heartbeatRuns)
@@ -4397,8 +4418,8 @@ export class PaperclipRunnerToolAuthority {
       if (prior) return prior.result;
     } else if (idempotencyReceiptKey) {
       const receipts = record(record(initial.run.resultJson).scriptToolReceipts);
-      const existing = record(receipts[idempotencyReceiptKey]);
-      if (Object.keys(existing).length > 0 && existing.digest !== digest) {
+      const existing = resolveScriptReceiptEntry(receipts, idempotencyReceiptKey);
+      if (existing && existing.digest !== digest) {
         throw badRequest("paperclip_runner_tool_idempotency_conflict: idempotencyKey was reused with different arguments");
       }
     }
@@ -4423,9 +4444,15 @@ export class PaperclipRunnerToolAuthority {
             throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
           }
         },
-        dispatchToolCall: async ({ tool: innerTool, arguments: innerArgs, stepSeq }) => {
+        dispatchToolCall: async ({ tool: innerTool, arguments: innerArgs, stepSeq, signal }) => {
+          if (signal.aborted) {
+            throw forbidden("paperclip_runner_script_aborted: Script execution is terminating.");
+          }
           const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
-          const currentReadOnly = Boolean(input.readOnly) || current.issue.workMode !== "standard";
+          if (nativeRunHasStopRequest(current.run.resultJson)) {
+            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+          }
+          const currentReadOnly = effectiveReadOnly || current.issue.workMode !== "standard";
           if (currentReadOnly && !this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
             throw unprocessable(
               `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
@@ -4442,8 +4469,7 @@ export class PaperclipRunnerToolAuthority {
     } catch (error) {
       if (!effectiveReadOnly) {
         const message = error instanceof Error ? error.message.slice(0, 500) : "Script failed";
-        const receiptKeys = idempotencyReceiptKey ? [callKey, idempotencyReceiptKey] : [callKey];
-        await this.#saveScriptToolReceipt(receiptKeys, {
+        await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
           digest,
           state: "failed",
           readOnly: false,
@@ -4455,8 +4481,7 @@ export class PaperclipRunnerToolAuthority {
     }
 
     if (!effectiveReadOnly) {
-      const receiptKeys = idempotencyReceiptKey ? [callKey, idempotencyReceiptKey] : [callKey];
-      await this.#saveScriptToolReceipt(receiptKeys, {
+      await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
         digest,
         state: "completed",
         readOnly: false,

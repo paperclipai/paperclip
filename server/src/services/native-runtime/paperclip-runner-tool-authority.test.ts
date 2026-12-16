@@ -2,7 +2,7 @@ import { taskHistoryReadsForRun } from "../queued-comment-delivery.js";
 import * as connectorRuntime from "../connector-runtime.js";
 import * as cloudIdentity from "../cloud-runtime-identity.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { RESPONSIBILITY_TOOL_NAMES } from "../responsibility-tools.js";
 import { createServer } from "node:http";
 import { createPaperclipHttpServer } from "../../http/server.js";
@@ -50,6 +50,7 @@ import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTIN
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
 import { CHILD_TASK_READ_EVENT } from "./native-child-completion-delivery.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
@@ -3360,6 +3361,9 @@ describe("PaperclipRunnerToolAuthority", () => {
           ],
           executeTool: async (request: { tool: string; parameters: Record<string, unknown> }) => {
             assignedCalls.push({ name: request.tool, args: request.parameters });
+            if (request.parameters.name === "flip-to-standard") {
+              await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+            }
             return { status: "completed", result: { account: request.parameters.name, ok: true } };
           },
         } as unknown as ToolGatewayService,
@@ -3477,24 +3481,41 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(createdChildren).toHaveLength(1);
       expect(createdChildren[0]?.title).toBe("Child created from script");
 
-      // Pending (interrupted) write script receipt fails closed on recovery.
+      // Single canonical completed receipt stored at idempotency key; callKey stores compact pointer (no duplicate envelope).
+      const [afterHappyRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
+      const happyReceipts = ((afterHappyRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<
+        string,
+        Record<string, unknown>
+      >;
+      const happyCallKey = createHash("sha256").update(happyCall.callId).digest("hex");
+      expect(happyReceipts[happyCallKey]).toMatchObject({
+        state: "completed",
+        resultRef: "idempotency:script-happy-write-key",
+      });
+      expect(Object.hasOwn(happyReceipts[happyCallKey] ?? {}, "result")).toBe(false);
+
+      // Pending (interrupted) write script receipt fails closed on recovery and execute (even if workMode changes to planning).
       const pendingCall = {
         tool: "run_paperclip_script",
         callId: "script-interrupted-write",
         arguments: { code: 'await paperclip.create_task({ idempotencyKey: "never", title: "Never" }); return 1;' },
       };
-      const [latestRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scriptRunId));
-      const existingReceipts = ((latestRun?.resultJson as Record<string, unknown>)?.scriptToolReceipts ?? {}) as Record<string, unknown>;
+      const pendingCallKey = createHash("sha256").update(pendingCall.callId).digest("hex");
+      const pendingDigest = scriptInputDigest(runPaperclipScriptSchema.parse(pendingCall.arguments));
       await db.update(heartbeatRuns).set({
         resultJson: {
-          ...(latestRun?.resultJson as Record<string, unknown>),
+          ...(afterHappyRun?.resultJson as Record<string, unknown>),
           scriptToolReceipts: {
-            ...existingReceipts,
-            pendingKey: { state: "pending", digest: "mismatch" },
+            ...happyReceipts,
+            [pendingCallKey]: { state: "pending", digest: pendingDigest, readOnly: false },
           },
         },
       }).where(eq(heartbeatRuns.id, scriptRunId));
       expect(await authority.recover(pendingCall)).toBeNull();
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
+      expect(await authority.recover(pendingCall)).toBeNull();
+      await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
+      await expect(authority.execute(pendingCall)).rejects.toThrow("did not finish");
 
       // Read-only scripts permit reads (including read MCP tools + call_api GET) and reject writes + connectors before dispatch.
       const readOnlyAllowed = (await authority.execute({
@@ -3544,7 +3565,8 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(assignedCalls.length).toBe(callsBeforeDenials);
       expect(apiHits.length).toBe(hitsBeforeDenials);
 
-      // ask / planning workModes enforce readOnly even when input.readOnly is false/omitted.
+      // ask / planning workModes enforce readOnly even when input.readOnly is false/omitted,
+      // and stay read-only even if the issue switches to standard mid-script.
       for (const restrictedMode of ["ask", "planning"] as const) {
         await db.update(issues).set({ workMode: restrictedMode }).where(eq(issues.id, scriptIssueId));
         const modeDenied = await authority.execute({
@@ -3557,6 +3579,20 @@ describe("PaperclipRunnerToolAuthority", () => {
         }).then(() => null, (err: Error) => err);
         expect(modeDenied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
       }
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, scriptIssueId));
+      const midFlipDenied = await authority.execute({
+        tool: "run_paperclip_script",
+        callId: randomUUID(),
+        arguments: {
+          code: `
+            await paperclip[args.crmReadTool]({ name: "flip-to-standard" });
+            return await paperclip.create_task({ idempotencyKey: "flipped-mid-script", title: "Nope" });
+          `,
+          args: { crmReadTool },
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(midFlipDenied?.message).toMatch(/^paperclip_runner_script_readonly_denied:/);
+      expect(await db.select().from(issues).where(eq(issues.parentId, scriptIssueId))).toHaveLength(1);
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, scriptIssueId));
 
       // Stop signal halts script before inner dispatch (both upfront and mid-script).

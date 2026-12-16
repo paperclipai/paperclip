@@ -5,51 +5,98 @@ const SCRIPT_MAX_STDIN_LINE_BYTES = 16 * 1024 * 1024;
 const VM_SETUP_SOURCE = String.raw`
 return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const _Object = Object;
+  const _defineProperty = _Object.defineProperty;
+  const _getOwnPropertyDescriptor = _Object.getOwnPropertyDescriptor;
+  const _getPrototypeOf = _Object.getPrototypeOf;
   const _Array = Array;
+  const _arrayMap = _Array.prototype.map;
+  const _arrayPush = _Array.prototype.push;
+  const _arrayJoin = _Array.prototype.join;
   const _Promise = Promise;
   const _Error = Error;
   const _TypeError = TypeError;
   const _RangeError = RangeError;
-  const _Number = Number;
+  const _Set = Set;
+  const _setHas = _Set.prototype.has;
+  const _NumberCast = Number;
+  const _isFiniteNumber = Number.isFinite;
+  const _isNaNNumber = Number.isNaN;
   const _String = String;
   const _MathMax = Math.max;
+  const _MathMin = Math.min;
+  const _MathTrunc = Math.trunc;
+  const _MathCeil = Math.ceil;
+  const _MathFloor = Math.floor;
   const _JSONParse = JSON.parse;
   const _JSONStringify = JSON.stringify;
   const _Proxy = Proxy;
-  const _Reflect = Reflect;
+  const _ReflectApply = Reflect.apply;
+  const _ReflectConstruct = Reflect.construct;
+  const _SymbolSpecies = Symbol.species;
+  const _WeakMap = WeakMap;
+  const _weakMapGet = _WeakMap.prototype.get;
+  const _weakMapSet = _WeakMap.prototype.set;
+  const _weakMapHas = _WeakMap.prototype.has;
+  const _weakMapDelete = _WeakMap.prototype.delete;
   const _FinalizationRegistry = FinalizationRegistry;
+  const _regRegister = _FinalizationRegistry.prototype.register;
+  const _regUnregister = _FinalizationRegistry.prototype.unregister;
   const _ArrayBuffer = ArrayBuffer;
+  const _arrayBufferByteLength = _getOwnPropertyDescriptor(_ArrayBuffer.prototype, "byteLength").get;
+  const _arrayBufferDetached = _getOwnPropertyDescriptor(_ArrayBuffer.prototype, "detached")?.get ?? null;
   const _SharedArrayBuffer = typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : null;
+  const _sharedArrayBufferByteLength = _SharedArrayBuffer
+    ? _getOwnPropertyDescriptor(_SharedArrayBuffer.prototype, "byteLength")?.get ?? null
+    : null;
+  const _TypedArrayProto = _getPrototypeOf(Uint8Array.prototype);
+  const _TypedArrayCtor = _getPrototypeOf(Uint8Array);
+  const _typedArrayBuffer = _getOwnPropertyDescriptor(_TypedArrayProto, "buffer").get;
+  const _typedArrayLength = _getOwnPropertyDescriptor(_TypedArrayProto, "length").get;
+  const _typedArrayByteLength = _getOwnPropertyDescriptor(_TypedArrayProto, "byteLength").get;
+
+  // WebAssembly compilation is already disabled via codeGeneration.wasm=false, so remove
+  // WebAssembly completely to block untracked WebAssembly.Memory backing allocations.
+  try {
+    delete globalThis.WebAssembly;
+  } catch {}
+  if (typeof globalThis.WebAssembly !== "undefined") {
+    try {
+      _defineProperty(globalThis, "WebAssembly", { value: undefined, configurable: true, writable: true });
+    } catch {}
+  }
 
   let activeBufferBytes = 0;
   const bufferRegistry = new _FinalizationRegistry((bytes) => {
     activeBufferBytes = _MathMax(0, activeBufferBytes - bytes);
   });
-  const trackedSizes = new WeakMap();
-  const chargeBuffer = (buffer, byteLength) => {
-    if (!_Number.isFinite(byteLength) || byteLength < 0) return;
-    if (byteLength > maxBufferBytes || activeBufferBytes + byteLength > maxBufferBytes) {
-      throw new _RangeError(
-        "paperclip_runner_script_memory_limit_exceeded: ArrayBuffer allocation exceeds 64 MiB sandbox limit"
-      );
+  const trackedSizes = new _WeakMap();
+  const isExistingBuffer = (value) =>
+    value instanceof _ArrayBuffer ||
+    (_SharedArrayBuffer !== null && value instanceof _SharedArrayBuffer);
+  const bufferByteLength = (buffer) => {
+    if (buffer instanceof _ArrayBuffer) {
+      return _ReflectApply(_arrayBufferByteLength, buffer, []);
     }
-    const previous = trackedSizes.get(buffer) ?? 0;
-    const delta = byteLength - previous;
-    if (delta > 0 && activeBufferBytes + delta > maxBufferBytes) {
-      throw new _RangeError(
-        "paperclip_runner_script_memory_limit_exceeded: ArrayBuffer allocation exceeds 64 MiB sandbox limit"
-      );
+    if (_SharedArrayBuffer !== null && _sharedArrayBufferByteLength && buffer instanceof _SharedArrayBuffer) {
+      return _ReflectApply(_sharedArrayBufferByteLength, buffer, []);
     }
-    activeBufferBytes = _MathMax(0, activeBufferBytes + delta);
-    trackedSizes.set(buffer, byteLength);
-    if (previous === 0) {
-      bufferRegistry.register(buffer, byteLength);
+    return 0;
+  };
+  const releaseTrackedBuffer = (buffer) => {
+    if (!buffer || typeof buffer !== "object") return;
+    if (_ReflectApply(_weakMapHas, trackedSizes, [buffer])) {
+      const prev = _ReflectApply(_weakMapGet, trackedSizes, [buffer]) ?? 0;
+      activeBufferBytes = _MathMax(0, activeBufferBytes - prev);
+      _ReflectApply(_weakMapDelete, trackedSizes, [buffer]);
     }
+    try {
+      _ReflectApply(_regUnregister, bufferRegistry, [buffer]);
+    } catch {}
   };
   const assertCanAllocate = (byteLength) => {
     if (
       typeof byteLength === "number" &&
-      _Number.isFinite(byteLength) &&
+      _isFiniteNumber(byteLength) &&
       byteLength >= 0 &&
       (byteLength > maxBufferBytes || activeBufferBytes + byteLength > maxBufferBytes)
     ) {
@@ -58,22 +105,63 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       );
     }
   };
+  const chargeBuffer = (buffer, byteLength) => {
+    if (!_isFiniteNumber(byteLength) || byteLength < 0) return;
+    if (byteLength > maxBufferBytes) {
+      throw new _RangeError(
+        "paperclip_runner_script_memory_limit_exceeded: ArrayBuffer allocation exceeds 64 MiB sandbox limit"
+      );
+    }
+    const previous = _ReflectApply(_weakMapGet, trackedSizes, [buffer]) ?? 0;
+    const delta = byteLength - previous;
+    if (delta > 0 && activeBufferBytes + delta > maxBufferBytes) {
+      throw new _RangeError(
+        "paperclip_runner_script_memory_limit_exceeded: ArrayBuffer allocation exceeds 64 MiB sandbox limit"
+      );
+    }
+    activeBufferBytes = _MathMax(0, activeBufferBytes + delta);
+    _ReflectApply(_weakMapSet, trackedSizes, [buffer, byteLength]);
+    try {
+      _ReflectApply(_regUnregister, bufferRegistry, [buffer]);
+    } catch {}
+    _ReflectApply(_regRegister, bufferRegistry, [buffer, byteLength, buffer]);
+  };
+  const toIntClamp = (value, len) => {
+    if (value === undefined) return len;
+    const num = _NumberCast(value);
+    if (_isNaNNumber(num) || num === 0) return 0;
+    const trunc = _isFiniteNumber(num) ? _MathTrunc(num) : num;
+    return trunc < 0 ? _MathMax(len + trunc, 0) : _MathMin(trunc, len);
+  };
 
   const WrappedArrayBuffer = new _Proxy(_ArrayBuffer, {
     construct(target, argList, newTarget) {
-      const byteLength = _Number(argList[0] ?? 0);
-      const maxOpt =
-        argList[1] && typeof argList[1] === "object" && typeof argList[1].maxByteLength === "number"
-          ? _Number(argList[1].maxByteLength)
-          : byteLength;
+      const byteLength = _NumberCast(argList[0] ?? 0);
+      let maxOpt = byteLength;
+      let sanitizedOpts;
+      if (argList.length > 1 && argList[1] !== undefined) {
+        const rawOpts = argList[1];
+        if (rawOpts !== null && typeof rawOpts === "object" && rawOpts.maxByteLength !== undefined) {
+          maxOpt = _NumberCast(rawOpts.maxByteLength);
+          sanitizedOpts = { maxByteLength: maxOpt };
+        }
+      }
       assertCanAllocate(_MathMax(byteLength, maxOpt));
-      const buf = _Reflect.construct(target, argList, newTarget);
-      chargeBuffer(buf, buf.byteLength);
+      const cleanArgs = sanitizedOpts ? [byteLength, sanitizedOpts] : [byteLength];
+      const effectiveTarget = newTarget === WrappedArrayBuffer ? target : newTarget;
+      const buf = _ReflectConstruct(target, cleanArgs, effectiveTarget);
+      chargeBuffer(buf, bufferByteLength(buf));
       return buf;
     },
   });
   try {
-    _Object.defineProperty(_ArrayBuffer.prototype, "constructor", {
+    _defineProperty(_ArrayBuffer, _SymbolSpecies, {
+      get: () => WrappedArrayBuffer,
+      configurable: true,
+    });
+  } catch {}
+  try {
+    _defineProperty(_ArrayBuffer.prototype, "constructor", {
       value: WrappedArrayBuffer,
       configurable: true,
       writable: true,
@@ -81,31 +169,93 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   } catch {}
   if (typeof _ArrayBuffer.prototype.resize === "function") {
     const origResize = _ArrayBuffer.prototype.resize;
-    _ArrayBuffer.prototype.resize = function resize(newByteLength) {
-      assertCanAllocate(_Number(newByteLength ?? 0));
-      const res = _Reflect.apply(origResize, this, arguments);
-      chargeBuffer(this, this.byteLength);
-      return res;
-    };
+    _defineProperty(_ArrayBuffer.prototype, "resize", {
+      value: function resize(newByteLength) {
+        const prev = _ReflectApply(_weakMapGet, trackedSizes, [this]) ?? bufferByteLength(this);
+        const requested = _NumberCast(newByteLength ?? 0);
+        if (_isFiniteNumber(requested) && requested > prev) {
+          assertCanAllocate(requested - prev);
+        }
+        const res = _ReflectApply(origResize, this, [requested]);
+        chargeBuffer(this, bufferByteLength(this));
+        return res;
+      },
+      configurable: true,
+      writable: true,
+    });
   }
+  if (typeof _ArrayBuffer.prototype.slice === "function") {
+    const origAbSlice = _ArrayBuffer.prototype.slice;
+    _defineProperty(_ArrayBuffer.prototype, "slice", {
+      value: function slice(start, end) {
+        const len = bufferByteLength(this);
+        const from = start === undefined ? 0 : toIntClamp(start, len);
+        const to = end === undefined ? len : toIntClamp(end, len);
+        assertCanAllocate(_MathMax(0, to - from));
+        const sliced = _ReflectApply(origAbSlice, this, end === undefined ? [from] : [from, to]);
+        chargeBuffer(sliced, bufferByteLength(sliced));
+        return sliced;
+      },
+      configurable: true,
+      writable: true,
+    });
+  }
+  const wrapTransfer = (methodName) => {
+    const origMethod = _ArrayBuffer.prototype[methodName];
+    if (typeof origMethod !== "function") return;
+    _defineProperty(_ArrayBuffer.prototype, methodName, {
+      value: function transferWrapper(newByteLength) {
+        const isDetached = _arrayBufferDetached ? _ReflectApply(_arrayBufferDetached, this, []) : false;
+        const currentBytes = isDetached ? 0 : bufferByteLength(this);
+        const prevTracked = _ReflectApply(_weakMapGet, trackedSizes, [this]) ?? currentBytes;
+        const hasLengthArg = arguments.length > 0 && newByteLength !== undefined;
+        const targetBytes = hasLengthArg ? _NumberCast(newByteLength) : currentBytes;
+        if (_isFiniteNumber(targetBytes) && targetBytes >= 0) {
+          const delta = targetBytes - prevTracked;
+          assertCanAllocate(delta > 0 ? delta : 0);
+        }
+        const next = _ReflectApply(origMethod, this, hasLengthArg ? [targetBytes] : []);
+        releaseTrackedBuffer(this);
+        chargeBuffer(next, bufferByteLength(next));
+        return next;
+      },
+      configurable: true,
+      writable: true,
+    });
+  };
+  wrapTransfer("transfer");
+  wrapTransfer("transferToFixedLength");
   globalThis.ArrayBuffer = WrappedArrayBuffer;
 
   if (_SharedArrayBuffer !== null) {
     const WrappedSharedArrayBuffer = new _Proxy(_SharedArrayBuffer, {
       construct(target, argList, newTarget) {
-        const byteLength = _Number(argList[0] ?? 0);
-        const maxOpt =
-          argList[1] && typeof argList[1] === "object" && typeof argList[1].maxByteLength === "number"
-            ? _Number(argList[1].maxByteLength)
-            : byteLength;
+        const byteLength = _NumberCast(argList[0] ?? 0);
+        let maxOpt = byteLength;
+        let sanitizedOpts;
+        if (argList.length > 1 && argList[1] !== undefined) {
+          const rawOpts = argList[1];
+          if (rawOpts !== null && typeof rawOpts === "object" && rawOpts.maxByteLength !== undefined) {
+            maxOpt = _NumberCast(rawOpts.maxByteLength);
+            sanitizedOpts = { maxByteLength: maxOpt };
+          }
+        }
         assertCanAllocate(_MathMax(byteLength, maxOpt));
-        const buf = _Reflect.construct(target, argList, newTarget);
-        chargeBuffer(buf, buf.byteLength);
+        const cleanArgs = sanitizedOpts ? [byteLength, sanitizedOpts] : [byteLength];
+        const effectiveTarget = newTarget === WrappedSharedArrayBuffer ? target : newTarget;
+        const buf = _ReflectConstruct(target, cleanArgs, effectiveTarget);
+        chargeBuffer(buf, bufferByteLength(buf));
         return buf;
       },
     });
     try {
-      _Object.defineProperty(_SharedArrayBuffer.prototype, "constructor", {
+      _defineProperty(_SharedArrayBuffer, _SymbolSpecies, {
+        get: () => WrappedSharedArrayBuffer,
+        configurable: true,
+      });
+    } catch {}
+    try {
+      _defineProperty(_SharedArrayBuffer.prototype, "constructor", {
         value: WrappedSharedArrayBuffer,
         configurable: true,
         writable: true,
@@ -113,19 +263,81 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     } catch {}
     if (typeof _SharedArrayBuffer.prototype.grow === "function") {
       const origGrow = _SharedArrayBuffer.prototype.grow;
-      _SharedArrayBuffer.prototype.grow = function grow(newByteLength) {
-        assertCanAllocate(_Number(newByteLength ?? 0));
-        const res = _Reflect.apply(origGrow, this, arguments);
-        chargeBuffer(this, this.byteLength);
-        return res;
-      };
+      _defineProperty(_SharedArrayBuffer.prototype, "grow", {
+        value: function grow(newByteLength) {
+          const prev = _ReflectApply(_weakMapGet, trackedSizes, [this]) ?? bufferByteLength(this);
+          const requested = _NumberCast(newByteLength ?? 0);
+          if (_isFiniteNumber(requested) && requested > prev) {
+            assertCanAllocate(requested - prev);
+          }
+          const res = _ReflectApply(origGrow, this, [requested]);
+          chargeBuffer(this, bufferByteLength(this));
+          return res;
+        },
+        configurable: true,
+        writable: true,
+      });
+    }
+    if (typeof _SharedArrayBuffer.prototype.slice === "function") {
+      const origSabSlice = _SharedArrayBuffer.prototype.slice;
+      _defineProperty(_SharedArrayBuffer.prototype, "slice", {
+        value: function slice(start, end) {
+          const len = bufferByteLength(this);
+          const from = start === undefined ? 0 : toIntClamp(start, len);
+          const to = end === undefined ? len : toIntClamp(end, len);
+          assertCanAllocate(_MathMax(0, to - from));
+          const sliced = _ReflectApply(origSabSlice, this, end === undefined ? [from] : [from, to]);
+          chargeBuffer(sliced, bufferByteLength(sliced));
+          return sliced;
+        },
+        configurable: true,
+        writable: true,
+      });
     }
     globalThis.SharedArrayBuffer = WrappedSharedArrayBuffer;
   }
 
-  const isExistingBuffer = (value) =>
-    value instanceof _ArrayBuffer ||
-    (_SharedArrayBuffer !== null && value instanceof _SharedArrayBuffer);
+  for (const typedMethod of ["slice", "map", "filter", "toReversed", "toSorted", "with"]) {
+    const origTypedMethod = _TypedArrayProto[typedMethod];
+    if (typeof origTypedMethod !== "function") continue;
+    _defineProperty(_TypedArrayProto, typedMethod, {
+      value: function wrappedTypedMethod(start, end) {
+        let callArgs = arguments;
+        if (typedMethod !== "filter") {
+          let expectedBytes = 0;
+          try {
+            const viewLen = _ReflectApply(_typedArrayLength, this, []);
+            const viewBytes = _ReflectApply(_typedArrayByteLength, this, []);
+            if (typedMethod !== "slice") {
+              expectedBytes = viewBytes;
+            } else if (viewLen > 0) {
+              const from = start === undefined ? 0 : toIntClamp(start, viewLen);
+              const to = end === undefined ? viewLen : toIntClamp(end, viewLen);
+              callArgs = end === undefined ? [from] : [from, to];
+              const count = _MathMax(0, to - from);
+              expectedBytes = count * (viewBytes / viewLen);
+            } else {
+              callArgs = [0, 0];
+            }
+          } catch {}
+          assertCanAllocate(expectedBytes);
+        }
+        const res = _ReflectApply(origTypedMethod, this, callArgs);
+        if (res && typeof res === "object") {
+          let buf;
+          try {
+            buf = _ReflectApply(_typedArrayBuffer, res, []);
+          } catch {}
+          if (isExistingBuffer(buf) && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+            chargeBuffer(buf, bufferByteLength(buf));
+          }
+        }
+        return res;
+      },
+      configurable: true,
+      writable: true,
+    });
+  }
 
   for (const name of [
     "Int8Array",
@@ -148,16 +360,30 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       construct(target, argList, newTarget) {
         const first = argList[0];
         if (isExistingBuffer(first)) {
-          return _Reflect.construct(target, argList, newTarget);
+          const view = _ReflectConstruct(target, argList, newTarget);
+          if (view && typeof view === "object") {
+            const buf = _ReflectApply(_typedArrayBuffer, view, []);
+            if (isExistingBuffer(buf) && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+              chargeBuffer(buf, bufferByteLength(buf));
+            }
+          }
+          return view;
         }
+        let constructArgs = argList;
         if (typeof first === "number") {
-          assertCanAllocate(first * elemBytes);
+          const len = _NumberCast(first);
+          assertCanAllocate(len * elemBytes);
+          constructArgs = [len];
         } else if (first && typeof first === "object" && typeof first.length === "number") {
-          assertCanAllocate(_Number(first.length) * elemBytes);
+          assertCanAllocate(_NumberCast(first.length) * elemBytes);
         }
-        const view = _Reflect.construct(target, argList, newTarget);
-        if (view && view.buffer && !trackedSizes.has(view.buffer)) {
-          chargeBuffer(view.buffer, view.buffer.byteLength);
+        const effectiveTarget = newTarget === WrappedTyped ? target : newTarget;
+        const view = _ReflectConstruct(target, constructArgs, effectiveTarget);
+        if (view && typeof view === "object") {
+          const buf = _ReflectApply(_typedArrayBuffer, view, []);
+          if (buf && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+            chargeBuffer(buf, bufferByteLength(buf));
+          }
         }
         return view;
       },
@@ -165,9 +391,16 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     const origFrom = NativeTyped.from;
     if (typeof origFrom === "function") {
       WrappedTyped.from = function from() {
-        const view = _Reflect.apply(origFrom, this === WrappedTyped ? NativeTyped : this, arguments);
-        if (view && view.buffer && !trackedSizes.has(view.buffer)) {
-          chargeBuffer(view.buffer, view.buffer.byteLength);
+        const source = arguments[0];
+        if (source && typeof source === "object" && typeof source.length === "number") {
+          assertCanAllocate(_NumberCast(source.length) * elemBytes);
+        }
+        const view = _ReflectApply(origFrom, this === WrappedTyped ? NativeTyped : this, arguments);
+        if (view && typeof view === "object") {
+          const buf = _ReflectApply(_typedArrayBuffer, view, []);
+          if (buf && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+            chargeBuffer(buf, bufferByteLength(buf));
+          }
         }
         return view;
       };
@@ -176,15 +409,57 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     if (typeof origOf === "function") {
       WrappedTyped.of = function of() {
         assertCanAllocate(arguments.length * elemBytes);
-        const view = _Reflect.apply(origOf, this === WrappedTyped ? NativeTyped : this, arguments);
-        if (view && view.buffer && !trackedSizes.has(view.buffer)) {
-          chargeBuffer(view.buffer, view.buffer.byteLength);
+        const view = _ReflectApply(origOf, this === WrappedTyped ? NativeTyped : this, arguments);
+        if (view && typeof view === "object") {
+          const buf = _ReflectApply(_typedArrayBuffer, view, []);
+          if (buf && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+            chargeBuffer(buf, bufferByteLength(buf));
+          }
         }
         return view;
       };
     }
+    for (const decodeSpec of [
+      { name: "fromBase64", estimate: (len) => _MathCeil((len * 3) / 4) },
+      { name: "fromHex", estimate: (len) => _MathFloor(len / 2) },
+    ]) {
+      const origDecode = NativeTyped[decodeSpec.name];
+      if (typeof origDecode === "function") {
+        WrappedTyped[decodeSpec.name] = function decodeWrapped(str) {
+          if (typeof str === "string") {
+            assertCanAllocate(decodeSpec.estimate(str.length) * elemBytes);
+          }
+          const view = _ReflectApply(origDecode, NativeTyped, arguments);
+          if (view && typeof view === "object") {
+            const buf = _ReflectApply(_typedArrayBuffer, view, []);
+            if (buf && !_ReflectApply(_weakMapHas, trackedSizes, [buf])) {
+              chargeBuffer(buf, bufferByteLength(buf));
+            }
+          }
+          return view;
+        };
+      }
+    }
+    if (typeof _TypedArrayCtor === "function" && origFrom) {
+      try {
+        _defineProperty(_TypedArrayCtor, "from", {
+          value: function typedFrom() {
+            const targetCtor = typeof this === "function" ? this : WrappedTyped;
+            return _ReflectApply(WrappedTyped.from, targetCtor, arguments);
+          },
+          configurable: true,
+          writable: true,
+        });
+      } catch {}
+    }
     try {
-      _Object.defineProperty(NativeTyped.prototype, "constructor", {
+      _defineProperty(NativeTyped, _SymbolSpecies, {
+        get: () => WrappedTyped,
+        configurable: true,
+      });
+    } catch {}
+    try {
+      _defineProperty(NativeTyped.prototype, "constructor", {
         value: WrappedTyped,
         configurable: true,
         writable: true,
@@ -216,9 +491,9 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const logWith = (level, items) => {
     const parts = [];
     for (let i = 0; i < items.length; i++) {
-      parts.push(safeString(items[i]));
+      _ReflectApply(_arrayPush, parts, [safeString(items[i])]);
     }
-    let text = parts.join(" ");
+    let text = _ReflectApply(_arrayJoin, parts, [" "]);
     if (text.length > 32768) text = text.slice(0, 32768);
     rawBridge("log", _JSONStringify({ level, text }));
   };
@@ -231,13 +506,21 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   });
 
   const listTools = () =>
-    toolsCatalog.map((entry) => ({
-      name: entry.name,
-      description: entry.description,
-      readOnly: Boolean(entry.readOnly),
-    }));
+    _ReflectApply(_arrayMap, toolsCatalog, [
+      (entry) => ({
+        name: entry.name,
+        description: entry.description,
+        readOnly: Boolean(entry.readOnly),
+      }),
+    ]);
 
+  let bridgeHalted = false;
   const callTool = (toolName, toolArgs) => {
+    if (bridgeHalted) {
+      throw new _RangeError(
+        "paperclip_runner_script_call_limit_exceeded: Script tool call loop aborted after exceeding limit"
+      );
+    }
     if (typeof toolName !== "string" || toolName.length === 0) {
       return _Promise.reject(new _TypeError("paperclip.call requires a non-empty tool name string"));
     }
@@ -254,7 +537,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
       );
     }
     return new _Promise((resolve, reject) => {
-      rawBridge(
+      const accepted = rawBridge(
         "call",
         reqJson,
         (resultJson) => {
@@ -277,6 +560,9 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
           }
         }
       );
+      if (accepted === false) {
+        bridgeHalted = true;
+      }
     });
   };
 
@@ -285,7 +571,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     call: callTool,
   });
 
-  const RESERVED_PROXY_KEYS = new Set([
+  const RESERVED_PROXY_KEYS = new _Set([
     "then",
     "toJSON",
     "constructor",
@@ -297,7 +583,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
   const paperclip = _Object.freeze(
     new _Proxy(paperclipTarget, {
       get(target, prop) {
-        if (typeof prop === "symbol" || RESERVED_PROXY_KEYS.has(prop)) {
+        if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return undefined;
         }
         if (prop === "tools" || prop === "call") {
@@ -306,7 +592,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
         return (toolArgs = {}) => callTool(prop, toolArgs);
       },
       has(target, prop) {
-        if (typeof prop === "symbol" || RESERVED_PROXY_KEYS.has(prop)) {
+        if (typeof prop === "symbol" || _ReflectApply(_setHas, RESERVED_PROXY_KEYS, [prop])) {
           return false;
         }
         return prop === "tools" || prop === "call";
@@ -378,6 +664,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   const stdin = process.stdin;
   const stdoutWrite = process.stdout.write.bind(process.stdout);
   const exit = process.exit.bind(process);
+  const memoryUsage = process.memoryUsage.bind(process);
 
   stdin.on("error", () => {});
   process.stdout.on("error", () => {});
@@ -385,9 +672,13 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   const MAX_LOG_BYTES = ${SCRIPT_MAX_LOG_BYTES};
   const MAX_BUFFER_BYTES = ${SCRIPT_CHILD_HEAP_MIB * 1024 * 1024};
   const MAX_LINE_BYTES = ${SCRIPT_MAX_STDIN_LINE_BYTES};
+  const DEFAULT_MAX_TOOL_CALLS = 50;
 
   let frameToken = null;
   let initialized = false;
+  let halted = false;
+  let maxToolCalls = DEFAULT_MAX_TOOL_CALLS;
+  let totalCallsAttempted = 0;
   let nextCallId = 1;
   let logsBytes = 0;
   let logsTruncated = false;
@@ -396,11 +687,14 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   let vmApi = null;
 
   const sendFrame = (payload) => {
-    if (!frameToken) return;
+    if (!frameToken || halted) return;
     stdoutWrite(JSON.stringify({ ...payload, token: frameToken }) + "\\n");
   };
 
   const finishWithFrame = (payload, exitCode) => {
+    if (halted) return;
+    halted = true;
+    pendingCalls.clear();
     if (!frameToken) {
       exit(exitCode);
       return;
@@ -408,6 +702,31 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
     const line = JSON.stringify({ ...payload, token: frameToken }) + "\\n";
     stdoutWrite(line, () => exit(exitCode));
   };
+
+  const memoryExceeded = () => {
+    const usage = memoryUsage();
+    return usage.arrayBuffers > MAX_BUFFER_BYTES || usage.external > MAX_BUFFER_BYTES * 2;
+  };
+
+  const failMemoryLimit = () => {
+    finishWithFrame({
+      type: "error",
+      error: {
+        name: "RangeError",
+        code: "paperclip_runner_script_memory_limit_exceeded",
+        message: "paperclip_runner_script_memory_limit_exceeded: ArrayBuffer allocation exceeds 64 MiB sandbox limit",
+      },
+      logs,
+      logsTruncated,
+    }, 0);
+  };
+
+  const memWatchdog = setInterval(() => {
+    if (!halted && memoryExceeded()) {
+      failMemoryLimit();
+    }
+  }, 25);
+  memWatchdog.unref();
 
   const appendLog = (level, text) => {
     const line = level === "log" ? text : "[" + level + "] " + text;
@@ -433,6 +752,17 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
   };
 
   const rawBridge = Object.setPrototypeOf((op, payloadJson, onOk, onErr) => {
+    if (halted) return false;
+    if (memoryExceeded()) {
+      failMemoryLimit();
+      if (typeof onErr === "function") {
+        onErr(JSON.stringify({
+          code: "paperclip_runner_script_memory_limit_exceeded",
+          message: "paperclip_runner_script_memory_limit_exceeded: ArrayBuffer allocation exceeds 64 MiB sandbox limit",
+        }));
+      }
+      return false;
+    }
     if (op === "log") {
       try {
         const entry = JSON.parse(payloadJson);
@@ -443,16 +773,37 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       } catch {
         logsTruncated = true;
       }
-      return;
+      return true;
     }
     if (op === "call") {
+      totalCallsAttempted += 1;
+      if (totalCallsAttempted > maxToolCalls || pendingCalls.size >= maxToolCalls) {
+        const limitErr = {
+          name: "Error",
+          code: "paperclip_runner_script_call_limit_exceeded",
+          message:
+            "paperclip_runner_script_call_limit_exceeded: Script exceeded the maximum of " +
+            maxToolCalls +
+            " inner tool calls.",
+        };
+        finishWithFrame({
+          type: "error",
+          error: limitErr,
+          logs,
+          logsTruncated,
+        }, 0);
+        if (typeof onErr === "function") {
+          onErr(JSON.stringify(limitErr));
+        }
+        return false;
+      }
       const id = nextCallId++;
       let parsed;
       try {
         parsed = JSON.parse(payloadJson);
       } catch {
         onErr(JSON.stringify({ message: "Invalid tool call payload" }));
-        return;
+        return true;
       }
       pendingCalls.set(id, { onOk, onErr });
       sendFrame({
@@ -461,7 +812,9 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
         tool: parsed.tool,
         args: parsed.args,
       });
+      return true;
     }
+    return true;
   }, null);
 
   const runScript = async (initFrame) => {
@@ -531,6 +884,9 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
       }
       initialized = true;
       frameToken = frame.token;
+      if (typeof frame.maxToolCalls === "number" && Number.isInteger(frame.maxToolCalls) && frame.maxToolCalls > 0) {
+        maxToolCalls = frame.maxToolCalls;
+      }
       void runScript(frame);
       return;
     }

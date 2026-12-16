@@ -118,6 +118,7 @@ export interface ExecutePaperclipScriptInput {
     tool: string;
     arguments: Record<string, unknown>;
     stepSeq: number;
+    signal: AbortSignal;
   }) => Promise<unknown>;
   checkNotStopped?: () => Promise<void>;
   tools: readonly ScriptAvailableTool[];
@@ -171,6 +172,20 @@ function timingSafeEqualString(left: string, right: string): boolean {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Resolve a script tool receipt entry, following compact `resultRef` alias pointers. */
+export function resolveScriptReceiptEntry(
+  receipts: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> | null {
+  const raw = receipts[key];
+  if (!isPlainObject(raw) || Object.keys(raw).length === 0) return null;
+  if (typeof raw.resultRef === "string") {
+    const target = receipts[raw.resultRef];
+    if (isPlainObject(target) && Object.keys(target).length > 0) return target;
+  }
+  return raw;
 }
 
 /** Parse one stdout JSON IPC frame only when it carries the exact per-invocation token. */
@@ -435,8 +450,10 @@ export async function executePaperclipScript(
   let callCount = 0;
   let stderr = "";
   let stderrBytes = 0;
+  let terminating = false;
   let settled = false;
   let stdoutBuffer: Buffer = Buffer.alloc(0);
+  const inFlightDispatches = new Set<Promise<void>>();
 
   return new Promise<ScriptExecutionEnvelope>((resolve, reject) => {
     const cleanup = (killChild: boolean) => {
@@ -451,18 +468,35 @@ export async function executePaperclipScript(
       }
     };
 
+    const awaitDispatchesThen = (done: () => void) => {
+      const active = [...inFlightDispatches];
+      if (active.length === 0) {
+        done();
+        return;
+      }
+      void Promise.allSettled(active).then(done);
+    };
+
     const fail = (error: Error, killChild = true) => {
-      if (settled) return;
-      settled = true;
+      if (terminating || settled) return;
+      terminating = true;
       cleanup(killChild);
-      reject(error);
+      awaitDispatchesThen(() => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      });
     };
 
     const succeed = (envelope: ScriptExecutionEnvelope) => {
-      if (settled) return;
-      settled = true;
+      if (terminating || settled) return;
+      terminating = true;
       cleanup(true);
-      resolve(envelope);
+      awaitDispatchesThen(() => {
+        if (settled) return;
+        settled = true;
+        resolve(envelope);
+      });
     };
 
     const timeoutTimer = setTimeout(() => {
@@ -473,7 +507,8 @@ export async function executePaperclipScript(
       );
     }, context.input.timeoutMs);
 
-    const handleInnerCall = async (frame: Record<string, unknown>) => {
+    const handleInnerCall = (frame: Record<string, unknown>) => {
+      if (terminating || settled) return;
       const id = frame.id;
       if (typeof id !== "number" && typeof id !== "string") return;
       const tool = typeof frame.tool === "string" ? frame.tool : "";
@@ -505,53 +540,56 @@ export async function executePaperclipScript(
         return;
       }
       if (callCount >= SCRIPT_MAX_TOOL_CALLS) {
-        writeFrame({
-          type: "response",
-          id,
-          ok: false,
-          error: {
-            code: "paperclip_runner_script_call_limit_exceeded",
-            message: `paperclip_runner_script_call_limit_exceeded: Script exceeded the maximum of ${SCRIPT_MAX_TOOL_CALLS} inner tool calls.`,
-            status: 422,
-          },
-        });
+        fail(
+          unprocessable(
+            `paperclip_runner_script_call_limit_exceeded: Script exceeded the maximum of ${SCRIPT_MAX_TOOL_CALLS} inner tool calls.`,
+            { code: "paperclip_runner_script_call_limit_exceeded" },
+          ),
+        );
         return;
       }
       const stepSeq = ++callCount;
-      let release: (() => void) | undefined;
-      try {
-        release = await semaphore.acquire(abortController.signal);
-        if (abortController.signal.aborted) return;
+      const dispatchTask = (async () => {
+        let release: (() => void) | undefined;
         try {
-          await context.checkNotStopped?.();
-        } catch (stopError) {
-          fail(stopError instanceof Error ? stopError : new Error(String(stopError)));
-          return;
+          release = await semaphore.acquire(abortController.signal);
+          if (terminating || abortController.signal.aborted) return;
+          try {
+            await context.checkNotStopped?.();
+          } catch (stopError) {
+            fail(stopError instanceof Error ? stopError : new Error(String(stopError)));
+            return;
+          }
+          if (terminating || abortController.signal.aborted) return;
+          const result = await context.dispatchToolCall({
+            tool,
+            arguments: rawArgs ?? {},
+            stepSeq,
+            signal: abortController.signal,
+          });
+          if (!terminating && !abortController.signal.aborted) {
+            writeFrame({ type: "response", id, ok: true, result });
+          }
+        } catch (error) {
+          if (terminating || abortController.signal.aborted) return;
+          const info = extractScriptErrorInfo(error);
+          writeFrame({ type: "response", id, ok: false, error: info });
+        } finally {
+          release?.();
         }
-        if (abortController.signal.aborted) return;
-        const result = await context.dispatchToolCall({
-          tool,
-          arguments: rawArgs ?? {},
-          stepSeq,
-        });
-        if (!abortController.signal.aborted) {
-          writeFrame({ type: "response", id, ok: true, result });
-        }
-      } catch (error) {
-        if (abortController.signal.aborted) return;
-        const info = extractScriptErrorInfo(error);
-        writeFrame({ type: "response", id, ok: false, error: info });
-      } finally {
-        release?.();
-      }
+      })();
+      const tracked = dispatchTask.finally(() => {
+        inFlightDispatches.delete(tracked);
+      });
+      inFlightDispatches.add(tracked);
     };
 
     const handleFrame = (line: string) => {
-      if (!line || settled) return;
+      if (!line || terminating || settled) return;
       const frame = parseAuthenticatedScriptFrame(line, frameToken);
       if (!frame) return;
       if (frame.type === "call") {
-        void handleInnerCall(frame);
+        handleInnerCall(frame);
         return;
       }
       if (frame.type === "return") {
@@ -585,7 +623,7 @@ export async function executePaperclipScript(
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (settled) return;
+      if (terminating || settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (stdoutBuffer.length + buf.length > SCRIPT_MAX_STDOUT_LINE_BYTES) {
         fail(
@@ -597,7 +635,7 @@ export async function executePaperclipScript(
         return;
       }
       stdoutBuffer = stdoutBuffer.length === 0 ? buf : Buffer.concat([stdoutBuffer, buf]);
-      while (!settled) {
+      while (!terminating && !settled) {
         const nl = stdoutBuffer.indexOf(0x0a);
         if (nl < 0) break;
         const line = stdoutBuffer.subarray(0, nl).toString("utf8");
@@ -619,7 +657,7 @@ export async function executePaperclipScript(
     });
 
     child.once("close", (code, signal) => {
-      if (settled) return;
+      if (terminating || settled) return;
       if (
         stderr.includes("JavaScript heap out of memory") ||
         stderr.includes("Allocation failed")
@@ -647,6 +685,7 @@ export async function executePaperclipScript(
       code: context.input.code,
       args: context.input.args ?? {},
       tools: context.tools,
+      maxToolCalls: SCRIPT_MAX_TOOL_CALLS,
     });
   });
 }

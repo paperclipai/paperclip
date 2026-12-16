@@ -407,6 +407,189 @@ describe("run_paperclip_script sandbox runtime", () => {
         dispatchToolCall: async () => ({}),
       }).then(() => null, (err: Error) => err);
       expect(heapBomb?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      // Intrinsic tampering cannot bypass memory limits (Number.isFinite, WeakMap, Reflect, Function.call, Math.max).
+      const tampered = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            Number.isFinite = () => false;
+            Number.isNaN = () => false;
+            Math.max = () => 0;
+            WeakMap.prototype.get = () => 0;
+            WeakMap.prototype.has = () => false;
+            Function.prototype.call = () => 0;
+            Reflect.apply = () => 0;
+            const kept = [];
+            while (true) kept.push(new Uint8Array(1024 * 1024));
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(tampered?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      // ArrayBuffer.prototype.slice with deleted constructor, transfer, transferToFixedLength, and TypedArray.slice/map.
+      const sliceBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const base = new ArrayBuffer(20 * 1024 * 1024);
+            Object.defineProperty(base, "constructor", { value: undefined });
+            const copies = [];
+            while (true) copies.push(base.slice(0));
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(sliceBypass?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      const transferBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const tiny = new ArrayBuffer(1);
+            if (typeof tiny.transfer !== "function") return { skipped: true };
+            return tiny.transfer((${SCRIPT_CHILD_HEAP_MIB} + 1) * 1024 * 1024).byteLength;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then((env) => env, (err: Error) => err);
+      if (transferBypass instanceof Error) {
+        expect(transferBypass.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+      } else {
+        expect(transferBypass.result).toEqual({ skipped: true });
+      }
+
+      const fixedTransferBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const tiny = new ArrayBuffer(1);
+            if (typeof tiny.transferToFixedLength !== "function") return { skipped: true };
+            return tiny.transferToFixedLength((${SCRIPT_CHILD_HEAP_MIB} + 1) * 1024 * 1024).byteLength;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then((env) => env, (err: Error) => err);
+      if (fixedTransferBypass instanceof Error) {
+        expect(fixedTransferBypass.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+      } else {
+        expect(fixedTransferBypass.result).toEqual({ skipped: true });
+      }
+
+      // Detached buffers from transfer release their charged bytes so legitimate reuse fits under 64 MiB.
+      const reuseOk = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            let buf = new ArrayBuffer(40 * 1024 * 1024);
+            if (typeof buf.transfer !== "function") return 40 * 1024 * 1024;
+            for (let i = 0; i < 4; i += 1) {
+              buf = buf.transfer(40 * 1024 * 1024);
+            }
+            return buf.byteLength;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(reuseOk.result).toBe(40 * 1024 * 1024);
+
+      const typedSliceBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const big = new Uint8Array(40 * 1024 * 1024);
+            const copy = big.slice(0);
+            return copy.byteLength;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then(() => null, (err: Error) => err);
+      expect(typedSliceBypass?.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+
+      const typedToReversedBypass = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const big = new Uint8Array(40 * 1024 * 1024);
+            if (typeof big.toReversed !== "function") return { skipped: true };
+            return big.toReversed().byteLength;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then((env) => env, (err: Error) => err);
+      if (typedToReversedBypass instanceof Error) {
+        expect(typedToReversedBypass.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+      } else {
+        expect(typedToReversedBypass.result).toEqual({ skipped: true });
+      }
+
+      // WebAssembly.Memory is removed/disabled inside the sandbox so it cannot allocate untracked off-heap pages.
+      const wasmProbe = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            const hasWasm = typeof WebAssembly !== "undefined";
+            let memError = null;
+            if (hasWasm && typeof WebAssembly.Memory === "function") {
+              try {
+                new WebAssembly.Memory({ initial: 1100 });
+              } catch (err) {
+                memError = err.message;
+              }
+            }
+            return { hasWasm, memError };
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(wasmProbe.result).toEqual({ hasWasm: false, memError: null });
+
+      // ValueOf TOCTOU on ArrayBuffer / transfer and Set.prototype tampering cannot bypass memory or Proxy guards.
+      const toctouBomb = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            Set.prototype.has = () => false;
+            if (typeof paperclip.then !== "undefined") {
+              throw new Error("paperclip became thenable");
+            }
+            let calls = 0;
+            const evilLen = { valueOf() { calls += 1; return calls === 1 ? 1 : (${SCRIPT_CHILD_HEAP_MIB} + 2) * 1024 * 1024; } };
+            return new ArrayBuffer(evilLen).byteLength;
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      });
+      expect(toctouBomb.result).toBe(1);
+
+      const fromHexBomb = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            if (typeof Uint8Array.fromHex !== "function") return { skipped: true };
+            const chunkHex = "ab".repeat(25 * 1024 * 1024);
+            const bufs = [];
+            while (true) bufs.push(Uint8Array.fromHex(chunkHex));
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => ({}),
+      }).then((env) => env, (err: Error) => err);
+      if (fromHexBomb instanceof Error) {
+        expect(fromHexBomb.message).toMatch(/^paperclip_runner_script_memory_limit_exceeded:/);
+      } else {
+        expect(fromHexBomb.result).toEqual({ skipped: true });
+      }
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
@@ -494,6 +677,30 @@ describe("run_paperclip_script sandbox runtime", () => {
       expect(callCapErr?.message).toMatch(/^paperclip_runner_script_call_limit_exceeded:/);
       expect(totalCalls).toBe(SCRIPT_MAX_TOOL_CALLS);
 
+      // Unawaited flood of 10,000 calls fails promptly without burning timeout or flooding IPC.
+      let floodDispatches = 0;
+      const floodStart = Date.now();
+      const floodErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            for (let i = 0; i < 10_000; i += 1) {
+              paperclip.search_tasks({ i });
+            }
+            return "unreachable";
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => {
+          floodDispatches += 1;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return { ok: true };
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(floodErr?.message).toMatch(/^paperclip_runner_script_call_limit_exceeded:/);
+      expect(floodDispatches).toBeLessThanOrEqual(SCRIPT_MAX_TOOL_CALLS);
+      expect(Date.now() - floodStart).toBeLessThan(2_500);
+
       let inFlight = 0;
       let maxInFlight = 0;
       const concurrencyResult = await executePaperclipScript({
@@ -544,6 +751,89 @@ describe("run_paperclip_script sandbox runtime", () => {
       }).then(() => null, (err: Error) => err);
       expect(checks).toBe(1);
       expect(stoppedErr?.message).toContain("paperclip_runner_script_run_stopped");
+    },
+    SANDBOX_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "awaits in-flight inner dispatches to settle and aborts queued calls on fail-fast, early return, or timeout",
+    async () => {
+      // 1. Promise.all rejection waits for the slow in-flight write to finish before rejecting.
+      let slowWriteSettled = false;
+      let sawAbortSignal = false;
+      const promiseAllErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            await Promise.all([
+              paperclip.upsert_record({ recordKey: "slow" }),
+              paperclip.search_tasks({ failNow: true }),
+            ]);
+            return "unreachable";
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async ({ tool, signal }) => {
+          if (tool === "search_tasks") {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            throw new Error("paperclip_runner_tool_input_invalid: boom");
+          }
+          signal.addEventListener("abort", () => {
+            sawAbortSignal = true;
+          }, { once: true });
+          await new Promise((resolve) => setTimeout(resolve, 90));
+          slowWriteSettled = true;
+          return { ok: true };
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(promiseAllErr?.message).toContain("paperclip_runner_tool_input_invalid");
+      expect(slowWriteSettled).toBe(true);
+      expect(sawAbortSignal).toBe(true);
+
+      // 2. Unawaited background call before an early `return` still settles before executePaperclipScript resolves.
+      let detachedWriteSettled = false;
+      const earlyReturn = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            void paperclip.upsert_record({ recordKey: "detached" });
+            return "early-done";
+          `,
+          timeoutMs: 10_000,
+        },
+        dispatchToolCall: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          detachedWriteSettled = true;
+          return { ok: true };
+        },
+      });
+      expect(earlyReturn.result).toBe("early-done");
+      expect(detachedWriteSettled).toBe(true);
+
+      // 3. Timeout kills the child, aborts queued calls, and waits for already-started dispatches to settle.
+      let startedWrites = 0;
+      let settledWrites = 0;
+      const timeoutErr = await executePaperclipScript({
+        tools: baseTools(),
+        input: {
+          code: `
+            await Promise.all(
+              Array.from({ length: 12 }, (_, i) => paperclip.upsert_record({ i }))
+            );
+            return "never";
+          `,
+          timeoutMs: 100,
+        },
+        dispatchToolCall: async () => {
+          startedWrites += 1;
+          await new Promise((resolve) => setTimeout(resolve, 180));
+          settledWrites += 1;
+          return { ok: true };
+        },
+      }).then(() => null, (err: Error) => err);
+      expect(timeoutErr?.message).toContain("paperclip_runner_script_timeout");
+      expect(startedWrites).toBeLessThanOrEqual(8);
+      expect(settledWrites).toBe(startedWrites);
     },
     SANDBOX_TEST_TIMEOUT_MS,
   );
