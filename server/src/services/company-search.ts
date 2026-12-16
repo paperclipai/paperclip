@@ -43,6 +43,7 @@ import { companySearchExtractService } from "./company-search-extract.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const SNIPPET_MAX_CHARS = 240;
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
@@ -545,14 +546,6 @@ function simpleTextCondition(fields: SQL[], containsPattern: string, tokenPatter
   return sql<boolean>`(${sql.join([...phraseConditions, ...tokenConditions], sql` OR `)})`;
 }
 
-function sqlBoundedPositiveInt(value: number, max: number): SQL {
-  const bounded = Math.min(Math.max(Math.trunc(value), 1), max);
-  if (!Number.isSafeInteger(bounded) || bounded < 1 || bounded > max) {
-    throw new RangeError(`Invalid SQL limit: ${String(value)}`);
-  }
-  return sql.raw(String(bounded));
-}
-
 export function companySearchBranchFetchLimit(limit: number, offset = 0) {
   const normalizedLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : COMPANY_SEARCH_MAX_LIMIT;
   const normalizedOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
@@ -596,8 +589,7 @@ export function companySearchService(db: Db) {
       }
 
       const fetchLimit = companySearchBranchFetchLimit(limit, offset);
-      const fetchLimitSql = sqlBoundedPositiveInt(fetchLimit, COMPANY_SEARCH_BRANCH_FETCH_LIMIT);
-      const fetchLimitLiteral = fetchLimitSql as unknown as number;
+      const fetchLimitSql = sqlPositiveIntLiteral(fetchLimit);
       const tokenPatternArray = sqlTextArray(taskSearch.patterns);
       const containsPattern = hasSearchText && tokens.length > 0 ? taskSearch.containsPattern : "__paperclip_no_match__";
       const tokenCount = tokens.length;
@@ -933,13 +925,13 @@ export function companySearchService(db: Db) {
             role: agents.role,
             createdAt: agents.createdAt,
             updatedAt: agents.updatedAt,
+            totalCount: sql<number>`count(*) OVER()::int`,
           })
           .from(agents)
           .where(and(eq(agents.companyId, companyId), simpleCondition))
           .orderBy(desc(agents.updatedAt), desc(agents.id))
-          .limit(fetchLimitLiteral);
-        const count = rows.length < fetchLimit ? rows.length : await countAgents(query);
-        return { rows, count };
+          .limit(fetchLimitSql as unknown as number);
+        return { rows, count: Number(rows[0]?.totalCount ?? 0) };
       }
 
       async function fetchProjectsWithCount() {
@@ -953,14 +945,19 @@ export function companySearchService(db: Db) {
             description: projects.description,
             createdAt: projects.createdAt,
             updatedAt: projects.updatedAt,
+            totalCount: sql<number>`count(*) OVER()::int`,
           })
           .from(projects)
           .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), projectCondition, projectReadCondition))
           .orderBy(desc(projects.updatedAt), desc(projects.id))
-          .limit(fetchLimitLiteral);
-        const count = rows.length < fetchLimit ? rows.length : await countProjects(query);
-        return { rows, count };
+          .limit(fetchLimitSql as unknown as number);
+        return { rows, count: Number(rows[0]?.totalCount ?? 0) };
       }
+
+      const artifactQuery = normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH);
+      const artifactContainsPattern = artifactQuery.length > 0
+        ? `%${artifactQuery.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
+        : "__paperclip_no_match__";
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
         if (options?.issueResultsOnly || !hasSearchText) return 0;
@@ -977,10 +974,10 @@ export function companySearchService(db: Db) {
           or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
           notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
           sql<boolean>`(
-            coalesce(${documents.title}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${documents.latestBody} ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
+            coalesce(${documents.title}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${documents.latestBody} ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
           )`,
           ...artifactIssueConditions,
         ];
@@ -989,10 +986,10 @@ export function companySearchService(db: Db) {
           eq(issueWorkProducts.type, "artifact"),
           eq(issueWorkProducts.provider, "paperclip"),
           sql<boolean>`(
-            ${issueWorkProducts.title} ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issueWorkProducts.summary}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
+            ${issueWorkProducts.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR coalesce(${issueWorkProducts.summary}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
           )`,
           ...artifactIssueConditions,
         ];
@@ -1000,10 +997,25 @@ export function companySearchService(db: Db) {
           eq(issueAttachments.companyId, companyId),
           isNull(issueAttachments.issueCommentId),
           isNotNull(assets.createdByAgentId),
+          sql<boolean>`NOT EXISTS (
+            SELECT 1
+            FROM ${issueWorkProducts} AS "dedupe_work_product"
+            WHERE "dedupe_work_product"."company_id" = ${issueAttachments.companyId}
+              AND "dedupe_work_product"."issue_id" = ${issueAttachments.issueId}
+              AND "dedupe_work_product"."type" = 'artifact'
+              AND "dedupe_work_product"."provider" = 'paperclip'
+              AND "dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text
+              AND (
+                "dedupe_work_product"."title" ILIKE ${artifactContainsPattern} ESCAPE '\\'
+                OR coalesce("dedupe_work_product"."summary", '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+                OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+                OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
+              )
+          )`,
           sql<boolean>`(
-            coalesce(${assets.originalFilename}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
-            OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
+            coalesce(${assets.originalFilename}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
           )`,
           ...artifactIssueConditions,
         ];
@@ -1055,13 +1067,10 @@ export function companySearchService(db: Db) {
         }
         const artifactFetchLimit = Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT);
         const result = await companyArtifactsService(db).list(companyId, {
-          q: normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH),
+          q: artifactQuery,
           limit: artifactFetchLimit,
         }, { issueConditions: issueFilters, readCondition: options?.issueReadCondition });
-        const exactFromRows =
-          result.nextCursor === null &&
-          normalizedQuery.length <= COMPANY_ARTIFACTS_MAX_QUERY_LENGTH;
-        const count = exactFromRows ? result.artifacts.length : await countArtifacts(query);
+        const count = result.nextCursor === null ? result.artifacts.length : await countArtifacts(query);
         return { rows: result.artifacts, count };
       }
 

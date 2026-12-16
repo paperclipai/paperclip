@@ -21,6 +21,7 @@ import type {
   RecordStatusOption,
 } from "@paperclipai/shared";
 import { badRequest } from "../../errors.js";
+import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import {
   assertDatabasePermission,
@@ -723,14 +724,6 @@ function decodePaginationCursor(cursor: string, expectedFingerprint: string): nu
 
 const MAX_QUERY_LIMIT = 200;
 
-function sqlPositiveLimitLiteral(value: number, max: number): number {
-  const bounded = Math.min(Math.max(Math.trunc(value), 1), max);
-  if (!Number.isSafeInteger(bounded) || bounded < 1 || bounded > max) {
-    throw badRequest("Invalid query limit");
-  }
-  return sql.raw(String(bounded)) as unknown as number;
-}
-
 async function executeQueryForDatabase(
   db: Db,
   companyId: string,
@@ -766,7 +759,9 @@ async function executeQueryForDatabase(
 
   const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
   const combinedWhere = and(...whereClauses);
-  const boundedLimitPlusOne = sqlPositiveLimitLiteral(limit + 1, MAX_QUERY_LIMIT + 1);
+  const boundedLimitPlusOne = sqlPositiveIntLiteral(
+    Math.min(limit + 1, MAX_QUERY_LIMIT + 1),
+  ) as unknown as number;
 
   const rowsQueryBase = db.select({ record: records }).from(records);
   const rowsQueryOrdered = (

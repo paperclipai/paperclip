@@ -37,6 +37,7 @@ import {
   type SchemaBlock,
 } from "@paperclipai/shared";
 import { badRequest, conflict } from "../errors.js";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import {
   buildChannelViewsQuery,
   listChannelViewsQuery,
@@ -89,14 +90,6 @@ export {
   validateWritableKvLabelsOrThrow,
   type EnsureChannelInput,
 };
-
-function sqlPositiveLimitLiteral(value: number, max: number): number {
-  const bounded = Math.min(Math.max(Math.trunc(value), 1), max);
-  if (!Number.isSafeInteger(bounded) || bounded < 1 || bounded > max) {
-    throw badRequest("Invalid channel query limit");
-  }
-  return sql.raw(String(bounded)) as unknown as number;
-}
 
 function isChannelAllowedByScopes(
   actor: Pick<HeadlessActorContext, "scopes">,
@@ -515,7 +508,7 @@ export async function listChannelThreads(
     .from(issues)
     .where(and(...issueConditions))
     .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
-    .limit(sqlPositiveLimitLiteral(limit, 200));
+    .limit(sqlPositiveIntLiteral(limit) as unknown as number);
 
   const pageViews = await loadHeadlessIssueViews(db, candidateRows);
   const pageIssueIds = pageViews.map((v) => v.id);
@@ -524,46 +517,34 @@ export async function listChannelThreads(
   const latestReplies = new Map<string, CommentView>();
 
   if (pageIssueIds.length > 0) {
-    const commentScope = and(
-      eq(issueComments.companyId, companyId),
-      inArray(issueComments.issueId, pageIssueIds),
-      isNull(issueComments.deletedAt),
-    );
-    const [countRows, latestCommentRows] = await Promise.all([
-      db
-        .select({
-          issueId: issueComments.issueId,
-          replyCount: sql<number>`count(*)::int`,
-        })
-        .from(issueComments)
-        .where(commentScope)
-        .groupBy(issueComments.issueId),
-      db
-        .selectDistinctOn([issueComments.issueId], {
-          id: issueComments.id,
-          issueId: issueComments.issueId,
-          body: issueComments.body,
-          authorType: issueComments.authorType,
-          authorUserId: issueComments.authorUserId,
-          authorAgentId: issueComments.authorAgentId,
-          actorProfile: issueComments.actorProfile,
-          kvLabels: issueComments.kvLabels,
-          schemaBlocks: issueComments.schemaBlocks,
-          noSync: issueComments.noSync,
-          createdAt: issueComments.createdAt,
-        })
-        .from(issueComments)
-        .where(commentScope)
-        .orderBy(
-          issueComments.issueId,
-          desc(issueComments.createdAt),
-          desc(issueComments.id),
+    const latestCommentRows = await db
+      .selectDistinctOn([issueComments.issueId], {
+        replyCount: sql<number>`count(*) OVER (PARTITION BY ${issueComments.issueId})::int`,
+        id: issueComments.id,
+        issueId: issueComments.issueId,
+        body: issueComments.body,
+        authorType: issueComments.authorType,
+        authorUserId: issueComments.authorUserId,
+        authorAgentId: issueComments.authorAgentId,
+        actorProfile: issueComments.actorProfile,
+        kvLabels: issueComments.kvLabels,
+        schemaBlocks: issueComments.schemaBlocks,
+        noSync: issueComments.noSync,
+        createdAt: issueComments.createdAt,
+      })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.companyId, companyId),
+          inArray(issueComments.issueId, pageIssueIds),
+          isNull(issueComments.deletedAt),
         ),
-    ]);
-
-    for (const row of countRows) {
-      replyCounts.set(row.issueId, Number(row.replyCount ?? 0));
-    }
+      )
+      .orderBy(
+        issueComments.issueId,
+        desc(issueComments.createdAt),
+        desc(issueComments.id),
+      );
 
     const identifierByIssueId = new Map(
       pageViews.map((v) => [v.id, v.identifier]),
@@ -571,6 +552,7 @@ export async function listChannelThreads(
     const cursorByIssueId = new Map(pageViews.map((v) => [v.id, v.cursor]));
 
     for (const c of latestCommentRows) {
+      replyCounts.set(c.issueId, Number(c.replyCount ?? 0));
       latestReplies.set(
         c.issueId,
         serializeCommentView(

@@ -942,8 +942,8 @@ describeEmbeddedPostgres("GET /companies/:companyId/channels fast path", () => {
     const commentQueries = captured.queries.filter((q) =>
       /\bfrom\s+"issue_comments"(?=\s|$)/i.test(q.query),
     );
-    expect(commentQueries).toHaveLength(2);
-    expect(commentQueries.some((q) => /\bgroup by\b/i.test(q.query))).toBe(true);
-    expect(commentQueries.some((q) => /\bdistinct on\b/i.test(q.query))).toBe(true);
+    expect(commentQueries).toHaveLength(1);
+    expect(commentQueries[0]!.query).toMatch(/\bdistinct on\b/i);
+    expect(commentQueries[0]!.query).toMatch(/\bcount\(\*\)\s+over\s*\(/i);
   });
 });
