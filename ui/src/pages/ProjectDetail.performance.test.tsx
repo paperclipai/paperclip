@@ -72,7 +72,10 @@ vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBrea
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
 }));
-vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({ useShowAgentCreatedTasks: () => false }));
+const showAgentCreatedTasksState = vi.hoisted(() => ({ value: false }));
+vi.mock("@/hooks/useShowAgentCreatedTasks", () => ({
+  useShowAgentCreatedTasks: () => showAgentCreatedTasksState.value,
+}));
 vi.mock("@/hooks/useSharedPolling", () => ({
   useSharedPollingQuery: () => ({ enabled: false, refetchInterval: false }),
   usePublishSharedQueryData: () => {},
@@ -213,6 +216,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     route.params = { companyPrefix: "ACME", projectId: "platform-core" };
     route.pathname = "/ACME/projects/platform-core/issues";
     route.search = "";
+    showAgentCreatedTasksState.value = false;
 
     const never = () => new Promise<never>(() => {});
     api.getProject.mockImplementation(never);
@@ -564,7 +568,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(secondaryProject);
     api.listExecutionWorkspaces.mockResolvedValue([]);
-    api.listIssues.mockResolvedValue([
+    api.listAllIssues.mockResolvedValue([
       createIssue({
         id: "issue-secondary-ws",
         companyId: COMPANY_ID,
@@ -586,8 +590,180 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Workspaces");
     });
-    expect(api.listIssues).toHaveBeenCalledTimes(1);
-    expect(api.listAllIssues).not.toHaveBeenCalled();
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        projectId: PROJECT_ID,
+        includeRoutineExecutions: true,
+        includeAgentCreatedTasks: true,
+      }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(api.listIssues).not.toHaveBeenCalled();
+  });
+
+  it("reuses the bounded project issues cache across Tasks <-> Workspaces when showAgentCreatedTasks=true with zero unbounded list calls", async () => {
+    showAgentCreatedTasksState.value = true;
+    const secondaryWorkspace = makeWorkspace({
+      id: "workspace-secondary",
+      name: "secondary-checkout",
+      isPrimary: false,
+    });
+    const project = makeProject({
+      workspaces: [makeWorkspace(), secondaryWorkspace],
+    });
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(project);
+    api.listAllIssues.mockResolvedValue([
+      createIssue({
+        id: "issue-secondary-agent",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        createdByAgentId: "agent-1",
+        projectWorkspaceId: secondaryWorkspace.id,
+        executionWorkspaceId: null,
+        title: "Agent secondary task",
+      }),
+    ]);
+
+    // 1. Start on Tasks tab with showAgentCreatedTasks=true -> single bounded listAll fetch.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Agent secondary task");
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listIssues).not.toHaveBeenCalled();
+
+    // 2. Switch to Workspaces tab -> reuses warm [..., true] cache with 0 extra issue fetches.
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(`project:${secondaryWorkspace.id}`);
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listIssues).not.toHaveBeenCalled();
+
+    // 3. Switch back to Tasks tab -> still fresh, 0 extra issue fetches.
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Agent secondary task");
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listIssues).not.toHaveBeenCalled();
+  });
+
+  it("uses bounded listAll (never unbounded list) on Workspaces when showAgentCreatedTasks=false and avoids refetches when bouncing between tabs", async () => {
+    showAgentCreatedTasksState.value = false;
+    const secondaryWorkspace = makeWorkspace({
+      id: "workspace-secondary",
+      name: "secondary-checkout",
+      isPrimary: false,
+    });
+    const project = makeProject({
+      workspaces: [makeWorkspace(), secondaryWorkspace],
+    });
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(project);
+    api.listAllIssues.mockImplementation(async (_companyId, filters) => {
+      if (filters.includeAgentCreatedTasks === false) {
+        return [
+          createIssue({
+            id: "issue-human",
+            companyId: COMPANY_ID,
+            projectId: PROJECT_ID,
+            title: "Human task",
+          }),
+        ];
+      }
+      return [
+        createIssue({
+          id: "issue-human",
+          companyId: COMPANY_ID,
+          projectId: PROJECT_ID,
+          title: "Human task",
+        }),
+        createIssue({
+          id: "issue-agent-secondary",
+          companyId: COMPANY_ID,
+          projectId: PROJECT_ID,
+          createdByAgentId: "agent-1",
+          projectWorkspaceId: secondaryWorkspace.id,
+          executionWorkspaceId: null,
+          title: "Agent secondary task",
+        }),
+      ];
+    });
+
+    // 1. Tasks tab fetches filtered bounded listAll.
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Human task");
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listIssues).not.toHaveBeenCalled();
+
+    // 2. Switch to Workspaces tab -> fetches unfiltered bounded listAll (never unbounded list).
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(`project:${secondaryWorkspace.id}`);
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    expect(api.listIssues).not.toHaveBeenCalled();
+
+    // 3. Bounce Tasks -> Workspaces within staleTime -> 0 additional fetches.
+    route.pathname = "/ACME/projects/platform-core/issues";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    expect(api.listIssues).not.toHaveBeenCalled();
   });
 
   it("does not show a false-positive Workspaces tab for a default shared execution workspace whose projectWorkspaceId falls back to the issue", async () => {

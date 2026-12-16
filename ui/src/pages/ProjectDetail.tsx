@@ -379,7 +379,7 @@ export function ProjectDetail() {
     queryKey: [...queryKeys.issues.listByProject(resolvedCompanyId ?? "__none__", resolvedProjectId ?? "__none__"), showAgentCreatedTasks],
     queryFn: ({ signal }) => issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal }),
     enabled: Boolean(activeTab === "list" && resolvedCompanyId && resolvedProjectId),
-    staleTime: 15_000,
+    staleTime: 30_000,
   });
   const projectIssuesView = useQueryView(projectIssuesQuery);
   const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
@@ -420,12 +420,18 @@ export function ProjectDetail() {
     (needsFallbackWorkspaceProbe && hasNonPrimaryProjectWorkspaces && !canReuseTasksTabForWorkspaceProbe);
   const workspaceTabIssuesQuery = useQuery({
     queryKey: resolvedProjectId && resolvedCompanyId
-      ? queryKeys.issues.listByProject(resolvedCompanyId, resolvedProjectId)
+      ? [...queryKeys.issues.listByProject(resolvedCompanyId, resolvedProjectId), true]
       : ["issues", "__workspace-tab__", "disabled"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { projectId: resolvedProjectId! }),
+    queryFn: ({ signal }) =>
+      issuesApi.listAll(
+        resolvedCompanyId!,
+        { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: true },
+        { signal },
+      ),
     enabled: Boolean(
       resolvedCompanyId && resolvedProjectId && isolatedWorkspacesEnabled && shouldFetchUnfilteredWorkspaceIssues,
     ),
+    staleTime: 30_000,
   });
   const { data: workspaceTabIssues = EMPTY_PROJECT_ISSUES, isLoading: isWorkspaceTabIssuesLoading } = workspaceTabIssuesQuery;
   const workspaceTabIssuesView = useQueryView(workspaceTabIssuesQuery);
