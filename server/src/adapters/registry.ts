@@ -126,6 +126,7 @@ import {
   agentConfigurationDoc as openclawGatewayAgentConfigurationDoc,
   models as openclawGatewayModels,
 } from "@paperclipai/adapter-openclaw-gateway";
+import { gatewayAdapterNetwork } from "./gateway-network.js";
 import { listCodexModels, refreshCodexModels } from "./codex-models.js";
 import { listCursorModels } from "./cursor-models.js";
 import {
@@ -950,7 +951,7 @@ const kimiLocalAdapter: ServerAdapterModule = {
 };
 
 const hermesGatewayAdapter: ServerAdapterModule = {
-  ...createHermesGatewayServerAdapter(),
+  ...createHermesGatewayServerAdapter({ network: gatewayAdapterNetwork }),
   runtimeToolDelivery: "invocation_context",
 };
 
@@ -962,8 +963,8 @@ const hermesLocalAdapter: ServerAdapterModule = {
 const openclawGatewayAdapter: ServerAdapterModule = {
   type: "openclaw_gateway",
   runtimeToolDelivery: "invocation_context",
-  execute: openclawGatewayExecute,
-  testEnvironment: openclawGatewayTestEnvironment,
+  execute: (ctx) => openclawGatewayExecute(ctx, gatewayAdapterNetwork()),
+  testEnvironment: (ctx) => openclawGatewayTestEnvironment(ctx, gatewayAdapterNetwork()),
   models: openclawGatewayModels,
   supportsLocalAgentJwt: false,
   supportsInstructionsBundle: false,
