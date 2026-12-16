@@ -1043,7 +1043,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   ) {
     if (run.status !== "queued") return run;
     const claimStartMs = Date.now();
-    const queueWaitBeforeClaimMs = Math.max(0, claimStartMs - new Date(run.createdAt).getTime());
+    const runCreatedAtMs = new Date(run.createdAt).getTime();
+    const runnableSinceMs = run.scheduledRetryAt
+      ? Math.max(runCreatedAtMs, new Date(run.scheduledRetryAt).getTime())
+      : runCreatedAtMs;
+    const queueWaitBeforeClaimMs = Math.max(0, claimStartMs - runnableSinceMs);
+    const runAgeBeforeClaimMs = Math.max(0, claimStartMs - runCreatedAtMs);
     // Every start path ends here (dispatch passes, executeRun of a queued run,
     // a delivered continuation). A server whose run admission is closed (it
     // received SIGTERM and is draining) or that yields new starts to a
@@ -2016,6 +2021,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         claimPath: queuedCommentClaim ? "queued_comment" : nativeReviewContext ? "native_review" : "ordinary",
         hadPredecessorExecutionRun,
         queueWaitBeforeClaimMs,
+        runAgeBeforeClaimMs,
         batch1Ms,
         batch2Ms,
         stalenessMs,
