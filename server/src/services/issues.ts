@@ -5416,15 +5416,15 @@ async function readIssueBlockerAttentionBatch(
     }
     if (node.assigneeUserId && node.status !== "cancelled") {
       return {
-        covered: true,
+        covered: false,
         stalled: false,
         sampleBlockerIdentifier: nodeSample,
         sampleStalledBlockerIdentifier: null,
+        terminalBlockerIssueId: node.id,
       };
     }
     if (node.status === "in_review") {
-      const hasWaitingPath =
-        activeIssueIds.has(node.id) || Boolean(node.assigneeUserId);
+      const hasWaitingPath = activeIssueIds.has(node.id);
       if (hasWaitingPath) {
         return {
           covered: true,
@@ -5547,7 +5547,7 @@ async function readIssueBlockerAttentionBatch(
 
   const nodeHasLiveWork = (node: IssueBlockerAttentionNode) =>
     node.status === "in_progress" || activeIssueIds.has(node.id) ||
-    explicitWaitingIssueIds.has(node.id) || Boolean(node.assigneeUserId);
+    explicitWaitingIssueIds.has(node.id);
   const observedChildHasLiveWork = (parentId: string) =>
     [...observedChildrenByParent.get(parentId) ?? []].some(id => {
       const node = observedNodes.get(id);
@@ -6785,6 +6785,7 @@ async function listIssueBlockedInboxAttentionMap(
     pendingInteractions,
     pendingApprovals,
     openRecoveryIssues,
+    surfaceUserAssignedBlockers: true,
     now: new Date(),
   });
   const findingByIssueId = new Map<string, IssueLivenessFinding>();
@@ -6977,7 +6978,8 @@ async function listIssueBlockedInboxAttentionMap(
             )
           : issuesById.get(finding.recoveryIssueId);
       const ownerAgentId =
-        finding.state === "blocked_by_unassigned_issue"
+        finding.state === "blocked_by_unassigned_issue" ||
+        finding.state === "blocked_by_user_assigned_issue"
           ? null
           : (finding.recommendedOwnerAgentId ??
             row.assigneeAgentId ??
@@ -6990,6 +6992,7 @@ async function listIssueBlockedInboxAttentionMap(
           reason: finding.state as IssueBlockedInboxAttention["reason"],
           severity:
             finding.state === "blocked_by_assigned_backlog_issue" ||
+            finding.state === "blocked_by_user_assigned_issue" ||
             finding.state === "in_review_without_action_path"
               ? "high"
               : finding.severity === "critical"
@@ -7011,6 +7014,8 @@ async function listIssueBlockedInboxAttentionMap(
               switch (finding.state) {
                 case "blocked_by_unassigned_issue":
                   return "Assign blocker";
+                case "blocked_by_user_assigned_issue":
+                  return "Complete blocker";
                 case "blocked_by_assigned_backlog_issue":
                   return "Resume parked blocker";
                 case "blocked_by_uninvokable_assignee":

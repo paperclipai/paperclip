@@ -576,6 +576,7 @@ export type IssueBlockedInboxSeverity = "critical" | "high" | "medium" | "low";
 
 export type IssueBlockedInboxReason =
   | "blocked_by_unassigned_issue"
+  | "blocked_by_user_assigned_issue"
   | "blocked_by_assigned_backlog_issue"
   | "blocked_by_uninvokable_assignee"
   | "blocked_by_cancelled_issue"

@@ -162,6 +162,7 @@ export const issueBlockedInboxSeveritySchema = z.enum([
 
 export const issueBlockedInboxReasonSchema = z.enum([
   "blocked_by_unassigned_issue",
+  "blocked_by_user_assigned_issue",
   "blocked_by_assigned_backlog_issue",
   "blocked_by_uninvokable_assignee",
   "blocked_by_cancelled_issue",

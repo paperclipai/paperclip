@@ -420,7 +420,7 @@ export function referenceClassifyIssueGraphLiveness(input: IssueGraphLivenessInp
   }
 
   function hasExplicitWaitingPath(issue: IssueLivenessIssueInput) {
-    return Boolean(issue.assigneeUserId) ||
+    return (!input.surfaceUserAssignedBlockers && Boolean(issue.assigneeUserId)) ||
       hasScheduledIssueMonitorPath(issue, nowMs) ||
       hasActiveExecutionPath(issue.companyId, issue.id, activeRuns, queuedWakeRequests) ||
       hasWaitingPath(issue.companyId, issue.id, pendingInteractions) ||
@@ -522,6 +522,21 @@ export function referenceClassifyIssueGraphLiveness(input: IssueGraphLivenessInp
     }
 
     if (hasExplicitWaitingPath(blocker)) return null;
+
+    if (input.surfaceUserAssignedBlockers && blocker.assigneeUserId) {
+      return finding({
+        issue: source,
+        state: "blocked_by_user_assigned_issue",
+        reason: `${issueLabel(source)} is waiting for user-assigned issue ${issueLabel(blocker)}.`,
+        dependencyPath,
+        recoveryIssue: blocker,
+        recommendedOwnerCandidateAgentIds: ownerCandidates.map((candidate) => candidate.agentId),
+        recommendedOwnerCandidates: ownerCandidates,
+        recommendedAction:
+          `Complete ${issueLabel(blocker)}, reassign it, or remove it from ${issueLabel(source)}'s blockers if it is no longer required.`,
+        blockerIssueId: blocker.id,
+      });
+    }
 
     if (blocker.status === "in_review") {
       return reviewFinding(source, blocker, dependencyPath);

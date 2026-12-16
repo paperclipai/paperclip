@@ -362,7 +362,7 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     });
   });
 
-  it("treats a human-owned backlog blocker as a covered waiting path", async () => {
+  it("treats a human-owned backlog blocker as attention owned by that user", async () => {
     const { companyId } = await createCompany("PBU");
     const parentId = await insertIssue({ companyId, identifier: "PBU-1", title: "Parent", status: "blocked" });
     const blockerId = await insertIssue({
@@ -377,11 +377,11 @@ describeEmbeddedPostgres("issue blocker attention", () => {
     const parent = (await svc.list(companyId, { status: "blocked" })).find((issue) => issue.id === parentId);
 
     expect(parent?.blockerAttention).toMatchObject({
-      state: "covered",
-      reason: "active_dependency",
+      state: "needs_attention",
+      reason: "attention_required",
       unresolvedBlockerCount: 1,
-      coveredBlockerCount: 1,
-      attentionBlockerCount: 0,
+      coveredBlockerCount: 0,
+      attentionBlockerCount: 1,
       sampleBlockerIdentifier: "PBU-2",
     });
   });
@@ -972,6 +972,31 @@ describeEmbeddedPostgres("issue blocker attention", () => {
       redaction: { secretFieldsOmitted: true },
     });
     await expect(svc.count(companyId, { attention: "blocked" })).resolves.toBe(1);
+  });
+
+  it("returns blocked inbox attention owned by a user-assigned blocker", async () => {
+    const { companyId } = await createCompany("BIU");
+    const parentId = await insertIssue({ companyId, identifier: "BIU-1", title: "Blocked source", status: "blocked" });
+    const blockerId = await insertIssue({
+      companyId,
+      identifier: "BIU-2",
+      title: "User-owned blocker",
+      status: "todo",
+      assigneeUserId: "board-user-1",
+    });
+    await block({ companyId, blockerIssueId: blockerId, blockedIssueId: parentId });
+
+    const rows = await svc.list(companyId, { attention: "blocked" });
+    const parent = rows.find((issue) => issue.id === parentId);
+
+    expect(parent?.blockedInboxAttention).toMatchObject({
+      state: "needs_attention",
+      reason: "blocked_by_user_assigned_issue",
+      severity: "high",
+      owner: { type: "user", agentId: null, userId: "board-user-1" },
+      action: { label: "Complete blocker" },
+      leafIssue: { id: blockerId, identifier: "BIU-2" },
+    });
   });
 
   it("surfaces cancelled-blocker attention on an assigned todo source", async () => {
