@@ -251,12 +251,17 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     expect(catalogQueries[0]!.query.toLowerCase()).toContain("exists");
     expect(catalogQueries[0]!.query).not.toContain("COMPOSIO_MANAGE_CONNECTIONS");
 
+    const boundedDiscoveryIndexes = new Set([
+      "tool_catalog_entries_connection_name_uq",
+      "tool_catalog_entries_company_active_tool_name_idx",
+    ]);
+
     const planDb = createDb(connectionString, { maxConnections: 1 });
     try {
       const catalogPlan = await explainGenericPlan(planDb, catalogQueries[0]!);
       const catalogScanNodes = catalogPlan.filter((node) => node.relation === "tool_catalog_entries");
       expect(catalogScanNodes.length).toBeGreaterThan(0);
-      expect(catalogScanNodes.every((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
+      expect(catalogScanNodes.every((node) => Boolean(node.index && boundedDiscoveryIndexes.has(node.index)))).toBe(true);
       expect(catalogPlan.some((node) => node.type === "Aggregate" || node.type === "Unique")).toBe(false);
     } finally {
       await planDb.$client.end();
@@ -305,7 +310,7 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
       const missPlan = await explainGenericPlan(missPlanDb, missCatalogQuery!);
       const missScans = missPlan.filter((node) => node.relation === "tool_catalog_entries");
       expect(missScans.length).toBeGreaterThan(0);
-      expect(missScans.every((node) => node.index === "tool_catalog_entries_connection_name_uq")).toBe(true);
+      expect(missScans.every((node) => Boolean(node.index && boundedDiscoveryIndexes.has(node.index)))).toBe(true);
     } finally {
       await missPlanDb.$client.end();
     }

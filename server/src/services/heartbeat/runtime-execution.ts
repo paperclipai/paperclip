@@ -1,3 +1,4 @@
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
@@ -955,7 +956,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             input.effects.onLegacyAdapterEntered();
-            return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
+            return withRemoteCommandAdapter(agent.adapterType, () => withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
               agentIdentity,
               observability,
@@ -1036,7 +1037,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 });
               },
               authToken: authToken ?? undefined,
-            }));
+            })));
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };

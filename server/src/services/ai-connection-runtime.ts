@@ -1,3 +1,4 @@
+import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import { managedAiHomeEnvironment } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 export { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
@@ -489,7 +490,7 @@ export async function prepareManagedAiRuntime(
     }
     const projected = routing ? managedProviderRouting(routing, harness, value, typeof input.config.model === "string" ? input.config.model : "") : undefined;
     if (projected) {
-      const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+      const customHeaders = env.ANTHROPIC_CUSTOM_HEADERS ?? (await serverEnvironmentForRuns()).ANTHROPIC_CUSTOM_HEADERS;
       Object.assign(env, projected.env);
       if (projected.env.ANTHROPIC_CUSTOM_HEADERS && customHeaders !== undefined) {
         // Preserve secret references until adapter resolution; the adapter merges
