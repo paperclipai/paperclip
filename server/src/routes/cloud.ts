@@ -3,6 +3,7 @@ import { forbidden, HttpError, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { CloudPortfolioError, type CloudPortfolioPhase } from "../services/cloud-portfolio-error.js";
 import {
+  cloudTenantServerCallHeaders,
   getCloudStackContext,
   type CloudInstanceEnv,
 } from "../services/cloud-instance.js";
@@ -56,8 +57,8 @@ export function cloudRoutes(opts: {
       });
     }
 
-    const tenantToken = runtimeEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim();
-    if (!context.cloudOrigin || !context.stackId || !tenantToken) {
+    const tenantCallHeaders = cloudTenantServerCallHeaders(runtimeEnv);
+    if (!context.cloudOrigin || !context.stackId || !tenantCallHeaders) {
       throw new HttpError(503, "Paperclip Cloud portfolio is not configured", {
         code: "cloud_portfolio_not_configured",
       });
@@ -118,9 +119,11 @@ export function cloudRoutes(opts: {
         try {
           upstream = await fetchImpl(portfolioUrl, {
             method: "GET",
+            // Never carry the server credentials to a redirect target.
+            redirect: "error",
             headers: {
               accept: "application/json",
-              authorization: `Bearer ${tenantToken}`,
+              ...tenantCallHeaders,
               "x-paperclip-cloud-user-id": actorUserId,
               "x-paperclip-cloud-stack-id": context.stackId,
             },

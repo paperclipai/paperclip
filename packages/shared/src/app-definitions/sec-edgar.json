@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "slug": "sec-edgar",
+  "name": "SEC EDGAR",
+  "description": "Look up US public company CIKs, SEC filings (10-K, 10-Q, 8-K), XBRL financial facts, and full-text EDGAR search via official SEC APIs.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/sec-edgar.svg"
+  },
+  "urlPatterns": [
+    "https://data.sec.gov/*",
+    "https://www.sec.gov/*",
+    "https://efts.sec.gov/*"
+  ],
+  "docsUrl": "https://www.sec.gov/search-filings/edgar-application-programming-interfaces",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.sec.gov/search-filings/edgar-application-programming-interfaces",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "sec_edgar_lookup_ticker",
+      "sec_edgar_get_company_submissions",
+      "sec_edgar_get_company_concept",
+      "sec_edgar_get_xbrl_frame",
+      "sec_edgar_search_filings"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "sec-edgar-default-v1",
+    "version": 1,
+    "title": "Tell agents to use SEC EDGAR",
+    "text": "Use SEC EDGAR for read-only US public company research, CIK resolution, filing history, and XBRL financial metrics. Resolve tickers to 10-digit CIKs before querying submissions or XBRL concepts, send only non-secret public search parameters, and wait briefly before retrying if SEC EDGAR rate limits or times out."
+  },
+  "methods": [
+    {
+      "key": "public-rest",
+      "label": "Connect SEC EDGAR",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to official public SEC EDGAR APIs with no API key required.",
+      "defaults": {
+        "serverUrl": "https://data.sec.gov"
+      },
+      "guidanceMd": "SEC EDGAR APIs are public and require no API key. Optionally provide a contact email for the SEC-required User-Agent header under Advanced settings.",
+      "riskTier": "S1",
+      "askFirstRiskLevels": [],
+      "tenantFields": [
+        {
+          "key": "contactEmail",
+          "label": "Contact email (optional)",
+          "type": "text",
+          "advanced": true,
+          "placeholder": "contact@yourcompany.com",
+          "helperMd": "Optional contact email included in the SEC-required User-Agent header."
+        }
+      ],
+      "consoleLinks": {
+        "docs": "https://www.sec.gov/search-filings/edgar-application-programming-interfaces"
+      }
+    }
+  ]
+}

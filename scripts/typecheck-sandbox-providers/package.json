@@ -5,5 +5,10 @@
   "packageManager": "pnpm@9.15.4",
   "engines": {
     "node": ">=24.11.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "@paperclipai/plugin-createos>tar": "8.1.7"
+    }
   }
 }

@@ -658,7 +658,7 @@ export async function heldConversationComments(
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
-  issue: { id: string; companyId: string; conversationAgentId: string | null },
+  issue: { id: string; companyId: string; conversationAgentId: string | null; projectId?: string | null },
   enqueue: (
     agentId: string,
     options: {
@@ -675,18 +675,29 @@ export async function deliverConversationComments(
   options: { onDeferredDeadline?: (at: number) => void } = {},
 ) {
   if (!issue.conversationAgentId) return;
-  const canDeliver = async (connection: Db): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
-    const [agent] = await connection.select().from(agents).where(and(
+  const canDeliver = async (
+    connection: Db,
+    prefetchedAgent?: typeof agents.$inferSelect,
+  ): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
+    const agent = prefetchedAgent ?? (await connection.select().from(agents).where(and(
       eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
-    ));
+    )))[0];
+    if (!agent) {
+      return evaluateAgentInvokabilityFromDb(connection, agent);
+    }
     // Match queue admission: setup may retain accepted work, but a pause or
     // invalid reporting chain must leave the durable comment outbox untouched.
-    const invokability = await evaluateAgentInvokabilityFromDb(connection,
-      agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
-    if (!invokability.invokable || !agent) return invokability;
+    // Overlap invokability and daily-cap hold reads; check invokability first.
+    const [invokability, hold] = await Promise.all([
+      evaluateAgentInvokabilityFromDb(
+        connection,
+        isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent,
+      ),
+      conversationDeliveryHold(connection, agent),
+    ]);
+    if (!invokability.invokable) return invokability;
     // A reached daily limit is a temporary hold, not a reason to consume the
     // message: admission would record it as a terminal skip.
-    const hold = await conversationDeliveryHold(connection, agent);
     if (!hold) return invokability;
     options.onDeferredDeadline?.(hold.retryAt);
     return { invokable: false, reason: hold.reason };
@@ -699,12 +710,17 @@ export async function deliverConversationComments(
         sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
       );
       if (!locks[0]?.acquired) return "retry" as const;
-      for (const comment of await undeliveredConversationComments(
-        tx as unknown as Db,
-        issue.companyId,
-        issue.id,
-      )) {
-        if (!(await canDeliver(tx as unknown as Db)).invokable) return "deferred" as const;
+      const [undelivered, [prefetchedAgent]] = await Promise.all([
+        undeliveredConversationComments(tx as unknown as Db, issue.companyId, issue.id),
+        tx.select().from(agents).where(and(
+          eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
+        )),
+      ]);
+      for (let i = 0; i < undelivered.length; i += 1) {
+        const comment = undelivered[i]!;
+        if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
+          return "deferred" as const;
+        }
         await resumeConversationForReset(db, comment);
         try {
           await enqueue(issue.conversationAgentId!, {
@@ -717,6 +733,7 @@ export async function deliverConversationComments(
             payload: { issueId: issue.id, commentId: comment.id },
             contextSnapshot: {
               issueId: issue.id,
+              ...(issue.projectId ? { projectId: issue.projectId } : {}),
               taskKey: issue.id,
               commentId: comment.id,
               wakeCommentId: comment.id,

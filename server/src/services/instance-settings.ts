@@ -1,3 +1,4 @@
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -550,8 +551,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
       general: toGeneralView(row.general),
       experimental: toExperimentalView(row.experimental),
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
+      createdAt: new Date(row.createdAt.getTime()),
+      updatedAt: new Date(row.updatedAt.getTime()),
     } as InstanceSettings;
   }
   async function getOrCreateRow(runner: InstanceSettingsWriteDb = db) {
@@ -593,7 +594,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
-    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner));
+    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
   }
 
   return {
@@ -699,6 +700,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const [updated] = await db.transaction(async tx => {
         await announceInstanceSettingsChange(tx);
         if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
+        await notifyPluginAvailability(tx);
         if (patch.enableMcpTasks !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpClientMirror);

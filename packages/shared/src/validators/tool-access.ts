@@ -152,6 +152,16 @@ export const toolCredentialSecretRefSchema = z.object({
   expiresAt: z.string().datetime({ offset: true }).optional(),
 });
 
+/** The account's display name and provider id are all a caller may set. Paperclip writes everything else. */
+export const createConnectionInstallationSchema = z.object({
+  providerTenant: z.object({
+    name: z.string().trim().min(1).max(200).optional(),
+    externalId: z.string().trim().min(1).max(400).optional(),
+  }).strict().optional(),
+  credentialSecretRefs: z.array(toolCredentialSecretRefSchema).max(50).optional(),
+  isDefault: z.boolean().optional(),
+}).strict();
+
 export const mcpConnectionCredentialRefSchema = z.object({
   name: z.string().trim().min(1).max(120),
   secretId: z.string().guid(),

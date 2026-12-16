@@ -177,6 +177,22 @@ describe("workspace provider call failures", () => {
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });
 
+  it.each([true, false])("names an unfinished project authentication check and claims an automatic retry only when one continues (%s)", continuesAutomatically => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(16),
+      recoveryOwner: null,
+      continuesAutomatically,
+      sourceRun: { id: id(17), status: "failed", errorCode: "managed_project_auth_check_unavailable" },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Environment check did not finish");
+    expect(notice.body).toContain("no agent work started");
+    if (continuesAutomatically) expect(notice.body).toContain("Paperclip tries again automatically.");
+    else {
+      expect(notice.body).not.toMatch(/tries again automatically/);
+      expect(notice.body).toContain("Press Retry to start it again.");
+    }
+  });
+
   it("names incomplete workspace storage without claiming a retry that recovery did not schedule", () => {
     const saved = readWorkspaceProviderFailure({
       workspaceProviderFailure: { kind: "provider", reason: "remote_incomplete", retryable: true },
@@ -225,6 +241,31 @@ describe("workspace provider call failures", () => {
         errorSummary: workspaceProviderFailureMessage(saved) },
     });
     expect(JSON.stringify(notice.presentation)).toContain("Agent computer was still updating");
+    expect(notice.body).toContain("no agent work started");
+    expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("retries an unavailable runtime as a transient setup code and names it when retries exhaust", async () => {
+    const failure = workspaceProviderCallFailure(await providerRejection(
+      new PluginWorkspaceOperationError("runtime_unavailable", "private placement detail")));
+    expect(failure.summary()).toEqual({ kind: "provider", reason: "runtime_unavailable", retryable: true });
+    expect(failure.message).toBe("The selected runtime is not ready; retry the same workspace once it is ready");
+    expect(failure.message).not.toContain("private");
+    expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_runtime_unavailable");
+
+    const saved = readWorkspaceProviderFailure({ workspaceProviderFailure: failure.summary() });
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved }),
+      recoveryActionId: id(18),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(19),
+        status: "failed",
+        errorCode: "workspace_runtime_unavailable",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
+    });
+    expect(JSON.stringify(notice.presentation)).toContain("Agent computer was not ready");
     expect(notice.body).toContain("no agent work started");
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
   });

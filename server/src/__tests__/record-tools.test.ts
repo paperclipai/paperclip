@@ -656,4 +656,82 @@ describe("record tools", () => {
       ),
     ).rejects.toMatchObject({ status: 409, details: { code: "record_generation_conflict" } } satisfies Partial<HttpError>);
   });
+
+  it("streams disk-backed files via openFile on attach_record_file and cleans up on both success and failure", async () => {
+    const { mkdtemp, writeFile, rm, stat } = await import("node:fs/promises");
+    const os = await import("node:os");
+    const path = await import("node:path");
+
+    const api = fakeApi({
+      [`POST /companies/${COMPANY}/records/${RECORD_ID}/attachments`]: {
+        status: 201,
+        body: {
+          attachment: { assetId: ASSET_ID, filename: "walkthrough.mp4", contentType: "video/mp4", contentPath: `/api/assets/${ASSET_ID}/content` },
+          record: recDetail({ databasePath: "marketing/assets", recordKey: "hero-clip", generation: 4 }),
+        },
+      },
+    });
+
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "record-tools-stream-test-"));
+    const tempFile = path.join(tempDir, "walkthrough.mp4");
+    await writeFile(tempFile, Buffer.from("streamed-video-payload"));
+    let cleaned = false;
+
+    const res = (await callRecordTool(
+      {
+        ...base,
+        name: "attach_record_file",
+        arguments: { record: RECORD_ID, path: "clips/walkthrough.mp4", column: "file" },
+        openFile: async () => ({
+          filePath: tempFile,
+          filename: "walkthrough.mp4",
+          contentType: "application/octet-stream",
+          cleanup: async () => {
+            cleaned = true;
+            await rm(tempDir, { recursive: true, force: true });
+          },
+        }),
+      },
+      api.fetcher,
+    )) as Record<string, any>;
+
+    expect(res.attachment.assetId).toBe(ASSET_ID);
+    expect(cleaned).toBe(true);
+    await expect(stat(tempDir)).rejects.toThrow();
+    const uploadedFile = api.calls[0]?.formData?.get("file") as File;
+    expect(uploadedFile.name).toBe("walkthrough.mp4");
+    expect(uploadedFile.type).toBe("video/mp4");
+
+    const failApi = fakeApi({
+      [`POST /companies/${COMPANY}/records/${RECORD_ID}/attachments`]: {
+        status: 422,
+        body: { error: "File is larger than the 1 GB limit", code: "record_attachment_too_large" },
+      },
+    });
+    const failDir = await mkdtemp(path.join(os.tmpdir(), "record-tools-stream-fail-"));
+    const failFile = path.join(failDir, "huge.mp4");
+    await writeFile(failFile, Buffer.from("payload"));
+    let failCleaned = false;
+
+    await expect(
+      callRecordTool(
+        {
+          ...base,
+          name: "attach_record_file",
+          arguments: { record: RECORD_ID, path: "huge.mp4" },
+          openFile: async () => ({
+            filePath: failFile,
+            filename: "huge.mp4",
+            contentType: "video/mp4",
+            cleanup: async () => {
+              failCleaned = true;
+              await rm(failDir, { recursive: true, force: true });
+            },
+          }),
+        },
+        failApi.fetcher,
+      ),
+    ).rejects.toMatchObject({ status: 422, details: { code: "record_attachment_too_large" } } satisfies Partial<HttpError>);
+    expect(failCleaned).toBe(true);
+  });
 });
