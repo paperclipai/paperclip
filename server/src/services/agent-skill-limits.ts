@@ -49,7 +49,39 @@ export interface ValidateAgentSkillLimitsInput {
   adapterConfig: Record<string, unknown>;
   desiredSkills: string[];
   runtimeSkillEntries: Array<{ key: string; source?: string | null }>;
+  /**
+   * Exported instruction files from `agentInstructionsService.exportFiles(agent)`
+   * (preferred over raw directory scanning because it respects managed storage,
+   * legacy templates, and native export exclusions).
+   */
+  instructionFiles?: Record<string, string> | null;
   instructionSources?: string[];
+}
+
+const IGNORED_INSTRUCTION_FILE_NAMES = new Set([".DS_Store", "Thumbs.db", "Desktop.ini"]);
+const IGNORED_INSTRUCTION_DIRECTORY_NAMES = new Set([
+  ".git",
+  ".nox",
+  ".pytest_cache",
+  ".ruff_cache",
+  ".tox",
+  ".venv",
+  "__pycache__",
+  "node_modules",
+  "venv",
+]);
+
+export function providerNeedsAssetInspection(
+  adapterType: string,
+  adapterConfig: Record<string, unknown>,
+): boolean {
+  const policy = getProviderSkillLimits(resolveNativeRunnerProvider(adapterType, adapterConfig));
+  if (!policy) return false;
+  return (
+    policy.maxTotalFiles !== undefined ||
+    policy.maxTotalBytes !== undefined ||
+    policy.requireUtf8Text === true
+  );
 }
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -85,7 +117,10 @@ function isUtf8TextBuffer(buffer: Buffer): boolean {
   }
 }
 
-async function collectAssetFiles(targetPath: string): Promise<Array<{ filePath: string; relativePath: string }> | null> {
+async function collectAssetFiles(
+  targetPath: string,
+  options?: { excludeIgnoredInstructionEntries?: boolean },
+): Promise<Array<{ filePath: string; relativePath: string }> | null> {
   let targetStat;
   try {
     targetStat = await lstat(targetPath);
@@ -97,6 +132,7 @@ async function collectAssetFiles(targetPath: string): Promise<Array<{ filePath: 
   }
   if (!targetStat.isDirectory()) return null;
 
+  const excludeIgnored = options?.excludeIgnoredInstructionEntries === true;
   const files: Array<{ filePath: string; relativePath: string }> = [];
   const queue: string[] = [targetPath];
   while (queue.length > 0) {
@@ -109,6 +145,10 @@ async function collectAssetFiles(targetPath: string): Promise<Array<{ filePath: 
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (excludeIgnored) {
+        if (entry.isDirectory() && IGNORED_INSTRUCTION_DIRECTORY_NAMES.has(entry.name)) continue;
+        if (entry.isFile() && IGNORED_INSTRUCTION_FILE_NAMES.has(entry.name)) continue;
+      }
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         queue.push(fullPath);
@@ -189,11 +229,11 @@ export async function validateAgentSkillLimits(
   let totalBytes = 0;
 
   // Providers share file/byte/UTF-8 budgets across agent instructions and pinned skills.
-  const instructionPaths = resolveInstructionPaths(input.adapterConfig, input.instructionSources);
-  for (const instructionPath of instructionPaths) {
-    const files = await collectAssetFiles(instructionPath);
-    if (!files) continue;
-    for (const { filePath, relativePath } of files) {
+  // Prefer the exported instruction files (which already mirror native export exclusions
+  // like .git, node_modules, and Python caches and include managed/legacy templates).
+  if (input.instructionFiles && typeof input.instructionFiles === "object") {
+    const sortedEntries = Object.entries(input.instructionFiles).sort(([a], [b]) => a.localeCompare(b));
+    for (const [relativePath, content] of sortedEntries) {
       totalFiles += 1;
       if (policy.maxTotalFiles !== undefined && totalFiles > policy.maxTotalFiles) {
         return {
@@ -205,14 +245,8 @@ export async function validateAgentSkillLimits(
           error: `Agent instructions and pinned skills exceed ${policy.label}'s file limit (${totalFiles} files; maximum is ${policy.maxTotalFiles}). Unpin large skills so they stay in the on-demand library.`,
         };
       }
-
-      let fileStat;
-      try {
-        fileStat = await lstat(filePath);
-      } catch {
-        continue;
-      }
-      totalBytes += fileStat.size;
+      const contentBytes = Buffer.byteLength(content, "utf8");
+      totalBytes += contentBytes;
       if (policy.maxTotalBytes !== undefined && totalBytes > policy.maxTotalBytes) {
         return {
           ok: false,
@@ -223,23 +257,70 @@ export async function validateAgentSkillLimits(
           error: `Agent instructions and pinned skills exceed ${policy.label}'s size limit (${formatMiB(totalBytes)}; maximum is ${formatMiB(policy.maxTotalBytes)}). Unpin large skills so they stay in the on-demand library.`,
         };
       }
-
-      if (policy.requireUtf8Text) {
-        let content: Buffer;
-        try {
-          content = await readFile(filePath);
-        } catch {
-          continue;
-        }
-        if (!isUtf8TextBuffer(content)) {
+      if (policy.requireUtf8Text && content.includes("\0")) {
+        return {
+          ok: false,
+          code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
+          provider,
+          limit: "utf8_text",
+          current: `instructions/${relativePath}`,
+          error: `${policy.label} only supports UTF-8 text files, but agent instructions contain a binary or non-UTF-8 file (${relativePath}).`,
+        };
+      }
+    }
+  } else {
+    const instructionPaths = resolveInstructionPaths(input.adapterConfig, input.instructionSources);
+    for (const instructionPath of instructionPaths) {
+      const files = await collectAssetFiles(instructionPath, { excludeIgnoredInstructionEntries: true });
+      if (!files) continue;
+      for (const { filePath, relativePath } of files) {
+        totalFiles += 1;
+        if (policy.maxTotalFiles !== undefined && totalFiles > policy.maxTotalFiles) {
           return {
             ok: false,
             code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
             provider,
-            limit: "utf8_text",
-            current: `instructions/${relativePath}`,
-            error: `${policy.label} only supports UTF-8 text files, but agent instructions contain a binary or non-UTF-8 file (${relativePath}).`,
+            limit: policy.maxTotalFiles,
+            current: totalFiles,
+            error: `Agent instructions and pinned skills exceed ${policy.label}'s file limit (${totalFiles} files; maximum is ${policy.maxTotalFiles}). Unpin large skills so they stay in the on-demand library.`,
           };
+        }
+
+        let fileStat;
+        try {
+          fileStat = await lstat(filePath);
+        } catch {
+          continue;
+        }
+        totalBytes += fileStat.size;
+        if (policy.maxTotalBytes !== undefined && totalBytes > policy.maxTotalBytes) {
+          return {
+            ok: false,
+            code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
+            provider,
+            limit: policy.maxTotalBytes,
+            current: totalBytes,
+            error: `Agent instructions and pinned skills exceed ${policy.label}'s size limit (${formatMiB(totalBytes)}; maximum is ${formatMiB(policy.maxTotalBytes)}). Unpin large skills so they stay in the on-demand library.`,
+          };
+        }
+
+        if (policy.requireUtf8Text) {
+          let content: Buffer;
+          try {
+            content = await readFile(filePath);
+          } catch {
+            continue;
+          }
+          if (!isUtf8TextBuffer(content)) {
+            return {
+              ok: false,
+              code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
+              provider,
+              limit: "utf8_text",
+              current: `instructions/${relativePath}`,
+              error: `${policy.label} only supports UTF-8 text files, but agent instructions contain a binary or non-UTF-8 file (${relativePath}).`,
+            };
+          }
         }
       }
     }

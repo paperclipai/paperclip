@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,7 +14,9 @@ async function makeSkillDir(files: Record<string, string | Buffer>): Promise<str
   const dir = await mkdtemp(path.join(os.tmpdir(), "paperclip-skill-limit-"));
   tempDirs.push(dir);
   for (const [relativePath, content] of Object.entries(files)) {
-    await writeFile(path.join(dir, relativePath), content);
+    const fullPath = path.join(dir, relativePath);
+    await mkdir(path.dirname(fullPath), { recursive: true });
+    await writeFile(fullPath, content);
   }
   return dir;
 }
@@ -149,6 +151,40 @@ describe("agent-skill-limits", () => {
       runtimeSkillEntries: [{ key: "org/skill", source: skillDir }],
     });
     expect(combinedExceeded).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "cursor_cloud",
+      limit: 1024 * 1024,
+    });
+  });
+
+  it("ignores .git, node_modules, and Python caches in external instructionsRootPath and supports exported instructionFiles", async () => {
+    const externalDir = await makeSkillDir({
+      "AGENTS.md": "# Valid instructions\n",
+      ".git/objects/pack.bin": Buffer.from([0x00, 0x01, 0x02, 0x03]),
+      "node_modules/pkg/large.bin": Buffer.alloc(2 * 1024 * 1024, 0),
+      "__pycache__/mod.pyc": Buffer.from([0x00, 0xff]),
+    });
+    const skillDir = await makeSkillDir({
+      "SKILL.md": "# Small skill\n",
+    });
+
+    const okWithIgnoredDirs = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud", instructionsRootPath: externalDir },
+      desiredSkills: ["org/small-skill"],
+      runtimeSkillEntries: [{ key: "org/small-skill", source: skillDir }],
+    });
+    expect(okWithIgnoredDirs).toEqual({ ok: true });
+
+    const exceededWithExportedFiles = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud" },
+      desiredSkills: ["org/small-skill"],
+      runtimeSkillEntries: [{ key: "org/small-skill", source: skillDir }],
+      instructionFiles: { "AGENTS.md": "a".repeat(1024 * 1024) },
+    });
+    expect(exceededWithExportedFiles).toMatchObject({
       ok: false,
       code: "agent_skill_limit_exceeded",
       provider: "cursor_cloud",
