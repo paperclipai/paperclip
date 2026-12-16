@@ -454,10 +454,18 @@ export function connectionManagementService(db: Db) {
       return describeRemaining(1);
     }
 
+    // All target IDs are already canonical lowercase UUIDs when `eligible` is
+    // true, so batch-verify company membership once inside an active check scope.
+    const targets = [...new Set([...prepared.expandedTargets, ...candidates])];
+    const companyTargets = authorizationCheckScopeActive() && targets.length
+      ? new Set((await db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, resolved.companyId), inArray(agents.id, targets)))).map(row => row.id))
+      : undefined;
+
     let retainedDecision: AuthorizationDecision | undefined;
     try {
       for (const targetAgentId of prepared.expandedTargets) {
-        retainedDecision = await evaluateTarget(prepared, targetAgentId);
+        retainedDecision = await evaluateTarget(prepared, targetAgentId, companyTargets);
       }
     } catch (error) {
       const denied = deniedCapability(error, base.operation);
@@ -469,7 +477,7 @@ export function connectionManagementService(db: Db) {
         // target: a targetless preflight can incorrectly deny scoped grants.
         const decision = prepared.expandedTargets.has(targetAgentId)
           ? retainedDecision!
-          : await evaluateTarget(prepared, targetAgentId);
+          : await evaluateTarget(prepared, targetAgentId, companyTargets);
         results.push({ allowed: true, reason: decision.reason, operation: base.operation });
       } catch (error) {
         results.push(deniedCapability(error, base.operation));
