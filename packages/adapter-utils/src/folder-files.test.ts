@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createFolderWithinFolder, createLinkWithinFolder, findWithinFolder, isOutsideFolderError, listWithinFolder, readFileWithinFolder,
-  readLinkWithinFolder, removeWithinFolder, writeFileWithinFolder,
+  readInstructionsFile, readLinkWithinFolder, removeWithinFolder, replaceFileWithinFolder, copyFolderWithinFolder, writeFileWithinFolder,
 } from "./folder-files.js";
 
 describe("folder files", () => {
@@ -134,6 +134,44 @@ describe("folder files", () => {
     expect(await findWithinFolder(path.join(base, "alias"), "a/b/file")).toEqual({ relative: "a/b/file", kind: "file" });
     execFileSync("mkfifo", [path.join(root, "pipe")]);
     await expect(readFileWithinFolder(root, "pipe")).rejects.toMatchObject({ code: "EINVAL" });
+  });
+
+  describe("instructions file", () => {
+    const read = (file: string, cwd = root) => readInstructionsFile({ context: { paperclipWorkspace: { cwd } }, config: {} }, file);
+
+    it("reads a file in the workspace, through a link in the workspace, and a file elsewhere", async () => {
+      await fs.symlink("a", path.join(root, "inside"));
+      await fs.symlink(root, path.join(base, "alias"));
+      await fs.symlink(outside, path.join(base, "elsewhere"));
+      for (const file of ["root/a/b/file", "root/inside/b/file", "alias/a/b/file", "alias/inside/b/file"]) {
+        expect(await read(path.join(base, file))).toBe("root");
+        expect(await read(path.join(base, file), path.join(base, "alias"))).toBe("root");
+      }
+      for (const file of ["outside/a/b/file", "elsewhere/a/b/file"]) expect(await read(path.join(base, file))).toBe("outside");
+      await expect(read(path.join(root, "missing"))).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it.each(["root/a/b/file", "alias/a/b/file", "deep/file", "chain/file"])("does not read %s when a folder or the file in the workspace leads outside", async (file) => {
+      await fs.symlink(root, path.join(base, "alias"));
+      await fs.symlink("root/a/b", path.join(base, "deep"));
+      await fs.symlink("deep", path.join(base, "chain"));
+      for (const replaced of ["a/b/file", "a/b", "a"]) {
+        await fs.rm(path.join(root, replaced), { recursive: true });
+        await fs.symlink(path.join(outside, replaced), path.join(root, replaced));
+        await refused(read(path.join(base, file)));
+        await refused(read(path.join(base, file), path.join(base, "alias")));
+      }
+    });
+  });
+
+  it("replaces a link with a file, and copies a folder without its links", async () => {
+    await fs.symlink(path.join(outside, "a/b/file"), path.join(root, "link"));
+    await replaceFileWithinFolder(root, "link", Buffer.from("new"), 0o600);
+    expect((await fs.lstat(path.join(root, "link"))).isFile()).toBe(true);
+    expect(await fs.readFile(path.join(outside, "a/b/file"), "utf8")).toBe("outside");
+    await fs.symlink(path.join(outside, "a"), path.join(root, "a/b/linked"));
+    await copyFolderWithinFolder(path.join(root, "a"), root, "copy/a");
+    expect(await fs.readdir(path.join(root, "copy/a/b"))).toEqual(["file"]);
   });
 
   describe("on a platform that cannot refuse links while opening", () => {

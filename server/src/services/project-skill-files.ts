@@ -1,8 +1,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
-  createFolderWithinFolder, createLinkWithinFolder, findWithinFolder, isOutsideFolderError, listWithinFolder, OutsideFolderError,
-  readFileWithinFolder, readLinkWithinFolder, removeWithinFolder, writeFileWithinFolder, type FolderEntry, type FolderLinks, type FolderRoot,
+  createFolderWithinFolder, createLinkWithinFolder, findWithinFolder, followPath, isOutsideFolderError, listWithinFolder, OutsideFolderError,
+  pathSegments, readFileWithinFolder, readLinkWithinFolder, removeWithinFolder, writeFileWithinFolder, type FolderEntry, type FolderLinks, type FolderRoot,
 } from "@paperclipai/adapter-utils/folder-files";
 import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { unprocessable } from "../errors.js";
@@ -14,59 +14,19 @@ export type LeftOutSkillFile = { path: string; reason: "outside" | "link" | "cha
 const toPortable = (value: string) => value.split(path.sep).join("/");
 
 const SYSTEM_LINKS: ReadonlySet<string> = new Set(process.platform === "darwin" ? ["/tmp", "/var", "/etc"] : []);
-const MAX_LINKS = 40;
-
-const LANDED = "\0";
-
-type Step = { kind: "entry" | "link" | "missing" | "landed" | "end"; location: string; index: number };
-
 const isInside = (folder: string, candidate: string) => {
   const relative = path.relative(folder, candidate);
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
 };
-const segmentsOf = (value: string) => value.split(process.platform === "win32" ? /[\\/]/ : "/").filter((part) => part !== "" && part !== ".");
-const isSameName = (left: string, right: string) => left.normalize("NFC").toLowerCase() === right.normalize("NFC").toLowerCase();
-
-async function* stepsTo(directory: string): AsyncGenerator<Step> {
-  let current = path.parse(directory).root;
-  let links = 0;
-  for (const [index, part] of segmentsOf(directory.slice(current.length)).entries()) {
-    const pending = [part];
-    for (let name = pending.shift(); name !== undefined; name = pending.shift()) {
-      if (name === LANDED) {
-        yield { kind: "landed", location: current, index };
-        continue;
-      }
-      if (name === "..") {
-        current = path.dirname(current);
-        continue;
-      }
-      const location = path.join(current, name);
-      const stat = await fs.lstat(location).catch(() => null);
-      const target = stat?.isSymbolicLink() && links++ < MAX_LINKS ? await fs.readlink(location).catch(() => null) : null;
-      if (target !== null) {
-        yield { kind: "link", location, index };
-        const targetRoot = path.isAbsolute(target) ? path.parse(target).root : "";
-        if (targetRoot) current = path.resolve(targetRoot);
-        pending.unshift(...segmentsOf(target.slice(targetRoot.length)), LANDED);
-        continue;
-      }
-      const real = stat ? await fs.realpath(location).catch(() => location) : location;
-      current = isSameName(real, location) ? real : location;
-      yield { kind: stat && !stat.isSymbolicLink() ? "entry" : "missing", location: current, index };
-    }
-    yield { kind: "end", location: current, index };
-  }
-}
 
 async function findProjects(roots: string[]): Promise<{ places: Set<string>; starts: Set<string> }> {
   const projects = await Promise.all([...new Set(roots.map((root) => path.resolve(root)))].map(async (root) => {
     if (await fs.realpath(root).catch(() => null) === root) return { place: root, real: root, links: [] };
     let [place, real] = [root, root];
     const links: string[] = [];
-    const last = segmentsOf(root).length - (process.platform === "win32" ? 2 : 1);
+    const last = pathSegments(root).length - (process.platform === "win32" ? 2 : 1);
     let isPlaceKnown = false;
-    for await (const step of stepsTo(root)) {
+    for await (const step of followPath(root)) {
       if (step.kind === "link" && !SYSTEM_LINKS.has(step.location)) links.push(step.location);
       if (step.index === last && !isPlaceKnown) [place, isPlaceKnown] = [step.location, true];
       real = step.location;
@@ -83,7 +43,7 @@ type FoundProject = { project: ProjectFolder | null; hasLinks: boolean; isWritte
 async function findProject(directory: string, roots: string[], links: FolderLinks): Promise<FoundProject> {
   const { places, starts } = await findProjects(roots);
   const written = path.resolve(directory);
-  const parts = segmentsOf(written.slice(path.parse(written).root.length));
+  const parts = pathSegments(written.slice(path.parse(written).root.length));
   let start: string | null = null;
   let innermost = "";
   let first: { index: number; tail: string[] } | null = null;
@@ -95,7 +55,7 @@ async function findProject(directory: string, roots: string[], links: FolderLink
   const refused = (): FoundProject => ({ hasLinks, isWrittenInProject: first?.tail.length === 0, project: outsideEveryProject(written) });
   let current = path.parse(written).root;
   if (starts.has(current)) [start, innermost, first] = [current, current, { index: -1, tail: [] }];
-  for await (const { kind, location, index } of stepsTo(written)) {
+  for await (const { kind, location, index } of followPath(written)) {
     if (kind === "link") {
       if (first && links === "none") return found([...first.tail, ...parts.slice(first.index + 1)].join("/"));
       if (start !== null && (isInside(innermost, location) ? places.has(location) : isInProject(location))) return refused();
@@ -111,7 +71,7 @@ async function findProject(directory: string, roots: string[], links: FolderLink
     if (start === null || (kind !== "landed" && kind !== "end")) continue;
     if (!isInside(innermost, location)) return refused();
     if (kind === "landed") continue;
-    first ??= { index, tail: segmentsOf(path.relative(start, location)) };
+    first ??= { index, tail: pathSegments(path.relative(start, location)) };
   }
   return start === null ? { project: null, hasLinks, isWrittenInProject: false } : found(portable(current));
 }
