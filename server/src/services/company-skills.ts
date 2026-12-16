@@ -146,6 +146,7 @@ import {
   readCatalogStringList,
   readPortableCatalogProvenance,
 } from "./catalog-provenance.js";
+import { currentSkillRequestLookupCache, invalidateSkillRequestCache } from "./skill-access.js";
 
 type CompanySkillRow = typeof companySkills.$inferSelect;
 type CompanySkillVersionRow = typeof companySkillVersions.$inferSelect;
@@ -544,6 +545,40 @@ function markSkillInventoryFresh(database: object, companyId: string, now = Date
 
 export function invalidateCompanySkillInventoryFreshness(database: object, companyId: string): void {
   localSourceReconcileFreshness.invalidate(database, companyId);
+  invalidateSkillRequestCache(database, companyId);
+}
+
+const inlineVersionFileInventorySql = sql<Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }> | null>`
+  case
+    when ${companySkillVersions.packageSnapshotId} is null then
+      coalesce((
+        select jsonb_agg(jsonb_build_object('path', f->>'path', 'kind', f->>'kind'))
+        from jsonb_array_elements(${companySkillVersions.fileInventory}) f
+      ), '[]'::jsonb)
+    else null
+  end
+`;
+
+const LIST_VERSIONS_SUMMARY_CONCURRENCY = 3;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex++;
+        results[index] = await worker(items[index]!, index);
+      }
+    }),
+  );
+  return results;
 }
 
 const skillListRefreshTimingStorage = new AsyncLocalStorage<{ durationMs: number }>();
@@ -4018,12 +4053,18 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function getById(companyId: string, id: string, database: DbOrTransaction = db) {
+    const requestCache = database === db ? currentSkillRequestLookupCache(db, options.actor) : null;
+    const cached = requestCache?.getById<CompanySkill>(companyId, id);
+    if (cached) return cached;
     const row = await database
       .select(selectCompanySkillColumns())
       .from(companySkills)
       .where(and(eq(companySkills.companyId, companyId), eq(companySkills.id, id), await visibility(database).condition(companyId)))
       .then((rows) => rows[0] ?? null);
-    return row ? enrichFolderPath(companyId, toCompanySkill(row), database) : null;
+    if (!row) return null;
+    const skill = await enrichFolderPath(companyId, toCompanySkill(row), database);
+    requestCache?.setById(companyId, skill.id, skill);
+    return skill;
   }
 
   async function getByKey(
@@ -4057,9 +4098,18 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function getByRouteRef(companyId: string, ref: string) {
-    return (isUuidLike(ref) ? await getById(companyId, ref) : null)
+    const requestCache = currentSkillRequestLookupCache(db, options.actor);
+    const cached = requestCache?.getByRouteRef<CompanySkill>(companyId, ref)
+      ?? (isUuidLike(ref) ? requestCache?.getById<CompanySkill>(companyId, ref) : undefined);
+    if (cached) return cached;
+    const skill = (isUuidLike(ref) ? await getById(companyId, ref) : null)
       ?? await getBySlugIfUnique(companyId, ref)
       ?? await getByKey(companyId, ref);
+    if (skill && requestCache) {
+      requestCache.setByRouteRef(companyId, ref, skill);
+      requestCache.setById(companyId, skill.id, skill);
+    }
+    return skill;
   }
 
   async function readVersionMetadata(companyId: string, skillId: string, versionId: string): Promise<StoredSkillVersion | null> {
@@ -4078,13 +4128,35 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function versionSummary(row: StoredSkillVersion): Promise<CompanySkillVersionSummary> {
     return { ...toCompanySkillVersion(row), fileInventory: await packageReader.versionInventory(row) };
   }
+  async function readVersionSummaryWithRow(
+    companyId: string,
+    skillId: string,
+    versionId: string,
+  ): Promise<{ row: StoredSkillVersion; summary: CompanySkillVersionSummary } | null> {
+    const [row] = await db
+      .select({ ...skillVersionMetadataColumns, inlineFileInventory: inlineVersionFileInventorySql })
+      .from(companySkillVersions)
+      .where(and(
+        eq(companySkillVersions.companyId, companyId),
+        eq(companySkillVersions.companySkillId, skillId),
+        eq(companySkillVersions.id, versionId),
+      ));
+    if (!row) return null;
+    if (!row.packageSnapshotId) {
+      return {
+        row,
+        summary: { ...toCompanySkillVersion(row), fileInventory: row.inlineFileInventory ?? [] },
+      };
+    }
+    return { row, summary: await versionSummary(row) };
+  }
   async function getVersionSummary(companyId: string, skillId: string, versionId: string) {
     if (!await getById(companyId, skillId)) return null;
-    const row = await readVersionMetadata(companyId, skillId, versionId);
-    return row ? versionSummary(row) : null;
+    return (await readVersionSummaryWithRow(companyId, skillId, versionId))?.summary ?? null;
   }
   async function getCurrentVersion(skill: CompanySkill): Promise<CompanySkillVersionSummary | null> {
-    return skill.currentVersionId ? getVersionSummary(skill.companyId, skill.id, skill.currentVersionId) : null;
+    if (!skill.currentVersionId) return null;
+    return (await readVersionSummaryWithRow(skill.companyId, skill.id, skill.currentVersionId))?.summary ?? null;
   }
 
   async function isStarredByActor(companyId: string, skillId: string, actor: SkillActor | null | undefined) {
@@ -4174,8 +4246,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function usage(companyId: string, key: string, database: DbOrTransaction = db): Promise<CompanySkillUsageAgent[]> {
-    const skills = await listReferenceTargets(companyId, database);
-    const agentRows = await agentService(database as Db).list(companyId);
+    const [skills, agentRows] = await Promise.all([
+      listReferenceTargets(companyId, database),
+      agentService(database as Db).list(companyId),
+    ]);
     const desiredAgents = agentRows.flatMap((agent) => {
       const desiredEntries = resolveDesiredSkillEntries(skills, agent.adapterConfig as Record<string, unknown>);
       const desiredEntry = desiredEntries.find((entry) => entry.key === key);
@@ -4202,6 +4276,23 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return Number(value ?? 0);
   }
 
+  async function versionCountsBySkillIds(companyId: string, skillIds: string[]): Promise<Map<string, number>> {
+    const uniqueIds = [...new Set(skillIds)];
+    if (uniqueIds.length === 0) return new Map();
+    const rows = await db
+      .select({
+        skillId: companySkillVersions.companySkillId,
+        value: sql<number>`count(*)::int`,
+      })
+      .from(companySkillVersions)
+      .where(and(
+        eq(companySkillVersions.companyId, companyId),
+        inArray(companySkillVersions.companySkillId, uniqueIds),
+      ))
+      .groupBy(companySkillVersions.companySkillId);
+    return new Map(rows.map((row) => [row.skillId, Number(row.value ?? 0)]));
+  }
+
   async function existingForkSummaries(
     companyId: string,
     sourceSkillId: string,
@@ -4212,12 +4303,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .from(companySkills)
       .where(and(eq(companySkills.companyId, companyId), eq(companySkills.forkedFromSkillId, sourceSkillId)))
       .orderBy(desc(companySkills.updatedAt), asc(companySkills.name));
-    const summaries: CompanySkillForkSummary[] = [];
-    for (const row of rows) {
+    if (rows.length === 0) return [];
+    const counts = await versionCountsBySkillIds(companyId, rows.map((row) => row.id));
+    return rows.map((row) => {
       const skill = toCompanySkill(row);
-      summaries.push(summarizeForkSkill(skill, actor, await versionCount(companyId, skill.id)));
-    }
-    return summaries;
+      return summarizeForkSkill(skill, actor, counts.get(skill.id) ?? 0);
+    });
   }
 
   async function detail(companyId: string, id: string, actor?: SkillActor | null): Promise<CompanySkillDetail | null> {
@@ -4234,20 +4325,31 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       && asString(skill.metadata?.sourceKind) !== "paperclip_bundled"
     ) {
       await reconcileLocalPathSkillSources(companyId, skill.id);
+      invalidateSkillRequestCache(db, companyId);
       skill = await getById(companyId, skill.id);
       if (!skill) return null;
     }
-    const usedByAgents = await usage(companyId, skill.key);
-    const existingForks = await existingForkSummaries(companyId, skill.id, actor);
-    const currentVersion = await getCurrentVersion(skill);
-    const repositoryInventory = currentVersion?.repositorySnapshotId
-      ? await packageRuntime.inventory((await readVersionMetadata(companyId, skill.id, currentVersion.id))!) : null;
+    // Overlap independent reads in two bounded waves (peak DB concurrency <= 3) so small pools don't self-queue.
+    const [usedByAgents, currentVersionState] = await Promise.all([
+      usage(companyId, skill.key),
+      skill.currentVersionId
+        ? readVersionSummaryWithRow(companyId, skill.id, skill.currentVersionId)
+        : Promise.resolve(null),
+    ]);
+    const currentVersion = currentVersionState?.summary ?? null;
+    const [existingForks, starred, repositoryInventory] = await Promise.all([
+      existingForkSummaries(companyId, skill.id, actor),
+      isStarredByActor(companyId, skill.id, actor),
+      currentVersionState?.row.repositorySnapshotId
+        ? packageRuntime.inventory(currentVersionState.row)
+        : Promise.resolve(null),
+    ]);
     return enrichSkill(
       repositoryInventory ? { ...skill, fileInventory: repositoryInventory.map(({ path, kind }) => ({ path, kind })) } : skill,
       usedByAgents.length,
       usedByAgents,
       currentVersion,
-      await isStarredByActor(companyId, skill.id, actor),
+      starred,
       existingForks,
     );
   }
@@ -4301,13 +4403,35 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const skill = await getById(companyId, skillId);
     if (!skill) throw notFound("Skill not found");
     const rows = await db
-      .select(skillVersionMetadataColumns)
+      .select({ ...skillVersionMetadataColumns, inlineFileInventory: inlineVersionFileInventorySql })
       .from(companySkillVersions)
       .where(and(eq(companySkillVersions.companyId, companyId), eq(companySkillVersions.companySkillId, skillId)))
       .orderBy(desc(companySkillVersions.revisionNumber));
-    const result: CompanySkillVersionSummary[] = [];
-    for (const row of rows) result.push(await versionSummary(row));
-    return result;
+    if (rows.length === 0) return [];
+    const packageVersionIdsToPrefetch = rows
+      .filter((row) => Boolean(row.packageSnapshotId) && !row.packageFileMap)
+      .map((row) => row.id);
+    const summarizeRow = async (row: (typeof rows)[number]): Promise<CompanySkillVersionSummary> => {
+      if (!row.packageSnapshotId) {
+        return { ...toCompanySkillVersion(row), fileInventory: row.inlineFileInventory ?? [] };
+      }
+      if (row.packageFileMap) {
+        return {
+          ...toCompanySkillVersion(row),
+          fileInventory: row.packageFileMap.map(({ path, kind }) => ({ path, kind })),
+        };
+      }
+      return versionSummary(row);
+    };
+    if (packageVersionIdsToPrefetch.length === 0) {
+      return Promise.all(rows.map(summarizeRow));
+    }
+    return withSkillPackageReadScope(db, async () => {
+      if (packageVersionIdsToPrefetch.length >= 2) {
+        await packageReader.prefetch(companyId, packageVersionIdsToPrefetch);
+      }
+      return mapWithConcurrency(rows, LIST_VERSIONS_SUMMARY_CONCURRENCY, summarizeRow);
+    });
   }
 
   async function createVersion(
