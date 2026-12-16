@@ -164,9 +164,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     } else {
       delete continuationContext.paperclipSkillTest;
     }
-    const executionContinuation =
+    const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-        ? await buildExecutionContinuation({
+        ? buildExecutionContinuation({
             db,
             companyId: agent.companyId,
             issueId: issueRef.id,
@@ -177,35 +177,43 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             summary: safeContinuationSummaryValue?.body ?? null,
             exposeLowTrustRaw,
           })
-        : null;
+        : Promise.resolve(null);
+    const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
+      executionContinuationPromise,
+      buildPaperclipWakePayload({
+        db,
+        companyId: agent.companyId,
+        agentId: agent.id,
+        runId: run.id,
+        contextSnapshot: continuationContext,
+        executionContinuationPromise,
+        wakeCommentRows: wakeCommentsRead.value,
+        continuationSummary: continuationSummaryValue,
+        issueSummary: issueRef
+          ? {
+              id: issueRef.id,
+              identifier: issueRef.identifier,
+              title: issueRef.title,
+              description: issueContext?.description ?? null,
+              status: issueRef.status,
+              priority: issueRef.priority,
+              workMode: issueRef.workMode,
+              projectId: issueRef.projectId,
+              executionPolicy: issueContext?.executionPolicy ?? null,
+              originKind: issueContext?.originKind ?? null,
+            }
+          : null,
+        exposeLowTrustRaw,
+        simplifiedEnglishInteractions:
+          experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
+          true,
+      }),
+    ]);
+    if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;
+    if (paperclipWakePayloadRes.status === "rejected") throw paperclipWakePayloadRes.reason;
+    const executionContinuation = executionContinuationRes.value;
     continuationContext.executionContinuation = executionContinuation;
-    const paperclipWakePayload = await buildPaperclipWakePayload({
-      db,
-      companyId: agent.companyId,
-      agentId: agent.id,
-      runId: run.id,
-      contextSnapshot: continuationContext,
-      wakeCommentRows: wakeCommentsRead.value,
-      continuationSummary: continuationSummaryValue,
-      issueSummary: issueRef
-        ? {
-            id: issueRef.id,
-            identifier: issueRef.identifier,
-            title: issueRef.title,
-            description: issueContext?.description ?? null,
-            status: issueRef.status,
-            priority: issueRef.priority,
-            workMode: issueRef.workMode,
-            projectId: issueRef.projectId,
-            executionPolicy: issueContext?.executionPolicy ?? null,
-            originKind: issueContext?.originKind ?? null,
-          }
-        : null,
-      exposeLowTrustRaw,
-      simplifiedEnglishInteractions:
-        experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
-        true,
-    });
+    const paperclipWakePayload = paperclipWakePayloadRes.value;
     return { executionContinuation, paperclipWakePayload };
   };
 
