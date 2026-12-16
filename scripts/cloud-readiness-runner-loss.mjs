@@ -10,6 +10,7 @@
 // attempt ceiling. A real check failure still fails closed: it is never
 // retried here.
 import { classifyJob, createGithubClient } from "../.github/scripts/runner-loss-rerun.mjs";
+import { listAttemptJobs } from "./github-actions-reader.mjs";
 
 const repository = "paperclipai/paperclip";
 const workflowPath = ".github/workflows/cloud-readiness.yml";
@@ -29,14 +30,14 @@ function trusted(run, sha, runId) {
 }
 
 async function attemptJobs(api, runId, attempt) {
-  const jobs = [];
-  for (let page = 1; page <= 10; page += 1) {
-    const batch = await api(`/repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
-    if (!Array.isArray(batch.jobs)) throw new Error("Cloud readiness job listing is malformed.");
-    jobs.push(...batch.jobs);
-    if (batch.jobs.length < 100) return jobs;
-  }
-  throw new Error("Cloud readiness job listing is incomplete.");
+  return listAttemptJobs({
+    api,
+    repository,
+    runId,
+    attempt,
+    malformedMessage: "Cloud readiness job listing is malformed.",
+    incompleteMessage: "Cloud readiness job listing is incomplete.",
+  });
 }
 
 /** Which failed jobs lost their runner. `lost` is true only when at least one
@@ -116,8 +117,22 @@ export async function retryRunnerLoss({ sha, failure, api, readAnnotations, read
 }
 
 /** The canonical writes and evidence reads `retryRunnerLoss` needs. */
-export function createRunnerLossRetry({ token, fetcher = fetch, log = console.log }) {
-  const client = createGithubClient({ token, fetcher });
+export function createRunnerLossRetry({ token, readToken = token, fetcher = fetch, log = console.log }) {
+  let client = createGithubClient({ token: readToken, fetcher });
+  let fellBack = readToken === token;
+  const readWithFallback = async (call) => {
+    try {
+      return await call(client);
+    } catch (error) {
+      if (!fellBack && token && /\b401\b/.test(error?.message ?? "")) {
+        fellBack = true;
+        client = createGithubClient({ token, fetcher });
+        log("GitHub Actions runner-loss read token expired (HTTP 401); falling back to job token.");
+        return await call(client);
+      }
+      throw error;
+    }
+  };
   const write = async path => {
     if (!/^\/repos\/paperclipai\/paperclip\/actions\/runs\/[1-9]\d*\/(cancel|rerun-failed-jobs)$/.test(path)) throw new Error("Invalid runner-loss retry path.");
     const response = await fetcher(`https://api.github.com${path}`, { method: "POST", redirect: "error",
@@ -125,6 +140,6 @@ export function createRunnerLossRetry({ token, fetcher = fetch, log = console.lo
     if (!response.ok) throw Object.assign(new Error(`Could not retry a lost readiness runner: HTTP ${response.status}.`), { status: response.status });
   };
   return ({ sha, failure, api }) => retryRunnerLoss({ sha, failure, api, log, cancel: write, rerunFailed: write,
-    readAnnotations: job => client.paginate(`/repos/${repository}/check-runs/${job.id}/annotations?per_page=100`),
-    readLog: job => client.text(`/repos/${repository}/actions/jobs/${job.id}/logs`) });
+    readAnnotations: job => readWithFallback(c => c.paginate(`/repos/${repository}/check-runs/${job.id}/annotations?per_page=100`)),
+    readLog: job => readWithFallback(c => c.text(`/repos/${repository}/actions/jobs/${job.id}/logs`)) });
 }

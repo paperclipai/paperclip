@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "slug": "liveblocks",
+  "name": "Liveblocks",
+  "description": "Inspect realtime collaboration rooms, active users, and comment threads, and create or update rooms in Liveblocks.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/liveblocks.png"
+  },
+  "urlPatterns": [
+    "https://liveblocks.io/*",
+    "https://api.liveblocks.io/*"
+  ],
+  "docsUrl": "https://liveblocks.io/docs/api-reference/rest-api-endpoints",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://liveblocks.io/docs/api-reference/rest-api-endpoints",
+    "quarantineNewEntries": true,
+    "read": [
+      "liveblocks_list_rooms",
+      "liveblocks_get_room",
+      "liveblocks_list_threads",
+      "liveblocks_list_active_users"
+    ],
+    "write": [
+      "liveblocks_create_room",
+      "liveblocks_update_room"
+    ],
+    "unlisted": "write"
+  },
+  "agentInstructions": {
+    "id": "liveblocks-default-v1",
+    "version": 1,
+    "text": "Use Liveblocks read tools freely to list rooms, inspect room metadata and access settings, check active users, and read comment threads. Before creating or updating a room, confirm the target room ID, default access permissions, and metadata so you do not inadvertently widen room access, and pass only non-secret identifiers and metadata. If a write fails or times out with an unknown outcome, inspect existing rooms before retrying to avoid duplicate or conflicting changes."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Liveblocks secret key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Liveblocks project using its secret API key (sk_dev_... or sk_prod_...).",
+      "defaults": {
+        "serverUrl": "https://api.liveblocks.io/v2"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Liveblocks secret key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_dev_... or sk_prod_...",
+          "secret": true,
+          "helperMd": "Copy your project's secret key from Liveblocks Dashboard -> API keys. Paperclip vaults it and sends it as a Bearer token."
+        }
+      ],
+      "guidanceMd": "Enter your Liveblocks project secret key. Paperclip verifies access with GET /v2/rooms?limit=1 and defaults all 6 tools (4 read, 2 write) to Allowed; narrow write permissions anytime on Permissions.",
+      "warnings": [
+        "A Liveblocks secret key grants full project access. Use a development key (sk_dev_...) for testing and narrow write permissions on Permissions for production projects."
+      ],
+      "consoleLinks": {
+        "keys": "https://liveblocks.io/dashboard",
+        "docs": "https://liveblocks.io/docs/api-reference/rest-api-endpoints"
+      },
+      "riskTier": "S2",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Inspect Liveblocks rooms, threads, and active users, and create or update rooms."
+      }
+    }
+  ]
+}

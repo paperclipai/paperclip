@@ -40,6 +40,7 @@ import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
+import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -62,8 +63,13 @@ import { forgetHandoffAfterDeletedRuns } from "../tool-access/connections/run-co
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
+import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { writeExecutionControl } from "../execution-control-notifications.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
+import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
@@ -772,12 +778,27 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     };
-    const persistedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(
-      run.id,
-      status,
-      finalRunPatch,
-      { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
-    ));
+    const deferFailedStatusBroadcast = outcome === "failed";
+    const persistedRunWrite = await measureRunPhase("completion.terminal_write", () =>
+      deferFailedStatusBroadcast
+        ? setRunStatusIfRunning(
+            run.id,
+            status,
+            finalRunPatch,
+            { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
+            { deferLiveStatusBroadcast: true },
+          )
+        : setRunStatusIfRunning(
+            run.id,
+            status,
+            finalRunPatch,
+            { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
+          ),
+    );
+    let autoRetryScheduled = false;
+    let broadcastRun: typeof heartbeatRuns.$inferSelect | null =
+      deferFailedStatusBroadcast && persistedRunWrite.updated ? persistedRunWrite.run : null;
+    try {
     let persistedRun: typeof heartbeatRuns.$inferSelect | null =
       persistedRunWrite.run;
     if (!persistedRunWrite.updated) {
@@ -854,12 +875,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
 
     const finalizedRun = persistedRun ?? (await getRun(run.id));
+    if (broadcastRun && finalizedRun) broadcastRun = finalizedRun;
     const settleAgent = () => finalizeAgentStatus(agent.id, outcome, runErrorMessage, {
       keepIdleOnFailure:
         outcome === "failed" &&
-        ((finalizedRun
-          ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
-          : runErrorCode === "provider_quota") ||
+        (autoRetryScheduled ||
+          (finalizedRun
+            ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
+            : runErrorCode === "provider_quota") ||
           isWorkspaceSyncConflictFailure(adapterResult.errorMessage)),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
@@ -1043,12 +1066,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);
         if (policy.enabled && policy.maxAttempts > 0) {
-          await scheduleBoundedRetryForRun(livenessRun, agent, {
+          const retry = await scheduleBoundedRetryForRun(livenessRun, agent, {
             retryReason: MAX_TURN_CONTINUATION_RETRY_REASON,
             wakeReason: MAX_TURN_CONTINUATION_WAKE_REASON,
             maxAttempts: policy.maxAttempts,
             delayMs: policy.delayMs,
           });
+          autoRetryScheduled = retry?.outcome === "scheduled";
         } else {
           await appendRunEvent(livenessRun, {
             eventType: "lifecycle",
@@ -1066,15 +1090,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         outcome === "failed" &&
         readTransientRecoveryContractFromRun(livenessRun)
       ) {
-        await scheduleBoundedRetryForRun(livenessRun, agent);
+        const retry = await scheduleBoundedRetryForRun(livenessRun, agent);
+        autoRetryScheduled = retry?.outcome === "scheduled";
       } else if (
         outcome === "failed" &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
       ) {
-        await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+        const retry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
           livenessRun,
           agent,
         );
+        autoRetryScheduled = retry?.outcome === "scheduled";
       }
       const issueCommentPolicyResult = await finalizeIssueCommentPolicy(
         livenessRun,
@@ -1174,6 +1200,53 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       await forgetHandoffAfterDeletedRuns(db, finalizedRun);
     }
     await settleAgent();
+    } finally {
+      if (broadcastRun) {
+        await publishDeferredRunStatus(broadcastRun, autoRetryScheduled);
+      }
+    }
+  }
+
+  async function publishDeferredRunStatus(
+    targetRun: Run,
+    autoRetryScheduled: boolean,
+  ) {
+    const stamped = await writeExecutionControl(
+      db,
+      DELIVERY_QUEUES.executionStatus,
+      (tx) =>
+        tx
+          .update(heartbeatRuns)
+          .set({
+            executionStatusDeliveryId: randomUUID(),
+            resultJson: autoRetryScheduled
+              ? sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'autoRetryDecisionPending') || '{"autoRetryScheduled":true}'::jsonb`
+              : sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'autoRetryDecisionPending'`,
+            updatedAt: new Date(),
+          })
+          .where(eq(heartbeatRuns.id, targetRun.id))
+          .returning()
+          .then((rows) => rows[0] ?? null),
+      {
+        companyId: targetRun.companyId,
+        agentId: targetRun.agentId,
+        runId: targetRun.id,
+      },
+    ).catch((err) => {
+      logger.warn(
+        { err, runId: targetRun.id },
+        "failed to persist deferred run status delivery; emitting live event directly",
+      );
+      return null;
+    });
+    const payloadRun = stamped ?? targetRun;
+    publishLiveEvent({
+      companyId: payloadRun.companyId,
+      type: "heartbeat.run.status",
+      payload: buildHeartbeatRunStatusLiveEventPayload(payloadRun, {
+        autoRetryScheduled,
+      }),
+    });
   }
 
   /**
@@ -1327,6 +1400,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     let preserveFailedWorkspace = false;
     let runnerRevisionWaitOutcome: string | undefined;
     let runtimeUpdateWaitScheduled = false;
+    let autoRetryScheduled = false;
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactFailureText = (text: string) =>
       redactCurrentUserText(identityRedactor.redact(text), currentUserRedactionOptions);
@@ -1454,7 +1528,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
-    const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
+    const deferFailedStatusBroadcast = failureOutcome === "failed";
+    const failedRunPatch = {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
       finishedAt: new Date(),
@@ -1495,8 +1570,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logBytes: logSummary?.bytes,
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
-    }, { error: err, phase: "execute", secretValues: readFailureReportSecrets(),
-      ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}) }));
+    };
+    const failedRunReportOptions = {
+      error: err,
+      phase: "execute" as const,
+      secretValues: readFailureReportSecrets(),
+      ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}),
+    };
+    const failedRunWrite = await measureRunPhase("completion.terminal_write", () =>
+      deferFailedStatusBroadcast
+        ? setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, {
+            deferLiveStatusBroadcast: true,
+          })
+        : setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions),
+    );
     if (
       !failedRunWrite.updated &&
       !(
@@ -1515,6 +1602,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
 
     const failedRun = failedRunWrite.run;
+    let broadcastFailedRun: Run | null =
+      deferFailedStatusBroadcast && failedRunWrite.updated ? failedRun : null;
     // The terminal write deferred this report: send it once, with the wait decision.
     // The native projection can commit a pre-turn Runner mismatch's failed status
     // first; it leaves that report to this decision too (`reportRunFailure`).
@@ -1531,6 +1620,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
+        autoRetryScheduled ||
         Boolean(nonRetryablePreflightFailureCode(err)) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
@@ -1622,7 +1712,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           );
         }
         // Another retry that took over after a failed storage wait keeps the promise.
+        autoRetryScheduled =
+          storageWait?.outcome === "scheduled" ||
+          runnerRevisionWait?.outcome === "scheduled" ||
+          workspaceStorageWait?.outcome === "scheduled" ||
+          nativePreDispatchRetry?.outcome === "scheduled" ||
+          fallbackRetry?.outcome === "scheduled";
         await settleStorageWaitMessage(livenessRun, fallbackRetry?.outcome === "scheduled" ? fallbackRetry : storageWait, err);
+        if (broadcastFailedRun) {
+          broadcastFailedRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
+        }
         await releaseIssueExecutionAndPromote(livenessRun, {
           // Native recovery owns the original heartbeat run through
           // exhaustion. Once its durable coordinator has classified a
@@ -1679,6 +1778,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     } finally {
       reportRunnerRevisionDecision("not_scheduled");
+      if (broadcastFailedRun) {
+        await publishDeferredRunStatus(broadcastFailedRun, autoRetryScheduled);
+      }
     }
     await settleAgent();
     if (
@@ -1810,6 +1912,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const reviewedChatBindingNotReady = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ReviewedChatBindingNotReadyError
       ? outerErr : null;
+    // The remote project authentication check timed out or exited abnormally
+    // before dispatch. It neither found nor ruled out a conflict, so the run is
+    // retried within the bootstrap budget; a found conflict stays a configuration gap.
+    const projectAuthCheckUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
+      && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ManagedProjectAuthCheckUnavailableError
+      ? outerErr : null;
     const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
     const sandboxDiskFull = !storageUnavailable
@@ -1831,6 +1939,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       environmentProviderUnavailable?.code ??
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
+      projectAuthCheckUnavailable?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??
@@ -1851,6 +1960,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // Retryable pre-dispatch workspace storage failures are reported only when no bounded retry owns them.
     const workspaceStorageRetry = WORKSPACE_STORAGE_RETRY_CODES.has(setupFailureErrorCode);
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
+    const projectAuthCheckRetry = setupFailureErrorCode === projectAuthCheckUnavailable?.code;
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
@@ -1949,9 +2059,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(sandboxResumeOutage ? { sandboxResumeRetry: "pending" as const } : {}),
       ...(workspaceStorageRetry ? { workspaceStorageRetry: "pending" as const } : {}),
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
+      ...(projectAuthCheckRetry ? { projectAuthCheckRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
-    }, { setupFailure: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true, deferLiveStatusBroadcast: true }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
+    let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
+    try {
     if (!setupFailureWrite.updated) {
       logger.info(
         {
@@ -1968,7 +2081,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }).catch(() => undefined);
     }
     const failedRun = await getRun(runId).catch(() => null);
-    let updateWaitScheduled = false;
+    if (broadcastSetupRun && failedRun) broadcastSetupRun = failedRun;
     if (setupFailureWrite.updated && failedRun) {
       // Emit a run-log event so the failure is visible in the run timeline,
       // consistent with what the inner catch block does for adapter failures.
@@ -1981,6 +2094,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       const livenessRun = await classifyAndPersistRunLiveness(
         failedRun,
       ).catch(() => failedRun);
+      if (broadcastSetupRun) broadcastSetupRun = livenessRun;
       let storageWaitScheduled = false;
       let storageWait: { outcome: string } | null = null;
       let nativePreDispatchRetryScheduled = false;
@@ -2028,7 +2142,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               return null;
             })
             : null;
-          if (retry?.outcome !== "scheduled") {
+          setupRetryScheduled = retry?.outcome === "scheduled";
+          if (!setupRetryScheduled) {
             await escalateRemoteWorkspaceRestoreFailure(db, livenessRun).catch((escalationError) => {
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
@@ -2056,9 +2171,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             return null;
           });
           setupRetryScheduled = retry?.outcome === "scheduled";
-          updateWaitScheduled = setupRetryScheduled
-            && (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-              || livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE);
           storageWait = retry;
           storageWaitScheduled = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
             && (retry?.outcome === "scheduled" || retry?.outcome === "retry_exhausted");
@@ -2066,6 +2178,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
+      if (broadcastSetupRun) {
+        broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
+      }
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
@@ -2091,7 +2206,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     // This path owned the failed-status write, which deferred the report.
     const deferredReportRun = (reviewedChatBindingNotReady || sandboxResumeOutage || workspaceStorageRetry || repositoryCatalogRetry
-      || runnerRevisionRetry) && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
+      || runnerRevisionRetry || projectAuthCheckRetry) && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
     if (deferredReportRun) {
       const retryDecision = setupRetryScheduled ? "scheduled" as const : "not_scheduled" as const;
       void reportRunFailure(db, deferredReportRun, { error: outerErr, phase: "setup", secretValues: readFailureReportSecrets(),
@@ -2099,6 +2214,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : workspaceStorageRetry ? { workspaceStorageRetry: retryDecision }
             : repositoryCatalogRetry ? { repositoryCatalogRetry: retryDecision }
               : runnerRevisionRetry ? { runnerRevisionRetry: retryDecision }
+                : projectAuthCheckRetry ? { projectAuthCheckRetry: retryDecision }
                 : { sandboxResumeRetry: retryDecision }) });
     }
     // Ensure the agent is not left stuck in "running" if the setup-failure
@@ -2112,8 +2228,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
       }).catch(() => undefined);
+    }
+    } finally {
+      if (broadcastSetupRun) {
+        await publishDeferredRunStatus(broadcastSetupRun, setupRetryScheduled);
+      }
     }
   }
 

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "slug": "clinicaltrials-gov",
+  "name": "ClinicalTrials.gov",
+  "description": "Search NIH ClinicalTrials.gov studies, inspect trial protocols and posted results, and query registry statistics.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/clinicaltrials-gov.png",
+    "darkLogoUrl": "/brands/apps/clinicaltrials-gov-dark.png"
+  },
+  "urlPatterns": [
+    "https://clinicaltrials.gov/*"
+  ],
+  "docsUrl": "https://clinicaltrials.gov/data-api/api",
+  "agentInstructions": {
+    "id": "clinicaltrials-gov-default-v1",
+    "version": 1,
+    "summary": "Tell agents how to search ClinicalTrials.gov studies, inspect protocols and posted results, and cite NCT identifiers.",
+    "text": "Use ClinicalTrials.gov when looking up clinical trials, recruiting studies, trial protocols, eligibility criteria, posted study results, or NIH registry statistics.\n\n- Start with `clinicaltrials_search_studies` using targeted filters (`condition`, `intervention`, `overallStatus`, `sponsor`, `location`, `term`) and a small `pageSize` (5–10) rather than broad unconstrained queries.\n- Use `clinicaltrials_get_study` with a specific `nctId` (for example `NCT02710448`) to inspect full protocol details, eligibility criteria, outcomes, and contacts.\n- Use `clinicaltrials_get_study_results` to check posted participant flow, baseline characteristics, outcome measures, and adverse events when `hasResults` is true.\n- Always cite the exact `nctId` and direct URL (`https://clinicaltrials.gov/study/<NCT_ID>`) when summarizing clinical trials, and note that ClinicalTrials.gov data is for research and informational use, not medical advice."
+  },
+  "methods": [
+    {
+      "key": "rest-public",
+      "label": "Connect ClinicalTrials.gov",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to the public NIH ClinicalTrials.gov v2 REST API with no API key required.",
+      "defaults": {
+        "serverUrl": "https://clinicaltrials.gov/api/v2"
+      },
+      "guidanceMd": "Connect directly to the public NIH ClinicalTrials.gov v2 REST API. No account or API key is required. All tools are read-only and return structured clinical trial metadata, protocols, posted results, and registry statistics.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://clinicaltrials.gov/data-api/api"
+      }
+    }
+  ]
+}

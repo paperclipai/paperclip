@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "jotform",
+  "name": "Jotform",
+  "description": "Inspect Jotform accounts, forms, questions, and submissions, and create form submissions via Jotform's REST API.",
+  "categories": [
+    "productivity",
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/jotform.png"
+  },
+  "urlPatterns": [
+    "https://www.jotform.com/*",
+    "https://form.jotform.com/*",
+    "https://api.jotform.com/*"
+  ],
+  "docsUrl": "https://api.jotform.com/docs/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Jotform API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Jotform directly with a vaulted Jotform API key (`APIKEY` header).",
+      "defaults": {
+        "serverUrl": "https://api.jotform.com"
+      },
+      "guidanceMd": "Open Jotform Settings -> API (https://www.jotform.com/myaccount/api), create an API key (Read Access for read-only workflows or Full Access to submit form entries), and paste it here. Paperclip stores the key in its encrypted vault and sends it in the `APIKEY` header.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Jotform API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Jotform API key",
+          "secret": true,
+          "helperMd": "Create a Jotform API key under My Account -> API. Read Access supports all 7 read tools; Full Access is required for jotform_create_form_submission. Destructive form/submission deletion is excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "APIKEY",
+        "prefix": ""
+      },
+      "consoleLinks": {
+        "keys": "https://www.jotform.com/myaccount/api",
+        "docs": "https://api.jotform.com/docs/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "jotform-default-v1",
+    "version": 1,
+    "text": "Use Jotform to inspect forms, questions, account usage, and submissions, or submit new form entries:\n- Start with read-only tools (`jotform_get_user`, `jotform_get_usage`, `jotform_list_forms`, `jotform_get_form`, `jotform_list_form_questions`, `jotform_list_form_submissions`, `jotform_get_submission`) before creating submissions.\n- Always call `jotform_list_form_questions` before `jotform_create_form_submission` so you use exact question IDs/keys.\n- If `jotform_create_form_submission` fails or times out with `jotform_outcome_unknown`, inspect `jotform_list_form_submissions` before retrying to avoid duplicate submissions."
+  }
+}
