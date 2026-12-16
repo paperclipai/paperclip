@@ -85,7 +85,10 @@ const mockCatalogService = vi.hoisted(() => ({
   listCatalogSkillsOrEmpty: vi.fn(),
   getCatalogSkillOrThrow: vi.fn(),
   readCatalogSkillFile: vi.fn(),
-  resolveCatalogSkillReference: vi.fn(() => ({ skill: null, ambiguous: false })),
+  resolveCatalogSkillReference: vi.fn((): { skill: { slug: string } | null; ambiguous: boolean } => ({
+    skill: null,
+    ambiguous: false,
+  })),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
