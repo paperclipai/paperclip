@@ -448,6 +448,7 @@ ARG USER_GID=1000
 # it the cached layer would freeze them until an unrelated cache bust.
 ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
+COPY scripts/pg-dump-compatible.sh /usr/local/bin/pg_dump
 # Tool and OS layer BEFORE the app copy: it references nothing from /app, and
 # the app copy changes on every commit — ordered the other way around, this
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
@@ -459,7 +460,8 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && echo "deb [signed-by=/etc/apt/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/postgresql.list \
   && apt-get update \
   && apt-get upgrade -y --no-install-recommends \
-  && apt-get install -y --no-install-recommends openssh-client jq postgresql-client-18 \
+  && apt-get install -y --no-install-recommends openssh-client jq postgresql-client-14 postgresql-client-15 postgresql-client-16 postgresql-client-17 postgresql-client-18 \
+  && chmod 0755 /usr/local/bin/pg_dump \
   && gosu node pg_dump --version \
   && gosu node psql --version \
   && rm -rf /var/lib/apt/lists/* \
