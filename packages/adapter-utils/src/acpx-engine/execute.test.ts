@@ -3262,6 +3262,7 @@ describe("shared ACPX engine runtime behavior", () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
     const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
     // A dotfiles setup owns this link: the real directory lives elsewhere and
     // `.claude` points at it.
     const realDir = path.join(root, "claude-real");
@@ -3296,6 +3297,7 @@ describe("shared ACPX engine runtime behavior", () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
     const cwd = path.join(root, "worktree");
+    await fs.mkdir(cwd, { recursive: true });
     const realDir = path.join(root, "claude-real");
     await fs.mkdir(realDir, { recursive: true });
 

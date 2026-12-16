@@ -1672,6 +1672,8 @@ interface PaperclipClaudeSettingsResult {
    * but only while the link still points at the same place.
    */
   preRunDirLink: string | null;
+  /** The exact bytes this run wrote, when `wrote` is true. */
+  writtenContents: string | null;
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1756,9 +1758,10 @@ async function preparePaperclipClaudeSettings(input: {
     defaultMode,
   };
   const next: Record<string, unknown> = { ...existing, permissions: nextPermissions };
+  const writtenContents = `${JSON.stringify(next, null, 2)}\n`;
   if (input.persist) await writeFileAtomically({
     target: filePath,
-    contents: `${JSON.stringify(next, null, 2)}\n`,
+    contents: writtenContents,
     mode: 0o600,
   });
   return {
@@ -1770,6 +1773,7 @@ async function preparePaperclipClaudeSettings(input: {
     previousContents: existingRaw,
     wrote: input.persist,
     preRunDirLink,
+    writtenContents,
   };
 }
 
@@ -1807,6 +1811,18 @@ async function restorePaperclipClaudeSettings(
       await onLog?.(
         "stderr",
         `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the .claude directory link changed during the run.\n`,
+      ).catch(() => {});
+      return;
+    }
+    // A mid-run host or sandbox edit owns the file's current state; those are
+    // kept by design (the adapter tests pin this). Only restore when the file
+    // still holds exactly what this run wrote, so our rules never outlive the
+    // run yet never clobber someone else's change.
+    const currentContents = await fs.readFile(result.filePath, "utf8").catch(() => null);
+    if (currentContents !== result.writtenContents) {
+      await onLog?.(
+        "stderr",
+        `[paperclip] Skipped restoring the pre-run .claude/settings.local.json: the file changed during the run.\n`,
       ).catch(() => {});
       return;
     }
