@@ -141,7 +141,8 @@ function swarmRunDeliversOnlyItsRequest(run: SQL) {
 export function recordedSwarmRequestSql(companyId: string, comment: SQL) {
   return sql`(${comment}.author_user_id is not null and ${comment}.author_agent_id is null
     and exists (select 1 from ${activityLog} swarm_record
-      where swarm_record.company_id = ${companyId} and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
+      where swarm_record.company_id = ${companyId} and swarm_record.entity_type = 'issue'
+        and swarm_record.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
         and swarm_record.entity_id = ${comment}.issue_id::text and swarm_record.actor_type = 'user'
         and swarm_record.actor_id = ${comment}.author_user_id
         and swarm_record.details->>'commentId' = ${comment}.id::text))`;
