@@ -724,6 +724,13 @@ export async function prepareManagedAiRuntime(
   }
 }
 
+export const NATIVE_PROBE_CLEANUP_PENDING = "native_probe_cleanup_pending";
+
+/** A test without a managed AI connection reports the Runner's own error. */
+export function isNativeProbeCleanupPending(error: unknown): boolean {
+  return error instanceof NativeEnvironmentProbeCleanupError || error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === NATIVE_PROBE_CLEANUP_PENDING;
+}
+
 export async function withManagedAiProbe<T>(
   db: Db,
   input: Parameters<typeof prepareManagedAiRuntime>[1],
@@ -742,7 +749,7 @@ export async function withManagedAiProbe<T>(
       const retryCleanup = (error as { retryCleanup?: () => Promise<void> }).retryCleanup;
       retainAiCredentialCleanup({ scope: runtime.retainedCleanupScope!, home: runtime.home && path.join(runtime.home, "provider"), cleanup: runtime.cleanup, retired: error.retired,
         ...(typeof retryCleanup === "function" ? { retryRetirement: () => retryCleanup.call(error) } : {}) });
-      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: "native_probe_cleanup_pending" });
+      throw unprocessable("The native account test is still cleaning up. Retry after runtime cleanup completes.", { code: NATIVE_PROBE_CLEANUP_PENDING });
     }
     throw error;
   } finally {
