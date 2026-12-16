@@ -103,6 +103,7 @@ import {
 import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed } from "./issue-thread-interactions.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
@@ -870,8 +871,10 @@ function interactionDetail(input: {
 export const MENTION_ATTENTION_LOOKBACK_DAYS = 30 as const;
 export const MENTION_ATTENTION_ROW_LIMIT = 200 as const;
 
-function escapeMentionLikeLiteral(value: string): string {
-  return value.replace(/[\\%_]/g, "\\$&");
+function mentionLinkRegex(userId: string): string {
+  const exactId = userId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const href = `user://(?:[^/\\s?#)]+@)?${exactId}|user:///+${exactId}`;
+  return `\\[[^\\]]*\\]\\((?:${href})(?:[?#][^\\s)]*)?\\)`;
 }
 
 async function resolveUserDisplayLabels(db: Db, userIds: ReadonlyArray<string>): Promise<Map<string, string>> {
@@ -1827,7 +1830,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (includeAllSources && typeof mentionUserId === "string" && mentionUserId.length > 0
         && !options.excludeSources?.includes("mention")) {
         const mentionCutoff = new Date(now - MENTION_ATTENTION_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
-        const mentionPattern = `%user://%${escapeMentionLikeLiteral(mentionUserId)}%`;
+        const mentionLink = mentionLinkRegex(mentionUserId);
         const mentionRows = await readDb
           .select({
             id: issueComments.id,
@@ -1857,7 +1860,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             eq(issueComments.companyId, companyId),
             isNull(issueComments.deletedAt),
             gt(issueComments.createdAt, mentionCutoff),
-            sql<boolean>`${issueComments.body} ILIKE ${mentionPattern} ESCAPE '\\'`,
+            sql<boolean>`${issueComments.body} ~ ${mentionLink}`,
           ))
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(MENTION_ATTENTION_ROW_LIMIT);
@@ -1868,12 +1871,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const mentionAuthorLabels = mentionAuthorIds.length > 0
           ? await resolveUserDisplayLabels(readDb, mentionAuthorIds)
           : new Map<string, string>();
+        const mentionIssueIds = [...new Set(mentionRows.map((row) => row.issueId))];
+        const redactMentionComment = mentionIssueIds.length > 0
+          ? await createRunSecretRedactionRegistry(db).prepareRedactorForIssues(companyId, mentionIssueIds)
+          : null;
         const mentionInputs = buildMentionAttentionItems({
           companyId,
           prefix,
           userId: mentionUserId,
           comments: mentionRows.map((row) => ({
             ...row,
+            body: redactMentionComment ? redactMentionComment(row.issueId, row.body) : row.body,
             authorUserLabel: row.authorUserId ? mentionAuthorLabels.get(row.authorUserId) ?? null : null,
           })),
         });
