@@ -212,8 +212,14 @@ describeEmbeddedPostgres("heartbeat list", () => {
       responsibleUserId: "run-owner",
       error: "Failed after doing useful work",
       ...(summary ? {
-        usageJson: null,
-        resultJson: null,
+        usageJson: {
+          provider: "openai",
+          model: "gpt-5",
+          inputTokens: 123,
+        },
+        resultJson: {
+          summary: "large run summary",
+        },
         sessionIdBefore: null,
         sessionIdAfter: null,
         logStore: null,
@@ -227,6 +233,9 @@ describeEmbeddedPostgres("heartbeat list", () => {
         wakeReason: "issue_assigned",
       },
     });
+    if (summary) {
+      expect(runs[0]?.resultJson).not.toHaveProperty("stdout");
+    }
   });
 
   it("bounds oversized legacy result json payloads on getRun", async () => {
