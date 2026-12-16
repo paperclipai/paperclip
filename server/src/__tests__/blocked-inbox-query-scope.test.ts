@@ -20,7 +20,11 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { issueService } from "../services/issues.js";
+import {
+  BLOCKER_ATTENTION_MAX_NODES,
+  issueService,
+  resolveBlockedInboxBlockerAttention,
+} from "../services/issues.js";
 
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_BLOCKER_ATTENTION_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -333,6 +337,68 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
           (entry) => !entry.query.includes('from "issues"') && entry.query.includes(table),
         ),
       ).toBe(false);
+    }
+  });
+
+  it("retries deferred blocked roots individually when the shared graph budget fills at BLOCKER_ATTENTION_MAX_NODES", async () => {
+    const blockedRows = Array.from({ length: BLOCKER_ATTENTION_MAX_NODES }, (_, idx) => ({
+      id: `blocked-${idx}`,
+      companyId: "company-1",
+      status: "blocked",
+    }));
+
+    const batchSizes: number[] = [];
+    const attention = await resolveBlockedInboxBlockerAttention(blockedRows, async (rows) => {
+      batchSizes.push(rows.length);
+      if (rows.length >= BLOCKER_ATTENTION_MAX_NODES) {
+        return {
+          attention: new Map(
+            rows.map((row) => [
+              row.id,
+              {
+                state: "needs_attention" as const,
+                reason: null,
+                unresolvedBlockerCount: 0,
+                coveredBlockerCount: 0,
+                stalledBlockerCount: 0,
+                attentionBlockerCount: 1,
+                pendingFinalizeBlockerIssueIds: [],
+                sampleBlockerIdentifier: null,
+                sampleStalledBlockerIdentifier: null,
+                blockingTreeLive: false,
+              },
+            ]),
+          ),
+          deferredRootIds: new Set(rows.map((row) => row.id)),
+        };
+      }
+      return {
+        attention: new Map(
+          rows.map((row) => [
+            row.id,
+            {
+              state: "covered" as const,
+              reason: null,
+              unresolvedBlockerCount: 1,
+              coveredBlockerCount: 1,
+              stalledBlockerCount: 0,
+              attentionBlockerCount: 0,
+              pendingFinalizeBlockerIssueIds: [],
+              sampleBlockerIdentifier: null,
+              sampleStalledBlockerIdentifier: null,
+              blockingTreeLive: true,
+            },
+          ]),
+        ),
+        deferredRootIds: new Set<string>(),
+      };
+    });
+
+    expect(batchSizes[0]).toBe(BLOCKER_ATTENTION_MAX_NODES);
+    expect(batchSizes).toHaveLength(1 + BLOCKER_ATTENTION_MAX_NODES);
+    expect(batchSizes.slice(1).every((size) => size === 1)).toBe(true);
+    for (const row of blockedRows) {
+      expect(attention.get(row.id)?.state).toBe("covered");
     }
   });
 });

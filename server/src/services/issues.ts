@@ -6477,6 +6477,29 @@ export function blockedInboxReviewWaitIssueIds(
   return [...reached].filter((issueId) => statusById.get(issueId) === "in_review");
 }
 
+export async function resolveBlockedInboxBlockerAttention<TRow extends { id: string }>(
+  remainingBlockedRows: readonly TRow[],
+  readBatch: (
+    rows: TRow[],
+  ) => Promise<{
+    attention: Map<string, IssueBlockerAttention>;
+    deferredRootIds: Set<string>;
+  }>,
+): Promise<Map<string, IssueBlockerAttention>> {
+  if (remainingBlockedRows.length === 0) return new Map();
+  const batch = await readBatch([...remainingBlockedRows]);
+  const blockerAttention = new Map(batch.attention);
+  if (batch.deferredRootIds.size > 0) {
+    for (const row of remainingBlockedRows) {
+      if (!batch.deferredRootIds.has(row.id)) continue;
+      const single = await readBatch([row]);
+      const singleState = single.attention.get(row.id);
+      if (singleState) blockerAttention.set(row.id, singleState);
+    }
+  }
+  return blockerAttention;
+}
+
 async function listIssueBlockedInboxAttentionMap(
   dbOrTx: any,
   companyId: string,
@@ -7151,10 +7174,9 @@ async function listIssueBlockedInboxAttentionMap(
   }
 
   if (remainingBlockedRows.length > 0) {
-    const blockerAttention = await listIssueBlockerAttentionMap(
-      dbOrTx,
-      companyId,
+    const blockerAttention = await resolveBlockedInboxBlockerAttention(
       remainingBlockedRows,
+      (batchRows) => readIssueBlockerAttentionBatch(dbOrTx, companyId, batchRows),
     );
     for (const row of remainingBlockedRows) {
       const blockerState = blockerAttention.get(row.id);
