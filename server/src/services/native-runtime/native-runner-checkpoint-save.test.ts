@@ -170,7 +170,7 @@ const support = await getEmbeddedPostgresTestSupport();
       .where(eq(nativeRunnerCheckpoints.runId, f.runId))).map(row => row.part)).toEqual(["header"]);
   });
 
-  it("saves a settled warm owner's non-work checkpoint in one statement when a same-boot successor is active, and fails closed on new work, foreign boot, or portable consumption", async () => {
+  it("skips repeated routine pre-flights and uses one combined post-lock issue+successor query for settled warm owners, failing closed on new work, foreign boot, or portable consumption", async () => {
     const f = await fixture(new Date(Date.now() + 3_600_000));
     await f.write(f.checkpoint(new Map([["header", "{}"], ["cursor", "{\"ackedSourceSeq\":0}"]]), true));
     const successorRunId = randomUUID();
@@ -194,17 +194,21 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, resultId: result!.id })
       .where(eq(nativeRunFinalizations.runId, f.runId));
 
+    // First settled write discovers the cleared lease and falls back cleanly.
+    await f.write(f.checkpoint(new Map([["cmd:snap1", "{\"type\":\"session.snapshot\"}"]]), false));
+    // Subsequent settled writes skip the wasted routine pre-flight and join issues + successor in one post-lock query.
     const statements = await sentStatements(() =>
-      f.write(f.checkpoint(new Map([["cmd:snap1", "{\"type\":\"session.snapshot\"}"]]), false)),
+      f.write(f.checkpoint(new Map([["cmd:snap1b", "{\"type\":\"session.snapshot\"}"]]), false)),
     );
-    expect(statements).toHaveLength(1);
-    expect(await parts(f.runId)).toEqual(["cmd:snap1", "cursor", "header"]);
+    expect(statements.some(stmt => stmt.includes("with locked_owner as"))).toBe(false);
+    expect(statements.filter(stmt => stmt.includes('from "issues"') && stmt.includes('left join "native_run_finalizations"'))).toHaveLength(1);
+    expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
     // Fail-closed: new work command on a settled run must be refused.
     await expect(
       f.write(f.checkpoint(new Map([["cmd:work1", "{\"type\":\"turn.start\"}"]]), false, ["work1"])),
     ).rejects.toThrow("native_runner_checkpoint_owner_lost");
-    expect(await parts(f.runId)).toEqual(["cmd:snap1", "cursor", "header"]);
+    expect(await parts(f.runId)).toEqual(["cmd:snap1", "cmd:snap1b", "cursor", "header"]);
 
     // Fail-closed: portableTaskSuccessor on environment_leases revokes the settled writer.
     const [env] = await db.insert(environments).values({ name: `env-${randomUUID()}`, driver: "sandbox" }).returning();
