@@ -479,30 +479,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       issueId: query.issueId,
       limit: parseIntegerQuery(query.limit, "limit"),
       offset: parseIntegerQuery(query.offset, "offset"),
-      canReadIssue: async (issue) => {
-        const decision = await access.decide({
-          actor: req.actor,
-          action: "issue:read",
-          resource: {
-            type: "issue",
-            companyId: issue.companyId,
-            issueId: issue.id,
-            projectId: issue.projectId,
-            parentIssueId: issue.parentId,
-            assigneeAgentId: issue.assigneeAgentId,
-            assigneeUserId: issue.assigneeUserId,
-            status: issue.status,
-          },
-          scope: {
-            issueId: issue.id,
-            projectId: issue.projectId,
-            parentIssueId: issue.parentId,
-            assigneeAgentId: issue.assigneeAgentId,
-            assigneeUserId: issue.assigneeUserId,
-          },
-        });
-        return decision.allowed;
-      },
+      readCondition: await issueReadSqlCondition(db, req.actor),
     });
     res.json(result);
   });
