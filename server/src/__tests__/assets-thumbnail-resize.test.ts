@@ -384,4 +384,67 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     ).rejects.toBeInstanceOf(AssetCacheBypassError);
     expect(oversizedLoader).toHaveBeenCalledTimes(1);
   });
+
+  it("resizes Records assets for ?size= while preserving access checks and private, no-store policy", async () => {
+    const largePng = await sharp({
+      create: { width: 1024, height: 768, channels: 4, background: { r: 24, g: 112, b: 224, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const recordAsset = makeAsset({
+      id: "record-img-1",
+      objectKey: "company-1/assets/records/rec-1/2026/12/16/hero.png",
+      contentType: "image/png",
+      originalFilename: "hero.png",
+      byteSize: largePng.byteLength,
+      sha256: sha256Hex(largePng),
+    });
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockResolvedValue(recordAsset);
+    vi.mocked(storage.getObject).mockImplementation(async () => ({
+      stream: Readable.from(largePng),
+      contentType: "image/png",
+      contentLength: largePng.byteLength,
+    }));
+
+    const app = await buildApp(storage);
+
+    const resizedRes = await request(app)
+      .get("/api/assets/record-img-1/content?size=128")
+      .expect(200);
+    expect(resizedRes.headers["cache-control"]).toBe("private, no-store");
+    expect(resizedRes.headers["accept-ranges"]).toBe("none");
+    expect(resizedRes.headers["etag"]).toBe(`"${recordAsset.sha256}-s128"`);
+    const resizedMeta = await sharp(Buffer.from(resizedRes.body)).metadata();
+    expect(resizedMeta.width).toBe(128);
+    expect(resizedMeta.height).toBe(96);
+
+    // Matching If-None-Match must NOT return 304 and must NOT serve from the server LRU.
+    const secondRes = await request(app)
+      .get("/api/assets/record-img-1/content?size=128")
+      .set("If-None-Match", `"${recordAsset.sha256}-s128"`)
+      .expect(200);
+    expect(secondRes.headers["cache-control"]).toBe("private, no-store");
+    const secondMeta = await sharp(Buffer.from(secondRes.body)).metadata();
+    expect(secondMeta.width).toBe(128);
+    expect(secondMeta.height).toBe(96);
+    expect(storage.getObject).toHaveBeenCalledTimes(2);
+
+    // Without ?size=, full-resolution original is returned.
+    const fullRes = await request(app)
+      .get("/api/assets/record-img-1/content")
+      .expect(200);
+    expect(fullRes.headers["cache-control"]).toBe("private, no-store");
+    const fullMeta = await sharp(Buffer.from(fullRes.body)).metadata();
+    expect(fullMeta.width).toBe(1024);
+    expect(fullMeta.height).toBe(768);
+
+    // Access checks remain enforced before resizing or serving bytes.
+    canActorReadAssetContentMock.mockResolvedValueOnce(false);
+    await request(app)
+      .get("/api/assets/record-img-1/content?size=128")
+      .expect(404);
+    expect(storage.getObject).toHaveBeenCalledTimes(3);
+  });
 });

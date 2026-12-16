@@ -991,7 +991,7 @@ function MarkdownBodyImpl({
         </span>
       );
     } else if (resolveImageSrc || onImageClick) {
-      map.img = ({ node: _node, src, alt, ...imgProps }) => {
+      map.img = ({ node: _node, src, alt, loading, decoding, ...imgProps }) => {
         const resolved = resolveImageSrc && src ? resolveImageSrc(src) : null;
         const finalSrc = resolved ?? src;
         const clickSrc = onImageClick ? safeNavigableUrl(finalSrc) : null;
@@ -1000,6 +1000,8 @@ function MarkdownBodyImpl({
             {...imgProps}
             src={finalSrc}
             alt={alt ?? ""}
+            loading={loading ?? "lazy"}
+            decoding={decoding ?? "async"}
             data-markdown-image="true"
             role={clickSrc ? "button" : undefined}
             tabIndex={clickSrc ? 0 : undefined}
