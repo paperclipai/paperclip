@@ -690,16 +690,21 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           }))
         : Promise.resolve(null),
     ]);
-    const [resumeStateResult, readOnlyInputsResult, preparedInstructionsResult] = await Promise.allSettled([
-      loadResumeState(),
-      persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs(),
-      input.config.preparedInstructionsPromise ?? Promise.resolve({ runtimeConfig, instructionCopy }),
-    ]);
-    if (preparedInstructionsResult.status === "rejected") throw preparedInstructionsResult.reason;
-    if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
-    if (readOnlyInputsResult.status === "rejected") throw readOnlyInputsResult.reason;
-    const preparedRuntimeConfig = preparedInstructionsResult.value.runtimeConfig;
-    const preparedInstructionCopy = preparedInstructionsResult.value.instructionCopy;
+    const resumeStatePromise = loadResumeState();
+    const readOnlyInputsPromise = persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs();
+    resumeStatePromise.catch(() => {});
+    readOnlyInputsPromise.catch(() => {});
+    let preparedInstructions: Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">;
+    try {
+      preparedInstructions = input.config.preparedInstructionsPromise
+        ? await input.config.preparedInstructionsPromise
+        : { runtimeConfig, instructionCopy };
+    } catch (error) {
+      await Promise.allSettled([resumeStatePromise, readOnlyInputsPromise]);
+      throw error;
+    }
+    const preparedRuntimeConfig = preparedInstructions.runtimeConfig;
+    const preparedInstructionCopy = preparedInstructions.instructionCopy;
     const loadFreshPostInstructionInputs = () => Promise.allSettled([
       context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
         ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
@@ -746,10 +751,14 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           })
         : Promise.resolve(false as const),
     ]);
-    const [completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
+    const [resumeStateResult, readOnlyInputsResult, completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
+      resumeStatePromise,
+      readOnlyInputsPromise,
       loadCompletionContract(),
       persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshPostInstructionInputs(),
     ]);
+    if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
+    if (readOnlyInputsResult.status === "rejected") throw readOnlyInputsResult.reason;
     if (completionContractResult.status === "rejected") throw completionContractResult.reason;
     if (postInstructionInputsResult.status === "rejected") throw postInstructionInputsResult.reason;
     const completionContract = completionContractResult.value;
