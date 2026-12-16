@@ -5457,7 +5457,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       itemId: input.itemId,
     };
     const registration = this.options.controlPlaneRegistration
-      ? await this.#registerControlPlane(core, desired)
+      ? await measureAttachStep("runner.attach.registration", () => this.#registerControlPlane(core, desired))
       : null;
     const previousRelease = this.#controlPlaneRelease;
     const previousCheckpoint = this.#controlPlaneCheckpoint;
@@ -5523,7 +5523,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             throw new Error("native_runner_recovery_launch_policy_changed");
           }
         }
-        await this.#prepareOwnedProvider(runAttachTemplate, desired, runtimeContext, instructions, undefined, recordedRequirements);
+        await measureAttachStep("runner.attach.prepare_provider", () =>
+          this.#prepareOwnedProvider(runAttachTemplate, desired, runtimeContext, instructions, undefined, recordedRequirements),
+        );
       }
       this.#assertStartupOpen();
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
@@ -5558,6 +5560,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
+      // Prefetch the read-only ingress endpoint in parallel with physical_proof
+      // so activate() does not pay a serial Launcher connection RPC after proof.
+      registration?.prefetchEndpoint?.();
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
         await measureAttachStep("runner.attach.physical_proof", async () => {
@@ -5587,15 +5592,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           }
         });
       }
-      await registration?.activate?.();
-      if (registration?.failure) {
-        void registration.failure.catch((error: unknown) => {
-          this.#failTransport(
-            error instanceof Error ? error : new Error(String(error)),
-          );
-        });
-      }
-      await this.#awaitRegistrationReady(registration?.ready);
+      await measureAttachStep("runner.attach.registration_activate", async () => {
+        await registration?.activate?.();
+        if (registration?.failure) {
+          void registration.failure.catch((error: unknown) => {
+            this.#failTransport(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+          });
+        }
+        await this.#awaitRegistrationReady(registration?.ready);
+      });
       await measureAttachStep("runner.attach.activation_wait", async () => {
         const activationDeadline = Math.min(
           Date.now() + (this.options.runnerReconnectGraceMs ?? 5_000), this.#sourceAttachmentDeadline ?? Infinity);
@@ -5612,7 +5619,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ) {
             throw new Error("native_runner_warm_transition_activation_pending");
           }
-          await waitPollDelay(activationPoll.nextDelayMs(activationDeadline - Date.now()));
+          await this.#waitForStateChange(activationPoll.nextDelayMs(activationDeadline - Date.now()));
         }
         this.#assertStartupOpen();
         if (retainingSource) await core.flushCheckpoint();
@@ -8788,6 +8795,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         committedEvents: this.#core.store.state.committedEvents,
         now: Date.now(),
       }),
+      waitStep: (maxDelayMs) => this.#waitForStateChange(maxDelayMs),
     });
 
     }
@@ -9401,10 +9409,37 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
+  readonly #stateChangeWaiters = new Set<() => void>();
+
+  #notifyStateChangeWaiters(): void {
+    if (this.#stateChangeWaiters.size === 0) return;
+    for (const wake of [...this.#stateChangeWaiters]) wake();
+  }
+
+  #waitForStateChange(maxDelayMs: number): Promise<void> {
+    const delay = Math.max(0, maxDelayMs);
+    if (delay === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#stateChangeWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, delay);
+      this.#stateChangeWaiters.add(done);
+    });
+  }
+
   #followCommittedEvents(core: DurablePrpControlPlane): void {
     this.#stopFollowingCore?.();
     this.#stopFollowingCore = core.onReadableStateChange(() => {
-      if (this.#core === core) this.#wakePump();
+      if (this.#core === core) {
+        this.#wakePump();
+        this.#notifyStateChangeWaiters();
+      }
     });
   }
 
@@ -9840,6 +9875,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#failure = error;
     this.#rejectFailureSignal(error);
     this.#stopPump();
+    this.#notifyStateChangeWaiters();
     try {
       this.#diagnostic(error.message);
     } finally {
@@ -10458,6 +10494,7 @@ export async function waitForRunnerCommand(input: {
   describeStall?: () => string | null;
   answeredProgressAt?: () => number | null;
   replayProgressAt?: () => number | null;
+  waitStep?: (maxDelayMs: number) => Promise<void>;
 }): Promise<void> {
   const now = () => input.clock ? input.clock.now() : Date.now();
   const answeredAndAdvancing = () => {
@@ -10505,7 +10542,8 @@ export async function waitForRunnerCommand(input: {
     if (await input.runnerHasExited()) {
       throw new Error(`runnerd exited while waiting for ${input.type}`);
     }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+    if (input.waitStep) await input.waitStep(10);
+    else await new Promise((resolveWait) => setTimeout(resolveWait, 10));
   }
   if (observed && settled()) {
     if (extended) completeExtended();
