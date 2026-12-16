@@ -186,6 +186,26 @@ describePostgres("assigned-work invariant sweep", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("in_progress");
   }, 60_000);
 
+  it.each([false, true])("keeps a block while its writer is winding down unless a successor exists: %s", async (hasSuccessor) => {
+    const f = await seedCompany();
+    const blockedAt = new Date(Date.now() - 5_000);
+    const descriptor = { owner: { agentId: f.agentId }, action: "Check the review disposition." };
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, unblockDescriptor: descriptor });
+    const running = { status: "running", errorCode: null, livenessState: null, finishedAt: null };
+    const writer = await f.run(issueId, running);
+    // The status write is visible before the agent's activity record is published.
+    const successor = hasSuccessor ? await f.run(issueId, { ...running, createdAt: new Date(), startedAt: new Date() }) : null;
+    const queue = wakeQueue();
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+    const result = await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId });
+    const [stored] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(stored).toMatchObject(successor ? { status: "in_progress", unblockDescriptor: null }
+      : { status: "blocked", unblockDescriptor: descriptor });
+    expect(result).toMatchObject(successor ? { outcome: "repaired", verdict: { runId: successor.id } }
+      : { outcome: "ok", verdict: { clause: "live_run", runId: writer.id } });
+    expect(queue.calls).toHaveLength(0);
+  }, 60_000);
+
   it("a recovery block whose task already has a queued run is lifted without a second run", async () => {
     const f = await seedCompany();
     const blockedAt = new Date(Date.now() - 20 * 60_000);

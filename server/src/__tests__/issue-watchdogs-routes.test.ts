@@ -18,6 +18,7 @@ import {
   issueComments,
   issueRelations,
   issueWatchdogs,
+  issueThreadInteractions,
   issues,
   principalPermissionGrants,
 } from "@paperclipai/db";
@@ -426,9 +427,15 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
   });
 
   it.each([
-    { name: "an orphan snapshot", recorded: false, commentStatus: 201, patchStatus: 200 },
-    { name: "a recorded disposition", recorded: true, commentStatus: 409, patchStatus: 409 },
-  ])("revalidates source writes with $name", async ({ recorded, commentStatus, patchStatus }) => {
+    { scenario: "orphan", operation: "comment", expected: 201 },
+    { scenario: "orphan", operation: "patch", expected: 200 },
+    { scenario: "recorded", operation: "comment", expected: 409 },
+    { scenario: "recorded", operation: "patch", expected: 409 },
+    { scenario: "changed", operation: "patch", expected: 409 },
+    { scenario: "live", operation: "patch", expected: 409 },
+    { scenario: "waiting", operation: "patch", expected: 409 },
+    { scenario: "incomplete", operation: "patch", expected: 409 },
+  ])("revalidates source writes: $scenario $operation", async ({ scenario, operation, expected }) => {
     const companyId = await seedCompany();
     const watchdogAgentId = await seedAgent(companyId, { name: "Disposition Watchdog" });
     const sourceAgentId = await seedAgent(companyId, { name: "Watched Assignee" });
@@ -445,15 +452,39 @@ describeEmbeddedPostgres("issue watchdog routes", () => {
     expect(watchdog?.lastObservedFingerprint).toEqual(expect.any(String));
     expect(watchdog?.lastObservedStopSnapshot).toMatchObject({ fingerprint: watchdog.lastObservedFingerprint });
     await db.update(issueWatchdogs).set({
-      lastReviewedFingerprint: recorded ? watchdog.lastObservedFingerprint : null,
+      lastReviewedFingerprint: scenario === "recorded" ? watchdog.lastObservedFingerprint : null,
       lastReviewedStopSnapshot: watchdog.lastObservedStopSnapshot,
     }).where(predicate);
 
+    if (scenario === "changed") {
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, watchedIssueId));
+    } else if (scenario === "live") {
+      await db.insert(heartbeatRuns).values({ companyId, agentId: sourceAgentId, status: "running",
+        contextSnapshot: { issueId: watchedIssueId } });
+    } else if (scenario === "waiting") {
+      await db.insert(issueThreadInteractions).values({ companyId, issueId: watchedIssueId,
+        kind: "ask_user_questions", status: "pending", payload: { version: 1, questions: [] } });
+    } else if (scenario === "incomplete") {
+      const ids = Array.from({ length: 100 }, () => randomUUID());
+      await db.insert(issues).values(ids.map((id, index) => ({
+        companyId, id, parentId: ids[index - 1] ?? watchedIssueId, title: "Nested issue",
+      })));
+    }
+
     const app = createApp(companyId, { type: "agent", agentId: watchdogAgentId, companyId, runId, source: "agent_jwt" });
-    const comment = await request(app).post(`/api/issues/${watchedIssueId}/comments`).send({ body: "Review note" });
-    expect(comment.status, JSON.stringify(comment.body)).toBe(commentStatus);
-    const patch = await request(app).patch(`/api/issues/${watchedIssueId}`).send({ status: "todo" });
-    expect(patch.status, JSON.stringify(patch.body)).toBe(patchStatus);
+    const response = operation === "comment"
+      ? await request(app).post(`/api/issues/${watchedIssueId}/comments`).send({ body: "Review note" })
+      : await request(app).patch(`/api/issues/${watchedIssueId}`).send({ status: "todo" });
+    expect(response.status, JSON.stringify(response.body)).toBe(expected);
+    if (expected === 409) {
+      const details = response.body.details;
+      if (scenario === "changed" || scenario === "waiting") {
+        expect(details.currentState).toBe("stopped");
+        expect(details.currentStopFingerprint).not.toBe(details.runStopFingerprint);
+      } else {
+        expect(details.currentState).toBe(scenario === "recorded" ? "already_reviewed" : scenario);
+      }
+    } else if (operation === "patch") expect(response.body.status).toBe("todo");
   });
 
   it("enforces persisted watchdog scope for issue mutations and child creation", async () => {
