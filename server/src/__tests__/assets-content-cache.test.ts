@@ -531,5 +531,97 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     ).rejects.toThrow(/timed out/i);
     expect(timedOutStream.destroyed).toBe(true);
     expect(cache3.inFlightSize).toBe(0);
+    expect(cache3.inFlightBytes).toBe(0);
+  });
+
+  it("bounds concurrent cold loads and in-flight bytes within the cache budget and falls back to direct streaming when full", async () => {
+    const {
+      createAssetContentCache,
+      AssetCacheBypassError,
+      DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS,
+    } = await import("../services/asset-content-cache.js");
+
+    // 1. Unit check: maxInFlightLoads and maxInFlightBytes cap concurrent cold misses while still coalescing same-key waiters.
+    const payload = Buffer.alloc(1024, 0x33);
+    const boundedCache = createAssetContentCache({
+      maxEntryBytes: 2048,
+      maxTotalBytes: 4096,
+      maxInFlightLoads: 2,
+      maxInFlightBytes: 2048,
+    });
+    const s1 = new PassThrough();
+    const s2 = new PassThrough();
+
+    const load1 = boundedCache.getOrLoad("c1:k1:sha1", payload.byteLength, async () => ({ stream: s1 }));
+    const load1Coalesced = boundedCache.getOrLoad("c1:k1:sha1", payload.byteLength, async () => ({ stream: s1 }));
+    const load2 = boundedCache.getOrLoad("c1:k2:sha2", payload.byteLength, async () => ({ stream: s2 }));
+
+    expect(boundedCache.inFlightSize).toBe(2);
+    expect(boundedCache.inFlightBytes).toBe(2048);
+
+    // Distinct 3rd cold load exceeds cold-load concurrency / in-flight byte cap -> rejects with AssetCacheBypassError.
+    await expect(
+      boundedCache.getOrLoad("c1:k3:sha3", payload.byteLength, async () => ({
+        stream: Readable.from(payload),
+      })),
+    ).rejects.toBeInstanceOf(AssetCacheBypassError);
+
+    s1.end(payload);
+    s2.end(payload);
+    await Promise.all([load1, load1Coalesced, load2]);
+    expect(boundedCache.inFlightSize).toBe(0);
+    expect(boundedCache.inFlightBytes).toBe(0);
+    expect(boundedCache.totalBytes).toBe(2048);
+
+    // 2. Route check: when DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS distinct cold loads are active,
+    // an extra distinct cold asset request seamlessly falls back to direct streaming (200 OK).
+    const totalConcurrent = DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS + 2;
+    const items = Array.from({ length: totalConcurrent }, (_, idx) => {
+      const buf = Buffer.from(`icon-payload-${idx}`);
+      return {
+        id: `cold-${idx}`,
+        buf,
+        stream: new PassThrough(),
+        asset: makeAsset({
+          id: `cold-${idx}`,
+          objectKey: `company-1/assets/companies/cold-${idx}.png`,
+          byteSize: buf.byteLength,
+          sha256: sha256Hex(buf),
+        }),
+      };
+    });
+    const byId = new Map(items.map((item) => [item.id, item]));
+    const byKey = new Map(items.map((item) => [item.asset.objectKey, item]));
+
+    const storage = makeStorage();
+    getAssetByIdMock.mockImplementation(async (id: string) => byId.get(id)?.asset ?? null);
+    vi.mocked(storage.getObject).mockImplementation(async (_companyId, objectKey) => {
+      const item = byKey.get(objectKey)!;
+      return {
+        stream: item.stream,
+        contentType: "image/png",
+        contentLength: item.buf.byteLength,
+      };
+    });
+
+    const app = await buildApp(storage);
+    const pendingRequests = items.map((item) =>
+      request(app)
+        .get(`/api/assets/${item.id}/content`)
+        .then((res) => res),
+    );
+
+    await vi.waitFor(() => {
+      expect(storage.getObject).toHaveBeenCalledTimes(totalConcurrent);
+    });
+    for (const item of items) {
+      item.stream.end(item.buf);
+    }
+
+    const results = await Promise.all(pendingRequests);
+    for (let idx = 0; idx < totalConcurrent; idx++) {
+      expect(results[idx]!.status).toBe(200);
+      expect(Buffer.from(results[idx]!.body)).toEqual(items[idx]!.buf);
+    }
   });
 });

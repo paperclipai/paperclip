@@ -4,6 +4,8 @@ import type { GetObjectResult, StorageService } from "../storage/types.js";
 export const MAX_CACHEABLE_ASSET_BYTES = 256 * 1024;
 export const DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_ASSET_CACHE_LOAD_TIMEOUT_MS = 30_000;
+export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS = 16;
+export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
 
@@ -76,6 +78,13 @@ export class AssetCacheOversizeStreamError extends Error {
   constructor() {
     super("Asset stream exceeded cacheable entry byte limit");
     this.name = "AssetCacheOversizeStreamError";
+  }
+}
+
+export class AssetCacheBypassError extends Error {
+  constructor() {
+    super("Asset cache cold-load budget exhausted; fall back to direct streaming");
+    this.name = "AssetCacheBypassError";
   }
 }
 
@@ -168,6 +177,8 @@ export interface AssetContentCacheOptions {
   maxEntryBytes?: number;
   maxTotalBytes?: number;
   loadTimeoutMs?: number;
+  maxInFlightLoads?: number;
+  maxInFlightBytes?: number;
 }
 
 export interface AssetContentCacheLoadOptions {
@@ -183,6 +194,7 @@ export interface AssetContentCache {
     options?: AssetContentCacheLoadOptions,
   ): Promise<LoadedAssetContent>;
   readonly totalBytes: number;
+  readonly inFlightBytes: number;
   readonly size: number;
   readonly inFlightSize: number;
 }
@@ -197,9 +209,30 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
   const maxEntryBytes = options?.maxEntryBytes ?? MAX_CACHEABLE_ASSET_BYTES;
   const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES;
   const loadTimeoutMs = options?.loadTimeoutMs ?? DEFAULT_ASSET_CACHE_LOAD_TIMEOUT_MS;
+  const maxInFlightLoads = options?.maxInFlightLoads ?? DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS;
+  const maxInFlightBytes = Math.min(
+    options?.maxInFlightBytes ?? DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_BYTES,
+    maxTotalBytes,
+  );
   const entries = new Map<string, CachedAssetContent>();
   const inFlight = new Map<string, InFlightLoadEntry>();
   let currentTotalBytes = 0;
+  let currentInFlightBytes = 0;
+
+  function evictUntilFits(additionalBytes: number): void {
+    while (
+      entries.size > 0
+      && currentTotalBytes + currentInFlightBytes + additionalBytes > maxTotalBytes
+    ) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = entries.get(oldestKey);
+      entries.delete(oldestKey);
+      if (oldest) {
+        currentTotalBytes -= oldest.body.byteLength;
+      }
+    }
+  }
 
   function get(key: string): CachedAssetContent | undefined {
     const existing = entries.get(key);
@@ -209,10 +242,10 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     return existing;
   }
 
-  function set(key: string, entry: CachedAssetContent): void {
+  function set(key: string, entry: CachedAssetContent): boolean {
     const byteLength = entry.body.byteLength;
     if (byteLength <= 0 || byteLength > maxEntryBytes || byteLength > maxTotalBytes) {
-      return;
+      return false;
     }
 
     const previous = entries.get(key);
@@ -221,18 +254,14 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
       entries.delete(key);
     }
 
-    while (entries.size > 0 && currentTotalBytes + byteLength > maxTotalBytes) {
-      const oldestKey = entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = entries.get(oldestKey);
-      entries.delete(oldestKey);
-      if (oldest) {
-        currentTotalBytes -= oldest.body.byteLength;
-      }
+    evictUntilFits(byteLength);
+    if (currentTotalBytes + currentInFlightBytes + byteLength > maxTotalBytes) {
+      return false;
     }
 
     entries.set(key, entry);
     currentTotalBytes += byteLength;
+    return true;
   }
 
   function startSharedLoad(
@@ -240,6 +269,28 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     expectedByteSize: number,
     loader: (signal: AbortSignal) => Promise<GetObjectResult>,
   ): InFlightLoadEntry {
+    const reservedBytes = Math.min(Math.max(1, expectedByteSize), maxEntryBytes);
+    if (
+      maxInFlightLoads <= 0
+      || inFlight.size >= maxInFlightLoads
+      || currentInFlightBytes + reservedBytes > maxInFlightBytes
+    ) {
+      throw new AssetCacheBypassError();
+    }
+
+    evictUntilFits(reservedBytes);
+    if (currentTotalBytes + currentInFlightBytes + reservedBytes > maxTotalBytes) {
+      throw new AssetCacheBypassError();
+    }
+
+    currentInFlightBytes += reservedBytes;
+    let reservationReleased = false;
+    const releaseReservation = () => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      currentInFlightBytes = Math.max(0, currentInFlightBytes - reservedBytes);
+    };
+
     const sharedController = new AbortController();
     let activeStream: Readable | null = null;
     let settled = false;
@@ -249,6 +300,7 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
       activeWaiters: 0,
       abortSharedLoad: (reason: Error) => {
         if (settled) return;
+        releaseReservation();
         if (inFlight.get(key) === entry) {
           inFlight.delete(key);
         }
@@ -282,19 +334,22 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
             : new AssetCacheClientAbortedError();
         }
         const body = await readBoundedStream(object.stream, maxEntryBytes, sharedController.signal);
+        releaseReservation();
+
         const isCompleteCacheableBody =
           expectedByteSize > 0
           && body.byteLength === expectedByteSize
           && body.byteLength <= maxEntryBytes;
 
         if (isCompleteCacheableBody) {
-          set(key, { body, contentType: object.contentType });
-          return { body, contentType: object.contentType, cached: true };
+          const inserted = set(key, { body, contentType: object.contentType });
+          return { body, contentType: object.contentType, cached: inserted };
         }
 
         return { body, contentType: object.contentType, cached: false };
       } finally {
         settled = true;
+        releaseReservation();
         if (timeoutTimer) clearTimeout(timeoutTimer);
         if (inFlight.get(key) === entry) {
           inFlight.delete(key);
@@ -326,7 +381,14 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
       return Promise.resolve({ ...cached, cached: true });
     }
 
-    const entry = inFlight.get(key) ?? startSharedLoad(key, expectedByteSize, loader);
+    let entry = inFlight.get(key);
+    if (!entry) {
+      try {
+        entry = startSharedLoad(key, expectedByteSize, loader);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
     entry.activeWaiters += 1;
 
     if (!callerSignal) {
@@ -380,6 +442,9 @@ export function createAssetContentCache(options?: AssetContentCacheOptions): Ass
     getOrLoad,
     get totalBytes() {
       return currentTotalBytes;
+    },
+    get inFlightBytes() {
+      return currentInFlightBytes;
     },
     get size() {
       return entries.size;

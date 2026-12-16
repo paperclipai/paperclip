@@ -1,5 +1,6 @@
 import { canActorReadAssetContent } from "../services/asset-content-access.js";
 import {
+  AssetCacheBypassError,
   AssetCacheClientAbortedError,
   AssetCacheOversizeStreamError,
   getAssetContentCache,
@@ -447,7 +448,10 @@ export function assetRoutes(db: Db, storage: StorageService) {
         if (err instanceof AssetCacheClientAbortedError || res.writableEnded || res.destroyed) {
           return;
         }
-        if (!(err instanceof AssetCacheOversizeStreamError)) {
+        if (
+          !(err instanceof AssetCacheOversizeStreamError)
+          && !(err instanceof AssetCacheBypassError)
+        ) {
           next(err);
           return;
         }
