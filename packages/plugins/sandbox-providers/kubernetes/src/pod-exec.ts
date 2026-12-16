@@ -28,6 +28,46 @@ import type { KubeConfig } from "@kubernetes/client-node";
 // importing it directly couples this file to that internal choice.
 type WebSocketLike = { close(): void };
 
+const MAX_EXEC_CONNECT_ATTEMPTS = 4;
+
+function retryableExecConnectError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const networkError = error as NodeJS.ErrnoException;
+  const message = error.message;
+  const code = networkError.code ??
+    (message.match(/\b(ETIMEDOUT|ECONNREFUSED|EAI_AGAIN)\b/)?.[1] as NodeJS.ErrnoException["code"]);
+  const syscall = networkError.syscall ??
+    (message.startsWith("connect ") ? "connect" : message.startsWith("getaddrinfo ") ? "getaddrinfo" : undefined);
+  return (
+    (syscall === "connect" && (code === "ETIMEDOUT" || code === "ECONNREFUSED")) ||
+    (syscall === "getaddrinfo" && code === "EAI_AGAIN")
+  );
+}
+
+async function openExecSocket(
+  open: () => Promise<WebSocketLike>,
+  timeoutMs: number | undefined,
+  settled: () => boolean,
+): Promise<WebSocketLike> {
+  const deadline = typeof timeoutMs === "number" && timeoutMs > 0 ? Date.now() + timeoutMs : null;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= MAX_EXEC_CONNECT_ATTEMPTS; attempt += 1) {
+    if (settled()) throw lastError ?? new Error("Kubernetes exec ended before its socket opened");
+    try {
+      return await open();
+    } catch (error) {
+      lastError = error;
+      if (!retryableExecConnectError(error) || attempt === MAX_EXEC_CONNECT_ATTEMPTS || settled()) throw error;
+      const baseDelayMs = Math.min(500 * 2 ** (attempt - 1), 5_000);
+      const delayMs = Math.min(5_000, baseDelayMs + Math.floor(Math.random() * baseDelayMs));
+      const remainingMs = deadline === null ? delayMs : deadline - Date.now();
+      if (remainingMs <= 0) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delayMs, remainingMs)));
+    }
+  }
+  throw lastError;
+}
+
 // Single-quote a string for safe interpolation into a sh -c script. Wraps in
 // '...' and escapes any embedded single quotes via '\'' (close, escape, reopen).
 export function shQuote(segment: string): string {
@@ -215,35 +255,43 @@ export async function execInPod(
       stdoutStream.on("end", () => { stdoutEnded = true; tryFinish(); });
       stderrStream.on("end", () => { stderrEnded = true; tryFinish(); });
 
-      const execPromise = exec.exec(
-        namespace,
-        podName,
-        containerName,
-        effectiveCommand,
-        stdoutStream,
-        stderrStream,
-        stdinStream,
-        false, // tty=false: keep stdout/stderr on separate channels
-        (status) => {
-          if (status.status === "Success") {
-            pendingExitCode = 0;
-          } else {
-            const causes = status.details?.causes ?? [];
-            const exitCodeCause = causes.find(
-              (c: { reason?: string; message?: string }) =>
-                c.reason === "ExitCode",
-            );
-            pendingExitCode = exitCodeCause?.message
-              ? Number(exitCodeCause.message)
-              : 1;
-          }
-          tryFinish();
-        },
+      const execPromise = openExecSocket(
+        () => exec.exec(
+          namespace,
+          podName,
+          containerName,
+          effectiveCommand,
+          stdoutStream,
+          stderrStream,
+          stdinStream,
+          false, // tty=false: keep stdout/stderr on separate channels
+          (status) => {
+            if (status.status === "Success") {
+              pendingExitCode = 0;
+            } else {
+              const causes = status.details?.causes ?? [];
+              const exitCodeCause = causes.find(
+                (c: { reason?: string; message?: string }) =>
+                  c.reason === "ExitCode",
+              );
+              pendingExitCode = exitCodeCause?.message
+                ? Number(exitCodeCause.message)
+                : 1;
+            }
+            tryFinish();
+          },
+        ) as unknown as Promise<WebSocketLike>,
+        timeoutMs,
+        () => resolved,
       );
 
       execPromise
         .then((webSocket) => {
-          ws = webSocket as unknown as WebSocketLike;
+          if (resolved) {
+            try { webSocket.close(); } catch { /* ignore */ }
+            return;
+          }
+          ws = webSocket;
           if (stdinStream && stdinPayload) {
             // Remove the default `end -> ws.close()` listener that k8s client
             // attaches in handleStandardInput; it tears down the connection
@@ -396,32 +444,40 @@ export async function execInPodStreaming(
     });
     stderrStream.on("end", () => { stderrEnded = true; tryFinish(); });
 
-    const execPromise = exec.exec(
-      namespace,
-      podName,
-      containerName,
-      command,
-      stdoutStream,
-      stderrStream,
-      stdinStream,
-      false, // tty=false: keep stdout/stderr on separate channels
-      (status) => {
-        if (status.status === "Success") {
-          pendingExitCode = 0;
-        } else {
-          const causes = status.details?.causes ?? [];
-          const exitCodeCause = causes.find(
-            (c: { reason?: string; message?: string }) => c.reason === "ExitCode",
-          );
-          pendingExitCode = exitCodeCause?.message ? Number(exitCodeCause.message) : 1;
-        }
-        tryFinish();
-      },
+    const execPromise = openExecSocket(
+      () => exec.exec(
+        namespace,
+        podName,
+        containerName,
+        command,
+        stdoutStream,
+        stderrStream,
+        stdinStream,
+        false, // tty=false: keep stdout/stderr on separate channels
+        (status) => {
+          if (status.status === "Success") {
+            pendingExitCode = 0;
+          } else {
+            const causes = status.details?.causes ?? [];
+            const exitCodeCause = causes.find(
+              (c: { reason?: string; message?: string }) => c.reason === "ExitCode",
+            );
+            pendingExitCode = exitCodeCause?.message ? Number(exitCodeCause.message) : 1;
+          }
+          tryFinish();
+        },
+      ) as unknown as Promise<WebSocketLike>,
+      io.timeoutMs,
+      () => resolved,
     );
 
     execPromise
       .then((webSocket) => {
-        ws = webSocket as unknown as WebSocketLike;
+        if (resolved) {
+          try { webSocket.close(); } catch { /* ignore */ }
+          return;
+        }
+        ws = webSocket;
         if (stdinStream && io.stdin) {
           // Strip the default `end -> ws.close()` listener (see execInPod) so
           // EOF on our stdin only signals the pod, then stream the caller's
