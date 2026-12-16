@@ -265,6 +265,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listAllIssues).toHaveBeenCalledWith(
       COMPANY_ID,
       expect.objectContaining({ projectId: PROJECT_ID }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Wave-1 task");
@@ -310,6 +311,7 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listAllIssues).toHaveBeenCalledWith(
       COMPANY_ID,
       expect.objectContaining({ projectId: duplicateProjectId }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
 
@@ -404,7 +406,89 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect(container.textContent).toContain("Workspaces");
     });
     expect(api.listAllIssues).toHaveBeenCalledTimes(1);
-    expect(api.listIssues).toHaveBeenCalledTimes(1);
+    expect(api.listIssues).not.toHaveBeenCalled();
+  });
+
+  it("starts projectIssuesQuery in parallel on a cold UUID route before projectsApi.get resolves", async () => {
+    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID };
+    route.pathname = `/ACME/projects/${PROJECT_ID}/issues`;
+    api.getProject.mockImplementation(() => new Promise<never>(() => {}));
+    api.listAllIssues.mockResolvedValue([
+      createIssue({ id: "issue-uuid", companyId: COMPANY_ID, projectId: PROJECT_ID, title: "Parallel UUID task" }),
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(api.getProject).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({ projectId: PROJECT_ID }),
+      expect.anything(),
+    );
+    // Must not eagerly probe execution workspaces or unfiltered issues before project metadata resolves.
+    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    expect(api.listIssues).not.toHaveBeenCalled();
+  });
+
+  it("does not fire an unpaginated issues scan on Configuration tab when discovering Workspaces tab", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.params = { companyPrefix: "ACME", projectId: "platform-core" };
+    route.pathname = "/ACME/projects/platform-core/configuration";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listExecutionWorkspaces.mockResolvedValue([
+      {
+        id: "exec-ws-config",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "worktree-1",
+        status: "active",
+        deliveryState: "unknown",
+        cwd: "/workspace/wt-1",
+        repoUrl: null,
+        baseRef: null,
+        branchName: "feat/worktree",
+        providerType: "local_fs",
+        providerRef: null,
+        sourceIssueId: "issue-wt-1",
+        derivedFromExecutionWorkspaceId: null,
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+        openedAt: new Date("2026-04-02T00:00:00.000Z"),
+        closedAt: null,
+        cleanupEligibleAt: null,
+        cleanupReason: null,
+        config: null,
+        metadata: null,
+        runtimeServices: [],
+        createdAt: new Date("2026-04-02T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      } satisfies ExecutionWorkspace,
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Workspaces");
+    });
+    expect(api.listIssues).not.toHaveBeenCalled();
+    expect(api.listAllIssues).not.toHaveBeenCalled();
   });
 
   it("skips the duplicate unfiltered issues probe on a workspace-less project when it has zero execution workspaces", async () => {

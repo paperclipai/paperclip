@@ -63,6 +63,10 @@ const MAX_MATCHED_PROJECTS = 5;
 /** Task cap when projects are also promoted, so Tasks can't crowd them out. */
 const TASK_LIMIT_WITH_PROJECTS = 6;
 const TASK_LIMIT = 10;
+const QUICK_SEARCH_DEBOUNCE_MS = 160;
+const PALETTE_QUERY_STALE_TIME_MS = 30_000;
+const LABELS_QUERY_STALE_TIME_MS = 60_000;
+const LABEL_OPERATOR_RE = /(?:^|\s)label:/i;
 
 /** True when every char of `needle` appears in `haystack` in order (fuzzy). */
 function isSubsequence(needle: string, haystack: string): boolean {
@@ -129,27 +133,32 @@ export function CommandPalette() {
     queryKey: queryKeys.agents.list(selectedCompanyId!),
     queryFn: () => agentsApi.list(selectedCompanyId!),
     enabled: !!selectedCompanyId && open,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const { data: allProjects = [] } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && open,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
   const projects = useMemo(
     () => allProjects,
     [allProjects],
   );
 
+  const hasLabelOperator = LABEL_OPERATOR_RE.test(query);
   const { data: labels = [] } = useQuery({
     queryKey: queryKeys.issues.labels(selectedCompanyId!),
     queryFn: () => issuesApi.listLabels(selectedCompanyId!),
-    enabled: !!selectedCompanyId && open,
+    enabled: !!selectedCompanyId && open && hasLabelOperator,
+    staleTime: LABELS_QUERY_STALE_TIME_MS,
   });
 
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
     enabled: open,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -161,17 +170,46 @@ export function CommandPalette() {
   }), [agents, currentUserId, labels, projects]);
   const parsedQuery = useMemo(() => parseSearchQuery(query, parserContext), [parserContext, query]);
   const quickSearchQuery = parsedQuery.query.trim();
+  const [debouncedQuickSearchQuery, setDebouncedQuickSearchQuery] = useState("");
+
+  useEffect(() => {
+    if (!open || quickSearchQuery.length === 0) {
+      setDebouncedQuickSearchQuery("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedQuickSearchQuery(quickSearchQuery);
+    }, QUICK_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [open, quickSearchQuery]);
 
   const { data: issues = [] } = useQuery({
-    queryKey: queryKeys.issues.list(selectedCompanyId!),
-    queryFn: () => issuesApi.list(selectedCompanyId!),
+    queryKey: [...queryKeys.issues.listIndex(selectedCompanyId!), "command-palette", TASK_LIMIT],
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        selectedCompanyId!,
+        { projection: "index", limit: TASK_LIMIT },
+        { signal },
+      ),
     enabled: !!selectedCompanyId && open && searchQuery.length === 0,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   const { data: searchedIssues = [] } = useQuery({
-    queryKey: queryKeys.issues.search(selectedCompanyId!, quickSearchQuery, undefined, 10),
-    queryFn: () => issuesApi.list(selectedCompanyId!, { q: quickSearchQuery, limit: 10, includeRoutineExecutions: true }),
-    enabled: !!selectedCompanyId && open && quickSearchQuery.length > 0,
+    queryKey: queryKeys.issues.search(selectedCompanyId!, debouncedQuickSearchQuery, undefined, TASK_LIMIT),
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        selectedCompanyId!,
+        {
+          q: debouncedQuickSearchQuery,
+          limit: TASK_LIMIT,
+          projection: "index",
+          includeRoutineExecutions: true,
+        },
+        { signal },
+      ),
+    enabled: !!selectedCompanyId && open && debouncedQuickSearchQuery.length > 0,
+    staleTime: PALETTE_QUERY_STALE_TIME_MS,
   });
 
   function go(path: string) {
@@ -189,8 +227,8 @@ export function CommandPalette() {
   };
 
   const visibleIssues = useMemo(
-    () => (quickSearchQuery.length > 0 ? searchedIssues : issues),
-    [issues, searchedIssues, quickSearchQuery],
+    () => (quickSearchQuery.length > 0 ? (debouncedQuickSearchQuery.length > 0 ? searchedIssues : []) : issues),
+    [issues, searchedIssues, quickSearchQuery, debouncedQuickSearchQuery],
   );
 
   // Client-side typeahead ranking over the already-loaded projects. cmdk ranks
