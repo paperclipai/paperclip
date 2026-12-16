@@ -15,7 +15,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { once } from "node:events";
 import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -48,6 +48,7 @@ import {
 } from "@paperclipai/shared";
 import { trackSkillImported } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
+import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import {
   accessService,
   companySkillService,
@@ -570,48 +571,102 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     res.json(catalogSkill);
   });
 
-  router.get("/companies/:companyId/skills", async (req, res) => {
-    const start = performance.now();
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    const parsedQuery = companySkillListQuerySchema.parse({
-      q: firstQueryString(req.query.q),
-      sort: firstQueryString(req.query.sort),
-      categories: [
-        ...queryStringArray(req.query.category),
-        ...queryStringArray(req.query.categories),
-        ...queryStringArray(req.query["categories[]"]),
-        ...queryStringArray(req.query.tag),
-        ...queryStringArray(req.query.tags),
-        ...queryStringArray(req.query["tags[]"]),
-      ],
-      scope: firstQueryString(req.query.scope),
-      include: [
-        ...queryStringArray(req.query.include),
-        ...queryStringArray(req.query["include[]"]),
-      ],
-      folderId: firstQueryString(req.query.folderId),
-      includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
-    });
-    const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
-      svc.list(companyId, parsedQuery),
-    );
-    if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
-      emitSkillSearched({
-        companyId,
-        actor: getActorInfo(req),
-        surface: "library",
-        hasQuery: Boolean(parsedQuery.q),
-        hasCategoryFilter: Boolean((parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope),
-        resultCount: result.length,
+  router.get(
+    "/companies/:companyId/skills",
+    privateJsonEtag({ cacheControl: "private, no-cache", weak: true }),
+    async (req, res) => {
+      const start = performance.now();
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      const rawView = req.query.view;
+      const view = rawView === undefined ? undefined : firstQueryString(rawView);
+      if (rawView !== undefined && (Array.isArray(rawView) || view !== "autocomplete")) {
+        throw badRequest("Unsupported skills view");
+      }
+      if (view === "autocomplete") {
+        const skillAccess = skillAccessService(db, req.actor);
+        if (!skillAccess.canReadCompany(companyId)) {
+          res.setHeader(
+            "Server-Timing",
+            `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=0.0`,
+          );
+          res.json([]);
+          return;
+        }
+        const visibilityCondition = await skillAccess.condition(companyId);
+        const loadAutocompleteSkills = () =>
+          db
+            .select({
+              id: companySkills.id,
+              key: companySkills.key,
+              name: companySkills.name,
+              slug: companySkills.slug,
+              description: companySkills.description,
+            })
+            .from(companySkills)
+            .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
+            .orderBy(asc(companySkills.name), asc(companySkills.key));
+        let rows = await loadAutocompleteSkills();
+        let refreshDurationMs = 0;
+        if (rows.length === 0) {
+          const [existing] = await db
+            .select({ id: companySkills.id })
+            .from(companySkills)
+            .where(eq(companySkills.companyId, companyId))
+            .limit(1);
+          if (!existing) {
+            const refreshStart = performance.now();
+            await svc.refreshInventory(companyId);
+            refreshDurationMs = performance.now() - refreshStart;
+            rows = await loadAutocompleteSkills();
+          }
+        }
+        res.setHeader(
+          "Server-Timing",
+          `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
+        );
+        res.json(rows);
+        return;
+      }
+      const parsedQuery = companySkillListQuerySchema.parse({
+        q: firstQueryString(req.query.q),
+        sort: firstQueryString(req.query.sort),
+        categories: [
+          ...queryStringArray(req.query.category),
+          ...queryStringArray(req.query.categories),
+          ...queryStringArray(req.query["categories[]"]),
+          ...queryStringArray(req.query.tag),
+          ...queryStringArray(req.query.tags),
+          ...queryStringArray(req.query["tags[]"]),
+        ],
+        scope: firstQueryString(req.query.scope),
+        include: [
+          ...queryStringArray(req.query.include),
+          ...queryStringArray(req.query["include[]"]),
+        ],
+        folderId: firstQueryString(req.query.folderId),
+        includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
       });
-    }
-    res.setHeader(
-      "Server-Timing",
-      `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
-    );
-    res.json(result);
-  });
+      const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
+        svc.list(companyId, parsedQuery),
+      );
+      if (parsedQuery.q || (parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope) {
+        emitSkillSearched({
+          companyId,
+          actor: getActorInfo(req),
+          surface: "library",
+          hasQuery: Boolean(parsedQuery.q),
+          hasCategoryFilter: Boolean((parsedQuery.categories?.length ?? 0) > 0 || parsedQuery.folderId || parsedQuery.scope),
+          resultCount: result.length,
+        });
+      }
+      res.setHeader(
+        "Server-Timing",
+        `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
+      );
+      res.json(result);
+    },
+  );
 
   router.get("/companies/:companyId/skills/categories", async (req, res) => {
     const companyId = req.params.companyId as string;
