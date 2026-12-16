@@ -49,6 +49,7 @@ import { useMobileNavVisibility } from "../hooks/useMobileNavVisibility";
 import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
 import { healthApi } from "../api/health";
+import { healthQueryRefetchInterval, healthQueryStaleTime } from "../lib/root-shell-query-defaults";
 import { resolveArchivedCompanyBounce, shouldSyncCompanySelectionFromRoute } from "../lib/company-selection";
 import { useOptionalToastActions } from "../context/ToastContext";
 import {
@@ -305,10 +306,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const { data: health } = useQuery({
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
-    refetchInterval: (query) => {
-      const data = query.state.data as { devServer?: { enabled?: boolean } } | undefined;
-      return data?.devServer?.enabled ? 2000 : false;
-    },
+    staleTime: healthQueryStaleTime,
+    refetchInterval: healthQueryRefetchInterval,
     refetchIntervalInBackground: false,
   });
 
