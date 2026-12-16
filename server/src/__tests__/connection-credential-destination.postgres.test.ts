@@ -394,7 +394,7 @@ const CASES: Case[] = [
     const google = await seed(CASES[0]!);
     const moved = await seed(CASES[1]!);
     await db.update(toolConnections).set({ config: { ...moved.config, url: OTHER } }).where(eq(toolConnections.id, moved.connection.id));
-    expect(await recordExistingCredentialDestinations(db)).toBeGreaterThanOrEqual(2);
+    expect((await recordExistingCredentialDestinations(db)).recorded).toBeGreaterThanOrEqual(2);
     expect((await row(custom.connection.id)).credentialDestinations).toEqual({ endpoint: "https://tools.example.test" });
     expect((await row(google.connection.id)).credentialDestinations).toEqual({ endpoint: "https://drivemcp.googleapis.com" });
     expect((await row(moved.connection.id)).credentialDestinations).toBeNull();
@@ -403,6 +403,47 @@ const CASES: Case[] = [
       await db.update(toolConnections).set({ config: { ...config, url: OTHER } }).where(eq(toolConnections.id, connection.id));
       await exercise(connection.id, other);
     }
+    expect(misdirected()).toEqual([]);
+  });
+
+  it("summarizes startup by app type and shows which connections need attention", async () => {
+    await db.delete(toolConnections);
+    const custom = await seed(CASES[6]!);
+    const sentry = await seed(CASES[5]!);
+    const keyless = await seed(CASES[4]!);
+    const addressless = await seed(CASES[6]!);
+    const movedLater = await seed(CASES[6]!);
+    const save = (id: string, values: Partial<typeof toolConnections.$inferInsert>) => db.update(toolConnections).set(values).where(eq(toolConnections.id, id));
+    await save(sentry.connection.id, { config: { ...sentry.config, url: OTHER }, healthStatus: "ok" });
+    await save(keyless.connection.id, { config: { ...keyless.config, url: OTHER }, credentialRefs: [], credentialSecretRefs: [], healthStatus: "ok" });
+    await db.update(connectionGrants).set({ credentialSecretRefs: [] }).where(eq(connectionGrants.connectionId, keyless.connection.id));
+    await save(addressless.connection.id, { config: {}, healthStatus: "ok" });
+    await save(custom.connection.id, { healthStatus: "ok" });
+    await save(movedLater.connection.id, { healthStatus: "ok" });
+
+    const first = await recordExistingCredentialDestinations(db);
+    expect(first).toEqual({
+      recorded: 2, alreadyRecorded: 0, skipped: 3, needAttention: 1,
+      skippedByReason: {
+        address_differs_from_catalog: { sentry: 1 },
+        address_differs_without_credential: { linear: 1 },
+        no_address: { custom: 1 },
+      },
+    });
+    expect(await row(sentry.connection.id)).toMatchObject({
+      healthStatus: "error", healthMessage: expect.stringContaining("Add the app again"), credentialDestinations: null, enabled: true,
+    });
+    for (const { connection } of [custom, keyless, addressless]) expect((await row(connection.id)).healthStatus).toBe("ok");
+
+    await save(movedLater.connection.id, { config: { ...movedLater.config, url: OTHER } });
+    const updatedAt = (await row(sentry.connection.id)).updatedAt;
+    expect(await recordExistingCredentialDestinations(db)).toMatchObject({ recorded: 0, alreadyRecorded: 2, skipped: 3, needAttention: 2 });
+    expect((await row(movedLater.connection.id)).healthStatus).toBe("error");
+    expect((await row(sentry.connection.id)).updatedAt).toEqual(updatedAt);
+
+    await patch(sentry.connection.id, sentry.owner, { config: sentry.config }).expect(200);
+    await request(app()).post(`/api/tool-connections/${sentry.connection.id}/health-check`).set({ "x-test-session": sentry.owner }).send({}).expect(200);
+    expect(await row(sentry.connection.id)).toMatchObject({ healthStatus: "ok", lastError: null });
     expect(misdirected()).toEqual([]);
   });
 

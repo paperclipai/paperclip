@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { companySecrets, connectionGrants, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import {
+  CONNECTABLE_APP_DEFINITIONS,
   getConnectableAppDefinition,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isGoogleWorkspaceConnectorProfileId,
@@ -13,6 +14,7 @@ import {
 import { conflict, unprocessable } from "../errors.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
 import { connectionMethodForConnection } from "./tool-access/connection-methods.js";
+import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { configuredTokenBrokerExchangeUrls } from "./tool-access/token-broker/configuration.js";
 
 /**
@@ -212,8 +214,10 @@ function sameDestinations(recorded: ConnectionCredentialDestinations, current: C
     && (!recorded.broker || (current.broker ?? []).every((origin) => recorded.broker!.includes(origin)));
 }
 
+const ADDRESS_CHANGED_MESSAGE = "This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.";
+
 function destinationChanged(connection: Pick<Connection, "id">) {
-  return unprocessable("This app's address has changed since you signed in, so your sign-in wasn't sent. Add the app again to keep using it.", {
+  return unprocessable(ADDRESS_CHANGED_MESSAGE, {
     code: CREDENTIAL_DESTINATION_CHANGED, connectionId: connection.id, setupUrl: ADD_APP_URL,
   });
 }
@@ -241,18 +245,76 @@ async function recordDestinations(
  * during a rollout cannot move a connection unnoticed. A gallery connection that
  * does not match the gallery stays unrecorded, and its credential stays unused.
  */
-export async function recordExistingCredentialDestinations(db: Db): Promise<number> {
+export async function recordExistingCredentialDestinations(db: Db): Promise<CredentialDestinationSummary> {
   const rows = await db.select().from(toolConnections).where(and(
-    isNull(toolConnections.credentialDestinations), ne(toolConnections.status, "archived"),
-    inArray(toolConnections.transport, ["mcp_remote", "rest_api"]),
+    ne(toolConnections.status, "archived"), inArray(toolConnections.transport, ["mcp_remote", "rest_api"]),
   ));
-  let recorded = 0;
+  const summary: CredentialDestinationSummary = { recorded: 0, alreadyRecorded: 0, skipped: 0, needAttention: 0, skippedByReason: {} };
   for (const connection of rows) {
     const destinations = credentialDestinations(connection.config);
-    if (Object.keys(destinations).length === 0 || !(await matchesCatalog(db, connection))) continue;
-    if (await recordDestinations(db, connection, destinations)) recorded += 1;
+    let reason: SkipReason;
+    if (connection.credentialDestinations) {
+      summary.alreadyRecorded += 1;
+      if (await holdsMovedCredential(db, connection)) summary.needAttention += await showAddressChanged(db, connection);
+      continue;
+    } else if (Object.keys(destinations).length === 0) {
+      reason = "no_address";
+    } else if (await matchesCatalog(db, connection)) {
+      if (await recordDestinations(db, connection, destinations)) {
+        summary.recorded += 1;
+        continue;
+      }
+      reason = "changed_during_startup";
+    } else if (await holdsSecret(db, connection)) {
+      reason = "address_differs_from_catalog";
+      summary.needAttention += await showAddressChanged(db, connection);
+    } else {
+      reason = "address_differs_without_credential";
+    }
+    summary.skipped += 1;
+    const byApp = summary.skippedByReason[reason] ??= {};
+    const app = await appType(db, connection);
+    byApp[app] = (byApp[app] ?? 0) + 1;
   }
-  return recorded;
+  return summary;
+}
+
+type SkipReason = "no_address" | "changed_during_startup" | "address_differs_from_catalog" | "address_differs_without_credential";
+
+export interface CredentialDestinationSummary {
+  recorded: number;
+  alreadyRecorded: number;
+  skipped: number;
+  needAttention: number;
+  skippedByReason: Partial<Record<SkipReason, Record<string, number>>>;
+}
+
+async function appType(db: DestinationDb, connection: Connection): Promise<string> {
+  const app = await catalogApp(db, connection);
+  if (!app) return "custom";
+  return CONNECTABLE_APP_DEFINITIONS.some(({ slug }) => slug === app.slug) ? app.slug : "plugin";
+}
+
+async function holdsMovedCredential(db: DestinationDb, connection: Connection): Promise<boolean> {
+  return await addressChanged(db, connection) && await holdsSecret(db, connection);
+}
+
+async function showAddressChanged(db: Db, connection: Connection): Promise<number> {
+  if (connection.status !== "active") return 0;
+  if (connection.healthStatus === "error" && connection.healthMessage === ADDRESS_CHANGED_MESSAGE) return 1;
+  const checkedAt = new Date();
+  const updated = await writeToolConnectionHealthChange(db, connection, (tx) => tx.update(toolConnections).set({
+    healthStatus: "error",
+    healthMessage: ADDRESS_CHANGED_MESSAGE,
+    healthCheckedAt: checkedAt,
+    lastHealthAt: checkedAt,
+    lastError: ADDRESS_CHANGED_MESSAGE,
+    updatedAt: checkedAt,
+  }).where(and(
+    eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId),
+    eq(toolConnections.status, "active"), eq(toolConnections.config, connection.config),
+  )).returning({ id: toolConnections.id }));
+  return updated.length;
 }
 
 /**
