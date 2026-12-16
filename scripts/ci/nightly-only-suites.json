@@ -250,8 +250,20 @@
     {
       "path": "server/src/__tests__/idle-sleep-safety.test.ts",
       "category": "recovery-idle-maintenance-soak",
-      "reason": "Idle-sleep backup checkpoint & quietness soak (88 cases, 150s); fast unit idle-sleep-diagnostics.test.ts stays on PRs",
-      "measuredMs": 150013
+      "reason": "Idle-sleep backup checkpoint, routines, and question-wake soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
+    },
+    {
+      "path": "server/src/__tests__/idle-sleep-safety-connections-and-leases.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Idle-sleep connections, login sandboxes, and failed-lease cleanup soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
+    },
+    {
+      "path": "server/src/__tests__/idle-sleep-safety-workspaces-and-peers.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Idle-sleep remote workspaces, reservations, and peer controller soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
     },
     {
       "path": "server/src/__tests__/issue-monitor-scheduler.test.ts",
