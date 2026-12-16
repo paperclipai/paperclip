@@ -1404,7 +1404,8 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     { name: "OpenCode saved as warm", adapterConfig: { provider: "opencode", model: "openrouter/x/y", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: false },
     { name: "Claude", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
     { name: "Codex", adapterConfig: { provider: "codex", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
-    { name: "Grok", adapterConfig: { provider: "acpx", acpxAgent: "grok", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Grok", adapterConfig: { provider: "acpx", acpxAgent: "grok", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
+    { name: "Copilot where the driver declares it", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["copilot_runtime"], warm: true },
   ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm }) => {
     const pluginId = randomUUID(), pluginKey = "paperclip.test-driver-warm";
     const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks",

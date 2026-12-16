@@ -52,10 +52,10 @@ const evictionModes = [
 // `lifecycles` names the modes of the two runs: a task kept warm before its
 // environment stopped keeping the harness warm continues one turn at a time.
 export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", exit: "retired" | "abrupt",
-  lifecycles: readonly ["warm" | "per_turn", "warm" | "per_turn"] = ["warm", "warm"]): void {
+  lifecycles: readonly ["warm" | "per_turn", "warm" | "per_turn"] = ["warm", "warm"],
+  switchedModes: readonly ("cached" | "detached" | "missing state")[] = []): void {
   const [firstLifecycle, nextLifecycle] = lifecycles;
   const switched = nextLifecycle === "per_turn";
-  const switchedModes = firstLifecycle === "warm" ? ["cached", "detached", "missing state"] as const : ["cached", "missing state"] as const;
   const cases = switched ? switchedModes.map(mode => [harness, mode, exit] as const) : [
     ...evictionModes.map(mode => [harness, mode, exit] as const),
     ...(exit === "retired" ? [[harness, "relaunch after inspection", "retired"] as const] : []),

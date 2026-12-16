@@ -19,7 +19,6 @@ import { normalizeClaudeRunnerOptions, type AgentConfigurationWarning } from "@p
 import { usesManagedCloudSandboxImage } from "./sandbox-snapshot-qualification.js";
 import { environmentCustomImageTemplateMatchesBaseConfig } from "./environment-custom-image-runtime.js";
 import type { ExecutionPolicy } from "./execution-allowlist.js";
-import { perTurnHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { pluginEnvironmentRunnerTaskDriver, type PluginRunnerTaskWorkers } from "./plugin-runner-ai-connection.js";
 
 export type RunnerTarget = {
@@ -29,8 +28,8 @@ export type RunnerTarget = {
   managedCloudImage?: boolean;
   warmTaskVersion?: 1;
   supportedAdapters?: string[];
-  /** Harnesses this environment runs one turn at a time, whatever lifecycle is saved. */
-  perTurnAdapters?: string[];
+  /** Harnesses the environment's driver declares it keeps warm. */
+  warmAdapters?: string[];
   executionMode?: ExecutionPolicy["executionMode"];
 };
 export const AGENT_RUNNER_SSH_PLATFORM_COMMAND = "uname -s; uname -m; if paperclip_glibc_version=$(getconf GNU_LIBC_VERSION 2>/dev/null) && [ -n \"$paperclip_glibc_version\" ]; then printf 'glibc\\n%s\\n' \"$paperclip_glibc_version\"; else case \"$(ldd --version 2>&1)\" in *musl*) printf 'musl\\n' ;; *) printf 'unknown\\n' ;; esac; fi";
@@ -471,7 +470,8 @@ export async function resolveAgentRunnerTargetForCompany(db: Db, companyId: stri
     : { driver };
   if (driver === "plugin" && environment) {
     const taskDriver = await pluginEnvironmentRunnerTaskDriver(db, environment, pluginWorkers);
-    if (taskDriver) target = { driver, runnerTasks: true, perTurnAdapters: perTurnHarnessesForTaskDriver(taskDriver), ...(taskDriver.warmTaskVersion === 1 ? { warmTaskVersion: 1 as const } : {}),
+    if (taskDriver) target = { driver, runnerTasks: true, ...(taskDriver.warmTaskVersion === 1 ? { warmTaskVersion: 1 as const } : {}),
+      ...(taskDriver.warmAdapters ? { warmAdapters: taskDriver.warmAdapters } : {}),
       ...(taskDriver.supportedAdapters ? { supportedAdapters: taskDriver.supportedAdapters } : {}) };
   }
   if (driver === "sandbox" && environment) {

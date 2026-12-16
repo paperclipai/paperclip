@@ -209,6 +209,10 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
     if (new Set(driver.warmAdapters).size !== driver.warmAdapters.length) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Warm adapters must be unique", path: ["warmAdapters"] });
     }
+    const unsupported = driver.supportedAdapters ? driver.warmAdapters.filter((adapter) => !driver.supportedAdapters!.includes(adapter)) : [];
+    if (unsupported.length > 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Warm adapters must be listed in supportedAdapters (${unsupported.join(", ")})`, path: ["warmAdapters"] });
+    }
     if (driver.supportsTasks !== true || driver.warmTaskVersion !== 1) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a Runner task environment driver with warmTaskVersion 1 declares warm adapters", path: ["warmAdapters"] });
     }

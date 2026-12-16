@@ -58,6 +58,7 @@ import { BUILTIN_ADAPTER_TYPES } from "../adapters/builtin-adapter-types.js";
 import { agentRunnerAvailability, type RunnerTarget } from "../services/agent-runner-selection.js";
 import type { AgentRunnerAvailability } from "@paperclipai/shared";
 import { antigravityCandidateForRunnerTarget } from "../services/native-runtime/antigravity-release.js";
+import { warmHarnessesForTaskDriver } from "../services/native-runtime/native-warm-capability.js";
 
 const execFileAsync = promisify(execFile);
 let warnedMalformedAntigravityAdmission = false;
@@ -117,7 +118,7 @@ interface AdapterCapabilities {
 interface AdapterInfo extends AgentRunnerAvailability {
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
   supportedAdapters?: string[];
-  perTurnAdapters?: string[];
+  warmAdapters?: string[];
   type: string;
   label: string;
   source: "builtin" | "external";
@@ -202,8 +203,8 @@ function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterP
     ...agentRunnerAvailability(adapter.type, target, [...disabledSet]),
     ...(adapter.type === "paperclip_runner" && target?.runnerTasks && target.supportedAdapters
       ? { supportedAdapters: target.supportedAdapters } : {}),
-    ...(adapter.type === "paperclip_runner" && target?.runnerTasks && target.perTurnAdapters?.length
-      ? { perTurnAdapters: target.perTurnAdapters } : {}),
+    ...(adapter.type === "paperclip_runner" && target?.runnerTasks
+      ? { warmAdapters: warmHarnessesForTaskDriver(target) } : {}),
     ...(adapter.acp ? { acp: adapter.acp } : {}),
     overriddenBuiltin: externalRecord ? BUILTIN_ADAPTER_TYPES.has(adapter.type) : undefined,
     overridePaused: BUILTIN_ADAPTER_TYPES.has(adapter.type) ? isOverridePaused(adapter.type) : undefined,

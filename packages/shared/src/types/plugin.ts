@@ -205,8 +205,8 @@ export interface PluginEnvironmentDriverDeclaration {
   warmTaskVersion?: 1;
   /**
    * Harnesses (the `supportedAdapters` names) this driver has proven it keeps
-   * warm, for the harnesses Core otherwise runs one turn at a time on a Runner
-   * task driver. Absent means none.
+   * warm, in addition to Claude and Codex. Core runs any other harness one turn
+   * at a time on a Runner task driver.
    */
   warmAdapters?: string[];
   sessionHandoffVersion?: 1;

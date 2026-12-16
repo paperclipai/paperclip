@@ -225,12 +225,16 @@ describe("adapter routes", () => {
     expect(pluginRunner.candidateHarnesses).toBeUndefined();
     expect(pluginRunner.supportedAdapters).toBeUndefined();
   });
-  it.each([[["antigravity_runtime"], ["antigravity_runtime"]], [[], undefined]])("names the harnesses the environment runs one turn at a time (%j)", async (perTurnAdapters, expected) => {
-    const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, perTurnAdapters }) }))
+  it.each([
+    [{ warmTaskVersion: 1 as const }, ["claude_local", "codex_local"]],
+    [{ warmTaskVersion: 1 as const, warmAdapters: ["antigravity_runtime"] }, ["claude_local", "codex_local", "antigravity_runtime"]],
+    [{}, []],
+  ])("names the harnesses a plugin environment keeps warm (%j)", async (declared, expected) => {
+    const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, ...declared }) }))
       .get("/api/adapters?companyId=company-1&environmentId=plugin-tasks");
     expect(response.status).toBe(200);
-    expect(response.body.find((adapter: any) => adapter.type === "paperclip_runner").perTurnAdapters).toEqual(expected);
-    expect(response.body.find((adapter: any) => adapter.type === "claude_local").perTurnAdapters).toBeUndefined();
+    expect(response.body.find((adapter: any) => adapter.type === "paperclip_runner").warmAdapters).toEqual(expected);
+    expect(response.body.find((adapter: any) => adapter.type === "claude_local").warmAdapters).toBeUndefined();
   });
   it("offers paperclip_runner with the driver's list when it lists only a wrapper choice", async () => {
     const response = await request(createApp({}, { resolveRunnerTarget: async () => ({ driver: "plugin", runnerTasks: true, supportedAdapters: ["copilot_runtime"] }) }))
