@@ -33,6 +33,7 @@ import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsStoreFiltered, trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -4070,6 +4071,43 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const browseRailsEnabled = !streamlinedUiEnabled;
   const visibleDiscoveryCategory = browseRailsEnabled ? discoveryCategory : null;
   const visibleFolderSelection: FolderSelection = browseRailsEnabled ? folderSelection : "all";
+
+  useEffect(() => {
+    trackSkillsSurfaceViewed({
+      surface: isDiscovery ? effectiveDiscoveryTab : selectedCatalogRef ? "discover" : "installed",
+      tab: !isDiscovery && !selectedCatalogRef ? detailTab : undefined,
+    });
+  }, [isDiscovery, effectiveDiscoveryTab, Boolean(selectedCatalogRef), detailTab]);
+
+  const lastSkillsFilterSignatureRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const trimmedQuery = discoverySearch.trim();
+    const hasQuery = trimmedQuery.length > 0;
+    const hasCategoryFilter = Boolean(visibleDiscoveryCategory);
+    const filterSignature = JSON.stringify([
+      trimmedQuery,
+      visibleDiscoveryCategory ?? "",
+      sourceFilter,
+      discoverySort,
+    ]);
+    if (lastSkillsFilterSignatureRef.current === null) {
+      lastSkillsFilterSignatureRef.current = filterSignature;
+      return;
+    }
+    if (lastSkillsFilterSignatureRef.current === filterSignature) return;
+    lastSkillsFilterSignatureRef.current = filterSignature;
+    const timer = window.setTimeout(() => {
+      trackSkillsStoreFiltered({
+        surface: effectiveDiscoveryTab,
+        hasQuery,
+        hasCategoryFilter,
+        sourceFilter,
+        sort: discoverySort,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [effectiveDiscoveryTab, discoverySearch, visibleDiscoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
     setSearchParams((current) => withDiscoveryTab(current, tab));

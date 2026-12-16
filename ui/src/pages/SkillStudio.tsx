@@ -52,6 +52,7 @@ import {
 } from "@/components/SearchableSelect";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { classifySkillDenial } from "@/lib/skill-policy-denial";
 import { agentsApi } from "@/api/agents";
@@ -285,6 +286,9 @@ export function SkillStudio() {
   const navigate = useNavigate();
   const companyId = selectedCompanyId ?? "";
   const isCreateMode = location.pathname.replace(/\/+$/, "").endsWith("/skills/studio/new");
+  useEffect(() => {
+    trackSkillsSurfaceViewed({ surface: "studio" });
+  }, [isCreateMode, Boolean(skillId)]);
   const forkFromSkillId = isCreateMode ? searchParams.get("forkFrom")?.trim() || null : null;
   // New skills created from a folder context (e.g. My Skills) carry their
   // destination folder through this query param; without it the created skill
