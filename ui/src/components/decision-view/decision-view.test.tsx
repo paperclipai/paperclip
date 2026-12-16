@@ -232,6 +232,53 @@ describe("DecisionViewCard trusted host commit boundary", () => {
     });
   });
 
+  it("invalidates prior draft and blocks Submit when a later draft exceeds size bounds", async () => {
+    const onSubmit = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <DecisionViewCard
+          interaction={BASE_INTERACTION}
+          onSubmitDecision={onSubmit}
+        />,
+      );
+    });
+
+    const iframe = container.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+    const submitBtn = container.querySelector('button[data-testid="decision-view-submit"]') as HTMLButtonElement;
+
+    // First emit a valid draft
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            jsonrpc: "2.0",
+            method: DECISION_VIEW_DRAFT_NOTIFICATION,
+            params: { value: { v: 1 }, summary: "Valid v1", valid: true },
+          },
+        }),
+      );
+    });
+    expect(submitBtn.disabled).toBe(false);
+
+    // Then emit an oversized draft — Submit must disable and show an error rather than saving v1
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe.contentWindow,
+          data: {
+            jsonrpc: "2.0",
+            method: DECISION_VIEW_DRAFT_NOTIFICATION,
+            params: { value: { big: "x".repeat(200_000) }, summary: "Oversized v2", valid: true },
+          },
+        }),
+      );
+    });
+    expect(submitBtn.disabled).toBe(true);
+    expect(container.querySelector('[data-testid="decision-view-error"]')?.textContent).toContain("size limit");
+  });
+
   it("renders settled read-only state with summary and collapsible frozen view", async () => {
     const settled: RequestDecisionViewInteraction = {
       ...BASE_INTERACTION,

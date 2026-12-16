@@ -2304,7 +2304,7 @@ export const requestDecisionViewPayloadSchema = z
         `Decision view HTML exceeds ${REQUEST_DECISION_VIEW_MAX_HTML_BYTES} bytes`,
       ),
     data: z.record(z.string(), z.unknown()).nullable().optional(),
-    media: z.record(z.string(), z.string()).nullable().optional(),
+    media: z.record(z.string(), z.string().trim()).nullable().optional(),
     submitLabel: z.string().trim().min(1).max(80).nullable().optional(),
     cancelLabel: z.string().trim().min(1).max(80).nullable().optional(),
     requireDraft: z.boolean().optional().default(true),
@@ -2355,8 +2355,7 @@ export const requestDecisionViewPayloadSchema = z
           });
           continue;
         }
-        const trimmed = src.trim();
-        if (!DECISION_VIEW_SAFE_DATA_IMAGE_REGEX.test(trimmed)) {
+        if (!DECISION_VIEW_SAFE_DATA_IMAGE_REGEX.test(src)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             message: "Decision view media entries must be data:image/* URIs",
@@ -2364,7 +2363,7 @@ export const requestDecisionViewPayloadSchema = z
           });
           continue;
         }
-        const entryBytes = decisionViewUtf8Bytes(trimmed);
+        const entryBytes = decisionViewUtf8Bytes(src);
         if (entryBytes > REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,

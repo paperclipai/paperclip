@@ -30,6 +30,8 @@ const STYLE_VARIABLES: Array<[string, string]> = [
   ["--color-accent-foreground", "--primary-foreground"],
   ["--color-destructive", "--destructive"],
   ["--font-sans", "--font-sans"],
+  ["--font-size-body", "--text-sm"],
+  ["--line-height-body", "--leading-normal"],
   ["--border-radius-md", "--radius"],
 ];
 
@@ -62,6 +64,7 @@ export interface DecisionViewFrameProps {
   displayMode?: McpAppDisplayMode;
   onRequestDisplayMode?: (mode: McpAppDisplayMode) => void;
   onDraftChange?: (draft: DecisionViewDraft) => void;
+  onDraftInvalid?: (reason: string) => void;
   className?: string;
 }
 
@@ -101,6 +104,7 @@ export function DecisionViewFrame({
   displayMode = "inline",
   onRequestDisplayMode,
   onDraftChange,
+  onDraftInvalid,
   className,
 }: DecisionViewFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -138,8 +142,8 @@ export function DecisionViewFrame({
     [html, data, media, readOnly, resolvedValue, displayMode],
   );
 
-  const latest = useRef({ displayMode, onRequestDisplayMode, onDraftChange, readOnly });
-  latest.current = { displayMode, onRequestDisplayMode, onDraftChange, readOnly };
+  const latest = useRef({ displayMode, onRequestDisplayMode, onDraftChange, onDraftInvalid, readOnly });
+  latest.current = { displayMode, onRequestDisplayMode, onDraftChange, onDraftInvalid, readOnly };
 
   const hostRef = useRef<ReturnType<typeof createDecisionViewHost> | null>(null);
   const canChangeDisplayMode = Boolean(onRequestDisplayMode);
@@ -174,6 +178,9 @@ export function DecisionViewFrame({
       },
       onDraftChange: (draft) => {
         latest.current.onDraftChange?.(draft);
+      },
+      onDraftInvalid: (reason) => {
+        latest.current.onDraftInvalid?.(reason);
       },
       ...(canChangeDisplayMode
         ? { setDisplayMode: (mode: McpAppDisplayMode) => latest.current.onRequestDisplayMode?.(mode) }

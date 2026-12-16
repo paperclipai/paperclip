@@ -448,6 +448,7 @@ Supported `kind` values:
 - `request_confirmation`: ask the user to accept or reject a proposal
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
+- `request_decision_view`: render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer
 
 Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` when an agent must not decide. Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
@@ -464,8 +465,11 @@ POST /api/issues/{issueId}/interactions/{interactionId}/accept
 POST /api/issues/{issueId}/interactions/{interactionId}/reject
 POST /api/issues/{issueId}/interactions/{interactionId}/respond
 POST /api/issues/{issueId}/interactions/{interactionId}/verdicts
+POST /api/issues/{issueId}/interactions/{interactionId}/decision
 POST /api/issues/{issueId}/interactions/{interactionId}/withdraw
 ```
+
+For `request_decision_view`, `POST /api/issues/{issueId}/interactions/{interactionId}/decision` accepts `{ "value": <json <= 128 KiB>, "summary": "<string 1..2000 chars>" }`, returns the updated `IssueThreadInteraction` with `status: "answered"` and `result: { version: 1, outcome: "submitted", value, summary }`, logs `issue.thread_interaction_decision_submitted`, and triggers continuation wakeups according to `continuationPolicy`. Pending `request_decision_view` interactions may also be cancelled via `/cancel`.
 
 Users can resolve all interactions. Under `anyone`, an eligible in-company agent may resolve through the same routes, including the creator agent or creating run. `not_creator` excludes those creators, and `human_only` excludes agents. Addressed interactions further restrict agent resolution to their `addresseeAgentId`. Agent resolvers require authenticated run identity and `issue:mutate` scope; low-trust and task-bridge actors are denied. A watchdog receives no special exception and is evaluated as an ordinary agent. Confirmations containing `payload.toolAction` are always `human_only`. Resolution records both agent and run attribution and fires the same continuation wakes.
 

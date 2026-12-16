@@ -110,6 +110,15 @@ export function DecisionViewCard({
     setLocalError(null);
   }, []);
 
+  const handleDraftInvalid = useCallback((reason: string) => {
+    setDraft((prev) => ({
+      value: prev?.value ?? null,
+      summary: prev?.summary ?? "",
+      valid: false,
+    }));
+    setLocalError(reason);
+  }, []);
+
   const handleSubmit = useCallback(async () => {
     if (!onSubmitDecision || !isPending) return;
     const value = draft ? draft.value : null;
@@ -159,6 +168,7 @@ export function DecisionViewCard({
       displayMode={mode}
       onRequestDisplayMode={setDisplayMode}
       onDraftChange={handleDraftChange}
+      onDraftInvalid={handleDraftInvalid}
       className={mode === "fullscreen" ? "min-h-0 flex-1" : undefined}
     />
   );

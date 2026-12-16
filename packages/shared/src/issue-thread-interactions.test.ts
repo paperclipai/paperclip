@@ -720,6 +720,20 @@ describe("issue thread interaction schemas", () => {
         media: { bad: "javascript:alert(1)" },
       },
     })).toThrow("data:image/*");
+
+    const padded = createIssueThreadInteractionSchema.parse({
+      kind: "request_decision_view",
+      payload: {
+        version: 1,
+        prompt: "Whitespace-padded media is trimmed on parse",
+        html: "<div>ok</div>",
+        media: { hero: "   data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=   " },
+      },
+    });
+    expect(padded.kind).toBe("request_decision_view");
+    if (padded.kind === "request_decision_view") {
+      expect(padded.payload.media?.hero).toBe("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=");
+    }
   });
 
   it("validates request_decision_view submission and result bounds", () => {

@@ -359,6 +359,16 @@
       "evidenceId": "mcp:paperclipRequestCheckboxConfirmation"
     },
     {
+      "id": "mcp:paperclipRequestDecisionView",
+      "name": "paperclipRequestDecisionView",
+      "description": "Create an interactive sandboxed request_decision_view interaction on an issue",
+      "sourceKind": "legacy_mcp_alias",
+      "sourceAnchor": "packages/mcp-server/src/tools.ts:601",
+      "expectedSemantics": "Create an interactive sandboxed request_decision_view interaction on an issue",
+      "foldedInto": "eval:ix-checkbox-01",
+      "evidenceId": "mcp:paperclipRequestDecisionView"
+    },
+    {
       "id": "mcp:paperclipUpsertIssueDocument",
       "name": "paperclipUpsertIssueDocument",
       "description": "Create or update an issue document",

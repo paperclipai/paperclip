@@ -55,6 +55,7 @@ export interface DecisionViewHostOptions {
   openLink: (url: string) => void;
   onSizeChanged: (size: { width?: number; height?: number }) => void;
   onDraftChange: (draft: DecisionViewDraft) => void;
+  onDraftInvalid?: (reason: string) => void;
   setDisplayMode?: (mode: McpAppDisplayMode) => void;
   onEscape?: () => void;
 }
@@ -80,30 +81,61 @@ function utf8Bytes(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
+export type DecisionViewDraftParseResult =
+  | { ok: true; draft: DecisionViewDraft }
+  | { ok: false; error: string };
+
 /**
  * Validates a `paperclip/decision-draft` payload from the sandboxed view.
- * Returns null if malformed or exceeding size bounds. Never throws.
+ * Returns a typed result with an error message when bounds are exceeded so the
+ * host can invalidate stale prior drafts instead of submitting older edits.
  */
-export function parseDecisionViewDraft(params: unknown): DecisionViewDraft | null {
+export function parseDecisionViewDraftResult(params: unknown): DecisionViewDraftParseResult {
   const input = record(params);
-  if (!input) return null;
-  if (typeof input.summary !== "string") return null;
+  if (!input) return { ok: false, error: "Decision draft payload must be an object." };
+  if (typeof input.summary !== "string") {
+    return { ok: false, error: "Decision draft summary must be a string." };
+  }
   const summary = input.summary.trim();
-  if (summary.length > REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS) return null;
+  if (summary.length > REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS) {
+    return {
+      ok: false,
+      error: `Decision summary exceeds the ${REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS}-character limit.`,
+    };
+  }
   const valid = typeof input.valid === "boolean" ? input.valid : summary.length > 0;
   let serialized: string | undefined;
   try {
     serialized = JSON.stringify(input.value ?? null);
   } catch {
-    return null;
+    return { ok: false, error: "Decision value must be JSON-serializable." };
   }
-  if (typeof serialized !== "string") return null;
-  if (utf8Bytes(serialized) > REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES) return null;
+  if (typeof serialized !== "string") {
+    return { ok: false, error: "Decision value must be JSON-serializable." };
+  }
+  if (utf8Bytes(serialized) > REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES) {
+    return {
+      ok: false,
+      error: `Decision data exceeds the ${Math.floor(REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES / 1024)} KiB size limit. Shorten your edits before submitting.`,
+    };
+  }
   return {
-    value: input.value ?? null,
-    summary,
-    valid,
+    ok: true,
+    draft: {
+      value: input.value ?? null,
+      summary,
+      valid,
+    },
   };
+}
+
+/**
+ * Validates a `paperclip/decision-draft` payload from the sandboxed view.
+ * Returns null if malformed or exceeding size bounds. Never throws.
+ */
+export function parseDecisionViewDraft(params: unknown): DecisionViewDraft | null {
+  const parsed = parseDecisionViewDraftResult(params);
+  return parsed.ok ? parsed.draft : null;
 }
 
 /**
@@ -130,7 +162,7 @@ function safeInlineJson(value: unknown): string {
 
 const DECISION_VIEW_BASE_CSS = `
 *,*::before,*::after{box-sizing:border-box}
-html,body{margin:0;padding:0;background:transparent;color:var(--color-text-primary,#e5e5e5);font-family:var(--font-sans,ui-sans-serif,system-ui,-apple-system,sans-serif);font-size:13px;line-height:1.45;-webkit-font-smoothing:antialiased}
+html,body{margin:0;padding:0;background:transparent;color:var(--color-text-primary,inherit);font-family:var(--font-sans,inherit);font-size:var(--font-size-body,inherit);line-height:var(--line-height-body,inherit);-webkit-font-smoothing:antialiased}
 button,input,textarea,select{font:inherit;color:inherit}
 `;
 
@@ -392,8 +424,12 @@ export function createDecisionViewHost(options: DecisionViewHostOptions) {
       case DECISION_VIEW_DRAFT_NOTIFICATION: {
         // Hard invariant: settled/read-only views can never mutate draft state.
         if (options.readOnly) return;
-        const draft = parseDecisionViewDraft(params);
-        if (draft) options.onDraftChange(draft);
+        const parsed = parseDecisionViewDraftResult(params);
+        if (parsed.ok) {
+          options.onDraftChange(parsed.draft);
+        } else {
+          options.onDraftInvalid?.(parsed.error);
+        }
         return;
       }
       default:

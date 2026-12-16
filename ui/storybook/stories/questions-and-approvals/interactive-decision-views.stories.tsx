@@ -458,9 +458,15 @@ const VISUAL_PICKER_HTML = `<!doctype html>
   var ro = pc.readOnly;
   var directions = pc.data.directions || [];
   var tweakOptions = pc.data.tweaks || [];
-  var selectedId = "direction_a";
-  var chosenTweaks = { "Higher contrast title": true, "Keep monochrome stage": true };
-  var artNote = "";
+  var saved = (ro && pc.resolvedValue) || (pc.initialDraft && pc.initialDraft.value) || null;
+  var selectedId = (saved && saved.directionId) || "direction_a";
+  var chosenTweaks = {};
+  if (saved && Array.isArray(saved.tweaks)) {
+    saved.tweaks.forEach(function(t) { chosenTweaks[t] = true; });
+  } else {
+    chosenTweaks = { "Higher contrast title": true, "Keep monochrome stage": true };
+  }
+  var artNote = (saved && typeof saved.artDirectionNote === "string") ? saved.artDirectionNote : "";
 
   function emit() {
     var dir = directions.find(function(d) { return d.id === selectedId; });
@@ -587,9 +593,17 @@ const RELEASE_HTML = `<!doctype html>
 (function() {
   var pc = window.paperclip;
   var ro = pc.readOnly;
-  var items = (pc.data.items || []).map(function(i) { return { id: i.id, title: i.title, pr: i.pr, ship: i.ship }; });
-  var rolloutPct = pc.data.defaultRolloutPct || 25;
-  var changelog = pc.data.changelog || "";
+  var saved = (ro && pc.resolvedValue) || (pc.initialDraft && pc.initialDraft.value) || null;
+  var shipSet = saved && Array.isArray(saved.shipIds) ? new Set(saved.shipIds) : null;
+  var items = (pc.data.items || []).map(function(i) {
+    return { id: i.id, title: i.title, pr: i.pr, ship: shipSet ? shipSet.has(i.id) : i.ship };
+  });
+  var rolloutPct = (saved && typeof saved.rolloutPercent === "number")
+    ? saved.rolloutPercent
+    : (pc.data.defaultRolloutPct || 25);
+  var changelog = (saved && typeof saved.changelogMarkdown === "string")
+    ? saved.changelogMarkdown
+    : (pc.data.changelog || "");
 
   function emit() {
     var shipping = items.filter(function(i) { return i.ship; });

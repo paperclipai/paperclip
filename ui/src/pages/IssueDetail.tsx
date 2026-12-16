@@ -5829,10 +5829,6 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       );
       invalidateIssueDetail();
       invalidateIssueCollections();
-      pushToast({
-        title: "Decision submitted",
-        tone: "success",
-      });
     },
     onError: (err) => {
       pushToast({
