@@ -343,7 +343,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       .mockResolvedValueOnce(agent)
       .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveSecondFetch = resolve; }));
 
-    // Mirror production QueryClient where default staleTime is 0
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -357,7 +356,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       const detailLifecycle = useAgentLifecycleStatus(detail.data, {
         initialDataUpdatedAt: detail.dataUpdatedAt,
       });
-      // Mirrors AgentConfigForm mounting with props.agent after detail loads
       const formLifecycle = useAgentLifecycleStatus(detail.data);
       return (
         <div
@@ -372,7 +370,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     const root = createRoot(container);
     roots.push(root);
 
-    // 1. Initial mount: only GET /api/agents/:slug fires; lifecycle cache is seeded for both observers
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -388,7 +385,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       queryClient.getQueryData([...queryKeys.agents.detail(agent.id), "lifecycle", companyId]),
     ).toEqual(agent);
 
-    // 2. Unmount, mark both detail & lifecycle stale (simulating revisit after >30s), and remount
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -397,7 +393,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       );
     });
     await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey), refetchType: "none" });
       await queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id), refetchType: "none" });
     });
 
@@ -410,16 +405,50 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     });
     await flushReact();
 
-    // Only the slug fetch should be in flight; lifecycle observers must join it instead of firing GET /api/agents/:uuid
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
     expect(mockAgentsApi.get).toHaveBeenLastCalledWith(agent.urlKey, companyId);
 
     await act(async () => {
-      resolveSecondFetch({ ...agent, lifecycleState: "ready", lifecycleVersion: 2 });
+      resolveSecondFetch({ ...agent, name: "Updated Agent", lifecycleState: "ready", lifecycleVersion: 2 });
     });
     await flushReact();
 
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
     expect(container.querySelector("[data-form-state]")?.getAttribute("data-form-state")).toBe("ready");
+    expect(queryClient.getQueryData(agentDetailQueryKey(agent.urlKey, companyId))).toMatchObject({
+      name: "Updated Agent",
+    });
+  });
+
+  it("starts a fresh detail fetch on invalidation after save and prevents a late pre-save response from overwriting cache", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const staleAgent = makeAgent({ companyId, name: "Before Save" });
+    const savedAgent = makeAgent({ companyId, name: "After Save" });
+    let resolveStale!: (value: Agent) => void;
+    let resolveFresh!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveStale = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveFresh = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const first = fetchAgentDetailWithAliases(queryClient, staleAgent.urlKey, companyId);
+    const second = fetchAgentDetailWithAliases(queryClient, staleAgent.urlKey, companyId);
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    resolveFresh(savedAgent);
+    await second;
+    expect(queryClient.getQueryData(agentDetailQueryKey(savedAgent.id, companyId))).toMatchObject({
+      name: "After Save",
+    });
+
+    resolveStale(staleAgent);
+    await first;
+    expect(queryClient.getQueryData(agentDetailQueryKey(savedAgent.id, companyId))).toMatchObject({
+      name: "After Save",
+    });
   });
 });

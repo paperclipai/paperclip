@@ -381,7 +381,6 @@ describe("useRecentTaskOpenWarmup", () => {
       return null;
     }
 
-    // Initial list render loads top 10 tasks
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -392,7 +391,6 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    // Expanding all tasks or toggling Board <-> List reshuffles new tasks into the top 10
     const reshuffled = [tasks(15)[0]!, tasks(15)[10]!, tasks(15)[11]!, tasks(15)[12]!, ...tasks(10).slice(1, 7)];
     act(() => {
       root.render(
@@ -404,7 +402,6 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    // Switching companies resets the latch and preloads the new company once ready
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -419,8 +416,8 @@ describe("useRecentTaskOpenWarmup", () => {
   });
 
   it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {
-    const recentTasks = tasks(10); // id-0..id-9
-    const pageTasks = tasks(20).slice(10); // id-10..id-19 (disjoint from Recents)
+    const recentTasks = tasks(10);
+    const pageTasks = tasks(20).slice(10);
 
     function PageList() {
       usePreloadTaskChats("company-1", pageTasks, true);
@@ -432,7 +429,6 @@ describe("useRecentTaskOpenWarmup", () => {
       return showList ? <PageList /> : null;
     }
 
-    // Initial landing on task list coalesces 5 page + 5 sidebar tasks (leaving id-5..id-9 un-warmed)
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -443,7 +439,6 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    // Navigating to Project Detail -> Budget changes navigationKey without changing Recents
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -461,5 +456,17 @@ describe("useRecentTaskOpenWarmup", () => {
     });
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a failed sidebar Recents warmup on the next navigation within five minutes", async () => {
+    chatBootstrap.mockRejectedValueOnce(new Error("offline"));
+    render({ tasks: tasks(2), navigationKey: "/ACME/inbox" });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+
+    render({ tasks: tasks(2), navigationKey: "/ACME/dashboard" });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData([...queryKeys.issues.detail("PAP-0"), "core"])).toMatchObject({ id: "id-0" });
   });
 });

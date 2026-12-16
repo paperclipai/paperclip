@@ -61,15 +61,6 @@ export function topRenderedNavEntryRefs(
   return topRenderedNavEntryTargets(entries, renderedRowLimit).map((task) => task.identifier ?? task.id);
 }
 
-/**
- * After a task list has painted and its own reads have settled, load what the
- * chat of each of its top rows needs before its first frame, so opening one
- * of them renders from cache. Tasks already cached, loading or preloaded
- * recently are skipped, and the initial preload is latched per company for a
- * mounted list instance so in-place view or expansion reshuffles do not fire
- * extra background batches. A change of company or unmount stops requests not
- * yet sent.
- */
 export function usePreloadTaskChats(
   companyId: string | null | undefined,
   targets: readonly ChatBootstrapTarget[],

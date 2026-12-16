@@ -14,6 +14,8 @@ export function agentLifecycleQueryKey(agentId: string, companyId?: string) {
 }
 
 const inFlightAgentDetailFetches = new WeakMap<QueryClient, Map<string, Promise<AgentDetail>>>();
+const agentSlugAliases = new WeakMap<QueryClient, Map<string, Set<string>>>();
+const subscribedAliasClients = new WeakSet<QueryClient>();
 
 function getInFlightMap(queryClient: QueryClient) {
   let map = inFlightAgentDetailFetches.get(queryClient);
@@ -22,6 +24,42 @@ function getInFlightMap(queryClient: QueryClient) {
     inFlightAgentDetailFetches.set(queryClient, map);
   }
   return map;
+}
+
+function registerAgentSlugAlias(queryClient: QueryClient, agentId: string, urlKey: string) {
+  if (!agentId || !urlKey || agentId === urlKey) return;
+  let aliasMap = agentSlugAliases.get(queryClient);
+  if (!aliasMap) {
+    aliasMap = new Map();
+    agentSlugAliases.set(queryClient, aliasMap);
+  }
+  let slugs = aliasMap.get(agentId);
+  if (!slugs) {
+    slugs = new Set();
+    aliasMap.set(agentId, slugs);
+  }
+  slugs.add(urlKey);
+
+  if (subscribedAliasClients.has(queryClient)) return;
+  subscribedAliasClients.add(queryClient);
+  let propagating = false;
+  queryClient.getQueryCache().subscribe((event) => {
+    if (propagating || event.type !== "updated" || event.action.type !== "invalidate") return;
+    const queryKey = event.query.queryKey;
+    if (queryKey[0] !== "agents" || queryKey[1] !== "detail" || queryKey[3] === "lifecycle") return;
+    const invalidatedRef = typeof queryKey[2] === "string" ? queryKey[2] : null;
+    if (!invalidatedRef) return;
+    const knownSlugs = agentSlugAliases.get(queryClient)?.get(invalidatedRef);
+    if (!knownSlugs || knownSlugs.size === 0) return;
+    propagating = true;
+    try {
+      for (const slug of knownSlugs) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(slug) });
+      }
+    } finally {
+      propagating = false;
+    }
+  });
 }
 
 function inFlightKey(agentRef: string, companyId?: string | null) {
@@ -47,12 +85,6 @@ export function getInFlightAgentDetailFetch(
   return undefined;
 }
 
-/**
- * Fetches an agent detail record and seeds both its canonical UUID/slug
- * cache aliases and its lifecycle query entry so subsequent observers,
- * UUID-to-slug redirects, and lifecycle polls reuse the same response
- * without issuing a duplicate `GET /api/agents/:id`.
- */
 export function fetchAgentDetailWithAliases(
   queryClient: QueryClient,
   agentRef: string,
@@ -60,10 +92,16 @@ export function fetchAgentDetailWithAliases(
 ): Promise<AgentDetail> {
   const inFlightMap = getInFlightMap(queryClient);
   const key = inFlightKey(agentRef, companyId);
-  const existing = inFlightMap.get(key);
-  if (existing) return existing;
 
+  let tracked!: Promise<AgentDetail>;
   const request = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
+    const isLatest = inFlightMap.get(key) === tracked;
+    if (data.id && data.urlKey) {
+      registerAgentSlugAlias(queryClient, data.id, data.urlKey);
+    }
+    if (!isLatest) {
+      return data;
+    }
     const companyKey = companyId ?? data.companyId ?? null;
     if (data.id && data.id !== agentRef) {
       queryClient.setQueryData(agentDetailQueryKey(data.id, companyKey), data);
@@ -77,7 +115,7 @@ export function fetchAgentDetailWithAliases(
     return data;
   });
 
-  const tracked = request.finally(() => {
+  tracked = request.finally(() => {
     if (inFlightMap.get(key) === tracked) {
       inFlightMap.delete(key);
     }
