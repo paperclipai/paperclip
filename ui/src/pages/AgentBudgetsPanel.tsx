@@ -43,8 +43,8 @@ export function agentBudgetSummary(overview: BudgetOverview | undefined, agent: 
 export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; companyId: string }) {
   const queryClient = useQueryClient();
   const overview = useQuery({
-    queryKey: queryKeys.budgets.overview(companyId),
-    queryFn: () => budgetsApi.overview(companyId),
+    queryKey: [...queryKeys.budgets.overview(companyId), "agent", agent.id],
+    queryFn: ({ signal }) => budgetsApi.overview(companyId, { scopeType: "agent", scopeId: agent.id, signal }),
     refetchInterval: 30_000,
     staleTime: 5_000,
   });
@@ -87,7 +87,9 @@ export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; co
         <div key={entry.id} className="space-y-2">
           <BudgetIncidentCard
             incident={entry}
-            isMutating={incident.isPending}
+            policy={summary.policyId === entry.policyId ? summary : null}
+            isMutating={incident.isPending || policy.isPending}
+            onAllowUnpricedUsage={() => policy.mutate({ unpricedUsagePolicy: "allow" })}
             onKeepPaused={() => incident.mutate({ incidentId: entry.id, action: "keep_paused" })}
             onRaiseAndResume={(amount) => incident.mutate({ incidentId: entry.id, action: "raise_budget_and_resume", amount })}
           />

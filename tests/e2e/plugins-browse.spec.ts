@@ -1,5 +1,32 @@
 import { expect, test } from "@playwright/test";
 
+test("Plugins is pinned on first visit and remembers unpinning and re-pinning", async ({ page, request }) => {
+  const response = await request.post("/api/companies", { data: { name: `plugin pins ${Date.now()}` } });
+  expect(response.ok()).toBe(true);
+  const company = await response.json();
+  const navigation = page.getByRole("navigation", { name: "Workspace navigation" });
+  const plugins = navigation.getByRole("link", { name: "Plugins", exact: true });
+  try {
+    await page.goto(`/${company.issuePrefix}/issues`);
+    await expect(plugins).toBeVisible();
+    await expect(plugins).toHaveAttribute("href", `/${company.issuePrefix}/apps`);
+    await plugins.hover();
+    await navigation.getByRole("button", { name: "Unpin Plugins" }).click();
+    await expect(plugins).toHaveCount(0);
+
+    await page.reload();
+    await navigation.getByRole("button", { name: "More workspace pages" }).click();
+    const pin = page.getByRole("button", { name: "Pin Plugins", exact: true });
+    await expect(pin).toBeEnabled();
+    await expect(plugins).toHaveCount(0);
+    await pin.click();
+    await page.reload();
+    await expect(plugins).toBeVisible();
+  } finally {
+    await request.delete(`/api/companies/${company.id}`);
+  }
+});
+
 test("browse shows capped category blocks that open a full category page", async ({ page, request }) => {
   const res = await request.post("/api/companies", { data: { name: `plugins browse ${Date.now()}` } });
   expect(res.ok(), `create company failed ${res.status()}: ${await res.text()}`).toBe(true);

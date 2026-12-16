@@ -18,7 +18,11 @@ describe("admitted native lifecycle policy", () => {
     { name: "admitted warm stays pinned", change: { persistedPolicy: warm, environmentPolicy: perTurn }, expected: warm },
     { name: "default agent is per-turn", change: { agentMode: undefined }, expected: perTurn },
     { name: "managed Codex supports warm", change: { managedAiSelected: true }, expected: warm },
-    { name: "managed process provider without warm support is per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, environmentPolicy: warm }, expected: perTurn },
+    { name: "managed process provider without warm support is per-turn", change: { backend: "acpx_runtime", acpxAgent: "cursor", managedAiSelected: true, environmentPolicy: warm }, expected: perTurn },
+    { name: "managed Claude with Anthropic credential supports warm", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" }, environmentPolicy: warm }, expected: warm },
+    { name: "managed Claude with mismatched credential stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" }, environmentPolicy: warm }, expected: perTurn },
+    { name: "managed Grok with xAI credential supports warm", change: { backend: "acpx_runtime", acpxAgent: "grok", managedAiSelected: true, managedAiAttribution: { provider: "xai", method: "api_key" }, environmentPolicy: warm }, expected: warm },
+    { name: "managed OpenCode with API key supports warm", change: { backend: "opencode_server", managedAiSelected: true, managedAiAttribution: { provider: "openrouter", method: "api_key" }, environmentPolicy: warm }, expected: warm },
     { name: "unmanaged ACP retains its prior warm policy", change: { backend: "acpx_runtime", acpxAgent: "claude" }, expected: warm },
     { name: "Copilot API-key ownership supports warm", change: { backend: "acpx_runtime", acpxAgent: "copilot", managedAiSelected: true,
       managedAiAttribution: { provider: "github", method: "api_key" } }, expected: warm },
@@ -53,7 +57,8 @@ describe("default lifecycle for an agent that never chose one", () => {
     // Rule 1: without a reusable lease (E2B, Modal, fake, or reuse unavailable) the run stays per-turn, as on master.
     { name: "remote-sandbox Codex without a reusable lease stays per-turn", change: { localTarget: false, remoteSandboxTarget: ephemeral }, expected: perTurn },
     { name: "remote-sandbox Claude without a reusable lease stays per-turn", change: { localTarget: false, remoteSandboxTarget: ephemeral, backend: "acpx_runtime", acpxAgent: "claude" }, expected: perTurn },
-    { name: "a remote-sandbox unmeasured ACP harness stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "grok" }, expected: perTurn },
+    { name: "remote-sandbox Grok on a reusable lease is warm", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "grok" }, expected: defaultWarm },
+    { name: "a remote-sandbox unmeasured ACP harness stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "cursor" }, expected: perTurn },
     // Rule 2: explicit configuration wins.
     { name: "a remote-sandbox explicit per-turn choice is honored", change: { localTarget: false, remoteSandboxTarget: reusable, agentMode: "per_turn" }, expected: perTurn },
     { name: "a remote-sandbox default honors the agent's idle window", change: { localTarget: false, remoteSandboxTarget: reusable, agentIdleTimeoutMs: 900_000 }, expected: warm },
@@ -64,11 +69,14 @@ describe("default lifecycle for an agent that never chose one", () => {
       remoteSandboxTarget: { reusableLease: true, idleTimeoutMs: 600_000 }, agentIdleTimeoutMs: 900_000 }, expected: warm },
     { name: "a remote-sandbox environment that pins per-turn wins", change: { localTarget: false, remoteSandboxTarget: reusable, environmentPolicy: perTurn }, expected: perTurn },
     { name: "a remote-sandbox session admitted per-turn stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, persistedPolicy: perTurn }, expected: perTurn },
-    { name: "remote-sandbox managed Claude stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true }, expected: perTurn },
+    { name: "remote-sandbox managed Claude with Anthropic credential is warm", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: defaultWarm },
+    { name: "remote-sandbox managed Claude with mismatched credential stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" } }, expected: perTurn },
+    { name: "remote-sandbox managed Grok with xAI credential is warm", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "grok", managedAiSelected: true, managedAiAttribution: { provider: "xai", method: "api_key" } }, expected: defaultWarm },
+    { name: "remote-sandbox managed OpenCode with API key is warm", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "opencode_server", managedAiSelected: true, managedAiAttribution: { provider: "openrouter", method: "api_key" } }, expected: defaultWarm },
     { name: "remote-sandbox managed Codex, which supports a managed warm session, is warm", change: { localTarget: false, remoteSandboxTarget: reusable, managedAiSelected: true }, expected: defaultWarm },
     { name: "an unknown target stays per-turn", change: { localTarget: undefined }, expected: perTurn },
-    { name: "an unmeasured ACP harness stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "grok" }, expected: perTurn },
-    { name: "managed Claude without warm support stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true }, expected: perTurn },
+    { name: "local Grok stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "grok" }, expected: perTurn },
+    { name: "managed Cursor without warm support stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "cursor", managedAiSelected: true }, expected: perTurn },
     { name: "a session admitted per-turn before the default changed stays per-turn", change: { persistedPolicy: perTurn }, expected: perTurn },
     { name: "a non-native adapter stays per-turn", change: { adapterType: "codex_local" }, expected: perTurn },
   ])("$name", ({ change, expected }) => {
@@ -77,22 +85,22 @@ describe("default lifecycle for an agent that never chose one", () => {
 });
 
 describe("Google Antigravity lifecycle", () => {
-  // Like Kimi, Antigravity runs turn by turn: a warm Antigravity owner needs its
-  // own credential-rotation proof first. The policy resolves it instead of the
-  // executor refusing a warm run, in both release states.
   const antigravity: Input = { ...base, backend: "acpx_runtime", acpxAgent: "antigravity" };
-  it.each<{ name: string; change: Partial<Input> }>([
-    { name: "an explicit warm choice with a plain environment key", change: {} },
-    { name: "an explicit warm choice with a managed API key", change: { managedAiSelected: true, managedAiAttribution: { provider: "google", method: "api_key" } } },
-    { name: "a managed Google sign-in", change: { managedAiSelected: true, managedAiAttribution: { provider: "google", method: "subscription" } } },
-    { name: "an environment that chose warm", change: { agentMode: "per_turn", environmentPolicy: warm } },
-    { name: "a remote sandbox on a reusable lease", change: { agentMode: undefined, localTarget: false, remoteSandboxTarget: { reusableLease: true } } },
-    { name: "a task-owned sandbox", change: { taskOwned: true, environmentPolicy: warm } },
-    // No release ever admitted a warm Antigravity turn, so a saved warm policy
-    // has no live warm owner to retire; the next turn simply runs per-turn.
-    { name: "a saved warm policy with an API key", change: { persistedPolicy: warm, managedAiSelected: true, managedAiAttribution: { provider: "google", method: "api_key" } } },
-    { name: "a saved warm policy with a Google sign-in", change: { persistedPolicy: warm, managedAiSelected: true, managedAiAttribution: { provider: "google", method: "subscription" } } },
-  ])("runs per-turn for $name", ({ change }) => {
-    expect(resolveHeartbeatNativeLifecyclePolicy({ ...antigravity, ...change })).toEqual(perTurn);
+  const defaultWarm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+  it.each<{ name: string; change: Partial<Input>; expected: NativeLifecyclePolicy }>([
+    { name: "an explicit warm choice with a plain environment key", change: {}, expected: warm },
+    { name: "an explicit warm choice with a managed API key", change: { managedAiSelected: true, managedAiAttribution: { provider: "google", method: "api_key" } }, expected: warm },
+    { name: "a managed Google sign-in", change: { managedAiSelected: true, managedAiAttribution: { provider: "google", method: "subscription" } }, expected: warm },
+    { name: "an environment that chose warm", change: { agentMode: "per_turn", environmentPolicy: warm }, expected: warm },
+    { name: "a remote sandbox on a reusable lease (defaulting to warm)", change: { agentMode: undefined, agentIdleTimeoutMs: undefined, localTarget: false, remoteSandboxTarget: { reusableLease: true } }, expected: defaultWarm },
+    { name: "a remote sandbox on a reusable lease with managed Google sign-in", change: { agentMode: undefined, agentIdleTimeoutMs: undefined, localTarget: false, remoteSandboxTarget: { reusableLease: true }, managedAiSelected: true, managedAiAttribution: { provider: "google", method: "subscription" } }, expected: defaultWarm },
+    { name: "a local default follow-up", change: { agentMode: undefined, agentIdleTimeoutMs: undefined, localTarget: true }, expected: defaultWarm },
+    { name: "a task-owned sandbox", change: { taskOwned: true, environmentPolicy: warm }, expected: warm },
+    { name: "a saved warm policy with an API key", change: { persistedPolicy: warm, managedAiSelected: true, managedAiAttribution: { provider: "google", method: "api_key" } }, expected: warm },
+    { name: "a saved warm policy with a Google sign-in", change: { persistedPolicy: warm, managedAiSelected: true, managedAiAttribution: { provider: "google", method: "subscription" } }, expected: warm },
+    { name: "an explicit per-turn choice", change: { agentMode: "per_turn" }, expected: perTurn },
+    { name: "a mismatched managed provider attribution", change: { managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" } }, expected: perTurn },
+  ])("resolves $name", ({ change, expected }) => {
+    expect(resolveHeartbeatNativeLifecyclePolicy({ ...antigravity, ...change })).toEqual(expected);
   });
 });

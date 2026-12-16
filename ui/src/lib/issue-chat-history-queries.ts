@@ -5,6 +5,7 @@ import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { prefetchIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -28,7 +29,19 @@ export function recentIssueRunWindowQueryKey(issueRef: string) {
 
 /** Base key of the batched input facts for the comments in the chat window. */
 export function issueCommentInputFactsQueryKey(issueRef: string) {
-  return [...queryKeys.issues.activity(issueRef), "comment-inputs"] as const;
+  return ["issues", "comment-inputs", issueRef] as const;
+}
+
+/** New IDs get their first read from useIssueIdBatches. A later receipt refreshes its existing batch. */
+export function invalidateCommentInputFacts(client: QueryClient, ref: string, commentId: string | null) {
+  const key = issueCommentInputFactsQueryKey(ref);
+  const batches = client.getQueryData<string[][]>([...key, "batch-ids"]);
+  const batch = commentId && batches?.find(ids => ids.includes(commentId));
+  if (commentId && !batch) return;
+  const filters = batch ? { queryKey: [...key, "batch", batch], exact: true } : { queryKey: [...key, "batch"] };
+  // An initial read already in flight can predate this receipt. Invalidation alone would join it.
+  void client.cancelQueries(filters);
+  void client.invalidateQueries(filters);
 }
 
 /** The saved (not optimistic) comment ids whose input facts the chat reads, sorted. */
@@ -122,9 +135,6 @@ export function buildRecentIssueRunWindow(
   return window;
 }
 
-/** Prefetched answers for live state stay usable only briefly. */
-const LIVE_STATE_PREFETCH_STALE_TIME_MS = 5_000;
-
 /**
  * Warm the reads that gate the compact chat's first frame, so a task the person
  * is about to open renders from cache. Comments and the core issue are warmed by
@@ -139,6 +149,7 @@ export function prefetchIssueChatHistory(
   },
 ) {
   const { staleTime } = options;
+  const liveStateStaleTime = ISSUE_CHAT_BOOTSTRAP_FRESH_MS;
   // Same mode as the page, so a reconnect reconciles only the watched runs.
   const conversationMode = !!options.issue?.conversationAgentId;
   const reads: Promise<unknown>[] = [
@@ -164,16 +175,30 @@ export function prefetchIssueChatHistory(
     }),
     queryClient.prefetchQuery({
       queryKey: queryKeys.issues.liveRuns(issueRef),
-      queryFn: () => heartbeatsApi.liveRunsForIssue(issueRef),
-      staleTime: LIVE_STATE_PREFETCH_STALE_TIME_MS,
+      queryFn: () =>
+        readFromIssueChatBootstrap(
+          queryClient,
+          queryKeys.issues.liveRuns(issueRef),
+          issueRef,
+          (item) => item.liveRuns,
+          () => heartbeatsApi.liveRunsForIssue(issueRef),
+        ),
+      staleTime: liveStateStaleTime,
     }),
   ];
   // The page reads the active run only for work that is running.
   if (options.issue && (options.issue.executionRunId || options.issue.status === "in_progress")) {
     reads.push(queryClient.prefetchQuery({
       queryKey: queryKeys.issues.activeRun(issueRef),
-      queryFn: () => heartbeatsApi.activeRunForIssue(issueRef),
-      staleTime: LIVE_STATE_PREFETCH_STALE_TIME_MS,
+      queryFn: () =>
+        readFromIssueChatBootstrap(
+          queryClient,
+          queryKeys.issues.activeRun(issueRef),
+          issueRef,
+          (item) => item.activeRun,
+          () => heartbeatsApi.activeRunForIssue(issueRef),
+        ),
+      staleTime: liveStateStaleTime,
     }));
   }
   return Promise.all(reads);

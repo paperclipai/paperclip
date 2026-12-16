@@ -34,6 +34,7 @@ Existing tiers already in index.css (~80+ tokens) — extraction maps to these o
 6. **Machine values look machine-made.** IDs, costs, token counts, timestamps, and log output use the monospace token and consistent formatting helpers. Never format these ad hoc per screen.
 7. **Words are part of the system.** One name per concept across the entire UI — the canonical term is *task* (never *issue* or *ticket* in copy, labels, or empty states). Buttons name the action ("Approve hire," not "Submit"). Errors say what happened and what to do. Empty states say what to do first. **Note:** enforcing the task rename is a visible change and is explicitly OUT of the zero-visual-change extraction run; it happens in its own follow-up run.
 8. **Agent-modifiable by design.** The system must be changeable via instructions: single token source, lint rules that enforce it, and this document kept current. A correct change should be expressible as "edit tokens + run checks," not "visit 40 files."
+9. **Use links for destinations and buttons for actions.** When a control takes someone to a URL, render an anchor with a real `href`, even if it looks like a button. Use the app’s `Link` for internal routes and `<a href="…">` for external URLs. Preserve browser actions such as copying the link and opening it in a new tab. When a control performs an action without a navigation destination, such as saving a form or copying a code, render a `<button>`.
 
 ## Form and wizard footers
 
@@ -74,6 +75,14 @@ reduced-motion preferences.
 Mobile task conversations size their shell to the visible viewport, with one
 message scroller and a normal flex footer for the composer. Navigation stays at
 the layout viewport bottom, behind the keyboard.
+
+A task conversation is the one exception to stable page padding. Its message
+scroller drives the navigation, measured from the latest message. Reading back
+through the thread slides the composer and the navigation away together, and
+the thread takes the freed height. The chrome hides only after the reader is
+farther back than that freed height, so hiding never snaps the thread to the
+latest message. Moving back toward the latest message, or reaching it, brings
+both back. An open keyboard always keeps the composer on screen.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
@@ -116,10 +125,14 @@ historical preparation sentence as a fallback. Authored progress text stays visi
 The Coordinator inbox follows the Paper **A · Compact cards · All 15 types**
 reference. Cards have 20px padding, 12px spacing, a 16px medium ask, an inset
 context panel, and 32px actions, expressed through the existing tokens. The
-header puts the imperative at the left and the requester, time, and menu at the
-right. Prefix another assignee's name before the imperative; omit the viewer's
-own name. Keep the task status icon and link at the footer's left and the primary
-action at its far right. Keep 20px above, below, and to the right of the primary
+header groups the action and requester on the left, and the recipient, time, and
+menu on the right. Use the same header type style for the recipient: “For you,”
+“For [name],” or “No owner yet.” Do not label a company notice as unassigned.
+On mobile, start with ownership, with time and the menu on the right. Put the
+action and requester together on the next row. Keep claim or assignment controls
+available and let them wrap if needed. Give the menu a 44px touch target.
+Keep the task status icon and link at the footer's left and the primary action at
+its far right. Keep 20px above, below, and to the right of the primary
 action, including on cards with nested forms. Decisions stay neutral; problem
 context uses the shared error icon and semantic destructive color. Opening an
 artifact highlights its
@@ -147,14 +160,29 @@ recipient for a later draft must not change the response already starting.
 Runtime discovery must not replace the turn with a generic spinner or a
 "run started" receipt. Queued and running headers use the same spacing.
 
-A queued turn shows the same `Working` header and shimmering `Thinking` activity
-as a running turn, starting at message submission. Keep specific server holds,
-such as `Waiting for maintenance`, agent setup, or another open task of the same
-routine, visible during admission. Admission normally starts a run within seconds,
+A queued turn shows the same `Working` header as a running turn, with a
+shimmering `Getting ready` activity line, starting at message submission. Keep
+specific server holds, such as `Waiting for maintenance`, agent setup, or another
+open task of the same routine, visible during admission. Admission normally starts a run within seconds,
 so this startup feedback lasts at most 30 seconds: a turn still queued after that
 with no named hold says `Waiting to start`, without spinner or shimmer.
 A queued turn's hold is named once, in the turn header; the turn body adds no
-second line for it.
+second line for it. This also applies to `Taking longer than usual…` while
+the submitted message is still waiting for a run.
+Once the run is claimed and until its agent's turn starts, the
+current-activity slot names the run's startup stage. The claim continues
+`Getting ready` without a change, then the stage moves on to `Waking up`,
+`Preparing workspace`, `Restoring session`, `Connecting tools` or
+`Starting agent` (`Resuming session` when the provider resumed a saved
+session). The header keeps `Working`. A stage shimmers like `Thinking`, because
+work is in progress. Show a new stage only after it stays current for 300 ms, so
+a step too short to name never shows. Keep a shown stage for its reading time:
+50 ms per character, and at least 833 ms. When both times pass, show the
+latest stage; skip stages that came and went. When a task opens during startup,
+show its current stage at once: the stage can already be old, and `Thinking`
+would be wrong. The end of startup has no delay, but the last stage still stays
+for its reading time.
+`Thinking` begins when the agent's turn starts, and agent activity replaces it.
 A run that waits for one of its agent's concurrency slots is a hold too: show
 `Waiting for <agent> · N slots max · P of Q in line · Configure` (the shared
 `AgentQueueWait` component) with no spinner or elapsed timer, link Configure to the
@@ -176,7 +204,9 @@ the draft without discarding files added for the next message.
 Stream the provider's final reply as the conversational answer. Completion-tool
 reports remain inspectable run data while work continues. Use their summary as
 an answer fallback only after the run ends and its final transcript fetch
-completes without a provider reply. Preserve the reply through persistence.
+completes without a provider reply. Once the reader sees a final reply, keep one
+copy visible as the active run clears and the saved comment and run history
+arrive. Either read can finish first.
 
 Task chat shows execution errors and waits only while they remain relevant.
 Exhausted attempts use a padded, rounded notice with a destructive-tinted background,
@@ -186,7 +216,9 @@ Completing or cancelling a task hides its old execution notices. A newer attempt
 the same agent or an explicit successor supersedes earlier run notices; an
 unresolved execution hold remains visible. Historical turns keep their responses,
 files, questions and inspectable activity without a Worked/Stopped status label.
-Run history retains the full diagnostic record. Session reset boundaries remain
+Run history retains the full diagnostic record; intermediate failed attempts that
+later succeeded on an automatic retry fold behind a calm disclosure under the
+succeeding run so diagnostics stay one click away. Session reset boundaries remain
 in the conversation. Time passing or a new human comment alone does not resolve
 an error. Stored notices need run or recovery provenance before they can be hidden;
 child-task relays and other unrelated system updates stay visible.
@@ -214,7 +246,7 @@ results in place; keep failures actionable inline. Notifications for other work
 remain useful. Repeated delivery of the same run outcome must refresh cached state
 without repeating its toast, including after reconnecting. A terminal outcome
 delivered more than five minutes after the run finished is historical and should
-refresh state silently. Expected cancellation is neutral gray, not an error. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
+refresh state silently. Expected cancellation is neutral gray, not an error. Failed runs with an active automatic retry keep the agent idle and suppress failure toasts until automatic retries are exhausted or user action is required. A busy workspace is a transient system wait with no user action. Show it only as a quiet status in the composer strip and the Workspace property row, never as a pinned banner, conversation notice or toast. The composer's Stop action stops the current response and leaves the composer available for a new message. Pause work is a separate explicit task or subtree action. A paused task replaces the composer with an amber takeover. It says “Task is
 paused.” and “Resume this task to send a message.” with a “Resume task” action.
 Subtrees use “Subtree is paused.” and “Resume subtree.” The takeover cannot be
 dismissed, retains drafts, and hides message inputs until the pause is released.
@@ -762,9 +794,11 @@ Recents appears only when it contains entries, without an empty state.
 Task entries require the viewer's own participation under the Mine inbox rule,
 regardless of inbox archive state. Automated provenance, account ownership and
 read-only visits do not establish participation. A qualifying task's title and
-status stay current, but passive visits and background updates do not promote it
-above newer user activity. A first passive visit places a qualifying candidate
-below existing history. Readable subtasks remain contextual navigation under a
+status stay current, but clicking or passively visiting an existing entry and
+background updates do not promote it above newer user activity. A first passive
+visit seeds an unseen qualifying entry from its latest activity timestamp (or
+below existing history when unavailable) so newer items sort near the top
+without re-sorting on click. Readable subtasks remain contextual navigation under a
 qualifying parent.
 
 ### Reuse collection behavior as well as appearance

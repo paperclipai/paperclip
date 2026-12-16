@@ -44,7 +44,7 @@ pnpm paperclipai feedback report --payloads
 
 ### API endpoints
 
-All endpoints require board-user access (automatic in local dev).
+All endpoints require user access (automatic in local dev).
 
 **List votes for an issue:**
 ```bash

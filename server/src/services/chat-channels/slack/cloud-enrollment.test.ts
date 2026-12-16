@@ -1,6 +1,6 @@
 import { HttpError } from "../../../errors.js";
 import { generateKeyPairSync } from "node:crypto";
-import { chatEndpoints, chatSlackRegistrations, type Db } from "@paperclipai/db";
+import { chatEndpoints, chatPublications, chatSlackRegistrations, type Db } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
 import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent } from "./cloud-enrollment.js";
@@ -211,4 +211,19 @@ it("removal after an unconfirmed replacement targets its pending instance withou
   expect(f.endpoint.setup.slackCloudIntent).toBeUndefined();
   expect(f.endpoint.setup.slackCloudInstanceId).toBe("replacement");
   expect(f.endpoint.setup.slackCloudRetiredGeneration).toBe(4);
+});
+
+it("wakes waiting form publications on attention and retirement transitions without waking on transient retry", async () => {
+  const f = fixture();
+  await f.stage();
+  f.update.mockClear();
+
+  f.connector.slackEventsAvailable.mockRejectedValueOnce(new PaperclipCloudConnectorError("offline", "CONNECTOR_UNAVAILABLE"));
+  await f.run(f.endpoint.id, undefined, f.lease);
+  expect(f.update.mock.calls.some(([table]) => table === chatPublications)).toBe(false);
+
+  f.update.mockClear();
+  f.connector.slackEventEnrollment.mockRejectedValueOnce(new PaperclipCloudConnectorError("denied", "CONNECTOR_REQUEST_FAILED", 403));
+  await f.run(f.endpoint.id, undefined, f.lease);
+  expect(f.update.mock.calls.some(([table]) => table === chatPublications)).toBe(true);
 });

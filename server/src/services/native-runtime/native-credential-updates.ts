@@ -3,13 +3,15 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { validatePrpEvent, type PrpEvent, type NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 
+export type LiveCredentialWriteback = { provider: string; synchronize: () => Promise<unknown> };
+
 export async function appendNativeCredentialUpdate(db: Db, input: {
   companyId: string;
   agentId: string;
   normalizedSessionId: string;
   runnerInstanceId: string;
   event: PrpEvent;
-  synchronizeCredentials?: () => Promise<unknown>;
+  liveWriteback?: LiveCredentialWriteback;
 }): Promise<void> {
   const parsed = validatePrpEvent(input.event);
   if (!parsed.ok || parsed.event.eventType !== "auth.credentials.updated"
@@ -19,6 +21,9 @@ export async function appendNativeCredentialUpdate(db: Db, input: {
     throw new Error("native_credential_update_binding_mismatch");
   }
   const event = parsed.event;
+  if (input.liveWriteback && (event.payload.provider !== input.liveWriteback.provider || event.payload.bindingId !== "harness-auth")) {
+    throw new Error("native_credential_update_binding_mismatch");
+  }
   await db.transaction(async tx => {
     const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, event.runId), eq(heartbeatRuns.companyId, input.companyId),
@@ -43,7 +48,7 @@ export async function appendNativeCredentialUpdate(db: Db, input: {
       },
     });
   });
-  await input.synchronizeCredentials?.();
+  await input.liveWriteback?.synchronize();
 }
 
 type CredentialUpdateOwner = { handle: (event: PrpEvent) => Promise<void>; detached: boolean; closing: boolean };

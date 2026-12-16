@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { adapterLoginCommandKey } from "../adapter-login.js";
 import {
   PLUGIN_STATUSES,
   PLUGIN_CATEGORIES,
@@ -168,6 +169,8 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   skillKeys: z.array(z.string().min(1).max(100)).max(100).optional(),
   requiresAgent: z.boolean().optional(),
   supportsTasks: z.boolean().optional(),
+  defaultMaxConcurrentRuns: z.number().int().min(1).max(50).optional(),
+  supportedAdapters: z.array(z.string().regex(/^[a-z0-9][a-z0-9_:-]{0,63}$/)).max(64).optional(),
   freshWorkspaceVersion: z.literal(1).optional(),
   creationOperationVersion: z.literal(1).optional(),
   warmTaskVersion: z.literal(1).optional(),
@@ -193,6 +196,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   // The neutral transport capability: does the provider host an interactive
   // login on a real pseudo-terminal? Validate a literal boolean only.
   supportsLoginPty: z.boolean().optional(),
+  supportsAgentlessLogin: z.boolean().optional(),
   // Deprecated alias for `supportsLoginPty`. It exists only so an external
   // plugin manifest that declares the old name still loads. Validate a literal
   // boolean only. The transform below canonicalizes it onto `supportsLoginPty`
@@ -200,6 +204,23 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
   supportsSetupTokenLogin: z.boolean().optional(),
   configSchema: jsonSchemaSchema,
 }).strict().superRefine((driver, ctx) => {
+  if (driver.supportedAdapters) {
+    const adapters = driver.supportedAdapters;
+    if (new Set(adapters).size !== adapters.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Supported adapters must be unique", path: ["supportedAdapters"] });
+    }
+    if (driver.kind !== "environment_driver" || driver.supportsTasks !== true) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Only a Runner task environment driver declares supported adapters", path: ["supportedAdapters"] });
+    }
+    const signIns = adapters.filter((adapter) => adapterLoginCommandKey(adapter) !== undefined);
+    if (signIns.length > 0 && ((driver.supportsLoginPty ?? driver.supportsSetupTokenLogin) !== true || driver.creationOperationVersion !== 1)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Supported adapters with a Paperclip sign-in (${signIns.join(", ")}) require supportsLoginPty and creationOperationVersion 1`,
+        path: ["supportedAdapters"],
+      });
+    }
+  }
   // Reject a manifest that carries both the alias and the canonical field with
   // different values. Matching values pass. A single field passes.
   if (
@@ -380,6 +401,8 @@ const runtimeActivityIdentifierSchema = z.string().min(1)
   .refine(value => Array.from(value).length <= 160, "Activity identifiers must contain at most 160 code points")
   .regex(/^[^\u0000-\u001f\u007f]+$/);
 
+const taskSidePanelPathSchema = z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*:entityId(?:\/[a-zA-Z0-9_-]+)*$/);
+
 export const pluginUiSlotDeclarationSchema = z.object({
   type: z.enum(PLUGIN_UI_SLOT_TYPES),
   id: z.string().min(1),
@@ -388,8 +411,15 @@ export const pluginUiSlotDeclarationSchema = z.object({
   entityTypes: z.array(z.enum(PLUGIN_UI_SLOT_ENTITY_TYPES)).optional(),
   agentEnvironmentDriver: z.string().min(1).optional(),
   taskSidePanel: z.object({
-    availabilityPath: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*:entityId(?:\/[a-zA-Z0-9_-]+)*$/),
+    availabilityPath: taskSidePanelPathSchema,
+    closePath: taskSidePanelPathSchema.optional(),
     activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict().optional(),
+  }).strict().optional(),
+  chatEmbed: z.object({
+    availabilityPath: taskSidePanelPathSchema,
+    closePath: taskSidePanelPathSchema.optional(),
+    activation: z.object({ namespace: runtimeActivityIdentifierSchema, activityKey: runtimeActivityIdentifierSchema }).strict(),
+    preferInline: z.boolean().optional(),
   }).strict().optional(),
   routePath: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, {
     message: "routePath must be a lowercase single-segment slug (letters, numbers, hyphens)",
@@ -401,6 +431,9 @@ export const pluginUiSlotDeclarationSchema = z.object({
   }
   if (value.taskSidePanel && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel requires an agent detailTab", path: ["taskSidePanel"] });
+  }
+  if (value.chatEmbed && (value.type !== "detailTab" || !value.entityTypes?.includes("agent"))) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "chatEmbed requires an agent detailTab", path: ["chatEmbed"] });
   }
   // context-sensitive slots require explicit entity targeting.
   const entityScopedTypes = ["detailTab", "taskDetailView", "contextMenuItem", "commentAnnotation", "commentContextMenuItem", "projectSidebarItem"];
@@ -680,7 +713,7 @@ export const pluginApiRouteDeclarationSchema = z.object({
     z.object({ from: z.literal("issue"), param: z.string().min(1) }),
     z.object({ from: z.literal("agent"), param: z.string().min(1) }),
   ]).optional(),
-}).refine(route => !route.transport || (route.method === "GET" && route.auth === "board"), { message: "WebSocket routes require GET and board authentication" })
+}).refine(route => !route.transport || (route.method === "GET" && route.auth === "board"), { message: "WebSocket routes require GET and user authentication" })
   .refine(route => !route.transport || route.companyResolution?.from !== "body", {
     message: "WebSocket routes cannot resolve company from a request body",
     path: ["companyResolution"],
@@ -829,6 +862,7 @@ export const pluginManifestV1Schema = z.object({
   database: pluginDatabaseDeclarationSchema.optional(),
   apiRoutes: z.array(pluginApiRouteDeclarationSchema).optional(),
   environmentDrivers: z.array(pluginEnvironmentDriverDeclarationSchema).optional(),
+  loginDriverPreference: z.array(z.string()).min(1).max(64).optional(),
   agents: z.array(pluginManagedAgentDeclarationSchema).optional(),
   projects: z.array(pluginManagedProjectDeclarationSchema).optional(),
   routines: z.array(pluginManagedRoutineDeclarationSchema).optional(),
@@ -1046,11 +1080,17 @@ export const pluginManifestV1Schema = z.object({
   }
 
   for (const [index, slot] of (manifest.ui?.slots ?? []).entries()) {
-    if (!slot.taskSidePanel) continue;
-    const route = manifest.apiRoutes?.find(route => route.path === slot.taskSidePanel!.availabilityPath && route.method === "GET");
-    if (!route || route.auth !== "board" || route.transport
-      || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "taskSidePanel availability requires a declared board GET route scoped to agent :entityId", path: ["ui", "slots", index, "taskSidePanel"] });
+    for (const [field, surface] of [["taskSidePanel", slot.taskSidePanel], ["chatEmbed", slot.chatEmbed]] as const) {
+      if (!surface) continue;
+      const required = [{ name: "availability", path: surface.availabilityPath, method: "GET" }];
+      if (surface.closePath) required.push({ name: "close", path: surface.closePath, method: "POST" });
+      for (const { name, path, method } of required) {
+        const route = manifest.apiRoutes?.find(route => route.path === path && route.method === method);
+        if (!route || route.auth !== "board" || route.transport
+          || route.companyResolution?.from !== "agent" || route.companyResolution.param !== "entityId") {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${field} ${name} requires a declared board ${method} route scoped to agent :entityId`, path: ["ui", "slots", index, field] });
+        }
+      }
     }
   }
 
@@ -1180,6 +1220,14 @@ export const pluginManifestV1Schema = z.object({
         message: `Duplicate tool names: ${[...new Set(duplicates)].join(", ")}`,
         path: ["tools"],
       });
+    }
+  }
+
+  if (manifest.loginDriverPreference) {
+    const keys = new Set(manifest.environmentDrivers?.filter(driver => driver.kind === "environment_driver" && driver.supportsLoginPty).map(driver => driver.driverKey));
+    if (new Set(manifest.loginDriverPreference).size !== manifest.loginDriverPreference.length ||
+        manifest.loginDriverPreference.some(key => !keys.has(key))) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["loginDriverPreference"], message: "Login preferences must name distinct login-capable environment drivers declared by this plugin" });
     }
   }
 

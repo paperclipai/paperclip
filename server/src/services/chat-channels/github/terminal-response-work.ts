@@ -75,7 +75,7 @@ export function registerGitHubTerminalResponseWork(
       .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
       .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId), eq(chatEndpointResources.companyId, chatActions.companyId)))
       .leftJoinLateral(latestIssueRun, sql`true`)
-      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+      .where(and(sql`${chatActions.kind} = 'github_response_comment'`, sql`${chatActions.status} = 'processed'`,
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
         sql`coalesce(${chatActions.result}->>'final', 'false') <> 'true'`,
         sql`(${issues.status} = 'blocked' or ${latestIssueRun.status} in ('succeeded', 'failed', 'interrupted', 'timed_out', 'cancelled'))`,
@@ -98,6 +98,10 @@ export function registerGitHubTerminalResponseWork(
   async function entry(row: Row, read: GitHubResponseRunRead): Promise<Entry | { parkable: boolean }> {
     try {
       const execution = await githubResponseExecution(db, { ...row, agentId: row.agentId!, deliveryId: row.deliveryId! }, read);
+      if (execution.continuationDeadline !== undefined) {
+        const entry = pending(row);
+        return { ...entry, dueAt: Math.max(entry.dueAt, execution.continuationDeadline) };
+      }
       if (execution.body === undefined || execution.reply === "unsettled" ||
           (execution.paused && row.result?.pausedVersion === execution.version))
         return { parkable: !execution.presentationPending && execution.reply === "none" };

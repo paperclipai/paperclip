@@ -1,4 +1,6 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
+import { ownRemoteCommandEnvironment, remoteSetupEnvironment } from "./remote-command-environment.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -79,6 +81,7 @@ import { createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runS
 import {
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
+  ensurePathInEnv,
   resolveCommandForLogs,
   runChildProcess,
   type RunProcessResult,
@@ -727,10 +730,29 @@ function adapterExecutionTargetShellCommand(target: AdapterCommandCapableExecuti
   return target.transport === "ssh" ? "sh" : preferredSandboxShell(target);
 }
 
+// An SSH command opens a new connection (ConnectTimeout=10, possibly through a
+// Tailscale proxy) and sources the host's login profiles before it runs. Small
+// GitHub preparation commands need that setup time plus their own work; a
+// sandbox runner keeps its existing budget. Launcher staging still runs as a
+// bridge control command, which caps every such command at 30 seconds.
+const SSH_GITHUB_PREPARATION_TIMEOUT_MS = 60_000;
+
+function githubPreparationTimeoutMs(target: AdapterCommandCapableExecutionTarget, sandboxTimeoutMs: number): number {
+  return target.transport === "ssh" ? SSH_GITHUB_PREPARATION_TIMEOUT_MS : sandboxTimeoutMs;
+}
+
 function adapterExecutionTargetTimeoutMs(
   target: AdapterCommandCapableExecutionTarget,
 ): number | null | undefined {
   return target.transport === "sandbox" ? target.timeoutMs : undefined;
+}
+
+export async function adapterExecutionTargetSetupEnv<Local extends NodeJS.ProcessEnv>(
+  target: AdapterExecutionTarget | null | undefined,
+  ownEnv: Record<string, string>,
+  localEnv: Local,
+): Promise<Record<string, string> | Local> {
+  return target?.kind === "remote" ? await remoteSetupEnvironment(ownEnv) : localEnv;
 }
 
 export async function ensureAdapterExecutionTargetCommandResolvable(
@@ -752,9 +774,13 @@ export async function ensureAdapterExecutionTargetCommandResolvable(
     );
     return;
   }
-  await ensureCommandResolvable(command, cwd, env, {
-    remoteExecution: adapterExecutionTargetToRemoteSpec(target),
-  });
+  const remoteExecution = adapterExecutionTargetToRemoteSpec(target);
+  await ensureCommandResolvable(command, cwd, remoteExecution ? sshClientLookupEnv() : env, { remoteExecution });
+}
+
+function sshClientLookupEnv(): NodeJS.ProcessEnv {
+  const { PATH, Path, PATHEXT } = ensurePathInEnv(process.env);
+  return { PATH: PATH || Path, ...(PATHEXT ? { PATHEXT } : {}) };
 }
 
 function executionTargetCheckUnavailable(message: string, cause?: unknown): Error {
@@ -1341,6 +1367,7 @@ export async function ensureAdapterExecutionTargetDirectory(
   const createIfMissing = options.createIfMissing ?? false;
 
   if (!target || target.kind === "local") {
+    await assertHostProcessAllowed();
     const { ensureAbsoluteDirectory } = await import("./server-utils.js");
     await ensureAbsoluteDirectory(cwd, { createIfMissing });
     return;
@@ -1688,7 +1715,7 @@ export async function cleanupGitHubOperationLaunchers(input: GitHubLauncherLocat
   if (input.target?.kind === "remote") {
     const result = await adapterExecutionTargetCommandRunner(input.target).execute({
       command: "sh", args: ["-c", `rm -rf -- ${shellQuote(directory)}`],
-      cwd: input.target.remoteCwd, timeoutMs: 5_000,
+      cwd: input.target.remoteCwd, timeoutMs: githubPreparationTimeoutMs(input.target, 5_000),
     });
     if (result.exitCode !== 0) throw new Error("Could not clean managed GitHub launchers");
   } else {
@@ -1711,7 +1738,7 @@ async function githubOperationLauncherBasePath(
     command: "sh",
     args: ["-c", "printf '\\000%s\\000' \"$PATH\""],
     cwd: target.remoteCwd,
-    timeoutMs: 15_000,
+    timeoutMs: githubPreparationTimeoutMs(target, 15_000),
   });
   // Frame the value so login banners cannot become executable search paths.
   const remotePath = result.stdout.match(/\0([^\0]+)\0/)?.[1];
@@ -1819,7 +1846,7 @@ printf '\0PAPERCLIP_GIT_CONTEXT_END\0'
       command: "sh", args: ["-c", probe, "paperclip-git-context", input.hostCredentials ? "host" : "managed"],
       // The caller's cwd belongs to the controller. Copied sandbox/SSH
       // workspaces can live at a different path on the execution target.
-      cwd: remote.remoteCwd, timeoutMs: 15_000,
+      cwd: remote.remoteCwd, timeoutMs: githubPreparationTimeoutMs(remote, 15_000),
     });
     if (result.exitCode !== 0) throw gitContextUnavailable(gitContextProbeFailureReason(result));
     const payload = result.stdout.split("\0PAPERCLIP_GIT_CONTEXT_V1\0")[1]?.split("\0PAPERCLIP_GIT_CONTEXT_END\0")[0];
@@ -1892,7 +1919,7 @@ export async function prepareGitHubOperationLaunchers(input: {
         private: program === "broker.json",
       })),
       ensureDirectories: [configDirectory], action: "stage GitHub operation launchers",
-      timeoutMs: 15_000, shellCommand: adapterExecutionTargetShellCommand(remote),
+      timeoutMs: githubPreparationTimeoutMs(remote, 15_000), shellCommand: adapterExecutionTargetShellCommand(remote),
     });
   } else {
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -2200,7 +2227,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
     // adapter/runtime inputs and registered contributions. Compare against an
     // empty inherited baseline so an explicit identity value (notably PATH)
     // is not reclassified as ambient merely because it equals the host value.
-    env: sanitizeRemoteExecutionEnv(launchEnv, {}),
+    env: sanitizeRemoteExecutionEnv(ownRemoteCommandEnvironment(launchEnv, "agent launch"), {}),
   }), "utf8").toString("base64");
   // Base64 plus JSON escaping can push an otherwise valid child environment
   // past Linux's per-argument/per-variable exec limit. Keep small launches on

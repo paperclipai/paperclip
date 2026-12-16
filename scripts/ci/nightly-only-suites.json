@@ -80,6 +80,18 @@
       "measuredMs": 14584
     },
     {
+      "path": "server/src/__tests__/deferred-execution-receipt-work-part-2.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Deferred execution receipt durable recovery soak part 2 (split from deferred-execution-receipt-work.test.ts)",
+      "measuredMs": 115000
+    },
+    {
+      "path": "server/src/__tests__/deferred-execution-receipt-work-part-3.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Deferred execution receipt durable recovery soak part 3 (split from deferred-execution-receipt-work.test.ts)",
+      "measuredMs": 125000
+    },
+    {
       "path": "server/src/__tests__/deferred-execution-receipt-work.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Deferred execution receipt durable recovery soak (36 cases, 292s)",
@@ -122,10 +134,16 @@
       "measuredMs": 10673
     },
     {
+      "path": "server/src/__tests__/git-workspace-expiration-part-2.test.ts",
+      "category": "workspace-recovery-soak",
+      "reason": "Reconstructable Git workspace expiration soak part 2 (split from git-workspace-expiration.test.ts)",
+      "measuredMs": 102000
+    },
+    {
       "path": "server/src/__tests__/git-workspace-expiration.test.ts",
       "category": "workspace-recovery-soak",
       "reason": "Git workspace TTL expiration & cleanup sweep soak (81 cases, 198s)",
-      "measuredMs": 198261
+      "measuredMs": 98000
     },
     {
       "path": "server/src/__tests__/github-skill-source.test.ts",
@@ -158,10 +176,16 @@
       "measuredMs": 54768
     },
     {
+      "path": "server/src/__tests__/heartbeat-native-restart-suspension-part-2.test.ts",
+      "category": "restart-lease-soak",
+      "reason": "Native restart suspension & process-space authority soak part 2 (split from heartbeat-native-restart-suspension.test.ts)",
+      "measuredMs": 120000
+    },
+    {
       "path": "server/src/__tests__/heartbeat-native-restart-suspension.test.ts",
       "category": "restart-lease-soak",
       "reason": "Real-clock native controller restart suspension & lease-lapse soak (75 cases, 223s)",
-      "measuredMs": 223420
+      "measuredMs": 105000
     },
     {
       "path": "server/src/__tests__/heartbeat-process-recovery-part-1.test.ts",
@@ -226,8 +250,20 @@
     {
       "path": "server/src/__tests__/idle-sleep-safety.test.ts",
       "category": "recovery-idle-maintenance-soak",
-      "reason": "Idle-sleep backup checkpoint & quietness soak (88 cases, 150s); fast unit idle-sleep-diagnostics.test.ts stays on PRs",
-      "measuredMs": 150013
+      "reason": "Idle-sleep backup checkpoint, routines, and question-wake soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
+    },
+    {
+      "path": "server/src/__tests__/idle-sleep-safety-connections-and-leases.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Idle-sleep connections, login sandboxes, and failed-lease cleanup soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
+    },
+    {
+      "path": "server/src/__tests__/idle-sleep-safety-workspaces-and-peers.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Idle-sleep remote workspaces, reservations, and peer controller soak; fast unit idle-sleep-diagnostics.test.ts stays on PRs",
+      "measuredMs": 80000
     },
     {
       "path": "server/src/__tests__/issue-monitor-scheduler.test.ts",
@@ -242,10 +278,28 @@
       "measuredMs": 46806
     },
     {
+      "path": "server/src/__tests__/live-recovery-work-part-2.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Residual live-recovery production matrix soak part 2 (split from live-recovery-work.test.ts)",
+      "measuredMs": 110000
+    },
+    {
       "path": "server/src/__tests__/live-recovery-work.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Residual live-recovery production matrix soak (36 cases, 208s)",
-      "measuredMs": 207953
+      "measuredMs": 100000
+    },
+    {
+      "path": "server/src/__tests__/maintenance-server-routes-quiet-empty.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Real-clock 90s idle quiet window soak for empty maintenance server (split from maintenance-server-routes.test.ts)",
+      "measuredMs": 117000
+    },
+    {
+      "path": "server/src/__tests__/maintenance-server-routes-quiet-history.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Real-clock 90s idle quiet window soak for configured terminal history maintenance server (split from maintenance-server-routes.test.ts)",
+      "measuredMs": 119000
     },
     {
       "path": "server/src/__tests__/maintenance-server-routes.test.ts",
@@ -380,12 +434,6 @@
       "measuredMs": 1291
     },
     {
-      "path": "server/src/services/case-handoffs.test.ts",
-      "category": "restart-lease-soak",
-      "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (59.6s in run 45238253588)",
-      "measuredMs": 59635
-    },
-    {
       "path": "server/src/services/chat-sdk-runtime.adapters.test.ts",
       "category": "channel-integration-soak",
       "reason": "External chat/voice/connector channel integration soak (7.0s in run 45238253588)",
@@ -434,10 +482,16 @@
       "measuredMs": 75268
     },
     {
+      "path": "server/src/services/heartbeat/workspace-preparation-part-2.test.ts",
+      "category": "workspace-recovery-soak",
+      "reason": "Heartbeat workspace preparation boundary soak part 2 (split from workspace-preparation.test.ts)",
+      "measuredMs": 92000
+    },
+    {
       "path": "server/src/services/heartbeat/workspace-preparation.test.ts",
       "category": "workspace-recovery-soak",
       "reason": "Heavy git/worktree workspace preparation, rotation, or cleanup soak (178.9s in run 45238253588)",
-      "measuredMs": 178931
+      "measuredMs": 88000
     },
     {
       "path": "server/src/services/isolated-remote-workspace-source-lock.test.ts",
@@ -458,16 +512,16 @@
       "measuredMs": 22254
     },
     {
+      "path": "server/src/services/native-runtime/external-chat-wait-part-2.integration.test.ts",
+      "category": "restart-lease-soak",
+      "reason": "Native external-chat response wait integration soak part 2 (split from external-chat-wait.integration.test.ts)",
+      "measuredMs": 95000
+    },
+    {
       "path": "server/src/services/native-runtime/external-chat-wait.integration.test.ts",
       "category": "restart-lease-soak",
       "reason": "Long-running external chat wait & native restart soak (85 cases, 181s)",
-      "measuredMs": 181027
-    },
-    {
-      "path": "server/src/services/native-runtime/native-case-tools.integration.test.ts",
-      "category": "integration-soak",
-      "reason": "Heavy multi-component integration suite (covered on master/release-verify/full-ci) (41.7s in run 45238253588)",
-      "measuredMs": 41747
+      "measuredMs": 88000
     },
     {
       "path": "server/src/services/native-runtime/native-codex-runner.integration.test.ts",
@@ -662,10 +716,22 @@
       "measuredMs": 40665
     },
     {
+      "path": "server/src/services/workspace-recovery-admission-part-2.test.ts",
+      "category": "workspace-recovery-soak",
+      "reason": "Workspace recovery admission & contention soak part 2 (split from workspace-recovery-admission.test.ts)",
+      "measuredMs": 105000
+    },
+    {
       "path": "server/src/services/workspace-recovery-admission.test.ts",
       "category": "workspace-recovery-soak",
       "reason": "Workspace recovery admission & contention soak (65 cases, 220s)",
-      "measuredMs": 219865
+      "measuredMs": 115000
+    },
+    {
+      "path": "server/src/services/workspace-recovery-warm-handoff-part-2.test.ts",
+      "category": "workspace-recovery-soak",
+      "reason": "Retained workspace warm allocation handoff recovery soak part 2 (split from workspace-recovery-warm-handoff.test.ts)",
+      "measuredMs": 125000
     },
     {
       "path": "server/src/services/workspace-recovery-warm-handoff.test.ts",

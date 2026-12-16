@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { isRemoteWorkspaceRestoreDiskFull, RemoteWorkspaceOperationError } from "./remote-workspace-transport.js";
-import { retireFullReusableSandbox } from "./full-reusable-sandbox.js";
+import { retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 
 describe("restore disk-full refusal", () => {
   it.each(["helper", "upload", "extract"])("names a full sandbox disk at the %s stage", stage => {
@@ -29,5 +29,13 @@ describe("restore disk-full refusal", () => {
     const lease = { id: "lease", companyId: "company", leasePolicy: "reuse_by_environment", providerLeaseId: "sandbox",
       heartbeatRunId: "run", provider: "daytona", metadata: {} } as unknown as EnvironmentLease;
     await expect(retireFullReusableSandbox(db, lease, "run")).resolves.toBe(false);
+    await expect(retireLowSpaceReusableSandbox(db, lease, "run")).resolves.toBe(false);
+  });
+
+  it("skips proactive low-space retirement for ephemeral leases", async () => {
+    const db = { select: () => { throw new Error("should not query"); } } as unknown as Db;
+    const lease = { id: "lease", companyId: "company", leasePolicy: "ephemeral", providerLeaseId: "sandbox",
+      heartbeatRunId: "run", provider: "daytona", metadata: {} } as unknown as EnvironmentLease;
+    await expect(retireLowSpaceReusableSandbox(db, lease, "run")).resolves.toBe(false);
   });
 });

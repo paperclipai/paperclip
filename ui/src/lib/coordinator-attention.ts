@@ -159,7 +159,7 @@ export function coordinatorAssigneeNeedsEveryone(assignee: CoordinatorAssignee) 
 
 export function openingCoordinatorAssignee(kept: CoordinatorAssignee | null, everyone: boolean): CoordinatorAssignee {
   if (kept && (everyone || !coordinatorAssigneeNeedsEveryone(kept))) return kept;
-  return everyone ? "all" : "me";
+  return "me";
 }
 
 export type NeedsYouGroup = "type" | "none" | "task" | "agent" | "project";

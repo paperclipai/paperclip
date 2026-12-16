@@ -145,7 +145,7 @@ export async function mirrorSlackBoardComment(
       .onConflictDoNothing()
       .returning();
     if (!publication)
-      throw new Error("Slack Board publication identity already exists");
+      throw new Error("Slack User publication identity already exists");
     const files = await db
       .select({ id: issueAttachments.id, name: assets.originalFilename })
       .from(issueAttachments)

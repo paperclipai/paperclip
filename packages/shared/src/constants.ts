@@ -228,6 +228,8 @@ export const ISSUE_REVIEW_POLICIES = ["anyone", "not_creator", "human_only"] as 
 export type IssueReviewPolicy = (typeof ISSUE_REVIEW_POLICIES)[number];
 export const ISSUE_WORK_MODES = ["standard", "ask", "planning", "skill_test"] as const;
 export type IssueWorkMode = (typeof ISSUE_WORK_MODES)[number];
+export const ISSUE_SCOPES = ["board", "channel", "agent", "chat"] as const;
+export type IssueScope = (typeof ISSUE_SCOPES)[number];
 export const ISSUE_HARNESS_KINDS = ["skill_test"] as const;
 export type IssueHarnessKind = (typeof ISSUE_HARNESS_KINDS)[number];
 export const MAX_ISSUE_REQUEST_DEPTH = 1024;
@@ -420,6 +422,7 @@ export const RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND = "responsibility_status_u
  */
 export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
+export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
@@ -848,8 +851,12 @@ export type RoutineRunSource = (typeof ROUTINE_RUN_SOURCES)[number];
 // "import" marks agents parked by a company import (safety default) so the UI
 // can explain the pause and offer a scoped bulk-resume; "system" remains the
 // reason for platform-managed pauses (plugins, built-ins).
-export const PAUSE_REASONS = ["manual", "budget", "system", "company_archived", "import", "setup"] as const;
+export const PAUSE_REASONS = ["manual", "budget", "emergency_stop", "system", "company_archived", "import", "setup"] as const;
 export type PauseReason = (typeof PAUSE_REASONS)[number];
+
+export const AI_BILLING_POLICIES = ["allow_paid", "subscription_only"] as const;
+export type AiBillingPolicy = (typeof AI_BILLING_POLICIES)[number];
+export const AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE = "ai_billing_policy_subscription_only" as const;
 
 export const PROJECT_COLORS = [
   "#6366f1", // indigo
@@ -1053,11 +1060,30 @@ export type FinanceUnit = (typeof FINANCE_UNITS)[number];
 export const BUDGET_SCOPE_TYPES = ["company", "agent", "project"] as const;
 export type BudgetScopeType = (typeof BUDGET_SCOPE_TYPES)[number];
 
-export const BUDGET_METRICS = ["billed_cents"] as const;
+export const BUDGET_METRICS = ["billed_cents", "attempted_runs"] as const;
 export type BudgetMetric = (typeof BUDGET_METRICS)[number];
 
-export const BUDGET_WINDOW_KINDS = ["calendar_month_utc", "lifetime"] as const;
+export const BUDGET_WINDOW_KINDS = [
+  "calendar_month_utc",
+  "lifetime",
+  "rolling_24h",
+  "rolling_72h",
+  "rolling_7d",
+] as const;
 export type BudgetWindowKind = (typeof BUDGET_WINDOW_KINDS)[number];
+
+export const BUDGET_RUN_ATTEMPT_TRIGGERS = [
+  "manual",
+  "scheduled",
+  "delegated",
+  "webhook",
+  "retried",
+  "pre_lease_failed",
+] as const;
+export type BudgetRunAttemptTrigger = (typeof BUDGET_RUN_ATTEMPT_TRIGGERS)[number];
+
+export const BUDGET_RUN_ATTEMPT_OUTCOMES = ["admitted", "blocked", "pre_lease_failed"] as const;
+export type BudgetRunAttemptOutcome = (typeof BUDGET_RUN_ATTEMPT_OUTCOMES)[number];
 
 export const BUDGET_THRESHOLD_TYPES = ["soft", "hard"] as const;
 export type BudgetThresholdType = (typeof BUDGET_THRESHOLD_TYPES)[number];
@@ -1117,10 +1143,27 @@ export const RUN_LIVENESS_STATES = [
 ] as const;
 export type RunLivenessState = (typeof RUN_LIVENESS_STATES)[number];
 
+/**
+ * Startup steps of a run between its claim and its first agent turn, in the
+ * order they happen on every execution environment. A run moves only forward
+ * through this list within one execution attempt. The board shows the current
+ * step instead of a generic "Thinking" until the agent's turn starts.
+ */
+export const RUN_STARTUP_STAGES = [
+  "getting_ready",
+  "starting_environment",
+  "preparing_workspace",
+  "restoring_session",
+  "connecting_tools",
+  "starting_agent",
+] as const;
+export type RunStartupStage = (typeof RUN_STARTUP_STAGES)[number];
+
 export const LIVE_EVENT_TYPES = [
   "heartbeat.run.queued",
   "heartbeat.run.status",
   "heartbeat.run.progress",
+  "heartbeat.run.startup_stage",
   "heartbeat.run.event",
   "heartbeat.run.log",
   "heartbeat.run.activity",

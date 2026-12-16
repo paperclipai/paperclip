@@ -267,14 +267,12 @@ async function writeStable(path: string, content: string, mode: number): Promise
  * Prepare output custody for one OpenCode launch, or return null when no
  * configured secret needs it. `directory` must be fresh for this launch;
  * `binDirectory` is stable across launches and holds the executable wrapper.
- * `configDirectory` is OpenCode's global config directory: OpenCode waits for
- * a dependency install there before it loads any plugin, so it is marked as
- * already installed to keep that install off the first tool call.
+ * The launch records OpenCode's config dependency as installed before it
+ * starts OpenCode, so the plugin does not wait for an install.
  */
 export async function prepareOpenCodeOutputCustody(input: {
   directory: string;
   binDirectory: string;
-  configDirectory: string;
   environment: NodeJS.ProcessEnv;
   secrets: ReadonlyArray<{ name: string; value: string }>;
   platform?: NodeJS.Platform;
@@ -300,17 +298,11 @@ export async function prepareOpenCodeOutputCustody(input: {
   await Promise.all([
     mkdir(bin, { recursive: true, mode: 0o700 }),
     mkdir(input.directory, { recursive: true, mode: 0o700 }),
-    mkdir(join(input.configDirectory, "node_modules"), { recursive: true, mode: 0o700 }),
   ]);
   await Promise.all([
     writeStable(filter, OUTPUT_CUSTODY_AWK, 0o600),
     writeStable(shell, wrapperFor(filter), 0o700),
     writeFile(plugin, OUTPUT_CUSTODY_PLUGIN, { mode: 0o600 }),
-    writeFile(
-      join(input.configDirectory, "package-lock.json"),
-      `${JSON.stringify({ lockfileVersion: 3, packages: { "": { dependencies: { "@opencode-ai/plugin": "*" } } } })}\n`,
-      { mode: 0o600, flag: "wx" },
-    ).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; }),
   ]);
   return {
     config: { shell, plugin: [`file://${plugin}`] },

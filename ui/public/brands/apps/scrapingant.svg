@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#DC2626"/>
+  <circle cx="32" cy="21" r="6" fill="#FFFFFF"/>
+  <ellipse cx="32" cy="33" rx="7" ry="6.5" fill="#FFFFFF"/>
+  <ellipse cx="32" cy="45.5" rx="8.5" ry="7" fill="#FFFFFF"/>
+  <path d="M26 20L18 14M38 20L46 14M25 32L15 29M39 32L49 29M24 44L14 48M40 44L50 48" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round"/>
+</svg>

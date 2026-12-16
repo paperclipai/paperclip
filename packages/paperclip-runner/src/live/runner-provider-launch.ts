@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseNativeRuntimeContext, retargetNativeSystemInstructions } from "../contracts/runtime-context.js";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 import { codexExecutableReadOnlyRoots } from "../drivers/codex/codex-security-config.js";
 import { createIsolatedCodexAppServerArgs } from "../drivers/codex/codex-app-server-driver.js";
 import { validatePreparedLaunchWorkingDirectory } from "../drivers/codex/codex-boundaries.js";
@@ -224,7 +224,7 @@ export function preparedRunnerLaunchWorkingDirectory(
 /** Locations and provider settings resolved by the built-in execution environment. */
 export interface RunnerProviderLaunchEnvironment {
   options: Pick<CapabilityRunnerdCodexTransportOptions,
-    "acpxRuntimeDirectory" | "homeMode" | "environment" | "codexArgs" |
+    "acpxRuntimeDirectory" | "harnessStateDirectory" | "homeMode" | "environment" | "codexArgs" |
     "runnerFilesystemRoot" | "disableCodexProjectInstructions" | "externallySandboxed">;
   root: string;
   cwd: string;
@@ -308,6 +308,9 @@ export function createRunnerProviderLaunch(
               runtimeDirectory:
                 input.options.acpxRuntimeDirectory ??
                 resolve(input.root, "acpx"),
+              ...(input.options.harnessStateDirectory === undefined
+                ? {}
+                : { harnessStateDirectory: input.options.harnessStateDirectory }),
               normalizedSessionId: identity.normalizedSessionId,
               runId: identity.runId,
               cwd: input.cwd,
@@ -398,15 +401,11 @@ export function createRunnerProviderLaunch(
                             ...trustedRuntimeReadOnlyRoots(
                               input.options.environment,
                             ),
-                            ...(runtimeContext
-                              ? [
-                                  resolve(codexHome, "skills"),
-                                  runtimeContext.instructions.bundle.rootPath,
-                                  ...runtimeContext.skills.map(
-                                    (skill) => skill.bundle.rootPath,
-                                  ),
-                                ]
-                              : []),
+                            ...codexRuntimeContextReadOnlyRoots(
+                              codexHome,
+                              runtimeContext,
+                              input.options.runnerFilesystemRoot,
+                            ),
                           ],
                         }),
                   cwd: input.cwd,
@@ -460,6 +459,35 @@ export function resolveRunnerdAcpxPermissionMode(
   configured: CapabilityRunnerdCodexTransportOptions["acpxPermissionMode"],
 ): NonNullable<CapabilityRunnerdCodexTransportOptions["acpxPermissionMode"]> {
   return configured ?? "approve-all";
+}
+
+export function codexRuntimeContextReadOnlyRoots(
+  codexHome: string,
+  runtimeContext: NativeRuntimeContextSnapshot | null,
+  runnerFilesystemRoot?: string,
+): string[] {
+  if (!runtimeContext) return [];
+  const sessionSkillsRoot = runnerFilesystemRoot
+    ? resolve(runnerFilesystemRoot, "context", "skills")
+    : null;
+  const sessionSkillsPrefix = sessionSkillsRoot ? `${sessionSkillsRoot}${sep}` : null;
+  const roots = new Set<string>([
+    resolve(codexHome, "skills"),
+    runtimeContext.instructions.bundle.rootPath,
+  ]);
+  for (const skill of runtimeContext.skills) {
+    const skillRoot = resolve(skill.bundle.rootPath);
+    if (
+      sessionSkillsRoot &&
+      sessionSkillsPrefix &&
+      (skillRoot === sessionSkillsRoot || skillRoot.startsWith(sessionSkillsPrefix))
+    ) {
+      roots.add(sessionSkillsRoot);
+    } else {
+      roots.add(skill.bundle.rootPath);
+    }
+  }
+  return [...roots];
 }
 
 export function trustedRuntimeReadOnlyRoots(

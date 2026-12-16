@@ -36,7 +36,8 @@ import type {
   PluginExecutionWorkspaceMetadata,
 } from "@paperclipai/plugin-sdk";
 import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RunStartupStage } from "@paperclipai/shared";
+import { reportPluginStartupStage } from "./run-startup-stage.js";
 import { companyService } from "./companies.js";
 import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
@@ -1811,6 +1812,17 @@ export function buildHostServices(
       },
     },
 
+    environmentTasks: {
+      async reportStartupStage(params) {
+        // Display only: the tracker accepts it during this plugin's own task operation.
+        const stage = (params as { stage?: unknown } | undefined)?.stage;
+        const taskId = (params as { taskId?: unknown } | undefined)?.taskId;
+        if (typeof taskId !== "string" || !taskId || typeof stage !== "string"
+          || !(RUN_STARTUP_STAGES as readonly string[]).includes(stage)) return;
+        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage);
+      },
+    },
+
     activity: {
       async log(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2790,7 +2802,7 @@ export function buildHostServices(
         // paired user is an active human member at apply time and never trusts
         // the plugin-supplied identity — matching the createComment bar.
         if (!params.actorUserId) {
-          throw new Error("actorUserId is required to respond to an interaction on behalf of a board user");
+          throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
 
@@ -2958,7 +2970,7 @@ export function buildHostServices(
         // decision routes are board-only). Re-verify active membership at apply
         // time; never trust the plugin-supplied identity.
         if (!params.actorUserId) {
-          throw new Error("actorUserId is required to decide an approval on behalf of a board user");
+          throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
 

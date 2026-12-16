@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, connectionGrants, createDb, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { agentProviderLimitCooldown, planNativeStartupRetry } from "./native-startup-retry.js";
@@ -116,5 +116,83 @@ describe("native provider limit cooldown", () => {
     const cooldown = await agentProviderLimitCooldown(db, { companyId, agentId, credential: HOST, now });
     expect(cooldown).toMatchObject({ resetReported: true });
     expect(cooldown!.resetAt.getTime()).toBe(now.getTime() + DAY_MS);
+  });
+
+  it("clears prior quota-exhaustion cooldown on a grant after paid credits are enabled", async () => {
+    const now = new Date();
+    const failedAt = new Date(now.getTime() - 60_000);
+    const resetAt = new Date(now.getTime() + 4 * HOUR_MS);
+    const agentId = randomUUID();
+    const appId = randomUUID();
+    const connectionId = randomUUID();
+    const grantId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: `agent-${agentId.slice(0, 6)}`, role: "engineer" });
+    await db.insert(toolApplications).values({ id: appId, companyId, applicationKey: `app-${appId}`, name: "Google Antigravity", type: "mcp_http" });
+    await db.insert(toolConnections).values({
+      id: connectionId,
+      companyId,
+      applicationId: appId,
+      name: "Google Antigravity",
+      uid: `ai-${connectionId}`,
+      connectionPurpose: "ai",
+      transport: "runtime_auth",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      config: { ai: { provider: "google", method: "subscription", usePaidCredits: false } },
+    });
+    await db.insert(connectionGrants).values({
+      id: grantId,
+      companyId,
+      connectionId,
+      kind: "user",
+      subjectUserId: "user-1",
+      status: "active",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      startedAt: failedAt,
+      finishedAt: failedAt,
+      contextSnapshot: { aiConnection: { connectionId, grantId, provider: "google", method: "subscription" } },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "antigravity",
+          phase: "turn",
+          category: "quota_exhausted",
+          message: "Google Antigravity reached its quota limit.",
+          retryAt: resetAt.toISOString(),
+          retryability: "requires_action",
+        },
+      },
+    });
+    const credential = { kind: "grants" as const, grantIds: [grantId] };
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential, now })).toMatchObject({
+      category: "quota_exhausted",
+      grantId,
+    });
+    await db.update(toolConnections).set({
+      config: {
+        ai: { provider: "google", method: "subscription", usePaidCredits: true },
+        aiPaidCreditsEnabledAt: now.toISOString(),
+      },
+    }).where(eq(toolConnections.id, connectionId));
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential, now })).toBeNull();
+    await db.update(toolConnections).set({
+      config: {
+        ai: { provider: "google", method: "subscription", usePaidCredits: false },
+        aiPaidCreditsEnabledAt: now.toISOString(),
+      },
+    }).where(eq(toolConnections.id, connectionId));
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, credential, now })).toMatchObject({
+      category: "quota_exhausted",
+      grantId,
+    });
   });
 });

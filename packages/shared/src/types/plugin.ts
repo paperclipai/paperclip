@@ -197,6 +197,8 @@ export interface PluginEnvironmentDriverDeclaration {
   requiresAgent?: boolean;
   /** Provides Runner execution, resource preparation, and PRP connections via environmentTask. */
   supportsTasks?: boolean;
+  defaultMaxConcurrentRuns?: number;
+  supportedAdapters?: string[];
   freshWorkspaceVersion?: 1;
   creationOperationVersion?: 1;
   /** Codex task retention and authorized run attachment, version 1. */
@@ -266,6 +268,8 @@ export interface PluginEnvironmentDriverDeclaration {
    * never starts a login.
    */
   supportsLoginPty?: boolean;
+  /** Browser login can acquire a dedicated environment lease before any agent exists. */
+  supportsAgentlessLogin?: boolean;
   /**
    * Deprecated alias for `supportsLoginPty`. It exists only so an external
    * plugin manifest that declares the old name still loads. The manifest
@@ -483,6 +487,15 @@ export interface PluginManagedSkillResolution {
   } | null;
 }
 
+export interface IssuePluginChatEmbed {
+  runId: string;
+  agentId: string;
+  pluginKey: string;
+  slotId: string;
+  lastSeq: number;
+  recordedAt: string;
+}
+
 /**
  * Declares a UI extension slot the plugin fills with a React component.
  *
@@ -513,8 +526,23 @@ export interface PluginUiSlotDeclaration {
    */
   taskSidePanel?: {
     availabilityPath: string;
+    closePath?: string;
     /** Runtime activity that requests automatic opening; manual selection needs no mapping. */
     activation?: { namespace: string; activityKey: string };
+  };
+  /**
+   * Also render this agent detail tab inline below the agent's reply in task
+   * and agent chat threads whenever a run records the declared runtime activity.
+   * GET `availabilityPath` with `:entityId` replaced by the run's agent ID
+   * (plus `runId` and `issueId` query parameters) returns `{ available: boolean }`.
+   */
+  chatEmbed?: {
+    availabilityPath: string;
+    closePath?: string;
+    /** Runtime activity that attaches this embed to a turn in chat. */
+    activation: { namespace: string; activityKey: string };
+    /** When true, prefer inline chat embedding over auto-opening TaskSidePanel. */
+    preferInline?: boolean;
   };
 
   /**
@@ -769,6 +797,8 @@ export interface PaperclipPluginManifestV1 {
   apiRoutes?: PluginApiRouteDeclaration[];
   /** Environment drivers this plugin contributes. Requires `environment.drivers.register` capability. */
   environmentDrivers?: PluginEnvironmentDriverDeclaration[];
+  /** Ordered environment drivers for new harness logins started on this plugin. */
+  loginDriverPreference?: string[];
   /** Suggested company-scoped agents this plugin can provision and resolve by stable key. */
   agents?: PluginManagedAgentDeclaration[];
   /** Suggested company-scoped projects this plugin can provision and resolve by stable key. */

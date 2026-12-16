@@ -231,10 +231,10 @@
     {
       "id": "mcp:paperclipCreateApproval",
       "name": "paperclipCreateApproval",
-      "description": "Create a board approval request, optionally linked to one or more issues",
+      "description": "Request approval, optionally linked to one or more issues",
       "sourceKind": "legacy_mcp_alias",
       "sourceAnchor": "packages/mcp-server/src/tools.ts:487",
-      "expectedSemantics": "Create a board approval request, optionally linked to one or more issues",
+      "expectedSemantics": "Request approval, optionally linked to one or more issues",
       "foldedInto": "eval:ap-board-approval-01",
       "evidenceId": "mcp:paperclipCreateApproval"
     },

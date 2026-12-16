@@ -79,14 +79,14 @@ describe("describeInteractionAudience", () => {
     expect(audience.narrowedBy).toBeNull();
     expect(audience.narrowedNote).toBeNull();
     expect(audience.summary).toBe(
-      "Anyone in the organization can respond — the board or any agent, including the one that asked.",
+      "Any user or agent in the organization can respond, including the agent that asked.",
     );
   });
 
   it("does not present an open card as board-required", () => {
     const audience = describeInteractionAudience({ interaction: confirmation() });
     expect(audience.summary).not.toMatch(/only .*board/i);
-    expect(audience.summary).toMatch(/anyone in the organization/i);
+    expect(audience.summary).toMatch(/any user or agent in the organization/i);
   });
 
   it("names the excluded creator for an explicit not_creator restriction", () => {
@@ -156,7 +156,7 @@ describe("describeInteractionAudience", () => {
     expect(audience.label).toBe("Human only");
     expect(audience.isOpen).toBe(false);
     expect(audience.summary).toBe(
-      "Only a person on the board can respond — agents cannot resolve this card.",
+      "Only users in the organization can respond.",
     );
   });
 
@@ -167,7 +167,7 @@ describe("describeInteractionAudience", () => {
     });
     expect(audience.isOpen).toBe(false);
     expect(audience.narrowedBy).toBe("addressee");
-    expect(audience.summary).toBe("Only ReleaseBot or a person on the board can respond.");
+    expect(audience.summary).toBe("Only ReleaseBot or a user in the organization can respond.");
     // The label must not claim "Anyone" next to a sentence naming one agent.
     expect(audience.label).toBe("Addressed");
   });
@@ -182,9 +182,9 @@ describe("describeInteractionAudience", () => {
       addresseeLabel: "ReleaseBot",
     });
     expect(audience.summary).toBe(
-      "Assigned to ReleaseBot. Only a person on the board can respond — agents cannot resolve this card.",
+      "Assigned to ReleaseBot. Only users in the organization can respond.",
     );
-    expect(audience.shortSummary).toBe("Assigned to ReleaseBot · board only");
+    expect(audience.shortSummary).toBe("Assigned to ReleaseBot · users only");
     expect(audience.label).toBe("Human only");
   });
 
@@ -290,13 +290,13 @@ describe("glanceable audience copy", () => {
     expect(describeInteractionAudience({
       interaction: confirmation({ addresseeAgentId: "agent-codex" }),
       addresseeLabel: "CodexCoder",
-    }).shortSummary).toBe("Only CodexCoder or the board can respond");
+    }).shortSummary).toBe("Only CodexCoder or a user can respond");
   });
 
   it("keeps human-only ownership with the board", () => {
     expect(describeInteractionAudience({
       interaction: confirmation({ requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only" }),
-    }).shortSummary).toBe("Only the board can respond");
+    }).shortSummary).toBe("Only users can respond");
   });
 });
 
@@ -315,7 +315,7 @@ describe("describeAttentionResolverAudience", () => {
       addresseeName: "CodexCoder",
     })));
     expect(audience?.label).toBe("Addressed");
-    expect(audience?.shortSummary).toBe("Only CodexCoder or the board can respond");
+    expect(audience?.shortSummary).toBe("Only CodexCoder or a user can respond");
   });
 
   it("names the excluded creator the server recorded", () => {

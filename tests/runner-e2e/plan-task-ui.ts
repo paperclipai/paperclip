@@ -1,4 +1,5 @@
 import { expect, type Page } from "@playwright/test";
+import { fillTaskPrompt } from "./user-actions.js";
 
 /** The current composer creates a task from its description and assigns its
  * title later. Capture the actual public create response; never guess its ID
@@ -10,7 +11,7 @@ export async function createTaskFromPromptThroughUi(input: {
   await page.goto(`/${encodeURIComponent(input.issuePrefix)}/issues`, { waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: "New Task", exact: true }).first().click();
   const dialog = page.getByRole("dialog").filter({ has: page.getByRole("heading", { name: "New task", exact: true }) });
-  await dialog.getByRole("textbox", { name: "editable markdown", exact: true }).fill(input.prompt);
+  await fillTaskPrompt(dialog.getByRole("textbox", { name: "editable markdown", exact: true }), input.prompt);
   const assignee = dialog.getByRole("button", { name: "Select assignee", exact: true });
   await assignee.click();
   const assigneeSearch = page.getByRole("searchbox", { name: "Search assignees", exact: true });
