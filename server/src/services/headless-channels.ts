@@ -8,6 +8,7 @@ import {
   inArray,
   isNull,
   or,
+  sql,
   type SQL,
 } from "drizzle-orm";
 import { z } from "zod";
@@ -88,6 +89,14 @@ export {
   validateWritableKvLabelsOrThrow,
   type EnsureChannelInput,
 };
+
+function sqlPositiveLimitLiteral(value: number, max: number): number {
+  const bounded = Math.min(Math.max(Math.trunc(value), 1), max);
+  if (!Number.isSafeInteger(bounded) || bounded < 1 || bounded > max) {
+    throw badRequest("Invalid channel query limit");
+  }
+  return sql.raw(String(bounded)) as unknown as number;
+}
 
 function isChannelAllowedByScopes(
   actor: Pick<HeadlessActorContext, "scopes">,
@@ -506,7 +515,7 @@ export async function listChannelThreads(
     .from(issues)
     .where(and(...issueConditions))
     .orderBy(desc(issues.createdAt), desc(issues.issueNumber), desc(issues.id))
-    .limit(limit);
+    .limit(sqlPositiveLimitLiteral(limit, 200));
 
   const pageViews = await loadHeadlessIssueViews(db, candidateRows);
   const pageIssueIds = pageViews.map((v) => v.id);
@@ -515,35 +524,61 @@ export async function listChannelThreads(
   const latestReplies = new Map<string, CommentView>();
 
   if (pageIssueIds.length > 0) {
-    const commentRows = await db
-      .select()
-      .from(issueComments)
-      .where(
-        and(
-          eq(issueComments.companyId, companyId),
-          inArray(issueComments.issueId, pageIssueIds),
-          isNull(issueComments.deletedAt),
+    const commentScope = and(
+      eq(issueComments.companyId, companyId),
+      inArray(issueComments.issueId, pageIssueIds),
+      isNull(issueComments.deletedAt),
+    );
+    const [countRows, latestCommentRows] = await Promise.all([
+      db
+        .select({
+          issueId: issueComments.issueId,
+          replyCount: sql<number>`count(*)::int`,
+        })
+        .from(issueComments)
+        .where(commentScope)
+        .groupBy(issueComments.issueId),
+      db
+        .selectDistinctOn([issueComments.issueId], {
+          id: issueComments.id,
+          issueId: issueComments.issueId,
+          body: issueComments.body,
+          authorType: issueComments.authorType,
+          authorUserId: issueComments.authorUserId,
+          authorAgentId: issueComments.authorAgentId,
+          actorProfile: issueComments.actorProfile,
+          kvLabels: issueComments.kvLabels,
+          schemaBlocks: issueComments.schemaBlocks,
+          noSync: issueComments.noSync,
+          createdAt: issueComments.createdAt,
+        })
+        .from(issueComments)
+        .where(commentScope)
+        .orderBy(
+          issueComments.issueId,
+          desc(issueComments.createdAt),
+          desc(issueComments.id),
         ),
-      )
-      .orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+    ]);
+
+    for (const row of countRows) {
+      replyCounts.set(row.issueId, Number(row.replyCount ?? 0));
+    }
 
     const identifierByIssueId = new Map(
       pageViews.map((v) => [v.id, v.identifier]),
     );
     const cursorByIssueId = new Map(pageViews.map((v) => [v.id, v.cursor]));
 
-    for (const c of commentRows) {
-      replyCounts.set(c.issueId, (replyCounts.get(c.issueId) ?? 0) + 1);
-      if (!latestReplies.has(c.issueId)) {
-        latestReplies.set(
-          c.issueId,
-          serializeCommentView(
-            c,
-            identifierByIssueId.get(c.issueId) ?? c.issueId,
-            cursorByIssueId.get(c.issueId) ?? "evt_0",
-          ),
-        );
-      }
+    for (const c of latestCommentRows) {
+      latestReplies.set(
+        c.issueId,
+        serializeCommentView(
+          c,
+          identifierByIssueId.get(c.issueId) ?? c.issueId,
+          cursorByIssueId.get(c.issueId) ?? "evt_0",
+        ),
+      );
     }
   }
 

@@ -545,6 +545,14 @@ function simpleTextCondition(fields: SQL[], containsPattern: string, tokenPatter
   return sql<boolean>`(${sql.join([...phraseConditions, ...tokenConditions], sql` OR `)})`;
 }
 
+function sqlBoundedPositiveInt(value: number, max: number): SQL {
+  const bounded = Math.min(Math.max(Math.trunc(value), 1), max);
+  if (!Number.isSafeInteger(bounded) || bounded < 1 || bounded > max) {
+    throw new RangeError(`Invalid SQL limit: ${String(value)}`);
+  }
+  return sql.raw(String(bounded));
+}
+
 export function companySearchBranchFetchLimit(limit: number, offset = 0) {
   const normalizedLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : COMPANY_SEARCH_MAX_LIMIT;
   const normalizedOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
@@ -588,6 +596,8 @@ export function companySearchService(db: Db) {
       }
 
       const fetchLimit = companySearchBranchFetchLimit(limit, offset);
+      const fetchLimitSql = sqlBoundedPositiveInt(fetchLimit, COMPANY_SEARCH_BRANCH_FETCH_LIMIT);
+      const fetchLimitLiteral = fetchLimitSql as unknown as number;
       const tokenPatternArray = sqlTextArray(taskSearch.patterns);
       const containsPattern = hasSearchText && tokens.length > 0 ? taskSearch.containsPattern : "__paperclip_no_match__";
       const tokenCount = tokens.length;
@@ -680,7 +690,7 @@ export function companySearchService(db: Db) {
             FROM matched m
             ${branchWhere([...facetsAll, scopeCond])}
             ORDER BY ${orderBySql}
-            LIMIT ${fetchLimit}
+            LIMIT ${fetchLimitSql}
           )`);
         }
 
@@ -911,9 +921,11 @@ export function companySearchService(db: Db) {
       ], containsPattern, tokenPatternArray);
       const projectReadCondition = options?.projectReadCondition ?? sql<boolean>`true`;
 
-      async function fetchAgentRows() {
-        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesAgents(scope) || hasIssueOnlyFilters) return [];
-        return db
+      async function fetchAgentsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesAgents(scope) || hasIssueOnlyFilters) {
+          return { rows: [] as SimpleSearchRow[], count: 0 };
+        }
+        const rows = await db
           .select({
             id: agents.id,
             title: agents.name,
@@ -925,12 +937,16 @@ export function companySearchService(db: Db) {
           .from(agents)
           .where(and(eq(agents.companyId, companyId), simpleCondition))
           .orderBy(desc(agents.updatedAt), desc(agents.id))
-          .limit(fetchLimit);
+          .limit(fetchLimitLiteral);
+        const count = rows.length < fetchLimit ? rows.length : await countAgents(query);
+        return { rows, count };
       }
 
-      async function fetchProjectRows() {
-        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesProjects(scope) || hasIssueOnlyFilters) return [];
-        return db
+      async function fetchProjectsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesProjects(scope) || hasIssueOnlyFilters) {
+          return { rows: [] as SimpleSearchRow[], count: 0 };
+        }
+        const rows = await db
           .select({
             id: projects.id,
             title: projects.name,
@@ -941,7 +957,9 @@ export function companySearchService(db: Db) {
           .from(projects)
           .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), projectCondition, projectReadCondition))
           .orderBy(desc(projects.updatedAt), desc(projects.id))
-          .limit(fetchLimit);
+          .limit(fetchLimitLiteral);
+        const count = rows.length < fetchLimit ? rows.length : await countProjects(query);
+        return { rows, count };
       }
 
       async function countArtifacts(filters: CompanySearchQuery = query) {
@@ -1031,29 +1049,36 @@ export function companySearchService(db: Db) {
         return Number(rows[0]?.count ?? 0);
       }
 
-      async function fetchArtifactRows() {
-        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesArtifacts(scope)) return [];
+      async function fetchArtifactsWithCount() {
+        if (options?.issueResultsOnly || !hasSearchText || !scopeIncludesArtifacts(scope)) {
+          return { rows: [] as CompanyArtifact[], count: 0 };
+        }
+        const artifactFetchLimit = Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT);
         const result = await companyArtifactsService(db).list(companyId, {
           q: normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH),
-          limit: Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT),
+          limit: artifactFetchLimit,
         }, { issueConditions: issueFilters, readCondition: options?.issueReadCondition });
-        return result.artifacts;
+        const exactFromRows =
+          result.nextCursor === null &&
+          normalizedQuery.length <= COMPANY_ARTIFACTS_MAX_QUERY_LENGTH;
+        const count = exactFromRows ? result.artifacts.length : await countArtifacts(query);
+        return { rows: result.artifacts, count };
       }
 
-      const [company, issueSearchData, artifactRows, agentRows, projectRows, artifactCount, agentCount, projectCount] = await Promise.all([
+      const [company, issueSearchData, artifactData, agentData, projectData] = await Promise.all([
         db
           .select({ issuePrefix: companies.issuePrefix })
           .from(companies)
           .where(eq(companies.id, companyId))
           .then((rows) => rows[0] ?? null),
         fetchIssueSearchData(),
-        fetchArtifactRows(),
-        fetchAgentRows(),
-        fetchProjectRows(),
-        scopeIncludesArtifacts(scope) ? countArtifacts(query) : Promise.resolve(0),
-        scopeIncludesAgents(scope) ? countAgents(query) : Promise.resolve(0),
-        scopeIncludesProjects(scope) ? countProjects(query) : Promise.resolve(0),
+        fetchArtifactsWithCount(),
+        fetchAgentsWithCount(),
+        fetchProjectsWithCount(),
       ]);
+      const { rows: artifactRows, count: artifactCount } = artifactData;
+      const { rows: agentRows, count: agentCount } = agentData;
+      const { rows: projectRows, count: projectCount } = projectData;
       const prefix = routePrefix(company?.issuePrefix);
       const { rows: issueRows, aggregates } = issueSearchData;
 

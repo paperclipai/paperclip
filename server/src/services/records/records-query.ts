@@ -721,6 +721,16 @@ function decodePaginationCursor(cursor: string, expectedFingerprint: string): nu
   return parsed.o;
 }
 
+const MAX_QUERY_LIMIT = 200;
+
+function sqlPositiveLimitLiteral(value: number, max: number): number {
+  const bounded = Math.min(Math.max(Math.trunc(value), 1), max);
+  if (!Number.isSafeInteger(bounded) || bounded < 1 || bounded > max) {
+    throw badRequest("Invalid query limit");
+  }
+  return sql.raw(String(bounded)) as unknown as number;
+}
+
 async function executeQueryForDatabase(
   db: Db,
   companyId: string,
@@ -729,7 +739,7 @@ async function executeQueryForDatabase(
   actor?: RecordServiceActor,
 ): Promise<QueryCompanyRecordsResponse> {
   const activeColumns = await loadActiveColumnsForDatabase(db, companyId, database.id);
-  const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), MAX_QUERY_LIMIT);
   const fingerprint = computeQueryCursorFingerprint(database.id, input);
   const offset = input.cursor ? decodePaginationCursor(input.cursor, fingerprint) : 0;
 
@@ -740,7 +750,8 @@ async function executeQueryForDatabase(
   ];
 
   const trimmedSearch = input.search?.trim() ?? "";
-  if (trimmedSearch.length > 0) {
+  const needsDocumentsJoin = trimmedSearch.length > 0;
+  if (needsDocumentsJoin) {
     const pattern = `%${escapeLikePattern(trimmedSearch)}%`;
     whereClauses.push(
       sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`,
@@ -755,22 +766,27 @@ async function executeQueryForDatabase(
 
   const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
   const combinedWhere = and(...whereClauses);
+  const boundedLimitPlusOne = sqlPositiveLimitLiteral(limit + 1, MAX_QUERY_LIMIT + 1);
 
-  const [fetchedRows, countRows] = await Promise.all([
-    db
-      .select({ record: records })
-      .from(records)
-      .leftJoin(documents, eq(documents.id, records.documentId))
-      .where(combinedWhere)
-      .orderBy(...orderExprs)
-      .limit(limit + 1)
-      .offset(offset),
-    db
-      .select({ cnt: sql<number>`count(*)::int` })
-      .from(records)
-      .leftJoin(documents, eq(documents.id, records.documentId))
-      .where(combinedWhere),
-  ]);
+  const rowsQueryBase = db.select({ record: records }).from(records);
+  const rowsQueryOrdered = (
+    needsDocumentsJoin
+      ? rowsQueryBase.leftJoin(documents, eq(documents.id, records.documentId))
+      : rowsQueryBase
+  )
+    .where(combinedWhere)
+    .orderBy(...orderExprs)
+    .limit(boundedLimitPlusOne);
+  const rowsQuery = offset > 0 ? rowsQueryOrdered.offset(offset) : rowsQueryOrdered;
+
+  const countQueryBase = db.select({ cnt: sql<number>`count(*)::int` }).from(records);
+  const countQuery = (
+    needsDocumentsJoin
+      ? countQueryBase.leftJoin(documents, eq(documents.id, records.documentId))
+      : countQueryBase
+  ).where(combinedWhere);
+
+  const [fetchedRows, countRows] = await Promise.all([rowsQuery, countQuery]);
 
   const hasMore = fetchedRows.length > limit;
   const pageRecordRows = fetchedRows.slice(0, limit).map((r) => r.record);
