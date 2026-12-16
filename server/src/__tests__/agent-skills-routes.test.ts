@@ -1569,6 +1569,71 @@ describe("agent skill routes", () => {
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockAgentInstructionsService.materializeManagedBundle).not.toHaveBeenCalled();
   });
+
+  it("returns 422 agent_skill_limit_exceeded when aws_agentcore exceeds 49 skills without saving", async () => {
+    const keys50 = Array.from({ length: 50 }, (_, index) => `company-1/skill-${index + 1}`);
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent("paperclip_runner"),
+      adapterConfig: { provider: "aws_agentcore" },
+    });
+    mockCompanySkillService.resolveRequestedSkillEntries.mockImplementation(
+      async (_companyId: string, requested: Array<{ key: string; versionId: string | null }>) => ({
+        resolved: requested,
+        unresolved: [],
+      }),
+    );
+    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
+
+    const res = await requestApp(await createApp(), (baseUrl) =>
+      request(baseUrl)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+        .send({ desiredSkills: keys50, mode: "replace" }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body).toMatchObject({
+      code: "agent_skill_limit_exceeded",
+      provider: "aws_agentcore",
+      limit: 49,
+      current: 50,
+    });
+    expect(typeof res.body.error).toBe("string");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it("allows aws_agentcore skill sync at the 49-skill cap", async () => {
+    const keys49 = Array.from({ length: 49 }, (_, index) => `company-1/skill-${index + 1}`);
+    const agent = {
+      ...makeAgent("paperclip_runner"),
+      adapterConfig: { provider: "aws_agentcore" },
+    };
+    mockAgentService.getById.mockResolvedValue(agent);
+    mockAgentService.update.mockImplementation(async (_id: string, patch: { adapterConfig: Record<string, unknown> }) => ({
+      ...agent,
+      adapterConfig: patch.adapterConfig,
+    }));
+    mockCompanySkillService.resolveRequestedSkillEntries.mockImplementation(
+      async (_companyId: string, requested: Array<{ key: string; versionId: string | null }>) => ({
+        resolved: requested,
+        unresolved: [],
+      }),
+    );
+    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
+    mockAdapter.syncSkills.mockResolvedValue({
+      ...skillSnapshot(),
+      desiredSkills: keys49,
+      desiredSkillEntries: keys49.map((key) => ({ key, versionId: null })),
+    });
+
+    const res = await requestApp(await createApp(), (baseUrl) =>
+      request(baseUrl)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+        .send({ desiredSkills: keys49, mode: "replace" }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalledTimes(1);
+  });
 });
 
 vi.mock("../services/agent-lifecycle.js", async (importOriginal) => {
