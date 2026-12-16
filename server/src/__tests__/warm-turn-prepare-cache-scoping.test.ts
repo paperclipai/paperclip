@@ -147,6 +147,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       },
       config: {
         sourceWorkspaceConfig: agent!.adapterConfig as Record<string, unknown>,
+        aiBinding: undefined,
       },
       policy: {
         trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
