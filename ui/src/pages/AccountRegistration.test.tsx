@@ -97,6 +97,19 @@ describe("Account registration", () => {
     for (const label of ["Open", "Invite only", "Disabled"]) expect(buttons.get(label)?.disabled).toBe(true);
   });
 
+  it("lets an instance admin switch from Disabled to Invite only when unlocked", async () => {
+    client.setQueryData(queryKeys.instance.generalSettings, { registration: { mode: "disabled", locked: false } });
+    renderSettings();
+    expect(buttons.get("Disabled")?.["aria-pressed"]).toBe(true);
+    for (const label of ["Open", "Invite only", "Disabled"]) expect(buttons.get(label)?.disabled).toBe(false);
+
+    choose("Invite only");
+    await vi.waitFor(() => expect(client.getQueryState(queryKeys.health)?.isInvalidated).toBe(true));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(updateGeneral).toHaveBeenCalledOnce();
+    expect(updateGeneral.mock.calls[0][0]).toEqual({ registrationMode: "invite" });
+  });
+
   it("requires confirmation before opening registration and refreshes both queries", async () => {
     renderSettings();
     expect(buttons.get("Invite only")?.["aria-pressed"]).toBe(true);
