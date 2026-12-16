@@ -183,6 +183,32 @@ describe.skipIf(!support.supported)("project skill files", () => {
     }
   });
 
+  it.each([
+    ["the skill folder", () => replace(skillDir, outside)],
+    ["a folder above the skill", async () => {
+      await fs.mkdir(path.join(outside, "skills/example/references"), { recursive: true });
+      for (const name of ["SKILL.md", "references/note.md"]) await fs.writeFile(path.join(outside, "skills/example", name), `${OUTSIDE}\n`);
+      await replace(path.join(workspace, "skills"), path.join(outside, "skills"));
+    }],
+  ] as const)("uses the saved SKILL.md and reports the skipped folder when %s is a link and no version is saved", async (_place, link) => {
+    await link();
+    left = [];
+    const entries = await companySkillService(db).listRuntimeSkillEntries(companyId, {
+      onFilesLeftOut: async (message: string) => { left.push(message); },
+    } as Parameters<ReturnType<typeof companySkillService>["listRuntimeSkillEntries"]>[1]);
+    const entry = entries.find(({ key }) => key.includes("example"))!;
+    expect(entry.sourceStatus).toBe("available");
+    const read: Record<string, string> = {};
+    for (const name of (await fs.readdir(entry.source, { recursive: true })) as string[]) {
+      const target = path.join(entry.source, name);
+      if ((await fs.stat(target)).isFile()) read[name] = await fs.readFile(target, "utf8");
+    }
+    expect(Object.keys(read)).toEqual(["SKILL.md"]);
+    expect(read["SKILL.md"]).toContain("inside");
+    expect(JSON.stringify(read)).not.toContain(OUTSIDE);
+    expect(left.join()).toContain("points outside the project");
+  });
+
   it.each(LINKS)("changes nothing outside when %s leads outside", async (place, file, link) => {
     await link();
     const before = await fs.stat(path.join(outside, file === "SKILL.md" ? file : "references/note.md"), { bigint: true });

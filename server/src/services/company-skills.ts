@@ -6974,6 +6974,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
     }
 
+    if (folder?.project && skill.markdown && options.materializeMissing !== false) {
+      const leftOut: LeftOutSkillFile[] = [];
+      const files = await readSkillInventory(folder, [{ path: "SKILL.md", kind: "skill" }], skill.markdown, leftOut);
+      if (files.length > 0) {
+        await options.onFilesLeftOut?.(describeLeftOutSkillFolder(skill.name));
+        try {
+          return { status: "available", source: await cacheProjectSkillFiles(companyId, skill, files) };
+        } catch (error) {
+          return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
+            detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}` };
+        }
+      }
+    }
+
     try {
       const cache = runtimeSkillCacheSpec(resolveManagedSkillsRoot(companyId), skill);
       if (cache) {
