@@ -1021,8 +1021,6 @@ export async function prepareNativeWorkspaceSync(input: {
       },
     };
   } else {
-    // Results return to this folder later, so it is checked before it is recorded.
-    // Controller-only runs use private storage that the server chose for them.
     if (await permittedHostFolder(path.resolve(input.workspaceLocalDir), { companyId: input.companyId, agentId: run.agentId }) === null
       && !await canonicalRelativeWithin(input.workspaceLocalDir, path.join(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner")))
       throw new Error("native_workspace_sync_folder_not_permitted");

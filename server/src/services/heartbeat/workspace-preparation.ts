@@ -49,8 +49,8 @@ import {
 } from "./workspaces.js";
 import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import { permittedHostFolder } from "../managed-sandbox-host-floor.js";
-import { ensureTaskFolderRepository } from "../managed-repository-checkout.js";
+import { isHostedTaskFolder, permittedHostFolder } from "../managed-sandbox-host-floor.js";
+import { addRepositoryWhenFolderHasNone } from "../managed-repository-checkout.js";
 import { unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -497,10 +497,6 @@ async function prepareHeartbeatWorkspaceLocked(
     reusableExistingExecutionWorkspace = null;
     requestedShouldReuseExisting = false;
   }
-  // A task prepared before this instance used only managed folders can still be
-  // bound to another one. It continues in a managed folder; the old one stays.
-  // A recovery stays bound to the workspace it was admitted with: it finishes
-  // there when its sandbox already has the files, or a new run continues it.
   let unusedTaskFolder: string | null = null;
   const boundHostWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
   if (boundHostWorkspace?.cwd && !controllerOnly && !pluginTaskWorkspace && !remoteAuthority
@@ -738,17 +734,16 @@ async function prepareHeartbeatWorkspaceLocked(
   if (unusedTaskFolder) {
     resolvedWorkspace.unusedSavedFolder = { savedOn: "task", folder: unusedTaskFolder, ...resolvedWorkspace.unusedSavedFolder, taskFolder: unusedTaskFolder };
   }
-  // Without its saved folder this project has no repository to make a worktree
-  // from. The task gets a folder of its own instead, so it still shares no files.
-  const replacesOwnWorktree = Boolean(resolvedWorkspace.unusedSavedFolder?.savedOn === "project" && !resolvedWorkspace.repoUrl && issueId
-    && !fresh && !controllerOnly && !remoteAuthority && !pluginTaskWorkspace
-    && resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, mergedConfig) === "git_worktree");
-  if (replacesOwnWorktree) {
+  const worktreeWithoutRepository = !resolvedWorkspace.repoUrl && issueId !== null && !controllerOnly && !remoteAuthority && !pluginTaskWorkspace
+    && resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, mergedConfig) === "git_worktree";
+  const replacesUnusedFolder = worktreeWithoutRepository && resolvedWorkspace.unusedSavedFolder?.savedOn === "project";
+  const keepsOwnTaskFolder = worktreeWithoutRepository && requestedShouldReuseExisting
+    && reusableExistingExecutionWorkspace?.strategyType === "project_primary" && reusableExistingExecutionWorkspace.mode === "isolated_workspace"
+    && await isHostedTaskFolder(reusableExistingExecutionWorkspace.cwd, { companyId: agent.companyId, issueId: issueId! });
+  if (replacesUnusedFolder && !fresh) {
     resolvedWorkspace.cwd = await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId: issueId! });
-    await ensureTaskFolderRepository(resolvedWorkspace.cwd);
+    await addRepositoryWhenFolderHasNone(resolvedWorkspace.cwd);
   }
-  // The record of what this run's sandbox received is written once, when the run
-  // starts, and only for a folder that was permitted then.
   const admittedSync = nativeRecoveryExecutionWorkspaceId
     ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
   const finishingAdmittedRun = admittedSync !== null && reusableExistingExecutionWorkspace?.cwd != null
@@ -997,7 +992,7 @@ async function prepareHeartbeatWorkspaceLocked(
           repoUrl: resolvedWorkspace.repoUrl, baseRef: resolvedWorkspace.repoRef } }) : null;
   const freshTaskReservation = freshTaskReservationId ? await executionWorkspacesSvc.getStoredById(agent.companyId, freshTaskReservationId) : null;
   const rawHostExecutionWorkspaceConfig = controllerOnly ? {} :
-    (fresh || useIsolatedTaskDirectory || replacesOwnWorktree) && !remoteAuthority
+    (fresh || useIsolatedTaskDirectory || replacesUnusedFolder || keepsOwnTaskFolder) && !remoteAuthority
       ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } }
       : mergedConfig;
   const executionWorkspaceBase = {
@@ -1185,6 +1180,7 @@ async function prepareHeartbeatWorkspaceLocked(
       beforeCopy: verifySourceAccess,
     });
     await verifySourceAccess();
+    if (replacesUnusedFolder) await addRepositoryWhenFolderHasNone(cwd);
     executionWorkspaceBase.baseCwd = cwd;
     resolvedWorkspace.cwd = cwd;
     await controllerLease.assertOwned();

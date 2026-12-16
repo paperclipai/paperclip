@@ -134,6 +134,17 @@ export async function permittedHostFolder(
   return null;
 }
 
+export async function isHostedTaskFolder(
+  folder: string | null,
+  task: { companyId: string; issueId: string },
+): Promise<boolean> {
+  if (!folder || !(await hostCommandsRestricted())) return false;
+  for (const kind of ["isolated-workspaces", "isolated-workspace-attempts"]) {
+    if (await canonicalRelativeWithin(folder, path.join(resolvePaperclipInstanceRoot(), kind, task.companyId, task.issueId)) !== null) return true;
+  }
+  return false;
+}
+
 export async function permittedWorkingFolderConfig(
   config: Record<string, unknown>,
   owner: { companyId: string; agentId?: string | null },

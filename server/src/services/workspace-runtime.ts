@@ -3977,7 +3977,6 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   skipHostProvision?: boolean;
   beforeSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   afterSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
-  /** An interrupted run whose sandbox already holds this workspace's files only returns its results here. */
   finishingAdmittedRun?: boolean;
 }): Promise<RealizedExecutionWorkspace | null> {
   const cwd = asString(input.workspace.cwd ?? input.workspace.providerRef, "").trim();
@@ -7750,7 +7749,6 @@ function selectRuntimeServicesForRun(config: Record<string, unknown>) {
   });
 }
 
-/** Names of the services {@link ensureRuntimeServicesForRun} leaves out because they would run on the server. */
 export async function listServicesNotStartedForRun(config: Record<string, unknown>): Promise<string[]> {
   if (!(await hostCommandsRestricted())) return [];
   return selectRuntimeServicesForRun(config).map((service) => asString(service.name, "").trim() || "unnamed service");

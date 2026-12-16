@@ -79,16 +79,28 @@ async function isMissingRef(cloneCwd: string, ref: string, checkoutError: unknow
   return true;
 }
 
-/** Makes a managed task folder a repository of its own, so a task set to work in a checkout still has one. */
-export async function ensureTaskFolderRepository(cwd: string): Promise<void> {
-  const git = (...args: string[]) => execFile("git", ["-c", "core.hooksPath=/dev/null", "-C", cwd, ...args], { timeout: 30_000 });
-  const ready = async () => await fs.stat(path.join(cwd, ".git")).then(() => true, () => false)
-    && await git("rev-parse", "--verify", "--quiet", "HEAD^{commit}").then(() => true, () => false);
-  if (await ready()) return;
-  await git("init", "--quiet", "--initial-branch=main");
-  await git("-c", "user.name=Paperclip", "-c", "user.email=noreply@paperclip.ing", "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Start")
-    // Another preparation of this task may have made the first commit meanwhile.
-    .catch(async (error) => { if (!await ready()) throw error; });
+export async function addRepositoryWhenFolderHasNone(folder: string): Promise<void> {
+  const target = path.join(folder, ".git");
+  const present = () => fs.lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  if (await present()) return;
+  const staging = await fs.mkdtemp(path.join(path.dirname(folder), ".new-repository-"));
+  try {
+    const git = (...args: string[]) => execFile("git", ["-c", "core.hooksPath=/dev/null", "-C", staging, ...args], {
+      timeout: 30_000,
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    await git("init", "--quiet", "--template=", "--initial-branch=main");
+    await git("-c", "user.name=Paperclip", "-c", "user.email=noreply@paperclip.ing",
+      "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", "Start");
+    await fs.rename(path.join(staging, ".git"), target).catch(async (error) => {
+      if (!await present()) throw error;
+    });
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true });
+  }
 }
 
 export async function materializeManagedProjectWorkspace(

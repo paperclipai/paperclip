@@ -5,7 +5,6 @@ import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent }
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import type { HeartbeatServiceOptions } from "../../services/heartbeat.js";
 
-/** A provider that answers every turn at once, so a run goes through the real admission and completion. */
 export function completingBackend(db: ReturnType<typeof createDb>, options: { finishesTask?: boolean } = {}): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     let identity: NativeRunIdentity;

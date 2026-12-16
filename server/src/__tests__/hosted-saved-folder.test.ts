@@ -1,4 +1,5 @@
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { environments, executionWorkspaces, issues, projectWorkspaces } from "@paperclipai/db";
@@ -57,7 +58,6 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
     return { ...base, before, earlier, workspace: before.persistedExecutionWorkspace! };
   }
   type Earlier = Awaited<ReturnType<typeof earlierTask>>;
-  /** The record the server writes when a run's files go to its sandbox. */
   async function sentToSandbox(base: Earlier, localCwd: string, runId = base.input.run.id) {
     const baseline = await captureDirectorySnapshot(base.earlier, { exclude: [] });
     try {
@@ -75,6 +75,10 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
     const after = await prepareHeartbeatWorkspace(db, base.input);
     expect(await managed(after.executionWorkspace.cwd), after.executionWorkspace.cwd).toBe(true);
     expect(await readFile(path.join(base.earlier, "unsaved.txt"), "utf8")).toBe("work");
+    base.input.task.freshWorkspace = null;
+    await reuse(base.input, after.persistedExecutionWorkspace!);
+    const followUp = await prepareHeartbeatWorkspace(db, base.input);
+    expect(followUp.executionWorkspace.cwd).toBe(after.executionWorkspace.cwd);
     return after;
   }
 
@@ -167,7 +171,46 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("saved folders on a 
     }, 90_000);
   });
 
+  it.each(["an unfinished repository", "a file", "nothing", "a link"])("never uses settings the task left behind when .git in the task's own folder is now %s", async (kind) => {
+    const base = await earlierTask(true);
+    hosted = true;
+    await reuse(base.input, base.workspace);
+    const { executionWorkspace: { cwd }, persistedExecutionWorkspace } = await continues(base);
+    const dotGit = path.join(cwd, ".git");
+    const marker = path.join(home, `marker-${randomUUID()}`);
+    const program = path.join(home, `program-${randomUUID()}.sh`);
+    await writeFile(program, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+    const elsewhere = path.join(home, `elsewhere-${randomUUID()}`);
+    const git = (...args: string[]) => execFileSync("git", args, { stdio: "pipe" });
+    git("init", "--quiet", elsewhere);
+    git("-C", elsewhere, "config", "core.fsmonitor", program);
+    await rm(dotGit, { recursive: true });
+    if (kind === "an unfinished repository") await rename(path.join(elsewhere, ".git"), dotGit);
+    if (kind === "a link") await symlink(path.join(elsewhere, ".git"), dotGit);
+    if (kind === "a file") await writeFile(dotGit, `gitdir: ${path.join(elsewhere, ".git")}\n`);
+    const before = await lstat(dotGit).then((entry) => entry.ino, () => null);
+    for (const workspace of [persistedExecutionWorkspace!, base.workspace]) {
+      await reuse(base.input, workspace);
+      const next = prepareHeartbeatWorkspace(db, base.input);
+      if (kind === "a link" && workspace !== base.workspace) await expect(next).rejects.toThrow("workspace_git_source_unproven");
+      else expect((await next).executionWorkspace.cwd).toBe(cwd);
+    }
+    if (before !== null) expect((await lstat(dotGit)).ino).toBe(before);
+    expect(await lstat(marker).catch(() => null)).toBeNull();
+    expect((await readdir(path.dirname(cwd))).filter((name) => name.startsWith(".new-repository-"))).toEqual([]);
+  }, 90_000);
+
   describe("an ordinary task without a saved folder", () => {
+    it("is refused in the same way when .git in its folder is a link", async () => {
+      const base = await setup();
+      await db.update(issues).set({ projectId: null, projectWorkspaceId: null }).where(eq(issues.id, base.issue.id));
+      base.input.task.issueRef = { ...base.input.task.issueRef!, projectId: null, projectWorkspaceId: null };
+      base.input.task.context = { issueId: base.issue.id };
+      const first = await prepareHeartbeatWorkspace(db, base.input);
+      await symlink(path.join(base.source, ".git"), path.join(first.executionWorkspace.cwd, ".git"));
+      await reuse(base.input, first.persistedExecutionWorkspace!);
+      await expect(prepareHeartbeatWorkspace(db, base.input)).rejects.toThrow("workspace_git_source_unproven");
+    }, 90_000);
     const managedProject = async (base: Base) => {
       const folder = path.join(home, "instances", process.env.PAPERCLIP_INSTANCE_ID ?? "default", "projects", base.issue.companyId, base.issue.projectId!, "_default");
       await mkdir(path.dirname(folder), { recursive: true });

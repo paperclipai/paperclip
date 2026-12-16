@@ -9,7 +9,7 @@ const GUARDED: Record<string, number> = {
   "packages/adapter-utils/src/acpx-engine/execute.ts": 3,
   "packages/adapter-utils/src/server-utils.ts": 2,
   "packages/adapters/hermes/src/server/test.ts": 4,
-  "server/src/services/managed-repository-checkout.ts": 7,
+  "server/src/services/managed-repository-checkout.ts": 8,
   "server/src/services/native-runtime/native-session-executor.ts": 4,
   "server/src/services/native-runtime/runner-bridge-tools.ts": 1,
   "server/src/services/workspace-runtime.ts": 3,

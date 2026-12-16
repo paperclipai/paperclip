@@ -4884,8 +4884,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         });
       }
       await assertTaskWorkspaceExecutionAccess(db, input.authorizationActor, issue.companyId, { issueId: issue.id, workspaceId: snapshot.id });
-      // This instance no longer uses this folder, so there is nothing to rebuild.
-      // The workspace stays closed, and the task's next run starts in a managed folder.
       const folder = snapshot.providerRef ?? snapshot.cwd;
       if (folder && await permittedHostFolder(folder, { companyId: issue.companyId, agentId: actor.agentId }) === null) {
         return { ok: true, reopened: false, workspace: toExecutionWorkspace(snapshot),

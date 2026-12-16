@@ -54,7 +54,6 @@ describeEmbeddedPostgres("a restart that interrupts a run in a folder that is no
     const runs = () => f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.nativeIssueId, f.issueId)).orderBy(asc(heartbeatRuns.createdAt));
     expect((await runs())[0]).toMatchObject({ id: f.runId, status: "failed", errorCode: "setup_failed" });
 
-    // From here only the server's own background work runs. Nobody presses Retry.
     await vi.waitFor(async () => {
       await settleUnrecoverableExecutions(f.db);
       await deliverReconciledExecutions(f.db, heartbeat.wakeup);
@@ -70,12 +69,19 @@ describeEmbeddedPostgres("a restart that interrupts a run in a folder that is no
     expect(used!.cwd).toContain(path.join("projects", companyId));
     const comments = await f.db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
     const notices = comments.filter((comment) => comment.presentation?.title === "Saved folder not used");
-    expect(notices).toHaveLength(present ? 1 : 0);
+    expect(notices).toHaveLength(1);
     if (present) {
-      expect(notices[0]!.body).toContain("the results of this task's earlier runs");
+      expect(notices[0]!.body).toContain("The results of this task's earlier runs");
       expect(notices[0]!.body).not.toContain(folder);
       expect(await readFile(path.join(folder, "notes.txt"), "utf8")).toBe("work");
     }
+    await settleUnrecoverableExecutions(f.db);
+    await deliverReconciledExecutions(f.db, heartbeat.wakeup);
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await runs()).toHaveLength(2);
+    const [after] = await f.db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(after!.status).toBe(issue!.status);
     await closeIdleWarmNativeSessionsForRestart();
   }, 90_000);
 });
