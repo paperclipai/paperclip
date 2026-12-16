@@ -32,7 +32,7 @@ import type {
   ToolProfileBinding,
   ToolProfileBindingTargetType,
   ToolProfileDefaultAction,
-  ToolProfileEffectiveSummary,
+  ToolProfileEffectiveSummaryView,
   ToolProfileEntry,
   ToolProfileEntryEffect,
   ToolProfileEntrySelectorType,
@@ -582,7 +582,7 @@ export const toolsApi = {
   unbindProfile: (companyId: string, profileId: string, input: UnbindToolProfileInput) =>
     api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
   getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
-    api.get<ToolProfileEffectiveSummary>(
+    api.get<ToolProfileEffectiveSummaryView>(
       `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
     ),
 

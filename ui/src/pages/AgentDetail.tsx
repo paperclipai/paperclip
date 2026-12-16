@@ -157,6 +157,12 @@ import { markdownFileName } from "./agent-detail/markdown-file-name";
 import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
 import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
+import {
+  OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailHeartbeatsQueryOptions,
+  agentOverviewRecentIssuesQueryOptions,
+  selectAgentOverviewRecentIssues,
+} from "./agent-detail/overview-queries";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -503,17 +509,22 @@ export function AgentDetail() {
     enabled: Boolean(resolvedAgentId) && needsOverviewData,
   });
 
-  const { data: heartbeats } = useQuery({
-    queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),
-    queryFn: () => heartbeatsApi.list(resolvedCompanyId!, agent?.id ?? undefined),
-    enabled: !!resolvedCompanyId && !!agent?.id && shouldLoadHeartbeats,
-  });
+  const { data: heartbeats } = useQuery(
+    agentDetailHeartbeatsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: agent?.id,
+      needsRunData,
+      enabled: shouldLoadHeartbeats,
+    }),
+  );
 
-  const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
-    enabled: !!resolvedCompanyId && !!resolvedAgentId && needsOverviewData,
-  });
+  const { data: allIssues } = useQuery(
+    agentOverviewRecentIssuesQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
   const { data: allAgents } = useQuery({
     queryKey: queryKeys.agents.list(resolvedCompanyId!),
@@ -534,7 +545,7 @@ export function AgentDetail() {
   });
 
   const assignedIssues = useMemo(
-    () => [...(allIssues ?? [])].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    () => selectAgentOverviewRecentIssues(allIssues),
     [allIssues],
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
@@ -1601,7 +1612,7 @@ export function AgentOverview({
           </div>
         ) : (
           <div className="overflow-hidden rounded-lg border border-border bg-(--agent-detail-tile)">
-            <TaskSummaryList issues={assignedIssues.slice(0, 5)} />
+            <TaskSummaryList issues={assignedIssues.slice(0, OVERVIEW_RECENT_TASKS_LIMIT)} />
           </div>
         )}
       </section>
