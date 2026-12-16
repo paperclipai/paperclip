@@ -205,7 +205,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     expect(fixture.summary).toHaveBeenCalledTimes(1);
   });
 
-  it("avoids duplicate /attention/summary refetches across sidebar unmount/remount navigation, task-index handoff, and past nextSnoozeAt while keeping active mutations immediate", async () => {
+  it("avoids duplicate /attention/summary refetches across sidebar unmount/remount navigation, task-index handoff, and repeated elapsed nextSnoozeAt while keeping active mutations immediate", async () => {
     const navClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     fixture.summary.mockResolvedValue({
       companyId: "company",
@@ -213,8 +213,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       totalCount: 5,
       deskBadgeCount: 4,
       waitingCount: 0,
-      // Snooze timestamp at or before server generatedAt must NOT trigger an immediate 2nd fetch.
-      nextSnoozeAt: "2026-12-15T12:04:59.000Z",
+      nextSnoozeAt: null,
       viewCounts: { mine: 4, unassigned: 1, company: 0, archived: 0, all: 5 },
       countsBySourceKind: {},
     });
@@ -224,7 +223,7 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
       return <span data-badge>{badge}</span>;
     }
 
-    // 1. Cold mount on Overview fetches /attention/summary exactly once (even with past nextSnoozeAt).
+    // 1. Cold mount on Overview fetches /attention/summary exactly once.
     fixture.location = { pathname: "/DEMO/dashboard", search: "" };
     await act(async () => {
       root.render(<QueryClientProvider client={navClient}><BadgeOnly key="nav-1" /></QueryClientProvider>);
@@ -255,7 +254,36 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     });
     await vi.waitFor(() => expect(fixture.summary).toHaveBeenCalledTimes(2));
 
-    // 4. Leaving /issues?view=needs_attention seeds summary from fresh task-index data with 0 /attention/summary calls.
+    // 4. An elapsed nextSnoozeAt triggers at most ONE refresh (restoring mid-read expiry)
+    //    and never loops across remounts or repeated identical server timestamps.
+    const snoozeClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fixture.summary.mockReset();
+    fixture.summary.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:05:00.000Z",
+      totalCount: 5,
+      deskBadgeCount: 4,
+      waitingCount: 0,
+      nextSnoozeAt: "2026-12-15T12:04:59.000Z",
+      viewCounts: { mine: 4, unassigned: 1, company: 0, archived: 0, all: 5 },
+      countsBySourceKind: {},
+    });
+    fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={snoozeClient}><BadgeOnly key="snooze-1" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(fixture.summary).toHaveBeenCalledTimes(2));
+    // Remounting with the same elapsed nextSnoozeAt must NOT fire a 3rd fetch.
+    await act(async () => {
+      root.render(<QueryClientProvider client={snoozeClient}><div /></QueryClientProvider>);
+    });
+    await act(async () => {
+      root.render(<QueryClientProvider client={snoozeClient}><BadgeOnly key="snooze-2" /></QueryClientProvider>);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(fixture.summary).toHaveBeenCalledTimes(2);
+
+    // 5. Leaving /issues?view=needs_attention seeds summary from fresh task-index data with 0 /attention/summary calls.
     const tasksClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     fixture.summary.mockClear();
     tasksClient.setQueryData(coordinatorAttentionTasksQueryKey("company", "scott"), {

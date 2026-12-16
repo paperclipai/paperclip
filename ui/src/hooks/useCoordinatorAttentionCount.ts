@@ -1,6 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { queryKeys } from "@/lib/queryKeys";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { attentionApi } from "@/api/attention";
 import { isAttentionFeedLocation, isAttentionTasksLocation } from "@/lib/live-invalidation-policy";
 import { OFF_SURFACE_ATTENTION_SPACING_MS } from "@/lib/query-invalidation-batcher";
@@ -15,6 +15,27 @@ import { useLocation } from "@/lib/router";
  * Direct user mutations invalidate active observers immediately, and feed/task
  * reads re-seed the summary cache with fresh counts. */
 export const SUMMARY_NAVIGATION_REUSE_MS = 15_000;
+
+const MAX_TRACKED_FIRED_SNOOZES = 64;
+const firedSnoozesByClient = new WeakMap<QueryClient, Set<string>>();
+
+function getFiredSnoozes(queryClient: QueryClient): Set<string> {
+  let set = firedSnoozesByClient.get(queryClient);
+  if (!set) {
+    set = new Set<string>();
+    firedSnoozesByClient.set(queryClient, set);
+  }
+  return set;
+}
+
+function markSnoozeFired(queryClient: QueryClient, snoozeKey: string): void {
+  const set = getFiredSnoozes(queryClient);
+  if (set.size >= MAX_TRACKED_FIRED_SNOOZES) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(snoozeKey);
+}
 
 /** Navigation never starts a full-feed read. Reuse it on pages that own one;
  * elsewhere (including `/decisions/queues/:key`, which uses a queue-specific
@@ -59,24 +80,22 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     .sort((a, b) => ((Date.parse(b.data?.generatedAt ?? "") || 0) - (Date.parse(a.data?.generatedAt ?? "") || 0))
       || b.dataUpdatedAt - a.dataUpdatedAt)[0]?.data;
   const nextSnoozeAt = latest?.nextSnoozeAt;
-  const latestGeneratedAt = latest?.generatedAt;
-  const firedSnoozeKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!canRead || !companyId || !nextSnoozeAt) return;
     // One deadline per viewer. A hidden tab catches up on focus.
     const due = Date.parse(nextSnoozeAt);
     if (!Number.isFinite(due)) return;
-    const generatedAtMs = Date.parse(latestGeneratedAt ?? "") || 0;
-    // If the server already computed this snapshot at or after `nextSnoozeAt`,
-    // do not immediately re-invalidate on mount.
-    if (generatedAtMs > 0 && due <= generatedAtMs) return;
-    const snoozeKey = `${companyId}:${nextSnoozeAt}`;
-    if (firedSnoozeKeyRef.current === snoozeKey) return;
+    const snoozeKey = `${companyId}:${userId}:${nextSnoozeAt}`;
+    // Allow at most one refresh per elapsed snooze deadline across remounts and
+    // concurrent nav instances so a snooze expiring mid-read still refreshes
+    // once without looping on remount or clock skew.
+    if (getFiredSnoozes(queryClient).has(snoozeKey)) return;
     let timer: number;
     const schedule = () => {
       const remaining = due - Date.now();
       if (remaining <= 0) {
-        firedSnoozeKeyRef.current = snoozeKey;
+        if (getFiredSnoozes(queryClient).has(snoozeKey)) return;
+        markSnoozeFired(queryClient, snoozeKey);
         void queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
       } else {
         timer = window.setTimeout(schedule, Math.min(remaining, 2_147_483_647));
@@ -84,6 +103,6 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
     };
     schedule();
     return () => window.clearTimeout(timer);
-  }, [canRead, companyId, nextSnoozeAt, latestGeneratedAt, queryClient]);
+  }, [canRead, companyId, userId, nextSnoozeAt, queryClient]);
   return canRead ? latest?.deskBadgeCount ?? 0 : 0;
 }
