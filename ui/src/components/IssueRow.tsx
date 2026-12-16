@@ -1,5 +1,20 @@
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
-import { useState, type CSSProperties, type ReactNode } from "react";
+import {
+  cloneElement,
+  memo,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type CSSProperties,
+  type FocusEvent,
+  type MouseEvent,
+  type PointerEvent,
+  type ReactElement,
+  type ReactNode,
+  type Ref,
+} from "react";
 import type { ExternalObjectSummary, Issue, IssueRecoveryAction } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Archive, ArchiveRestore, Flag, CircleAlert } from "lucide-react";
@@ -102,6 +117,111 @@ export type IssueRowArchiveAction = {
   onClick: () => void;
 };
 
+type LazyTooltipTriggerProps = {
+  onPointerEnter?: (event: PointerEvent<HTMLElement>) => void;
+  onMouseEnter?: (event: MouseEvent<HTMLElement>) => void;
+  onFocus?: (event: FocusEvent<HTMLElement>) => void;
+  onBlur?: (event: FocusEvent<HTMLElement>) => void;
+  ref?: Ref<HTMLElement>;
+};
+
+function mergeRefs<T>(...refs: Array<Ref<T> | undefined>) {
+  return (node: T | null) => {
+    for (const ref of refs) {
+      if (!ref) continue;
+      if (typeof ref === "function") {
+        ref(node);
+      } else {
+        (ref as { current: T | null }).current = node;
+      }
+    }
+  };
+}
+
+/**
+ * Defers mounting Radix `<Tooltip>` / `<TooltipTrigger>` / `<TooltipContent>`
+ * until the user hovers or focuses the trigger element. Avoids mounting
+ * hundreds of Radix tooltip trees when rendering large task lists.
+ */
+export function LazyHoverTooltip({
+  content,
+  side,
+  sideOffset,
+  contentClassName,
+  children,
+}: {
+  content: ReactNode;
+  side?: ComponentProps<typeof TooltipContent>["side"];
+  sideOffset?: ComponentProps<typeof TooltipContent>["sideOffset"];
+  contentClassName?: string;
+  children: ReactElement<LazyTooltipTriggerProps>;
+}) {
+  const [activated, setActivated] = useState(false);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const restoreFocusRef = useRef(false);
+  const isFocusedRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!activated || !restoreFocusRef.current) return;
+    restoreFocusRef.current = false;
+    const node = triggerRef.current;
+    if (node && document.activeElement !== node) {
+      node.focus({ preventScroll: true });
+    }
+  }, [activated]);
+
+  const handleOpenChange = useCallback((nextOpen: boolean) => {
+    if (!nextOpen && !isFocusedRef.current) {
+      setActivated(false);
+    }
+  }, []);
+
+  if (!activated) {
+    const childProps = children.props;
+    return cloneElement(children, {
+      onPointerEnter: (event: PointerEvent<HTMLElement>) => {
+        childProps.onPointerEnter?.(event);
+        setActivated(true);
+      },
+      onMouseEnter: (event: MouseEvent<HTMLElement>) => {
+        childProps.onMouseEnter?.(event);
+        setActivated(true);
+      },
+      onFocus: (event: FocusEvent<HTMLElement>) => {
+        childProps.onFocus?.(event);
+        isFocusedRef.current = true;
+        restoreFocusRef.current = true;
+        setActivated(true);
+      },
+    });
+  }
+
+  const childProps = children.props;
+  const triggerChild = cloneElement(children, {
+    ref: mergeRefs(childProps.ref, (node: HTMLElement | null) => {
+      triggerRef.current = node;
+    }),
+    onFocus: (event: FocusEvent<HTMLElement>) => {
+      childProps.onFocus?.(event);
+      isFocusedRef.current = true;
+    },
+    onBlur: (event: FocusEvent<HTMLElement>) => {
+      childProps.onBlur?.(event);
+      isFocusedRef.current = false;
+      setActivated(false);
+    },
+  });
+
+  return (
+    <Tooltip defaultOpen onOpenChange={handleOpenChange}>
+      <TooltipTrigger asChild>{triggerChild}</TooltipTrigger>
+      <TooltipContent side={side} sideOffset={sideOffset} className={contentClassName}>
+        {content}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function InboxArchiveButton({
   onArchive,
   disabled,
@@ -147,7 +267,7 @@ export function InboxArchiveButton({
   );
 }
 
-export function IssueRow({
+export const IssueRow = memo(function IssueRow({
   issue,
   issueLinkState,
   selected = false,
@@ -268,23 +388,20 @@ export function IssueRow({
     const statusLabel = getStatusIconLabel(issue.status, issue.externalConversationState, issue.blockerAttention, issue.displayStatus);
     const statusIcon = <StatusIcon {...taskStatusIconProps(issue)} size="md" className={selectedStatusClass} />;
     const status = statusSlot ?? (refreshed ? (
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Link
-            to={createIssueDetailPath(issuePathId)}
-            state={detailState}
-            disableIssueQuicklook
-            issuePrefetch={issue}
-            onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
-            aria-label={`Open task ${identifier} (${statusLabel})`}
-            className="task-row-status-link"
-            data-slot="task-row-status"
-          >
-            {statusIcon}
-          </Link>
-        </TooltipTrigger>
-        <TooltipContent className="task-row-status-tooltip">{statusLabel}</TooltipContent>
-      </Tooltip>
+      <LazyHoverTooltip content={statusLabel} contentClassName="task-row-status-tooltip">
+        <Link
+          to={createIssueDetailPath(issuePathId)}
+          state={detailState}
+          disableIssueQuicklook
+          issuePrefetch={issue}
+          onClickCapture={() => rememberIssueDetailLocationState(issuePathId, detailState)}
+          aria-label={`Open task ${identifier} (${statusLabel})`}
+          className="task-row-status-link"
+          data-slot="task-row-status"
+        >
+          {statusIcon}
+        </Link>
+      </LazyHoverTooltip>
     ) : statusIcon);
     const taskLink = (
       <Link
@@ -410,14 +527,11 @@ export function IssueRow({
                 <span data-slot="task-row-recovery">
                   <span className="hidden sm:inline">{recoveryIndicator}</span>
                   {recoveryIndicator ? (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span tabIndex={0} aria-label="Task recovery status" className="relative z-10 inline-flex text-muted-foreground sm:hidden">
-                          <CircleAlert className="h-4 w-4" />
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent>{recoveryIndicator}</TooltipContent>
-                    </Tooltip>
+                    <LazyHoverTooltip content={recoveryIndicator}>
+                      <span tabIndex={0} aria-label="Task recovery status" className="relative z-10 inline-flex text-muted-foreground sm:hidden">
+                        <CircleAlert className="h-4 w-4" />
+                      </span>
+                    </LazyHoverTooltip>
                   ) : null}
                 </span>
               ) : recoveryIndicator}
@@ -638,7 +752,7 @@ export function IssueRow({
       ) : null}
     </div>
   );
-}
+});
 
 function renderRecoveryChip(
   action: IssueRecoveryAction,

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, startTransition, Suspense, useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { PageSkeleton } from "@/components/PageSkeleton";
@@ -54,7 +54,12 @@ export function CoordinatorTaskViews() {
     next.set("view", view);
     return <Navigate to={`/issues?${next.toString()}${location.hash}`} replace />;
   }
-  const views = <TaskViewsMenu coordinator value={view} onChange={next => navigate(`/issues?view=${next}`)} onPrefetchView={prefetchView} />;
+  const selectView = useCallback((next: TaskViewKey) => {
+    startTransition(() => {
+      navigate(`/issues?view=${next}`);
+    });
+  }, [navigate]);
+  const views = <TaskViewsMenu coordinator value={view} onChange={selectView} onPrefetchView={prefetchView} />;
   if (definition.surface === "issues") {
     return (
       <Suspense fallback={<PageSkeleton variant="issues-list" />}>
