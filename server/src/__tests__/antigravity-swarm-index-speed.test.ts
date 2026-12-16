@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog,
   agents,
   authUsers,
   companies,
@@ -14,21 +13,26 @@ import {
   projects,
 } from "@paperclipai/db";
 import {
-  ANTIGRAVITY_SWARM_REQUESTED_ACTION,
+  buildRecordedSwarmRequestQuery,
   recordAntigravitySwarmRequest,
   resolveAntigravitySwarmRun,
 } from "../services/antigravity-swarm.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { recordedSwarmRequestSql } from "../services/queued-comment-delivery.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const embeddedSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbedded = embeddedSupport.supported ? describe : describe.skip;
 
-function collectPlanNodes(node: Record<string, unknown>, out: Array<{ nodeType: string; indexName?: string; relationName?: string }> = []) {
+function collectPlanNodes(
+  node: Record<string, unknown>,
+  out: Array<{ nodeType: string; indexName?: string; relationName?: string; actualRows?: number }> = [],
+) {
   out.push({
     nodeType: String(node["Node Type"] ?? ""),
     indexName: typeof node["Index Name"] === "string" ? node["Index Name"] : undefined,
     relationName: typeof node["Relation Name"] === "string" ? node["Relation Name"] : undefined,
+    actualRows: typeof node["Actual Rows"] === "number" ? node["Actual Rows"] : undefined,
   });
   const plans = node.Plans;
   if (Array.isArray(plans)) {
@@ -90,7 +94,7 @@ describeEmbedded("antigravity swarm activity_log index scoping and retryOfRunId 
         name: "Mayer",
         adapterType: "paperclip_runner",
         status: "idle",
-        adapterConfig: { acpxAgent: "antigravity" },
+        adapterConfig: { provider: "acpx", acpxAgent: "antigravity" },
         runtimeConfig: {},
       },
       {
@@ -150,83 +154,54 @@ describeEmbedded("antigravity swarm activity_log index scoping and retryOfRunId 
     return { companyId, antigravityAgentId, codexAgentId, projectId, issueId, userId, comment: comment!, run: run! };
   }
 
-  it("uses an entity-scoped activity_log index instead of scanning company rows on Antigravity Turn 2", async () => {
+  it("explains the production recordedRequest and recordedSwarmRequestSql queries and verifies entity_type-indexed plans", async () => {
     const f = await seedCompanyWithActivityLog(10_000);
 
-    const explainOld = await db.execute<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown>; "Execution Time": number }> }>(sql`
-      EXPLAIN (ANALYZE, FORMAT JSON)
-      SELECT al.id, ic.body
-      FROM activity_log al
-      INNER JOIN issue_comments ic
-        ON ic.id = ${f.comment.id}::uuid
-        AND ic.issue_id = ${f.issueId}::uuid
-        AND ic.company_id = ${f.companyId}::uuid
-        AND ic.author_user_id IS NOT NULL
-        AND ic.author_agent_id IS NULL
-        AND ic.deleted_at IS NULL
-      WHERE al.company_id = ${f.companyId}::uuid
-        AND al.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
-        AND al.entity_id = ${f.issueId}
-        AND al.actor_type = 'user'
-        AND al.actor_id = ic.author_user_id
-        AND al.details->>'commentId' = ${f.comment.id}
-      LIMIT 1
-    `);
+    const recordedQuery = buildRecordedSwarmRequestQuery(db, {
+      companyId: f.companyId,
+      issueId: f.issueId,
+      commentId: f.comment.id,
+    }).toSQL();
+    expect(recordedQuery.sql).toContain('"entity_type"');
 
-    const explainNew = await db.execute<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown>; "Execution Time": number }> }>(sql`
-      EXPLAIN (ANALYZE, FORMAT JSON)
-      SELECT al.id, ic.body
-      FROM activity_log al
-      INNER JOIN issue_comments ic
-        ON ic.id = ${f.comment.id}::uuid
-        AND ic.issue_id = ${f.issueId}::uuid
-        AND ic.company_id = ${f.companyId}::uuid
-        AND ic.author_user_id IS NOT NULL
-        AND ic.author_agent_id IS NULL
-        AND ic.deleted_at IS NULL
-      WHERE al.company_id = ${f.companyId}::uuid
-        AND al.entity_type = 'issue'
-        AND al.action = ${ANTIGRAVITY_SWARM_REQUESTED_ACTION}
-        AND al.entity_id = ${f.issueId}
-        AND al.actor_type = 'user'
-        AND al.actor_id = ic.author_user_id
-        AND al.details->>'commentId' = ${f.comment.id}
-      LIMIT 1
-    `);
+    const explainRecorded = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${recordedQuery.sql}`,
+      recordedQuery.params as never[],
+    );
+    const recordedPlan = (explainRecorded[0] as unknown as { "QUERY PLAN": Array<{ Plan: Record<string, unknown> }> })["QUERY PLAN"][0]!;
+    const recordedNodes = collectPlanNodes(recordedPlan.Plan);
+    const activityNode = recordedNodes.find((n) => n.relationName === "activity_log");
 
-    const oldPlan = (Array.isArray(explainOld) ? explainOld[0] : (explainOld as { rows: Array<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown>; "Execution Time": number }> }> }).rows[0])!["QUERY PLAN"][0]!;
-    const newPlan = (Array.isArray(explainNew) ? explainNew[0] : (explainNew as { rows: Array<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown>; "Execution Time": number }> }> }).rows[0])!["QUERY PLAN"][0]!;
-    const oldNodes = collectPlanNodes(oldPlan.Plan);
-    const newNodes = collectPlanNodes(newPlan.Plan);
-
-    const oldActivityNode = oldNodes.find((n) => n.relationName === "activity_log");
-    const newActivityNode = newNodes.find((n) => n.relationName === "activity_log");
-
-    expect(newActivityNode?.indexName).toMatch(
+    expect(activityNode?.indexName).toMatch(
       /activity_log_(company_entity_created|company_user_issue_actor|company_user_participation|company_user_mine_participation|entity_type_id)_idx/,
     );
-    expect(newActivityNode?.nodeType).not.toBe("Seq Scan");
-    expect(oldActivityNode?.indexName).not.toBe(newActivityNode?.indexName);
+    expect(activityNode?.nodeType).not.toBe("Seq Scan");
+    expect(activityNode?.actualRows ?? 0).toBeLessThanOrEqual(1);
 
-    const startedAt = performance.now();
+    const queuedSqlQuery = db
+      .select({ id: issueComments.id })
+      .from(issueComments)
+      .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), recordedSwarmRequestSql(f.companyId, sql`${issueComments}`)))
+      .toSQL();
+    expect(queuedSqlQuery.sql).toContain("entity_type = 'issue'");
+
     const result = await resolveAntigravitySwarmRun(db, {
       companyId: f.companyId,
       issueId: f.issueId,
       runId: f.run.id,
       retryOfRunId: null,
-      agent: { id: f.antigravityAgentId, adapterType: "paperclip_runner", adapterConfig: { acpxAgent: "antigravity" } },
+      agent: { id: f.antigravityAgentId, adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" } },
       context: { issueId: f.issueId },
       remote: true,
       planning: false,
       workMode: "standard",
     });
-    const elapsedMs = performance.now() - startedAt;
     expect(result).toBeNull();
-    expect(elapsedMs).toBeLessThan(100);
   });
 
-  it("skips the heartbeat_runs retryOfRunId query on non-Antigravity runs when retryOfRunId is null while preserving recordedSwarmRequestSql and retry inheritance", async () => {
+  it("skips the heartbeat_runs retryOfRunId query when retryOfRunId is null and inherits swarm requests when explicit non-null retryOfRunId is passed", async () => {
     const f = await seedCompanyWithActivityLog(0);
+    await instanceSettingsService(db).updateExperimental({ enableAntigravitySwarm: true });
 
     let selectCount = 0;
     const countingDb = new Proxy(db, {
@@ -263,5 +238,41 @@ describeEmbedded("antigravity swarm activity_log index scoping and retryOfRunId 
       .from(issueComments)
       .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), recordedSwarmRequestSql(f.companyId, sql`${issueComments}`)));
     expect(matched.map((r) => r.id)).toEqual([f.comment.id]);
+
+    const [sourceRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId,
+      agentId: f.antigravityAgentId,
+      issueId: f.issueId,
+      nativeIssueId: f.issueId,
+      scopeKind: "issue",
+      status: "failed",
+      contextSnapshot: { issueId: f.issueId, antigravitySwarmCommentId: f.comment.id },
+    }).returning();
+    const [retryRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId,
+      agentId: f.antigravityAgentId,
+      issueId: f.issueId,
+      nativeIssueId: f.issueId,
+      retryOfRunId: sourceRun!.id,
+      scopeKind: "issue",
+      status: "running",
+      contextSnapshot: { issueId: f.issueId },
+    }).returning();
+
+    const inherited = await resolveAntigravitySwarmRun(db, {
+      companyId: f.companyId,
+      issueId: f.issueId,
+      runId: retryRun!.id,
+      retryOfRunId: sourceRun!.id,
+      agent: { id: f.antigravityAgentId, adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" } },
+      context: { issueId: f.issueId },
+      remote: true,
+      planning: false,
+      workMode: "standard",
+    });
+    expect(inherited).toEqual({
+      commentId: f.comment.id,
+      request: "Ordinary Turn 2 follow-up comment",
+    });
   });
 });

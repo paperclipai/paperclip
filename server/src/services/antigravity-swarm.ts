@@ -297,6 +297,19 @@ async function requestFulfilled(db: Db, companyId: string, commentId: string): P
   return Boolean(fulfilled);
 }
 
+export function buildRecordedSwarmRequestQuery(
+  db: Db,
+  input: { companyId: string; issueId: string; commentId: string },
+) {
+  return db.select({ id: activityLog.id, body: issueComments.body }).from(activityLog)
+    .innerJoin(issueComments, and(eq(issueComments.id, input.commentId), eq(issueComments.issueId, input.issueId), eq(issueComments.companyId, input.companyId),
+      isNotNull(issueComments.authorUserId), isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
+    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
+      eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"), eq(activityLog.actorId, issueComments.authorUserId),
+      sql`${activityLog.details}->>'commentId' = ${input.commentId}`))
+    .limit(1);
+}
+
 /** The recorded user /swarm request this run serves, if any (before any replacement). */
 async function recordedRequest(db: Db, input: Parameters<typeof resolveAntigravitySwarmRun>[1]): Promise<{ commentId: string; body: string } | null> {
   const marked = requestedAntigravitySwarmCommentId(input.context);
@@ -305,15 +318,11 @@ async function recordedRequest(db: Db, input: Parameters<typeof resolveAntigravi
   // a non-Antigravity assignee; a task reassigned since then runs ordinary work.
   const commentId = explicit ?? (isAntigravityAgent(input.agent) ? await pendingSwarmCommentId(db, input.companyId, input.issueId) : null);
   if (!commentId) return null;
-  const [requested] = await db.select({ id: activityLog.id, body: issueComments.body }).from(activityLog)
-    // A deleted request is withdrawn: no swarm and no failure, so the run is ordinary work.
-    // The prompt therefore never comes from text the user has since deleted.
-    .innerJoin(issueComments, and(eq(issueComments.id, commentId), eq(issueComments.issueId, input.issueId), eq(issueComments.companyId, input.companyId),
-      isNotNull(issueComments.authorUserId), isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)))
-    .where(and(eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.action, ANTIGRAVITY_SWARM_REQUESTED_ACTION),
-      eq(activityLog.entityId, input.issueId), eq(activityLog.actorType, "user"), eq(activityLog.actorId, issueComments.authorUserId),
-      sql`${activityLog.details}->>'commentId' = ${commentId}`))
-    .limit(1);
+  const [requested] = await buildRecordedSwarmRequestQuery(db, {
+    companyId: input.companyId,
+    issueId: input.issueId,
+    commentId,
+  });
   return requested ? { commentId, body: requested.body } : null;
 }
 
