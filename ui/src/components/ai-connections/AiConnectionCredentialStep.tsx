@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type AiProvider, type AiAuthMethod, type AiConnectionLoginIntent } from "@paperclipai/shared";
 import { AccountProviderTiles } from "../onboarding/ModelSourceTiles";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { AgentProviderConnection } from "@/components/new-agent/AgentProviderConnection";
+import { ProviderAuthStep } from "@/components/provider-auth/ProviderAuthStep";
 import { ProviderApiKeyCard } from "@/components/AdapterLoginChrome";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -120,7 +120,7 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
     {!dialogFields && accountFields}
     {loadError ? <QueryErrorState size="inline" error={loadError.error} action="prepare sign-in" onRetry={loadError.retry} retrying={loadError.isFetching} />
       : environmentError && !loading ? <p role="alert" className="text-sm text-destructive">{environmentError}</p> : null}
-    {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <AgentProviderConnection
+    {loading && !dialogFields ? <p role="status" className="text-sm text-muted-foreground">Preparing sign-in…</p> : <ProviderAuthStep
       key={JSON.stringify([companyId, provider, connectionId, requestedEnvironment?.id])}
       companyId={companyId}
       adapterType={provider === "google" ? "antigravity_runtime" : provider === "anthropic" ? "claude_local" : provider === "xai" ? "grok_local" : "codex_local"}
@@ -129,10 +129,31 @@ function SubscriptionConnectionStep({ defaultAccountDialog, connectPage, provide
       requiresAgent={environmentLoginRequiresAgent(environment, caps.data)}
       agentId={environmentLoginRequiresAgent(environment, caps.data) && environmentId === (suppliedEnvironmentId ?? settings.data?.defaultEnvironmentId) ? loginAgentId : undefined}
       localEnvironment={!loading && environment?.driver === "local"}
+      preparingEnvironment={loading}
+      allowSavedCredentials={false}
+      setAsDefaultOnCreate={false}
+      fixedMethod={fixedMethod ?? Boolean(connectionId)}
+      initialMethod={initialMethod === "api_key" ? "api" : "subscription"}
+      controlledDraft={dialogFields ? { method: draftMethod, setMethod: setDraftMethod, apiKey: draftKey, setApiKey: setDraftKey } : undefined}
+      accountFields={dialogFields ? accountFields : undefined}
+      accessSettings={providerDialog ? defaults : undefined}
+      advancedSlot={advancedProviders}
+      hideFooterOnInlineSubscription={Boolean(defaultAccountDialog || connectPage || providerDialog)}
+      hideBackButton={Boolean(onOtherModels || defaultAccountDialog || connectPage || providerDialog)}
+      compactFooter={Boolean(defaultAccountDialog || connectPage)}
+      disabled={disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim()}
       onBack={onCancel}
       onConnected={() => {}}
-      testConnection={async () => false}
-      managedAccount={{ draft: dialogFields ? { method: draftMethod, setMethod: setDraftMethod, apiKey: draftKey, setApiKey: setDraftKey } : undefined, preparingEnvironment: loading, providerDialog, accessSettings: providerDialog ? defaults : undefined, defaultAccountDialog, connectPage, onOtherModels, accountFields: dialogFields ? accountFields : undefined, advancedProviders, intent, nameForMethod, initialMethod, fixedMethod: fixedMethod ?? Boolean(connectionId), disabled: disabled || loading || Boolean(environmentError) || Boolean(loadError) || !name.trim(), onComplete: (result) => { void client.invalidateQueries({ queryKey: ["ai-connections", companyId] }); void client.invalidateQueries({ queryKey: ["tools"] }); onComplete(result); } }}
+      managedAccount={{
+        intent,
+        nameForMethod,
+        onOtherModels,
+        onComplete: (result) => {
+          void client.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+          void client.invalidateQueries({ queryKey: ["tools"] });
+          onComplete(result);
+        },
+      }}
     />}
   </div>;
 }

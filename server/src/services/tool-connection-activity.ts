@@ -11,6 +11,8 @@ import type {
   ToolConnectionLifecycleEventType,
 } from "@paperclipai/shared";
 
+import { userDisplayName } from "./user-display-name.js";
+
 /** Activity-log actions rendered as connection lifecycle rows. */
 export const CONNECTION_LIFECYCLE_ACTIONS = [
   "tool_app.connected",
@@ -68,7 +70,7 @@ type ListConnectionLifecycleEventsInput = {
 };
 
 function userFallbackName(userId: string): string {
-  if (userId === "local-board") return "Board";
+  if (userId === "local-board") return "Local user";
   return userId;
 }
 
@@ -217,7 +219,7 @@ export async function listConnectionLifecycleEvents(
   ]);
   const agentNames = new Map(agentRows.map((agent) => [agent.id, agent.name]));
   const userNames = new Map(
-    userRows.map((user) => [user.id, user.name?.trim() || user.email?.trim() || user.id]),
+    userRows.map((user) => [user.id, userDisplayName(user.id, user.name)?.trim() || user.email?.trim() || user.id]),
   );
 
   return limited.map((item) => {
@@ -227,7 +229,7 @@ export async function listConnectionLifecycleEvents(
       actorDisplayName = agentNames.get(item.actorId) ?? null;
     } else if (item.actorType === "user" && item.actorId) {
       actorDisplayName = item.actorId === "board"
-        ? "The board"
+        ? "User"
         : userNames.get(item.actorId) ?? userFallbackName(item.actorId);
     }
     return { ...item, actorDisplayName };

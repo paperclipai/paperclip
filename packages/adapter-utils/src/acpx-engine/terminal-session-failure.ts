@@ -21,8 +21,8 @@ export function classifyToolDefinitionFailure(
   failure: AcpxTerminalSessionFailure,
 ): Pick<AdapterExecutionResult, "errorCode" | "errorFamily"> | null {
   const text = `${failure.title ?? ""}\n${failure.details ?? ""}`;
-  const definitionPath = /\btools(?:\.\d+|\[\d+\])(?:\.(?:custom|function))?\.(?:name|input_schema|parameters|description|type)\b/i;
-  const validation = /at most|too long|max(?:imum)?[_ ]?length|invalid|not valid|must|should|schema|validation|unsupported/i;
+  const definitionPath = /\btools(?:\.\d+|\[\d+\])(?:\.(?:function_declarations(?:\.\d+|\[\d+\])|function|custom))?\.(?:name|input_schema|parameters|description|type)\b/i;
+  const validation = /at most|too long|max(?:imum)?[_ ]?length|invalid|not valid|must|should|schema|validation|unsupported|missing field/i;
   const namedDefinition = /(?:invalid|unsupported)\s+(?:tool|function)\s+(?:definition|schema|name)|invalid schema for (?:function|tool)/i;
   if ((definitionPath.test(text) && validation.test(text)) || namedDefinition.test(text)) {
     return { errorCode: "provider_tool_definition_invalid", errorFamily: "configuration" };

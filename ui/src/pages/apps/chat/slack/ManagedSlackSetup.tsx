@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SetupWizardFooter } from "@/components/SetupWizard";
 import type { OwnSlackAppSetup } from "./OwnSlackAppSetup";
+import { SlackConnectingCard, slackConnectingLabel } from "./SlackConnectingCard";
 import { sanitizedSetupErrorMessage } from "../chat-setup-error";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -129,15 +130,17 @@ export function ManagedSlackSetup({ endpoint, agent, disabled, saveDetails, onSa
     : code === "slack_creation_uncertain" ? "Slack may have created your app. Check Slack app settings before trying again."
     : slackRegistrationErrorMessage(code);
   const message = error ?? (endpoint.setup?.slackManagerError ? setupError(endpoint.setup.slackManagerError) : null) ?? ((choicesView.kind === "error") ? "Couldn't load your Slack workspaces. Try again." : registration?.errorCode ? setupError(registration.errorCode) : null);
+  const resolvedAgent = agent ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName };
+  const connectingLabel = slackConnectingLabel({ busy, needsAuthorization, creating });
   return <div className="space-y-5">
     {authorizationWindow.fallback}
     {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
-    {busy || choices.isPending || creating ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{busy ? needsAuthorization ? "Opening Slack…" : "Connecting your agent…" : creating ? "Setting up your Slack app…" : "Loading Slack…"}</p>
+    {busy || choices.isPending || creating ? <SlackConnectingCard agent={resolvedAgent} label={connectingLabel} />
       : !choices.data?.managedAvailable ? <p className="text-sm">Managed Slack setup is unavailable. Try again later.</p>
       : reconnectWorkspace || workspaces.length === 0 ? null : <Card className="mx-auto flex w-full max-w-md flex-col items-center gap-6 px-8 py-10 text-center">
         <div className="flex items-center justify-center gap-4">
           <div className={cn("flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40", ANALYTICS_MASK_CLASS)}>
-            <AgentAvatar agent={agent ?? { id: endpoint.assignedAgentId, name: endpoint.assignedAgentName }} size={48} />
+            <AgentAvatar agent={resolvedAgent} size={48} />
           </div>
           <ArrowRight aria-hidden="true" className="size-5 shrink-0 text-muted-foreground" />
           <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/40">

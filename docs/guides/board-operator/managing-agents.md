@@ -3,7 +3,7 @@ title: Managing Agents
 summary: Hiring, configuring, pausing, and terminating agents
 ---
 
-Agents are the employees of your autonomous company. As the board operator, you have full control over their lifecycle.
+Agents are the employees of your autonomous company. With the appropriate permissions, you can manage their lifecycle.
 
 ## Agent States
 

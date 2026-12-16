@@ -1,0 +1,254 @@
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseNativeExecutionInput } from "@paperclipai/paperclip-runner";
+import type { Db } from "@paperclipai/db";
+import * as assignedMcpToolsModule from "./assigned-mcp-tools.js";
+import * as currentWakeCommentsModule from "./current-wake-comments.js";
+import * as nativeReviewAssignmentModule from "./native-review-participant.js";
+import * as runtimeApiModule from "../../runtime-api.js";
+import { createRunnerdBackend } from "./native-session-executor.js";
+
+function makeExecution(cwd: string, runId: string) {
+  return parseNativeExecutionInput({
+    schema: "paperclip.native-execution-input.v1",
+    binding: {
+      companyId: "00000000-0000-4000-8000-000000000001",
+      agentId: "00000000-0000-4000-8000-000000000002",
+      issueId: "00000000-0000-4000-8000-000000000003",
+      runId,
+      executionWorkspaceId: "workspace-1",
+    },
+    workspace: {
+      cwd,
+      branchName: null,
+      repoUrl: null,
+      repoRef: null,
+    },
+    task: {
+      identifier: "PAP-SPEED",
+      title: "Reply briefly",
+      description: null,
+      prompt: "Reply briefly.",
+      workMode: "standard",
+    },
+    provider: {
+      kind: "codex",
+      model: "gpt-5.4",
+    },
+    session: {
+      driverKind: "codex_app_server",
+      protocolVersion: 1,
+      normalizedSessionId: `session-${runId}`,
+      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+    },
+    completionContract: {
+      id: "contract",
+      sha256: "sha",
+      schemaVersion: "paperclip.completion-contract.v1",
+      contract: {
+        revision: "1",
+        objective: "Reply briefly.",
+        criteria: [{ id: "objective", requirement: "The session completes." }],
+      },
+    },
+    interactionResponses: [],
+    credentialBindings: [],
+  });
+}
+
+function makeFakeDb(reviewContextSnapshot: Record<string, unknown> | null = null): Db {
+  const selectChain = (rows: unknown[]) => ({
+    from: () => ({
+      innerJoin: () => ({
+        where: () => ({
+          limit: () => Promise.resolve(rows),
+        }),
+      }),
+      where: () => {
+        const result = Promise.resolve(rows) as Promise<unknown[]> & {
+          limit: () => Promise<unknown[]>;
+          orderBy: () => { limit: () => Promise<unknown[]> };
+        };
+        result.limit = () => Promise.resolve(rows);
+        result.orderBy = () => ({ limit: () => Promise.resolve(rows) });
+        return result;
+      },
+    }),
+  });
+  let selectCall = 0;
+  return {
+    select: (fields?: Record<string, unknown>) => {
+      selectCall += 1;
+      if (fields && "contextSnapshot" in fields) {
+        return selectChain(reviewContextSnapshot ? [{ contextSnapshot: reviewContextSnapshot }] : []);
+      }
+      return selectChain([]);
+    },
+    transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+      select: () => selectChain([]),
+      insert: () => ({ values: () => ({ onConflictDoNothing: () => Promise.resolve([]) }) }),
+      update: () => ({ set: () => ({ where: () => Promise.resolve([]) }) }),
+    }),
+    insert: () => ({ values: () => ({ onConflictDoNothing: () => Promise.resolve([]) }) }),
+    update: () => ({ set: () => ({ where: () => Promise.resolve([]) }) }),
+    delete: () => ({ where: () => Promise.resolve([]) }),
+    __selectCallCount: () => selectCall,
+  } as unknown as Db;
+}
+
+describe("backend setup speed optimizations", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function withTempStateAndWorkspace() {
+    vi.spyOn(runtimeApiModule, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
+    vi.spyOn(assignedMcpToolsModule, "getAssignedMcpGateway").mockReturnValue({} as never);
+    const dir = await mkdtemp(join(tmpdir(), "paperclip-backend-setup-speed-"));
+    tempDirs.push(dir);
+    const fakeRunnerBinary = join(dir, "paperclip-runnerd");
+    await writeFile(fakeRunnerBinary, "#!/bin/sh\nexit 0\n");
+    await chmod(fakeRunnerBinary, 0o755);
+    const prevStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    const prevRunnerBinary = process.env.PAPERCLIP_RUNNER_BINARY;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = join(dir, "state");
+    process.env.PAPERCLIP_RUNNER_BINARY = fakeRunnerBinary;
+    return {
+      workspace: dir,
+      restore: () => {
+        if (prevStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+        else process.env.PAPERCLIP_RUNNER_STATE_DIR = prevStateDir;
+        if (prevRunnerBinary === undefined) delete process.env.PAPERCLIP_RUNNER_BINARY;
+        else process.env.PAPERCLIP_RUNNER_BINARY = prevRunnerBinary;
+      },
+    };
+  }
+
+  it("skips duplicate wake_binding lookup when preResolvedWakeComments is provided", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      const wakeSpy = vi.spyOn(currentWakeCommentsModule, "resolveCurrentWakeCommentsBinding")
+        .mockResolvedValue(null);
+      const runId1 = "10000000-0000-4000-8000-000000000001";
+      const runId2 = "10000000-0000-4000-8000-000000000002";
+
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, runId1),
+        runnerInstanceId: "runner-1",
+        preResolvedWakeComments: { value: null },
+      });
+      expect(wakeSpy).not.toHaveBeenCalled();
+
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, runId2),
+        runnerInstanceId: "runner-2",
+      });
+      expect(wakeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("parallelizes prepareRunnerEnvironment and assigned_mcp discovery and records controller spans", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      let envStarted = false;
+      let mcpStarted = false;
+      let overlapObserved = false;
+      const recordedPhases: string[] = [];
+
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockImplementation(async () => {
+        mcpStarted = true;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        if (envStarted) overlapObserved = true;
+        return {
+          definitions: () => [],
+          has: () => false,
+          execute: async () => ({ result: null }),
+          close: () => {},
+        };
+      });
+
+      const runId = "10000000-0000-4000-8000-000000000003";
+      const timeController = async <T>(phase: string, work: () => T | Promise<T>): Promise<T> => {
+        recordedPhases.push(phase);
+        return await work();
+      };
+
+      await createRunnerdBackend({
+        db: makeFakeDb(),
+        execution: makeExecution(env.workspace, runId),
+        runnerInstanceId: "runner-3",
+        preResolvedWakeComments: { value: null },
+        timeController: timeController as never,
+        runnerEnvironment: {
+          PAPERCLIP_NATIVE_MCP_NAME: "assigned",
+          PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_123",
+          PAPERCLIP_NATIVE_MCP_TOKEN: "tok_123",
+        },
+        prepareRunnerEnvironment: async () => {
+          envStarted = true;
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          if (mcpStarted) overlapObserved = true;
+          return {
+            PAPERCLIP_NATIVE_MCP_NAME: "assigned",
+            PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_123",
+            PAPERCLIP_NATIVE_MCP_TOKEN: "tok_123",
+          };
+        },
+      });
+
+      expect(overlapObserved).toBe(true);
+      expect(recordedPhases).toContain("assigned_mcp");
+      expect(recordedPhases).toContain("tool_authority");
+      expect(recordedPhases).not.toContain("wake_binding");
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("closes speculatively started assigned_mcp tools on nativeReview runs", async () => {
+    const env = await withTempStateAndWorkspace();
+    try {
+      const closeSpy = vi.fn();
+      vi.spyOn(assignedMcpToolsModule, "createAssignedMcpTools").mockResolvedValue({
+        definitions: () => [{ name: "assigned_secret_tool", description: "test", inputSchema: { type: "object" } }],
+        has: () => true,
+        execute: async () => ({ result: null }),
+        close: closeSpy,
+      });
+      vi.spyOn(nativeReviewAssignmentModule, "getNativeReviewAssignment").mockResolvedValue({
+        reviewId: "rev-1",
+      } as never);
+
+      const runId = "10000000-0000-4000-8000-000000000004";
+      await createRunnerdBackend({
+        db: makeFakeDb({
+          nativeReviewInteractionId: "00000000-0000-4000-8000-000000000099",
+          nativeReviewDecisionId: "00000000-0000-4000-8000-000000000098",
+        }),
+        execution: makeExecution(env.workspace, runId),
+        runnerInstanceId: "runner-4",
+        preResolvedWakeComments: { value: null },
+        runnerEnvironment: {
+          PAPERCLIP_NATIVE_MCP_NAME: "assigned",
+          PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1:3100/mcp/gateways/gw_123",
+          PAPERCLIP_NATIVE_MCP_TOKEN: "tok_123",
+        },
+      });
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      env.restore();
+    }
+  });
+});

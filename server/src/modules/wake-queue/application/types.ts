@@ -29,6 +29,7 @@ export type RunSnapshot = {
    * or an agent pause. Release must not immediately re-queue such a run.
    */
   operatorStopped?: boolean;
+  configurationRestored?: boolean;
   retryableBeforeProviderWork?: boolean;
   executionRetryAccounting?: Record<string, unknown> | null;
 };

@@ -1,9 +1,24 @@
-import { and, eq } from "drizzle-orm";
-import { assets, caseAttachments, heartbeatRuns, issues, issueAttachments, runnerApiResponseReservations, type Db } from "@paperclipai/db";
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  assets,
+  heartbeatRuns,
+  issues,
+  issueAttachments,
+  recordAttachments,
+  recordDatabasePermissions,
+  recordDatabases,
+  runnerApiResponseReservations,
+  type Db,
+  type RecordDatabasePermissionRow,
+} from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
-import { canActorReadCase } from "./case-access.js";
+import {
+  evaluateEffectivePermissions,
+  resolveRecordServiceActorFromAuthorizationActor,
+  toAuthorizationActorForRecords,
+} from "./records/common.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -56,16 +71,86 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
       type: "issue", companyId: asset.companyId, issueId: attachment.issueId,
     } })).allowed) return false;
   }
-  const caseLinks = await db.select({ caseId: caseAttachments.caseId }).from(caseAttachments)
-    .where(and(eq(caseAttachments.assetId, asset.id), eq(caseAttachments.companyId, asset.companyId)));
-  // A retained asset must not become company-readable when a case link is removed.
-  // The upload namespace independently retains its original case identity.
-  if (namespace(asset) === "cases") {
-    if (!sourceIssueId || !isUuidLike(sourceIssueId)
-      || !(await canActorReadCase(db, actor, { id: sourceIssueId, companyId: asset.companyId }))) return false;
+  if (namespace(asset) === "cases") return false;
+
+  const recBindings = await db
+    .select({
+      database: recordDatabases,
+    })
+    .from(recordAttachments)
+    .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+    .where(
+      and(
+        eq(recordAttachments.assetId, asset.id),
+        eq(recordAttachments.companyId, asset.companyId),
+      ),
+    );
+  const boundDatabases = recBindings
+    .map((b) => b.database)
+    .filter((d): d is NonNullable<typeof d> => d != null);
+
+  if (boundDatabases.length > 0 || namespace(asset) === "records") {
+    if (
+      actor.type === "agent" &&
+      actor.keyScope &&
+      actor.keyScope.kind !== "standard"
+    ) {
+      return false;
+    }
+    const recordActor = await resolveRecordServiceActorFromAuthorizationActor(
+      db,
+      actor,
+      asset.companyId,
+    );
+    if (
+      actor.type === "agent" &&
+      !(
+        await access.decide({
+          actor: toAuthorizationActorForRecords(recordActor, asset.companyId),
+          action: "company_scope:read",
+          resource: { type: "company", companyId: asset.companyId },
+        })
+      ).allowed
+    ) {
+      return false;
+    }
+    if (boundDatabases.length === 0) {
+      return actor.type === "board"
+        ? actor.source === "local_implicit" ||
+            Boolean(actor.isInstanceAdmin) ||
+            Boolean(actor.userId && actor.userId === asset.createdByUserId)
+        : actor.type === "agent" &&
+            Boolean(actor.agentId && actor.agentId === asset.createdByAgentId);
+    }
+    const boundDbIds = [...new Set(boundDatabases.map((d) => d.id))];
+    const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
+    if (boundDbIds.length > 0) {
+      const permRows = await db
+        .select()
+        .from(recordDatabasePermissions)
+        .where(
+          and(
+            eq(recordDatabasePermissions.companyId, asset.companyId),
+            inArray(recordDatabasePermissions.databaseId, boundDbIds),
+          ),
+        );
+      for (const p of permRows) {
+        const list = permsByDbId.get(p.databaseId) ?? [];
+        list.push(p);
+        permsByDbId.set(p.databaseId, list);
+      }
+    }
+
+    const canReadAtLeastOne = boundDatabases.some(
+      (database) =>
+        evaluateEffectivePermissions(
+          recordActor,
+          database,
+          permsByDbId.get(database.id) ?? [],
+        ).read,
+    );
+    if (!canReadAtLeastOne) return false;
   }
-  for (const link of caseLinks) {
-    if (!(await canActorReadCase(db, actor, { id: link.caseId, companyId: asset.companyId }))) return false;
-  }
+
   return true;
 }

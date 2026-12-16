@@ -1,6 +1,6 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
-import { nativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
+import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
@@ -353,8 +353,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           const deferred = await db.transaction(async tx => {
 
 
-            const candidates = nativeResponsePresentationCandidates(scope).as("pending_native_completion_reply");
-            const [response] = await tx.select().from(candidates);
+            const [response] = await readNativeResponsePresentationCandidates(tx, scope);
             if (!response || Date.now() >= presentationDeadline) return false;
             await notifyNativeResponsePresentation(tx, scope);
             const updated = await tx.update(deliveries).set({ nextAttemptAt: new Date(Math.min(presentationDeadline, Math.max(

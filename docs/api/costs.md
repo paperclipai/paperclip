@@ -81,9 +81,19 @@ Budgets count billed cost in cents (`billed_cents`). Usage with the billing type
 
 ```
 GET /api/companies/{companyId}/budgets/overview
+GET /api/companies/{companyId}/budgets/overview?scopeType=agent&scopeId={agentId}
 ```
 
-Returns every budget policy with its observed spend, status (`ok`, `warning`, or `hard_stop`), and window. Also returns the open budget incidents and the number of paused agents and projects.
+Returns budget policies with their observed spend, status (`ok`, `warning`, or `hard_stop`), and window, along with open budget incidents and counts of paused agents, paused projects, and pending incident approvals.
+
+Without query parameters, returns every budget policy and open budget incident for the company. To scope the overview to a single target, pass both `scopeType` and `scopeId`:
+
+| Query parameter | Accepted values | Meaning |
+|-----------------|-----------------|---------|
+| `scopeType` | `company`, `agent`, or `project` | Target scope kind. Must be paired with `scopeId` |
+| `scopeId` | UUID | Target company, agent, or project ID. Must be paired with `scopeType` |
+
+Passing only one parameter or an invalid value returns `400`. When filtered, `policies` and `activeIncidents` include only records for that scope, and `pausedAgentCount`, `pausedProjectCount`, and `pendingApprovalCount` are computed from those filtered results.
 
 ### Set Company Budget
 

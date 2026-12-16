@@ -69,11 +69,20 @@ export function nativeEffectiveRunTerminalStateSqlText(resultJson: string, field
     then '${SETTLED[field]}' else ${resultJson}->'terminal'->>'${field}' end)`;
 }
 
+const settledTerminalJson = sql`${JSON.stringify(SETTLED)}::jsonb`.inlineParams();
+const acceptedOutcomeJson = sql`${JSON.stringify({ schema: SCHEMA, cause: CAUSE, ...SETTLED })}::jsonb`.inlineParams();
+
+function acceptedOutcomeCondition(resultJson: AnyColumn | SQL) {
+  return sql`${resultJson}->'acceptedOutcome' @> ${acceptedOutcomeJson}`;
+}
+
 export function nativeEffectiveRunTerminalStateSql(resultJson: AnyColumn | SQL, field: TerminalField = "runTerminalState"): SQL<string> {
-  const outcome = sql`${resultJson}->${NATIVE_ACCEPTED_OUTCOME_KEY}`;
-  return sql<string>`(case when ${outcome}->>'schema' = ${SCHEMA} and ${outcome}->>'cause' = ${CAUSE}
-    and ${outcome}->>'runTerminalState' = 'succeeded' and ${outcome}->>'turnTerminalState' = 'completed'
+  return sql<string>`(case when ${acceptedOutcomeCondition(resultJson)}
     then ${SETTLED[field]} else ${resultJson}->'terminal'->>${field} end)`;
+}
+
+export function nativeSuccessfulTerminalCondition(resultJson: AnyColumn | SQL) {
+  return sql`(${acceptedOutcomeCondition(resultJson)} or ${resultJson}->'terminal' @> ${settledTerminalJson})`;
 }
 
 /** A transient refusal came from the remote model service and the turn ended cleanly, so the warm process stays usable. */

@@ -1,8 +1,9 @@
+import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { and, asc, eq, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { alias, unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -49,10 +50,12 @@ import type {
   AttentionTriageAttribution,
   AttentionViewCounts,
   AttentionWorkspaceRef,
+  IssueThreadInteraction,
   IssueThreadInteractionEffectiveResolverPolicySource,
   IssueThreadInteractionResolverPolicyProvenance,
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -65,6 +68,9 @@ import { humanCreatedIssueCondition } from "./issue-participation.js";
 import { attentionAlreadyClosedError } from "./attention-already-closed.js";
 import { inboxDismissalService } from "./inbox-dismissals.js";
 import { assertInteractionRoutingRecipientAllowed, issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { presentReviewQuestion } from "./question-interaction-answers.js";
+import { isCloudSupportSession } from "./cloud-support-session.js";
+import { interactionsCarryingGoogleWorkspaceAction } from "./tool-access/connections/google-content-retention.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
@@ -80,6 +86,7 @@ import {
   planDocumentMap,
   resolveTiedBlockedRootWinners,
   type BlockingIssueSummary,
+  type DeferredIssueContext,
   type IssueSubjectRow,
   type IssueSummaryRow,
   type PlanDocumentSummary,
@@ -225,7 +232,7 @@ function activeDismissalState(
  */
 export function stripMarkdown(value: string) {
   return value
-    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)/g, " ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
@@ -1653,7 +1660,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 issueId: approval.linkedIssueId ?? null,
               },
             },
-            whyNow: "Approval is pending a board decision.",
+            whyNow: "Approval is pending a user decision.",
             decisionVerbs: decisionVerbs(
               { id: "approve", label: "Approve", description: "Approve the request." },
               { id: "reject", label: "Reject", description: "Reject the request." },
@@ -1768,7 +1775,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 bundleTitle: decision.bundleId ? bundleTitleMap.get(decision.bundleId) ?? null : null,
               },
             },
-            whyNow: "An agent decision is waiting for a board response.",
+            whyNow: "An agent decision is waiting for a user response.",
             decisionVerbs: decisionVerbs({ id: "decide", label: "Review", description: "Review and choose an option." }),
             inlineResolvable: true,
             entryRule: "decisions.status = 'open'",
@@ -1835,6 +1842,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         for (const recovery of recoveryRows) {
+          const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
           const isProviderLimit = recovery.cause === "native_provider_usage_limit";
@@ -1862,7 +1870,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               kind: "recovery_action",
               id: recovery.id,
               companyId,
-              title: recovery.nextAction,
+              title: shownNextAction,
               identifier: null,
               status: recovery.status,
               href: recoveryIssue ? issueHref(prefix, recoveryIssue) : sourceIssue ? issueHref(prefix, sourceIssue) : null,
@@ -1894,7 +1902,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(recovery.updatedAt),
             relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
             ...issueContext(sourceIssue),
-            detail: genericDetail(recovery.nextAction, []),
+            detail: genericDetail(shownNextAction, []),
           }), {
             issueId: recovery.sourceIssueId,
             ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
@@ -2130,7 +2138,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             : null);
         }
 
-        for (const run of survivingFailedRows) {
+        const hiddenRuns = await runsHiddenFromSupportSession(readDb, options.actor, companyId, survivingFailedRows.map((run) => run.id));
+        for (const row of survivingFailedRows) {
+          const run = hiddenRuns.has(row.id) ? { ...row, error: null, exhaustionMessage: null } : row;
           const issueId = run.boundTaskId ?? readRunIssueId(run.contextSnapshot);
           const scheduledLimit = scheduledByRun.get(run.id);
           const issue = issueId ? getExecutionIssue(issueId) : null;
@@ -2273,6 +2283,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           ? [agent.lastRunId] : []);
         for (const run of await recoveredProviderRuns(readDb, companyId, unresolvedErrors, readCondition)) knownLimitRuns.add(run.id);
         for (const agent of erroredAgents) {
+          const shownError = withoutAgentErrorForSupportSession(options.actor, agent).errorReason;
           if (agent.lastRunId && knownLimitRuns.has(agent.lastRunId) && agent.lastError && agent.errorReason
             && (agent.errorReason === agent.lastError || agent.errorReason === agent.lastError.slice(0, 499) + "…")) continue;
           const dedupKey = `agent_error:${agent.id}`;
@@ -2287,7 +2298,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               identifier: null,
               status: agent.status,
               href: `/${prefix}/agents/${agent.id}`,
-              metadata: { role: agent.role, errorReason: agent.errorReason },
+              metadata: { role: agent.role, errorReason: shownError },
             },
             whyNow: "Agent is in error status and needs operator action or dismissal.",
             // PAP-749 Rule 7: the fix happens on the agent page; hiding the alert
@@ -2307,7 +2318,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             detail: {
               kind: "agent_error",
               agentName: agent.name,
-              failureReasonExcerpt: excerpt(agent.errorReason),
+              failureReasonExcerpt: excerpt(shownError),
               images: [],
             },
           }), { issueId: null, companyScoped: true }, {
@@ -2409,24 +2420,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return resolvedItems;
       });
 
-      const collectedItems = currentItems.sort(compareAttentionItems);
-      const enrichedItems = await timing.time("enrichment", async (setEnrichAttrs) => {
-        if (includeQueues) {
-          const { queueRows, triageRows, materialized } = await materializeAndReadQueueAndTriage(
-            db,
-            readDb,
-            companyId,
-            collectedItems,
-          );
-          setEnrichAttrs({ "attention.read.queue_materialized": materialized });
-          // Defer agent-name presentation hydration to the final visible page.
-          return enrichAttentionItems(db, companyId, collectedItems, now, { queueRows, triageRows });
-        }
-        // Summary/taskIndex reads without a queue filter only need archived and
-        // active-snooze flags; keep GET /attention/summary strictly read-only.
-        return enrichAttentionItemsForSummary(readDb, companyId, collectedItems, now);
-      });
-
       const activitySince = parseActivityBoundary(options.activitySince, "activitySince");
       const activityUntil = parseActivityBoundary(options.activityUntil, "activityUntil");
       if (activitySince != null && activityUntil != null && activitySince > activityUntil) {
@@ -2434,62 +2427,103 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       }
       const queueKey = options.queue?.trim() || null;
       const hiddenForViewer = (item: AttentionItem) => item.dismissal?.isActive === true;
-      // Rule 11: evidence shows and hides with its lead, so archiving, snoozing
-      // or filtering the one card never leaves part of the obligation behind.
-      const enrichedById = new Map(enrichedItems.map((item) => [item.id, item]));
-      const obligationLeadOf = (item: AttentionItem) =>
-        isObligationEvidence(item) ? enrichedById.get(item.obligationLeadId!) ?? item : item;
       const automatic = (item: AttentionItem) => Boolean(item.providerLimit && item.providerLimit.state !== "needs_retry");
       const waitingForViewer = (item: AttentionItem) => hiddenForViewer(item)
         ? item.dismissal?.kind === "snooze"
         : automatic(item) && (item.audience.kind !== "user" || item.audience.userId === options.userId);
-      const visibleItems = enrichedItems.filter((member) => {
-        const item = obligationLeadOf(member);
-        if (view === "waiting") {
-          if (!waitingForViewer(item)) return false;
-        } else if (view === "archived") {
-          if (!hiddenForViewer(item)) return false;
-        } else {
-          if (view !== "all" && !audienceMatchesView(item.audience, view, options.userId)) return false;
-          if (!includeDismissed && (hiddenForViewer(item) || automatic(item))) return false;
+
+      const collectedItems = currentItems.sort(compareAttentionItems);
+      let waitingCount = 0;
+      let nextSnoozeAt: string | null = null;
+      const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
+
+      const visibleItems = await timing.time("enrichment", async (setEnrichAttrs) => {
+        // First read lightweight archived + active-snooze flags across the full
+        // company snapshot so `viewCounts`, `waitingCount`, and `nextSnoozeAt`
+        // stay identical across every view without running queue materialization
+        // or `decision_retention` write-sync on off-view cards.
+        const summaryItems = await enrichAttentionItemsForSummary(readDb, companyId, collectedItems, now);
+        // Rule 11: evidence shows and hides with its lead, so archiving, snoozing
+        // or filtering the one card never leaves part of the obligation behind.
+        const summaryById = new Map(summaryItems.map((item) => [item.id, item]));
+        const summaryLeadOf = (item: AttentionItem) =>
+          isObligationEvidence(item) ? summaryById.get(item.obligationLeadId!) ?? item : item;
+
+        // One count per view for the switch, the Unassigned banner and the shared
+        // badge. Counted before the view, date and queue
+        // filters and pagination, so every surface reads the same numbers. The
+        // three audience views and Everyone skip the cards this person archived
+        // or snoozed; the Archived tab counts exactly those. Only For
+        // you is the badge. Each obligation counts once, as its lead.
+        for (const item of summaryItems) {
+          if (summaryLeadOf(item) !== item) continue;
+          if (item.archivedAt) continue;
+          if (item.snoozedUntil && timestamp(item.snoozedUntil) > now) continue;
+          if (waitingForViewer(item)) waitingCount++;
+          if (hiddenForViewer(item)) {
+            viewCounts.archived += 1;
+            const until = item.dismissal?.snoozedUntil;
+            if (until && (!nextSnoozeAt || until < nextSnoozeAt)) nextSnoozeAt = until;
+            continue;
+          }
+          if (automatic(item)) continue;
+          for (const countedView of ATTENTION_PERSONAL_VIEWS) {
+            if (countedView === "archived") continue;
+            if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
+          }
         }
-        if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
-        if (!includeDismissed && item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
-        const activity = timestamp(item.activityAt);
-        if (activitySince != null && activity < activitySince) return false;
-        if (activityUntil != null && activity > activityUntil) return false;
-        if (queueKey && !item.queues.some((queue) => queue.key === queueKey)) return false;
-        return true;
+
+        const viewMatchedItems = summaryItems.filter((member) => {
+          const item = summaryLeadOf(member);
+          if (view === "waiting") {
+            if (!waitingForViewer(item)) return false;
+          } else if (view === "archived") {
+            if (!hiddenForViewer(item)) return false;
+          } else {
+            if (view !== "all" && !audienceMatchesView(item.audience, view, options.userId)) return false;
+            if (!includeDismissed && (hiddenForViewer(item) || automatic(item))) return false;
+          }
+          if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
+          if (!includeDismissed && item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
+          const activity = timestamp(item.activityAt);
+          if (activitySince != null && activity < activitySince) return false;
+          if (activityUntil != null && activity > activityUntil) return false;
+          return true;
+        });
+
+        if (!includeQueues) {
+          return viewMatchedItems;
+        }
+
+        const { queueRows, triageRows, materialized } = await materializeAndReadQueueAndTriage(
+          db,
+          readDb,
+          companyId,
+          viewMatchedItems,
+        );
+        setEnrichAttrs({ "attention.read.queue_materialized": materialized });
+        // Defer agent-name presentation hydration to the final visible page.
+        const enrichedCandidates = await enrichAttentionItems(
+          db,
+          companyId,
+          viewMatchedItems,
+          now,
+          { queueRows, triageRows },
+        );
+        const enrichedById = new Map(enrichedCandidates.map((item) => [item.id, item]));
+        const enrichedLeadOf = (item: AttentionItem) =>
+          isObligationEvidence(item) ? enrichedById.get(item.obligationLeadId!) ?? item : item;
+        return enrichedCandidates.filter((member) => {
+          const item = enrichedLeadOf(member);
+          if (options.archived === true ? !item.archivedAt : Boolean(item.archivedAt)) return false;
+          if (!includeDismissed && item.snoozedUntil && timestamp(item.snoozedUntil) > now) return false;
+          if (queueKey && !item.queues.some((queue) => queue.key === queueKey)) return false;
+          return true;
+        });
       });
 
       const countsBySourceKind = emptyCounts();
       for (const item of visibleItems) countsBySourceKind[item.sourceKind] += 1;
-      // One count per view for the switch, the Unassigned banner and the shared
-      // badge (PAP-749 plan §1, Rule 5). Counted before the view, date and queue
-      // filters and pagination, so every surface reads the same numbers. The
-      // three audience views and Everyone skip the cards this person archived
-      // or snoozed; the Archived tab counts exactly those (plan §3). Only For
-      // you is the badge. Each obligation counts once, as its lead (Rule 11).
-      let waitingCount = 0;
-      let nextSnoozeAt: string | null = null;
-      const viewCounts: AttentionViewCounts = { mine: 0, unassigned: 0, company: 0, archived: 0, all: 0 };
-      for (const item of enrichedItems) {
-        if (obligationLeadOf(item) !== item) continue;
-        if (item.archivedAt) continue;
-        if (item.snoozedUntil && timestamp(item.snoozedUntil) > now) continue;
-        if (waitingForViewer(item)) waitingCount++;
-        if (hiddenForViewer(item)) {
-          viewCounts.archived += 1;
-          const until = item.dismissal?.snoozedUntil;
-          if (until && (!nextSnoozeAt || until < nextSnoozeAt)) nextSnoozeAt = until;
-          continue;
-        }
-        if (automatic(item)) continue;
-        for (const countedView of ATTENTION_PERSONAL_VIEWS) {
-          if (countedView === "archived") continue;
-          if (audienceMatchesView(item.audience, countedView, options.userId)) viewCounts[countedView] += 1;
-        }
-      }
 
       const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
       const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, viewCounts, countsBySourceKind };
@@ -2563,15 +2597,19 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // Hydrate presentation-only metadata (project/workspace, attachments,
       // plan documents, blocking-issue banners, agent names, transfer actors,
-      // and training examples) only for the final returned page in one wave.
+      // inline thread interactions, and training examples) only for the final
+      // returned page in one wave.
       if (items.length > 0) {
         await timing.time("presentation", async () => {
+          const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
           const pageContextIssueIds: string[] = [];
           const pageImageIssueIds: string[] = [];
           const pagePlanDocIssueIds: string[] = [];
           const pageBlockedOwnerIssueIds: string[] = [];
           const pageAgentIds: string[] = [];
-          const trainable: Array<{ sourceKind: "approval" | "interaction"; sourceId: string }> = [];
+          const pageInteractionIds: string[] = [];
+          const trainableApprovals: string[] = [];
+          const trainableInteractions: string[] = [];
 
           for (const item of items) {
             const contextIssueId = contextIssueIdByDedupKey.get(item.dedupKey);
@@ -2587,16 +2625,70 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             const originAgentId = readMetadataAgentId(item);
             if (originAgentId) pageAgentIds.push(originAgentId);
             if (item.decideByAttribution?.agentId) pageAgentIds.push(item.decideByAttribution.agentId);
-            if (options.userId) {
+            if (item.sourceKind === "issue_thread_interaction") {
+              pageInteractionIds.push(item.subject.id);
+            }
+            if (options.userId && UUID_RE.test(item.subject.id)) {
               if (item.sourceKind === "approval") {
-                trainable.push({ sourceKind: "approval", sourceId: item.subject.id });
+                trainableApprovals.push(item.subject.id);
               } else if (item.sourceKind === "issue_thread_interaction") {
-                trainable.push({ sourceKind: "interaction", sourceId: item.subject.id });
+                trainableInteractions.push(item.subject.id);
               }
             }
           }
 
+          const uniqueTrainableApprovals = [...new Set(trainableApprovals)];
+          const uniqueTrainableInteractions = [...new Set(trainableInteractions)];
+          const queryTrainingExamplesForKind = (
+            sourceKind: "approval" | "interaction",
+            sourceIds: readonly string[],
+            userId: string,
+          ) =>
+            readDb
+              .select({
+                id: decisionTrainingExamples.id,
+                sourceKind: decisionTrainingExamples.sourceKind,
+                sourceId: decisionTrainingExamples.sourceId,
+              })
+              .from(decisionTrainingExamples)
+              .where(and(
+                eq(decisionTrainingExamples.companyId, companyId),
+                eq(decisionTrainingExamples.sourceKind, sourceKind),
+                inUuidArray(decisionTrainingExamples.sourceId, sourceIds),
+                eq(decisionTrainingExamples.createdByUserId, userId),
+              ));
+          const loadTrainingExamples = (): Promise<Array<{ id: string; sourceKind: string; sourceId: string }>> => {
+            if (!options.userId) return Promise.resolve([]);
+            if (uniqueTrainableApprovals.length > 0 && uniqueTrainableInteractions.length > 0) {
+              return unionAll(
+                queryTrainingExamplesForKind("approval", uniqueTrainableApprovals, options.userId),
+                queryTrainingExamplesForKind("interaction", uniqueTrainableInteractions, options.userId),
+              );
+            }
+            if (uniqueTrainableApprovals.length > 0) {
+              return queryTrainingExamplesForKind("approval", uniqueTrainableApprovals, options.userId);
+            }
+            if (uniqueTrainableInteractions.length > 0) {
+              return queryTrainingExamplesForKind("interaction", uniqueTrainableInteractions, options.userId);
+            }
+            return Promise.resolve([]);
+          };
+
           const uniqueAgentIds = [...new Set(pageAgentIds)];
+          const preloadedAgentNames = new Map<string, string>();
+          const missingAgentIds: string[] = [];
+          for (const agentId of uniqueAgentIds) {
+            const known = companyAgentMap.get(agentId);
+            if (known) preloadedAgentNames.set(agentId, known.name);
+            else missingAgentIds.push(agentId);
+          }
+          // Support sessions must never receive Google Workspace tool previews;
+          // withhold `item.interaction` on Google review cards so they match
+          // `withoutGoogleReviewsForSupportSession` on `/issues/:id/interactions`.
+          const supportSession = isCloudSupportSession(options.actor);
+          const contextByIssueIdPromise = pageContextIssueIds.length > 0
+            ? loadIssueContextByIds(readDb, companyId, pageContextIssueIds, readCondition, { alreadyReadChecked: true })
+            : Promise.resolve(new Map<string, DeferredIssueContext>());
           const [
             contextByIssueId,
             pageImageMap,
@@ -2604,45 +2696,44 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             pageBlockingMap,
             agentNameById,
             examples,
+            pageInteractionById,
+            googleRestrictedInteractionIds,
           ] = await Promise.all([
-            pageContextIssueIds.length > 0
-              ? loadIssueContextByIds(readDb, companyId, pageContextIssueIds, readCondition)
-              : Promise.resolve(new Map<string, { project: AttentionProjectRef | null; workspace: AttentionWorkspaceRef | null }>()),
+            contextByIssueIdPromise,
             pageImageIssueIds.length > 0
-              ? issueImageMap(readDb, companyId, pageImageIssueIds, readCondition)
+              ? issueImageMap(readDb, companyId, pageImageIssueIds)
               : Promise.resolve(new Map<string, AttentionDetailImage[]>()),
             pagePlanDocIssueIds.length > 0
-              ? planDocumentMap(readDb, companyId, pagePlanDocIssueIds, readCondition)
+              ? planDocumentMap(readDb, companyId, pagePlanDocIssueIds)
               : Promise.resolve(new Map<string, PlanDocumentSummary>()),
             pageBlockedOwnerIssueIds.length > 0
               ? blockingIssueMap(readDb, companyId, pageBlockedOwnerIssueIds, readCondition)
               : Promise.resolve(new Map<string, BlockingIssueSummary>()),
-            uniqueAgentIds.length > 0
+            missingAgentIds.length > 0
               ? readDb
                   .select({ id: agents.id, name: agents.name })
                   .from(agents)
-                  .where(and(eq(agents.companyId, companyId), inArray(agents.id, uniqueAgentIds)))
-                  .then((rows) => new Map(rows.map((row) => [row.id, row.name] as const)))
-              : Promise.resolve(new Map<string, string>()),
-            options.userId && trainable.length > 0
-              ? readDb
-                  .select({
-                    id: decisionTrainingExamples.id,
-                    sourceKind: decisionTrainingExamples.sourceKind,
-                    sourceId: decisionTrainingExamples.sourceId,
+                  .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, missingAgentIds)))
+                  .then((rows) => {
+                    for (const row of rows) preloadedAgentNames.set(row.id, row.name);
+                    return preloadedAgentNames;
                   })
-                  .from(decisionTrainingExamples)
-                  .where(and(
-                    eq(decisionTrainingExamples.companyId, companyId),
-                    eq(decisionTrainingExamples.createdByUserId, options.userId),
-                    inArray(decisionTrainingExamples.sourceId, trainable.map((entry) => entry.sourceId)),
-                  ))
-              : Promise.resolve([] as Array<{ id: string; sourceKind: string; sourceId: string }>),
+              : Promise.resolve(preloadedAgentNames),
+            loadTrainingExamples(),
+            pageInteractionIds.length > 0
+              ? issueThreadInteractionService(readDb).listByIds(companyId, pageInteractionIds, {
+                  preloadedIssuesById: contextByIssueIdPromise,
+                })
+              : Promise.resolve(new Map<string, IssueThreadInteraction>()),
+            pageInteractionIds.length > 0 && supportSession
+              ? interactionsCarryingGoogleWorkspaceAction(readDb, companyId, pageInteractionIds)
+              : Promise.resolve(new Set<string>()),
             // "Transferred by @x" on cards that reached their viewer via transfer.
             attachTransferredBy(readDb, companyId, items),
           ]);
 
           const exampleBySource = new Map(examples.map((row) => [`${row.sourceKind}:${row.sourceId}`, row.id]));
+          const hasTrainable = trainableApprovals.length > 0 || trainableInteractions.length > 0;
           for (const item of items) {
             const contextIssueId = contextIssueIdByDedupKey.get(item.dedupKey);
             if (contextIssueId) {
@@ -2676,6 +2767,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 }
               }
             }
+            if (item.sourceKind === "issue_thread_interaction" && !googleRestrictedInteractionIds.has(item.subject.id)) {
+              const hydrated = pageInteractionById.get(item.subject.id);
+              if (hydrated) {
+                item.interaction = presentReviewQuestion(hydrated);
+              }
+            }
             const originAgentId = readMetadataAgentId(item);
             const requesterUserId = readMetadataRequesterUserId(item);
             const originAgentName = originAgentId ? agentNameById.get(originAgentId) ?? null : null;
@@ -2689,7 +2786,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 agentName: agentNameById.get(item.decideByAttribution.agentId) ?? null,
               };
             }
-            if (options.userId && trainable.length > 0) {
+            if (options.userId && hasTrainable) {
               const sourceKind = item.sourceKind === "approval"
                 ? "approval"
                 : item.sourceKind === "issue_thread_interaction"
@@ -2729,15 +2826,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
     taskQuestions: async (companyId: string, issueIds: readonly string[], options: { actor: AuthorizationActor; userId: string }): Promise<AttentionItem[]> => {
       if (issueIds.length === 0) return [];
       const feed = await list(companyId, { ...options, all: true, allowUnscopedAll: true }, issueIds);
-      if (feed.items.length === 0) return [];
-      const interactionById = await issueThreadInteractionService(db).listByIds(
-        companyId,
-        feed.items.map((item) => item.subject.id),
-      );
-      return feed.items.map((item) => {
-        const interaction = interactionById.get(item.subject.id);
-        return interaction ? { ...item, interaction } : item;
-      });
+      return feed.items;
     },
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
       const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
@@ -3049,25 +3138,39 @@ async function attachTransferredBy(db: Db, companyId: string, items: AttentionIt
     && item.audience.kind === "user" && item.audience.reason === "addressee" && item.audience.userId);
   if (addressed.length === 0) return;
   const issueIds = [...new Set(addressed.map(attentionItemIssueId).filter((id): id is string => Boolean(id)))];
+  if (issueIds.length === 0) return;
+  const sourceIdExpr = sql<string | null>`(${activityLog.details} ->> 'sourceId')`;
   const latest = new Map<string, { toUserId: string | null; byUserId: string | null; at: number }>();
-  for (const chunk of chunkValues(issueIds, ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
-    const rows = await db
-      .select({ actorId: activityLog.actorId, createdAt: activityLog.createdAt, details: activityLog.details })
-      .from(activityLog)
-      .where(and(
-        eq(activityLog.companyId, companyId),
-        eq(activityLog.entityType, "issue"),
-        inArray(activityLog.entityId, chunk),
-        eq(activityLog.action, "attention.transferred"),
-      ));
+  const chunkBatches = await Promise.all(
+    chunkValues(issueIds, ATTENTION_GRAPH_QUERY_CHUNK_SIZE).map((chunk) =>
+      db
+        .selectDistinctOn([sourceIdExpr], {
+          entityId: activityLog.entityId,
+          actorId: activityLog.actorId,
+          sourceId: sourceIdExpr,
+          transferredToUserId: sql<string | null>`(${activityLog.details} ->> 'transferredToUserId')`,
+          transferredByUserId: sql<string | null>`(${activityLog.details} ->> 'transferredByUserId')`,
+          createdAt: activityLog.createdAt,
+        })
+        .from(activityLog)
+        .where(and(
+          eq(activityLog.companyId, companyId),
+          sql`${activityLog.entityType} = 'issue'`,
+          sql`${activityLog.action} = 'attention.transferred'`,
+          sql`${activityLog.entityId} = any(${sql.param(chunk)}::text[])`,
+          sql`(${activityLog.details} ->> 'sourceId') is not null`,
+        ))
+        .orderBy(sourceIdExpr, sql`${activityLog.createdAt} desc`),
+    ),
+  );
+  for (const rows of chunkBatches) {
     for (const row of rows) {
-      const details = readRecord(row.details);
-      const sourceId = readString(details.sourceId);
+      const sourceId = readString(row.sourceId);
       const at = timestamp(row.createdAt);
       if (!sourceId || (latest.get(sourceId)?.at ?? -1) >= at) continue;
       latest.set(sourceId, {
-        toUserId: readString(details.transferredToUserId),
-        byUserId: readString(details.transferredByUserId) ?? row.actorId,
+        toUserId: readString(row.transferredToUserId),
+        byUserId: readString(row.transferredByUserId) ?? row.actorId,
         at,
       });
     }

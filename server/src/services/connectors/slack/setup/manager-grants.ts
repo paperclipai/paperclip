@@ -15,6 +15,10 @@ import { object, providerFailure, type SlackRegistrationStore, type SlackSetupAc
 import { developmentSlackManager, type SlackManagerClient } from "./development-manager.js";
 
 export const SLACK_MANAGER_STATE_PREFIX = "slack-manager.";
+function isManagedSetupDisabled(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off";
+}
 export function createSlackManagerGrants(store: SlackRegistrationStore) {
   const { db, options, endpoint, origin, api } = store;
   type Database = Parameters<typeof secretService>[0];
@@ -26,9 +30,16 @@ export function createSlackManagerGrants(store: SlackRegistrationStore) {
       if (development) return development;
     }
     // Open-source instances never contact a hosted service to discover this path.
-    if (!isCloud || process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED !== "true") return null;
-    const config = paperclipCloudConnectorConfigFromEnv();
-    return config ? createPaperclipCloudConnector({ config }) : null;
+    // On Cloud deployments, broker provisioning and the broker's slack.manager
+    // profile control live availability; PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED=false
+    // provides an explicit per-instance disable switch.
+    if (!isCloud || isManagedSetupDisabled(process.env.PAPERCLIP_SLACK_MANAGED_SETUP_ENABLED)) return null;
+    try {
+      const config = paperclipCloudConnectorConfigFromEnv();
+      return config ? createPaperclipCloudConnector({ config }) : null;
+    } catch {
+      return null;
+    }
   }
   async function access(companyId: string, actor: SlackSetupActor, database: Database = db) {
     if (!(await instanceSettingsService(database as typeof db).getExperimental()).enableChatConnectors) throw forbidden("Chat connectors are disabled");

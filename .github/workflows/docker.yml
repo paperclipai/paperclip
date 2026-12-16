@@ -19,21 +19,54 @@ on:
 # packages:write).
 permissions: {}
 
-# Serialise builds per ref without killing an in-flight one: a newer push
-# supersedes only the pending slot, so the image build that is already
-# running always finishes and publishes. Canary TAG refs each get their
-# own group on purpose: their builds run in parallel so every published
-# canary gets its sha images regardless of merge cadence. The mutable
-# `:canary` channel tags are NOT written by the build matrix (which
-# would race across parallel runs) — each canary-tag run retags the
-# channel afterwards, only if it still matches the npm `canary`
-# dist-tag, so the channel moves monotonically and always mirrors npm.
+# On master pushes, allow up to 2 staggered builds in flight without cancelling
+# an active build: each master SHA gets its own workflow concurrency group, and
+# the lightweight `admit` job shares `docker-master-admit` (cancel-in-progress)
+# so waiting commits coalesce to the newest master commit while admitted builds
+# finish uninterrupted. Tags, workflow_dispatch, and non-master refs keep the
+# existing per-ref `docker-<ref>` group. Canary TAG refs each get their own
+# group so every published canary gets its sha images regardless of merge
+# cadence; mutable `:canary` channel tags are retagged afterwards only if they
+# still match the npm `canary` dist-tag.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
+  admit:
+    name: Admit master image build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064'
+    concurrency:
+      group: docker-master-admit
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Wait for staggered master build slot
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DOCKER_MASTER_MAX_IN_FLIGHT: ${{ vars.DOCKER_MASTER_MAX_IN_FLIGHT || '2' }}
+          DOCKER_MASTER_STAGGER_SECONDS: ${{ vars.DOCKER_MASTER_STAGGER_SECONDS || '270' }}
+        run: node scripts/docker-master-admission.mjs
+
   macos_runner_runtime:
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') }}
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -41,7 +74,8 @@ jobs:
 
   runner_image:
     name: Resolve the Runner image of this commit
-    if: vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064'
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -70,7 +104,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           package-manager-cache: false
 
       - name: Set up Docker Buildx
@@ -84,12 +118,38 @@ jobs:
         timeout-minutes: 5
         run: node scripts/runner-image-resolve.mjs inputs --dir "$RUNNER_TEMP/runner-image-resolve"
 
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create read-only GitHub App token for Runner image wait
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
+
       - name: Find the published Runner image of these inputs
         id: resolve
         timeout-minutes: 55
         env:
           WAIT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '' }}
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || (github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '') }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: |
           set -euo pipefail
           if [ "$WAIT" = true ]; then
@@ -131,7 +191,8 @@ jobs:
 
   source_verification:
     name: Watch exact-source verification
-    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' }}
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 44
     permissions:
@@ -146,12 +207,36 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Stop images when source checks fail and report runner waits
         id: watch
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs
 
   reuse_canary_image:
@@ -170,7 +255,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: Login to GitHub Container Registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
         with:
@@ -206,8 +291,8 @@ jobs:
   # digest; `merge` assembles the manifest list. Both architectures remain
   # available to self-hosted installations and downstream image composers.
   build-and-push:
-    needs: [reuse_canary_image, runner_image, macos_runner_runtime]
-    if: ${{ !cancelled() && needs.macos_runner_runtime.result == 'success' && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
+    needs: [admit, reuse_canary_image, runner_image, macos_runner_runtime]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && needs.macos_runner_runtime.result == 'success' && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     strategy:
       # Independent legs: one architecture failing should still publish
       # nothing, but it must not also hide the other's logs behind a
@@ -240,45 +325,6 @@ jobs:
           # from every historical revision of this large repository.
           filter: blob:none
 
-      - name: Download the native macOS SSH runtime
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
-          path: docker/remote-runtimes/
-
-      # `.git` is dockerignored, so a running image cannot derive its own
-      # version and otherwise reports the source package.json placeholder in
-      # analytics and the debug panel. Compute it here from the pristine
-      # checkout (real CalVer drift from the nearest release tag) and pass it
-      # into both builds. Empty when no release tag is reachable — the server
-      # then keeps its existing fallbacks.
-      - name: Compute build version
-        id: build-version
-        run: |
-          set -euo pipefail
-          case "${GITHUB_REF}" in
-            refs/tags/nightly/v*)
-              # Lane tags carry the exact published version; stamp it verbatim
-              # instead of describing drift from the nearest stable tag.
-              version="${GITHUB_REF#refs/tags/nightly/v}"
-              ;;
-            refs/tags/beta/v*)
-              version="${GITHUB_REF#refs/tags/beta/v}"
-              ;;
-            *)
-              version="$(git describe --tags --match 'v*' --long --dirty 2>/dev/null || true)"
-              ;;
-          esac
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Stamping build version: ${version:-<none>}"
-
-      # ISO week stamp for the Dockerfile's tool layer: the layer caches
-      # across commits and re-pulls the @latest CLI tools when the week rolls
-      # over, instead of on every build.
-      - name: Compute tool cache epoch
-        id: tools-epoch
-        run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -291,62 +337,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 24
-
-      - name: Refresh lockfile for Docker build context
-        if: needs.runner_image.outputs.mode != 'published'
-        run: |
-          set -euo pipefail
-          pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
-
-          changed="$(git status --porcelain)"
-          if [ -z "$changed" ]; then
-            echo "Lockfile already matches package metadata."
-            exit 0
-          fi
-
-          if printf '%s\n' "$changed" | grep -Fvq ' pnpm-lock.yaml'; then
-            echo "Unexpected files changed during lockfile refresh:"
-            echo "$changed"
-            exit 1
-          fi
-
-          echo "Using refreshed pnpm-lock.yaml in the Docker build context."
-
-      - name: Free runner disk
-        if: ${{ !(vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master') }}
-        run: |
-          set -euo pipefail
-          echo "Disk before cleanup:"
-          df -h
-          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
-          if [ "${avail_kb:-0}" -ge 52428800 ]; then
-            echo "Root filesystem already has >= 50 GiB free; skipping cleanup."
-            exit 0
-          fi
-
-          pids=()
-          (pnpm store prune || true) & pids+=("$!")
-          (sudo apt-get clean || true) & pids+=("$!")
-          (docker system prune -af || true) & pids+=("$!")
-          for dir in \
-            /usr/share/dotnet \
-            /usr/share/swift \
-            /usr/local/lib/android \
-            /usr/local/share/boost \
-            /usr/local/share/powershell \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /opt/hostedtoolcache/PyPy \
-            /opt/hostedtoolcache/Ruby; do
-            (sudo rm -rf "$dir" || true) & pids+=("$!")
-          done
-          for pid in "${pids[@]}"; do
-            wait "$pid" || true
-          done
-
-          echo "Disk after cleanup:"
-          df -h
+          node-version-file: .nvmrc
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
@@ -371,10 +362,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           ARCH: ${{ matrix.arch }}
-          # When master runs on the fast AWS release fleet, promote an already-
-          # completed merge-queue build immediately instead of stalling 3 minutes
-          # behind a slower GitHub-hosted merge-queue runner.
-          MERGE_GROUP_FIND_WAIT_MS: ${{ vars.CORE_RELEASE_AWS_ENABLED == 'true' && '0' || '180000' }}
+          # Promote an already-completed merge-queue build immediately (0s wait),
+          # or wait up to 90s on AWS runners (180s on hosted) for a nearly-done
+          # build before falling back to a full source build.
+          MERGE_GROUP_FIND_WAIT_MS: ${{ vars.CORE_RELEASE_AWS_ENABLED == 'true' && '90000' || '180000' }}
         # Master's copy from before this push selects the run; see the promote
         # step below.
         run: |
@@ -428,6 +419,103 @@ jobs:
           skopeo copy --all --preserve-digests "oci-archive:$DIRECTORY/image.tar" "docker://$IMAGE_NAME@$digest"
           echo "Promoted the merge-queue image $IMAGE_NAME@$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Download the native macOS SSH runtime
+        if: steps.promote.outputs.digest == ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
+          path: docker/remote-runtimes/
+
+      # `.git` is dockerignored, so a running image cannot derive its own
+      # version and otherwise reports the source package.json placeholder in
+      # analytics and the debug panel. Compute it here from the pristine
+      # checkout (real CalVer drift from the nearest release tag) and pass it
+      # into both builds. Empty when no release tag is reachable — the server
+      # then keeps its existing fallbacks.
+      - name: Compute build version
+        id: build-version
+        if: steps.promote.outputs.digest == ''
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF}" in
+            refs/tags/nightly/v*)
+              # Lane tags carry the exact published version; stamp it verbatim
+              # instead of describing drift from the nearest stable tag.
+              version="${GITHUB_REF#refs/tags/nightly/v}"
+              ;;
+            refs/tags/beta/v*)
+              version="${GITHUB_REF#refs/tags/beta/v}"
+              ;;
+            *)
+              version="$(git describe --tags --match 'v*' --long --dirty 2>/dev/null || true)"
+              ;;
+          esac
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Stamping build version: ${version:-<none>}"
+
+      # ISO week stamp for the Dockerfile's tool layer: the layer caches
+      # across commits and re-pulls the @latest CLI tools when the week rolls
+      # over, instead of on every build.
+      - name: Compute tool cache epoch
+        id: tools-epoch
+        if: steps.promote.outputs.digest == ''
+        run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Refresh lockfile for Docker build context
+        if: needs.runner_image.outputs.mode != 'published'
+        run: |
+          set -euo pipefail
+          pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
+
+          changed="$(git status --porcelain)"
+          if [ -z "$changed" ]; then
+            echo "Lockfile already matches package metadata."
+            exit 0
+          fi
+
+          if printf '%s\n' "$changed" | grep -Fvq ' pnpm-lock.yaml'; then
+            echo "Unexpected files changed during lockfile refresh:"
+            echo "$changed"
+            exit 1
+          fi
+
+          echo "Using refreshed pnpm-lock.yaml in the Docker build context."
+
+      - name: Free runner disk
+        if: ${{ steps.promote.outputs.digest == '' && !(vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master') }}
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h
+          avail_kb="$(df -Pk / | awk 'NR==2 {print $4}')"
+          if [ "${avail_kb:-0}" -ge 52428800 ]; then
+            echo "Root filesystem already has >= 50 GiB free; skipping cleanup."
+            exit 0
+          fi
+
+          pids=()
+          (pnpm store prune || true) & pids+=("$!")
+          (sudo apt-get clean || true) & pids+=("$!")
+          (docker system prune -af || true) & pids+=("$!")
+          for dir in \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby; do
+            (sudo rm -rf "$dir" || true) & pids+=("$!")
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
+
+          echo "Disk after cleanup:"
+          df -h
 
       - name: Set up Docker Buildx
         if: steps.promote.outputs.digest == ''
@@ -571,7 +659,21 @@ jobs:
           test -n "$IMAGE_DIGEST"
           bash scripts/docker-pid1-prewarm.sh stop 15
           echo "Verifying orphan reaping in $IMAGE_NAME@$IMAGE_DIGEST ($PLATFORM)"
-          docker run --rm -i --pull always --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh
+          for attempt in 1 2 3 4 5 6; do
+            if pull_output="$(docker pull --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" 2>&1)"; then
+              printf '%s\n' "$pull_output"
+              break
+            else
+              pull_status=$?
+              printf '%s\n' "$pull_output" >&2
+            fi
+            if [ "$attempt" -eq 6 ] || [[ "$pull_output" != *"manifest unknown"* ]]; then
+              exit "$pull_status"
+            fi
+            echo "Published manifest is not visible yet (attempt $attempt/6); retrying in 5s." >&2
+            sleep 5
+          done
+          docker run --rm -i --pull never --platform "$PLATFORM" "$IMAGE_NAME@$IMAGE_DIGEST" sh -s < scripts/assert-orphan-reaping.sh
 
       # The digest is the only thing `merge` needs from this job. Carried as an
       # empty file named for it, which is the upstream pattern — the name is
@@ -617,11 +719,35 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-checks: read
+          permission-metadata: read
       - name: Require source proof and migrator admission before publication
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs --require-proof
 
   # Names the per-architecture digests as one manifest list under the real
@@ -664,7 +790,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Compute schema migration labels
         id: schema
@@ -689,11 +815,33 @@ jobs:
 
       # Revalidate the latest attempt after runner assignment without waiting
       # here. A concurrent source retry must invalidate the earlier proof.
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create read-only GitHub App token for release CI reads
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
       - name: Revalidate exact-source proof before publication
         if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN_SOURCE: github.token
+          GITHUB_TOKEN: ${{ steps.release_reader_token.outputs.token || github.token }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: node scripts/watch-release-source.mjs --check-proof
 
       - name: Create manifest list and push

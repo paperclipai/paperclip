@@ -1,5 +1,5 @@
-import { Fragment, useId, useState, type ReactNode } from "react";
-import type { Issue } from "@paperclipai/shared";
+import { Fragment, useId, useMemo, useState, type ReactNode } from "react";
+import { buildUnifiedLabelCatalogIndex, type Issue } from "@paperclipai/shared";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import { buildIssueTree } from "../lib/issue-tree";
 import { issueFilterLabel, issueUpdatedTime } from "../lib/issue-filters";
@@ -11,7 +11,8 @@ import { IssueRow, type IssueRowArchiveAction, type IssueRowDensity } from "./Is
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { TaskListColumnHeader, TaskListColumnSettings, TaskListViewport } from "./TaskListColumns";
 import { TaskRowGroup } from "./TaskRowGroup";
-import { Badge } from "./ui/badge";
+import { UnifiedRowLabelsCell } from "./UnifiedLabels";
+import { useOptionalCompanyLabelCatalog } from "../hooks/useOptionalCompanyLabelCatalog";
 import { Button } from "./ui/button";
 import { useTaskRowBudget } from "../hooks/useTaskRowBudget";
 import { AgentAvatar, type AvatarAgent } from "./AgentAvatar";
@@ -107,6 +108,12 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
   const [localCollapsed, setLocalCollapsed] = useState<ReadonlySet<string>>(new Set());
   const collapsed = collapsedIds ?? localCollapsed;
   const setCollapsed = onCollapsedIdsChange ?? setLocalCollapsed;
+  const catalogCompanyId = preloadCompanyId ?? items[0]?.issue.companyId ?? null;
+  const companyLabelCatalog = useOptionalCompanyLabelCatalog(catalogCompanyId);
+  const companyLabelCatalogIndex = useMemo(
+    () => (companyLabelCatalog.length > 0 ? buildUnifiedLabelCatalogIndex(companyLabelCatalog) : undefined),
+    [companyLabelCatalog],
+  );
   const byId = new Map(allItems.map(item => [item.issue.id, item]));
   const visibleById = new Map(items.map(item => [item.issue.id, item]));
   const ordered = sortIssues(items.map(item => item.issue), taskListOrderToIssueSort(sort ?? defaultTaskListSort), issue => {
@@ -163,7 +170,7 @@ export function TaskList({ items, allItems = items, initialColumns = defaultTask
             ) : null,
             project: issue.project?.name,
             parentTask: parent ? <span><span className="font-mono">{parent.identifier}</span> {parent.title}</span> : undefined,
-            tags: issue.labels?.length ? <span className="inline-flex items-center gap-1">{issue.labels.map(label => <Badge key={label.id} variant="secondary" className="shrink-0 px-1.5 py-0">{label.name}</Badge>)}</span> : undefined,
+            tags: <UnifiedRowLabelsCell issue={issue} catalogIndex={companyLabelCatalogIndex} />,
             worktree: branch ? <span className="inline-flex items-center gap-1.5"><GitBranch className="size-3 shrink-0" aria-hidden />{branch}</span> : undefined,
             lastUpdated: timeAgo(issueUpdatedTime(issue)),
           }}
