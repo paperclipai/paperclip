@@ -147,7 +147,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
     pendingQuerySearches.current.clear();
     latestPendingQuerySearch.current = null;
     setQueryDraft(urlQuery);
-  }, [serializedParams, urlQuery]);
+  }, [location.key, serializedParams, urlQuery]);
   const deferredQuery = useDeferredValue(query.trim());
   const useListSort = layout === "list" && !deferredQuery;
   const serverSortField = useListSort && sort?.column === "created" ? "created" : "updated";
