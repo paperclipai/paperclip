@@ -117,7 +117,7 @@ describe("parseHiddenSettingsList", () => {
 describe("membership helpers", () => {
   const hidden = new Set(
     parseHiddenSettingsList(
-      "instance.plugins,instance.general.censorUsernameInLogs,instance.experimental.enableEnvironments",
+      "instance.plugins,instance.general.censorUsernameInLogs,instance.general.registration,instance.experimental.enableEnvironments",
     ).hidden,
   );
 
@@ -154,6 +154,7 @@ describe("membership helpers", () => {
     expect(hidesInstancePage(hidden, "instance.plugins")).toBe(true);
     expect(hidesInstancePage(hidden, "instance.adapters")).toBe(false);
     expect(hidesGeneralSection(hidden, "instance.general.censorUsernameInLogs")).toBe(true);
+    expect(hidesGeneralSection(hidden, "instance.general.registration")).toBe(true);
     expect(hidesGeneralSection(hidden, "instance.general.backupRetention")).toBe(false);
     expect(hidesExperimentalSetting(hidden, "enableEnvironments")).toBe(true);
     expect(hidesExperimentalSetting(hidden, "enableIsolatedWorkspaces")).toBe(false);

@@ -53,7 +53,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryFn: () => healthApi.get(),
   });
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
-  const registration = hiddenSettings.has("instance.general.registrationMode") ? undefined : generalQuery.data?.registration;
+  const registration = hiddenSettings.has("instance.general.registration") ? undefined : generalQuery.data?.registration;
   const accessQuery = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),

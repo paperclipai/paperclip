@@ -237,7 +237,7 @@ export function instanceSettingsRoutes(
       await assertNoHiddenSettingChanges(
         req.body,
         () => svc.getGeneral(),
-        (field) => hidden.has(`instance.general.${field}`),
+        (field) => hidden.has(`instance.general.${field === "registrationMode" ? "registration" : field}`),
       );
       const actor = getActorInfo(req);
       const companyIds = await svc.listCompanyIds();
