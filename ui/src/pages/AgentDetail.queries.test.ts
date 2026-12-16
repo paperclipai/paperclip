@@ -4,9 +4,13 @@ import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type HeartbeatRun } from "@paperclipa
 import { queryKeys } from "../lib/queryKeys";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
 import { runMetrics } from "./AgentDetail";
+import { formatWindowCount } from "./agent-detail/overview-counts";
 import {
+  OVERVIEW_ACTIVITY_LIMIT,
   OVERVIEW_RECENT_TASKS_LIMIT,
   agentDetailHeartbeatsQueryOptions,
+  agentOverviewActivitySinceIso,
+  agentOverviewActivitySummaryQueryOptions,
   agentOverviewCompanySkillsCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
   agentOverviewSkillsSnapshotQueryOptions,
@@ -411,5 +415,48 @@ describe("AgentDetail overview query bounds", () => {
     expect(cachedNameReads).toBeLessThanOrEqual(catalogSize);
     expect(entryKeyReads).toBeLessThanOrEqual(catalogSize * 2);
     expect(entryRuntimeNameReads).toBeLessThanOrEqual(catalogSize * 2);
+  });
+
+  it("uses the lightweight activity-summary endpoint under queryKeys.activity with bucketed since and stable queryKey", async () => {
+    const getActivitySummary = vi.fn().mockResolvedValue({ count: 17, capped: false });
+    const nowA = Date.parse("2026-04-10T12:02:11.123Z");
+    const nowB = Date.parse("2026-04-10T12:04:59.999Z");
+
+    expect(agentOverviewActivitySinceIso(nowA)).toBe("2026-04-03T12:00:00.000Z");
+    expect(agentOverviewActivitySinceIso(nowB)).toBe("2026-04-03T12:00:00.000Z");
+
+    const optionsA = agentOverviewActivitySummaryQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      enabled: true,
+      nowMs: nowA,
+      getActivitySummary,
+    });
+    const optionsB = agentOverviewActivitySummaryQueryOptions({
+      companyId: "company-1",
+      agentId: "agent-1",
+      enabled: true,
+      nowMs: nowB,
+      getActivitySummary,
+    });
+
+    expect(optionsA.queryKey).toEqual(optionsB.queryKey);
+    expect(optionsA.queryKey.slice(0, queryKeys.activity("company-1").length)).toEqual(
+      queryKeys.activity("company-1"),
+    );
+    expect(optionsA.staleTime).toBe(30_000);
+    expect(optionsA.refetchOnWindowFocus).toBe(false);
+
+    const result = await optionsA.queryFn();
+    expect(result).toEqual({ count: 17, capped: false });
+    expect(getActivitySummary).toHaveBeenCalledWith(
+      "agent-1",
+      { since: "2026-04-03T12:00:00.000Z", cap: OVERVIEW_ACTIVITY_LIMIT },
+      "company-1",
+    );
+    expect(formatWindowCount({ count: 0, atLeast: false })).toBe("0");
+    expect(formatWindowCount({ count: 17, atLeast: false })).toBe("17");
+    expect(formatWindowCount({ count: 200, atLeast: false })).toBe("200");
+    expect(formatWindowCount({ count: 200, atLeast: true })).toBe("200+");
   });
 });
