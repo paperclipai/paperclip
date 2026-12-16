@@ -7542,9 +7542,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (local) {
       await assertLocalImportSourceAllowed(companyId, parsed.resolvedSource);
     }
-    const { skills, warnings } = local
+    const localPath = local ? await localImportPath(companyId, parsed.resolvedSource) : null;
+    const { skills, warnings } = localPath !== null
       ? {
-        skills: (await readLocalSkillImports(companyId, await localImportPath(companyId, parsed.resolvedSource),
+        skills: (await readLocalSkillImports(companyId, localPath,
           (directory) => localSkillFolder(companyId, directory, projectRootsOnce(companyId, db), true)).catch((error) => { throw skillImportError(error); }))
           .filter((skill) => !parsed.requestedSkillSlug || skill.slug === parsed.requestedSkillSlug),
         warnings: parsed.warnings,
@@ -7574,6 +7575,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         }
         skill.key = deriveCanonicalSkillKey(companyId, skill);
       }
+    }
+    const writtenPath = path.resolve(parsed.resolvedSource);
+    for (const skill of localPath !== null && localPath !== writtenPath ? filteredSkills : []) {
+      const writtenKey = deriveCanonicalSkillKey(companyId, { ...skill, sourceLocator: path.join(writtenPath, path.relative(localPath!, skill.sourceLocator!)) });
+      if (writtenKey !== skill.key && !await getByKey(companyId, skill.key) && await getByKey(companyId, writtenKey)) skill.key = writtenKey;
     }
     const imported = await upsertImportedSkills(companyId, filteredSkills, db,
       local ? {} : { snapshots: await snapshotRemoteImports(filteredSkills) });

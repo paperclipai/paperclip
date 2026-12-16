@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { promises as fs } from "node:fs";
+import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
@@ -34,6 +36,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
   let skillId: string;
   let actor: Record<string, unknown>;
   let left: string[];
+  let server: Server;
   const previous = { home: process.env.PAPERCLIP_HOME, instance: process.env.PAPERCLIP_INSTANCE_ID };
 
   beforeAll(async () => {
@@ -42,11 +45,15 @@ describe.skipIf(!support.supported)("project skill files", () => {
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "project-skill-files-")));
     process.env.PAPERCLIP_HOME = path.join(root, "home");
     process.env.PAPERCLIP_INSTANCE_ID = "default";
+    server = startServer();
+    await once(server, "listening");
   }, 120_000);
 
   afterAll(async () => {
     if (previous.home === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previous.home;
     if (previous.instance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = previous.instance;
+    server?.closeAllConnections();
+    server?.close();
     await tempDb?.cleanup();
     execFileSync("chmod", ["-R", "u+w", root]);
     await fs.rm(root, { recursive: true, force: true });
@@ -66,14 +73,15 @@ describe.skipIf(!support.supported)("project skill files", () => {
     return { company, project, agent };
   }
 
-  function app() {
-    const server = express();
-    server.use(express.json());
-    server.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
-    server.use("/api", companySkillRoutes(db));
-    server.use(errorHandler);
-    return server;
+  function startServer() {
+    const routes = express();
+    routes.use(express.json());
+    routes.use((req, _res, next) => { (req as unknown as { actor: unknown }).actor = actor; next(); });
+    routes.use("/api", companySkillRoutes(db));
+    routes.use(errorHandler);
+    return routes.listen(0, "127.0.0.1");
   }
+  const app = () => server;
 
   const files = () => `/api/companies/${companyId}/skills/${skillId}/files`;
   const view = (name: string) => request(app()).get(files()).query({ path: name });
@@ -443,6 +451,19 @@ describe.skipIf(!support.supported)("project skill files", () => {
       skillId = saved!.id;
       await replace(path.join(skillDir, "references/note.md"), path.join(outside, "SKILL.md"));
       expect((await view("references/note.md")).status).toBe(422);
+    });
+
+    it.each(["example", "example/SKILL.md", ""])("updates a skill saved under the link earlier when alias/%s is imported again", async (source) => {
+      const written = path.join(alias, "example");
+      const key = `local/${createHash("sha256").update(written).digest("hex").slice(0, 10)}/example`;
+      await db.update(companySkills).set({ key, sourceLocator: written, metadata: { sourceKind: "local_path", skillKey: key } }).where(eq(companySkills.id, skillId));
+      for (let time = 0; time < 2; time += 1) {
+        const response = await request(app()).post(`/api/companies/${companyId}/skills/import`).send({ source: path.join(alias, source) });
+        expect(response.status).toBe(201);
+        expect(response.body.imported.map(({ id }: { id: string }) => id)).toEqual([skillId]);
+      }
+      const saved = (await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).filter(({ name }) => name === "Example");
+      expect(saved.map((skill) => [skill.id, skill.key, skill.sourceLocator])).toEqual([[skillId, key, await fs.realpath(skillDir)]]);
     });
 
     it("does not use a skill saved under the link when the link leads outside before its first use", async () => {
