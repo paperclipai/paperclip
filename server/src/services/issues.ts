@@ -6508,6 +6508,11 @@ type BlockedInboxGraphIssueRow = Pick<
   keyof typeof blockedInboxGraphIssueSelection
 >;
 
+export const BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE = Math.max(
+  1,
+  Math.floor(BLOCKER_ATTENTION_MAX_NODES / 4),
+);
+
 export async function resolveBlockedInboxBlockerAttention<TRow extends { id: string }>(
   remainingBlockedRows: readonly TRow[],
   readBatch: (
@@ -6519,7 +6524,10 @@ export async function resolveBlockedInboxBlockerAttention<TRow extends { id: str
 ): Promise<Map<string, IssueBlockerAttention>> {
   if (remainingBlockedRows.length === 0) return new Map();
   const blockerAttention = new Map<string, IssueBlockerAttention>();
-  for (const chunk of chunkList([...remainingBlockedRows], BLOCKER_ATTENTION_MAX_NODES)) {
+  for (const chunk of chunkList(
+    [...remainingBlockedRows],
+    BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE,
+  )) {
     const batch = await readBatch(chunk);
     for (const [issueId, state] of batch.attention) {
       if (!batch.deferredRootIds.has(issueId)) {
@@ -7546,7 +7554,9 @@ async function listBlockedInboxIssues(
       : Promise.resolve([]),
     lastActivityStatsForIssues(dbOrTx, companyId, issueIds),
     blockedByMapForIssues(dbOrTx, companyId, issueIds),
-    listIssueBlockerAttentionMap(dbOrTx, companyId, withRuns),
+    resolveBlockedInboxBlockerAttention(withRuns, (batchRows) =>
+      readIssueBlockerAttentionBatch(dbOrTx, companyId, batchRows),
+    ),
     listIssueReviewAttentionMap(dbOrTx, companyId, withRuns, readExternalReviewWaits),
     includeLiveDescendantSummary
       ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)

@@ -21,6 +21,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import {
+  BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE,
   BLOCKER_ATTENTION_MAX_NODES,
   issueService,
   resolveBlockedInboxBlockerAttention,
@@ -340,7 +341,7 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
     }
   });
 
-  it("chunks > BLOCKER_ATTENTION_MAX_NODES roots and retries deferred roots individually without overflowing a batch", async () => {
+  it("chunks > BLOCKER_ATTENTION_MAX_NODES roots to leave descendant headroom and retries deferred roots individually", async () => {
     const totalRoots = BLOCKER_ATTENTION_MAX_NODES + 1;
     const blockedRows = Array.from({ length: totalRoots }, (_, idx) => ({
       id: `blocked-${idx}`,
@@ -349,61 +350,52 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
     }));
 
     const batchSizes: number[] = [];
+    const deferredId = "blocked-0";
     const attention = await resolveBlockedInboxBlockerAttention(blockedRows, async (rows) => {
-      // Simulate readIssueBlockerAttentionBatch's BLOCKER_ATTENTION_MAX_NODES admission cap
-      // (passing > MAX roots can dereference an unadmitted traversal when a deferred root is also a descendant).
-      if (rows.length > BLOCKER_ATTENTION_MAX_NODES) {
-        throw new Error(`Batch exceeded BLOCKER_ATTENTION_MAX_NODES: ${rows.length}`);
-      }
+      expect(rows.length).toBeLessThanOrEqual(BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE);
       batchSizes.push(rows.length);
-      if (rows.length === BLOCKER_ATTENTION_MAX_NODES) {
-        return {
-          attention: new Map(
-            rows.map((row) => [
-              row.id,
-              {
-                state: "needs_attention" as const,
-                reason: null,
-                unresolvedBlockerCount: 0,
-                coveredBlockerCount: 0,
-                stalledBlockerCount: 0,
-                attentionBlockerCount: 1,
-                pendingFinalizeBlockerIssueIds: [],
-                sampleBlockerIdentifier: null,
-                sampleStalledBlockerIdentifier: null,
-                blockingTreeLive: false,
-              },
-            ]),
-          ),
-          deferredRootIds: new Set(rows.map((row) => row.id)),
-        };
-      }
+      const isDeferredInChunk = rows.length > 1 && rows.some((row) => row.id === deferredId);
       return {
         attention: new Map(
           rows.map((row) => [
             row.id,
-            {
-              state: "covered" as const,
-              reason: null,
-              unresolvedBlockerCount: 1,
-              coveredBlockerCount: 1,
-              stalledBlockerCount: 0,
-              attentionBlockerCount: 0,
-              pendingFinalizeBlockerIssueIds: [],
-              sampleBlockerIdentifier: null,
-              sampleStalledBlockerIdentifier: null,
-              blockingTreeLive: true,
-            },
+            isDeferredInChunk && row.id === deferredId
+              ? {
+                  state: "needs_attention" as const,
+                  reason: null,
+                  unresolvedBlockerCount: 0,
+                  coveredBlockerCount: 0,
+                  stalledBlockerCount: 0,
+                  attentionBlockerCount: 1,
+                  pendingFinalizeBlockerIssueIds: [],
+                  sampleBlockerIdentifier: null,
+                  sampleStalledBlockerIdentifier: null,
+                  blockingTreeLive: false,
+                }
+              : {
+                  state: "covered" as const,
+                  reason: null,
+                  unresolvedBlockerCount: 1,
+                  coveredBlockerCount: 1,
+                  stalledBlockerCount: 0,
+                  attentionBlockerCount: 0,
+                  pendingFinalizeBlockerIssueIds: [],
+                  sampleBlockerIdentifier: null,
+                  sampleStalledBlockerIdentifier: null,
+                  blockingTreeLive: true,
+                },
           ]),
         ),
-        deferredRootIds: new Set<string>(),
+        deferredRootIds: isDeferredInChunk ? new Set([deferredId]) : new Set<string>(),
       };
     });
 
-    expect(batchSizes[0]).toBe(BLOCKER_ATTENTION_MAX_NODES);
-    // 1 initial chunk of MAX + MAX individual retries + 1 trailing chunk of 1 = MAX + 2 calls.
-    expect(batchSizes).toHaveLength(BLOCKER_ATTENTION_MAX_NODES + 2);
-    expect(batchSizes.every((size) => size <= BLOCKER_ATTENTION_MAX_NODES)).toBe(true);
+    const expectedChunks = Math.ceil(totalRoots / BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE);
+    // Chunked batches (leaving descendant headroom) + 1 individual retry for deferredId.
+    expect(batchSizes).toHaveLength(expectedChunks + 1);
+    expect(batchSizes[0]).toBe(BLOCKED_INBOX_BLOCKER_ATTENTION_BATCH_SIZE);
+    expect(batchSizes[1]).toBe(1);
+    expect(batchSizes.at(-1)).toBe(1);
     for (const row of blockedRows) {
       expect(attention.get(row.id)?.state).toBe("covered");
     }
