@@ -1239,6 +1239,7 @@ describe("company artifacts route authorization", () => {
     ).toEqual({
       kind: "top_up_issues",
       pageIssueIds: ["issue-c", "issue-b"],
+      saturated: { documents: true, workProducts: false, attachments: false },
     });
 
     expect(
@@ -1255,6 +1256,9 @@ describe("company artifacts route authorization", () => {
         workProductRows: [],
         attachmentRows: [],
       }),
-    ).toEqual({ kind: "full_fallback" });
+    ).toEqual({
+      kind: "full_fallback",
+      saturated: { documents: true, workProducts: false, attachments: false },
+    });
   });
 });

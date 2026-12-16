@@ -3724,12 +3724,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           await reconcilePaperclipSkillFolders(companyId);
         }
       });
+      const shouldCheckLocalSources = options.force || !isSkillInventoryFresh(db, companyId);
       await measureRunPhase("skills.inventory.local_sources", async () => {
-        if ((options.force || !isSkillInventoryFresh(db, companyId)) && hasExternalLocalPathSkills(inventoryRows)) {
+        if (shouldCheckLocalSources && hasExternalLocalPathSkills(inventoryRows)) {
           await reconcileLocalPathSkillSources(companyId);
         }
       });
-      markSkillInventoryFresh(db, companyId);
+      if (shouldCheckLocalSources) {
+        markSkillInventoryFresh(db, companyId);
+      }
     })();
 
     refreshes.set(companyId, refreshPromise);

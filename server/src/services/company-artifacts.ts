@@ -404,10 +404,16 @@ function mergeRowsByArtifactId<T extends { artifactId: string }>(primary: T[], e
   return merged;
 }
 
+export type AdaptiveTaskFirstPageSaturation = {
+  documents: boolean;
+  workProducts: boolean;
+  attachments: boolean;
+};
+
 export type AdaptiveTaskFirstPagePlan =
   | { kind: "complete" }
-  | { kind: "top_up_issues"; pageIssueIds: string[] }
-  | { kind: "full_fallback" };
+  | { kind: "top_up_issues"; pageIssueIds: string[]; saturated: AdaptiveTaskFirstPageSaturation }
+  | { kind: "full_fallback"; saturated: AdaptiveTaskFirstPageSaturation };
 
 type AdaptiveSourceTimestampRow = {
   issueId: string;
@@ -423,17 +429,19 @@ export function planAdaptiveTaskFirstPageTopUp(input: {
   workProductRows: readonly AdaptiveSourceTimestampRow[];
   attachmentRows: readonly AdaptiveSourceTimestampRow[];
 }): AdaptiveTaskFirstPagePlan {
-  const docsSaturated = input.includeDocuments && input.documentRows.length >= input.sourceFetchLimit;
-  const wpSaturated = input.includeNonDocuments && input.workProductRows.length >= input.sourceFetchLimit;
-  const attSaturated = input.includeNonDocuments && input.attachmentRows.length >= input.sourceFetchLimit;
-  if (!docsSaturated && !wpSaturated && !attSaturated) {
+  const saturated: AdaptiveTaskFirstPageSaturation = {
+    documents: input.includeDocuments && input.documentRows.length >= input.sourceFetchLimit,
+    workProducts: input.includeNonDocuments && input.workProductRows.length >= input.sourceFetchLimit,
+    attachments: input.includeNonDocuments && input.attachmentRows.length >= input.sourceFetchLimit,
+  };
+  if (!saturated.documents && !saturated.workProducts && !saturated.attachments) {
     return { kind: "complete" };
   }
 
   const guaranteedSafeAboveMs = Math.max(
-    docsSaturated ? input.documentRows[input.documentRows.length - 1]!.updatedAt.getTime() : -Infinity,
-    wpSaturated ? input.workProductRows[input.workProductRows.length - 1]!.updatedAt.getTime() : -Infinity,
-    attSaturated ? input.attachmentRows[input.attachmentRows.length - 1]!.updatedAt.getTime() : -Infinity,
+    saturated.documents ? input.documentRows[input.documentRows.length - 1]!.updatedAt.getTime() : -Infinity,
+    saturated.workProducts ? input.workProductRows[input.workProductRows.length - 1]!.updatedAt.getTime() : -Infinity,
+    saturated.attachments ? input.attachmentRows[input.attachmentRows.length - 1]!.updatedAt.getTime() : -Infinity,
   );
   const safeNewestByIssue = new Map<string, number>();
   for (const row of [...input.documentRows, ...input.workProductRows, ...input.attachmentRows]) {
@@ -447,7 +455,7 @@ export function planAdaptiveTaskFirstPageTopUp(input: {
   }
 
   if (safeNewestByIssue.size < input.limit + 1) {
-    return { kind: "full_fallback" };
+    return { kind: "full_fallback", saturated };
   }
 
   const pageIssueIds = [...safeNewestByIssue.entries()]
@@ -460,7 +468,7 @@ export function planAdaptiveTaskFirstPageTopUp(input: {
     .slice(0, input.limit)
     .map((entry) => entry.issueId);
 
-  return { kind: "top_up_issues", pageIssueIds };
+  return { kind: "top_up_issues", pageIssueIds, saturated };
 }
 
 async function resolveAdaptiveFirstPageTaskSources<
@@ -479,9 +487,6 @@ async function resolveAdaptiveFirstPageTaskSources<
   fetchWorkProductRows: (limit: number, onlyIssueIds?: string[]) => Promise<WpRow[]>;
   fetchAttachmentRows: (limit: number, onlyIssueIds?: string[]) => Promise<AttRow[]>;
 }) {
-  const docsSaturated = input.includeDocuments && input.documentRows.length >= input.sourceFetchLimit;
-  const wpSaturated = input.includeNonDocuments && input.workProductRows.length >= input.sourceFetchLimit;
-  const attSaturated = input.includeNonDocuments && input.attachmentRows.length >= input.sourceFetchLimit;
   const plan = planAdaptiveTaskFirstPageTopUp(input);
 
   if (plan.kind === "complete") {
@@ -494,9 +499,9 @@ async function resolveAdaptiveFirstPageTaskSources<
 
   if (plan.kind === "top_up_issues") {
     const [extraDocs, extraWps, extraAtts] = await Promise.all([
-      docsSaturated ? input.fetchDocumentRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
-      wpSaturated ? input.fetchWorkProductRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
-      attSaturated ? input.fetchAttachmentRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
+      plan.saturated.documents ? input.fetchDocumentRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
+      plan.saturated.workProducts ? input.fetchWorkProductRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
+      plan.saturated.attachments ? input.fetchAttachmentRows(GROUPED_ARTIFACT_FETCH_LIMIT, plan.pageIssueIds) : Promise.resolve([]),
     ]);
     return {
       documentRows: mergeRowsByArtifactId(input.documentRows, extraDocs),
@@ -506,9 +511,9 @@ async function resolveAdaptiveFirstPageTaskSources<
   }
 
   const [fullDocs, fullWps, fullAtts] = await Promise.all([
-    docsSaturated ? input.fetchDocumentRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.documentRows),
-    wpSaturated ? input.fetchWorkProductRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.workProductRows),
-    attSaturated ? input.fetchAttachmentRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.attachmentRows),
+    plan.saturated.documents ? input.fetchDocumentRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.documentRows),
+    plan.saturated.workProducts ? input.fetchWorkProductRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.workProductRows),
+    plan.saturated.attachments ? input.fetchAttachmentRows(GROUPED_ARTIFACT_FETCH_LIMIT) : Promise.resolve(input.attachmentRows),
   ]);
   return {
     documentRows: fullDocs,

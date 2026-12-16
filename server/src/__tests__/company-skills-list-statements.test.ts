@@ -311,6 +311,30 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
         expect(warmLog.filter((entry) => /file_inventory/i.test(entry.sql) && /company_skill_versions/i.test(entry.sql))).toEqual([]);
         expect(String(warmRes.headers["server-timing"] ?? "")).toContain("skills_refresh;dur=0.0");
 
+        // Intermediate inventory checks (such as GET /skills/categories -> listFull -> ensureSkillInventoryCurrent)
+        // while the 60s window is still fresh must NOT slide/postpone the original 60s local-source scan deadline.
+        const deadlineMissingId = randomUUID();
+        await ctx.db.insert(companySkills).values({
+          id: deadlineMissingId,
+          companyId: company.companyId,
+          key: "local/missing-deadline/deadline-scan-skill",
+          slug: "deadline-scan-skill",
+          name: "Deadline Scan Skill",
+          markdown: "# Deadline\n",
+          sourceType: "local_path",
+          sourceLocator: `/nonexistent-paperclip-workspace-${company.companyId}/deadline-scan-skill`,
+          trustLevel: "markdown_only",
+          compatibility: "compatible",
+          fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+          metadata: { sourceKind: "project_scan" },
+        });
+        nowSpy.mockReturnValue(baseNow + 91_000); // 30s after coldRes (still inside the 60s window)
+        await request(app).get(`/api/companies/${company.companyId}/skills/categories`).expect(200);
+
+        nowSpy.mockReturnValue(baseNow + 122_000); // 61s after coldRes (past original 60s window, <60s after categories)
+        const afterOriginalDeadline = await request(app).get(`/api/companies/${company.companyId}/skills`).expect(200);
+        expect(afterOriginalDeadline.body.some((item: { id: string }) => item.id === deadlineMissingId)).toBe(false);
+
         // Mutating skills invalidates the freshness TTL immediately.
         await request(app)
           .post(`/api/companies/${company.companyId}/skills`)
