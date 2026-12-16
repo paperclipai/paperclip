@@ -232,13 +232,10 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(fixture.summary).toHaveBeenCalledTimes(1);
 
-    // 2. Unmount sidebar (e.g. navigating to Agents/Apps contextual sidebar), background live event invalidates inactive summary,
-    //    then remount on Overview/Chats within 15s -> reuses fresh summary with 0 duplicate requests!
+    // 2. Unmount sidebar (e.g. navigating to Agents/Apps contextual sidebar) and remount on
+    //    Overview/Chats while fresh -> reuses cached summary with 0 duplicate requests!
     await act(async () => {
       root.render(<QueryClientProvider client={navClient}><div /></QueryClientProvider>);
-    });
-    await act(async () => {
-      await navClient.invalidateQueries({ queryKey: queryKeys.attention("company") }, { cancelRefetch: false });
     });
     fixture.location = { pathname: "/DEMO/chats", search: "" };
     await act(async () => {
@@ -248,9 +245,17 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     expect(container.querySelector("[data-badge]")?.textContent).toBe("4");
     expect(fixture.summary).toHaveBeenCalledTimes(1);
 
-    // 3. Direct mutation / active invalidation while mounted STILL refetches immediately!
+    // 3. Direct mutation / invalidation while unmounted MUST still refetch on remount so
+    //    the user never sees a stale badge count after acting in another tab or surface!
+    await act(async () => {
+      root.render(<QueryClientProvider client={navClient}><div /></QueryClientProvider>);
+    });
     await act(async () => {
       await navClient.invalidateQueries({ queryKey: queryKeys.attention("company") });
+    });
+    fixture.location = { pathname: "/DEMO/dashboard", search: "" };
+    await act(async () => {
+      root.render(<QueryClientProvider client={navClient}><BadgeOnly key="nav-3" /></QueryClientProvider>);
     });
     await vi.waitFor(() => expect(fixture.summary).toHaveBeenCalledTimes(2));
 

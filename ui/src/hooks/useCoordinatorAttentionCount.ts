@@ -9,13 +9,6 @@ import type { SharedAttentionSummaryCounts } from "./useAttentionViews";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useLocation } from "@/lib/router";
 
-/** Fresh window for reusing cached summary counts across sidebar unmount/remount
- * navigation (e.g. Agents -> Overview -> Identity -> Apps -> Chats) even when
- * an off-surface background event marked the inactive summary invalidated.
- * Direct user mutations invalidate active observers immediately, and feed/task
- * reads re-seed the summary cache with fresh counts. */
-export const SUMMARY_NAVIGATION_REUSE_MS = 15_000;
-
 const MAX_TRACKED_FIRED_SNOOZES = 64;
 const firedSnoozesByClient = new WeakMap<QueryClient, Set<string>>();
 
@@ -51,9 +44,7 @@ export function useCoordinatorAttentionCount(companyId: string | null | undefine
   const summary = useQuery<SharedAttentionSummaryCounts>({ queryKey: coordinatorAttentionSummaryQueryKey(companyId!, userId),
     queryFn: () => attentionApi.summary(companyId!), enabled: canRead && !feedPage && !taskPage,
     staleTime: OFF_SURFACE_ATTENTION_SPACING_MS,
-    refetchOnWindowFocus: false,
-    refetchOnMount: (query) =>
-      query.state.data === undefined || Date.now() - query.state.dataUpdatedAt >= SUMMARY_NAVIGATION_REUSE_MS });
+    refetchOnWindowFocus: false });
   const tasks = useQuery({ queryKey: coordinatorAttentionTasksQueryKey(companyId!, userId),
     queryFn: () => attentionApi.taskIndex(companyId!), enabled: false });
   // These are three projections of the same company/person count. Keep the
