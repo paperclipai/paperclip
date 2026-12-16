@@ -855,22 +855,6 @@ export async function mergeDirectoryWithBaseline(input: {
   } finally { await disposeDirectorySnapshot(source); }
 }
 
-export async function mergeDirectoryWithoutBaseline(input: {
-  sourceDir: string;
-  targetDir: string;
-  exclude: string[];
-  onRepositoryFilesLeftOut?: (message: string) => void | Promise<void>;
-}): Promise<void> {
-  const { exclude, ...directories } = input;
-  await fs.mkdir(input.targetDir, { recursive: true });
-  const baseline = await captureDirectorySnapshot(input.targetDir, { exclude, diskBacked: true });
-  try {
-    await mergeDirectoryWithBaseline({ ...directories, baseline, checkRepositories: true });
-  } finally {
-    await disposeDirectorySnapshot(baseline);
-  }
-}
-
 export async function directoryEntryMatchesBaseline(
   rootDir: string,
   relative: string,

@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatRepositorySettings, readRepositorySettingsFile } from "./repository-settings.js";
 import { planRestoredRepositories, type RestoredSettingsLimits } from "./restored-repositories.js";
-import { captureDirectorySnapshot, mergeDirectoryWithBaseline, mergeDirectoryWithoutBaseline, type DirectorySnapshot } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, mergeDirectoryWithBaseline, type DirectorySnapshot } from "./workspace-restore-merge.js";
 
 const git = async (...args: string[]) => (await promisify(execFile)("git", args, {
   env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull },
@@ -62,7 +62,7 @@ async function restore(change: (directory: string) => Promise<void>, meanwhile?:
 const namesIn = (texts: string[]) => texts.flatMap((text) => [...text.matchAll(/"([^"]+)"/g)].map((match) => match[1]!)).sort();
 async function restoreWithoutBaseline() {
   messages = [];
-  await mergeDirectoryWithoutBaseline({ sourceDir: incoming, targetDir: local, exclude: [], onRepositoryFilesLeftOut: (message) => { messages.push(message); } });
+  await mergeDirectoryWithBaseline({ baseline: await captureDirectorySnapshot(local), sourceDir: incoming, targetDir: local, checkRepositories: true, onRepositoryFilesLeftOut: (message) => { messages.push(message); } });
   return namesIn(messages);
 }
 const exists = (relative: string) => fs.lstat(path.join(local, relative)).then(() => true, () => false);

@@ -21,7 +21,7 @@ import {
 import type { RunProcessResult } from "./server-utils.js";
 import type { DirectorySnapshot } from "./workspace-restore-merge.js";
 
-import { mergeDirectoryWithBaseline, mergeDirectoryWithoutBaseline } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 import {
   createRuntimeProgressReporter,
   type RuntimeProgressDirection,
@@ -2225,6 +2225,8 @@ async function restoreWorkspaceRootFromSsh(input: {
       onProgress: input.onProgress,
     });
   }
+  await fs.mkdir(input.localDir, { recursive: true });
+  const baseline = await captureDirectorySnapshot(input.localDir, { exclude: excluded.map((name) => `*/${name}`), diskBacked: true });
   const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-ssh-sync-back-"));
   try {
     await syncDirectoryFromSsh({
@@ -2235,13 +2237,15 @@ async function restoreWorkspaceRootFromSsh(input: {
       onProgress: input.onProgress,
       progressLabel: input.progressLabel,
     });
-    await mergeDirectoryWithoutBaseline({
+    await mergeDirectoryWithBaseline({
+      baseline,
       sourceDir: stagingDir,
       targetDir: input.localDir,
-      exclude: excluded.map((name) => `*/${name}`),
+      checkRepositories: true,
       onRepositoryFilesLeftOut: (message) => input.onProgress?.(message),
     });
   } finally {
+    await disposeDirectorySnapshot(baseline);
     await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

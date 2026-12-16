@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -7,14 +7,17 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const download = vi.hoisted(() => ({ onStart: () => {} }));
+
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
-    spawn: vi.fn((file: string, args: string[], options: Parameters<typeof actual.spawn>[2]) =>
-      file === "ssh"
-        ? actual.spawn("sh", ["-c", args.at(-1)!], options)
-        : actual.spawn(file, args, options)),
+    spawn: vi.fn((file: string, args: string[], options: Parameters<typeof actual.spawn>[2]) => {
+      if (file !== "ssh") return actual.spawn(file, args, options);
+      if (args.at(-1)!.includes("tar ")) download.onStart();
+      return actual.spawn("sh", ["-c", args.at(-1)!], options);
+    }),
     execFile: vi.fn((file: string, args: string[], options: object, callback: Parameters<typeof actual.execFile>[3]) =>
       file === "ssh"
         ? actual.execFile("sh", ["-c", args.at(-1)!], options, callback)
@@ -44,6 +47,7 @@ import { captureDirectorySnapshot } from "./workspace-restore-merge.js";
 const run = promisify(execFile);
 const roots: string[] = [];
 afterEach(async () => {
+  download.onStart = () => {};
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
@@ -211,4 +215,81 @@ describe("Git data in files restored over SSH", () => {
     expect(await readFile(path.join(localDir, "large.bin"), "utf8")).toBe("remote");
     expect(lines.filter((line) => line.includes("sample.git/config") && line.includes("sample.git/config.worktree"))).toHaveLength(1);
   });
+
+  const restoreFolders = async (files: { local: Record<string, string>; remote: Record<string, string> }, options: {
+    inGit: boolean; withBaseline: boolean; exclude?: string[]; repositories?: string[]; duringDownload?: Record<string, string>;
+  }) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
+    roots.push(root);
+    const [localDir, remoteDir] = [path.join(root, "local"), path.join(root, "remote")];
+    await mkdir(localDir);
+    if (options.inGit) {
+      await run("git", ["init", "-q", localDir]);
+      await run("git", ["-C", localDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "first"]);
+    }
+    await cp(localDir, remoteDir, { recursive: true });
+    for (const [directory, contents] of [[localDir, files.local], [remoteDir, files.remote]] as const) {
+      for (const [name, text] of Object.entries(contents)) {
+        await mkdir(path.dirname(path.join(directory, name)), { recursive: true });
+        await writeFile(path.join(directory, name), text);
+      }
+    }
+    const exclude = [".paperclip-runtime", "*/.paperclip-runtime", ...options.inGit ? [".git", "*/.git"] : [], ...options.exclude ?? []];
+    const capture = (directory: string) => captureDirectorySnapshot(directory, { exclude });
+    const repositories = await Promise.all((options.repositories ?? []).map(async (name) => ({
+      path: name, baselineSnapshot: options.withBaseline ? await capture(path.join(localDir, name)) : undefined,
+    })));
+    const baselineSnapshot = options.withBaseline ? await capture(localDir) : undefined;
+    download.onStart = () => {
+      for (const [name, text] of Object.entries(options.duringDownload ?? {})) writeFileSync(path.join(localDir, name), text);
+    };
+    await restoreWorkspaceFromSshExecution({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: false }, localDir, baselineSnapshot, repositories,
+    });
+    return async (name: string) => await readFile(path.join(localDir, name), "utf8").catch(() => null);
+  };
+  const eachRestore = [true, false].flatMap((inGit) => [true, false].map((withBaseline) => ({ inGit, withBaseline })));
+
+  it.each(eachRestore)("keeps the local .paperclip-runtime folders and does not copy the remote ones (in Git $inGit, baseline $withBaseline)", async (options) => {
+    const read = await restoreFolders({
+      local: { ".paperclip-runtime/state": "local", "app/.paperclip-runtime/state": "local", "gone/.paperclip-runtime/state": "local", "gone/old.txt": "old" },
+      remote: { ".paperclip-runtime/state": "remote", ".paperclip-runtime/new": "remote", "app/.paperclip-runtime/state": "remote", "app/notes.txt": "remote" },
+    }, options);
+    expect(await read(".paperclip-runtime/state")).toBe("local");
+    expect(await read(".paperclip-runtime/new")).toBeNull();
+    expect(await read("app/.paperclip-runtime/state")).toBe("local");
+    expect(await read("gone/.paperclip-runtime/state")).toBe("local");
+    expect(await read("gone/old.txt")).toBeNull();
+    expect(await read("app/notes.txt")).toBe("remote");
+  }, 15_000);
+
+  it.each(eachRestore)("keeps a local folder with excluded files when the run replaces it with a file (in Git $inGit, baseline $withBaseline)", async (options) => {
+    const read = await restoreFolders({ local: { "app/.paperclip-runtime/state": "local" }, remote: { app: "remote", "notes.txt": "remote" } }, options);
+    expect(await read("app/.paperclip-runtime/state")).toBe("local");
+    expect(await read("notes.txt")).toBe("remote");
+  }, 15_000);
+
+  it.each([true, false])("restores project repositories one by one and keeps the others (baseline %s)", async (withBaseline) => {
+    const read = await restoreFolders({
+      local: { ".paperclip-repositories/one/notes.txt": "local", ".paperclip-repositories/two/notes.txt": "local", "nested/.git/HEAD": "local" },
+      remote: { ".paperclip-repositories/one/notes.txt": "remote", ".paperclip-repositories/three/notes.txt": "remote", "nested/.git/HEAD": "remote" },
+    }, { inGit: true, withBaseline, exclude: [".paperclip-repositories"], repositories: [".paperclip-repositories/one"] });
+    expect(await read(".paperclip-repositories/one/notes.txt")).toBe("remote");
+    expect(await read(".paperclip-repositories/two/notes.txt")).toBe("local");
+    expect(await read(".paperclip-repositories/three/notes.txt")).toBeNull();
+    expect(await read("nested/.git/HEAD")).toBe("local");
+  }, 15_000);
+
+  it.each(eachRestore)("keeps files that another process adds or changes during the download (in Git $inGit, baseline $withBaseline)", async (options) => {
+    const read = await restoreFolders({
+      local: { "same.txt": "first", "deleted.txt": "first", "both.txt": "first", "unused.txt": "first" },
+      remote: { "same.txt": "first", "both.txt": "remote" },
+    }, { ...options, duringDownload: { "added.txt": "other", "same.txt": "other", "deleted.txt": "other", "both.txt": "other" } });
+    expect(await read("added.txt")).toBe("other");
+    expect(await read("same.txt")).toBe("other");
+    expect(await read("deleted.txt")).toBe("other");
+    expect(await read("both.txt")).toBe("remote");
+    expect(await read("unused.txt")).toBeNull();
+  }, 15_000);
 });

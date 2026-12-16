@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { captureDirectorySnapshot, mergeDirectoryWithBaseline, mergeDirectoryWithoutBaseline } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
 
 const SEQUENCES = Number(process.env.PAPERCLIP_RESTORE_SEQUENCES ?? 60);
 const FIRST_SEED = Number(process.env.PAPERCLIP_RESTORE_SEED ?? 1);
@@ -308,7 +308,7 @@ async function restoreRepeatedly(seed: number, mode: typeof MODES[number], histo
       const sourceKinds = (await captureDirectorySnapshot(incoming, { exclude: [] })).entries;
       if (mode === "without a baseline") {
         const waiting = new Promise<never>((_resolve, reject) => { setTimeout(reject, 20_000, new Error("the restore waits for a named pipe")).unref(); });
-        await Promise.race([mergeDirectoryWithoutBaseline({ sourceDir: incoming, targetDir: local, exclude: [], onRepositoryFilesLeftOut }), waiting]);
+        await Promise.race([mergeDirectoryWithBaseline({ baseline: await captureDirectorySnapshot(local), sourceDir: incoming, targetDir: local, checkRepositories: true, onRepositoryFilesLeftOut }), waiting]);
       } else {
         const source = await captureDirectorySnapshot(incoming, { exclude: [] });
         if (mode === "only changed files") {
