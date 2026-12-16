@@ -802,12 +802,50 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     );
 
     const sharedLivenessFactsPromise = includeAllSources
-      ? loadSharedAttentionLivenessFacts(readDb, companyId, {
-          loadActiveChatEndpoints: true,
+      ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
+          let settled = false;
+          let pendingProbes = 2;
+          const startLiveness = (loadActiveChatEndpoints: boolean) => {
+            if (settled) return;
+            settled = true;
+            loadSharedAttentionLivenessFacts(readDb, companyId, { loadActiveChatEndpoints }).then(resolve, reject);
+          };
+          const onEmpty = () => {
+            if (settled) return;
+            pendingProbes -= 1;
+            if (pendingProbes === 0) {
+              settled = true;
+              resolve(null);
+            }
+          };
+          const onProbeError = (error: unknown) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+          };
+          reviewsPromise.then((rows) => {
+            if (rows.length > 0) {
+              const hasExternalWaitCandidate = rows.some(
+                (row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null,
+              );
+              startLiveness(hasExternalWaitCandidate);
+            } else {
+              onEmpty();
+            }
+          }, onProbeError);
+          fastBlockedRootsPromise.then((rows) => {
+            if (rows.length > 0) {
+              // Reviews may still be in flight, so include active chat endpoints in
+              // the single bundled query in case suspect reviews also need them.
+              startLiveness(true);
+            } else {
+              onEmpty();
+            }
+          }, onProbeError);
         })
       : Promise.resolve(null);
     // Attach a no-op rejection handler so an early failure in another lane or
-    // an empty review/blocked result never leaves an unhandled rejection;
+    // an empty suspect-review result never leaves an unhandled rejection;
     // consumers still await `sharedLivenessFactsPromise` directly when needed.
     void sharedLivenessFactsPromise.catch(() => undefined);
 

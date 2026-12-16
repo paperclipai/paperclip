@@ -271,9 +271,9 @@ export function CoordinatorNeedsYou() {
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
   useEffect(() => {
-    if (!deepLinkDecisionId || !selectedCompanyId) return;
+    if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
     if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
-      if (!feedWaiting && !feed.isPlaceholderData && everyone && view !== "all") setView("all");
+      if (!feedWaiting && everyone && view !== "all") setView("all");
       return;
     }
     // A saved decision link takes precedence over local toolbar filters and the

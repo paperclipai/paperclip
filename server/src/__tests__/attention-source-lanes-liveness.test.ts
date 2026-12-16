@@ -139,8 +139,8 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     });
   });
 
-  it("starts loadSharedAttentionLivenessFacts in parallel with phase-1 lanes instead of waiting on reviewAndInteractionPrePromise", async () => {
-    const blockedGate = deferred<unknown[]>();
+  it("starts loadSharedAttentionLivenessFacts as soon as blocked roots arrive without waiting on reviewAndInteractionPrePromise", async () => {
+    const idleChatGate = deferred<readonly string[]>();
     const livenessGate = deferred<{
       activeRuns: [];
       activeWakes: [];
@@ -148,7 +148,24 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       activeChatEndpoints: [];
     }>();
 
-    mocks.loadBlockedAttentionRootsFast.mockReturnValue(blockedGate.promise);
+    mocks.loadIdleExternalChatIssueIds.mockReturnValue(idleChatGate.promise);
+    mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
+      {
+        id: "issue-blocked-1",
+        companyId: "company-1",
+        identifier: "DEMO-1",
+        title: "Blocked task",
+        status: "blocked",
+        priority: "medium",
+        parentId: null,
+        reviewPolicy: null,
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      },
+    ]);
     mocks.loadSharedAttentionLivenessFacts.mockReturnValue(livenessGate.promise);
 
     const runPromise = loadAttentionSourceLanes({
@@ -166,12 +183,12 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
       openDecisionLimit: 50,
     });
 
-    // Yield a microtask so phase-1 lanes are kicked off while blockedGate is still pending.
-    await Promise.resolve();
+    // Yield microtasks so fastBlockedRoots resolves while idleChatGate (and thus reviews & pre-lane) is still pending.
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(mocks.loadSharedAttentionLivenessFacts).toHaveBeenCalledTimes(1);
 
-    blockedGate.resolve([]);
+    idleChatGate.resolve([]);
     livenessGate.resolve({
       activeRuns: [],
       activeWakes: [],
@@ -181,32 +198,71 @@ describe("loadAttentionSourceLanes shared liveness overlap and rejection safety"
     await runPromise;
   });
 
-  it("does not emit unhandledRejection if loadSharedAttentionLivenessFacts rejects when no reviews or blocked roots need it", async () => {
+  it("skips loadSharedAttentionLivenessFacts when both reviews and blocked roots are empty", async () => {
+    const result = await loadAttentionSourceLanes({
+      readDb: createFakeReadDb(),
+      companyId: "company-1",
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: false,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: true,
+      openDecisionLimit: 50,
+    });
+
+    expect(result.blockedIssues).toEqual([]);
+    expect(mocks.loadSharedAttentionLivenessFacts).not.toHaveBeenCalled();
+  });
+
+  it("does not emit unhandledRejection if loadSharedAttentionLivenessFacts rejects while another lane rejects", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
     };
     process.on("unhandledRejection", onUnhandled);
     try {
+      mocks.loadBlockedAttentionRootsFast.mockResolvedValue([
+        {
+          id: "issue-blocked-1",
+          companyId: "company-1",
+          identifier: "DEMO-1",
+          title: "Blocked task",
+          status: "blocked",
+          priority: "medium",
+          parentId: null,
+          reviewPolicy: null,
+          assigneeAgentId: null,
+          assigneeUserId: null,
+          createdByAgentId: null,
+          createdAt: new Date("2026-12-01T00:00:00Z"),
+          updatedAt: new Date("2026-12-01T00:00:00Z"),
+        },
+      ]);
+      mocks.loadIdleExternalChatIssueIds.mockRejectedValue(new Error("idle chat lane failed"));
       mocks.loadSharedAttentionLivenessFacts.mockRejectedValue(new Error("liveness query boom"));
 
-      const result = await loadAttentionSourceLanes({
-        readDb: createFakeReadDb(),
-        companyId: "company-1",
-        readCondition: sql`true`,
-        dismissals: new Map(),
-        timing: createAttentionReadTiming(),
-        summaryOnly: false,
-        countsOnly: false,
-        includeQueues: false,
-        includeApprovals: true,
-        includeAllSources: true,
-        includeJoins: true,
-        openDecisionLimit: 50,
-      });
+      await expect(
+        loadAttentionSourceLanes({
+          readDb: createFakeReadDb(),
+          companyId: "company-1",
+          readCondition: sql`true`,
+          dismissals: new Map(),
+          timing: createAttentionReadTiming(),
+          summaryOnly: false,
+          countsOnly: false,
+          includeQueues: false,
+          includeApprovals: true,
+          includeAllSources: true,
+          includeJoins: true,
+          openDecisionLimit: 50,
+        }),
+      ).rejects.toThrow("idle chat lane failed");
 
       await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(result.blockedIssues).toEqual([]);
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
