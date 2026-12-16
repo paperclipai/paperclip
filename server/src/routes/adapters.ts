@@ -117,6 +117,7 @@ interface AdapterCapabilities {
 interface AdapterInfo extends AgentRunnerAvailability {
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
   supportedAdapters?: string[];
+  perTurnAdapters?: string[];
   type: string;
   label: string;
   source: "builtin" | "external";
@@ -201,6 +202,8 @@ function buildAdapterInfo(adapter: ServerAdapterModule, externalRecord: AdapterP
     ...agentRunnerAvailability(adapter.type, target, [...disabledSet]),
     ...(adapter.type === "paperclip_runner" && target?.runnerTasks && target.supportedAdapters
       ? { supportedAdapters: target.supportedAdapters } : {}),
+    ...(adapter.type === "paperclip_runner" && target?.runnerTasks && target.perTurnAdapters?.length
+      ? { perTurnAdapters: target.perTurnAdapters } : {}),
     ...(adapter.acp ? { acp: adapter.acp } : {}),
     overriddenBuiltin: externalRecord ? BUILTIN_ADAPTER_TYPES.has(adapter.type) : undefined,
     overridePaused: BUILTIN_ADAPTER_TYPES.has(adapter.type) ? isOverridePaused(adapter.type) : undefined,

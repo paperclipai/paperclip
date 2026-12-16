@@ -27,6 +27,7 @@ import { EnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailu
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { agentHarnessType } from "@paperclipai/shared";
 import type {
   Environment,
   EnvironmentLease,
@@ -424,6 +425,8 @@ export function environmentRunOrchestrator(
       runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
+      ...(environment.driver === "plugin" && input.adapterType === "paperclip_runner" && !input.admittedLifecycleMode
+        ? { newRunHarness: agentHarnessType(input.adapterType, input.adapterConfig) } : {}),
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
     };

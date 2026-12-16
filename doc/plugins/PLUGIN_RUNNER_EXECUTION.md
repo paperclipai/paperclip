@@ -406,8 +406,12 @@ A driver declares `warmTaskVersion: 1`, implements `onEnvironmentResumeLease`,
 and returns `warmTaskVersion: 1` from `describe` only when its execution host
 supports authorized run attachment. Newly hired agents targeting such a driver
 are configured for warm execution. Existing agents keep their explicit policy;
-plugin runs without an explicit policy prefer warm execution. There is no
-provider-specific warm gate or additional setting. Existing runs retain their
+plugin runs without an explicit policy prefer warm execution. Google Antigravity
+and OpenCode need the driver's own declaration: list them in `warmAdapters`,
+using the `supportedAdapters` names, once the driver has proven it keeps them
+warm. Without it, new runs of those harnesses use one turn at a time. The saved
+choice is not rewritten, and the agent form shows the lifecycle in effect. There
+is no other provider-specific warm gate or additional setting. Existing runs retain their
 admitted lifecycle policy during restart recovery. The existing
 `runnerIdleTimeoutMs` controls bounded retention. Fresh warm admission requires
 a Core-managed credential identity before lease acquisition. The saved warm

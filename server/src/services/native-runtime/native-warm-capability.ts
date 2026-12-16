@@ -139,3 +139,16 @@ export function defaultsRemoteSandboxRunToWarm(input: {
     && defaultsToWarmFollowUp(input.profile, "remote_sandbox")
     && (input.managedAi === null || supportsManagedNativeWarmSession(input.profile, input.managedAi.attribution));
 }
+
+/**
+ * Harnesses (agent harness types) a plugin Runner-task driver keeps warm only
+ * when it declares them in `warmAdapters`. Without the declaration, including
+ * from an older or not yet refreshed plugin manifest, a new run uses one turn
+ * at a time whatever lifecycle is saved.
+ */
+const DRIVER_DECLARED_WARM_HARNESSES = ["antigravity_runtime", "opencode_local"] as const;
+
+/** The harnesses a plugin Runner-task driver runs one turn at a time. */
+export function perTurnHarnessesForTaskDriver(driver: { warmAdapters?: readonly string[] }): string[] {
+  return DRIVER_DECLARED_WARM_HARNESSES.filter((harness) => !driver.warmAdapters?.includes(harness));
+}

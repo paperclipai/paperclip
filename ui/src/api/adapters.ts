@@ -38,6 +38,8 @@ export interface AdapterInfo {
   candidateHarnesses?: Array<{ agent: "antigravity"; model: string }>;
   supportedRunners?: import("@paperclipai/shared").AgentRunner[];
   supportedAdapters?: string[];
+  /** Harnesses the requested environment runs one turn at a time, whatever lifecycle is saved. */
+  perTurnAdapters?: string[];
   defaultRunner?: import("@paperclipai/shared").AgentRunner;
   type: string;
   label: string;

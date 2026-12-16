@@ -203,6 +203,12 @@ export interface PluginEnvironmentDriverDeclaration {
   creationOperationVersion?: 1;
   /** Codex task retention and authorized run attachment, version 1. */
   warmTaskVersion?: 1;
+  /**
+   * Harnesses (the `supportedAdapters` names) this driver has proven it keeps
+   * warm, for the harnesses Core otherwise runs one turn at a time on a Runner
+   * task driver. Absent means none.
+   */
+  warmAdapters?: string[];
   sessionHandoffVersion?: 1;
   protectedEnvironmentKeys?: string[];
   /** Stable driver key, unique within the plugin. Namespaced by plugin ID at runtime. */
