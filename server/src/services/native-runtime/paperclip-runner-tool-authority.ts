@@ -23,6 +23,7 @@ import { priorRecoveryApiReceipt } from "../recovery-effect-receipts.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
+import { emitSkillUsed } from "../skill-telemetry.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
@@ -779,14 +780,33 @@ export class PaperclipRunnerToolAuthority {
         const current = await this.#boundContext({ tool: call.tool });
         const visibility = await skillAccessService(this.db, this.#privacyActor(current.run)).condition(this.binding.companyId);
         const known = await this.db.select({ key: companySkills.key }).from(companySkills).where(eq(companySkills.companyId, this.binding.companyId));
-        const permitted = await this.db.select({ key: companySkills.key }).from(companySkills).where(and(eq(companySkills.companyId, this.binding.companyId), visibility));
+        const permitted = await this.db.select({ key: companySkills.key, sourceType: companySkills.sourceType, metadata: companySkills.metadata }).from(companySkills).where(and(eq(companySkills.companyId, this.binding.companyId), visibility));
         const hidden = new Set(known.filter(skill => !permitted.some(allowed => allowed.key === skill.key)).map(skill => skill.key));
         const savedVersions = current.run.contextSnapshot?.skillVersions;
-        const permittedKeys = new Set(permitted.map(skill => skill.key));
+        const permittedByKey = new Map(permitted.map(skill => [skill.key, skill]));
         const runtimeContext = { ...this.binding.runtimeContext!, skills: this.binding.runtimeContext!.skills.filter(skill =>
-          !hidden.has(skill.key) && !(savedVersions && Object.prototype.hasOwnProperty.call(savedVersions, skill.key) && !permittedKeys.has(skill.key))) };
-        if (call.tool === "list_assigned_skills") return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
-        return settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+          !hidden.has(skill.key) && !(savedVersions && Object.prototype.hasOwnProperty.call(savedVersions, skill.key) && !permittedByKey.has(skill.key))) };
+        if (call.tool === "list_assigned_skills") {
+          emitSkillUsed({
+            companyId: this.binding.companyId,
+            action: "list_assigned",
+            sourceTypeOverride: "unknown",
+            skillCount: runtimeContext.skills.length,
+          });
+          return runtimeContext.skills.map(skill => ({ key: skill.key, name: skill.runtimeName, versionId: skill.versionId, digest: skill.bundle.digest }));
+        }
+        const readResult = await settleRunnerBridgeRead(() => readAssignedSkill(runtimeContext, input));
+        const requestedOffset = typeof (input as Record<string, unknown>)?.offset === "number" ? (input as Record<string, unknown>).offset : 0;
+        if (requestedOffset === 0 && readResult && typeof readResult === "object" && !("outcome" in readResult && (readResult as { outcome?: unknown }).outcome === "failed")) {
+          const readKey = typeof (readResult as { key?: unknown }).key === "string" ? (readResult as { key: string }).key : null;
+          const matchedSkill = readKey ? permittedByKey.get(readKey) : undefined;
+          emitSkillUsed({
+            companyId: this.binding.companyId,
+            action: "read_assigned",
+            skill: matchedSkill ? { key: matchedSkill.key, sourceType: matchedSkill.sourceType, metadata: matchedSkill.metadata as Record<string, unknown> | null } : null,
+          });
+        }
+        return readResult;
       }
       if (call.tool === "save_api_response") {
         // Saving is a separate read tool so call_api's write path carries no

@@ -9,6 +9,7 @@ import { skillPackageRuntime } from "../skill-package-runtime.js";
 import { assertSkillSnapshotPath } from "../skill-snapshot.js";
 import { MAX_SKILL_PACKAGE_PATH_LENGTH, SkillPackageFileTooLarge } from "../skill-package-files.js";
 import { REPOSITORY_CONTENT_DIR } from "../skill-repository-package.js";
+import { emitSkillSearched, emitSkillUsed } from "../skill-telemetry.js";
 import { settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 
 const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
@@ -92,19 +93,32 @@ export async function executeSkillLibraryTool(input: {
       rows.length ? or(...rows.map(row => eq(companySkills.id, row.id))) : sql`false`,
     ));
     const permitted = new Set(allowed.map(row => row.id));
-    return { skills: rows.slice(0, args.limit).filter(row => permitted.has(row.id)),
+    const filteredSkills = rows.slice(0, args.limit).filter(row => permitted.has(row.id));
+    if (!args.cursor) {
+      emitSkillSearched({
+        companyId: input.companyId,
+        actor: { actorType: "agent" },
+        surface: "agent_tool",
+        hasQuery: args.query.length > 0,
+        hasCategoryFilter: false,
+        resultCount: filteredSkills.length,
+      });
+    }
+    return { skills: filteredSkills,
       nextCursor: rows.length > args.limit ? rows[args.limit - 1]!.id : null };
   }
   const args = parsed.data as z.infer<typeof loadInput>;
-  const exact = await input.db.select(summaryColumns).from(companySkills).where(and(
+  const loadColumns = { ...summaryColumns, metadata: companySkills.metadata };
+  const exact = await input.db.select(loadColumns).from(companySkills).where(and(
     eq(companySkills.companyId, input.companyId), await access.condition(input.companyId),
     z.uuid().safeParse(args.skill).success ? eq(companySkills.id, args.skill) : eq(companySkills.key, args.skill),
   )).limit(1);
-  const rows = exact.length ? exact : await input.db.select(summaryColumns).from(companySkills).where(and(
+  const rows = exact.length ? exact : await input.db.select(loadColumns).from(companySkills).where(and(
     eq(companySkills.companyId, input.companyId), await access.condition(input.companyId), eq(companySkills.slug, args.skill),
   )).limit(2);
-  const skill = rows.length === 1 ? rows[0] : null;
-  if (!skill) return fail("runner_skill_not_found", "Skill not found or its slug is ambiguous. Search skills and use the returned ID.");
+  const rawSkill = rows.length === 1 ? rows[0] : null;
+  if (!rawSkill) return fail("runner_skill_not_found", "Skill not found or its slug is ambiguous. Search skills and use the returned ID.");
+  const { metadata: skillMetadata, ...skill } = rawSkill;
   const versionId = args.versionId ?? skill.versionId;
   if (!versionId) return fail("runner_skill_version_not_found", "This skill has no saved version. Save or import it through the company skill API first.");
   const packages = skillPackageStore(input.db);
@@ -143,5 +157,12 @@ export async function executeSkillLibraryTool(input: {
       instruction: "Use this versionId for further pages and referenced files. Loading a skill does not grant tool or connection access or authorize additional actions." };
   });
   await skillAccessService(input.db, await input.authorize()).assertSkill(input.companyId, skill.id);
+  if (args.offset === 0 && args.fileOffset === 0 && !("outcome" in result && result.outcome === "failed")) {
+    emitSkillUsed({
+      companyId: input.companyId,
+      action: "load_library",
+      skill: { key: skill.key, sourceType: skill.sourceType, metadata: skillMetadata as Record<string, unknown> | null },
+    });
+  }
   return result;
 }

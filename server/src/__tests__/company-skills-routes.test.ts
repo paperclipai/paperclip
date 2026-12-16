@@ -85,6 +85,7 @@ const mockCatalogService = vi.hoisted(() => ({
   listCatalogSkillsOrEmpty: vi.fn(),
   getCatalogSkillOrThrow: vi.fn(),
   readCatalogSkillFile: vi.fn(),
+  resolveCatalogSkillReference: vi.fn(() => ({ skill: null, ambiguous: false })),
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
@@ -146,7 +147,8 @@ function registerModuleMocks() {
   vi.doMock("../services/skill-sources.js", () => ({ skillSourceService: () => mockSkillSourceService }));
   vi.doMock("../routes/authz.js", async () => vi.importActual("../routes/authz.js"));
 
-  vi.doMock("@paperclipai/shared/telemetry", () => ({
+  vi.doMock("@paperclipai/shared/telemetry", async () => ({
+    ...await vi.importActual<typeof import("@paperclipai/shared/telemetry")>("@paperclipai/shared/telemetry"),
     trackSkillImported: mockTrackSkillImported,
     trackErrorHandlerCrash: vi.fn(),
   }));

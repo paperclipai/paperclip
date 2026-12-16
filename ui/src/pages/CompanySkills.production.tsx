@@ -30,6 +30,7 @@ import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
+import { trackSkillsStoreFiltered, trackSkillsSurfaceViewed } from "../lib/analytics/skills-analytics";
 import { useBreadcrumbs, type Breadcrumb } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -4117,6 +4118,29 @@ export function CompanySkills() {
   // selected; selecting either drops into the existing master/detail surfaces.
   const isDiscovery = !isStudioNew && !routeSkillToken && !selectedCatalogRef;
   const folderSelection = normalizeFolderSelection(searchParams.get("folder"));
+
+  useEffect(() => {
+    trackSkillsSurfaceViewed({
+      surface: isDiscovery ? discoveryTab : selectedCatalogRef ? "discover" : "installed",
+      tab: !isDiscovery && !selectedCatalogRef ? detailTab : undefined,
+    });
+  }, [isDiscovery, discoveryTab, Boolean(selectedCatalogRef), detailTab]);
+
+  useEffect(() => {
+    const hasQuery = discoverySearch.trim().length > 0;
+    const hasCategoryFilter = Boolean(discoveryCategory);
+    if (!hasQuery && !hasCategoryFilter && sourceFilter === "all") return;
+    const timer = window.setTimeout(() => {
+      trackSkillsStoreFiltered({
+        surface: discoveryTab,
+        hasQuery,
+        hasCategoryFilter,
+        sourceFilter,
+        sort: discoverySort,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [discoveryTab, discoverySearch, discoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
     setSearchParams((current) => withDiscoveryTab(current, tab));
