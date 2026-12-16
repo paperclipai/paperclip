@@ -10,6 +10,7 @@ describe("provider account action", () => {
   it.each([
     { ...failure, category: "authentication" }, { ...failure, category: "rate_limit" },
     { ...failure, message: "You've hit your weekly limit · resets Nov 12, 6pm (UTC)" },
+    { ...failure, message: "You've hit your org's monthly spend limit" },
     { ...failure, retryAt: "2026-11-12T18:00:00.000Z" }, { ...failure, schema: "invalid" }, undefined,
   ])("preserves other recovery and reported resets for %j", providerFailure => {
     expect(isProviderQuotaActionRequired({ resultJson: { providerFailure } }, new Date("2026-11-10T20:00:00Z"))).toBe(false);
@@ -30,6 +31,14 @@ describe("parseProviderQuotaClockReset", () => {
       .toEqual(new Date("2026-07-17T21:30:00.000Z"));
     expect(parseProviderQuotaClockReset("Resets on August 2, 9am (UTC)", now))
       .toEqual(new Date("2026-08-02T09:00:00.000Z"));
+  });
+
+  it("reads the weekly reset embedded in an organization spend limit", () => {
+    const now = new Date("2026-12-14T20:00:00.000Z");
+    expect(parseProviderQuotaClockReset(
+      "You've hit your org's monthly spend limit · your weekly limit resets 8pm (America/New_York)",
+      now,
+    )).toEqual(new Date("2026-12-15T01:00:00.000Z"));
   });
 
   it("rolls a calendar reset that already passed into next year, and rejects impossible dates", () => {

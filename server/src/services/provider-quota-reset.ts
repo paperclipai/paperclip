@@ -1,11 +1,17 @@
 import { readProviderFailure } from "@paperclipai/shared";
 
+const PROVIDER_SPEND_LIMIT_RE = /\bspend limit\b/i;
+
+export function isProviderSpendLimit(failure: { category: string; message: string } | null | undefined): boolean {
+  return failure?.category === "quota_exhausted" && PROVIDER_SPEND_LIMIT_RE.test(failure.message);
+}
+
 /** An exhausted account with no reported reset needs an account/billing repair. */
 export function isProviderQuotaActionRequired(run: { resultJson?: unknown } | null | undefined, observedAt = new Date()): boolean {
   const result = run?.resultJson;
   const failure = readProviderFailure(result && typeof result === "object" && !Array.isArray(result)
     ? (result as Record<string, unknown>).providerFailure : undefined);
-  return failure?.category === "quota_exhausted" && !failure.retryAt
+  return failure?.category === "quota_exhausted" && !isProviderSpendLimit(failure) && !failure.retryAt
     && !parseProviderQuotaClockReset(failure.message, observedAt);
 }
 

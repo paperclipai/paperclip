@@ -14,7 +14,7 @@ import { logger } from "../../middleware/logger.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { isProvenTurnSettlement, TURN_SETTLED_EVENTS, TURN_STARTED_EVENTS } from "../heartbeat/restart-interrupted-turn.js";
-import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
+import { isProviderSpendLimit, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
@@ -110,7 +110,7 @@ export async function readNativeUsageLimitReset(
   const typed = failure.retryAt ? new Date(failure.retryAt) : null;
   const reported = typed && Number.isFinite(typed.getTime()) ? typed : parseProviderQuotaClockReset(failure.message, observedAt);
   // An exhausted allowance without a reset still needs a person; a rate limit passes by itself.
-  const estimated = !reported && failure.category === "rate_limit";
+  const estimated = !reported && (failure.category === "rate_limit" || isProviderSpendLimit(failure));
   const resetAt = estimated ? new Date(observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS) : reported;
   if (!resetAt || resetAt.getTime() <= observedAt.getTime()) return null;
   return { resetAt, observedAt,
@@ -147,7 +147,7 @@ export async function planProviderLimitResume(db: Pick<Db, "select">, runId: str
 
 export function providerLimitNextAction(plan: ProviderLimitResumePlan) {
   if (plan.estimated && plan.resetAt) {
-    const unreported = "The provider did not report when its rate limit resets.";
+    const unreported = "The provider did not report when its usage limit resets.";
     return plan.automatic
       ? `${unreported} Paperclip will retry this task at ${plan.resetAt.toISOString()}; Retry starts it sooner if usage capacity is already restored.`
       : `${unreported} Retry the task after ${plan.resetAt.toISOString()}, or sooner if usage capacity is restored.`;
