@@ -28,10 +28,10 @@ describe("native warm credential and file admission", () => {
   );
   it("keeps Google Antigravity to one turn at a time outside a plugin task host", () => {
     expect(requiresPerTurnNativeSession(antigravity)).toBe(false);
-    expect(requiresPerTurnOutsideTaskHost(antigravity)).toBe(true);
+    expect(requiresPerTurnOutsideTaskHost(antigravity, null)).toBe(true);
     // Also when the runtime refuses the configuration.
-    expect(requiresPerTurnOutsideTaskHostForConfig({ provider: "acpx", acpxAgent: "antigravity" })).toBe(true);
-    expect(requiresPerTurnOutsideTaskHostForConfig({ provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" })).toBe(false);
+    expect(requiresPerTurnOutsideTaskHostForConfig({ provider: "acpx", acpxAgent: "antigravity" }, null)).toBe(true);
+    expect(requiresPerTurnOutsideTaskHostForConfig({ provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" }, null)).toBe(false);
     expect(supportsNativeWarmFiles(antigravity)).toBe(false);
     expect(supportsManagedNativeWarmSession(antigravity, { provider: "google", method: "subscription" })).toBe(false);
     expect(defaultsToWarmFollowUp(antigravity, "local")).toBe(false);

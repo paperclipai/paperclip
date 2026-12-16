@@ -1,4 +1,5 @@
 import {describe,expect,it} from "vitest";
+import {resolveHeartbeatNativeLifecyclePolicy} from "./heartbeat/native-lifecycle.js";
 import {resolveRunnerEnvironmentForRun,resolveWarmRunnerIdleTimeoutMsForRun,runnerLifecycleDefaultNeedsLeaseProbe} from "./runner-environment-lifecycle.js";
 
 it.each([undefined,"codex","acpx","opencode"])("defaults plugin Runner execution to warm without provider gates: %s",provider=>{
@@ -189,3 +190,62 @@ describe("per-turn-only harnesses on a warm environment", () => {
   });
 });
 
+// The environment view and the native session policy must agree, or a sandbox is
+// kept for a session that runs one turn at a time.
+describe("managed AI account with a saved warm lifecycle", () => {
+  const opencode = { provider: "opencode", model: "openai/gpt-5" };
+  const claude = { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" };
+  const grok = { provider: "acpx", acpxAgent: "grok", model: "grok-4" };
+  const copilot = { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" };
+  const anthropic = { provider: "anthropic", method: "subscription" };
+  const cases = [
+    ["Claude", claude, "acpx_runtime", anthropic, false],
+    ["OpenCode", opencode, "opencode_server", { provider: "openai", method: "api_key" }, false],
+    ["Grok", grok, "acpx_runtime", { provider: "xai", method: "api_key" }, false],
+    ["Copilot with a GitHub sign-in", copilot, "acpx_runtime", { provider: "github", method: "subscription" }, false],
+    ["Copilot with a GitHub API key", copilot, "acpx_runtime", { provider: "github", method: "api_key" }, true],
+    ["Codex", { provider: "codex" }, "codex_app_server", { provider: "openai", method: "subscription" }, true],
+  ] as const;
+  const saved = [
+    ["environment", { provider: "daytona", runnerLifecycleMode: "warm", reuseLease: true }, {}],
+    ["environment without lease reuse", { provider: "daytona", runnerLifecycleMode: "warm", reuseLease: false }, {}],
+    ["agent", { provider: "daytona", reuseLease: false }, { lifecycleMode: "warm" }],
+  ] as const;
+  const resolve = (config: Record<string, unknown>, adapterConfig: Record<string, unknown>, backend: typeof cases[number][2],
+    attribution: { provider: string; method: string }, admitted?: "warm") => {
+    const environment = { driver: "sandbox" as const, config };
+    const context = { reusableLeaseSupported: true, managedAiAttribution: attribution };
+    return {
+      reuseLease: resolveRunnerEnvironmentForRun(environment, "paperclip_runner", adapterConfig, admitted, "account:generation", context).config.reuseLease,
+      idleTimeoutMs: resolveWarmRunnerIdleTimeoutMsForRun(environment, "paperclip_runner", adapterConfig, admitted,
+        { ...context, managedAiCredentialIdentity: "account:generation" }),
+      session: resolveHeartbeatNativeLifecyclePolicy({
+        adapterType: "paperclip_runner", backend, acpxAgent: adapterConfig.acpxAgent,
+        agentMode: adapterConfig.lifecycleMode, agentIdleTimeoutMs: undefined,
+        environmentPolicy: config.runnerLifecycleMode === "warm" ? { mode: "warm", idleTimeoutMs: 300_000 } : null,
+        persistedPolicy: admitted ? { mode: "warm", idleTimeoutMs: 300_000 } : null,
+        managedAiSelected: true, managedAiAttribution: attribution, taskOwned: false,
+      }).mode,
+    };
+  };
+
+  describe.each(saved)("saved on the %s", (_where, config, agent) => {
+    it.each(cases)("%s", (_name, harness, backend, attribution, warm) => {
+      expect(resolve(config, { ...harness, ...agent }, backend, attribution))
+        .toEqual(warm ? { reuseLease: true, idleTimeoutMs: 300_000, session: "warm" }
+          : { reuseLease: false, idleTimeoutMs: undefined, session: "per_turn" });
+    });
+
+    it.each(cases)("%s keeps the environment of a run admitted as warm before a restart", (_name, harness, backend, attribution) => {
+      expect(resolve(config, { ...harness, ...agent }, backend, attribution, "warm"))
+        .toEqual({ reuseLease: true, idleTimeoutMs: 300_000, session: "warm" });
+    });
+  });
+
+  it("keeps lease reuse that was chosen without a warm environment", () => {
+    for (const agent of [{}, { lifecycleMode: "warm" }]) {
+      expect(resolve({ provider: "daytona", reuseLease: true }, { ...claude, ...agent }, "acpx_runtime", anthropic))
+        .toEqual({ reuseLease: true, idleTimeoutMs: undefined, session: "per_turn" });
+    }
+  });
+});

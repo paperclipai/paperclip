@@ -169,6 +169,7 @@ export interface HeartbeatWorkspacePreparationInput {
     configSnapshot: WorkspaceMetadataInput["configSnapshot"];
     secretManifest: WorkspaceMetadataInput["secretManifest"];
     managedAiCredentialIdentity?: string;
+    managedAiAttribution?: { provider: string; method: string };
     runnerTaskResumeSessionId?: string | null;
   };
   reuse: {
@@ -811,6 +812,7 @@ async function prepareHeartbeatWorkspaceLocked(
     adapterConfig: parseObject(agent.adapterConfig),
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
+    managedAiAttribution: input.config.managedAiAttribution,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,
     runnerTaskProjectIds: [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
       ...(additionalWorkspaces ?? []).map(workspace => workspace.projectId)]
