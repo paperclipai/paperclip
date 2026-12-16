@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agentWakeupRequests,
@@ -17,6 +17,7 @@ import {
 import { and, eq, inArray } from "drizzle-orm";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -173,9 +174,9 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     expect(deliveryStatus).toBe("delivered");
     expect(executedRunId).toBeTruthy();
     expect(deps.executeRun).toHaveBeenCalledTimes(1);
-    // Direct handoff from enqueueWakeup -> startNextQueuedRunForAgent skips redundant
-    // getAgent re-read and skips redundant full heartbeat_runs row re-SELECT.
-    expect(deps.getAgent).toHaveBeenCalledTimes(1);
+    // Direct handoff from enqueueWakeup -> startNextQueuedRunForAgent skips the
+    // redundant Wave 3 full heartbeat_runs row re-SELECT while refreshing agent
+    // policy in parallel during the collapsed Wave 1+2 scan.
     expect(selectFullRunQueries).toHaveLength(0);
 
     // Verify atomic claim & issue execution lock landed in Postgres.
@@ -239,7 +240,6 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     });
     expect(warmStatus).toBe("delivered");
     expect(warmExecutedRunId).toBeTruthy();
-    expect(deps.getAgent).toHaveBeenCalledTimes(1);
     expect(warmQueries.length).toBeLessThanOrEqual(17);
     expect(warmElapsedMs).toBeGreaterThanOrEqual(0);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
@@ -335,7 +335,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     expect(wakes[0]?.reason).toBe("issue_tree_hold_active");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  it("fails closed if a concurrently cancelled run is passed via directHint", async () => {
+  it("fails closed if a run is cancelled concurrently after the candidate scan on the directHint path", async () => {
     const { companyId, agentId, issueId, userId, agent } = await seedConversationFixture();
     const runId = randomUUID();
     const wakeId = randomUUID();
@@ -369,14 +369,97 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       })
       .returning();
 
-    // Cancel the run concurrently right before the direct-hinted dispatch claims it.
-    await db
-      .update(heartbeatRuns)
-      .set({ status: "cancelled", finishedAt: new Date(), error: "Cancelled concurrently" })
-      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-
     const deps = createHeartbeatQueueTestDependencies(db);
     deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    // Cancel the run AFTER listQueuedRunCandidates has selected it, right as
+    // dispatch enters the hintedRun claim path via reserveAutomaticRunStart.
+    let reserveCalls = 0;
+    const release = vi.fn().mockResolvedValue(undefined);
+    const reserveSpy = vi.spyOn(automaticRunBrake, "reserveStart").mockImplementationOnce(async () => {
+      reserveCalls += 1;
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "cancelled", finishedAt: new Date(), error: "Cancelled concurrently" })
+        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+      return { held: false, release };
+    });
+
+    let claimed: Array<typeof heartbeatRuns.$inferSelect>;
+    let queries: Array<{ query: string }>;
+    try {
+      const captured = await captureClientQueries(db, () =>
+        queue.startNextQueuedRunForAgent(agentId, false, false, {
+          run: queuedRun!,
+          agent,
+        }),
+      );
+      claimed = captured.result;
+      queries = captured.queries;
+    } finally {
+      reserveSpy.mockRestore();
+    }
+
+    // Confirm dispatch reached the hintedRun path (0 full heartbeat_runs re-SELECTs,
+    // reserveStart invoked) and still failed closed once claimQueuedRun rechecked status.
+    expect(reserveCalls).toBe(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(
+      queries.filter((q) =>
+        /select\b[\s\S]*\bfrom\s+"heartbeat_runs"\s+where\s+\("heartbeat_runs"\."id"\s*=\s*\$1\s+and\s+"heartbeat_runs"\."company_id"\s*=\s*\$2\s+and\s+"heartbeat_runs"\."status"\s*=\s*\$3\)/i.test(q.query),
+      ),
+    ).toHaveLength(0);
+    expect(claimed).toEqual([]);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+
+    const [issueRow] = await db
+      .select({ executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+    expect(issueRow?.executionRunId).toBeNull();
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it("refreshes agent daily limits on hinted dispatch so lowered maxDailyRuns is enforced", async () => {
+    const { companyId, agentId, issueId, userId, agent } = await seedConversationFixture();
+    const runId = randomUUID();
+    const wakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId,
+      agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "issue_commented",
+      payload: { issueId },
+      status: "queued",
+      requestedByActorType: "user",
+      requestedByActorId: userId,
+      runId,
+    });
+    const [queuedRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        id: runId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId,
+        invocationSource: "on_demand",
+        triggerDetail: "manual",
+        status: "queued",
+        responsibleUserId: userId,
+        wakeupRequestId: wakeId,
+        contextSnapshot: { issueId, taskKey: issueId, wakeReason: "issue_commented" },
+      })
+      .returning();
+
+    const deps = createHeartbeatQueueTestDependencies(db);
+    // Simulate maxDailyRuns lowered to 0 after the hint was captured.
+    deps.getAgent.mockResolvedValue({
+      ...agent,
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, maxDailyRuns: 0 } },
+    });
     const queue = createHeartbeatQueue(db, deps);
 
     const claimed = await queue.startNextQueuedRunForAgent(agentId, false, false, {
@@ -386,10 +469,10 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     expect(claimed).toEqual([]);
     expect(deps.executeRun).not.toHaveBeenCalled();
 
-    const [issueRow] = await db
-      .select({ executionRunId: issues.executionRunId })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
-    expect(issueRow?.executionRunId).toBeNull();
+    const [cancelled] = await db
+      .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+    expect(cancelled).toEqual({ status: "cancelled", errorCode: "heartbeat.daily_run_limit" });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

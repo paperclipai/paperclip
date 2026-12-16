@@ -1089,9 +1089,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (closed.kind !== "carries_person_message") return null;
       }
     }
-    // Overlap interaction recheck with independent read-only agent/budget/issue checks
-    // in a single wave, then evaluate interaction recheck and every gate/cancellation
-    // in their exact original order.
+    // Overlap interaction recheck with independent read-only agent/budget checks
+    // (Batch 1) in a single wave, then evaluate interaction recheck and Batch 1
+    // gates in their exact original order before running Batch 2 issue-level gates.
     const initialContext = parseObject(run.contextSnapshot);
     const initialIssueId = readNonEmptyString(initialContext.issueId);
     const initialProjectId = readNonEmptyString(initialContext.projectId);
@@ -1104,11 +1104,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       externalBotResult,
       budgetBlockResult,
       dailyCapBlockResult,
-      settlingOwnerResult,
-      cleanupBlockResult,
-      activePauseHoldResult,
-      dependencyReadinessResult,
-      issueContextResult,
     ] = await Promise.allSettled([
       recheckQueuedRunInteractions(db, run),
       prefetchedAgent ? Promise.resolve(prefetchedAgent) : getAgent(run.agentId),
@@ -1129,31 +1124,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             checkCostCap: true,
           })
         : Promise.resolve(undefined),
-      initialIssueId && activeRunExecutions.size > 0
-        ? db
-            .select({ id: heartbeatRuns.id })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.companyId, run.companyId),
-                or(
-                  eq(heartbeatRuns.agentId, run.agentId),
-                  inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
-                ),
-                eq(heartbeatRuns.runtimeMode, "native"),
-                inArray(heartbeatRuns.id, [...activeRunExecutions]),
-                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${initialIssueId}`,
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null)
-        : Promise.resolve(null),
-      initialIssueId && !run.startedAt && prefetchedAgent?.adapterType === "paperclip_runner"
-        ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId: initialIssueId })
-        : Promise.resolve(undefined),
-      initialIssueId ? treeControlSvc.getActivePauseHoldGate(run.companyId, initialIssueId) : Promise.resolve(null),
-      initialIssueId ? issuesSvc.listDependencyReadiness(run.companyId, [initialIssueId]) : Promise.resolve(null),
-      initialIssueId ? getIssueExecutionContext(run.companyId, initialIssueId) : Promise.resolve(null),
     ]);
 
     if (interactionDeliveryResult.status === "rejected") throw interactionDeliveryResult.reason;
@@ -1187,11 +1157,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (externalBotResult.status === "rejected") throw externalBotResult.reason;
     if (budgetBlockResult.status === "rejected") throw budgetBlockResult.reason;
     if (dailyCapBlockResult.status === "rejected") throw dailyCapBlockResult.reason;
-    if (settlingOwnerResult.status === "rejected") throw settlingOwnerResult.reason;
-    if (cleanupBlockResult.status === "rejected") throw cleanupBlockResult.reason;
-    if (activePauseHoldResult.status === "rejected") throw activePauseHoldResult.reason;
-    if (dependencyReadinessResult.status === "rejected") throw dependencyReadinessResult.reason;
-    if (issueContextResult.status === "rejected") throw issueContextResult.reason;
 
     const needsAgentDependentReads = !prefetchedAgent && Boolean(agent);
     const [
@@ -1199,7 +1164,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       externalBotAllowed,
       budgetBlock,
       dailyCapBlock,
-      cleanupBlock,
     ] = needsAgentDependentReads
       ? await Promise.all([
           companyAgents
@@ -1212,21 +1176,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             checkRunCap: true,
             checkCostCap: true,
           }),
-          issueId && !run.startedAt && agent!.adapterType === "paperclip_runner"
-            ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId })
-            : Promise.resolve(null),
         ])
       : [
           invokabilityResult.value ?? null,
           externalBotResult.value ?? true,
           budgetBlockResult.value ?? null,
           dailyCapBlockResult.value ?? null,
-          cleanupBlockResult.value ?? null,
         ];
-    const settlingOwner = settlingOwnerResult.value;
-    const activePauseHold = activePauseHoldResult.value;
-    const dependencyReadiness = dependencyReadinessResult.value;
-    const issueContext = issueContextResult.value;
 
     // Claim is the first execution boundary. startedAt survives same-run
     // retries; restart recovery may also enter executeRun already running.
@@ -1346,6 +1302,44 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
     }
+
+    // Batch 2: prefetch independent issue-level checks fresh at claim time after
+    // agent, budget, and daily-cap gates pass.
+    const [
+      settlingOwner,
+      cleanupBlock,
+      activePauseHold,
+      dependencyReadiness,
+      issueContext,
+    ] = issueId
+      ? await Promise.all([
+          activeRunExecutions.size > 0
+            ? db
+                .select({ id: heartbeatRuns.id })
+                .from(heartbeatRuns)
+                .where(
+                  and(
+                    eq(heartbeatRuns.companyId, run.companyId),
+                    or(
+                      eq(heartbeatRuns.agentId, run.agentId),
+                      inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+                    ),
+                    eq(heartbeatRuns.runtimeMode, "native"),
+                    inArray(heartbeatRuns.id, [...activeRunExecutions]),
+                    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+                  ),
+                )
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : Promise.resolve(null),
+          !run.startedAt && agent.adapterType === "paperclip_runner"
+            ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId })
+            : Promise.resolve(null),
+          treeControlSvc.getActivePauseHoldGate(run.companyId, issueId),
+          issuesSvc.listDependencyReadiness(run.companyId, [issueId]),
+          getIssueExecutionContext(run.companyId, issueId),
+        ])
+      : [null, null, null, null, null];
 
     if (settlingOwner) {
       logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId,
@@ -2711,8 +2705,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return [];
 
       // When enqueueWakeup hands off a freshly-created run + agent, collapse
-      // Wave 1 and Wave 2 into a single parallel round-trip (skipping redundant
-      // getAgent re-read) while keeping all concurrency, cutoff, and invokability checks.
+      // Wave 1 and Wave 2 into a single parallel round-trip using hintedAgent.companyId
+      // while still refreshing the agent row in parallel so policy/daily-limit updates
+      // saved while waiting behind another pass are always observed.
       const hintedAgent = directHint && directHint.agent.id === agentId ? directHint.agent : null;
       let cutoff: Date | null;
       let agent: typeof agents.$inferSelect | null;
@@ -2720,17 +2715,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let companyAgentsResult: PromiseSettledResult<AgentOrgRow[]>;
       let queuedRunsResult: PromiseSettledResult<QueuedRunCandidate[]>;
       if (hintedAgent) {
-        const [cutoffRes, runningRes, companyAgentsRes, queuedRunsRes] = await Promise.allSettled([
+        const [cutoffRes, agentRes, runningRes, companyAgentsRes, queuedRunsRes] = await Promise.allSettled([
           getWorktreeExecutionCutoff(),
+          getAgent(agentId),
           countRunningRunsForAgent(agentId),
           listCompanyAgentOrgRows(hintedAgent.companyId),
           listQueuedRunCandidates(agentId, null),
         ]);
         if (cutoffRes.status === "rejected") throw cutoffRes.reason;
+        if (agentRes.status === "rejected") throw agentRes.reason;
         cutoff = cutoffRes.value;
-        agent = hintedAgent;
+        agent = agentRes.value;
+        if (!agent) return [];
         runningCountResult = runningRes;
-        companyAgentsResult = companyAgentsRes;
+        companyAgentsResult = agent.companyId === hintedAgent.companyId
+          ? companyAgentsRes
+          : await Promise.allSettled([listCompanyAgentOrgRows(agent.companyId)]).then(([res]) => res);
         queuedRunsResult = queuedRunsRes.status === "fulfilled" && cutoff
           ? { status: "fulfilled", value: queuedRunsRes.value.filter((run) => run.createdAt >= cutoff!) }
           : queuedRunsRes;
@@ -3160,26 +3160,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     overlappedWakeReadWave?.catch(() => {});
 
     if (issueId) {
-      const [deliveryHeld, preflight] = await Promise.all([
-        hasAutomaticInteractionDeliveryHold(db, {
-          companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
-          actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
-        }),
-        wakeQueue.preflightIssueWake({
-          companyId: agent.companyId,
-          issueId,
-          agentId: agent.id,
-          reason,
-          wakeReason: readNonEmptyString(enrichedContextSnapshot.wakeReason),
-          requestedByActorId: opts.requestedByActorId,
-          manualUserWake: opts.manualUserWake,
-          taskRetryActorId,
-          hasIndependentConversationWakeCause: hasIndependentConversationWakeCause(),
-          annotationQuestionReaction: isHumanAnnotationQuestionWake(),
-        }),
-      ]);
-      if (deliveryHeld) return null;
-      if (preflight.kind === "skipped") return null;
+      let deliveryHeld: boolean;
+      let preflight: Awaited<ReturnType<typeof wakeQueue.preflightIssueWake>>;
+      try {
+        [deliveryHeld, preflight] = await Promise.all([
+          hasAutomaticInteractionDeliveryHold(db, {
+            companyId: agent.companyId, issueId, agentId, payload, context: enrichedContextSnapshot,
+            actorType: opts.requestedByActorType, actorId: opts.requestedByActorId,
+          }),
+          wakeQueue.preflightIssueWake({
+            companyId: agent.companyId,
+            issueId,
+            agentId: agent.id,
+            reason,
+            wakeReason: readNonEmptyString(enrichedContextSnapshot.wakeReason),
+            requestedByActorId: opts.requestedByActorId,
+            manualUserWake: opts.manualUserWake,
+            taskRetryActorId,
+            hasIndependentConversationWakeCause: hasIndependentConversationWakeCause(),
+            annotationQuestionReaction: isHumanAnnotationQuestionWake(),
+          }),
+        ]);
+      } catch (err) {
+        if (overlappedWakeReadWave) await overlappedWakeReadWave.catch(() => {});
+        throw err;
+      }
+      if (deliveryHeld || preflight.kind === "skipped") {
+        if (overlappedWakeReadWave) await overlappedWakeReadWave.catch(() => {});
+        return null;
+      }
       if (preflight.onboardingCompletion) enrichedContextSnapshot.onboardingCompletion = true;
     }
     if (agent.adapterType === "paperclip_runner") {
