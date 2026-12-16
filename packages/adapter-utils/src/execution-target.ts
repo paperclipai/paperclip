@@ -1,4 +1,5 @@
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
 import fs from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -1352,6 +1353,7 @@ export async function ensureAdapterExecutionTargetDirectory(
   const createIfMissing = options.createIfMissing ?? false;
 
   if (!target || target.kind === "local") {
+    await assertHostProcessAllowed();
     const { ensureAbsoluteDirectory } = await import("./server-utils.js");
     await ensureAbsoluteDirectory(cwd, { createIfMissing });
     return;

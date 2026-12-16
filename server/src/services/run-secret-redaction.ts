@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -59,28 +59,125 @@ function registryEntries(contextSnapshot: unknown, key = REGISTRY_KEY): Registry
   });
 }
 
-function redactText(input: string, values: string[]) {
-  return values.reduce(
-    (result, value) => value.length > 0 ? result.split(value).join(REDACTED_EVENT_VALUE) : result,
-    input,
-  );
+const STRIPPED_INTERNAL_RUN_KEYS = new Set<string>([
+  REGISTRY_KEY,
+  OUTPUT_SECRET_KEY,
+  "nativeControllerRecovery",
+  "nativeTaskSessionPublication",
+  "legacyProcessSettlement",
+]);
+
+function redactText(input: string, values: readonly string[]) {
+  let result = input;
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index]!;
+    if (value.length > 0 && result.includes(value)) {
+      result = result.split(value).join(REDACTED_EVENT_VALUE);
+    }
+  }
+  return result;
 }
 
-export function redactRegisteredSecretValues<T>(input: T, values: string[], credentialConnectionName: string | null = null): T {
-  if (typeof input === "string") return redactText(input, values) as T;
-  if (Array.isArray(input)) return input.map((value) => redactRegisteredSecretValues(value, values, credentialConnectionName)) as T;
-  // Dates carry no redactable text; rebuilding them via Object.entries would
-  // collapse them to `{}` and break every timestamp in redacted responses.
-  if (input instanceof Date) return input;
+function setOwnDataProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+) {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function copyPrefixBeforeKey(
+  record: Record<string, unknown>,
+  stopKey: string,
+): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const existingKey in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, existingKey)) continue;
+    if (existingKey === stopKey) break;
+    setOwnDataProperty(copy, existingKey, record[existingKey]);
+  }
+  return copy;
+}
+
+function redactRegisteredSecretValuesInternal<T>(
+  input: T,
+  activeValues: readonly string[],
+  credentialConnectionName: string | null,
+): T {
+  if (typeof input === "string") {
+    return (activeValues.length === 0 ? input : redactText(input, activeValues)) as T;
+  }
+  if (input === null || typeof input !== "object" || input instanceof Date) {
+    return input;
+  }
+  if (Array.isArray(input)) {
+    let copy: unknown[] | null = null;
+    for (let index = 0; index < input.length; index += 1) {
+      const current = input[index];
+      const next = redactRegisteredSecretValuesInternal(
+        current,
+        activeValues,
+        credentialConnectionName,
+      );
+      if (copy) {
+        copy.push(next);
+      } else if (next !== current) {
+        copy = input.slice(0, index);
+        copy.push(next);
+      }
+    }
+    return (copy ?? input) as T;
+  }
   const record = asRecord(input);
   if (!record) return input;
-  return Object.fromEntries(
-    Object.entries(record)
-      .filter(([key]) => key !== REGISTRY_KEY && key !== OUTPUT_SECRET_KEY && key !== "nativeControllerRecovery" && key !== "nativeTaskSessionPublication" && key !== "legacyProcessSettlement")
-      .map(([key, value]) => [key, key === "credentialAccess"
-        ? (credentialConnectionName ? { connectionName: redactText(credentialConnectionName, values) } : {})
-        : redactRegisteredSecretValues(value, values, credentialConnectionName)]),
-  ) as T;
+
+  let mutated: Record<string, unknown> | null = null;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    if (STRIPPED_INTERNAL_RUN_KEYS.has(key)) {
+      if (!mutated) {
+        mutated = copyPrefixBeforeKey(record, key);
+      }
+      continue;
+    }
+    const currentValue = record[key];
+    const nextValue = key === "credentialAccess"
+      ? (credentialConnectionName
+          ? { connectionName: redactText(credentialConnectionName, activeValues) }
+          : {})
+      : redactRegisteredSecretValuesInternal(
+          currentValue,
+          activeValues,
+          credentialConnectionName,
+        );
+    if (mutated) {
+      setOwnDataProperty(mutated, key, nextValue);
+    } else if (nextValue !== currentValue) {
+      mutated = copyPrefixBeforeKey(record, key);
+      setOwnDataProperty(mutated, key, nextValue);
+    }
+  }
+  return (mutated ?? input) as T;
+}
+
+export function redactRegisteredSecretValues<T>(
+  input: T,
+  values: string[],
+  credentialConnectionName: string | null = null,
+): T {
+  const activeValues = values.some((value) => value.length === 0)
+    ? values.filter((value) => value.length > 0)
+    : values;
+  return redactRegisteredSecretValuesInternal(input, activeValues, credentialConnectionName);
 }
 
 /**
@@ -243,10 +340,17 @@ export function createRunSecretRedactionRegistry(db: Db) {
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         hasRegisteredSecretRedactions,
-        or(
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-          sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`,
-        ),
+        sql`${heartbeatRuns.id} in (
+          select hr_ctx.id
+          from ${heartbeatRuns} hr_ctx
+          where hr_ctx.company_id = ${companyId}::uuid
+            and (hr_ctx.context_snapshot ->> 'issueId') = ${issueId}
+          union
+          select hr_legacy.id
+          from ${heartbeatRuns} hr_legacy
+          where hr_legacy.company_id = ${companyId}::uuid
+            and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = ${issueId}
+        )`,
       ));
     return valuesForRuns(rows);
   }
@@ -268,10 +372,17 @@ export function createRunSecretRedactionRegistry(db: Db) {
         and(
           eq(heartbeatRuns.companyId, companyId),
           hasRegisteredSecretRedactions,
-          or(
-            sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])`,
-            sql`(${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])`,
-          ),
+          sql`${heartbeatRuns.id} in (
+            select hr_ctx.id
+            from ${heartbeatRuns} hr_ctx
+            where hr_ctx.company_id = ${companyId}::uuid
+              and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])
+            union
+            select hr_legacy.id
+            from ${heartbeatRuns} hr_legacy
+            where hr_legacy.company_id = ${companyId}::uuid
+              and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])
+          )`,
         ),
       );
     const entriesByIssue = new Map<string, Map<string, RegistryEntry>>();

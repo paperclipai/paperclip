@@ -417,6 +417,10 @@ export const toolCatalogEntries = pgTable(
     index("tool_catalog_entries_application_idx").on(table.applicationId),
     index("tool_catalog_entries_connection_idx").on(table.connectionId),
     index("tool_catalog_entries_company_status_idx").on(table.companyId, table.status),
+    index("tool_catalog_entries_company_active_tool_name_idx")
+      .on(table.companyId, table.toolName, table.connectionId)
+      .where(sql`${table.status} = 'active'`)
+      .concurrently(),
     uniqueIndex("tool_catalog_entries_connection_name_uq").on(table.connectionId, table.name),
   ],
 );
