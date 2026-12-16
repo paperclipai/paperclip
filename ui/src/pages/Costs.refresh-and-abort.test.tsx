@@ -625,6 +625,104 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
       expect(container.textContent).toContain("Model breakdown could not be refreshed. Showing the last loaded data.");
     });
 
+    // Collapse all rows, then let a newly active agent appear in byAgent while by-agent-model is disabled;
+    // the new agent must still be expandable and fetch fresh model breakdown rows when clicked.
+    await act(async () => {
+      agentGroup.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        apiRunCount: 2,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+      {
+        agentId: "agent-2",
+        agentName: "Reviewer",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 120,
+        costCentsExact: "120.0000000",
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        outputTokens: 150,
+        apiRunCount: 1,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 1,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        model: "gpt-5",
+        costCents: 250,
+        costCentsExact: "250.0000000",
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 300,
+        eventCount: 2,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+      {
+        agentId: "agent-2",
+        agentName: "Reviewer",
+        agentAppearance: null,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        model: "claude-sonnet-4",
+        costCents: 120,
+        costCentsExact: "120.0000000",
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        outputTokens: 150,
+        eventCount: 1,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["costs", "company-1"] });
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[aria-label="Reviewer costs"] > div')).not.toBeNull();
+    });
+
+    const reviewerGroup = container.querySelector('[aria-label="Reviewer costs"] > div')!;
+    expect(reviewerGroup.className).toContain("cursor-pointer");
+    await act(async () => {
+      reviewerGroup.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("claude-sonnet-4");
+    });
+
     await act(async () => {
       root.unmount();
     });

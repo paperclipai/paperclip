@@ -413,8 +413,13 @@ export function Costs({
     staleTime: 10_000,
   });
 
+  const overviewEventTotal = useMemo(
+    () => (costOverview?.byAgent ?? []).reduce((sum, row) => sum + row.eventCount, 0),
+    [costOverview?.byAgent],
+  );
+
   const { data: agentModelList, isLoading: agentModelLoading, error: agentModelError } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model", overviewEventTotal],
     queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
     enabled:
       !!selectedCompanyId &&
@@ -903,7 +908,7 @@ export function Costs({
                         costOverview?.byAgent.map((row) => {
                           const modelRows = agentModelRows.get(row.agentId) ?? [];
                           const isExpanded = expandedAgents.has(row.agentId);
-                          const hasBreakdown = agentModelList ? modelRows.length > 0 : row.eventCount > 0;
+                          const hasBreakdown = row.eventCount > 0 || modelRows.length > 0;
                           return (
                             <div key={row.agentId ?? "services"} role="group" aria-label={`${row.agentName ?? row.agentId ?? "Paperclip services"} costs`} className="border border-border px-4 py-3">
                               <div
