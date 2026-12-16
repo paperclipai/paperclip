@@ -8,7 +8,33 @@ import type {
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
 import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPreviewDialog";
+import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
 import { RecordFilesCell } from "@/components/records/RecordTableView";
+
+vi.mock("@/components/MarkdownEditor", () => ({
+  MarkdownEditor: ({ value }: { value: string }) => <div>{value}</div>,
+}));
+
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({
+    children,
+    onImageClick,
+  }: {
+    children: string;
+    onImageClick?: (src: string) => void;
+  }) => (
+    <div>
+      <span>{children}</span>
+      <button
+        type="button"
+        aria-label="Open embedded markdown image"
+        onClick={() => onImageClick?.("/api/assets/embedded-1/content")}
+      >
+        Embedded image
+      </button>
+    </div>
+  ),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -250,5 +276,159 @@ describe("RecordMediaPreviewDialog gallery", () => {
       "file",
       SAMPLE_ATTACHMENTS[0]!.assetId,
     );
+  });
+
+  it("keeps the dialog open when removing one of multiple items and clamps the index when the list shrinks", async () => {
+    const onOpenChange = vi.fn();
+    const onRemove = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={SAMPLE_ATTACHMENTS}
+          initialIndex={2}
+          open
+          onOpenChange={onOpenChange}
+          onRemove={onRemove}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("3 / 3");
+
+    const removeBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Remove",
+    )!;
+    await act(async () => {
+      removeBtn.click();
+    });
+    expect(onRemove).toHaveBeenCalledWith(SAMPLE_ATTACHMENTS[2]);
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+    // Rerender with the last item removed -> active index clamps to 1 (2 / 2)
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={SAMPLE_ATTACHMENTS.slice(0, 2)}
+          initialIndex={2}
+          open
+          onOpenChange={onOpenChange}
+          onRemove={onRemove}
+        />,
+      );
+    });
+    expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("2 / 2");
+    expect(dialog.textContent).toContain("pr-artifacts-tab-github.png");
+
+    // Removing the final single item closes the dialog
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={[SAMPLE_ATTACHMENTS[0]!]}
+          initialIndex={0}
+          open
+          onOpenChange={onOpenChange}
+          onRemove={onRemove}
+        />,
+      );
+    });
+    const lastRemoveBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Remove",
+    )!;
+    await act(async () => {
+      lastRemoveBtn.click();
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("ignores ArrowLeft/ArrowRight shortcuts when focus is on a video element", async () => {
+    await act(async () => {
+      root!.render(
+        <RecordMediaPreviewDialog
+          attachments={SAMPLE_ATTACHMENTS}
+          initialIndex={2}
+          open
+          onOpenChange={vi.fn()}
+        />,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    const video = dialog.querySelector<HTMLVideoElement>(
+      'video[aria-label="Video player for walkthrough.mp4"]',
+    )!;
+    expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("3 / 3");
+
+    await act(async () => {
+      video.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("3 / 3");
+  });
+
+  it("uses one unified notes gallery in RecordDocumentSection excluding unrelated column files", async () => {
+    const notesAttachments: RecordHydratedAttachment[] = [
+      {
+        id: "note-img-1",
+        assetId: "embedded-1",
+        columnId: null,
+        filename: "embedded-diagram.png",
+        contentType: "image/png",
+        byteSize: 42000,
+        mediaKind: "image",
+        contentPath: "/api/assets/embedded-1/content",
+        createdAt: "2026-12-16T13:00:00.000Z",
+      },
+      {
+        id: "note-doc-2",
+        assetId: "note-pdf-2",
+        columnId: null,
+        filename: "spec.pdf",
+        contentType: "application/pdf",
+        byteSize: 98000,
+        mediaKind: "document",
+        contentPath: "/api/assets/note-pdf-2/content",
+        createdAt: "2026-12-16T13:01:00.000Z",
+      },
+      {
+        id: "unrelated-col-3",
+        assetId: "col-only-3",
+        columnId: "col-files",
+        filename: "unrelated-column-file.png",
+        contentType: "image/png",
+        byteSize: 55000,
+        mediaKind: "image",
+        contentPath: "/api/assets/col-only-3/content",
+        createdAt: "2026-12-16T13:02:00.000Z",
+      },
+    ];
+
+    await act(async () => {
+      root!.render(
+        <RecordDocumentSection
+          recordId="rec-1"
+          body="See ![diagram](/api/assets/embedded-1/content)"
+          document={null}
+          attachments={notesAttachments}
+          onSaveBody={vi.fn()}
+        />,
+      );
+    });
+
+    const embeddedBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open embedded markdown image"]',
+    )!;
+    await act(async () => {
+      embeddedBtn.click();
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[data-slot="dialog-content"]')!;
+    expect(dialog.querySelector("[data-gallery-counter]")?.textContent).toBe("1 / 2");
+    expect(dialog.querySelector("[data-gallery-metadata]")?.textContent).toContain("Attachments");
+    expect(dialog.textContent).toContain("embedded-diagram.png");
+    expect(dialog.querySelector('button[aria-label="View spec.pdf"]')).not.toBeNull();
+    expect(
+      dialog.querySelector('button[aria-label="View unrelated-column-file.png"]'),
+    ).toBeNull();
   });
 });

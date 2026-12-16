@@ -182,28 +182,34 @@ export function RecordDocumentSection({
   }, [attachments]);
 
   /**
-   * Inline note media embeds to render below/with the Markdown prose:
-   * - Any non-image attachment (`video`, `audio`, `document`, `file`) either bound to the
-   *   page (`columnId === null`) or explicitly linked by `contentPath` in `savedBody`.
-   * - Any unreferenced inline image (`columnId === null`) that isn't already rendered via `![...](path)`.
+   * Unified notes gallery list: all unique attachments bound to the page
+   * (`columnId === null`) or explicitly referenced in `savedBody`.
    */
-  const inlineMediaAttachments = useMemo(() => {
+  const notesGalleryAttachments = useMemo(() => {
     const seen = new Set<string>();
     const items: RecordHydratedAttachment[] = [];
     for (const att of attachments) {
       const referencedInBody = savedBody.includes(att.contentPath);
       const isPageLevel = att.columnId === null;
       if (!isPageLevel && !referencedInBody) continue;
-      if (att.mediaKind === "image" && referencedInBody) {
-        // MarkdownBody already renders `![alt](contentPath)` inline.
-        continue;
-      }
       if (seen.has(att.assetId)) continue;
       seen.add(att.assetId);
       items.push(att);
     }
     return items;
   }, [attachments, savedBody]);
+
+  /**
+   * Inline note media embeds to render below/with the Markdown prose:
+   * excludes images already rendered inline via `![...](path)` in `savedBody`.
+   */
+  const inlineMediaAttachments = useMemo(
+    () =>
+      notesGalleryAttachments.filter(
+        (att) => !(att.mediaKind === "image" && savedBody.includes(att.contentPath)),
+      ),
+    [notesGalleryAttachments, savedBody],
+  );
 
   const handleCancel = () => {
     setDraftBody(savedBody);
@@ -538,23 +544,14 @@ export function RecordDocumentSection({
             if (!previewAttachment) {
               return { attachment: null };
             }
-            const inlineIdx = inlineMediaAttachments.findIndex(
+            const galleryIdx = notesGalleryAttachments.findIndex(
               (item) => item.assetId === previewAttachment.assetId,
             );
-            if (inlineIdx >= 0) {
+            if (galleryIdx >= 0) {
               return {
-                attachments: inlineMediaAttachments,
-                initialIndex: inlineIdx,
+                attachments: notesGalleryAttachments,
+                initialIndex: galleryIdx,
                 contextLabel: "Attachments",
-              };
-            }
-            const allIdx = attachments.findIndex(
-              (item) => item.assetId === previewAttachment.assetId,
-            );
-            if (allIdx >= 0) {
-              return {
-                attachments,
-                initialIndex: allIdx,
               };
             }
             return { attachment: previewAttachment };

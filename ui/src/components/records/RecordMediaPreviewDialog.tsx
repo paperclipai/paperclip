@@ -118,7 +118,7 @@ export function RecordMediaPreviewDialog({
       const target = event.target;
       if (
         target instanceof Element &&
-        target.closest("input, textarea, select, [contenteditable='true']")
+        target.closest("input, textarea, select, video, audio, [contenteditable='true']")
       ) {
         return;
       }
@@ -147,8 +147,11 @@ export function RecordMediaPreviewDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="gap-4 sm:max-w-4xl" aria-describedby={undefined}>
-        <DialogHeader className="gap-1.5 pr-8 text-left">
+      <DialogContent
+        className="flex max-h-(--agent-detail-dialog-max-h) flex-col gap-4 overflow-y-auto sm:max-w-4xl"
+        aria-describedby={undefined}
+      >
+        <DialogHeader className="shrink-0 gap-1.5 pr-8 text-left">
           <div className="flex flex-wrap items-center gap-2">
             <DialogTitle
               className="min-w-0 truncate text-base font-semibold text-foreground"
@@ -181,7 +184,7 @@ export function RecordMediaPreviewDialog({
           ) : null}
         </DialogHeader>
 
-        <div className="flex min-h-64 items-center justify-center gap-2 rounded-lg border border-border bg-muted/20 p-3">
+        <div className="flex min-h-48 flex-1 items-center justify-center gap-2 overflow-hidden rounded-lg border border-border bg-muted/20 p-3">
           {hasMultiple ? (
             <Button
               type="button"
@@ -196,13 +199,13 @@ export function RecordMediaPreviewDialog({
             </Button>
           ) : null}
 
-          <div className="flex min-w-0 flex-1 items-center justify-center">
+          <div className="flex h-full min-h-0 min-w-0 flex-1 items-center justify-center">
             {current.mediaKind === "image" ? (
               <img
                 key={current.assetId}
                 src={current.contentPath}
                 alt={current.filename}
-                className="max-h-128 w-auto max-w-full rounded-md object-contain"
+                className="max-h-full w-auto max-w-full rounded-md object-contain"
               />
             ) : current.mediaKind === "video" ? (
               <video
@@ -221,7 +224,7 @@ export function RecordMediaPreviewDialog({
                   }
                 }}
                 aria-label={`Video player for ${current.filename}`}
-                className="max-h-128 w-full rounded-md bg-muted/40"
+                className="max-h-full w-full rounded-md bg-muted/40"
               />
             ) : current.mediaKind === "audio" ? (
               <audio
@@ -266,45 +269,49 @@ export function RecordMediaPreviewDialog({
         {hasMultiple ? (
           <div
             aria-label="Gallery files"
-            className="flex items-center justify-center gap-2 overflow-x-auto px-1 py-1"
+            className="shrink-0 overflow-x-auto px-1 py-1"
           >
-            {items.map((item, idx) => {
-              const isActive = idx === safeIndex;
-              return (
-                <button
-                  key={`${item.assetId}-${idx}`}
-                  type="button"
-                  onClick={() => setCurrentIndex(idx)}
-                  aria-label={`View ${item.filename}`}
-                  aria-current={isActive ? "true" : undefined}
-                  title={item.filename}
-                  className={cn(
-                    "relative flex h-12 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted/30 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    isActive
-                      ? "border-foreground/50 opacity-100 ring-2 ring-ring"
-                      : "border-border opacity-60 hover:opacity-100",
-                  )}
-                >
-                  {item.mediaKind === "image" ? (
-                    <img
-                      src={item.contentPath}
-                      alt=""
-                      className="size-full object-cover"
-                    />
-                  ) : item.mediaKind === "video" ? (
-                    <span className="flex flex-col items-center justify-center gap-0.5 text-foreground">
-                      <Play className="size-3.5" aria-hidden="true" />
-                    </span>
-                  ) : (
-                    <MediaKindThumbIcon attachment={item} />
-                  )}
-                </button>
-              );
-            })}
+            <div className="mx-auto flex w-max items-center gap-2">
+              {items.map((item, idx) => {
+                const isActive = idx === safeIndex;
+                return (
+                  <button
+                    key={`${item.assetId}-${idx}`}
+                    type="button"
+                    onClick={() => setCurrentIndex(idx)}
+                    aria-label={`View ${item.filename}`}
+                    aria-current={isActive ? "true" : undefined}
+                    title={item.filename}
+                    className={cn(
+                      "relative flex h-12 w-16 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted/30 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      isActive
+                        ? "border-foreground/50 opacity-100 ring-2 ring-ring"
+                        : "border-border opacity-60 hover:opacity-100",
+                    )}
+                  >
+                    {item.mediaKind === "image" ? (
+                      <img
+                        src={item.contentPath}
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        className="size-full object-cover"
+                      />
+                    ) : item.mediaKind === "video" ? (
+                      <span className="flex flex-col items-center justify-center gap-0.5 text-foreground">
+                        <Play className="size-3.5" aria-hidden="true" />
+                      </span>
+                    ) : (
+                      <MediaKindThumbIcon attachment={item} />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         ) : null}
 
-        <DialogFooter className="flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:flex-row sm:justify-between">
+        <DialogFooter className="shrink-0 flex-row items-center justify-between gap-3 border-t border-border pt-4 sm:flex-row sm:justify-between">
           <div className="flex items-center gap-2">
             <Button
               type="button"
