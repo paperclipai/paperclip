@@ -67,6 +67,21 @@ existing behavior. The guard does not increase the sandbox memory limit, apply
 to other shells, or prevent OpenCode itself from exhausting memory. If the
 runtime cannot set the process preference, the command still runs.
 
+### Network settings for remote setup commands
+
+A run on a sandbox or an SSH target gets only its own environment. When Paperclip
+installs or checks an agent program there, or tests OpenCode or Pi there, it also
+passes these settings from the server process:
+
+- `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and their lowercase forms
+- `NPM_CONFIG_REGISTRY` and `npm_config_registry`
+
+A setting from the agent, project or environment takes precedence. Paperclip does not
+pass a registry URL that contains a username or a password. Configure that registry on
+the environment or the agent. A proxy URL that contains a login is passed as it is. To use
+a different proxy, set it on the environment or the agent. When an instance allows only
+managed sandboxes, Paperclip passes none of these settings.
+
 ### Hermes local vs gateway
 
 Use `hermes_local` when Paperclip should start the local `hermes` CLI on the

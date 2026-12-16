@@ -69,7 +69,7 @@ export function warmWindowEndsAtSql() {
  */
 export function warmSandboxExpiryCandidateCondition() {
   return and(
-    eq(environmentLeases.status, "retained"),
+    sql`${environmentLeases.status} = 'retained'`,
     eq(environmentLeases.leasePolicy, "reuse_by_environment"),
     sql`coalesce(${environmentLeases.metadata}->>'driver', '') <> 'plugin'`,
     sql`${environmentLeases.heartbeatRunId} is not null`,

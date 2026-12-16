@@ -1,4 +1,4 @@
-import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
+import { readIssuePluginChatEmbeds, readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { secretSafeTaskTitle } from "../services/task-title-secrets.js";
 import { plugins, heartbeatRunEvents } from "@paperclipai/db";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -27,6 +27,21 @@ import { publishLiveEvent } from "../services/live-events.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+// Lets one test mark a run as having used Google Workspace; every other
+// lookup is the real one.
+const googleRunIds = vi.hoisted(() => new Set<string>());
+vi.mock("../services/tool-access/connections/google-content-retention.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/tool-access/connections/google-content-retention.js")>();
+  return {
+    ...actual,
+    runsThatUsedGoogleWorkspace: async (...args: Parameters<typeof actual.runsThatUsedGoogleWorkspace>) => {
+      const found = await actual.runsThatUsedGoogleWorkspace(...args);
+      for (const id of args[2]) if (googleRunIds.has(id)) found.add(id);
+      return found;
+    },
+  };
+});
 
 describe("live-event run read boundaries", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -69,6 +84,60 @@ describe("live-event run read boundaries", () => {
     expect(await readTaskPanelActivations(db, randomUUID(), run.id)).toEqual([]);
     await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
     expect(await readTaskPanelActivations(db, companyId, run.id)).toEqual([]);
+  });
+
+  it("lists issue-scoped runner-authenticated plugin chat embeds across multiple runs and agents", async () => {
+    const companyId = randomUUID(), pluginKey = "example.chat-embed-live";
+    await db.insert(companies).values({ id: companyId, name: "Chat embeds", issuePrefix: "CHTEMB" });
+    const [agentA] = await db.insert(agents).values({ companyId, name: "Agent A", adapterType: "process" }).returning();
+    const [agentB] = await db.insert(agents).values({ companyId, name: "Agent B", adapterType: "process" }).returning();
+    const issueId = randomUUID(), otherIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Target task" },
+      { id: otherIssueId, companyId, title: "Other task" },
+    ]);
+    const [run1] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentA.id, scopeKind: "issue", issueId, status: "succeeded" }).returning();
+    const [run2] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentB.id, scopeKind: "issue", contextSnapshot: { issueId }, status: "running" }).returning();
+    const [otherRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agentA.id, scopeKind: "issue", issueId: otherIssueId, status: "succeeded" }).returning();
+    await db.insert(plugins).values({
+      pluginKey,
+      packageName: pluginKey,
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        ui: {
+          slots: [
+            { type: "detailTab", id: "desktop", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/desktop/availability", activation: { namespace: "example.computer", activityKey: "desktop.used" }, preferInline: true } },
+            { type: "detailTab", id: "browser", entityTypes: ["agent"], chatEmbed: { availabilityPath: "/agents/:entityId/browser/availability", activation: { namespace: "example.computer", activityKey: "view.opened" }, preferInline: true } },
+          ],
+        },
+      } as never,
+    });
+    const record = (runId: string, agentId: string, seq: number, activityKey: string, sourceKind = "runner") =>
+      db.insert(heartbeatRunEvents).values({
+        companyId,
+        agentId,
+        runId,
+        seq,
+        eventType: "runtime.activity.recorded",
+        payload: { prpEvent: { sourceKind, eventType: "runtime.activity.recorded", payload: { namespace: "example.computer", activityKey } } },
+      });
+    await record(run1.id, agentA.id, 1, "desktop.used");
+    await record(run1.id, agentA.id, 4, "view.opened");
+    await record(run1.id, agentA.id, 7, "view.opened");
+    await record(run2.id, agentB.id, 2, "desktop.used");
+    await record(run2.id, agentB.id, 3, "view.opened", "control_plane");
+    await record(otherRun.id, agentA.id, 1, "view.opened");
+
+    const embeds = await readIssuePluginChatEmbeds(db, companyId, issueId);
+    expect(embeds.map(({ runId, agentId, pluginKey: pk, slotId, lastSeq }) => ({ runId, agentId, pluginKey: pk, slotId, lastSeq }))).toEqual([
+      { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "desktop", lastSeq: 1 },
+      { runId: run1.id, agentId: agentA.id, pluginKey, slotId: "browser", lastSeq: 7 },
+      { runId: run2.id, agentId: agentB.id, pluginKey, slotId: "desktop", lastSeq: 2 },
+    ]);
+    expect(await readIssuePluginChatEmbeds(db, randomUUID(), issueId)).toEqual([]);
+    await db.update(plugins).set({ status: "uninstalled" }).where(eq(plugins.pluginKey, pluginKey));
+    expect(await readIssuePluginChatEmbeds(db, companyId, issueId)).toEqual([]);
   });
 
   it("reads only run bindings and reauthorizes every delivery after revocation or deletion", async () => {
@@ -231,6 +300,47 @@ describe("live-event run read boundaries", () => {
       await db.update(issueAccessGrants).set({ revokedAt: new Date() }).where(eq(issueAccessGrants.id, grant.id));
       expect((await burst(20)).delivered).toEqual([]);
     } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it.each([false, true])("withholds Google-using run output from a Paperclip support session (support=%s)", async supportSession => {
+    const companyId = randomUUID(), owner = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Support reads", issuePrefix: `SR${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Mail agent", adapterType: "process" }).returning();
+    const [googleRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    const [plainRun] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running" }).returning({ id: heartbeatRuns.id });
+    googleRunIds.add(googleRun.id);
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, { deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: owner, companyIds: [companyId], ...(supportSession ? { supportSession: true } : {}) }) });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const barrier = randomUUID();
+      for (const runId of [googleRun.id, plainRun.id]) {
+        publishLiveEvent({ companyId, type: "heartbeat.run.log", payload: { runId, chunk: `log-${runId}` } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.event", payload: { runId, seq: 1,
+          payload: { prpEvent: { eventType: "item.delta", payload: { text: `text-${runId}` } } } } });
+        publishLiveEvent({ companyId, type: "heartbeat.run.status", payload: { runId, status: "running" } });
+      }
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrier, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload?.agentId === barrier), { timeout: 20_000 }).toBe(true);
+      const output = (runId: string) => messages.filter(message =>
+        ["heartbeat.run.event", "heartbeat.run.log"].includes(message.type) && message.payload?.runId === runId);
+      expect(output(googleRun.id)).toHaveLength(supportSession ? 0 : 2);
+      expect(output(plainRun.id)).toHaveLength(2);
+      expect(messages.filter(message => message.type === "heartbeat.run.status")).toHaveLength(2);
+    } finally {
+      googleRunIds.clear();
       socket.terminate();
       await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
       await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));

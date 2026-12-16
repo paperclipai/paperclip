@@ -40,6 +40,7 @@ import {
   listConfiguredRuntimeServiceEntries,
   normalizeAdapterManagedRuntimeServices,
   reconcilePersistedRuntimeServicesOnStartup,
+  restartDesiredRuntimeServicesOnStartup,
   realizeExecutionWorkspace,
   refreshRemoteTrackingBaseRef,
   releaseRuntimeServicesForRun,
@@ -84,6 +85,7 @@ import { resolvePaperclipConfigPath } from "../paths.ts";
 import type { WorkspaceOperation } from "@paperclipai/shared";
 import type { WorkspaceOperationRecorder } from "../services/workspace-operations.ts";
 import { HttpError } from "../errors.ts";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.ts";
 import { deriveWorktreeInstanceId } from "../services/workspace-instance-cleanup.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -2690,8 +2692,6 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     }
   });
 
-
-
   it("records worktree setup and provision operations when a recorder is provided", async () => {
     const repoRoot = await createTempRepo();
     const { recorder, operations } = createWorkspaceOperationRecorderDouble();
@@ -3977,6 +3977,54 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     ).resolves.toMatchObject({
       stdout: "",
     });
+  });
+
+  it("finishes cleanup with a saved command skipped and recorded when the managed sandbox is required", async () => {
+    const repoRoot = await createTempRepo();
+    const marker = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-cleanup-marker-")), "ran");
+    const operations: Array<{ phase: string; status: string }> = [];
+    const recorder = {
+      attachExecutionWorkspaceId: async () => {},
+      recordOperation: async (input: any) => {
+        const result = await input.run(async () => {});
+        operations.push({ phase: input.phase, status: result.status ?? "succeeded" });
+        return { id: randomUUID(), phase: input.phase, status: result.status ?? "succeeded" } as any;
+      },
+    } as any;
+    const workspace = await realizeExecutionWorkspace({
+      base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+      config: { workspaceStrategy: { type: "git_worktree", branchTemplate: "{{issue.identifier}}-{{slug}}" } },
+      issue: { id: "issue-cl", identifier: "PAP-cl", title: "Cleanup" },
+      agent: { id: "agent-cl", name: "Codex", companyId: "company-cl" },
+    });
+    const worktreePath = workspace.worktreePath!;
+    const nestedCheckout = path.join(worktreePath, "vendor", "nested-repo");
+    await fs.mkdir(nestedCheckout, { recursive: true });
+    await execFileAsync("git", ["init"], { cwd: nestedCheckout });
+    const nestedMarker = path.join(nestedCheckout, "KEEP");
+    await fs.writeFile(nestedMarker, "keep");
+    const worktreeSentinel = path.join(worktreePath, "SENTINEL");
+    await fs.writeFile(worktreeSentinel, "untouched");
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        workspace: {
+          companyId: "company-cl", id: "execution-workspace-cl", cwd: workspace.cwd, providerType: "git_worktree",
+          providerRef: workspace.worktreePath, branchName: workspace.branchName, repoUrl: workspace.repoUrl,
+          baseRef: workspace.repoRef, projectId: workspace.projectId, projectWorkspaceId: workspace.workspaceId,
+          sourceIssueId: "issue-cl", metadata: { createdByRuntime: workspace.branchCreatedByRuntime, gitBranchOwnershipVersion: 1 },
+        },
+        projectWorkspace: { cwd: repoRoot, cleanupCommand: `touch ${marker}` },
+        recorder,
+      });
+      expect(cleanup.cleaned).toBe(true);
+      await expect(fs.stat(marker)).rejects.toThrow();
+      await expect(fs.stat(worktreePath)).resolves.toBeDefined();
+      await expect(fs.stat(worktreeSentinel)).resolves.toBeDefined();
+      await expect(fs.stat(nestedMarker)).resolves.toBeDefined();
+      await expect(fs.stat(path.join(nestedCheckout, ".git"))).resolves.toBeDefined();
+      expect(operations).toEqual([{ phase: "workspace_teardown", status: "skipped" }]);
+    } finally { restoreFloor(); }
   });
 
   it("deletes a runtime-created branch at its verified tip after a reuse realization", async () => {
@@ -7982,6 +8030,16 @@ describeEmbeddedPostgres("workspace runtime startup reconciliation", () => {
       expect(await db.select().from(workspaceRuntimeServices)).toHaveLength(1);
 
       await resetRuntimeServicesForTests();
+      const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+      try {
+        expect(await restartDesiredRuntimeServicesOnStartup(db)).toMatchObject({ restarted: 0 });
+        expect(await startRuntimeServicesForWorkspaceControl({
+          db, actor, issue: null, workspace, executionWorkspaceId, config: { workspaceRuntime }, adapterEnv: {}, serviceIndex: 0,
+        })).toEqual([]);
+        await waitForLoopbackPortFree(stoppedPort);
+      } finally { restoreFloor(); }
+
+      await resetRuntimeServicesForTests();
       const result = await reconcilePersistedRuntimeServicesOnStartup(db);
 
       expect(result).toMatchObject({ reconciled: 0, adopted: 0, stopped: 0, restarted: 1, restartFailed: 0 });
@@ -10275,5 +10333,81 @@ describe("runWorkspaceJobForControl", () => {
     } finally {
       await fs.rm(workspaceRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("when the managed sandbox is required", () => {
+  const actor = { id: "agent-1", name: "Test agent", companyId: "company-1" };
+  const issue = { id: "issue-1", identifier: "TEST-1", title: "Workspace setup" };
+  const restricted = { getExperimental: async () => ({ enableManagedSandboxOnly: true }) };
+
+  it.each([true, false])("leaves host workspace commands out of setup and cleanup, and fails a job (required: %s)", async (required) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-managed-sandbox-"));
+    const previousHome = process.env.PAPERCLIP_HOME, previousInstance = process.env.PAPERCLIP_INSTANCE_ID;
+    process.env.PAPERCLIP_HOME = root;
+    process.env.PAPERCLIP_INSTANCE_ID = "default";
+    const original = await createTempRepo();
+    const repoRoot = path.join(root, "instances", "default", "projects", "company-1", "project-1", "repo");
+    await fs.cp(original, repoRoot, { recursive: true });
+    const marker = (name: string) => path.join(root, `${name}.txt`);
+    const touch = (name: string) => `touch ${JSON.stringify(marker(name))}`;
+    const ran = (name: string) => existsSync(marker(name));
+    const restore = setManagedSandboxFloorSettings(required ? restricted : null);
+    try {
+      const outside = path.join(root, "other-worktrees");
+      const workspace = await realizeExecutionWorkspace({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        config: { workspaceStrategy: { type: "git_worktree", provisionCommand: touch("provision"), worktreeParentDir: outside } },
+        issue, agent: actor,
+      });
+      expect(workspace.created).toBe(true);
+      expect(ran("provision")).toBe(!required);
+      expect(existsSync(outside)).toBe(!required);
+
+      const job = runWorkspaceJobForControl({ actor, issue: null, workspace, command: { name: "Job", command: touch("job") } });
+      if (required) await expect(job).rejects.toMatchObject({ status: 403, details: { code: "managed_sandbox_host_command_unavailable" } });
+      else await job;
+      expect(ran("job")).toBe(!required);
+
+      const saved = {
+        id: "execution-workspace-1", companyId: "company-1", cwd: workspace.cwd, providerType: "git_worktree",
+        providerRef: workspace.worktreePath, branchName: workspace.branchName, repoUrl: null, baseRef: workspace.repoRef,
+        projectId: "project-1", projectWorkspaceId: "workspace-1", sourceIssueId: "issue-1",
+        metadata: { createdByRuntime: true, gitBranchOwnershipVersion: 1 },
+      };
+      const cleanup = await cleanupExecutionWorkspaceArtifacts({
+        workspace: saved, projectWorkspace: { cwd: repoRoot, cleanupCommand: touch("project-cleanup") },
+        cleanupCommand: touch("cleanup"), teardownCommand: touch("teardown"),
+      });
+      expect(cleanup).toMatchObject({ cleaned: true, warnings: [] });
+      for (const name of ["project-cleanup", "cleanup", "teardown"]) expect(ran(name), name).toBe(!required);
+
+      const other = path.join(root, "other-folder");
+      await fs.mkdir(other);
+      const local = { ...saved, cwd: other, providerRef: other, providerType: "local_fs", branchName: null };
+      const reopened = await ensurePersistedExecutionWorkspaceAvailable({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        workspace: { ...local, mode: "isolated_workspace", strategyType: "project_primary" }, issue, agent: actor,
+      });
+      expect(reopened === null).toBe(required);
+      await cleanupExecutionWorkspaceArtifacts({ workspace: local, projectWorkspace: { cwd: repoRoot, cleanupCommand: null } });
+      expect(existsSync(other)).toBe(required);
+    } finally {
+      restore();
+      if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
+      if (previousInstance === undefined) delete process.env.PAPERCLIP_INSTANCE_ID; else process.env.PAPERCLIP_INSTANCE_ID = previousInstance;
+      await fs.rm(root, { recursive: true, force: true });
+      await fs.rm(original, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a saved ref that Git would read as an option", async () => {
+    const repoRoot = await createTempRepo();
+    try {
+      await expect(realizeExecutionWorkspace({
+        base: { baseCwd: repoRoot, source: "project_primary", projectId: "project-1", workspaceId: "workspace-1", repoUrl: null, repoRef: "HEAD" },
+        config: { workspaceStrategy: { type: "git_worktree", baseRef: "--quiet" } }, issue, agent: actor,
+      })).rejects.toThrow('must not start with "-"');
+    } finally { await fs.rm(repoRoot, { recursive: true, force: true }); }
   });
 });

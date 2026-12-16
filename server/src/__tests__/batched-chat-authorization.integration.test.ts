@@ -499,4 +499,213 @@ describe("batched bound-chat authorization", () => {
       }
     }
   });
+
+  it("preserves exact parity for null roles, teams group chats, multi-comment runs, and reuses the prepared template", async () => {
+    const secondCommentId = randomUUID();
+    const secondDeliveryId = randomUUID();
+    const teamsAppId = randomUUID();
+    const teamsConnId = randomUUID();
+    const teamsEndpointId = randomUUID();
+    const teamsGroupResourceId = randomUUID();
+    const teamsConvId = randomUUID();
+    const teamsPrincipalId = randomUUID();
+    const teamsCommentId = randomUUID();
+    const teamsDeliveryId = randomUUID();
+
+    await db.insert(issueComments).values({
+      id: secondCommentId,
+      companyId: f.companyId,
+      issueId: f.issueId,
+      authorType: "user",
+      authorUserId: f.userId,
+      body: "Second comment on same conversation",
+    });
+    await db.insert(chatDeliveries).values({
+      id: secondDeliveryId,
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: f.conversationId,
+      principalId: f.principalId,
+      providerEventId: secondDeliveryId,
+      deduplicationKey: secondDeliveryId,
+      eventKind: "message",
+      normalizedEvent: {},
+      state: "processed",
+      processedAt: new Date(),
+    });
+    await db.insert(chatMessageLinks).values({
+      companyId: f.companyId,
+      endpointId: f.endpointId,
+      conversationId: f.conversationId,
+      deliveryId: secondDeliveryId,
+      commentId: secondCommentId,
+      providerMessageId: secondCommentId,
+      direction: "inbound",
+    });
+    await db.insert(toolApplications).values({
+      id: teamsAppId,
+      companyId: f.companyId,
+      applicationKey: `chat:microsoft-teams:${teamsEndpointId}`,
+      name: "Teams",
+      type: "chat",
+      status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: teamsConnId,
+      companyId: f.companyId,
+      applicationId: teamsAppId,
+      name: "Teams",
+      uid: `chat-teams-${teamsEndpointId}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+    });
+    await db.insert(chatEndpoints).values({
+      id: teamsEndpointId,
+      companyId: f.companyId,
+      connectionId: teamsConnId,
+      provider: "microsoft-teams",
+      publicId: randomUUID(),
+      providerAccountId: "tenant-1",
+      status: "active",
+      assignedAgentId: f.binding.agentId,
+      allowDirectMessages: false,
+      allowGroupChats: false,
+      allowUnlinkedPeople: true,
+      sponsorUserId: null,
+    });
+    await db.insert(chatEndpointResources).values({
+      id: teamsGroupResourceId,
+      companyId: f.companyId,
+      endpointId: teamsEndpointId,
+      providerResourceId: "teams-group-1",
+      label: "Teams Group",
+      type: "group_chat",
+      enabled: true,
+      availability: "available",
+    });
+    await db.insert(chatExternalPrincipals).values({
+      id: teamsPrincipalId,
+      companyId: f.companyId,
+      provider: "microsoft-teams",
+      providerAccountId: "tenant-1",
+      externalId: "teams-user-1",
+      kind: "user",
+    });
+    await db.insert(chatConversations).values({
+      id: teamsConvId,
+      companyId: f.companyId,
+      endpointId: teamsEndpointId,
+      resourceId: teamsGroupResourceId,
+      issueId: f.otherIssueId,
+      externalConversationId: "teams-group-1",
+      externalThreadId: "teams-thread-1",
+      externalLabel: "Teams group thread",
+      state: "active",
+    });
+    await db.insert(issueComments).values({
+      id: teamsCommentId,
+      companyId: f.companyId,
+      issueId: f.otherIssueId,
+      authorType: "user",
+      authorUserId: f.userId,
+      body: "Teams group message",
+    });
+    await db.insert(chatDeliveries).values({
+      id: teamsDeliveryId,
+      companyId: f.companyId,
+      endpointId: teamsEndpointId,
+      conversationId: teamsConvId,
+      principalId: teamsPrincipalId,
+      providerEventId: teamsDeliveryId,
+      deduplicationKey: teamsDeliveryId,
+      eventKind: "message",
+      normalizedEvent: {},
+      state: "processed",
+      processedAt: new Date(),
+    });
+    await db.insert(chatMessageLinks).values({
+      companyId: f.companyId,
+      endpointId: teamsEndpointId,
+      conversationId: teamsConvId,
+      deliveryId: teamsDeliveryId,
+      commentId: teamsCommentId,
+      providerMessageId: teamsCommentId,
+      direction: "inbound",
+    });
+
+    const preparedDb = createDb(temporary.connectionString, { prepare: true, maxConnections: 1 });
+    try {
+      await db.update(companyMemberships).set({ membershipRole: null })
+        .where(and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.userId)));
+
+      const multiCommentRun = run({ context: { wakeCommentIds: [f.commentId, secondCommentId] } });
+      const teamsRun = run({
+        binding: { issueId: f.otherIssueId, runId: randomUUID() },
+        context: { source: "chat:microsoft-teams", wakeCommentIds: [teamsCommentId] },
+      });
+
+      expect(await expectSameOutcomes([run(), multiCommentRun, teamsRun])).toEqual([
+        { conversationId: f.conversationId, endpointId: f.endpointId },
+        { conversationId: f.conversationId, endpointId: f.endpointId },
+        null,
+      ]);
+
+      await db.update(chatEndpoints).set({ allowGroupChats: true }).where(eq(chatEndpoints.id, teamsEndpointId));
+      expect(await expectSameOutcomes([teamsRun])).toEqual([
+        { conversationId: teamsConvId, endpointId: teamsEndpointId },
+      ]);
+
+      await db.update(chatIdentityLinks).set({ paperclipUserId: null })
+        .where(eq(chatIdentityLinks.principalId, f.principalId));
+      expect(await expectSameOutcomes([run(), multiCommentRun])).toEqual([null, null]);
+
+      await db.update(chatIdentityLinks).set({ paperclipUserId: f.userId })
+        .where(eq(chatIdentityLinks.principalId, f.principalId));
+
+      let selectCalls = 0;
+      const countingPrepared = new Proxy(preparedDb, {
+        get(target, key) {
+          if (key !== "select") return Reflect.get(target, key);
+          return (...fields: Parameters<Db["select"]>) => {
+            selectCalls += 1;
+            return target.select(...fields);
+          };
+        },
+      }) as Db;
+
+      for (let i = 0; i < 6; i += 1) {
+        const res = await authorizeChatConversationsForBoundRuns(countingPrepared, f.companyId, [
+          run(),
+          multiCommentRun,
+          teamsRun,
+        ]);
+        expect(res).toEqual([
+          { conversationId: f.conversationId, endpointId: f.endpointId },
+          { conversationId: f.conversationId, endpointId: f.endpointId },
+          { conversationId: teamsConvId, endpointId: teamsEndpointId },
+        ]);
+      }
+      expect(selectCalls).toBe(1);
+    } finally {
+      await preparedDb.$client.end({ timeout: 1 }).catch(() => {});
+      await db.update(companyMemberships).set({ membershipRole: "member" })
+        .where(and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.userId)));
+      await db.update(chatIdentityLinks).set({ paperclipUserId: f.userId })
+        .where(eq(chatIdentityLinks.principalId, f.principalId));
+      await db.delete(chatMessageLinks).where(eq(chatMessageLinks.commentId, secondCommentId));
+      await db.delete(chatDeliveries).where(eq(chatDeliveries.id, secondDeliveryId));
+      await db.delete(issueComments).where(eq(issueComments.id, secondCommentId));
+      await db.delete(chatMessageLinks).where(eq(chatMessageLinks.commentId, teamsCommentId));
+      await db.delete(chatDeliveries).where(eq(chatDeliveries.id, teamsDeliveryId));
+      await db.delete(chatConversations).where(eq(chatConversations.id, teamsConvId));
+      await db.delete(issueComments).where(eq(issueComments.id, teamsCommentId));
+      await db.delete(chatExternalPrincipals).where(eq(chatExternalPrincipals.id, teamsPrincipalId));
+      await db.delete(chatEndpointResources).where(eq(chatEndpointResources.id, teamsGroupResourceId));
+      await db.delete(chatEndpoints).where(eq(chatEndpoints.id, teamsEndpointId));
+      await db.delete(toolConnections).where(eq(toolConnections.id, teamsConnId));
+      await db.delete(toolApplications).where(eq(toolApplications.id, teamsAppId));
+    }
+  });
 });

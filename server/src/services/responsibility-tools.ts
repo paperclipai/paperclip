@@ -47,8 +47,8 @@ export const listResponsibilitiesToolInput = z.object({
 export const getResponsibilityToolInput = z.object({ responsibilityId: uuid }).strict();
 
 export const findResponsibilitiesForToolInput = z.object({
-  kind: z.enum(["project", "task", "routine", "skill"]),
-  /** A UUID; for a task, an identifier such as PAP-123 also works. */
+  kind: z.enum(["project", "task", "routine", "skill", "record_database"]),
+  /** A UUID; for a task, an identifier such as PAP-123 also works; for record_database, a slash-path also works. */
   id: z.string().trim().min(1).max(200),
 }).strict();
 
@@ -59,7 +59,7 @@ export function responsibilityToolsDisabledError() {
 
 /** What a write reports beside its body: the Dashboard version it saved, if any, and whose Dashboard it is. */
 type ApiMeta = { version?: string | null; owner?: string | null };
-type ApiCall = (method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, meta?: ApiMeta) => Promise<unknown>;
+type ApiCall = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, meta?: ApiMeta) => Promise<unknown>;
 
 function apiCaller(input: { apiUrl: string; token: string }, fetcher: typeof fetch): ApiCall {
   return async (method, path, body, meta) => {
@@ -237,10 +237,13 @@ async function findResponsibilitiesFor(call: ApiCall, companyId: string, args: u
     const issue = await call("GET", `/issues/${encodeURIComponent(input.id)}`) as { id: string; identifier: string | null };
     id = issue.id;
     identifier = issue.identifier;
+  } else if (input.kind === "record_database" && !uuid.safeParse(id).success) {
+    const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(input.id)}`) as { id: string };
+    id = db.id;
   } else if (!uuid.safeParse(id).success) {
     throw new HttpError(422, `A ${input.kind} id must be a UUID`);
   }
-  const param = input.kind === "task" ? "issueId" : `${input.kind}Id`;
+  const param = input.kind === "task" ? "issueId" : input.kind === "record_database" ? "recordDatabaseId" : `${input.kind}Id`;
   const result = await call("GET", `/companies/${encodeURIComponent(companyId)}/responsibility-links/lookup?${new URLSearchParams({ [param]: id })}`) as {
     responsibilities: ResponsibilityLinkLookupEntry[];
   };
@@ -269,9 +272,10 @@ function undoNote(meta: ApiMeta) {
     ? { undo: UNDO_NOTE, dashboardVersionId: meta.version, dashboardOwnerUserId: meta.owner ?? null }
     : { undo: NOT_IN_HISTORY_NOTE };
 }
-const itemKind = z.enum(["project", "task", "routine", "skill"]);
+const itemKind = z.enum(["project", "task", "routine", "skill", "record_database"]);
 const toolItem = z.object({ kind: itemKind, id: z.string().trim().min(1).max(200) }).strict();
 const nullableText = z.string().trim().max(10_000).nullable();
+const nullableMarkdown = z.string().max(200_000).nullable();
 const barInput = z.object({
   kind: z.enum(["volume", "percentage", "yes_no", "range"]).optional(),
   name: z.string().trim().min(1).max(200),
@@ -310,6 +314,7 @@ export const createResponsibilityToolInput = z.object({
   areaTitle: z.string().trim().min(1).max(200).optional(),
   description: nullableText.optional(),
   standard: nullableText.optional(),
+  standardsMarkdown: nullableMarkdown.optional(),
   bar: barInput.optional(),
   runByAgentId: uuid.optional(),
   evidence: nullableText.optional(),
@@ -322,6 +327,7 @@ export const updateResponsibilityToolInput = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   description: nullableText.optional(),
   standard: nullableText.optional(),
+  standardsMarkdown: nullableMarkdown.optional(),
   bar: barInput.nullable().optional(),
   areaId: uuid.nullable().optional(),
   areaTitle: z.string().trim().min(1).max(200).optional(),
@@ -362,12 +368,16 @@ function barPatch(input: z.infer<typeof barInput> | null) {
   };
 }
 
-/** Resolve tool items to the route's ids: a task may be given by identifier. */
-async function resolveItems(call: ApiCall, items: ReadonlyArray<z.infer<typeof toolItem>>) {
+/** Resolve tool items to the route's ids: a task may be given by identifier; a record_database may be given by slash-path. */
+async function resolveItems(call: ApiCall, companyId: string, items: ReadonlyArray<z.infer<typeof toolItem>>) {
   return Promise.all(items.map(async (item) => {
     if (item.kind === "task" && !uuid.safeParse(item.id).success) {
       const issue = await call("GET", `/issues/${encodeURIComponent(item.id)}`) as { id: string };
       return { kind: item.kind, id: issue.id };
+    }
+    if (item.kind === "record_database" && !uuid.safeParse(item.id).success) {
+      const db = await call("GET", `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(item.id)}`) as { id: string };
+      return { kind: item.kind, id: db.id };
     }
     if (!uuid.safeParse(item.id).success) throw new HttpError(422, `A ${item.kind} id must be a UUID`);
     return { kind: item.kind, id: item.id };
@@ -493,8 +503,11 @@ async function createResponsibility(call: ApiCall, companyId: string, args: unkn
     // A retry after a failed filing step files the items it did not reach; filing is idempotent.
     const meta: ApiMeta = {};
     const filed = input.fileItems?.length
-      ? await call("POST", `/responsibilities/${encodeURIComponent(same.id)}/file`, { items: await resolveItems(call, input.fileItems) }, meta) as { filed: unknown[] }
+      ? await call("POST", `/responsibilities/${encodeURIComponent(same.id)}/file`, { items: await resolveItems(call, companyId, input.fileItems) }, meta) as { filed: unknown[] }
       : null;
+    if (input.standardsMarkdown !== undefined) {
+      await call("PUT", `/responsibilities/${encodeURIComponent(same.id)}/standards`, { markdown: input.standardsMarkdown ?? "" });
+    }
     return { created: false, responsibility: summary(same, prefix),
       ...(filed ? { filedItems: filed.filed.length, ...undoNote(meta) } : {}),
       note: "A responsibility with this title already exists for this person; use update_responsibility to change it." };
@@ -513,12 +526,16 @@ async function createResponsibility(call: ApiCall, companyId: string, args: unkn
     ...(input.status ? { status: input.status } : {}),
   }, meta) as ResponsibilityWithRollup;
   const filed = input.fileItems?.length
-    ? await call("POST", `/responsibilities/${encodeURIComponent(created.id)}/file`, { items: await resolveItems(call, input.fileItems) }, meta) as { filed: unknown[] }
+    ? await call("POST", `/responsibilities/${encodeURIComponent(created.id)}/file`, { items: await resolveItems(call, companyId, input.fileItems) }, meta) as { filed: unknown[] }
+    : null;
+  const standards = input.standardsMarkdown !== undefined
+    ? await call("PUT", `/responsibilities/${encodeURIComponent(created.id)}/standards`, { markdown: input.standardsMarkdown ?? "" }) as { revisionNumber: number }
     : null;
   return {
     created: true,
     responsibility: summary(created, prefix),
     ...(filed ? { filedItems: filed.filed.length } : {}),
+    ...(standards ? { standardsRevisionNumber: standards.revisionNumber } : {}),
     ...(created.status === "proposed" && input.status !== "proposed"
       ? { note: "Saved as a proposal: this run does not work for someone who may manage this person's responsibilities, so they must confirm it." }
       : undoNote(meta)),
@@ -535,12 +552,21 @@ async function updateResponsibility(call: ApiCall, args: unknown, prefix: string
   // The server finds or makes the area by title in the same transaction as the change.
   if (input.areaTitle) patch.areaTitle = input.areaTitle;
   if (input.bar !== undefined) Object.assign(patch, barPatch(input.bar));
-  if (Object.keys(patch).length === 0) throw new HttpError(422, "Send at least one field to change");
+  if (Object.keys(patch).length === 0 && input.standardsMarkdown === undefined) {
+    throw new HttpError(422, "Send at least one field to change");
+  }
   const meta: ApiMeta = {};
-  const updated = await call("PATCH", `/responsibilities/${encodeURIComponent(input.responsibilityId)}`, patch, meta) as ResponsibilityWithRollup;
+  const id = encodeURIComponent(input.responsibilityId);
+  const updated = Object.keys(patch).length > 0
+    ? await call("PATCH", `/responsibilities/${id}`, patch, meta) as ResponsibilityWithRollup
+    : await call("GET", `/responsibilities/${id}`) as ResponsibilityWithRollup;
+  const standards = input.standardsMarkdown !== undefined
+    ? await call("PUT", `/responsibilities/${id}/standards`, { markdown: input.standardsMarkdown ?? "" }) as { revisionNumber: number }
+    : null;
   return {
     responsibility: summary(updated, prefix),
-    ...undoNote(meta),
+    ...(standards ? { standardsRevisionNumber: standards.revisionNumber } : {}),
+    ...(Object.keys(patch).length > 0 ? undoNote(meta) : {}),
     ...(input.bar !== undefined ? { barNote: BAR_NOTE } : {}),
   };
 }
@@ -569,9 +595,9 @@ async function deleteResponsibility(call: ApiCall, issueId: string, agentId: str
   return { deleted: true, responsibility: { id: row.id, title: row.title } };
 }
 
-async function fileUnderResponsibility(call: ApiCall, args: unknown) {
+async function fileUnderResponsibility(call: ApiCall, companyId: string, args: unknown) {
   const input = fileUnderResponsibilityToolInput.parse(args);
-  const items = await resolveItems(call, input.items);
+  const items = await resolveItems(call, companyId, input.items);
   const meta: ApiMeta = {};
   const result = await call("POST", `/responsibilities/${encodeURIComponent(input.responsibilityId)}/file`, {
     items, ...(input.moveFrom ? { moveFrom: input.moveFrom } : {}),
@@ -585,9 +611,9 @@ async function fileUnderResponsibility(call: ApiCall, args: unknown) {
   };
 }
 
-async function removeFromResponsibility(call: ApiCall, args: unknown) {
+async function removeFromResponsibility(call: ApiCall, companyId: string, args: unknown) {
   const input = removeFromResponsibilityToolInput.parse(args);
-  const items = await resolveItems(call, input.items);
+  const items = await resolveItems(call, companyId, input.items);
   const meta: ApiMeta = {};
   const result = await call("POST", `/responsibilities/${encodeURIComponent(input.responsibilityId)}/unfile`, { items }, meta) as { unfiled: unknown[] };
   return {
@@ -623,7 +649,7 @@ export async function callResponsibilityTool(input: {
     case "create_responsibility": return createResponsibility(call, input.companyId, input.arguments, input.companyPrefix);
     case "update_responsibility": return updateResponsibility(call, input.arguments, input.companyPrefix);
     case "delete_responsibility": return deleteResponsibility(call, input.issueId, input.agentId, input.arguments);
-    case "file_under_responsibility": return fileUnderResponsibility(call, input.arguments);
-    case "remove_from_responsibility": return removeFromResponsibility(call, input.arguments);
+    case "file_under_responsibility": return fileUnderResponsibility(call, input.companyId, input.arguments);
+    case "remove_from_responsibility": return removeFromResponsibility(call, input.companyId, input.arguments);
   }
 }

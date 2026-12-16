@@ -314,7 +314,7 @@ async function waitForPrpReady(input: {
     Date.now() < input.deadline
   ) {
     if (input.isAuthenticated()) return true;
-    await delay(25, input.signal);
+    await delay(5, input.signal);
   }
   return false;
 }
