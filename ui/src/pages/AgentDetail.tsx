@@ -2020,7 +2020,7 @@ export function PromptsTab({
   const getCapabilities = useAdapterCapabilities();
   const isLocal = getCapabilities(agent.adapterType).supportsInstructionsBundle;
 
-  const { data: bundle, isLoading: bundleLoading } = useQuery({
+  const { data: bundle, isLoading: bundleLoading, error: bundleError, refetch: refetchBundle, isFetching: bundleFetching } = useQuery({
     queryKey: queryKeys.agents.instructionsBundle(agent.id),
     queryFn: () => agentsApi.instructionsBundle(agent.id, companyId),
     enabled: Boolean(companyId && isLocal),
@@ -2486,6 +2486,21 @@ export function PromptsTab({
 
   if (bundleLoading && !bundle) {
     return <PromptsTabSkeleton />;
+  }
+
+  // Without the bundle the selected file cannot be matched to its saved
+  // version, so an editor here would start blank and could save over it.
+  if (!bundle && bundleError) {
+    return (
+      <div className="space-y-3">
+        <p role="alert" className="text-sm text-destructive">
+          Could not load this agent's instruction files: {bundleError.message} Editing is unavailable until they load.
+        </p>
+        <Button type="button" variant="outline" size="sm" disabled={bundleFetching} onClick={() => void refetchBundle()}>
+          Retry
+        </Button>
+      </div>
+    );
   }
 
   return (

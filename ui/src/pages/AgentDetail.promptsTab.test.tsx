@@ -628,4 +628,82 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     act(() => reloadRoot.unmount());
     reloaded.clear();
   });
+
+  it("does not offer a blank editor that can overwrite saved instructions when the bundle request fails", async () => {
+    const savedInstructions = "# Agents\n\nExisting saved instructions.\n";
+    let bundleFails = true;
+    instructionsBundleMock.mockImplementation(async () => {
+      if (bundleFails) throw new Error("Bundle request failed");
+      return makeBundle("AGENTS.md", ["AGENTS.md"]);
+    });
+    instructionsFileMock.mockImplementation(async (_id: string, filePath: string) => ({
+      ...makeFileDetail(filePath, savedInstructions, true),
+      revision: { id: "revision-1" },
+    }));
+    saveInstructionsFileMock.mockImplementation(async (_id: string, payload: { path: string; content: string }) =>
+      makeFileDetail(payload.path, payload.content, true),
+    );
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let latestSaveAction: (() => void) | null = null;
+    let latestDirty = false;
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider>
+            <TooltipProvider>
+              <PromptsTab
+                agent={agent}
+                companyId="company-1"
+                onDirtyChange={(dirty) => {
+                  latestDirty = dirty;
+                }}
+                onSaveActionChange={(save) => {
+                  latestSaveAction = save;
+                }}
+                onCancelActionChange={() => {}}
+                onSavingChange={() => {}}
+              />
+            </TooltipProvider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    // The entry file loads, but the bundle request fails: the tab must show the
+    // load error instead of an empty editable document.
+    await waitForCondition(() => {
+      expect(instructionsFileMock).toHaveBeenCalled();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Bundle request failed");
+    });
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeNull();
+    expect(latestDirty).toBe(false);
+    expect(latestSaveAction).toBeNull();
+    expect(saveInstructionsFileMock).not.toHaveBeenCalled();
+
+    // Once the bundle loads, editing starts from the saved content, not a blank base.
+    bundleFails = false;
+    const retryButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Retry");
+    expect(retryButton).toBeTruthy();
+    await act(async () => {
+      retryButton!.click();
+    });
+    await waitForCondition(() => {
+      expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeTruthy();
+    });
+    await act(async () => {
+      (container.querySelector('button[aria-label="Edit AGENTS.md"]') as HTMLButtonElement).click();
+    });
+    await waitForCondition(() => {
+      expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(savedInstructions);
+    });
+    expect(saveInstructionsFileMock).not.toHaveBeenCalled();
+
+    act(() => root.unmount());
+  });
 });
