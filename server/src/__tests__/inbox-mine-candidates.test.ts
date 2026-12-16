@@ -2036,6 +2036,20 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(JSON.parse(JSON.stringify(priorityBoundaryPage))).toEqual(
       JSON.parse(JSON.stringify(megaPriorityReference.slice(10, 30))),
     );
+
+    const { result: unboundedMegaPriority, queries: unboundedQueries } = await captureClientQueries(ctx.db, () =>
+      svc.list(companyId, {
+        ...baseFilters,
+        sortField: undefined,
+        sortDir: undefined,
+        limit: undefined,
+        offset: 0,
+      }),
+    );
+    expect(unboundedQueries.some((q) => q.query.includes("unbounded_comments_agg AS MATERIALIZED"))).toBe(true);
+    expect(JSON.parse(JSON.stringify(unboundedMegaPriority))).toEqual(
+      JSON.parse(JSON.stringify(megaPriorityReference)),
+    );
   });
 
   it("handles priority buckets between 1500 and 3000 rows in a single adaptive query with exact parity and indexed generic plans", async () => {

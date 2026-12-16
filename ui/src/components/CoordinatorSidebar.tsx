@@ -151,9 +151,20 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const moreContentRef = useRef<HTMLDivElement>(null);
   const { entries: recentTasks, pinnedTasks } = useRecentTasks({ companyId, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
-  // Warm opens only while the Recents list is on screen.
+  // Warm opens only while the Recents list is on screen. Switching between
+  // agent chat threads keeps a stable navigation key so it does not tear down
+  // and re-fire a background recent-task warmup.
   const location = useLocation();
-  useRecentTaskOpenWarmup({ companyId, userId, tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS, navigationKey: location.pathname });
+  const recentWarmupNavigationKey = useMemo(() => {
+    const chatsMatch = location.pathname.match(/^(\/[^/]+)?\/chats(?:\/.*)?$/);
+    return chatsMatch ? `${chatsMatch[1] ?? ""}/chats` : location.pathname;
+  }, [location.pathname]);
+  useRecentTaskOpenWarmup({
+    companyId,
+    userId,
+    tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS,
+    navigationKey: recentWarmupNavigationKey,
+  });
   const { openNewIssue } = useDialogActions();
   const tasksPrefetchHandlers = useInboxMinePrefetchHandlers(companyId, { userId, target: "issues" });
   const attentionCount = useCoordinatorAttentionCount(companyId);
