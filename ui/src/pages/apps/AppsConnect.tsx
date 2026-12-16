@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
 import { aiProviderSetupPreset, type ToolConnectionCredentialSource } from "@paperclipai/shared";
 import { useCompany } from "@/context/CompanyContext";
-import { useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { consumeSkillSourceReturn, skillSourceReturnPath } from "@/lib/skill-source-connect-return";
 
 export { AccessStep, OAuthConnectStateScreen, type OAuthConnectPhase } from "@/features/connections/ConnectionSetupFlow";
@@ -95,7 +95,7 @@ export function AppsConnect({ byoOnly = false, credentialSource = "paperclip_vau
   if (pluginProviderRequested && !aiReconnect && (!pluginProvider || !pluginProvider.available)) {
     return <div className="space-y-3">
       <p role="alert">{pluginProvider?.reason || "This AI provider plugin is currently unavailable."}</p>
-      <Button variant="ghost" onClick={() => navigate("/apps")}>Back to Connectors</Button>
+      <Button asChild variant="ghost"><Link to="/apps">Back to Connectors</Link></Button>
     </div>;
   }
   if (selectedCompanyId && (preset || pluginProvider || aiReconnect?.routing)) return (

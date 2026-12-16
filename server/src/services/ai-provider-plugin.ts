@@ -221,6 +221,10 @@ export function aiProviderPluginService(
 
   async function prepareRuntime(pluginKey: string, request: AiProviderRuntimeRequest) {
     const { plugin, descriptor } = await requireReadyPlugin(pluginKey);
+    const currentCatalog = await fetchCatalog(plugin.id);
+    if (!currentCatalog.available) {
+      throw unprocessable(currentCatalog.reason || `${descriptor.name} is not currently available.`);
+    }
     let abandoned = false;
     const pendingCall = workerManager!.call(plugin.id, "prepareAiProviderRuntime", request);
     void pendingCall.then(
@@ -262,8 +266,19 @@ export function aiProviderPluginService(
     try {
       baseUrl = validatePluginAiBaseUrl(parsed.data.baseUrl);
     } catch (error) {
-      if (leaseId) {
-        void revoke(pluginKey, {
+      await revoke(pluginKey, {
+        companyId: request.companyId,
+        connectionId: request.connectionId,
+        grantId: request.grantId,
+        agentId: request.agentId,
+        leaseId,
+      });
+      throw error;
+    }
+    let releasePromise: Promise<void> | undefined;
+    const release = (): Promise<void> => {
+      if (!releasePromise) {
+        releasePromise = revoke(pluginKey, {
           companyId: request.companyId,
           connectionId: request.connectionId,
           grantId: request.grantId,
@@ -271,19 +286,7 @@ export function aiProviderPluginService(
           leaseId,
         });
       }
-      throw error;
-    }
-    let released = false;
-    const release = () => {
-      if (released || !leaseId) return;
-      released = true;
-      void revoke(pluginKey, {
-        companyId: request.companyId,
-        connectionId: request.connectionId,
-        grantId: request.grantId,
-        agentId: request.agentId,
-        leaseId,
-      });
+      return releasePromise;
     };
     return {
       baseUrl,
@@ -293,6 +296,32 @@ export function aiProviderPluginService(
       expiresAt: parsed.data.expiresAt,
       release,
     };
+  }
+
+  async function revokeAllForPlugin(pluginKey: string): Promise<void> {
+    if (!workerManager) return;
+    const [plugin] = await db.select().from(plugins).where(eq(plugins.pluginKey, pluginKey));
+    if (!plugin || !parseManifestDescriptor(plugin.manifestJson)) return;
+    if (!workerManager.isRunning(plugin.id)) return;
+    const rows = await db
+      .select({
+        id: toolConnections.id,
+        companyId: toolConnections.companyId,
+        config: toolConnections.config,
+      })
+      .from(toolConnections)
+      .where(and(eq(toolConnections.connectionPurpose, "ai"), ne(toolConnections.status, "archived")));
+    for (const row of rows) {
+      if (!row.config || typeof row.config !== "object") continue;
+      const parsed = aiConnectionMetadataSchema.safeParse((row.config as Record<string, unknown>).ai);
+      if (!parsed.success || parsed.data.routing?.kind !== "plugin" || parsed.data.routing.pluginKey !== pluginKey) {
+        continue;
+      }
+      await revoke(pluginKey, {
+        companyId: row.companyId,
+        connectionId: row.id,
+      });
+    }
   }
 
   async function revokeForConnection(
@@ -339,6 +368,7 @@ export function aiProviderPluginService(
     prepareRuntime,
     revoke,
     revokeForConnection,
+    revokeAllForPlugin,
     readConnectionPluginKey,
     isPluginReady,
   };

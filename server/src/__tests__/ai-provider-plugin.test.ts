@@ -19,6 +19,7 @@ import {
   aiProviderPluginAppDefinition,
   aiProviderPluginSlug,
   aiProviderRoutingSchema,
+  aiProviderRuntimeResultSchema,
   appDefinitionSchema,
   createAiConnectionSchema,
   isAiRoutingCompatible,
@@ -528,6 +529,125 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       grantId: "grant-timeout",
       agentId,
       leaseId: "lease-late-123",
+    });
+  });
+
+  it("enforces required leaseId, live catalog availability, post-mint revocation recheck, plugin-disable revocation, and resolved model propagation", async () => {
+    // 1. Missing leaseId is rejected by schema so cleanup can never skip revocation
+    expect(
+      aiProviderRuntimeResultSchema.safeParse({
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "tok",
+      }).success,
+    ).toBe(false);
+
+    const app = createTestApp();
+    // Create a plugin connection whose manifest supports codex_local & opencode_local
+    await db
+      .update(plugins)
+      .set({
+        manifestJson: {
+          ...manifest,
+          aiProvider: { ...manifest.aiProvider!, protocol: "responses", harnesses: ["codex_local"] },
+        },
+      })
+      .where(eq(plugins.id, pluginId));
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/ai-connections`)
+      .send({
+        provider: "openai",
+        method: "api_key",
+        name: "Codex Plugin AI",
+        ownership: "shared",
+        allAgents: false,
+        agentIds: [agentId],
+        routing: {
+          kind: "plugin",
+          pluginKey,
+          protocol: "responses",
+          auth: "bearer",
+        },
+      });
+    expect(createRes.status).toBe(201);
+    const { connectionId, grantId } = createRes.body as { connectionId: string; grantId: string };
+
+    // 2. When live catalog reports available: false, prepareRuntime fails closed without minting
+    catalogHandler.mockResolvedValueOnce({ available: false, reason: "Gateway paused", models: [] });
+    await expect(
+      prepareManagedAiRuntime(db, {
+        companyId,
+        agentId,
+        responsibleUserId: userId,
+        adapterType: "codex_local",
+        binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+        pluginWorkerManager: workerManager,
+        config: { model: "default" },
+      }),
+    ).rejects.toThrow(/Gateway paused/);
+    expect(prepareHandler).not.toHaveBeenCalled();
+
+    // 3. Plugin-returned resolved model propagates to runtime.config.model for Codex
+    prepareHandler.mockResolvedValueOnce({
+      baseUrl: "https://gateway.example.test/v1",
+      apiKey: "codex-lease-key",
+      model: "resolved-codex-model",
+      leaseId: "lease-codex-1",
+    });
+    const codexRuntime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: userId,
+      adapterType: "codex_local",
+      binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+      pluginWorkerManager: workerManager,
+      config: { model: "default" },
+    });
+    expect(codexRuntime.config.model).toBe("resolved-codex-model");
+    await codexRuntime.cleanup();
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId,
+      grantId,
+      agentId,
+      leaseId: "lease-codex-1",
+    });
+
+    // 4. revokeAllForPlugin revokes active plugin connections before worker shutdown
+    revokeHandler.mockClear();
+    await aiProviderPluginService(db, workerManager).revokeAllForPlugin(pluginKey);
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId,
+    });
+
+    // 5. If access is revoked mid-flight while prepareAiProviderRuntime awaits, newly minted lease is immediately revoked
+    revokeHandler.mockClear();
+    prepareHandler.mockImplementationOnce(async () => {
+      await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, connectionId));
+      return {
+        baseUrl: "https://gateway.example.test/v1",
+        apiKey: "raced-lease-key",
+        model: "resolved-codex-model",
+        leaseId: "lease-raced-1",
+      };
+    });
+    await expect(
+      prepareManagedAiRuntime(db, {
+        companyId,
+        agentId,
+        responsibleUserId: userId,
+        adapterType: "codex_local",
+        binding: { mode: "shared", provider: "openai", method: "api_key", connectionId, grantId },
+        pluginWorkerManager: workerManager,
+        config: { model: "default" },
+      }),
+    ).rejects.toThrow();
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId,
+      grantId,
+      agentId,
+      leaseId: "lease-raced-1",
     });
   });
 });

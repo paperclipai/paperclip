@@ -49,7 +49,7 @@ export const aiProviderRuntimeResultSchema = z.object({
   baseUrl: z.string().trim().min(1).max(2048),
   apiKey: z.string().trim().min(1).max(32768),
   model: z.string().trim().min(1).max(256).optional(),
-  leaseId: z.string().trim().min(1).max(256).optional(),
+  leaseId: z.string().trim().min(1).max(256),
   expiresAt: z.string().trim().min(1).max(128).optional(),
 }).strict();
 export type AiProviderRuntimeResult = z.infer<typeof aiProviderRuntimeResultSchema>;

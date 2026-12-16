@@ -307,7 +307,7 @@ export async function prepareManagedAiRuntime(
     input.binding.provider !== "anthropic";
   let home: string | undefined;
   let releaseCredentialHome: (() => void) | undefined;
-  let releasePluginAi: (() => void) | undefined;
+  let releasePluginAi: (() => Promise<void>) | undefined;
   try {
     const credentialRef = selection.grant.credentialSecretRefs.find((ref) => ref.configPath === "ai.credential");
     const routing = aiConnectionMetadataSchema.parse(selection.connection.config.ai).routing;
@@ -399,6 +399,31 @@ export async function prepareManagedAiRuntime(
         })()
       : undefined;
     releasePluginAi = preparedPluginAi?.release;
+    if (preparedPluginAi) {
+      // Re-verify live connection/grant/install authorization after the async
+      // worker mint so a revocation completed during prepareAiProviderRuntime
+      // never loses to an in-flight credential mint.
+      let recheckedSelection: Awaited<ReturnType<typeof service.select>>;
+      try {
+        recheckedSelection = await service.select({
+          ...input,
+          userId: input.responsibleUserId,
+          model: input.config.model,
+          runnerProvider: input.config.provider,
+          acpxAgent: input.config.acpxAgent,
+        });
+      } catch (recheckError) {
+        await releasePluginAi?.();
+        throw recheckError;
+      }
+      if (
+        recheckedSelection.connection.id !== selection.connection.id
+        || recheckedSelection.grant.id !== selection.grant.id
+      ) {
+        await releasePluginAi?.();
+        throw unprocessable("The selected AI connection changed during preparation; retry this execution.");
+      }
+    }
     const { value, freshness } = await (async () => {
       if (preparedPluginAi) {
         return { value: preparedPluginAi.apiKey, freshness: undefined };
@@ -554,7 +579,7 @@ export async function prepareManagedAiRuntime(
     let removalOnly = false;
     let deferredWriteback: { cause: unknown } | undefined;
     const removeHome = async () => {
-      releasePluginAi?.();
+      await releasePluginAi?.();
       if (home) await rm(home, { recursive: true, force: true });
       homeRemoved = true;
       releaseCredentialHome?.();
@@ -734,6 +759,7 @@ export async function prepareManagedAiRuntime(
       } : {}),
       config: {
         ...input.config,
+        ...(preparedPluginAi?.model ? { model: preparedPluginAi.model } : {}),
         ...projected?.config,
         ...(routing ? { managedAiRouting: routing } : {}),
         env,
@@ -749,7 +775,7 @@ export async function prepareManagedAiRuntime(
       cleanup: cleanupRuntime,
     };
   } catch (error) {
-    releasePluginAi?.();
+    await releasePluginAi?.();
     if (home) await rm(home, { recursive: true, force: true });
     releaseCredentialHome?.();
     throw error;
