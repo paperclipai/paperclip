@@ -269,6 +269,7 @@ export function AgentInstructionFileView({
           onKeyDownCapture={onEditorInteract}
           onInputCapture={onEditorInteract}
           onPasteCapture={onEditorInteract}
+          onDropCapture={onEditorInteract}
         >
           <Suspense fallback={<div className="px-(--agent-identity-panel-gap) py-5">{editorSkeleton}</div>}>
             <LazyMarkdownEditor

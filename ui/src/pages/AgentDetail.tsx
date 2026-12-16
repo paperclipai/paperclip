@@ -2852,6 +2852,10 @@ export function PromptsTab({
                 setDraft({ path: selectedOrEntryFile, content: next });
               }}
               onUploadImage={async (file) => {
+                // A drop can upload before the first click or keystroke. Mark
+                // the editor dirty before the async insert, or Save stays off
+                // and the new image reference is discarded.
+                editorInteractedRef.current = true;
                 const namespace = `agents/${agent.id}/instructions/${selectedOrEntryFile.replaceAll("/", "-")}`;
                 const asset = await uploadMarkdownImage.mutateAsync({ file, namespace });
                 return asset.contentPath;

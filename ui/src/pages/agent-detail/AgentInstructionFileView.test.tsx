@@ -175,6 +175,35 @@ describe("AgentInstructionFileView", () => {
     }
   });
 
+  it("counts an image drop as editor interaction before the markdown changes", async () => {
+    const { container, props, cleanup } = renderView({
+      filePath: "AGENTS.md",
+      kind: "markdown",
+      mode: "edit",
+      value: "# Hello",
+    });
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const editor = container.querySelector('[data-testid="instructions-markdown-editor"]');
+      expect(editor).not.toBeNull();
+      const image = new File(["png"], "diagram.png", { type: "image/png" });
+      const drop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(drop, "dataTransfer", {
+        configurable: true,
+        value: { types: ["Files"], files: [image] },
+      });
+      act(() => {
+        editor?.dispatchEvent(drop);
+      });
+      expect(props.onEditorInteract).toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+
   it("mounts the rich MarkdownEditor with formatting toolbar for .md files in edit mode", async () => {
     const { container, cleanup } = renderView({
       filePath: "AGENTS.md",

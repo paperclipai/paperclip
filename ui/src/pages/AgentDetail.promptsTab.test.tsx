@@ -40,18 +40,35 @@ vi.mock("@/adapters/use-adapter-capabilities", () => ({
   useAdapterCapabilities: () => () => ({ supportsInstructionsBundle: true }),
 }));
 
+const uploadImageMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@/api/assets", () => ({
+  assetsApi: {
+    uploadImage: (...args: unknown[]) => uploadImageMock(...args),
+  },
+}));
+
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: ({
     value,
     onChange,
+    imageUploadHandler,
   }: {
     value: string;
     onChange: (value: string) => void;
+    imageUploadHandler?: (file: File) => Promise<string>;
   }) => (
     <textarea
       aria-label="Mock markdown editor"
       value={value}
       onChange={(event) => onChange(event.target.value)}
+      onDrop={(event) => {
+        const file = event.dataTransfer?.files?.[0];
+        if (!file || !imageUploadHandler) return;
+        void imageUploadHandler(file).then((src) => {
+          onChange(`${value}\n\n![${file.name}](${src})\n`);
+        });
+      }}
     />
   ),
 }));
@@ -143,6 +160,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     instructionCandidatesMock.mockReset();
     saveInstructionsFileMock.mockReset();
     updateInstructionsBundleMock.mockReset();
+    uploadImageMock.mockReset();
     instructionCandidatesMock.mockResolvedValue([]);
   });
 
@@ -459,5 +477,155 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
 
     act(() => root.unmount());
     queryClient.clear();
+  });
+
+  it("keeps Save disabled after opening edit mode, then enables it when an image is dropped first and keeps that image after reload", async () => {
+    const imagePath = "/api/companies/company-1/assets/images/diagram.png";
+    const fileContents: Record<string, string> = {
+      "AGENTS.md": "# Agents\n",
+    };
+    instructionsBundleMock.mockImplementation(async () => makeBundle("AGENTS.md", ["AGENTS.md"]));
+    instructionsFileMock.mockImplementation(async (_id: string, filePath: string) =>
+      makeFileDetail(filePath, fileContents[filePath] ?? "", true),
+    );
+    saveInstructionsFileMock.mockImplementation(
+      async (_id: string, payload: { path: string; content: string }) => {
+        fileContents[payload.path] = payload.content;
+        return makeFileDetail(payload.path, payload.content, true);
+      },
+    );
+    uploadImageMock.mockResolvedValue({
+      id: "asset-1",
+      contentPath: imagePath,
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    let latestSaveAction: (() => void) | null = null;
+    let latestDirty = false;
+
+    const renderTab = () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ThemeProvider>
+            <TooltipProvider>
+              <PromptsTab
+                agent={agent}
+                companyId="company-1"
+                onDirtyChange={(dirty) => {
+                  latestDirty = dirty;
+                }}
+                onSaveActionChange={(save) => {
+                  latestSaveAction = save;
+                }}
+                onCancelActionChange={() => {}}
+                onSavingChange={() => {}}
+              />
+            </TooltipProvider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    };
+
+    await act(async () => {
+      renderTab();
+    });
+
+    await waitForCondition(() => {
+      expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeTruthy();
+    });
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="Edit AGENTS.md"]') as HTMLButtonElement).click();
+    });
+
+    await waitForCondition(() => {
+      const textarea = container.querySelector("textarea") as HTMLTextAreaElement | null;
+      expect(textarea?.value).toBe("# Agents\n");
+    });
+    expect(latestDirty).toBe(false);
+    expect(latestSaveAction).toBeNull();
+
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    const image = new File(["png"], "diagram.png", { type: "image/png" });
+    const drop = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(drop, "dataTransfer", {
+      configurable: true,
+      value: { types: ["Files"], files: [image] },
+    });
+    await act(async () => {
+      textarea.dispatchEvent(drop);
+    });
+
+    await waitForCondition(() => {
+      expect(latestDirty).toBe(true);
+      expect(latestSaveAction).toBeTypeOf("function");
+      expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toContain(imagePath);
+    });
+
+    await act(async () => {
+      latestSaveAction!();
+    });
+
+    await waitForCondition(() => {
+      expect(saveInstructionsFileMock).toHaveBeenCalledTimes(1);
+    });
+    expect(saveInstructionsFileMock).toHaveBeenCalledWith(
+      "agent-1",
+      expect.objectContaining({
+        path: "AGENTS.md",
+        content: expect.stringContaining(`![diagram.png](${imagePath})`),
+      }),
+      "company-1",
+    );
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="Stop editing AGENTS.md"]') as HTMLButtonElement).click();
+    });
+    await waitForCondition(() => {
+      expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeTruthy();
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(imagePath);
+    });
+
+    act(() => root.unmount());
+    queryClient.clear();
+    latestDirty = false;
+    latestSaveAction = null;
+
+    const reloaded = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const reloadRoot = createRoot(container);
+    await act(async () => {
+      reloadRoot.render(
+        <QueryClientProvider client={reloaded}>
+          <ThemeProvider>
+            <TooltipProvider>
+              <PromptsTab
+                agent={agent}
+                companyId="company-1"
+                onDirtyChange={() => {}}
+                onSaveActionChange={() => {}}
+                onCancelActionChange={() => {}}
+                onSavingChange={() => {}}
+              />
+            </TooltipProvider>
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    await waitForCondition(() => {
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(imagePath);
+    });
+    expect(latestDirty).toBe(false);
+
+    act(() => reloadRoot.unmount());
+    reloaded.clear();
   });
 });
