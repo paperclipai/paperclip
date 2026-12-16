@@ -1,3 +1,4 @@
+import { agentHarnessName } from "@paperclipai/shared";
 import { resolvePaperclipRunnerProviderProfile, type PaperclipRunnerProviderProfile } from "./provider-profile.js";
 
 type WarmProviderSelection = { backend: PaperclipRunnerProviderProfile["backend"]; acpxAgent?: unknown };
@@ -151,4 +152,17 @@ const PROVEN_WARM_TASK_HARNESSES = ["claude_local", "codex_local"];
  */
 export function warmHarnessesForTaskDriver(driver: { warmTaskVersion?: 1; warmAdapters?: readonly string[] }): string[] {
   return driver.warmTaskVersion === 1 ? [...new Set([...PROVEN_WARM_TASK_HARNESSES, ...driver.warmAdapters ?? []])] : [];
+}
+
+/**
+ * The harness name of a new Runner run on a plugin environment, for the driver's
+ * warm list. Undefined for a run that recovers with its admitted lifecycle.
+ */
+export function newTaskHostRunHarness(driver: string, run: {
+  adapterType?: string | null;
+  adapterConfig?: Record<string, unknown>;
+  admittedLifecycleMode?: "warm" | "per_turn";
+}): string | undefined {
+  return driver === "plugin" && run.adapterType === "paperclip_runner" && !run.admittedLifecycleMode
+    ? agentHarnessName(run.adapterType, run.adapterConfig) : undefined;
 }
