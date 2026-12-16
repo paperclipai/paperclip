@@ -4416,11 +4416,15 @@ async function liveDescendantCountMapForIssues(
           SELECT
             id,
             (status = 'running' OR started_at IS NOT NULL) AS started,
-            CASE
-              WHEN length(context_snapshot ->> 'issueId') = 36
-                AND (context_snapshot ->> 'issueId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-              THEN (context_snapshot ->> 'issueId')::uuid
-            END AS ctx_issue_id
+            COALESCE(
+              native_issue_id,
+              issue_id,
+              CASE
+                WHEN length(context_snapshot ->> 'issueId') = 36
+                  AND (context_snapshot ->> 'issueId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                THEN (context_snapshot ->> 'issueId')::uuid
+              END
+            ) AS ctx_issue_id
           FROM heartbeat_runs
           WHERE company_id = ${companyId}
             AND status IN ('queued', 'running')
@@ -9768,8 +9772,10 @@ export function issueService(db: Db) {
             : null;
       const overlapPageQueryWithWave3 =
         overlapTargetIds !== null &&
-        filters?.listProjection === "index" &&
+        isCompactProjection &&
         !includeBlockedInboxAttention;
+      const useFastExternalConversationCheck =
+        isCompactProjection && !includeBlockedInboxAttention;
       const hasExternalConversationSql = sql<boolean>`CASE WHEN "issues"."assignee_agent_id" IS NULL THEN false ELSE EXISTS (
         SELECT 1
         FROM ${chatConversations} c
@@ -9783,7 +9789,7 @@ export function issueService(db: Db) {
           AND e.status IN ('active', 'verifying')
           AND c.state IN ('active', 'waiting')
       ) END`;
-      const pageSelectedFields = overlapPageQueryWithWave3
+      const pageSelectedFields = useFastExternalConversationCheck
         ? {
             ...selectedFields,
             externalConversationState: sql<"active" | "waiting" | null>`null`,
@@ -9928,11 +9934,32 @@ export function issueService(db: Db) {
           row.description,
           ISSUE_LIST_DESCRIPTION_MAX_CHARS,
         );
-        if (overlapPageQueryWithWave3) {
+        if (useFastExternalConversationCheck) {
           if (row.hasExternalConversation === true) {
             extConvCandidateIds.push(row.id);
           }
           delete row.hasExternalConversation;
+        }
+      }
+      // For "rows" projections, `listIssueReviewAttentionMap` inspects
+      // `row.externalConversationState === "waiting"`. Resolve candidate Slack/Speko
+      // states before firing `onPageRows` / `review_attention` when any candidate
+      // exists; for `"index"` projections, overlap it with Wave 3 as before.
+      const resolveExtConvBeforeAttention =
+        extConvCandidateIds.length > 0 && filters?.listProjection !== "index";
+      if (resolveExtConvBeforeAttention) {
+        const earlyExtConvStateByIssueId = await externalConversationStateMapForIssueIds(
+          db,
+          companyId,
+          extConvCandidateIds,
+        );
+        if (earlyExtConvStateByIssueId.size > 0) {
+          for (let i = 0; i < pageRows.length; i++) {
+            const state = earlyExtConvStateByIssueId.get(pageRows[i]!.id);
+            if (state !== undefined) {
+              pageRows[i]!.externalConversationState = state;
+            }
+          }
         }
       }
       options?.onPageRows?.(pageRows);
@@ -9989,7 +10016,7 @@ export function issueService(db: Db) {
                 ? timePhase("blocked_inbox_attention", () => listIssueBlockedInboxAttentionMap(db, companyId, pageRows, readExternalReviewWaits))
                 : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
             ] as const)),
-        extConvCandidateIds.length > 0
+        extConvCandidateIds.length > 0 && !resolveExtConvBeforeAttention
           ? externalConversationStateMapForIssueIds(db, companyId, extConvCandidateIds)
           : Promise.resolve(null),
       ]);

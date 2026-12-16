@@ -4,7 +4,16 @@ import {
   EARLY_MINE_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
-import { ORGANIZATION_SCOPED_PARAMS, TASK_VIEW_PARAM } from "./task-views";
+import {
+  COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX,
+  COORDINATOR_TASK_VIEW_V2_PREFIX,
+  DEFAULT_TASK_VIEW,
+  ORGANIZATION_SCOPED_PARAMS,
+  SELECTED_COMPANY_STORAGE_KEY,
+  TASK_LAST_VIEW_KEY,
+  TASK_VIEW_KEYS,
+  TASK_VIEW_PARAM,
+} from "./task-views";
 
 export function preloadIssueDetail(): Plugin {
   return {
@@ -62,6 +71,50 @@ export function preloadIssueDetail(): Plugin {
             return null;
           };
           const orgScopedParams = ${JSON.stringify(ORGANIZATION_SCOPED_PARAMS)};
+          const taskViewKeys = new Set(${JSON.stringify(TASK_VIEW_KEYS)});
+          const normalizeViewKey = value => typeof value === "string" && taskViewKeys.has(value) ? value : null;
+          const mapLegacyCoordinatorView = value => {
+            if (value === "inbox") return "mine";
+            if (value === "blocked") return "needs_attention";
+            if (value === "unread" || value === "all") return value;
+            return null;
+          };
+          const storedBareIssuesView = () => {
+            try {
+              const storage = typeof localStorage !== "undefined" ? localStorage : window.localStorage;
+              if (!storage || typeof storage.getItem !== "function") return ${JSON.stringify(DEFAULT_TASK_VIEW)};
+              const targetCompanyId = storage.getItem(${JSON.stringify(SELECTED_COMPANY_STORAGE_KEY)}) || null;
+              if (typeof storage.length === "number" && typeof storage.key === "function") {
+                const v2Prefix = "[\\"" + ${JSON.stringify(COORDINATOR_TASK_VIEW_V2_PREFIX)} + "\\",";
+                const matchedV2 = new Set();
+                for (let i = 0; i < storage.length; i += 1) {
+                  const key = storage.key(i);
+                  if (!key || !key.startsWith(v2Prefix)) continue;
+                  try {
+                    const parsed = JSON.parse(key);
+                    if (Array.isArray(parsed) && parsed[0] === ${JSON.stringify(COORDINATOR_TASK_VIEW_V2_PREFIX)} && (!targetCompanyId || parsed[1] === targetCompanyId)) {
+                      const view = normalizeViewKey(storage.getItem(key));
+                      if (view) matchedV2.add(view);
+                    }
+                  } catch {}
+                }
+                if (matchedV2.size === 1) return [...matchedV2][0];
+                if (matchedV2.size > 1) return ${JSON.stringify(DEFAULT_TASK_VIEW)};
+                const matchedV1 = new Set();
+                for (let i = 0; i < storage.length; i += 1) {
+                  const key = storage.key(i);
+                  if (!key || !key.startsWith(${JSON.stringify(COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX)})) continue;
+                  const view = mapLegacyCoordinatorView(storage.getItem(key));
+                  if (view) matchedV1.add(view);
+                }
+                if (matchedV1.size === 1) return [...matchedV1][0];
+                if (matchedV1.size > 1) return ${JSON.stringify(DEFAULT_TASK_VIEW)};
+              }
+              return normalizeViewKey(storage.getItem(${JSON.stringify(TASK_LAST_VIEW_KEY)})) ?? ${JSON.stringify(DEFAULT_TASK_VIEW)};
+            } catch {
+              return ${JSON.stringify(DEFAULT_TASK_VIEW)};
+            }
+          };
           const minePrefix = (pathname, search) => {
             const parts = pathname.split("/").filter(Boolean);
             if (parts.length < 2) return null;
@@ -76,7 +129,8 @@ export function preloadIssueDetail(): Plugin {
                 const view = params.get(${JSON.stringify(TASK_VIEW_PARAM)});
                 if (view === "mine" || view === "inbox") return prefix;
                 if (view !== null) return null;
-                return orgScopedParams.some(param => (params.get(param) ?? "").length > 0) ? null : prefix;
+                if (orgScopedParams.some(param => (params.get(param) ?? "").length > 0)) return null;
+                return storedBareIssuesView() === "mine" ? prefix : null;
               } catch {
                 return null;
               }

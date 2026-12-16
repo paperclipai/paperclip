@@ -1,6 +1,13 @@
 import { sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments } from "@paperclipai/db";
 
+function positiveIntSqlLiteral(value: number): SQL {
+  if (!Number.isFinite(value)) {
+    throw new Error(`Expected finite integer SQL literal, got ${String(value)}`);
+  }
+  return sql.raw(String(Math.max(1, Math.trunc(value))));
+}
+
 export function buildParticipationCutoffCtes(params: {
   companyId: string;
   canonicalLogFilter: SQL;
@@ -16,7 +23,8 @@ export function buildParticipationCutoffCtes(params: {
     pageWindow,
   } = params;
 
-  if (useUpdatedCutoff) {
+  if (useUpdatedCutoff && pageWindow > 0) {
+    const pageWindowSql = positiveIntSqlLiteral(pageWindow);
     return sql`
       seed_top AS MATERIALIZED (
         SELECT
@@ -39,7 +47,7 @@ export function buildParticipationCutoffCtes(params: {
           FROM eligible
           WHERE archived_at IS NULL
           ORDER BY updated_at DESC, id DESC
-          LIMIT ${pageWindow}
+          LIMIT ${pageWindowSql}
         ) e
         LEFT JOIN LATERAL (
           SELECT ${issueComments.createdAt} AS latest_comment_at
@@ -60,7 +68,7 @@ export function buildParticipationCutoffCtes(params: {
       ),
       cutoff AS MATERIALIZED (
         SELECT CASE
-          WHEN s.cnt >= ${pageWindow} AND s.min_at > to_timestamp(0)
+          WHEN s.cnt >= ${pageWindowSql} AND s.min_at > to_timestamp(0)
           THEN s.min_at
           ELSE NULL
         END AS t_cutoff
@@ -71,7 +79,8 @@ export function buildParticipationCutoffCtes(params: {
       )`;
   }
 
-  if (usePriorityCutoff) {
+  if (usePriorityCutoff && pageWindow > 0) {
+    const pageWindowSql = positiveIntSqlLiteral(pageWindow);
     return sql`
       priority_buckets AS MATERIALIZED (
         SELECT
@@ -83,7 +92,7 @@ export function buildParticipationCutoffCtes(params: {
       priority_bounds AS MATERIALIZED (
         SELECT
           priority_rank AS boundary_rank,
-          (${pageWindow} - cum_before)::int AS boundary_need
+          (${pageWindowSql} - cum_before)::int AS boundary_need
         FROM (
           SELECT
             priority_rank,
@@ -91,7 +100,7 @@ export function buildParticipationCutoffCtes(params: {
             COALESCE(SUM(unarchived_cnt) OVER (ORDER BY priority_rank ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS cum_before
           FROM priority_buckets
         ) b
-        WHERE cum_unarchived >= ${pageWindow}
+        WHERE cum_unarchived >= ${pageWindowSql}
         ORDER BY priority_rank ASC
         LIMIT 1
       ),

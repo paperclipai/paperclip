@@ -8,12 +8,22 @@ import {
 } from "./issue-detail-preload-events";
 import { extractLikelyMineCompanyPrefix } from "./task-views";
 
+function makeMockStorage(entries: Record<string, string>) {
+  const keys = Object.keys(entries);
+  return {
+    length: keys.length,
+    key: (index: number) => keys[index] ?? null,
+    getItem: (key: string) => (Object.prototype.hasOwnProperty.call(entries, key) ? entries[key]! : null),
+  };
+}
+
 function bootstrap(
   pathname: string,
   imports: Record<string, string[]> = {},
   responseOk = true,
   cacheControl = "public, max-age=31536000, immutable",
   search = "",
+  storageEntries?: Record<string, string>,
 ) {
   const hook = preloadIssueDetail().transformIndexHtml;
   if (typeof hook !== "function") throw new Error("Missing HTML transform");
@@ -26,9 +36,14 @@ function bootstrap(
   const links: { rel: string; href: string; crossOrigin: string }[] = [];
   const fetches: unknown[][] = [];
   const listeners = new Map<string, (event: unknown) => void>();
-  const win: Record<string, unknown> = { addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener) };
+  const mockStorage = storageEntries ? makeMockStorage(storageEntries) : undefined;
+  const win: Record<string, unknown> = {
+    addEventListener: (name: string, listener: (event: unknown) => void) => listeners.set(name, listener),
+    ...(mockStorage ? { localStorage: mockStorage } : {}),
+  };
   runInNewContext(tags[0].children, {
     URLSearchParams,
+    ...(mockStorage ? { localStorage: mockStorage } : {}),
     location: { pathname, search, origin: "https://board.example" },
     fetch: (...args: unknown[]) => {
       fetches.push(args);
@@ -106,17 +121,14 @@ it.each([[true, "public, max-age=31536000, immutable", 1], [false, "public, max-
 });
 
 it.each([
-  ["/PAP/issues", "?view=mine", "PAP"],
-  ["/PAP/issues", "?view=inbox", "PAP"],
-  ["/PAP/issues", "", "PAP"],
-  ["/PAP/issues", "?status=todo", "PAP"],
-  ["/PAP/tasks", "", "PAP"],
-  ["/PAP/inbox", "", "PAP"],
-  ["/PAP/inbox/mine", "", "PAP"],
-  ["/pap/issues", "?view=mine", "PAP"],
-])("starts the early Mine snapshot fetch on a hard load of %s%s", (pathname, search, expectedPrefix) => {
-  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search);
-  const rawPrefix = extractLikelyMineCompanyPrefix(pathname, search);
+  ["/ACME/issues", "?view=mine", "ACME"],
+  ["/ACME/issues", "?view=inbox", "ACME"],
+  ["/ACME/inbox", "", "ACME"],
+  ["/ACME/inbox/mine", "", "ACME"],
+  ["/acme/issues", "?view=mine", "ACME"],
+])("starts the early Mine snapshot fetch on a hard load of explicit Mine route %s%s", (pathname, search, expectedPrefix) => {
+  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search, { "paperclip:tasks:last-view": "all" });
+  const rawPrefix = extractLikelyMineCompanyPrefix(pathname, search, { storage: makeMockStorage({ "paperclip:tasks:last-view": "all" }) });
   expect(rawPrefix).toBe(pathname.split("/").filter(Boolean)[0]);
   expect(page.fetches).toContainEqual([
     `/api/companies/by-prefix/${encodeURIComponent(rawPrefix!)}/inbox/mine`,
@@ -126,18 +138,43 @@ it.each([
 });
 
 it.each([
-  ["/PAP/issues", "?view=all"],
-  ["/PAP/issues", "?assignee=agent-1"],
-  ["/PAP/issues", "?workspace=ws-1"],
-  ["/PAP/issues", "?participantAgentId=agent-1"],
-  ["/PAP/issues", "?originKind=routine_execution"],
-  ["/PAP/issues", "?q=latency"],
-  ["/PAP/inbox/unread", ""],
-  ["/PAP/issues/PAP-1", ""],
-  ["/issues", ""],
-])("does not start the early Mine snapshot fetch on %s%s", (pathname, search) => {
-  expect(extractLikelyMineCompanyPrefix(pathname, search)).toBeNull();
-  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search);
+  ["/ACME/issues", "", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/tasks", "", { "paperclip.selectedCompanyId": "comp-1", [JSON.stringify(["paperclip:coordinator-task-view:v2", "comp-1", "user-1"])]: "mine" }],
+  ["/ACME/issues", "?status=todo", { "paperclip:task-list-view:v1:coordinator:user-1": "inbox" }],
+])("starts the early Mine snapshot fetch on bare %s%s when stored view resolves to Mine", (pathname, search, storageEntries) => {
+  const rawPrefix = extractLikelyMineCompanyPrefix(pathname, search, { storage: makeMockStorage(storageEntries) });
+  expect(rawPrefix).toBe("ACME");
+  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search, storageEntries);
+  expect(page.fetches).toContainEqual([
+    "/api/companies/by-prefix/ACME/inbox/mine",
+    { credentials: "include", headers: { Accept: "application/json" } },
+  ]);
+  expect(page.win[EARLY_MINE_BOOTSTRAP_GLOBAL]).toMatchObject({ prefix: "ACME" });
+});
+
+it.each([
+  ["/ACME/issues", "", undefined],
+  ["/ACME/issues", "", { "paperclip:tasks:last-view": "all" }],
+  ["/ACME/issues", "?status=todo", undefined],
+  ["/ACME/tasks", "", undefined],
+  ["/ACME/issues", "", {
+    "paperclip.selectedCompanyId": "comp-1",
+    [JSON.stringify(["paperclip:coordinator-task-view:v2", "comp-1", "user-1"])]: "all",
+    "paperclip:tasks:last-view": "mine",
+  }],
+  ["/ACME/issues", "?view=all", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/issues", "?assignee=agent-1", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/issues", "?workspace=ws-1", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/issues", "?participantAgentId=agent-1", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/issues", "?originKind=routine_execution", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/issues", "?q=latency", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/inbox/unread", "", { "paperclip:tasks:last-view": "mine" }],
+  ["/ACME/issues/ACME-1", "", { "paperclip:tasks:last-view": "mine" }],
+  ["/issues", "", { "paperclip:tasks:last-view": "mine" }],
+])("does not start the early Mine snapshot fetch on %s%s", (pathname, search, storageEntries) => {
+  const storage = storageEntries ? makeMockStorage(storageEntries) : makeMockStorage({});
+  expect(extractLikelyMineCompanyPrefix(pathname, search, { storage })).toBeNull();
+  const page = bootstrap(pathname, {}, true, "public, max-age=31536000, immutable", search, storageEntries);
   expect(page.fetches.filter(([url]) => String(url).includes("/inbox/mine"))).toEqual([]);
   expect(page.win[EARLY_MINE_BOOTSTRAP_GLOBAL]).toBeUndefined();
 });

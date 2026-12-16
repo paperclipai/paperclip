@@ -823,10 +823,30 @@ export function App() {
     // Start the Mine snapshot request as soon as company + identity resolve,
     // without waiting for ShellConfigurationGate (workspace preferences) to settle.
     if (!queryClient || !selectedCompanyId || !userId) return;
-    if (isLikelyMineRoute(pathname, search)) {
+    if (
+      isLikelyMineRoute(pathname, search, {
+        companyId: selectedCompanyId,
+        userId,
+        coordinatorEnabled: coordinatorWorkspaceLoaded ? coordinatorWorkspaceEnabled : undefined,
+        combinedInboxTasksEnabled: streamlinedUiLoaded
+          ? streamlinedUiEnabled && combinedInboxTasksEnabled
+          : undefined,
+      })
+    ) {
       void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
     }
-  }, [pathname, queryClient, search, selectedCompanyId, userId]);
+  }, [
+    combinedInboxTasksEnabled,
+    coordinatorWorkspaceEnabled,
+    coordinatorWorkspaceLoaded,
+    pathname,
+    queryClient,
+    search,
+    selectedCompanyId,
+    streamlinedUiEnabled,
+    streamlinedUiLoaded,
+    userId,
+  ]);
 
   // One route tree for both the router and the page-load measurement, so
   // every page is measured under its route pattern.

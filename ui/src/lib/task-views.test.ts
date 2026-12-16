@@ -1,15 +1,28 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_TASK_VIEW,
+  TASK_LAST_VIEW_KEY,
   TASK_VIEW_GROUPS,
   TASK_VIEW_KEYS,
+  extractLikelyMineCompanyPrefix,
+  isLikelyMineRoute,
   isTaskViewKey,
   normalizeTaskViewKey,
   resolveInitialTaskView,
+  resolveStoredBareIssuesView,
   taskView,
   taskViewForInboxTab,
   taskViewPath,
 } from "./task-views";
+
+function makeStorage(entries: Record<string, string> = {}): Pick<Storage, "getItem" | "length" | "key"> {
+  const keys = Object.keys(entries);
+  return {
+    length: keys.length,
+    key: (index: number) => keys[index] ?? null,
+    getItem: (key: string) => (Object.prototype.hasOwnProperty.call(entries, key) ? entries[key]! : null),
+  };
+}
 
 describe("task views registry (PAP-670)", () => {
   it("covers every legacy Inbox tab and task status preset exactly once", () => {
@@ -93,5 +106,58 @@ describe("resolveInitialTaskView", () => {
     // My-work view would drop the filter they carry.
     expect(resolveInitialTaskView(null, true, "mine")).toBe("all");
     expect(resolveInitialTaskView(null, true, "blocked")).toBe("all");
+  });
+});
+
+describe("resolveStoredBareIssuesView & Mine route detection", () => {
+  it("defaults bare /issues to All tasks when storage is empty or unset", () => {
+    const empty = makeStorage();
+    expect(resolveStoredBareIssuesView({ storage: empty })).toBe("all");
+    expect(extractLikelyMineCompanyPrefix("/ACME/issues", "", { storage: empty })).toBeNull();
+    expect(extractLikelyMineCompanyPrefix("/ACME/tasks", "", { storage: empty })).toBeNull();
+    expect(isLikelyMineRoute("/ACME/issues", "", { storage: empty })).toBe(false);
+  });
+
+  it("treats explicit Mine routes as Mine regardless of stored view", () => {
+    const allStored = makeStorage({ [TASK_LAST_VIEW_KEY]: "all" });
+    expect(extractLikelyMineCompanyPrefix("/ACME/issues", "?view=mine", { storage: allStored })).toBe("ACME");
+    expect(extractLikelyMineCompanyPrefix("/ACME/issues", "?view=inbox", { storage: allStored })).toBe("ACME");
+    expect(extractLikelyMineCompanyPrefix("/ACME/inbox", "", { storage: allStored })).toBe("ACME");
+    expect(extractLikelyMineCompanyPrefix("/ACME/inbox/mine", "", { storage: allStored })).toBe("ACME");
+    expect(isLikelyMineRoute("/ACME/issues", "?view=mine", { storage: allStored })).toBe(true);
+  });
+
+  it("resolves coordinator v2 and legacy coordinator v1 views accurately", () => {
+    const v2Key = JSON.stringify(["paperclip:coordinator-task-view:v2", "comp-1", "user-1"]);
+    const mineStorage = makeStorage({
+      "paperclip.selectedCompanyId": "comp-1",
+      [v2Key]: "mine",
+      [TASK_LAST_VIEW_KEY]: "all",
+    });
+    expect(resolveStoredBareIssuesView({ storage: mineStorage, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe("mine");
+    expect(resolveStoredBareIssuesView({ storage: mineStorage })).toBe("mine");
+    expect(isLikelyMineRoute("/ACME/issues", "", { storage: mineStorage, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe(true);
+    expect(isLikelyMineRoute("/ACME/issues", "?assignee=agent-1", { storage: mineStorage, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe(false);
+
+    const allV2WithStaleLastView = makeStorage({
+      "paperclip.selectedCompanyId": "comp-1",
+      [v2Key]: "all",
+      [TASK_LAST_VIEW_KEY]: "mine",
+    });
+    expect(resolveStoredBareIssuesView({ storage: allV2WithStaleLastView, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe("all");
+    expect(resolveStoredBareIssuesView({ storage: allV2WithStaleLastView })).toBe("all");
+    expect(isLikelyMineRoute("/ACME/issues", "", { storage: allV2WithStaleLastView })).toBe(false);
+
+    const legacyV1Inbox = makeStorage({
+      "paperclip:task-list-view:v1:coordinator:user-1": "inbox",
+    });
+    expect(resolveStoredBareIssuesView({ storage: legacyV1Inbox, companyId: "comp-1", userId: "user-1", coordinatorEnabled: true })).toBe("mine");
+    expect(resolveStoredBareIssuesView({ storage: legacyV1Inbox })).toBe("mine");
+  });
+
+  it("respects streamlined tasks last-view only when combinedInboxTasksEnabled is not disabled", () => {
+    const streamlinedMine = makeStorage({ [TASK_LAST_VIEW_KEY]: "mine" });
+    expect(resolveStoredBareIssuesView({ storage: streamlinedMine, coordinatorEnabled: false, combinedInboxTasksEnabled: true })).toBe("mine");
+    expect(resolveStoredBareIssuesView({ storage: streamlinedMine, coordinatorEnabled: false, combinedInboxTasksEnabled: false })).toBe("all");
   });
 });
