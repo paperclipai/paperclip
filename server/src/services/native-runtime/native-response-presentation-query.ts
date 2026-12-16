@@ -3,6 +3,21 @@ import { nativeSuccessfulTerminalCondition } from "./native-accepted-outcome.js"
 import { and, asc, eq, exists, gt, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { chatActions, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, statusDecisionEffects, type Db } from "@paperclipai/db";
 import type { NativeResponsePresentationScope } from "../native-response-presentation-notifications.js";
+import { preparedStatements } from "../prepared-statements.js";
+
+type ScopeValue = string | ReturnType<typeof sql.placeholder>;
+type QueryScope = {
+  companyId: ScopeValue;
+  issueId?: ScopeValue;
+  runId?: ScopeValue;
+  agentId?: ScopeValue;
+};
+type CandidateShape = `${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
+type PrecheckShape = `${0 | 1}:${0 | 1}:${0 | 1}`;
+
+function supportsPreparedStatements(db: Pick<Db, "select">): db is Db {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
 
 const decision = alias(statusDecisions, "decision");
 const laterDecisions = alias(statusDecisions, "later_decision");
@@ -46,14 +61,14 @@ function sourceRunBinding() {
     eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId));
 }
 
-function sourceScope(scope?: NativeResponsePresentationScope) {
+function sourceScope(scope?: QueryScope) {
   return scope && and(eq(nativeRunFinalizations.companyId, scope.companyId),
     scope.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
     scope.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
     scope.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined);
 }
 
-function heartbeatRunScope(scope?: NativeResponsePresentationScope) {
+function heartbeatRunScope(scope?: QueryScope) {
   return scope && and(eq(heartbeatRuns.companyId, scope.companyId),
     scope.issueId ? eq(heartbeatRuns.nativeIssueId, scope.issueId) : undefined,
     scope.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
@@ -125,7 +140,7 @@ function buildBlockedTaskCondition(db: QueryBuilder) {
   ))));
 }
 
-function exactRunCandidateQuery(scope: NativeResponsePresentationScope, after?: string) {
+function exactRunCandidateQuery(scope: QueryScope, after?: ScopeValue) {
   const db = new QueryBuilder();
   const result = buildResultSubquery(db);
   const task = sql`(${issues.conversationAgentId} is null or nullif(${issues.conversationUserId}, '') is null)`;
@@ -176,7 +191,7 @@ function exactRunCandidateQuery(scope: NativeResponsePresentationScope, after?: 
     )).orderBy(asc(heartbeatRuns.id)).limit(100);
 }
 
-function succeededCandidateQuery(db: QueryBuilder, scope?: NativeResponsePresentationScope, after?: string) {
+function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: ScopeValue) {
   const result = buildResultSubquery(db);
   const task = sql`(${issues.conversationAgentId} is null or nullif(${issues.conversationUserId}, '') is null)`;
   const blockedTask = buildBlockedTaskCondition(db);
@@ -222,7 +237,7 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: NativeResponsePresent
     )).orderBy(asc(heartbeatRuns.id)).limit(100);
 }
 
-function failedYieldedCandidateQuery(db: QueryBuilder, scope?: NativeResponsePresentationScope, after?: string) {
+function failedYieldedCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: ScopeValue) {
   return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
     endpointId: chatActions.endpointId, principalId: chatActions.principalId,
@@ -269,10 +284,64 @@ function failedYieldedCandidateQuery(db: QueryBuilder, scope?: NativeResponsePre
     )).orderBy(asc(heartbeatRuns.id)).limit(100);
 }
 
-function splitCandidateQuery(scope?: NativeResponsePresentationScope, after?: string) {
+function splitCandidateQuery(scope?: QueryScope, after?: ScopeValue) {
   const db = new QueryBuilder();
   return succeededCandidateQuery(db, scope, after).unionAll(failedYieldedCandidateQuery(db, scope, after));
 }
+
+function candidateShape(scope?: NativeResponsePresentationScope, after?: string): CandidateShape {
+  return `${scope ? 1 : 0}:${scope?.issueId ? 1 : 0}:${scope?.runId ? 1 : 0}:${scope?.agentId ? 1 : 0}:${after ? 1 : 0}`;
+}
+
+function precheckShape(scope: NativeResponsePresentationScope): PrecheckShape {
+  return `${scope.issueId ? 1 : 0}:${scope.agentId ? 1 : 0}:1`;
+}
+
+function scopeFromShape(hasCompany: boolean, hasIssue: boolean, hasRun: boolean, hasAgent: boolean): QueryScope | undefined {
+  if (!hasCompany) return undefined;
+  return {
+    companyId: sql.placeholder("companyId"),
+    issueId: hasIssue ? sql.placeholder("issueId") : undefined,
+    runId: hasRun ? sql.placeholder("runId") : undefined,
+    agentId: hasAgent ? sql.placeholder("agentId") : undefined,
+  };
+}
+
+function scopeParams(scope?: NativeResponsePresentationScope, after?: string): Record<string, string> {
+  const params: Record<string, string> = {};
+  if (scope) {
+    params.companyId = scope.companyId;
+    if (scope.issueId) params.issueId = scope.issueId;
+    if (scope.runId) params.runId = scope.runId;
+    if (scope.agentId) params.agentId = scope.agentId;
+  }
+  if (after) params.after = after;
+  return params;
+}
+
+const nativeResponsePresentationPrecheckStatements = preparedStatements((db: Db, shape: PrecheckShape) => {
+  const [hasIssue, hasAgent] = shape.split(":").map((flag) => flag === "1");
+  const scope = scopeFromShape(true, hasIssue!, true, hasAgent!)!;
+  return db
+    .select({ id: nativeRunFinalizations.runId })
+    .from(nativeRunFinalizations)
+    .innerJoin(heartbeatRuns, sourceRunBinding())
+    .where(and(sourceScope(scope), pendingSource()))
+    .prepare(`native_response_presentation_precheck_${shape.replaceAll(":", "_")}`);
+});
+
+const nativeResponsePresentationCandidateStatements = preparedStatements((db: Db, shape: CandidateShape) => {
+  const [hasCompany, hasIssue, hasRun, hasAgent, hasAfter] = shape.split(":").map((flag) => flag === "1");
+  const scope = scopeFromShape(hasCompany!, hasIssue!, hasRun!, hasAgent!);
+  const after = hasAfter ? sql.placeholder("after") : undefined;
+  const name = `native_response_presentation_candidates_${shape.replaceAll(":", "_")}`;
+  if (scope?.runId) {
+    const candidates = exactRunCandidateQuery(scope, after).as("candidate");
+    return db.select().from(candidates).prepare(name);
+  }
+  const candidates = splitCandidateQuery(scope, after).as("candidate");
+  return db.select().from(candidates).orderBy(asc(candidates.id)).limit(100).prepare(name);
+});
 
 export function nativeResponsePresentationCandidates(db: Pick<Db, "select">, scope?: NativeResponsePresentationScope, after?: string) {
   if (scope?.runId) {
@@ -284,6 +353,14 @@ export function nativeResponsePresentationCandidates(db: Pick<Db, "select">, sco
 }
 
 export async function readNativeResponsePresentationCandidates(db: Pick<Db, "select">, scope?: NativeResponsePresentationScope, after?: string) {
+  if (supportsPreparedStatements(db)) {
+    const params = scopeParams(scope, after);
+    if (scope?.runId) {
+      const [source] = await nativeResponsePresentationPrecheckStatements(db, precheckShape(scope)).execute(params);
+      if (!source) return [];
+    }
+    return nativeResponsePresentationCandidateStatements(db, candidateShape(scope, after)).execute(params);
+  }
   if (scope?.runId) {
     const [source] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
       .innerJoin(heartbeatRuns, sourceRunBinding()).where(and(sourceScope(scope), pendingSource()));

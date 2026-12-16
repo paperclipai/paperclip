@@ -101,3 +101,47 @@ it("clearly notifies the user that sign-in is required and never claims automati
   expect(preconfiguredHtml).not.toContain("Sign in to AI account");
   expect(preconfiguredHtml).toContain("Retry");
 });
+
+it("renders a calm info notice instead of a danger banner while a transient provider failure is retrying automatically", () => {
+  const overloaded: ProviderFailure = {
+    schema: "paperclip.provider-failure.v1",
+    provider: "anthropic",
+    phase: "turn",
+    category: "overloaded",
+    message: "Claude is temporarily overloaded.",
+    requestId: "req_transient_123",
+    retryability: "transient",
+  };
+  const scheduledHtml = renderBlocker({
+    intentId: null,
+    responsibility: "system",
+    state: "retry_scheduled",
+    userAction: null,
+    canRetry: false,
+    nextRetryAt: new Date(Date.now() + 15_000).toISOString(),
+    providerFailure: overloaded,
+    sourceRunIds: ["run-overload-1"],
+    observedRunId: "run-overload-1",
+  });
+  expect(scheduledHtml).toContain("Claude: Provider at capacity");
+  expect(scheduledHtml).toContain("Paperclip will retry automatically.");
+  expect(scheduledHtml).not.toContain("Failed during work");
+  expect(scheduledHtml).not.toContain("req_transient_123");
+  expect(scheduledHtml).not.toContain("destructive");
+
+  const exhaustedHtml = renderBlocker({
+    intentId: null,
+    responsibility: "system",
+    state: "failed",
+    userAction: null,
+    canRetry: true,
+    nextRetryAt: null,
+    providerFailure: overloaded,
+    sourceRunIds: ["run-overload-1"],
+    observedRunId: "run-overload-1",
+  });
+  expect(exhaustedHtml).toContain("Claude: Provider at capacity");
+  expect(exhaustedHtml).toContain("Failed during work");
+  expect(exhaustedHtml).toContain("req_transient_123");
+  expect(exhaustedHtml).toContain("destructive");
+});

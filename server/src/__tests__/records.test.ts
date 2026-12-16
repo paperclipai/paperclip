@@ -2126,15 +2126,25 @@ function createInMemoryStorageService(): StorageService {
   return {
     provider: "local_disk",
     async putFile(input) {
-      if (!Buffer.isBuffer(input.body)) {
-        throw new Error("Expected Buffer body in test storage");
+      let body: Buffer;
+      if ("byteSize" in input) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of input.body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        body = Buffer.concat(chunks);
+        expect(body.length).toBe(input.byteSize);
+        expect(createHash("sha256").update(body).digest("hex")).toBe(input.sha256);
+        expect(typeof input.sourceFile).toBe("string");
+      } else {
+        body = Buffer.from(input.body);
       }
       const safeName = (input.originalFilename || "blob").replace(/[^a-zA-Z0-9._-]+/g, "_");
       const objectKey =
         input.objectKey ??
         `${input.companyId}/${input.namespace}/${randomUUID()}-${safeName}`;
       objects.set(objectKey, {
-        body: Buffer.from(input.body),
+        body,
         contentType: input.contentType,
         createdAt: new Date(),
       });
@@ -2142,8 +2152,8 @@ function createInMemoryStorageService(): StorageService {
         provider: "local_disk",
         objectKey,
         contentType: input.contentType,
-        byteSize: input.body.length,
-        sha256: createHash("sha256").update(input.body).digest("hex"),
+        byteSize: body.length,
+        sha256: createHash("sha256").update(body).digest("hex"),
         originalFilename: input.originalFilename,
       };
     },
@@ -2418,6 +2428,20 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       .set("x-test-user-id", ownerUserId)
       .expect(200);
     expect(afterDeleteRes.body.properties.media).toHaveLength(0);
+
+    // Streaming upload > 10 MiB succeeds under the 1 GB record attachment ceiling
+    const largeMp4 = Buffer.alloc(11 * 1024 * 1024, 0x42);
+    const largeUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${recordId}/attachments`)
+      .set("Authorization", `Bearer ${agentToken}`)
+      .field("column", "media")
+      .attach("file", largeMp4, {
+        filename: "walkthrough-11mb.mp4",
+        contentType: "video/mp4",
+      })
+      .expect(201);
+    expect(largeUploadRes.body.attachment.byteSize).toBe(largeMp4.length);
+    expect(largeUploadRes.body.attachment.filename).toBe("walkthrough-11mb.mp4");
   });
 
   it("enforces restricted-database read permissions on GET /api/assets/:assetId/content and blocks cross-database asset exfiltration", async () => {

@@ -548,7 +548,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     connection.status !== "archived" && !isRetiredComposioConnection(connection)), [connectionsQuery.data]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorGateways.map(connection => ({
     queryKey: queryKeys.tools.aggregatorApps(connection.id, viewingUserId),
-    queryFn: () => toolsApi.listAggregatorApps(connection.id),
+    queryFn: ({ signal }) => toolsApi.listAggregatorApps(connection.id, { signal }),
     enabled: identitySettled,
     staleTime: Infinity, refetchOnWindowFocus: "always" as const,
     refetchInterval: (query: { state: { data?: { sync?: { status: string } } } }) => query.state.data?.sync?.status === "syncing" ? 1500 : 60_000,

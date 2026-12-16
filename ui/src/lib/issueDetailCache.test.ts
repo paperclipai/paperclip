@@ -15,6 +15,7 @@ import {
   prefetchIssueDetail,
   prefetchIssueDetailForNavigation,
   seedIssueDetailCache,
+  seedIssueDetailProjections,
 } from "./issueDetailCache";
 import { queryKeys } from "./queryKeys";
 import { resetIssueChatBootstrapsForTest } from "./issue-chat-bootstrap";
@@ -95,6 +96,24 @@ describe("issueDetailCache", () => {
       },
     });
     vi.clearAllMocks();
+  });
+
+  it("refreshes stale planDocument and workProducts projections when fresh core data arrives", () => {
+    const issue = createIssue({
+      planDocument: null,
+      workProducts: [{ id: "wp-fresh", type: "artifact", title: "Fresh" } as never],
+    });
+    const planKey = [...queryKeys.issues.documents(issue.id), "plan"];
+    const wpKey = queryKeys.issues.workProducts(issue.identifier!);
+    queryClient.setQueryData(planKey, null, { updatedAt: 1 });
+    queryClient.setQueryData(wpKey, [{ id: "wp-old" }], { updatedAt: 1 });
+
+    seedIssueDetailProjections(queryClient, issue, issue.identifier);
+
+    expect(queryClient.getQueryData(planKey)).toBeNull();
+    expect(queryClient.getQueryState(planKey)?.dataUpdatedAt).toBeGreaterThan(1);
+    expect(queryClient.getQueryData(wpKey)).toEqual([{ id: "wp-fresh", type: "artifact", title: "Fresh" }]);
+    expect(queryClient.getQueryState(wpKey)?.dataUpdatedAt).toBeGreaterThan(1);
   });
 
   it("seeds and resolves issue detail by both identifier and id", () => {
@@ -232,9 +251,9 @@ describe("task navigation prefetch", () => {
         expect(client.getQueryData(recentIssueRunWindowQueryKey(ref))).toEqual({ runs: [run("run-2", "failed")], hasEarlierRuns: true, earlierRun: { runId: "run-1", status: "succeeded" } });
         expect(client.getQueryData(queryKeys.issues.liveRuns(ref))).toEqual([]);
         expect(client.getQueryData([...queryKeys.issues.comments(ref), "recent"])).toEqual(recentComments);
-        // The recent-comments read shares the bootstrap; the header keeps its own read.
+        // Both the core header read and recent-comments share the in-flight bootstrap.
         expect(issuesApi.recentComments).not.toHaveBeenCalled();
-        expect(issuesApi.getCore).toHaveBeenCalledOnce();
+        expect(issuesApi.getCore).not.toHaveBeenCalled();
         for (const read of [activityApi.recentForIssue, activityApi.recentRunsForIssue, issuesApi.listInteractions, heartbeatsApi.liveRunsForIssue]) {
           expect(read).not.toHaveBeenCalled();
         }
