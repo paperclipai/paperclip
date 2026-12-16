@@ -456,6 +456,26 @@ describe("assertSyncOperationsConfined", () => {
     })).not.toThrow();
   });
 
+  it("uses Windows paths only for the host side of uploads and downloads", () => {
+    const host = ["C:\\work\\Übung"];
+    const remote = ["/remote/ws"];
+    const upload = { sourceRoots: host, targetRoots: remote, hostSide: "source" } as const;
+    const download = { sourceRoots: remote, targetRoots: host, hostSide: "target" } as const;
+    const file = "C:/work/Übung/sub\\workspace.tar";
+    expect(() => assertSyncOperationsConfined(op("/remote/ws/sub", file), upload, "win32")).not.toThrow();
+    expect(() => assertSyncOperationsConfined(op(file, "/remote/ws/sub"), download, "win32")).not.toThrow();
+    for (const invalid of [
+      "C:/work/Übung-sibling", "C:/work/Übung/..\\outside", "D:/work/Übung",
+      "C:work\\Übung", "\\work\\Übung", "\\\\server\\share", "\\\\?\\C:\\work\\Übung", file + ":other",
+    ]) {
+      expect(() => assertSyncOperationsConfined(op(remote[0]!, invalid), upload, "win32")).toThrow(/confine/);
+      expect(() => assertSyncOperationsConfined(op(invalid, remote[0]!), download, "win32")).toThrow(/confine/);
+    }
+    expect(() => assertSyncOperationsConfined(op(file, file), { ...upload, targetRoots: host }, "win32")).toThrow(/target/);
+    expect(() => assertSyncOperationsConfined(op(file, file), { ...download, sourceRoots: host }, "win32")).toThrow(/source/);
+    expect(() => assertSyncOperationsConfined(op(remote[0]!, file), upload, "linux")).toThrow(/source/);
+  });
+
   it("rejects a relative target", () => {
     expect(() => assertSyncOperationsConfined(op("relative/path"), {
       sourceRoots: ["/host/src"], targetRoots: ["/remote/ws"],

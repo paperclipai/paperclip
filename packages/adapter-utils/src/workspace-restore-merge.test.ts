@@ -533,12 +533,18 @@ describe("workspace restore merge", () => {
         entriesDuringLock = await readdir(lockRootDir);
       });
 
-      expect((await stat(lockRootDir)).mode & 0o777).toBe(0o700);
+      const directory = await lstat(lockRootDir);
+      expect(directory.isDirectory()).toBe(true);
       expect(entriesDuringLock.filter((name) => name.endsWith(".owner.json"))).toHaveLength(1);
       const entriesAfterRelease = await readdir(lockRootDir);
       expect(entriesAfterRelease).toHaveLength(1);
       expect(entriesAfterRelease[0]).toMatch(/\.lock\.sqlite$/);
-      expect((await stat(path.join(lockRootDir, entriesAfterRelease[0]!))).mode & 0o777).toBe(0o600);
+      const database = await lstat(path.join(lockRootDir, entriesAfterRelease[0]!));
+      expect(database.isFile()).toBe(true);
+      if (process.platform !== "win32") {
+        expect(directory.mode & 0o777).toBe(0o700);
+        expect(database.mode & 0o777).toBe(0o600);
+      }
     });
 
     it("classifies the real lock-timeout error by its stable code, never by the message text", async () => {
