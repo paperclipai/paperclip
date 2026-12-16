@@ -431,6 +431,45 @@ describe("on-demand agent avatars", () => {
     expect(DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS).toBe(5 * 60_000);
   });
 
+  it("renders PNGs from TypeScript source when Node inherits --import tsx in process.execArgv", async () => {
+    const execFileAsync = promisify(execFile);
+    const dir = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-inherited-tsx-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const poolModuleUrl = new URL("../services/agent-avatar-pool.ts", import.meta.url).href;
+    const sharedModuleUrl = new URL("../../../packages/shared/src/index.ts", import.meta.url).href;
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const runnerPath = path.join(dir, "inherited-tsx-probe.ts");
+    await writeFile(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+
+    await writeFile(
+      runnerPath,
+      [
+        `import { appearanceForPalette } from ${JSON.stringify(sharedModuleUrl)};`,
+        `import { createAgentAvatarPool, shouldUseTsxWorkerBootstrap } from ${JSON.stringify(poolModuleUrl)};`,
+        "if (shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true })) {",
+        '  throw new Error("Expected inherited tsx loader to disable tsImport eval bootstrap");',
+        "}",
+        "const pool = createAgentAvatarPool(1);",
+        'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
+        'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
+      ].join("\n"),
+    );
+
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+
+    const { stdout } = await execFileAsync(process.execPath, ["--import", tsxLoaderUrl, runnerPath], {
+      cwd: serverRoot,
+      env,
+      timeout: 15_000,
+    });
+    const parsed = JSON.parse(stdout) as { pngBase64: string };
+    const png = Buffer.from(parsed.pngBase64, "base64");
+    expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
+  }, 20_000);
+
   it("renders PNGs from the compiled runtime bundle in plain Node without loading tsx and exits cleanly while idle", async () => {
     const execFileAsync = promisify(execFile);
     const root = await mkdtemp(path.join(os.tmpdir(), "agent-avatar-runtime-bundle-"));

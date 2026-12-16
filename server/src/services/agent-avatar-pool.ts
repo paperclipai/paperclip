@@ -48,6 +48,8 @@ function resolveWorkerTarget(): { url: URL; isTypeScriptSource: boolean; hasType
   };
 }
 
+let cachedWorkerTarget: ReturnType<typeof resolveWorkerTarget> | undefined;
+
 /** Lazy, bounded workers isolate geometry/rasterization from the API event loop. */
 export function createAgentAvatarPool(
   concurrency = 2,
@@ -61,7 +63,7 @@ export function createAgentAvatarPool(
   const workers = new Set<Worker>();
   let closed = false;
   function spawn() {
-    const target = resolveWorkerTarget();
+    const target = (cachedWorkerTarget ??= resolveWorkerTarget());
     const worker = shouldUseTsxWorkerBootstrap(target)
       ? new Worker(`import(${JSON.stringify(import.meta.resolve('tsx/esm/api'))}).then(({tsImport}) => tsImport(${JSON.stringify(target.url.href)}, ${JSON.stringify(import.meta.url)}));`, { eval: true })
       : new Worker(target.url);
