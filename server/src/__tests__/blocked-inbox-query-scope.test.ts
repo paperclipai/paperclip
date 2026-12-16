@@ -283,6 +283,13 @@ describeEmbeddedPostgres("blocked inbox query scope and parity", () => {
       q: "NeedleCommentForBlockedSearch",
     });
     expect(searched.map((row) => row.id)).toEqual([blockedParentId]);
+    expect(
+      await svc.count(companyId, {
+        attention: "blocked",
+        q: "NeedleCommentForBlockedSearch",
+      }),
+    ).toBe(searched.length);
+    expect(await svc.count(companyId, { attention: "blocked" })).toBe(listed.length);
   });
 
   it("skips all enrichment queries when 0 issues match blocked-inbox attention", async () => {
