@@ -297,4 +297,30 @@ describe("onboard", () => {
     expect(raw.server.bind).toBe("loopback");
     expect(raw.server.host).toBe("127.0.0.1");
   });
+
+  it.each([
+    ["PAPERCLIP_TELEMETRY_DISABLED"],
+    ["DO_NOT_TRACK"],
+  ])("saves telemetry as disabled when %s=1 is set during onboarding", async (key) => {
+    const configPath = createFreshConfigPath();
+    delete process.env.PAPERCLIP_TELEMETRY_DISABLED;
+    delete process.env.DO_NOT_TRACK;
+    process.env[key] = "1";
+
+    await onboard({ config: configPath, yes: true, invokedByRun: true });
+
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as PaperclipConfig;
+    expect(raw.telemetry?.enabled).toBe(false);
+  });
+
+  it("saves telemetry as enabled when no opt-out is set during onboarding", async () => {
+    const configPath = createFreshConfigPath();
+    delete process.env.PAPERCLIP_TELEMETRY_DISABLED;
+    delete process.env.DO_NOT_TRACK;
+
+    await onboard({ config: configPath, yes: true, invokedByRun: true });
+
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as PaperclipConfig;
+    expect(raw.telemetry?.enabled).toBe(true);
+  });
 });
