@@ -309,6 +309,40 @@ describe("live-event run read boundaries", () => {
     }
   });
 
+  it("caches full membership rows on WS delivery so viewer write denials remain enforced", async () => {
+    const companyId = randomUUID(), viewer = randomUUID(), issueId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Viewer WS", issuePrefix: `VW${companyId.slice(0, 6)}` });
+    await db.insert(authUsers).values({ id: viewer, name: "Viewer", email: `${viewer}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: viewer, membershipRole: "viewer", status: "active" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Open task", visibility: "open" });
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async () => ({ userId: viewer, companyIds: [companyId] }),
+    });
+    server.listen(0, "127.0.0.1"); await once(server, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`);
+    const messages: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    socket.on("message", bytes => messages.push(JSON.parse(bytes.toString())));
+    try {
+      await once(socket, "open");
+      const marker = randomUUID();
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: marker, status: "idle" } });
+      await expect.poll(() => messages.some(message => message.payload.agentId === marker), { timeout: 10_000 }).toBe(true);
+      const decision = await authorizationService(db).decide({
+        actor: { type: "board", userId: viewer, source: "session", companyIds: [companyId] },
+        action: "issue:write",
+        resource: { type: "issue", companyId, issueId },
+      });
+      expect(decision.allowed).toBe(false);
+    } finally {
+      socket.terminate();
+      await Promise.all([...wss.clients].map(client => { const closed = new Promise<void>(resolve => client.on("close", resolve)); client.terminate(); return closed; }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close(error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
   it.each([false, true])("withholds Google-using run output from a Paperclip support session (support=%s)", async supportSession => {
     const companyId = randomUUID(), owner = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Support reads", issuePrefix: `SR${companyId.slice(0, 6)}` });

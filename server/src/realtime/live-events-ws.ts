@@ -92,7 +92,7 @@ const liveEventsActiveApiKeyStatement = preparedStatement((db: Db) =>
 
 const liveEventsActiveMembershipStatement = preparedStatement((db: Db) =>
   db
-    .select({ id: companyMemberships.id })
+    .select()
     .from(companyMemberships)
     .where(
       and(
@@ -431,11 +431,12 @@ export function setupLiveEventsWebSocketServer(
               companyId: context!.companyId,
               principalId: context!.actorId,
             })
-            : db.select({ id: companyMemberships.id }).from(companyMemberships)
+            : db.select().from(companyMemberships)
               .where(and(eq(companyMemberships.companyId, context!.companyId), eq(companyMemberships.principalType, "user"),
-                eq(companyMemberships.principalId, context!.actorId), eq(companyMemberships.status, "active"))).limit(1)),
+                eq(companyMemberships.principalId, context!.actorId), eq(companyMemberships.status, "active"))).limit(1)
+          ).then((rows) => rows[0] ?? null),
         );
-        if (membership.length > 0) return true;
+        if (membership) return true;
         return context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
       });
       if (!principalActive) return null;

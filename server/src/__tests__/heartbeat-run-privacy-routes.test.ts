@@ -957,7 +957,11 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     const runs = ids.map(issueId => ({ companyId: fixture.companyId, scopeKind: "issue" as const, issueId }));
     expect(await getHeartbeatRunReadDecisions(observedDb, access, actor, runs)).toEqual(ids.map(() => true));
     const existence = queries.filter(({ query }) => query.startsWith('select "id" from "issues"'));
-    expect(existence.map(({ params }) => params.length).sort((a, b) => a - b)).toEqual([2, 501]);
+    expect(
+      existence
+        .map(({ params }) => (Array.isArray(params[1]) ? params[1].length : params.length - 1))
+        .sort((a, b) => a - b),
+    ).toEqual([1, 500]);
     expect(existence.every(({ query, params }) => query.includes('"company_id"') && params[0] === fixture.companyId)).toBe(true);
   });
 
