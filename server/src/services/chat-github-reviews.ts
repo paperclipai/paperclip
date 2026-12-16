@@ -15,6 +15,12 @@ import { projectSafeChatPublicationText } from "./chat-publication-projection.js
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
 import { githubReviewSummary } from "./chat-channels/github/review-heading.js";
+import {
+  parsePublishGitHubArtifactInput,
+  parseReadGitHubArtifactsInput,
+  publishGitHubPullRequestArtifact,
+  readGitHubPullRequestArtifacts,
+} from "./chat-channels/github/pr-artifacts.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
@@ -731,12 +737,17 @@ export function githubChatReviewService(
     name: string,
     input: unknown,
     invocationId?: string,
-  ) {
+  ): Promise<Record<string, unknown>> {
     const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
     const tracePreflight = <T>(phase: GitHubPublicationPreflight, work: () => Promise<T>) =>
       name === "submit_review" ? traceGitHubPublication(`preflight.${phase}`, work) : work();
     const source = await tracePreflight("scope", () => scope(session));
-    if (invocationId && ["comment", "update_comment", "submit_review"].includes(name)) {
+    if (
+      invocationId &&
+      ["comment", "update_comment", "submit_review", "publish_artifact"].includes(
+        name,
+      )
+    ) {
       const [existing] = await db.select().from(chatActions).where(and(
         eq(chatActions.companyId, session.companyId), eq(chatActions.endpointId, source.endpoint.id),
         eq(chatActions.conversationId, source.conversation.id), eq(chatActions.kind, "github_review_publication"),
@@ -1133,6 +1144,32 @@ export function githubChatReviewService(
         conclusion,
       };
     }
+    if (name === "read_artifacts") {
+      const parsed = parseReadGitHubArtifactsInput(input);
+      return readGitHubPullRequestArtifacts(api, {
+        repository: source.repository,
+        pullNumber: source.number,
+        headSha: pull.head.sha,
+        input: parsed,
+      });
+    }
+    if (name === "publish_artifact") {
+      const parsed = parsePublishGitHubArtifactInput(input);
+      if (parsed.reviewedCommit !== pull.head.sha)
+        throw conflict("The PR head changed. Review the new commits first.", {
+          reasonCode: "github_review_head_changed",
+        });
+      const actionId = await stage(
+        source,
+        "publish_artifact",
+        parsed,
+        parsed.idempotencyKey,
+        invocationId,
+        name,
+        input,
+      );
+      return publishAndWait(actionId, deadline);
+    }
     if (name === "formal_review") {
       const parsed = formalSchema.parse(input);
       if (parsed.reviewedCommit !== pull.head.sha)
@@ -1412,6 +1449,20 @@ export function githubChatReviewService(
             if (operation === "comment") await githubResponseCommentService(db, fetchImpl).finishRun({ companyId: session.companyId, issueId: source.issue.id, runId: source.run.id, endpointId: source.endpoint.id }, source,
               receipt as { id: string; url: string }, api, lease, async () => assertPublicationAuthority(await scope(session, true), action));
             emitProcessedActionMessage = true;
+          } else if (operation === "publish_artifact") {
+            const parsed = parsePublishGitHubArtifactInput({
+              name: action.payload.name,
+              format: action.payload.format,
+              body: action.payload.body,
+              reviewedCommit: action.payload.reviewedCommit,
+              idempotencyKey: action.payload.idempotencyKey,
+            });
+            await currentHead(parsed.reviewedCommit);
+            receipt = await publishGitHubPullRequestArtifact(api, {
+              repository: source.repository,
+              pullNumber: source.number,
+              input: parsed,
+            });
           } else if (operation === "formal_review") {
             const parsed = formalSchema.parse({
               body: action.payload.body,

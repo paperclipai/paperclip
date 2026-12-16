@@ -14133,7 +14133,7 @@ export function createToolGatewayService(
       if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read" &&
           // This owner has an exact publication receipt/reconciliation protocol.
           !(tool.providerType === "paperclip_github_chat" &&
-            ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? ""))) {
+            ["comment", "update_comment", "submit_review", "publish_artifact"].includes(tool.upstreamToolName ?? ""))) {
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
@@ -14152,7 +14152,7 @@ export function createToolGatewayService(
         });
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
-          if (tool.providerType === "paperclip_github_chat" && ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? "")) {
+          if (tool.providerType === "paperclip_github_chat" && ["comment", "update_comment", "submit_review", "publish_artifact"].includes(tool.upstreamToolName ?? "")) {
             const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
             if (!access.allowed && access.decision !== "require_approval")
               throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
@@ -14596,7 +14596,7 @@ export function createToolGatewayService(
           : false;
         const gitHubPublicationReplay = recorded.replayed &&
           tool.providerType === "paperclip_github_chat" &&
-          ["begin_review", "comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? "") &&
+          ["begin_review", "comment", "update_comment", "submit_review", "publish_artifact"].includes(tool.upstreamToolName ?? "") &&
           recorded.invocation.approvalState === "not_required";
         const gitHubReplayPolicyAllowed = accessDecision.allowed;
         const gitHubReplayBindingMatches =
