@@ -26,7 +26,8 @@ export interface AgentAvatarProps {
 export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = "rest", view = "front", muted = false, className }: AgentAvatarProps) {
   const identity = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id);
   const src = agentAvatarUrl(identity, size, 1, pose, muted, "transparent", view);
-  const srcSet = identity.customAvatarAssetId ? undefined : `${src} 1x, ${agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view)} 2x`;
+  const src2x = agentAvatarUrl(identity, size, 2, pose, muted, "transparent", view);
+  const srcSet = src2x !== src ? `${src} 1x, ${src2x} 2x` : undefined;
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const initials = useAvatarInitials(deriveInitials(name ?? agent?.name ?? "Agent"));
   return (

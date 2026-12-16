@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
@@ -996,18 +997,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       : Promise.resolve(null);
   }
 
-  router.get("/companies/:companyId/tools/gallery", managementGuard("connections:read", "GET /companies/:companyId/tools/gallery", { personal: true }), async (req, res) => {
+  function omitGalleryServerOnlyFields<T extends { reviewedTools?: unknown }>(app: T): Omit<T, "reviewedTools"> {
+    if (app.reviewedTools === undefined) return app;
+    const { reviewedTools: _reviewedTools, ...publicApp } = app;
+    return publicApp;
+  }
+
+  router.get("/companies/:companyId/tools/gallery", privateJsonEtag({ cacheControl: "private, no-cache", weak: true }), managementGuard("connections:read", "GET /companies/:companyId/tools/gallery", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const advertisedProfiles = options.paperclipCloudConnector === undefined
-      ? await paperclipCloudConnectorCapabilitiesFromEnv()
-      : options.paperclipCloudConnector
-        ? await options.paperclipCloudConnector.getCapabilities()
-        : [];
-    const mcpOAuthRelay = await currentMcpOAuthRelay();
-    const vercelConnect = vercelConnectIntegrationStatus();
-    const settings = await instanceSettingsService(db).getExperimental();
     let oauthCallbackUrl: string | undefined;
     try {
       // Setup must display the callback used by its initiating POST. Provider
@@ -1022,7 +1021,29 @@ function connectorEnrollmentPrincipal(req: Request): string {
         : null;
       if (details?.code !== "oauth_redirect_origin_unsupported") throw error;
     }
-    const pluginApps = (await loadPluginAppCatalog(db)).definitions;
+    const [
+      advertisedProfiles,
+      mcpOAuthRelay,
+      settings,
+      pluginCatalog,
+      capabilities,
+      aiRouterCatalog,
+      aiProviderCatalog,
+    ] = await Promise.all([
+      options.paperclipCloudConnector === undefined
+        ? paperclipCloudConnectorCapabilitiesFromEnv()
+        : options.paperclipCloudConnector
+          ? options.paperclipCloudConnector.getCapabilities()
+          : Promise.resolve([]),
+      currentMcpOAuthRelay(),
+      instanceSettingsService(db).getExperimental(),
+      loadPluginAppCatalog(db),
+      describeConnectionCreateCapabilities(req, companyId),
+      aiConnectionRouterService(db).catalog(),
+      aiProviderPlugins.catalog(),
+    ]);
+    const vercelConnect = vercelConnectIntegrationStatus();
+    const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
     const cloudHosted = paperclipGoogleSignInAvailable();
     res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
@@ -1031,7 +1052,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       // definitions the board bundles, they keep methods the gallery entry
       // hides until (for example) Cloud connector enrollment is active.
       pluginApps,
-      capabilities: await describeConnectionCreateCapabilities(req, companyId),
+      capabilities,
       credentialSources: {
         vercelConnect: {
           available: vercelConnect.enabled && vercelConnect.configured,
@@ -1047,10 +1068,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
       },
       apps: [...APP_STORE_DEFINITIONS.filter((app) => (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug))
         && isConnectorFeatureEnabled(app, settings)).map((app) =>
-        appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted)
-      ), ...pluginApps.map((app) =>
-        appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted)
-      ), ...await aiConnectionRouterService(db).catalog(), ...await aiProviderPlugins.catalog()],
+        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
+      ), ...pluginCatalog.definitions.map((app) =>
+        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
+      ), ...aiRouterCatalog.map(omitGalleryServerOnlyFields), ...aiProviderCatalog.map(omitGalleryServerOnlyFields)],
     });
   });
 
@@ -3029,7 +3050,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   // Provider tool icons for the task chat's tool rows. Same gate and
   // visibility as the connection list: only icons of connections this viewer
   // can see.
-  router.get("/companies/:companyId/tool-icons", managementGuard("connections:read", "GET /companies/:companyId/tool-icons", { personal: true }), async (req, res) => {
+  router.get("/companies/:companyId/tool-icons", privateJsonEtag({ cacheControl: "private, max-age=300", weak: true }), managementGuard("connections:read", "GET /companies/:companyId/tool-icons", { personal: true }), async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -3045,12 +3066,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
         connection.status !== "archived"
         && connection.transport !== "runtime_auth")
       .map((connection) => connection.id);
-    res.setHeader("Cache-Control", "private, max-age=300");
-    res.json({
-      icons: visibleIds.length > 0
-        ? await listCompanyProviderToolIcons(db, companyId, visibleIds)
-        : [],
-    });
+    const icons = visibleIds.length > 0
+      ? await listCompanyProviderToolIcons(db, companyId, visibleIds)
+      : [];
+    res.json({ icons });
   });
 
   router.get("/tool-connections/:connectionId/activity", managementGuard("connections:audit", "GET /tool-connections/:connectionId/activity", { personal: true }), async (req, res) => {

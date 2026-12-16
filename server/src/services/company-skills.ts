@@ -8378,6 +8378,259 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return (await deleteSkills(companyId, [skillId], onDelete, beforeDelete))[0] ?? null;
   }
 
+  async function listReadOnlyRuntimeSkillEntries(
+    companyId: string,
+    options: Pick<RuntimeSkillEntryOptions, "versionSelections"> = {},
+  ): Promise<PaperclipSkillEntry[]> {
+    if (!visibility().canReadCompany(companyId)) return [];
+
+    const visibleRows = await db
+      .select(selectCompanySkillListColumns())
+      .from(companySkills)
+      .where(and(eq(companySkills.companyId, companyId), await visibility().condition(companyId)))
+      .orderBy(asc(companySkills.name), asc(companySkills.key));
+
+    const skills: Array<CompanySkillListRow & { accessSourceId: string | null }> = visibleRows.map((entry) => ({
+      ...toCompanySkillListRow(entry as CompanySkillListDbRow),
+      accessSourceId: entry.accessSourceId ?? null,
+    }));
+
+    const pinnedEntries = Array.from(options.versionSelections ?? []).filter(
+      (entry): entry is [string, string] => Boolean(entry[1]),
+    );
+    const neededVersionIds = new Set<string>(pinnedEntries.map(([, versionId]) => versionId));
+    for (const skill of skills) {
+      const selectedVersionId = options.versionSelections?.get(skill.key)
+        ?? (skill.sourceType !== "local_path"
+          || skill.metadata?.sourceKind === "paperclip_bundled"
+          || (skill.metadata?.skillSourceId && skill.metadata?.snapshotHash)
+          || skill.accessSourceId
+          ? skill.currentVersionId
+          : null);
+      if (selectedVersionId) neededVersionIds.add(selectedVersionId);
+    }
+
+    const existingVersionRows = neededVersionIds.size > 0
+      ? await db
+          .select({ id: companySkillVersions.id, skillId: companySkillVersions.companySkillId })
+          .from(companySkillVersions)
+          .where(and(
+            eq(companySkillVersions.companyId, companyId),
+            inArray(companySkillVersions.id, Array.from(neededVersionIds)),
+          ))
+      : [];
+    const versionOwnerById = new Map(existingVersionRows.map((row) => [row.id, row.skillId]));
+
+    if (pinnedEntries.length > 0) {
+      const skillsById = new Map(skills.map((skill) => [skill.id, skill]));
+      const missingOwnerIds = Array.from(new Set(
+        pinnedEntries
+          .map(([, versionId]) => versionOwnerById.get(versionId))
+          .filter((skillId): skillId is string => typeof skillId === "string" && !skillsById.has(skillId)),
+      ));
+      if (missingOwnerIds.length > 0) {
+        const extraRows = await db
+          .select(selectCompanySkillListColumns())
+          .from(companySkills)
+          .where(and(
+            eq(companySkills.companyId, companyId),
+            inArray(companySkills.id, missingOwnerIds),
+            await visibility().condition(companyId),
+          ));
+        for (const row of extraRows) {
+          const parsed = {
+            ...toCompanySkillListRow(row as CompanySkillListDbRow),
+            accessSourceId: row.accessSourceId ?? null,
+          };
+          skillsById.set(parsed.id, parsed);
+        }
+      }
+      for (const [key, versionId] of pinnedEntries) {
+        const index = skills.findIndex((skill) => skill.key === key);
+        if (index !== -1) skills.splice(index, 1);
+        const ownerId = versionOwnerById.get(versionId);
+        const owner = ownerId ? skillsById.get(ownerId) ?? null : null;
+        if (owner) {
+          skills.splice(index === -1 ? skills.length : index, 0, {
+            ...owner,
+            key,
+            slug: owner.key === key ? owner.slug : key.split("/").at(-1)!,
+          });
+        }
+      }
+    }
+
+    const managedRoot = resolveManagedSkillsRoot(companyId);
+
+    const resolvedEntries = await Promise.all(
+      skills.map(async (skill): Promise<PaperclipSkillEntry | null> => {
+        const runtimeName = buildSkillRuntimeName(skill.key, skill.slug);
+        const pinnedVersionId = options.versionSelections?.get(skill.key) ?? null;
+        const versionId = pinnedVersionId
+          ?? (skill.sourceType !== "local_path"
+            || skill.metadata?.sourceKind === "paperclip_bundled"
+            || skill.accessSourceId
+            ? skill.currentVersionId
+            : null);
+        if (skill.sourceType === "managed" && !versionId) {
+          throw unprocessable("Managed skill has no committed version.");
+        }
+
+        if (remoteSourceUnavailable(skill) && !pinnedVersionId) {
+          return {
+            key: skill.key,
+            runtimeName,
+            versionId,
+            currentVersionId: skill.currentVersionId,
+            source: resolveRuntimeSkillMaterializedPath(companyId, skill),
+            sourceStatus: "missing",
+            missingDetail: buildMissingRuntimeSourceDetail(skill),
+          };
+        }
+
+        const selectedVersionId = pinnedVersionId
+          ?? (skill.sourceType !== "local_path"
+            || skill.metadata?.sourceKind === "paperclip_bundled"
+            || (skill.metadata?.skillSourceId && skill.metadata?.snapshotHash)
+            || skill.accessSourceId
+            ? skill.currentVersionId
+            : null);
+
+        if (selectedVersionId) {
+          const versionPath = path.resolve(managedRoot, "__versions__", skill.id, selectedVersionId);
+          if (versionOwnerById.get(selectedVersionId) !== skill.id) {
+            return {
+              key: skill.key,
+              runtimeName,
+              versionId,
+              currentVersionId: skill.currentVersionId,
+              source: versionPath,
+              sourceStatus: "missing",
+              missingDetail: "The selected skill version no longer exists.",
+            };
+          }
+          try {
+            await ensureSkillCacheDirectory(versionPath);
+            const entrypoint = await fs.lstat(path.join(versionPath, "SKILL.md"));
+            if (!entrypoint.isFile() || entrypoint.isSymbolicLink()) {
+              throw unprocessable("Unsafe skill cache entrypoint.");
+            }
+            return {
+              key: skill.key,
+              runtimeName,
+              versionId,
+              currentVersionId: skill.currentVersionId,
+              source: versionPath,
+              sourceStatus: "available",
+              missingDetail: null,
+            };
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+              return {
+                key: skill.key,
+                runtimeName,
+                versionId,
+                currentVersionId: skill.currentVersionId,
+                source: versionPath,
+                sourceStatus: "missing",
+                missingDetail: "The selected skill version will be materialized on the next run.",
+              };
+            }
+            return {
+              key: skill.key,
+              runtimeName,
+              versionId,
+              currentVersionId: skill.currentVersionId,
+              source: versionPath,
+              sourceStatus: "missing",
+              missingDetail: `Failed to materialize the selected skill version: ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+        }
+
+        if (skill.sourceType !== "local_path" || skill.metadata?.sourceKind === "paperclip_bundled") {
+          return {
+            key: skill.key,
+            runtimeName,
+            versionId,
+            currentVersionId: skill.currentVersionId,
+            source: resolveRuntimeSkillMaterializedPath(companyId, skill),
+            sourceStatus: "missing",
+            missingDetail: "This installation has no committed version. Complete legacy conversion before execution.",
+          };
+        }
+
+        const existingLocalDir = await resolveExistingSkillDirectory(normalizeSkillDirectory(skill));
+        if (existingLocalDir) {
+          return {
+            key: skill.key,
+            runtimeName,
+            versionId,
+            currentVersionId: skill.currentVersionId,
+            source: existingLocalDir,
+            sourceStatus: "available",
+            missingDetail: null,
+          };
+        }
+
+        const cache = runtimeSkillCacheSpec(managedRoot, { ...skill, markdown: "" });
+        if (cache) {
+          const cachedSource = await resolveRuntimeSkillCache(
+            cache,
+            async () => { throw new Error("Read-only skill listing must not materialize cache files."); },
+            false,
+            async () => true,
+          );
+          return cachedSource
+            ? {
+                key: skill.key,
+                runtimeName,
+                versionId,
+                currentVersionId: skill.currentVersionId,
+                source: cachedSource,
+                sourceStatus: "available",
+                missingDetail: null,
+              }
+            : {
+                key: skill.key,
+                runtimeName,
+                versionId,
+                currentVersionId: skill.currentVersionId,
+                source: path.join(cache.entry, "files"),
+                sourceStatus: "missing",
+                missingDetail: buildMissingRuntimeSourceDetail(skill),
+              };
+        }
+
+        const materializedPath = resolveRuntimeSkillMaterializedPath(companyId, skill);
+        const materializedSource = await resolveExistingSkillDirectory(materializedPath);
+        return materializedSource
+          ? {
+              key: skill.key,
+              runtimeName,
+              versionId,
+              currentVersionId: skill.currentVersionId,
+              source: materializedSource,
+              sourceStatus: "available",
+              missingDetail: null,
+            }
+          : {
+              key: skill.key,
+              runtimeName,
+              versionId,
+              currentVersionId: skill.currentVersionId,
+              source: materializedPath,
+              sourceStatus: "missing",
+              missingDetail: buildMissingRuntimeSourceDetail(skill),
+            };
+      }),
+    );
+
+    const out = resolvedEntries.filter((entry): entry is PaperclipSkillEntry => entry !== null);
+    out.sort((left, right) => left.key.localeCompare(right.key));
+    return out;
+  }
+
   return {
     list,
     listFull,
@@ -8448,6 +8701,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     auditSkill,
     installUpdate,
     resetSkill,
+    listReadOnlyRuntimeSkillEntries,
     listRuntimeSkillEntries,
     withRuntimeSkillEntries,
   };

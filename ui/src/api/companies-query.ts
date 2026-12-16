@@ -9,6 +9,10 @@ import { hasUnverifiedSession } from "../lib/cached-session";
 
 export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
 
+/** Root-shell reads stay fresh for 2 minutes; mutations and live-reconcile invalidate immediately. */
+export const COMPANY_LIST_STALE_TIME_MS = 2 * 60_000;
+export const ACCOUNT_SESSION_STALE_TIME_MS = 2 * 60_000;
+
 // Single source of truth for the company-list query. Every consumer reads the
 // same cache entry, so they must agree on the shape — returning a bare
 // `Company[]` from one and this wrapped object from another silently corrupts
@@ -21,6 +25,7 @@ export type CompanyListResult = { companies: Company[]; unauthorized: boolean };
 export function companyListQueryOptions(userId: string | null) {
   return {
     queryKey: queryKeys.companies.list(userId),
+    staleTime: COMPANY_LIST_STALE_TIME_MS,
     queryFn: async (): Promise<CompanyListResult> => {
       // Request coalescing keys on the path alone, so it would happily answer a
       // fetch for this account with a `/companies` request issued under the
@@ -55,6 +60,7 @@ export function companyDirectoryQueryOptions(userId: string | null) {
 const sessionQueryOptions = {
   queryKey: queryKeys.auth.session,
   queryFn: () => authApi.getSession(),
+  staleTime: ACCOUNT_SESSION_STALE_TIME_MS,
 } as const;
 
 /** Observe the shared session read when a surface needs error and retry state. */

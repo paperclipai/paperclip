@@ -19,7 +19,7 @@ import {
 import { useAgentEnvironmentSlots } from "@/plugins/useAgentEnvironmentSlots";
 import { usePluginSlots } from "@/plugins/slots";
 import { useCompany } from "@/context/CompanyContext";
-import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
+import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { MobileContextualNav, type MobileContextualNavGroup } from "./MobileContextualNav";
 import { SidebarNavItem } from "./SidebarNavItem";
@@ -68,6 +68,7 @@ function useAgentContextualNavigation({
     queryKey: agentDetailQueryKey(agentRef, selectedCompanyId),
     queryFn: () => fetchAgentDetailWithAliases(queryClient, agentRef, selectedCompanyId),
     enabled: shouldResolveAgent && Boolean(agentRef && selectedCompanyId),
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
   });
   const resolvedId = agentId ?? resolvedAgent?.id;
   const { slots: declaredTabs } = usePluginSlots({

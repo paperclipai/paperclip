@@ -365,6 +365,63 @@ describe("Browse progressive render and aggregator poll stability", () => {
     expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
   });
 
+  it("does not trigger background aggregator sync on mount when cached lastCompletedAt is within the 5-minute warm freshness window", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+        error: null,
+      },
+    } as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+  });
+
+  it("triggers an immediate aggregator sync when lastCompletedAt is null (first-ever sync)", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 0,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: null,
+        error: null,
+      },
+    } as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps");
+
+    await vi.waitFor(() => {
+      expect(toolsApi.syncAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("triggers a single background aggregator sync when lastCompletedAt is stale", async () => {
     vi.mocked(toolsApi.listConnections).mockResolvedValue({
       connections: [activeComposioGateway()],
