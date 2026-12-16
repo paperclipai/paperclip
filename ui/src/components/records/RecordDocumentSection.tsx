@@ -20,7 +20,7 @@ import {
   type MentionOption,
 } from "@/components/MarkdownEditor";
 import { Button } from "@/components/ui/button";
-import { RecordMediaPreviewDialog } from "./RecordTableView";
+import { RecordMediaPreviewDialog } from "./RecordMediaPreviewDialog";
 import { formatRecordByteSize } from "./record-utils";
 
 const RECORD_DOCUMENT_CONTENT_CLASS =
@@ -534,7 +534,31 @@ export function RecordDocumentSection({
         ) : null}
 
         <RecordMediaPreviewDialog
-          attachment={previewAttachment}
+          {...(() => {
+            if (!previewAttachment) {
+              return { attachment: null };
+            }
+            const inlineIdx = inlineMediaAttachments.findIndex(
+              (item) => item.assetId === previewAttachment.assetId,
+            );
+            if (inlineIdx >= 0) {
+              return {
+                attachments: inlineMediaAttachments,
+                initialIndex: inlineIdx,
+                contextLabel: "Attachments",
+              };
+            }
+            const allIdx = attachments.findIndex(
+              (item) => item.assetId === previewAttachment.assetId,
+            );
+            if (allIdx >= 0) {
+              return {
+                attachments,
+                initialIndex: allIdx,
+              };
+            }
+            return { attachment: previewAttachment };
+          })()}
           open={Boolean(previewAttachment)}
           onOpenChange={(nextOpen) => {
             if (!nextOpen) setPreviewAttachment(null);
