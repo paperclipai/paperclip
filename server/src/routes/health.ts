@@ -7,7 +7,8 @@ import { onboardingModels } from "../services/onboarding-models.js";
 import type { Db } from "@paperclipai/db";
 import { and, count, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, instanceUserRoles, invites } from "@paperclipai/db";
-import type { DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+import { readRegistrationMode } from "../services/registration-settings.js";
+import type { AuthSignUpMode, DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
 import {
   readPersistedDevServerStatus,
   removeDevServerRestartRequest,
@@ -133,6 +134,9 @@ export function healthRoutes(
     deploymentExposure: DeploymentExposure;
     authReady: boolean;
     companyDeletionEnabled: boolean;
+    authSignUpMode?: AuthSignUpMode;
+    authSignUpManaged?: boolean;
+    passwordAuthDisabled?: boolean;
     serverInfo?: ServerInfoSnapshot;
     databaseBackupHealth?: InspectDatabaseBackupHealthOptions;
     runtimeEnv?: CloudInstanceEnv;
@@ -453,6 +457,14 @@ export function healthRoutes(
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
+    const effectiveMode = opts.passwordAuthDisabled ? "disabled"
+      : opts.deploymentMode === "authenticated" && opts.authSignUpManaged === false
+        ? await readRegistrationMode(db) : opts.authSignUpMode;
+    const signUpMode =
+      opts.deploymentMode === "authenticated"
+        ? { authSignUpMode: effectiveMode, ...(opts.passwordAuthDisabled ? { passwordAuthDisabled: true } : {}) }
+        : {};
+
     if (!exposeFullDetails) {
       const redactedDatabaseBackup = databaseBackup ? redactedDatabaseBackupHealth(databaseBackup) : undefined;
       const redactedWarnings = redactedDatabaseBackup?.warnings.length ? redactedDatabaseBackup.warnings : undefined;
@@ -465,6 +477,7 @@ export function healthRoutes(
         commit,
         bootstrapStatus,
         bootstrapInviteActive,
+        ...signUpMode,
         ...(redactedDatabaseBackup ? { databaseBackup: redactedDatabaseBackup } : {}),
         ...(redactedWarnings ? { warnings: redactedWarnings } : {}),
         ...(devServer ? { devServer } : {}),
@@ -492,6 +505,7 @@ export function healthRoutes(
       authReady: opts.authReady,
       bootstrapStatus,
       bootstrapInviteActive,
+      ...signUpMode,
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
       },

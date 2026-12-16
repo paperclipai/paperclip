@@ -85,6 +85,7 @@ export function projectCloudRuntimeConfig(source: PaperclipConfig): CloudRuntime
     auth: {
       baseUrlMode: source.auth.baseUrlMode,
       publicBaseUrl: source.auth.publicBaseUrl,
+      signUp: source.auth.signUp,
       disableSignUp: source.auth.disableSignUp,
     },
     backup: {

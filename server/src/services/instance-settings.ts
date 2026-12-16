@@ -56,17 +56,19 @@ import {
 } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
+import { readRegistrationMode, writeRegistrationMode, type RegistrationPolicy } from "./registration-settings.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
-const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
+const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.omit({ registration: true }).strip();
 const instanceExperimentalSettingsStorageSchema = instanceExperimentalSettingsSchema.strip();
 const TRUTHY_RUNTIME_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
 
 interface InstanceSettingsServiceOptions {
+  registration?: RegistrationPolicy;
   runtimeEnv?: Record<string, string | undefined>;
   now?: () => Date;
 }
@@ -527,8 +529,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   // back to the schema default (see stripOperatorGeneralEchoes).
   const operatorDefaults = getOperatorSettingDefaults(options.runtimeEnv ?? process.env);
 
-  function toGeneralView(raw: unknown): InstanceGeneralSettings {
-    return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
+  async function toGeneralView(raw: unknown): Promise<InstanceGeneralSettings> {
+    const general = applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
+    const policy = options.registration;
+    if (!policy) return general;
+    const mode = policy.locked ? policy.mode : await readRegistrationMode(db);
+    return { ...general, registration: { mode, locked: policy.locked } };
   }
 
   function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
@@ -545,11 +551,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     return managedConfig ? { ...experimental, managedKeys } : experimental;
   }
 
-  function toInstanceSettings(row: typeof instanceSettings.$inferSelect): InstanceSettings {
+  async function toInstanceSettings(row: typeof instanceSettings.$inferSelect): Promise<InstanceSettings> {
     return {
       id: row.id,
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
-      general: toGeneralView(row.general),
+      general: await toGeneralView(row.general),
       experimental: toExperimentalView(row.experimental),
       createdAt: new Date(row.createdAt.getTime()),
       updatedAt: new Date(row.updatedAt.getTime()),
@@ -643,8 +649,15 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toExperimentalView(row.experimental);
     },
 
-    updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
+    updateGeneral: async ({ registrationMode, ...patch }: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
+      if (registrationMode !== undefined && options.registration?.locked !== false) {
+        throw forbidden("Registration is operator-managed", { code: "settings_operator_managed" });
+      }
       const current = await getOrCreateRow();
+      if (registrationMode !== undefined) {
+        await writeRegistrationMode(db, registrationMode);
+        if (Object.keys(patch).length === 0) return toInstanceSettings(current);
+      }
       const storedGeneral = normalizeGeneralSettings(current.general);
       // A full-GET echo carries the overlaid operator value for a field the
       // user never chose; stripping it keeps the overlay strictly read-time,

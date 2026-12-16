@@ -60,6 +60,8 @@ beforeEach(() => {
   vi.stubEnv("PAPERCLIP_DEPLOYMENT_MODE", undefined);
   vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", undefined);
   vi.stubEnv("PAPERCLIP_AUTH_BASE_URL_MODE", undefined);
+  vi.stubEnv("PAPERCLIP_AUTH_SIGN_UP", undefined);
+  vi.stubEnv("PAPERCLIP_AUTH_DISABLE_SIGN_UP", undefined);
   vi.stubEnv("PAPERCLIP_PUBLIC_URL", undefined);
   vi.stubEnv("BETTER_AUTH_URL", undefined);
   vi.stubEnv("BETTER_AUTH_BASE_URL", undefined);
@@ -196,7 +198,7 @@ describePostgres("Cloud runtime configuration in PostgreSQL", () => {
   it("imports existing choices without credentials and restores them from a second client and new home", async () => {
     fs.writeFileSync(configPath, JSON.stringify(legacyConfig()));
     const initial = await initializeCloudRuntimeConfig(first);
-    expect(loadConfig()).toMatchObject({ port: 3210, telemetryEnabled: false, databaseBackupEnabled: false, storageS3Bucket: "saved-bucket", authDisableSignUp: true });
+    expect(loadConfig()).toMatchObject({ port: 3210, telemetryEnabled: false, databaseBackupEnabled: false, storageS3Bucket: "saved-bucket", authSignUpMode: "disabled" });
     const [row] = await second.select().from(instanceSettings).where(eq(instanceSettings.singletonKey, CLOUD_RUNTIME_CONFIG_KEY));
     const persisted = JSON.stringify(row.general);
     for (const secret of ["legacy-openai-secret", "database-secret", "unknown-secret-value", "environment-api-secret", database.connectionString]) {
@@ -246,8 +248,23 @@ describePostgres("Cloud runtime configuration in PostgreSQL", () => {
     vi.stubEnv("PAPERCLIP_AUTH_DISABLE_SIGN_UP", "false");
     fs.writeFileSync(configPath, "malformed legacy contents");
     await initializeCloudRuntimeConfig(second);
-    expect(loadConfig()).toMatchObject({ port: 4567, storageS3Bucket: "operator-bucket", authDisableSignUp: false, telemetryEnabled: false });
+    expect(loadConfig()).toMatchObject({ port: 4567, storageS3Bucket: "operator-bucket", authSignUpMode: "open", telemetryEnabled: false });
     expect((await cloudRuntimeConfigService(first).inspectStored())?.config).toMatchObject({ server: { port: 3210 }, storage: { s3: { bucket: "saved-bucket" } }, auth: { disableSignUp: true } });
+  });
+
+  it.each([
+    ["open", true], ["invite", true], ["disabled", true],
+    ["open", false], ["invite", false], ["disabled", false],
+  ] as const)("preserves explicit sign-up mode %s over legacy disableSignUp=%s through Cloud import and restore", async (signUp, disableSignUp) => {
+    const config = legacyConfig();
+    fs.writeFileSync(configPath, JSON.stringify({ ...config, auth: { ...config.auth, signUp, disableSignUp } }));
+    await initializeCloudRuntimeConfig(first);
+    expect(loadConfig().authSignUpMode).toBe(signUp);
+    expect((await cloudRuntimeConfigService(second).inspectStored())?.config?.auth).toMatchObject({ signUp, disableSignUp });
+    setCloudRuntimeConfigSnapshot(null);
+    fs.writeFileSync(configPath, "malformed legacy contents");
+    await initializeCloudRuntimeConfig(second);
+    expect(loadConfig().authSignUpMode).toBe(signUp);
   });
 
   it("keeps one committed seed when two clients propose different initial values", async () => {

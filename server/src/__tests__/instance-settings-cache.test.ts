@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { createDb, environments, companies, instanceSettings, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { readRegistrationMode } from "../services/registration-settings.js";
 import { createStatementCensus } from "./helpers/statement-census.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { INSTANCE_SETTINGS_CACHE_TTL_MS, INSTANCE_SETTINGS_CHANGED_TOPIC, invalidateInstanceSettingsCache, readThroughInstanceSettings } from "../services/instance-settings-cache.js";
@@ -39,6 +40,58 @@ async function waitUntil(check: () => Promise<boolean>, timeoutMs: number) {
   beforeEach(async () => {
     await db.delete(instanceSettings);
     invalidateInstanceSettingsCache();
+  });
+
+  it("reads registration without seeding rows and preserves it across independent settings writes", async () => {
+    expect(await readRegistrationMode(db)).toBe("open");
+    expect(await db.select().from(instanceSettings)).toEqual([]);
+    const settings = instanceSettingsService(db, { registration: { locked: false } });
+    const other = instanceSettingsService(otherProcess);
+    await other.updateGeneral({ censorUsernameInLogs: true });
+    const stale = await other.getGeneral();
+    const result = await settings.updateGeneral({ registrationMode: "invite" });
+    expect(result.general).toMatchObject({ censorUsernameInLogs: true, registration: { mode: "invite", locked: false } });
+    expect(await readRegistrationMode(otherProcess)).toBe("invite");
+    await other.updateGeneral({ ...stale, feedbackDataSharingPreference: "allowed" });
+    expect(await readRegistrationMode(db)).toBe("invite");
+    await settings.updateGeneral({ registrationMode: "disabled", censorUsernameInLogs: false });
+    expect(await readRegistrationMode(otherProcess)).toBe("disabled");
+    expect((await settings.get()).general).toMatchObject({
+      feedbackDataSharingPreference: "allowed", censorUsernameInLogs: false,
+      registration: { mode: "disabled", locked: false },
+    });
+    await settings.updateGeneral({ registrationMode: "open" });
+    expect(await readRegistrationMode(otherProcess)).toBe("open");
+  });
+
+  it("overlays operator registration policy without persisting it and rejects locked writes", async () => {
+    const settings = instanceSettingsService(db, { registration: { locked: false } });
+    await settings.updateGeneral({ registrationMode: "invite" });
+    const locked = instanceSettingsService(db, { registration: { locked: true, mode: "disabled" } });
+    expect((await locked.getGeneral()).registration).toEqual({ mode: "disabled", locked: true });
+    await expect(locked.updateGeneral({ registrationMode: "open" })).rejects.toThrow(/managed/);
+    await expect(instanceSettingsService(db).updateGeneral({ registrationMode: "open" })).rejects.toThrow(/managed/);
+    await locked.updateGeneral({ censorUsernameInLogs: true });
+    expect(await readRegistrationMode(otherProcess)).toBe("invite");
+  });
+
+  it("keeps an uncommitted mode private and rolls it back with the general patch", async () => {
+    const registration = { locked: false } as const;
+    await instanceSettingsService(db, { registration }).updateGeneral({ registrationMode: "disabled" });
+    await expect(db.transaction(async (tx) => {
+      const settings = instanceSettingsService(tx, { registration });
+      await settings.updateGeneral({ registrationMode: "open", censorUsernameInLogs: true });
+      expect((await settings.getGeneral()).registration?.mode).toBe("open");
+      expect(await readRegistrationMode(otherProcess)).toBe("disabled");
+      throw new Error("audit failed");
+    })).rejects.toThrow("audit failed");
+    expect(await readRegistrationMode(otherProcess)).toBe("disabled");
+    expect((await instanceSettingsService(db).getGeneral()).censorUsernameInLogs).toBe(false);
+  });
+
+  it("never turns damaged registration data into public signup", async () => {
+    await db.insert(instanceSettings).values({ singletonKey: "registration:v1", general: { registrationMode: "unknown" } });
+    await expect(readRegistrationMode(db)).rejects.toThrow();
   });
 
   it("serves repeated hot reads from one statement", async () => {

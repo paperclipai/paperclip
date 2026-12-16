@@ -2,13 +2,14 @@ import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
-import { companies, type Db } from "@paperclipai/db";
+import { companies, instanceSettings, type Db } from "@paperclipai/db";
 import {
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
   startTaskDrainRequestSchema,
 } from "@paperclipai/shared";
+import { registrationPolicy, type RegistrationConfig } from "../services/registration-settings.js";
 import { conflict, forbidden } from "../errors.js";
 import { assertAgentsReadyForEnvironmentChange } from "../services/plugin-environment-driver.js";
 import {
@@ -139,9 +140,11 @@ export function instanceSettingsRoutes(
   prepareIdleDatabaseBackup?: () => Promise<boolean>,
   deadlineOwners?: IdleDeadlineOwners,
   prepareIdlePluginLifecycle?: (input: { canRetire: () => boolean }) => Promise<"none" | "present" | "unknown">,
+  config?: RegistrationConfig,
 ) {
   const router = Router();
-  const svc = instanceSettingsService(db);
+  const registration = config && registrationPolicy(config);
+  const svc = instanceSettingsService(db, { registration });
   const environments = environmentService(db);
   const heartbeat = heartbeatService(db, { pluginWorkerManager: pluginWorkers });
 
@@ -207,6 +210,11 @@ export function instanceSettingsRoutes(
     validate(patchInstanceGeneralSettingsSchema),
     async (req, res) => {
       assertCanManageInstanceSettings(req);
+      if (req.body.registrationMode !== undefined && (
+        registration?.locked !== false || req.actor.source === "local_implicit" || req.actor.source === "cloud_tenant"
+      )) {
+        throw forbidden("Registration is operator-managed", { code: "settings_operator_managed" });
+      }
       // Floor: on cloud-managed instances the execution mode is pinned by the
       // platform (the execution-policy bootstrap writes it at boot). No
       // instance admin — including a computed owner-admin — may change it: a
@@ -229,30 +237,43 @@ export function instanceSettingsRoutes(
       await assertNoHiddenSettingChanges(
         req.body,
         () => svc.getGeneral(),
-        (field) => hidden.has(`instance.general.${field}`),
+        (field) => hidden.has(`instance.general.${field === "registrationMode" ? "registration" : field}`),
       );
-      const updated = await svc.updateGeneral(req.body);
       const actor = getActorInfo(req);
       const companyIds = await svc.listCompanyIds();
-      await Promise.all(
-        companyIds.map((companyId) =>
-          logActivity(db, {
-            companyId,
-            actorType: actor.actorType,
-            actorId: actor.actorId,
-            agentId: actor.agentId,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            action: "instance.settings.general_updated",
-            entityType: "instance_settings",
-            entityId: updated.id,
-            details: {
-              general: updated.general,
-              changedKeys: Object.keys(req.body).sort(),
-            },
-          }),
-        ),
-      );
+      const publications: ActivityPublication[] = [];
+      const action = "instance.settings.general_updated";
+      const updated = await db.transaction(async (tx) => {
+        const transaction = tx as unknown as Db;
+        const settings = await instanceSettingsService(transaction, { registration }).updateGeneral(req.body);
+        if (companyIds.length === 0 && req.body.registrationMode !== undefined) {
+          await tx.insert(instanceSettings).values({
+            singletonKey: `registration-audit:${crypto.randomUUID()}`,
+            general: { actorId: actor.actorId, action, registrationMode: req.body.registrationMode },
+          });
+        }
+        await Promise.all(
+          companyIds.map((companyId) =>
+            logActivity(transaction, {
+              companyId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+              action,
+              entityType: "instance_settings",
+              entityId: settings.id,
+              details: {
+                general: settings.general,
+                changedKeys: Object.keys(req.body).sort(),
+              },
+            }, publications),
+          ),
+        );
+        return settings;
+      });
+      publishActivitiesBestEffort(publications, action);
       res.json(updated.general);
     },
   );

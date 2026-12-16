@@ -53,6 +53,27 @@ Users authenticate via Better Auth sessions (cookie-based) or bearer `board_api_
 - **CLI auth approval (`POST /api/cli-auth/challenges/{id}/approve`)**: Requires an interactive sign-in (`session`, `cloud_tenant`, or `local_implicit`). Any `board_api_key` (`board_key`) receives `canApprove: false` from `GET /api/cli-auth/challenges/{id}` and `403 Forbidden` (`code: "forbidden"`) on `POST .../approve`.
 - **Current caller summary (`GET /api/cli-auth/me`)**: Returns the signed-in user, `companyIds`, active `memberships` (each including `permissionKeys`, the effective company-wide permission keys for that membership), and `isInstanceAdmin`. Instance administrators receive all company permission keys on their active memberships (matching `cloud_tenant` effective owner-admin status when `source` is `"cloud_tenant"`). Restricted `board_key` callers receive `isInstanceAdmin: false` with `companyIds` and `memberships` filtered to the key's bound company, and each membership's `permissionKeys` reduced to `[]` when `scopes.channels` is set or intersected with `scopes.actions` when action scopes are set.
 
+### Invitation-only registration
+
+Check `authSignUpMode` in `GET /api/health`. In `open` mode, no invitation is required. In `disabled` mode, even a valid invitation cannot create an account. Existing users can sign in and accept invitations without registering again.
+
+In `invite` mode:
+
+1. Send `POST /api/auth/sign-up/email` with the usual JSON fields (`name`, `email`, `password`) and the header `x-paperclip-invite-token: <token>`. Use the token from the invitation link, not the full URL. Treat it as a bearer secret. Do not log the header or link. The token is not bound to an email address.
+2. Keep the session cookie. Registration claims the invitation for one account but does not grant company access. A failed credential transaction rolls back the claim.
+3. With that session, send `POST /api/invites/{token}/accept` with `{"requestType":"human"}`. A successful company invitation returns `202` and grants the configured membership. Only the account that claimed the link can finish acceptance.
+
+A missing, invalid, expired, revoked, used, already claimed or agent-only token fails the registration check with `403 SIGN_UP_REQUIRES_INVITE`. Acceptance returns `404` for an unavailable link or a different account trying to use a claimed link. If registration succeeded but the response or session was lost, sign in with the new credentials and reopen the same link. Retry acceptance, not registration. Request a fresh invitation if the link has expired or was revoked.
+
+### Registration settings
+
+On authenticated self-hosted instances, `GET /api/instance/settings/general` can include
+`registration: { mode, locked }`. Instance administrators can send `registrationMode`
+(`open`, `invite`, or `disabled`) to `PATCH /api/instance/settings/general`. Operator
+policy takes precedence. Hidden or locked registration settings cannot be changed here.
+Changes are recorded in company activity or, before the first company exists, in a
+separate `registration-audit:` entry in `instance_settings` in the same transaction.
+
 ## Company Scoping
 
 All entities belong to a company. The API enforces company boundaries:

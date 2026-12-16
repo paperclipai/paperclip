@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
+import type { BackupRetentionPolicy } from "@paperclipai/shared";
 import {
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
@@ -8,6 +8,7 @@ import {
   DEFAULT_BACKUP_RETENTION,
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
+import { accessApi } from "@/api/access";
 import { describeError } from "@/api/errors";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -21,6 +22,11 @@ import { cn } from "../lib/utils";
 import { useSignOut } from "@/hooks/useSignOut";
 
 const FEEDBACK_TERMS_URL = import.meta.env.VITE_FEEDBACK_TERMS_URL?.trim() || "https://paperclip.ing/tos";
+const registrationModes = [
+  { value: "open", label: "Open" },
+  { value: "invite", label: "Invite only" },
+  { value: "disabled", label: "Disabled" },
+] as const;
 
 export function InstanceGeneralSettings({ embedded = false }: { embedded?: boolean }) {
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -46,6 +52,14 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryKey: queryKeys.health,
     queryFn: () => healthApi.get(),
   });
+  const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
+  const registration = hiddenSettings.has("instance.general.registration") ? undefined : generalQuery.data?.registration;
+  const accessQuery = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(registration),
+  });
+  const accessView = useQueryView(accessQuery);
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,
@@ -53,10 +67,13 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       setActionError(null);
       signOutMutation.reset();
     },
-    onSuccess: async () => {
+    onSuccess: async (_, patch) => {
       setActionError(null);
       signOutMutation.reset();
-      await queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings }),
+        patch.registrationMode && queryClient.invalidateQueries({ queryKey: queryKeys.health }),
+      ]);
     },
     onError: (error) => {
       setActionError(describeError(error).body);
@@ -82,13 +99,16 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const censorUsernameInLogs = generalQuery.data?.censorUsernameInLogs === true;
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
-  const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
+  const showRegistration = registration &&
+    (accessView.kind === "ready" || accessView.kind === "stale") &&
+    accessView.data?.isInstanceAdmin === true;
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
+    ...(showRegistration ? ["account registration"] : []),
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
@@ -116,7 +136,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       ) : null}
 
       {visibleActionError && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
           {visibleActionError}
         </div>
       )}
@@ -154,6 +174,50 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
           </div>
         </div>
       </section>
+      )}
+
+      {registration && accessView.kind === "error" && (
+        <QueryErrorState
+          error={accessView.error}
+          action="check instance admin access"
+          onRetry={accessView.retry}
+          retrying={accessView.isFetching}
+        />
+      )}
+
+      {showRegistration && (
+        <section className="space-y-3" aria-labelledby="account-registration">
+          <div className="space-y-1.5">
+            <h2 id="account-registration" className="text-sm font-semibold">Account registration</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Choose who can create an account on this instance. Existing users can still sign in.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {registrationModes.map(({ value, label }) => (
+              <Button
+                key={value}
+                type="button"
+                size="sm"
+                variant={registration.mode === value ? "default" : "outline"}
+                aria-pressed={registration.mode === value}
+                disabled={accessView.kind !== "ready" || registration.locked || updateGeneralMutation.isPending || signOutMutation.isPending}
+                onClick={() => {
+                  if (registration.mode === value) return;
+                  if (value === "open" && !window.confirm(
+                    "Open registration? Anyone who can reach this instance will be able to create an account without an invitation.",
+                  )) return;
+                  updateGeneralMutation.mutate({ registrationMode: value });
+                }}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          {registration.locked && (
+            <p className="text-sm text-muted-foreground">Managed by server configuration.</p>
+          )}
+        </section>
       )}
 
       {showCensorUsernameInLogs && (

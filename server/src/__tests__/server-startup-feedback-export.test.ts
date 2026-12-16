@@ -348,7 +348,8 @@ function buildTestConfig(overrides: Record<string, unknown> = {}) {
     allowedHostnames: [],
     authBaseUrlMode: "auto",
     authPublicBaseUrl: undefined,
-    authDisableSignUp: false,
+    authSignUpMode: "open",
+    authSignUpManaged: false,
     databaseMode: "postgres",
     databaseUrl: "postgres://paperclip:paperclip@127.0.0.1:5432/paperclip",
     embeddedPostgresDataDir: "/tmp/paperclip-test-db",
@@ -796,7 +797,7 @@ describe("startServer feedback export wiring", () => {
     let release: (() => void) | undefined;
     cloudRuntimeStartupMocks.initialize.mockImplementationOnce(() => new Promise<null>(resolve => {
       release = () => {
-        loadConfigMock.mockReturnValue(buildTestConfig({ telemetryEnabled: false, authDisableSignUp: true, port: 4321, host: "0.0.0.0", bind: "all" }));
+        loadConfigMock.mockReturnValue(buildTestConfig({ telemetryEnabled: false, authSignUpMode: "disabled", port: 4321, host: "0.0.0.0", bind: "all" }));
         resolve(null);
       };
     }));
@@ -813,7 +814,7 @@ describe("startServer feedback export wiring", () => {
       const started = await starting;
       await settleStartupHousekeeping();
       expect(cloudRuntimeStartupMocks.telemetry).toHaveBeenCalledExactlyOnceWith({ enabled: false });
-      expect(createBetterAuthInstanceMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ authDisableSignUp: true, port: 4321 }), expect.anything());
+      expect(createBetterAuthInstanceMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ authSignUpMode: "disabled", port: 4321 }), expect.anything());
       expect(started.listenPort).toBe(4321);
       expect(cloudMigrationMocks.qualify.mock.invocationCallOrder[0]).toBeLessThan(createAppMock.mock.invocationCallOrder[0]!);
     } finally {

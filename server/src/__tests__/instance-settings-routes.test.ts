@@ -58,7 +58,7 @@ function registerModuleMocks() {
 
 // Identity object the mocked db.transaction hands to writers; tests assert
 // both the marker clear and the settings update receive THIS same tx.
-const TX_SENTINEL = { __tx: true };
+const TX_SENTINEL = { __tx: true, insert: vi.fn() };
 // Runs the callback with a sentinel tx and propagates throws, so a failing
 // write inside rejects the whole request exactly like a real transaction
 // rollback. This is the default mockDb.transaction implementation; a test
@@ -100,7 +100,15 @@ describe("instance settings routes", () => {
     return { errorHandler, instanceSettingsRoutes, cloudControlMiddleware, controlIdentity };
   });
 
-  function createApp(actor: any, pluginWorkers?: PluginWorkerManager, prepareBackup?: () => Promise<boolean>, verifyControl = false) {
+  function createApp(
+    actor: any,
+    pluginWorkers?: PluginWorkerManager,
+    prepareBackup?: () => Promise<boolean>,
+    verifyControl = false,
+    config: Parameters<typeof routeModules.value.instanceSettingsRoutes>[5] = {
+      deploymentMode: "local_trusted", authSignUpManaged: false, authSignUpMode: "open",
+    },
+  ) {
     const { errorHandler, instanceSettingsRoutes, cloudControlMiddleware } = routeModules.value;
     const app = express();
     app.use(express.json({ limit: DEFAULT_JSON_BODY_LIMIT, verify: (req, _res, raw) => { Reflect.set(req, "rawBody", raw); } }));
@@ -109,7 +117,7 @@ describe("instance settings routes", () => {
       next();
     });
     if (verifyControl) app.use(cloudControlMiddleware());
-    app.use("/api", instanceSettingsRoutes(mockDb as any, pluginWorkers, prepareBackup));
+    app.use("/api", instanceSettingsRoutes(mockDb as any, pluginWorkers, prepareBackup, undefined, undefined, config));
     app.use(errorHandler);
     return app;
   }
@@ -651,6 +659,93 @@ describe("instance settings routes", () => {
 
     expect(res.status).toBe(403);
     expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+  });
+
+  describe("registration policy", () => {
+    const path = "/api/instance/settings/general";
+    const admin = { type: "board", userId: "user-1", source: "session", isInstanceAdmin: true };
+    const config = { deploymentMode: "authenticated", authSignUpMode: "open", authSignUpManaged: false } as const;
+
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it("blocks mixed admin writes when the operator hides registration", async () => {
+      vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.general.registration");
+      const app = createApp(admin, undefined, undefined, false, config);
+      mockInstanceSettingsService.getGeneral.mockResolvedValue({ registration: { mode: "invite", locked: false } });
+      await request(app).patch(path).send({ registrationMode: "open", censorUsernameInLogs: true }).expect(403);
+      expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+    });
+
+    it("records registration changes before the first company exists", async () => {
+      const app = createApp(admin, undefined, undefined, false, config);
+      mockInstanceSettingsService.listCompanyIds.mockResolvedValue([]);
+      mockInstanceSettingsService.updateGeneral.mockResolvedValue({ id: "instance-settings-1", general: {} });
+      const values = vi.fn().mockResolvedValue(undefined);
+      TX_SENTINEL.insert.mockReturnValueOnce({ values });
+      await request(app).patch(path).send({ registrationMode: "invite" }).expect(200);
+      expect(values).toHaveBeenCalledWith(expect.objectContaining({
+        singletonKey: expect.stringMatching(/^registration-audit:/),
+        general: { actorId: "user-1", action: "instance.settings.general_updated", registrationMode: "invite" },
+      }));
+      expect(mockLogActivity).not.toHaveBeenCalled();
+      values.mockRejectedValueOnce(new Error("audit unavailable"));
+      TX_SENTINEL.insert.mockReturnValueOnce({ values });
+      await request(app).patch(path).send({ registrationMode: "open" }).expect(500);
+    });
+
+    it("audits an instance admin change in the transaction and returns the effective mode", async () => {
+      const app = createApp(admin, undefined, undefined, false, config);
+      const general = { registration: { mode: "invite", locked: false } };
+      mockInstanceSettingsService.updateGeneral.mockResolvedValue({ id: "instance-settings-1", general });
+      const response = await request(app).patch(path).send({ registrationMode: "invite" }).expect(200);
+      expect(response.body).toEqual(general);
+      expect(mockInstanceSettingsService.updateGeneral).toHaveBeenCalledWith({ registrationMode: "invite" });
+      expect(mockLogActivity).toHaveBeenCalledTimes(2);
+      expect(mockLogActivity).toHaveBeenCalledWith(TX_SENTINEL, expect.objectContaining({
+        actorId: "user-1", action: "instance.settings.general_updated",
+        details: { general, changedKeys: ["registrationMode"] },
+      }), expect.any(Array));
+      expect(mockPublishActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["local", { deploymentMode: "local_trusted" }],
+      ["explicit open", { authSignUpManaged: true }],
+      ["explicit invite", { authSignUpManaged: true, authSignUpMode: "invite" }],
+      ["password disabled", { passwordAuthDisabled: true }],
+      ["cloud", {}],
+    ] as const)("rejects %s registration changes before applying any field", async (kind, overrides) => {
+      if (kind === "cloud") vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-token");
+      const app = createApp(admin, undefined, undefined, false, { ...config, ...overrides });
+      await request(app).patch(path).send({ registrationMode: "open", censorUsernameInLogs: true }).expect(403);
+      expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
+    it("honors the password environment lock even if a caller passes false", async () => {
+      vi.stubEnv("PAPERCLIP_AUTH_DISABLE_PASSWORD", "true");
+      const app = createApp(admin, undefined, undefined, false, { ...config, passwordAuthDisabled: false });
+      await request(app).patch(path).send({ registrationMode: "open" }).expect(403);
+      expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+    });
+
+    it("does not publish an uncommitted policy when a company audit fails", async () => {
+      mockLogActivity.mockRejectedValueOnce(new Error("audit failed"));
+      const app = createApp(admin, undefined, undefined, false, config);
+      await request(app).patch(path).send({ registrationMode: "invite" }).expect(500);
+      expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+      expect(mockPublishActivity).not.toHaveBeenCalled();
+    });
+
+    it("rejects company members, invalid modes and supplied read-only metadata", async () => {
+      const member = { ...admin, isInstanceAdmin: false, companyIds: ["company-1"] };
+      const app = createApp(member, undefined, undefined, false, config);
+      await request(app).patch(path).send({ registrationMode: "disabled" }).expect(403);
+      const owner = createApp(admin, undefined, undefined, false, config);
+      await request(owner).patch(path).send({ registrationMode: "public" }).expect(400);
+      await request(owner).patch(path).send({ registration: { mode: "open", locked: false } }).expect(400);
+      expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+    });
   });
 
   describe("executionMode floor on cloud-managed instances", () => {

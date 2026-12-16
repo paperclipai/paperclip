@@ -39,6 +39,7 @@ function createQuery(rows: unknown[], hooks: QueryHooks = {}) {
     from: vi.fn(() => query),
     where: vi.fn(() => query),
     orderBy: vi.fn(() => query),
+    for: vi.fn(() => query),
     set: vi.fn((value: unknown) => {
       hooks.onSet?.(value);
       return query;
@@ -220,8 +221,9 @@ function createDirectHumanInviteDbStub(defaultsPayload: Record<string, unknown> 
     [invite],
     [{ email: "invitee@example.com" }],
     [],
+    [invite], // locked invitation, before conditional UPDATE ... RETURNING
   ];
-  const updateResponses = [[], [approvedJoinRequest]];
+  const updateResponses = [[invite], [approvedJoinRequest]];
   const insertResponses = [[createdJoinRequest]];
 
   const db = {
@@ -391,7 +393,7 @@ describe("POST /invites/:token/accept", () => {
     expect(updateValues).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          acceptedAt: expect.any(Date),
+          acceptedAt: expect.anything(),
         }),
         expect.objectContaining({
           status: "approved",

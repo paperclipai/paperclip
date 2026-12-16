@@ -1,3 +1,4 @@
+import type { AuthSignUpMode } from "../constants.js";
 import type { FeedbackDataSharingPreference } from "./feedback.js";
 
 export const DAILY_RETENTION_PRESETS = [3, 7, 14] as const;
@@ -37,6 +38,7 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  registration?: { mode: AuthSignUpMode; locked: boolean };
 }
 
 export interface InstanceExperimentalSettings {

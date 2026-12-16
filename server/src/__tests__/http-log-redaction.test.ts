@@ -32,6 +32,16 @@ it("redacts the local board page's operator token", async () => {
 });
 
 describe("HTTP logger redaction", () => {
+  it.each([200, 400, 500])("redacts the invitation bearer header from %i signup logs", async status => {
+    const chunks: string[] = [];
+    const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+    const app = express();
+    app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+    app.post("/api/auth/sign-up/email", (_req, res) => res.status(status).json({ ok: status === 200 }));
+    await request(app).post("/api/auth/sign-up/email").set("x-paperclip-invite-token", "synthetic-invite-secret");
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(chunks.join("")).not.toContain("synthetic-invite-secret");
+  });
   it.each([200, 400, 500])("keeps connector and observability credentials out of %i logs", async status => {
     const canaries = ["configuration-canary", "signing-canary", "client-canary", "bot-canary", "oauth-code-canary", "provider-echo-canary"];
     const chunks: string[] = [];
