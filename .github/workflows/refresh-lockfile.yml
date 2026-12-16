@@ -129,8 +129,8 @@ jobs:
             exit 1
           fi
 
-      - name: Create or update pull request
-        id: upsert-pr
+      - name: Prepare lockfile commit
+        id: prepare-lockfile-commit
         # Only the upstream repository has the lockfile bot that can merge this PR.
         # In a fork this job only checks that the lockfiles resolve.
         if: github.repository == 'paperclipai/paperclip'
@@ -161,7 +161,29 @@ jobs:
           git add tests/runner-e2e/source-sdk-public-inputs.json
           git commit --amend --no-edit
           node tests/runner-e2e/source-sdk-public-inputs.mjs "$(git rev-parse HEAD)" --check
-          git push --force origin "$BRANCH"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Mint the bypass token after the commit is prepared, so the token is
+      # available when the release-age gate decides to merge. The lockfile bot
+      # is a master ruleset bypass actor in pull_request mode: it can merge PRs
+      # past checks and review, but cannot push to master directly.
+      - name: Create lockfile bot token
+        id: bot-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.LOCKFILE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.LOCKFILE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create or update pull request
+        id: upsert-pr
+        if: github.repository == 'paperclipai/paperclip' && steps.prepare-lockfile-commit.outputs.head_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          BRANCH="chore/refresh-lockfile"
 
           # Only reuse an open PR from this repository owner, not a fork with the same branch name.
           pr_url="$(
@@ -229,8 +251,9 @@ jobs:
           else
             echo "PR already exists: $pr_url"
           fi
+          git push --force origin "$BRANCH"
           echo "pr_url=$pr_url" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${{ steps.prepare-lockfile-commit.outputs.head_sha }}" >> "$GITHUB_OUTPUT"
 
       # Resolution picks the newest matching version for any added or widened
       # dependency. The gate verifies every added version on npm and enforces
@@ -296,20 +319,6 @@ jobs:
           path: ${{ runner.temp }}/held-upload/
           if-no-files-found: error
           retention-days: 7
-
-      # Mint the bypass token only after resolution has finished, so no earlier
-      # step can read it. The lockfile bot is a master ruleset bypass actor in
-      # pull_request mode: it can merge PRs past checks and review, but cannot
-      # push to master directly. See doc/RELEASE-AUTOMATION-SETUP.md.
-      - name: Create lockfile bot token
-        id: bot-token
-        if: steps.release-age.outputs.eligible == 'true'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.LOCKFILE_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.LOCKFILE_BOT_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
 
       - name: Merge lockfile PR
         if: steps.release-age.outputs.eligible == 'true'

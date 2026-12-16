@@ -1,5 +1,6 @@
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import type { SupportSessionActor } from "./cloud-support-session.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
@@ -297,7 +298,7 @@ async function createPortableRoutineTrigger(
   routines: ReturnType<typeof routineService>,
   routineId: string,
   trigger: CompanyPortabilityIssueRoutineTriggerManifestEntry,
-  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null; requester: import("./routines.js").SupportSessionActor | null },
+  actor: { agentId: string | null; agentCompanyId?: string; userId: string | null; requester: SupportSessionActor | null },
 ) {
   if (trigger.kind === "schedule") {
     await routines.createTrigger(routineId, {
