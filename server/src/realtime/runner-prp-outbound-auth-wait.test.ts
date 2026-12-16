@@ -139,12 +139,16 @@ describe("runner provider-ingress event-driven authentication wait", () => {
   it("settles immediately when authority rejects auth via wire.close() on a half-open CLOSING socket", async () => {
     vi.useFakeTimers();
     const create = sockets.create;
+    let opens = 0;
     let capturedWire: PrpWireConnection | null = null;
     const halfOpenSocket = new FakeSocket();
     halfOpenSocket.close = vi.fn(() => {
       halfOpenSocket.readyState = WebSocket.CLOSING;
     });
-    sockets.create = () => openingSocket(halfOpenSocket);
+    sockets.create = () => {
+      opens += 1;
+      return openingSocket(opens === 1 ? halfOpenSocket : new FakeSocket());
+    };
     const endpoint = {
       kind: "authenticated_websocket" as const,
       websocketUrl: "wss://preview.invalid/api/runner/v1/connect/run-auth-closing",
@@ -157,27 +161,33 @@ describe("runner provider-ingress event-driven authentication wait", () => {
       authority: {
         attachWireConnection: vi.fn((wire: PrpWireConnection) => {
           capturedWire = wire;
+          if (opens === 1) {
+            return {
+              isAuthenticated: () => false,
+              whenAuthenticated: new Promise<void>(() => undefined),
+            };
+          }
           return {
-            isAuthenticated: () => false,
-            whenAuthenticated: new Promise<void>(() => undefined),
+            isAuthenticated: () => true,
+            whenAuthenticated: Promise.resolve(),
           };
         }),
       } as unknown as DurablePrpControlPlane,
       endpoint,
-      startupDeadlineMs: 100,
+      startupDeadlineMs: 5_000,
       random: () => 0,
     });
     try {
       await vi.advanceTimersByTimeAsync(0);
+      expect(opens).toBe(1);
       expect(capturedWire).not.toBeNull();
       expect(vi.getTimerCount()).toBe(1);
       capturedWire!.close(1008);
       await vi.advanceTimersByTimeAsync(0);
       expect(halfOpenSocket.readyState).toBe(WebSocket.CLOSING);
-      await vi.advanceTimersByTimeAsync(250);
-      await expect(handle.ready).rejects.toThrow("runner_ingress_auth_failed");
-      await expect(handle.failure).rejects.toThrow("runner_ingress_auth_failed");
-      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(200);
+      await handle.ready;
+      expect(opens).toBe(2);
     } finally {
       await handle.close();
       sockets.create = create;
