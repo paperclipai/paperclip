@@ -24,6 +24,8 @@ import { loadStandingCheckGuidance } from "../routine-standing-checks.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
+import { loadLoopGuardNotice } from "./loop-guard.js";
+import { logger } from "../../middleware/logger.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
@@ -182,6 +184,23 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             exposeLowTrustRaw,
           })
         : Promise.resolve(null);
+    let loopGuardNotice: string | null = null;
+    if (issueRef) {
+      try {
+        loopGuardNotice = await loadLoopGuardNotice({
+          db,
+          companyId: agent.companyId,
+          issueId: issueRef.id,
+          agentId: agent.id,
+          excludeRunId: run.id,
+        });
+      } catch (error) {
+        logger.warn(
+          { err: error, runId: run.id, issueId: issueRef.id, agentId: agent.id },
+          "loop guard lookup failed; continuing dispatch without a notice",
+        );
+      }
+    }
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,
       buildPaperclipWakePayload({
@@ -208,6 +227,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             }
           : null,
         exposeLowTrustRaw,
+        loopGuardNotice,
         simplifiedEnglishInteractions:
           experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
           true,
