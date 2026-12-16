@@ -7,9 +7,9 @@ export const DEFAULT_ASSET_CACHE_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_ASSET_CACHE_LOAD_TIMEOUT_MS = 30_000;
 export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_LOADS = 16;
 export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
-export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES = 4;
+export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_COMPUTES = 2;
 export const DEFAULT_ASSET_CACHE_MAX_COMPUTE_SOURCE_BYTES = 16 * 1024 * 1024;
-const MAX_UNCACHEABLE_COMPUTE_KEYS = 256;
+const MAX_UNCACHEABLE_COMPUTE_KEYS = 4096;
 
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
 const ASSET_ETAG_TOKEN_PATTERN = /^[a-f0-9]{64}(?:-s\d+)?$/;
@@ -19,7 +19,9 @@ const RESIZABLE_RASTER_CONTENT_TYPES = new Set([
   "image/jpg",
   "image/webp",
 ]);
-const MAX_RESIZABLE_INPUT_PIXELS = 16_777_216;
+// Cap decoded raster inputs at 4 MP (2048x2048, <=16 MiB RGBA per flight) so
+// maxInFlightComputes (2) bounds worst-case native sharp decode memory to <=32 MiB.
+export const MAX_RESIZABLE_INPUT_PIXELS = 4_194_304;
 
 /**
  * Only server-owned company logo (`<companyId>/assets/companies/...`), agent
@@ -67,6 +69,13 @@ export async function tryResizeRasterAssetImage(
     }
     if (!["png", "jpeg", "webp"].includes(metadata.format ?? "")) return null;
     if ((metadata.pages ?? 1) > 1) return null;
+    if (
+      metadata.width
+      && metadata.height
+      && metadata.width * metadata.height > MAX_RESIZABLE_INPUT_PIXELS
+    ) {
+      return null;
+    }
     if (
       metadata.width
       && metadata.height
