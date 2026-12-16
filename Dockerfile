@@ -30,6 +30,23 @@ RUN set -eu; \
     gosu node /out/tailscaled --version
 COPY docker/tailscale.LICENSE /out/LICENSE
 
+FROM base AS gh-client
+ARG TARGETARCH
+WORKDIR /out
+RUN set -eu; \
+    version=2.107.0; \
+    case "$TARGETARCH" in \
+      amd64) digest=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270 ;; \
+      arm64) digest=2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f ;; \
+      *) echo "Unsupported GitHub CLI architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
+      "https://github.com/cli/cli/releases/download/v${version}/gh_${version}_linux_${TARGETARCH}.tar.gz" -o gh.tgz; \
+    printf '%s  gh.tgz\n' "$digest" > gh.sha256; \
+    sha256sum -c gh.sha256; \
+    tar -xzf gh.tgz --strip-components=1; \
+    gosu node /out/bin/gh --version
+
 FROM base AS runner-lockfile
 WORKDIR /runner-lockfile
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
@@ -89,6 +106,16 @@ COPY server/src/services/copilot-connection-probe.ts server/src/services/
 # CI owns repository lock updates. Resolve manifest changes in the image's
 # private build tree, then install from that exact generated lock.
 RUN pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile && pnpm install --frozen-lockfile
+
+FROM deps AS prod-deps
+RUN find . -name node_modules -type d -prune -exec rm -rf {} + \
+  && pnpm install --frozen-lockfile --prod --offline --filter '!@paperclipai/ui'
+# Each workspace package's own node_modules (its links into the root store and
+# its .bin shims) comes from this install too, so no link in the production
+# image points at a dev-only package that is not there.
+RUN mkdir /package-modules \
+  && find . -path ./node_modules -prune -o -name node_modules -type d -prune -print \
+    | while read -r dir; do mkdir -p "/package-modules/${dir%/node_modules}" && cp -a "$dir" "/package-modules/$dir"; done
 
 # Runner image (`--target runner-artifacts`).
 #
@@ -400,6 +427,32 @@ RUN set -eu; \
 # Codex, Grok) only from server/node_modules and refuses every session.open,
 # because those packages live in the workspace store at /app/node_modules.
 
+FROM base AS production-app-verify
+ARG USER_UID=1000
+ARG USER_GID=1000
+WORKDIR /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /app/node_modules /app/node_modules
+COPY --link --chown=${USER_UID}:${USER_GID} --exclude=node_modules --exclude=**/node_modules --from=build /app /app
+COPY --link --chown=${USER_UID}:${USER_GID} --from=prod-deps /package-modules/ /app/
+COPY --link --chown=${USER_UID}:${USER_GID} --from=build /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json
+RUN node --input-type=module -e 'const { resolveBundledPluginRuntimeLoader } = await import("/app/server/dist/services/bundled-plugin-runtime.js"); resolveBundledPluginRuntimeLoader();'
+RUN cd /app && sh -c "$(node -p 'require("/app/package.json").scripts.paperclipai') --version"
+RUN dangling="$(find /app -xtype l -print | head -n 20)"; \
+  if [ -n "$dangling" ]; then echo "ERROR: dangling links in /app:" >&2; echo "$dangling" >&2; exit 1; fi
+
+FROM base AS macos-runner-runtime-install
+WORKDIR /app
+ARG PAPERCLIP_BUILD_COMMIT=""
+ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""
+RUN --mount=type=bind,source=docker/remote-runtimes,target=/tmp/paperclip-remote-runtimes \
+  --mount=type=bind,source=scripts/macos-runner-runtime.mjs,target=/app/scripts/macos-runner-runtime.mjs \
+  --mount=type=bind,source=packages/paperclip-runner/package.json,target=/app/packages/paperclip-runner/package.json \
+  --mount=type=bind,source=packages/paperclip-runner/src/live/runner-binary.ts,target=/app/packages/paperclip-runner/src/live/runner-binary.ts \
+  mkdir -p /opt/paperclip-runner/remote-runtimes \
+  && node /app/scripts/macos-runner-runtime.mjs install /tmp/paperclip-remote-runtimes /opt/paperclip-runner/remote-runtimes "${PAPERCLIP_BUILD_COMMIT}" "${PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST}" \
+  && chmod -R a+rX /opt/paperclip-runner/remote-runtimes \
+  && find /opt/paperclip-runner/remote-runtimes -exec touch -h -d @0 {} +
+
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
@@ -416,6 +469,7 @@ WORKDIR /app
 # the server process. pg_dump refuses a database newer than itself, and Debian
 # ships an older release, so the client comes from the PostgreSQL repository.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
+  && apt-get upgrade -y \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq postgresql-common \
@@ -430,6 +484,7 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
 
 COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
+COPY --from=gh-client /out/bin/gh /usr/local/bin/gh
 RUN gosu node tailscale version && gosu node tailscaled --version
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
