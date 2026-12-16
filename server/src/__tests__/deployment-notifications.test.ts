@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { createDb } from "@paperclipai/db";
+import type { LiveEventType } from "@paperclipai/shared";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, publishDatabaseWorkHint, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
@@ -146,7 +147,37 @@ it("suppresses company resync on LISTEN open and reconnect outside handover, whi
     await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
       and application_name = 'paperclip-deployment-notifications'`);
     await eventually(async () => queueReconstructed > beforeHandoverReconnect);
-    expect(resyncs).toBeGreaterThan(1);
+    expect(resyncs).toBe(2);
+
+    // If handover ends before LISTEN reconnects, the reconnect still resyncs once
+    // to recover any peer updates missed during the overlap, then suppresses again.
+    handoverActive = false;
+    for (const listener of handoverListeners) listener();
+    const beforePostHandoverReconnect = queueReconstructed;
+    await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
+      and application_name = 'paperclip-deployment-notifications'`);
+    await eventually(async () => queueReconstructed > beforePostHandoverReconnect);
+    expect(resyncs).toBe(3);
+
+    const beforeQuietReconnect = queueReconstructed;
+    await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
+      and application_name = 'paperclip-deployment-notifications'`);
+    await eventually(async () => queueReconstructed > beforeQuietReconnect);
+    expect(resyncs).toBe(3);
+
+    // In multi-worker cohort mode, sibling controllers can publish at any time so reconnects resync.
+    const previousSameHost = process.env.PAPERCLIP_MULTI_WORKER_SAME_HOST;
+    process.env.PAPERCLIP_MULTI_WORKER_SAME_HOST = "1";
+    try {
+      const beforeCohortReconnect = queueReconstructed;
+      await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
+        and application_name = 'paperclip-deployment-notifications'`);
+      await eventually(async () => queueReconstructed > beforeCohortReconnect);
+      expect(resyncs).toBe(4);
+    } finally {
+      if (previousSameHost === undefined) delete process.env.PAPERCLIP_MULTI_WORKER_SAME_HOST;
+      else process.env.PAPERCLIP_MULTI_WORKER_SAME_HOST = previousSameHost;
+    }
     expect(fixture.errors).toEqual([]);
   } finally {
     setNativeExecutionActive(runId, false);
@@ -157,11 +188,32 @@ it("suppresses company resync on LISTEN open and reconnect outside handover, whi
   }
 });
 
-it("skips live invalidation NOTIFY for per-run streaming events while preserving state-changing events", async () => {
+it("resyncs on listener reconnect while the post-ready startup handoff window is still open", async () => {
+  const fixture = await open(60_000), companyId = randomUUID();
+  let resyncs = 0, queueReconstructed = 0;
+  const stopCompany = fixture.bridge.subscribeCompany(companyId, () => { resyncs++; });
+  const stopQueue = subscribeDatabaseWork(a, "test-active-handoff-reconstruction", () => { queueReconstructed++; });
+  try {
+    fixture.bridge.markReady();
+    await b.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()
+      and application_name = 'paperclip-deployment-notifications'`);
+    await eventually(async () => queueReconstructed > 0);
+    expect(resyncs).toBeGreaterThan(0);
+    expect(fixture.errors).toEqual([]);
+  } finally {
+    stopCompany();
+    stopQueue();
+    await fixture.stop();
+  }
+});
+
+it("skips live invalidation NOTIFY for per-run streaming events while preserving state-changing and unknown events", async () => {
   const fixture = await open();
   const streamingCompanyId = randomUUID();
   const statusCompanyId = randomUUID();
+  const progressCompanyId = randomUUID();
   const activityCompanyId = randomUUID();
+  const unknownCompanyId = randomUUID();
   const receivedTopics: string[] = [];
   const listenMeta = await b.$client.listen(DATABASE_WORK_CHANNEL, payload => {
     try {
@@ -175,10 +227,15 @@ it("skips live invalidation NOTIFY for per-run streaming events while preserving
     publishLiveEvent({ companyId: streamingCompanyId, type: "heartbeat.run.tool_progress", payload: { runId: "run-1", tool: "shell" } });
     publishLiveEvent({ companyId: streamingCompanyId, type: "heartbeat.run.activity", payload: { runId: "run-1" } });
     publishLiveEvent({ companyId: statusCompanyId, type: "heartbeat.run.status", payload: { runId: "run-1", status: "running" } });
+    publishLiveEvent({ companyId: progressCompanyId, type: "heartbeat.run.progress", payload: { runId: "run-1", message: "working" } });
     publishLiveEvent({ companyId: activityCompanyId, type: "activity.logged", payload: { action: "issue.updated" } });
+    publishLiveEvent({ companyId: unknownCompanyId, type: "future.custom.event" as LiveEventType, payload: {} });
 
     await eventually(async () =>
-      receivedTopics.includes(`live:${statusCompanyId}`) && receivedTopics.includes(`live:${activityCompanyId}`));
+      receivedTopics.includes(`live:${statusCompanyId}`)
+      && receivedTopics.includes(`live:${progressCompanyId}`)
+      && receivedTopics.includes(`live:${activityCompanyId}`)
+      && receivedTopics.includes(`live:${unknownCompanyId}`));
     expect(receivedTopics).not.toContain(`live:${streamingCompanyId}`);
     expect(fixture.errors).toEqual([]);
   } finally {
