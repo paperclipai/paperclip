@@ -17,13 +17,13 @@ const MAX_TRACKED_PRUNE_SCOPES = 1_000;
 function readTryLockAcquired(result: unknown): boolean {
   if (Array.isArray(result)) {
     const first = result[0] as { acquired?: unknown } | undefined;
-    return first?.acquired !== false;
+    return first?.acquired === true;
   }
   if (result && typeof result === "object" && "rows" in result && Array.isArray((result as { rows: unknown }).rows)) {
     const first = (result as { rows: Array<{ acquired?: unknown }> }).rows[0];
-    return first?.acquired !== false;
+    return first?.acquired === true;
   }
-  return true;
+  return false;
 }
 
 export function createLinkPreviewStore(
@@ -33,19 +33,19 @@ export function createLinkPreviewStore(
   const pruneEveryWrites = Math.max(1, options.pruneEveryWrites ?? DEFAULT_PRUNE_EVERY_WRITES);
   const writesSincePrune = new Map<string, number>();
 
-  function shouldPruneScope(scopeKey: string): boolean {
-    const nextCount = (writesSincePrune.get(scopeKey) ?? 0) + 1;
+  function setScopeWriteCount(scopeKey: string, count: number): void {
     writesSincePrune.delete(scopeKey);
-    if (nextCount >= pruneEveryWrites) {
-      writesSincePrune.set(scopeKey, 0);
-      return true;
-    }
-    writesSincePrune.set(scopeKey, nextCount);
+    writesSincePrune.set(scopeKey, count);
     while (writesSincePrune.size > MAX_TRACKED_PRUNE_SCOPES) {
       const oldest = writesSincePrune.keys().next().value;
       if (oldest !== undefined) writesSincePrune.delete(oldest);
     }
-    return false;
+  }
+
+  function recordScopeWrite(scopeKey: string): boolean {
+    const nextCount = Math.min(pruneEveryWrites, (writesSincePrune.get(scopeKey) ?? 0) + 1);
+    setScopeWriteCount(scopeKey, nextCount);
+    return nextCount >= pruneEveryWrites;
   }
 
   return {
@@ -85,8 +85,9 @@ export function createLinkPreviewStore(
       });
 
       const lockKey = JSON.stringify(["link-previews", values.companyId, values.viewerId]);
-      if (!shouldPruneScope(lockKey)) return;
+      if (!recordScopeWrite(lockKey)) return;
 
+      let pruned = false;
       await db.transaction(async tx => {
         const lockResult = await tx.execute(
           sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) AS acquired`,
@@ -101,7 +102,11 @@ export function createLinkPreviewStore(
           inArray(linkPreviews.id, tx.select({ id: linkPreviews.id }).from(linkPreviews).where(scopeCondition)
             .orderBy(desc(linkPreviews.checkedAt), desc(linkPreviews.id)).offset(MAX_ROWS_PER_VIEWER)),
         )));
+        pruned = true;
       });
+      if (pruned) {
+        setScopeWriteCount(lockKey, 0);
+      }
     },
   };
 }

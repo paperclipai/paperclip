@@ -245,12 +245,32 @@ describe("demand-driven link preview cache", () => {
     expect(mockDb.transaction).toHaveBeenCalledTimes(1);
     expect(txDeleteCalls).toHaveLength(1);
 
-    // If another concurrent writer already holds the scope prune lock, skip waiting/deleting.
-    tryLockAcquired = false;
+    // If another concurrent writer holds the scope prune lock (or returns an unrecognized result shape),
+    // skip deleting without resetting the counter so the very next write retries pruning.
+    let lockResultShape: unknown = [{ acquired: false }];
+    mockTx.execute.mockImplementation(async (query: unknown) => {
+      txExecuteCalls.push(query);
+      return lockResultShape as Array<{ acquired: boolean }>;
+    });
     for (let i = 0; i < 50; i++) {
       await store.write(scope, target, entry, 3_000 + i);
     }
     expect(mockDb.transaction).toHaveBeenCalledTimes(2);
     expect(txDeleteCalls).toHaveLength(1);
+
+    // Unrecognized driver result shapes also fail closed without pruning or resetting the counter.
+    lockResultShape = {};
+    await store.write(scope, target, entry, 4_000);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(3);
+    expect(txDeleteCalls).toHaveLength(1);
+
+    // Once the lock becomes available, the next write completes the deferred prune and resets the 50-write counter.
+    lockResultShape = [{ acquired: true }];
+    await store.write(scope, target, entry, 4_001);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(4);
+    expect(txDeleteCalls).toHaveLength(2);
+
+    await store.write(scope, target, entry, 4_002);
+    expect(mockDb.transaction).toHaveBeenCalledTimes(4);
   });
 });

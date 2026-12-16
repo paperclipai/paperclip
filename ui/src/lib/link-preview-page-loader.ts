@@ -16,8 +16,35 @@ export type LinkPreviewRegistrationTarget = LinkPreviewTarget & {
   readonly knownState?: LinkPreviewState;
 };
 
-export function isTerminalLinkPreviewState(state: LinkPreviewState | undefined): boolean {
+export function isTerminalLinkPreviewState(state: LinkPreviewState | undefined): state is "merged" | "closed" {
   return state === "merged" || state === "closed";
+}
+
+/**
+ * Keeps an authoritative terminal `knownState` ("merged" or "closed") when a
+ * cached preview still holds an older non-terminal state (such as "open").
+ */
+export function resolveLinkPreviewDisplayState(
+  knownState: LinkPreviewState | undefined,
+  previewState: LinkPreviewState | undefined,
+): LinkPreviewState {
+  if (isTerminalLinkPreviewState(knownState) && previewState && previewState !== knownState && !isTerminalLinkPreviewState(previewState)) {
+    return knownState;
+  }
+  return previewState ?? knownState ?? "unknown";
+}
+
+function hasExpiredTerminalStateConflict(
+  terminalKnownState: LinkPreviewState | undefined,
+  saved: LinkPreviewResult | undefined,
+): boolean {
+  return Boolean(
+    isTerminalLinkPreviewState(terminalKnownState)
+      && saved
+      && saved.maxAgeMs <= 0
+      && saved.preview?.state
+      && saved.preview.state !== terminalKnownState,
+  );
 }
 
 type SharedViewportObserver = {
@@ -124,6 +151,8 @@ type RegisteredLinkEntry = {
   target: LinkPreviewTarget;
   count: number;
   eagerCount: number;
+  terminalKnownState?: LinkPreviewState;
+  staleConflict: boolean;
   hydrated: boolean;
   attempted: boolean;
 };
@@ -139,15 +168,18 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
   let active = 0;
   let cancelIdle: (() => void) | undefined;
 
+  const shouldRefreshOnIdle = (link: RegisteredLinkEntry) =>
+    link.hydrated && !link.attempted && (link.eagerCount > 0 || link.staleConflict);
+
   const busy = () => client.isFetching({ predicate: query => query.queryKey[0] !== "link-preview" }) > 0;
   function scheduleIdle() {
     if (disposed || cancelIdle || hydrating || active >= PAGE_CONCURRENCY || !environment.loaded() || busy()
-      || ![...links.values()].some(link => link.hydrated && !link.attempted && link.eagerCount > 0)) return;
+      || ![...links.values()].some(shouldRefreshOnIdle)) return;
     cancelIdle = environment.idle(() => {
       cancelIdle = undefined;
       if (disposed || !environment.loaded() || busy()) return;
       for (const link of links.values()) {
-        if (!link.hydrated || link.attempted || link.eagerCount <= 0) continue;
+        if (!shouldRefreshOnIdle(link)) continue;
         if (active >= PAGE_CONCURRENCY) break;
         link.attempted = true;
         active++;
@@ -160,7 +192,15 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
     hydrationTimer = setTimeout(() => {
       hydrationTimer = undefined;
       for (const link of links.values()) {
-        if (!link.hydrated && client.getQueryData(linkPreviewQueryOptions(context, link.target).queryKey) !== undefined) link.hydrated = true;
+        if (!link.hydrated) {
+          const existing = client.getQueryData<LinkPreviewResult>(linkPreviewQueryOptions(context, link.target).queryKey);
+          if (existing !== undefined) {
+            link.hydrated = true;
+            if (hasExpiredTerminalStateConflict(link.terminalKnownState, existing)) {
+              link.staleConflict = true;
+            }
+          }
+        }
       }
       const batch: RegisteredLinkEntry[] = [];
       let bytes = 0;
@@ -190,6 +230,9 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
           const options = linkPreviewQueryOptions(context, link.target);
           const state = client.getQueryState<LinkPreviewResult>(options.queryKey);
           const saved = results[link.target.canonicalUrl];
+          if (hasExpiredTerminalStateConflict(mounted.terminalKnownState, saved)) {
+            mounted.staleConflict = true;
+          }
           // Never replace a hover result that arrived during the database read.
           if (saved && state?.fetchStatus !== "fetching" && (!state || state.dataUpdatedAt <= startedAt)
             && (!state?.data || state.dataUpdatedAt + state.data.maxAgeMs <= Date.now() + saved.maxAgeMs)) {
@@ -213,14 +256,29 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
       const eager = !isTerminalLinkPreviewState(knownState);
       let link = links.get(cleanTarget.canonicalUrl);
       if (!link && links.size < MAX_PAGE_LINK_PREVIEWS) {
-        link = { target: cleanTarget, count: 0, eagerCount: 0, hydrated: false, attempted: false };
+        link = {
+          target: cleanTarget,
+          count: 0,
+          eagerCount: 0,
+          staleConflict: false,
+          hydrated: false,
+          attempted: false,
+        };
         links.set(cleanTarget.canonicalUrl, link);
       }
       if (!link) return () => {};
       link.count++;
-      if (eager) link.eagerCount++;
+      if (eager) {
+        link.eagerCount++;
+      } else if (isTerminalLinkPreviewState(knownState)) {
+        link.terminalKnownState = knownState;
+        const existing = client.getQueryData<LinkPreviewResult>(linkPreviewQueryOptions(context, cleanTarget).queryKey);
+        if (hasExpiredTerminalStateConflict(knownState, existing)) {
+          link.staleConflict = true;
+        }
+      }
       scheduleHydration();
-      if (eager && link.hydrated && !link.attempted) scheduleIdle();
+      if (shouldRefreshOnIdle(link)) scheduleIdle();
       return () => {
         if (eager && link.eagerCount > 0) link.eagerCount--;
         if (--link.count === 0) links.delete(cleanTarget.canonicalUrl);

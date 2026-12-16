@@ -5,6 +5,7 @@ import {
   createLinkPreviewPageLoader,
   MAX_PAGE_LINK_PREVIEWS,
   observeLinkPreviewNearViewport,
+  resolveLinkPreviewDisplayState,
   type LinkPreviewPageEnvironment,
 } from "./link-preview-page-loader";
 import { linkPreviewQueryOptions } from "./link-preview-query";
@@ -154,6 +155,36 @@ describe("page link enrichment", () => {
     expect(f.context.load).toHaveBeenCalledTimes(1);
     unregisterUnknown();
     unregisterTerminal();
+  });
+  it("preserves terminal knownState over an expired open preview and refreshes the conflicting cached entry on idle", async () => {
+    const f = fixture();
+    const expiredOpen: LinkPreviewResult = {
+      preview: { target, title: "Shipped PR", state: "open", author: "alice", updatedAt: null },
+      maxAgeMs: 0,
+    };
+    const mergedResult: LinkPreviewResult = {
+      preview: { target, title: "Shipped PR", state: "merged", author: "alice", updatedAt: null },
+      maxAgeMs: 30 * 60_000,
+    };
+    f.context.readCached.mockResolvedValue({ results: { [target.canonicalUrl]: expiredOpen } });
+    f.context.load.mockResolvedValue(mergedResult);
+
+    // Display state immediately keeps terminal "merged" instead of reverting to stale "open".
+    expect(resolveLinkPreviewDisplayState("merged", expiredOpen.preview?.state)).toBe("merged");
+    expect(resolveLinkPreviewDisplayState("closed", "open")).toBe("closed");
+    expect(resolveLinkPreviewDisplayState("open", "merged")).toBe("merged");
+
+    const unregister = f.loader.register({ ...target, knownState: "merged" });
+    await settle();
+    expect(f.context.readCached).toHaveBeenCalledExactlyOnceWith([target]);
+
+    // Because the expired cached state ("open") conflicts with knownState ("merged"), idle refresh reconciles it.
+    f.loaded();
+    f.runIdle();
+    await settle();
+    expect(f.context.load).toHaveBeenCalledExactlyOnceWith(target);
+    expect(f.client.getQueryData<LinkPreviewResult>(linkPreviewQueryOptions(f.context, target).queryKey)).toEqual(mergedResult);
+    unregister();
   });
   it("gates viewport registration behind a shared 200px IntersectionObserver and falls back immediately when unavailable", () => {
     const originalIO = globalThis.IntersectionObserver;

@@ -30,7 +30,10 @@ import {
 } from "./helpers/company-artifacts-fixtures.js";
 import { errorHandler } from "../middleware/index.js";
 import { companyRoutes } from "../routes/companies.js";
-import { companyArtifactsService } from "../services/company-artifacts.js";
+import {
+  companyArtifactsService,
+  planAdaptiveTaskFirstPageTopUp,
+} from "../services/company-artifacts.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -1197,5 +1200,61 @@ describe("company artifacts route authorization", () => {
 
     expect(res.status).toBe(403);
     expect(res.body.error).toBe("Agent key cannot access another company");
+  });
+
+  it("plans adaptive first-page task top-ups using the shared descending task group tie-break", () => {
+    const tieTime = new Date("2026-04-01T12:00:00.000Z");
+    const cutoffTime = new Date("2026-04-01T11:00:00.000Z");
+
+    expect(
+      planAdaptiveTaskFirstPageTopUp({
+        limit: 2,
+        sourceFetchLimit: 3,
+        includeDocuments: true,
+        includeNonDocuments: false,
+        documentRows: [
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-c", updatedAt: tieTime },
+        ],
+        workProductRows: [],
+        attachmentRows: [],
+      }),
+    ).toEqual({ kind: "complete" });
+
+    expect(
+      planAdaptiveTaskFirstPageTopUp({
+        limit: 2,
+        sourceFetchLimit: 4,
+        includeDocuments: true,
+        includeNonDocuments: false,
+        documentRows: [
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-b", updatedAt: tieTime },
+          { issueId: "issue-c", updatedAt: tieTime },
+          { issueId: "issue-z", updatedAt: cutoffTime },
+        ],
+        workProductRows: [],
+        attachmentRows: [],
+      }),
+    ).toEqual({
+      kind: "top_up_issues",
+      pageIssueIds: ["issue-c", "issue-b"],
+    });
+
+    expect(
+      planAdaptiveTaskFirstPageTopUp({
+        limit: 2,
+        sourceFetchLimit: 3,
+        includeDocuments: true,
+        includeNonDocuments: false,
+        documentRows: [
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-a", updatedAt: tieTime },
+          { issueId: "issue-b", updatedAt: cutoffTime },
+        ],
+        workProductRows: [],
+        attachmentRows: [],
+      }),
+    ).toEqual({ kind: "full_fallback" });
   });
 });

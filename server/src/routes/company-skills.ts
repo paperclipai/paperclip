@@ -55,7 +55,11 @@ import {
   issueService,
   logActivity,
 } from "../services/index.js";
-import { isGitRepoSkillImportSource, parseSkillImportSourceInput } from "../services/company-skills.js";
+import {
+  isGitRepoSkillImportSource,
+  measureCompanySkillListRefresh,
+  parseSkillImportSourceInput,
+} from "../services/company-skills.js";
 import {
   getCatalogSkillOrThrow,
   listCatalogSkillsOrEmpty,
@@ -373,7 +377,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       publications.forEach(publishActivity);
       return result;
     } finally {
-      svc.invalidateInventoryFreshness(companyId);
+      svc.invalidateInventoryFreshness?.(companyId);
     }
   }
 
@@ -513,33 +517,29 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const start = performance.now();
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    let refreshDurationMs = 0;
-    const result = await svc.list(
-      companyId,
-      companySkillListQuerySchema.parse({
-        q: firstQueryString(req.query.q),
-        sort: firstQueryString(req.query.sort),
-        categories: [
-          ...queryStringArray(req.query.category),
-          ...queryStringArray(req.query.categories),
-          ...queryStringArray(req.query["categories[]"]),
-          ...queryStringArray(req.query.tag),
-          ...queryStringArray(req.query.tags),
-          ...queryStringArray(req.query["tags[]"]),
-        ],
-        scope: firstQueryString(req.query.scope),
-        include: [
-          ...queryStringArray(req.query.include),
-          ...queryStringArray(req.query["include[]"]),
-        ],
-        folderId: firstQueryString(req.query.folderId),
-        includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
-      }),
-      {
-        onRefreshDurationMs: (durationMs) => {
-          refreshDurationMs = durationMs;
-        },
-      },
+    const { result, refreshDurationMs } = await measureCompanySkillListRefresh(() =>
+      svc.list(
+        companyId,
+        companySkillListQuerySchema.parse({
+          q: firstQueryString(req.query.q),
+          sort: firstQueryString(req.query.sort),
+          categories: [
+            ...queryStringArray(req.query.category),
+            ...queryStringArray(req.query.categories),
+            ...queryStringArray(req.query["categories[]"]),
+            ...queryStringArray(req.query.tag),
+            ...queryStringArray(req.query.tags),
+            ...queryStringArray(req.query["tags[]"]),
+          ],
+          scope: firstQueryString(req.query.scope),
+          include: [
+            ...queryStringArray(req.query.include),
+            ...queryStringArray(req.query["include[]"]),
+          ],
+          folderId: firstQueryString(req.query.folderId),
+          includeSubtree: optionalQueryBoolean(req.query.includeSubtree),
+        }),
+      ),
     );
     res.setHeader(
       "Server-Timing",

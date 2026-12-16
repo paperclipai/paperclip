@@ -17,6 +17,7 @@ import { updateAgentConfigurationInTransaction } from "./agent-configuration-tra
 import { logger } from "../middleware/logger.js";
 import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
 import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec } from "./runtime-skill-cache.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -486,43 +487,73 @@ const SKILL_INVENTORY_FRESHNESS_TTL_MS = 60_000;
 const MAX_FRESH_SKILL_INVENTORY_COMPANIES = 512;
 
 const skillInventoryRefreshPromises = new WeakMap<Db, Map<string, Promise<void>>>();
-const skillInventoryFreshUntil = new WeakMap<object, Map<string, number>>();
+/**
+ * Per-process TTL gating repeated external `local_path` filesystem scans
+ * (`reconcileLocalPathSkillSources`). Database row reads, bundled skill
+ * seeding, folder reconciliation, and release tuple-token verification still
+ * read live PostgreSQL state on every call, so cross-replica staleness is
+ * bounded strictly to external local-directory stat scans (<= 60s).
+ */
+const localSourceReconcileFreshness = (() => {
+  const freshUntilByDb = new WeakMap<object, Map<string, number>>();
+  return {
+    isFresh(database: object, companyId: string, now = Date.now()): boolean {
+      const byCompany = freshUntilByDb.get(database);
+      if (!byCompany) return false;
+      const expiresAt = byCompany.get(companyId);
+      if (expiresAt === undefined) return false;
+      if (expiresAt <= now) {
+        byCompany.delete(companyId);
+        return false;
+      }
+      return true;
+    },
+    markFresh(database: object, companyId: string, now = Date.now()): void {
+      const cwd = process.cwd();
+      // Never cache freshness across a transient bundled-skill or release-manifest read failure.
+      if (!bundledSkillTemplatesCache.has(cwd) || !bundledSkillReleaseSnapshotsCache.has(cwd)) return;
+      let byCompany = freshUntilByDb.get(database);
+      if (!byCompany) {
+        byCompany = new Map();
+        freshUntilByDb.set(database, byCompany);
+      }
+      byCompany.delete(companyId);
+      byCompany.set(companyId, now + SKILL_INVENTORY_FRESHNESS_TTL_MS);
+      while (byCompany.size > MAX_FRESH_SKILL_INVENTORY_COMPANIES) {
+        const oldest = byCompany.keys().next().value;
+        if (oldest !== undefined) byCompany.delete(oldest);
+      }
+    },
+    invalidate(database: object, companyId: string): void {
+      freshUntilByDb.get(database)?.delete(companyId);
+    },
+  };
+})();
 const bundledSkillTemplatesCache = new Map<string, ImportedSkill[]>();
 const bundledSkillTemplatesInFlight = new Map<string, Promise<ImportedSkill[]>>();
 const bundledSkillReleaseSnapshotsCache = new Map<string, BundledSkillReleaseSnapshot[]>();
 const bundledSkillReleaseSnapshotsInFlight = new Map<string, Promise<BundledSkillReleaseSnapshot[]>>();
 
 function isSkillInventoryFresh(database: object, companyId: string, now = Date.now()): boolean {
-  const byCompany = skillInventoryFreshUntil.get(database);
-  if (!byCompany) return false;
-  const expiresAt = byCompany.get(companyId);
-  if (expiresAt === undefined) return false;
-  if (expiresAt <= now) {
-    byCompany.delete(companyId);
-    return false;
-  }
-  return true;
+  return localSourceReconcileFreshness.isFresh(database, companyId, now);
 }
 
 function markSkillInventoryFresh(database: object, companyId: string, now = Date.now()): void {
-  const cwd = process.cwd();
-  // Never cache freshness across a transient bundled-skill or release-manifest read failure.
-  if (!bundledSkillTemplatesCache.has(cwd) || !bundledSkillReleaseSnapshotsCache.has(cwd)) return;
-  let byCompany = skillInventoryFreshUntil.get(database);
-  if (!byCompany) {
-    byCompany = new Map();
-    skillInventoryFreshUntil.set(database, byCompany);
-  }
-  byCompany.delete(companyId);
-  byCompany.set(companyId, now + SKILL_INVENTORY_FRESHNESS_TTL_MS);
-  while (byCompany.size > MAX_FRESH_SKILL_INVENTORY_COMPANIES) {
-    const oldest = byCompany.keys().next().value;
-    if (oldest !== undefined) byCompany.delete(oldest);
-  }
+  localSourceReconcileFreshness.markFresh(database, companyId, now);
 }
 
 export function invalidateCompanySkillInventoryFreshness(database: object, companyId: string): void {
-  skillInventoryFreshUntil.get(database)?.delete(companyId);
+  localSourceReconcileFreshness.invalidate(database, companyId);
+}
+
+const skillListRefreshTimingStorage = new AsyncLocalStorage<{ durationMs: number }>();
+
+export async function measureCompanySkillListRefresh<T>(
+  action: () => Promise<T>,
+): Promise<{ result: T; refreshDurationMs: number }> {
+  const box = { durationMs: 0 };
+  const result = await skillListRefreshTimingStorage.run(box, action);
+  return { result, refreshDurationMs: box.durationMs };
 }
 
 function isMissingPathError(error: unknown): boolean {
@@ -3653,9 +3684,6 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await measureRunPhase("skills.inventory.wait", () => existingRefresh);
       return;
     }
-    if (!options.force && isSkillInventoryFresh(db, companyId)) {
-      return;
-    }
 
     const refreshPromise = (async () => {
       const [companyExists, inventoryRows, folderViews, templates, releaseSnapshots] = await Promise.all([
@@ -3697,7 +3725,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         }
       });
       await measureRunPhase("skills.inventory.local_sources", async () => {
-        if (hasExternalLocalPathSkills(inventoryRows)) {
+        if ((options.force || !isSkillInventoryFresh(db, companyId)) && hasExternalLocalPathSkills(inventoryRows)) {
           await reconcileLocalPathSkillSources(companyId);
         }
       });
@@ -3731,10 +3759,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function list(
     companyId: string,
     query: CompanySkillListQuery = {},
-    options?: { onRefreshDurationMs?: (durationMs: number) => void },
   ): Promise<CompanySkillListItem[]> {
+    const timingBox = skillListRefreshTimingStorage.getStore();
     if (!visibility().canReadCompany(companyId)) {
-      options?.onRefreshDurationMs?.(0);
+      if (timingBox) timingBox.durationMs = 0;
       return [];
     }
     let refreshDurationMs = 0;
@@ -3897,7 +3925,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (!inventoryFresh) {
       markSkillInventoryFresh(db, companyId);
     }
-    options?.onRefreshDurationMs?.(refreshDurationMs);
+    if (timingBox) timingBox.durationMs = refreshDurationMs;
 
     if (wantLastEditor) {
       const lastEditors = preloadedLastEditors ?? await listLastEditorsBySkillId(db, companyId, items.map((item) => item.id));
@@ -3911,15 +3939,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function listFull(companyId: string): Promise<CompanySkill[]> {
     if (!visibility().canReadCompany(companyId)) return [];
-    if (!isSkillInventoryFresh(db, companyId)) {
-      await ensureSkillInventoryCurrent(companyId);
-    }
-    const rows = await readFullSkillRows(companyId);
-    if (rows.length === 0) {
-      await ensureSkillInventoryCurrent(companyId, { force: true });
-      return readFullSkillRows(companyId);
-    }
-    return rows;
+    await ensureSkillInventoryCurrent(companyId);
+    return readFullSkillRows(companyId);
   }
 
   async function readFullSkillRows(companyId: string, keys?: Set<string>, unrestrictedOnly = false): Promise<CompanySkill[]> {
@@ -4198,7 +4219,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function detail(companyId: string, id: string, actor?: SkillActor | null): Promise<CompanySkillDetail | null> {
     let skill = await getByRouteRef(companyId, id);
-    if (!skill && !isSkillInventoryFresh(db, companyId)) {
+    if (!skill) {
       await ensureSkillInventoryCurrent(companyId);
       skill = await getByRouteRef(companyId, id);
     }
@@ -5010,7 +5031,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
 
   async function readFile(companyId: string, skillId: string, relativePath: string): Promise<CompanySkillFileDetail | null> {
     let skill = await getById(companyId, skillId);
-    if (!skill && !isSkillInventoryFresh(db, companyId)) {
+    if (!skill) {
       await ensureSkillInventoryCurrent(companyId);
       skill = await getById(companyId, skillId);
     }
@@ -5703,6 +5724,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       .returning()
       .then((rows) => rows[0] ?? null);
     if (!row) throw notFound("Skill not found");
+    invalidateCompanySkillInventoryFreshness(db, companyId);
     const reset = toCompanySkill(row);
     const postAudit = await auditInstalledSkillBytes(reset);
     if (postAudit.installedHash !== originHash || postAudit.verdict === "fail") {
