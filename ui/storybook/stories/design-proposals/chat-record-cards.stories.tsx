@@ -175,7 +175,10 @@ export const CreatedRecordsTable: Story = {
     const canvas = within(canvasElement);
     const showMore = await canvas.findByRole("button", { name: /Show 2 more/i });
     await userEvent.click(showMore);
-    await expect(canvas.getByText(/HN Post: Per-Requester Authority/i)).toBeInTheDocument();
+    const table = canvas.getByRole("table");
+    await expect(
+      within(table).getByText(/HN Post: Per-Requester Authority/i),
+    ).toBeInTheDocument();
   },
 };
 
@@ -226,9 +229,40 @@ export const BulkMutationRollup: Story = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    const wavesTab = await canvas.findByRole("tab", { name: /Waves/i });
-    await userEvent.click(wavesTab);
-    await expect(canvas.getByText("Slack — Wave 1: Launch Day")).toBeInTheDocument();
+    const campaignsTab = await canvas.findByRole("tab", { name: /Campaigns/i });
+    const wavesTab = canvas.getByRole("tab", { name: /Waves/i });
+    const deliverablesTab = canvas.getByRole("tab", { name: /Deliverables/i });
+    const assetsTab = canvas.getByRole("tab", { name: /Assets/i });
+
+    await expect(deliverablesTab).toHaveAttribute("aria-selected", "true");
+    deliverablesTab.focus();
+
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect(wavesTab).toHaveAttribute("aria-selected", "true");
+    await expect(
+      within(within(canvas.getByRole("tabpanel")).getByRole("table")).getByText(
+        "Slack — Wave 1: Launch Day",
+      ),
+    ).toBeInTheDocument();
+
+    await userEvent.keyboard("{ArrowRight}");
+    await expect(deliverablesTab).toHaveAttribute("aria-selected", "true");
+
+    await userEvent.keyboard("{Home}");
+    await expect(campaignsTab).toHaveAttribute("aria-selected", "true");
+    await expect(
+      within(within(canvas.getByRole("tabpanel")).getByRole("table")).getByText(
+        "Slack in Paperclip",
+      ),
+    ).toBeInTheDocument();
+
+    await userEvent.keyboard("{End}");
+    await expect(assetsTab).toHaveAttribute("aria-selected", "true");
+    await expect(
+      within(within(canvas.getByRole("tabpanel")).getByRole("table")).getByText(
+        "Slack Announcement Card (16:9 + 1:1)",
+      ),
+    ).toBeInTheDocument();
   },
 };
 

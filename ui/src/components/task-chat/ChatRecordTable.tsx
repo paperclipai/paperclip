@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from "react";
 import { Database, FileText } from "lucide-react";
 import { Link } from "@/lib/router";
+import { Card } from "@/components/ui/card";
 import {
   RecordColumnIcon,
   RecordHorizontalScrollArea,
@@ -26,16 +27,17 @@ export function ChatRecordCardShell({
   ariaLabel?: string;
 }) {
   return (
-    <article
+    <Card
+      role="article"
       data-testid={testId}
       aria-label={ariaLabel}
       className={cn(
-        "w-full min-w-0 overflow-hidden rounded-lg border border-border bg-card text-card-foreground",
+        "w-full min-w-0 gap-0 overflow-hidden py-0 shadow-none",
         className,
       )}
     >
       {children}
-    </article>
+    </Card>
   );
 }
 

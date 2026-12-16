@@ -22,7 +22,10 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { Link } from "@/lib/router";
+import { describeError } from "@/api/errors";
 import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent } from "@/components/ui/tabs";
+import { TabBar, type TabBarItem } from "@/components/TabBar";
 import {
   RecordColumnIcon,
   RecordOptionBadge,
@@ -251,6 +254,7 @@ export function CreatedRecordsTableCard({
       <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
         <span className="font-mono">
           Showing {visibleRows.length} of {totalCreated}
+          {totalCreated > rows.length ? ` (preview of latest ${rows.length})` : ""}
         </span>
         {rows.length > initialVisible ? (
           <Button
@@ -430,98 +434,95 @@ export function BulkMutationSummaryCard({
   groups: ChatRecordBulkGroup[];
   defaultGroupId?: string;
 }) {
-  const [activeId, setActiveId] = useState(defaultGroupId ?? groups[0]?.id ?? "");
-  const activeGroup = groups.find((g) => g.id === activeId) ?? groups[0];
+  const initialId = defaultGroupId ?? groups[0]?.id ?? "";
+  const [activeId, setActiveId] = useState(initialId);
+  const resolvedActiveId = groups.some((g) => g.id === activeId)
+    ? activeId
+    : (groups[0]?.id ?? "");
 
   const totalCreated = groups.reduce((acc, g) => acc + g.createdCount, 0);
   const totalUpdated = groups.reduce((acc, g) => acc + g.updatedCount, 0);
   const totalArchived = groups.reduce((acc, g) => acc + g.archivedCount, 0);
 
+  const tabItems: TabBarItem[] = groups.map((group) => ({
+    value: group.id,
+    label: (
+      <span className="inline-flex items-center gap-1.5">
+        <span>{group.database.name}</span>
+        <span className="font-mono text-xs opacity-75">{group.totalCount}</span>
+      </span>
+    ),
+  }));
+
   return (
     <ChatRecordCardShell testId="chat-record-bulk-rollup" ariaLabel={headline}>
-      <div className="space-y-3 border-b border-border/70 px-3 py-2.5 sm:px-4 sm:py-3">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              <Layers className="size-3.5 shrink-0" aria-hidden="true" />
-              <span>{groups.length} databases updated</span>
+      <Tabs
+        value={resolvedActiveId}
+        onValueChange={setActiveId}
+        className="gap-0"
+      >
+        <div className="space-y-3 border-b border-border/70 px-3 pt-2.5 pb-0 sm:px-4 sm:pt-3">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                <Layers className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{groups.length} databases updated</span>
+              </div>
+              <h3 className="break-words text-sm font-semibold text-foreground">
+                {headline}
+              </h3>
             </div>
-            <h3 className="break-words text-sm font-semibold text-foreground">
-              {headline}
-            </h3>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {totalCreated > 0 ? (
+                <ChatRecordSemanticChip
+                  label={`+${totalCreated} created`}
+                  cssVar="--status-task-done"
+                />
+              ) : null}
+              {totalUpdated > 0 ? (
+                <ChatRecordSemanticChip
+                  label={`${totalUpdated} updated`}
+                  cssVar="--status-task-in_progress"
+                />
+              ) : null}
+              {totalArchived > 0 ? (
+                <ChatRecordSemanticChip
+                  label={`${totalArchived} archived`}
+                  cssVar="--status-task-cancelled"
+                />
+              ) : null}
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {totalCreated > 0 ? (
-              <ChatRecordSemanticChip
-                label={`+${totalCreated} created`}
-                cssVar="--status-task-done"
-              />
-            ) : null}
-            {totalUpdated > 0 ? (
-              <ChatRecordSemanticChip
-                label={`${totalUpdated} updated`}
-                cssVar="--status-task-in_progress"
-              />
-            ) : null}
-            {totalArchived > 0 ? (
-              <ChatRecordSemanticChip
-                label={`${totalArchived} archived`}
-                cssVar="--status-task-cancelled"
-              />
-            ) : null}
+
+          <div className="overflow-x-auto">
+            <TabBar
+              items={tabItems}
+              size="compact"
+              label="Updated record databases"
+            />
           </div>
         </div>
 
-        <div
-          className="flex items-center gap-1 overflow-x-auto pb-0.5"
-          role="tablist"
-          aria-label="Updated record databases"
-        >
-          {groups.map((group) => {
-            const selected = group.id === activeGroup?.id;
-            return (
-              <button
-                key={group.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                onClick={() => setActiveId(group.id)}
-                className={cn(
-                  "inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:py-1",
-                  selected
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-                )}
+        {groups.map((group) => (
+          <TabsContent key={group.id} value={group.id} className="mt-0">
+            <CompactRecordTable
+              columns={group.columns}
+              rows={group.rows.slice(0, 4)}
+              showMutationBadge
+            />
+            <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
+              <ChatRecordDatabaseBreadcrumb database={group.database} />
+              <Link
+                to={group.database.href}
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground hover:underline underline-offset-4"
               >
-                <span>{group.database.name}</span>
-                <span className="font-mono text-xs opacity-75">
-                  {group.totalCount}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {activeGroup ? (
-        <>
-          <CompactRecordTable
-            columns={activeGroup.columns}
-            rows={activeGroup.rows.slice(0, 4)}
-            showMutationBadge
-          />
-          <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
-            <ChatRecordDatabaseBreadcrumb database={activeGroup.database} />
-            <Link
-              to={activeGroup.database.href}
-              className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground hover:underline underline-offset-4"
-            >
-              View all {activeGroup.totalCount}
-              <ArrowUpRight className="size-3.5" aria-hidden="true" />
-            </Link>
-          </footer>
-        </>
-      ) : null}
+                View all {group.totalCount}
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            </footer>
+          </TabsContent>
+        ))}
+      </Tabs>
     </ChatRecordCardShell>
   );
 }
@@ -878,20 +879,39 @@ export function CleanupArchiveCard({
   subtitle = "Archived records",
   onToggleRestore,
   pendingIds,
+  errorsById,
 }: {
   items: ChatRecordCleanupItem[];
   label?: string;
   subtitle?: string;
   onToggleRestore?: (id: string, restore: boolean) => Promise<void> | void;
   pendingIds?: ReadonlySet<string>;
+  errorsById?: Readonly<Record<string, string>>;
 }) {
   const [restoredIds, setRestoredIds] = useState<string[]>([]);
+  const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
 
   const handleToggle = async (id: string) => {
     const currentlyRestored = restoredIds.includes(id);
     const nextRestore = !currentlyRestored;
+    setLocalErrors((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     if (onToggleRestore) {
-      await onToggleRestore(id, nextRestore);
+      try {
+        await onToggleRestore(id, nextRestore);
+      } catch (err) {
+        setLocalErrors((prev) => ({
+          ...prev,
+          [id]: describeError(err, {
+            action: nextRestore ? "restore record" : "re-archive record",
+          }).body,
+        }));
+        return;
+      }
     }
     setRestoredIds((prev) =>
       nextRestore
@@ -923,6 +943,7 @@ export function CleanupArchiveCard({
         {items.map((item) => {
           const restored = restoredIds.includes(item.id);
           const pending = pendingIds?.has(item.id) ?? false;
+          const errorMessage = errorsById?.[item.id] ?? localErrors[item.id];
           return (
             <li
               key={item.id}
@@ -958,6 +979,11 @@ export function CleanupArchiveCard({
                     </>
                   ) : null}
                 </p>
+                {errorMessage ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    {errorMessage}
+                  </p>
+                ) : null}
               </div>
               <Button
                 type="button"

@@ -46,6 +46,7 @@ import {
   putPermissionsForDatabase,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   type DbOrTx,
   type RecordServiceActor,
@@ -91,6 +92,7 @@ import {
 export {
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   evaluateEffectivePermissions,
   type RecordServiceActor,

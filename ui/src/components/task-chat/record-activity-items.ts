@@ -49,6 +49,8 @@ export interface RecordActivityReceipt {
   propertyKeys: string[];
   generation: number | null;
   archived: boolean;
+  archivedChange: boolean | null;
+  redacted: boolean;
   documentUpdated: boolean;
   attachmentFilename: string | null;
 }
@@ -395,7 +397,12 @@ function buildUpdatedDiffs(
 ): { diffs: ChatRecordFieldDiff[]; notesSummary?: string } {
   const columns = (db?.columns ?? []).filter((col) => col.archivedAt == null);
   const optionsIndex = buildColumnOptionsIndex(columns);
-  const colByKey = new Map(columns.map((c) => [c.key, c]));
+  const colByKeyOrId = new Map<string, RecordColumn>();
+  for (const col of columns) {
+    colByKeyOrId.set(col.key, col);
+    colByKeyOrId.set(col.id, col);
+  }
+  const seenColumnIds = new Set<string>();
   const diffs: ChatRecordFieldDiff[] = [];
 
   if (receipt.fields.has("title")) {
@@ -408,8 +415,29 @@ function buildUpdatedDiffs(
   }
 
   for (const propKey of receipt.propertyKeys) {
-    const col = colByKey.get(propKey);
+    const col = colByKeyOrId.get(propKey);
     if (col) {
+      if (seenColumnIds.has(col.id)) continue;
+      seenColumnIds.add(col.id);
+      if (col.kind === "relation") {
+        const relationItems = getRecordRelationItems(record, col);
+        const visibleTitles = relationItems
+          .filter((item) => !item.redacted)
+          .map((item) => item.title);
+        const relationText =
+          visibleTitles.length > 0
+            ? visibleTitles.join(", ")
+            : relationItems.length > 0
+              ? "Restricted record"
+              : "Cleared";
+        diffs.push({
+          key: col.key,
+          label: col.name,
+          kind: col.kind,
+          after: { text: relationText },
+        });
+        continue;
+      }
       const raw = getRecordScalarValue(record, col);
       if (col.kind === "select" || col.kind === "status") {
         const opt = resolveIndexedOption(optionsIndex.get(col.id), raw);
@@ -470,6 +498,8 @@ interface MergedRecordMutation {
   databaseId: string | null;
   databasePath: string | null;
   mutation: RecordMutationKind;
+  wasCreated: boolean;
+  redacted: boolean;
   fields: Set<string>;
   propertyKeys: Set<string>;
   attachmentFilenames: string[];
@@ -488,7 +518,9 @@ export function extractRecordActivityReceipts(
       continue;
     }
     const details = (event.details ?? {}) as Record<string, unknown>;
-    const archived = details.archived === true;
+    const archivedChange = typeof details.archived === "boolean" ? details.archived : null;
+    const archived = archivedChange === true;
+    const redacted = details.redacted === true;
     let mutation: RecordMutationKind = "updated";
     if (archived) {
       mutation = "archived";
@@ -518,6 +550,8 @@ export function extractRecordActivityReceipts(
         : [],
       generation: typeof details.generation === "number" ? details.generation : null,
       archived,
+      archivedChange,
+      redacted,
       documentUpdated: event.action === "record.document_updated",
       attachmentFilename:
         event.action === "record.attachment_uploaded" && typeof details.filename === "string"
@@ -562,6 +596,8 @@ function mergeBurstByRecord(burst: readonly RecordActivityReceipt[]): MergedReco
         databaseId: r.databaseId,
         databasePath: r.databasePath,
         mutation: r.mutation,
+        wasCreated: r.mutation === "created",
+        redacted: r.redacted,
         fields: new Set(r.fields),
         propertyKeys: new Set(r.propertyKeys),
         attachmentFilenames: r.attachmentFilename ? [r.attachmentFilename] : [],
@@ -573,10 +609,17 @@ function mergeBurstByRecord(burst: readonly RecordActivityReceipt[]): MergedReco
     } else {
       if (r.databaseId) existing.databaseId = r.databaseId;
       if (r.databasePath) existing.databasePath = r.databasePath;
-      // Archived wins; otherwise created stays created if created in the same burst.
-      if (r.mutation === "archived") {
+      if (r.redacted) existing.redacted = true;
+      if (r.mutation === "created") {
+        existing.wasCreated = true;
+      }
+      // Track archive and restore transitions chronologically so a restore after
+      // archive in the same burst ends as active (`created` or `updated`).
+      if (r.archivedChange === true) {
         existing.mutation = "archived";
-      } else if (existing.mutation !== "created" && r.mutation === "created") {
+      } else if (r.archivedChange === false) {
+        existing.mutation = existing.wasCreated ? "created" : "updated";
+      } else if (existing.mutation !== "archived" && r.mutation === "created") {
         existing.mutation = "created";
       }
       for (const f of r.fields) existing.fields.add(f);
@@ -618,21 +661,24 @@ export function buildRecordActivityItems(
       ? `record-activity:run:${burst[0]!.runId}:${burst[0]!.eventId}`
       : `record-activity:event:${burst[0]!.eventId}`;
 
-    // Partition into hydrated vs redacted vs still-loading.
+    // Partition into hydrated vs redacted vs unhydrated (e.g. beyond fetch cap).
     const hydrated: Array<{ entry: MergedRecordMutation; record: CompanyRecordDetail }> = [];
     const redacted: MergedRecordMutation[] = [];
+    const nonRedacted: MergedRecordMutation[] = [];
     for (const entry of merged) {
+      if (entry.redacted || redactedRecordIds.has(entry.recordId)) {
+        redacted.push(entry);
+        continue;
+      }
+      nonRedacted.push(entry);
       const rec = recordsById.get(entry.recordId);
       if (rec) {
         hydrated.push({ entry, record: rec });
-      } else if (redactedRecordIds.has(entry.recordId)) {
-        redacted.push(entry);
       }
     }
 
     // If all records in this burst are redacted, render a single redacted notice card.
-    if (hydrated.length === 0 && redacted.length > 0) {
-      const first = redacted[0]!;
+    if (hydrated.length === 0 && redacted.length > 0 && nonRedacted.length === 0) {
       items.push({
         id: burstKey,
         kind: "record_activity",
@@ -641,7 +687,7 @@ export function buildRecordActivityItems(
           variant: "redacted",
           notice: {
             kind: "redacted",
-            databasePath: first.databasePath ?? "restricted-database",
+            databasePath: "Restricted database",
             message: "Restricted record",
             detail:
               redacted.length === 1
@@ -657,7 +703,7 @@ export function buildRecordActivityItems(
     if (hydrated.length === 0) continue;
 
     // 1. All archived -> CleanupArchiveCard
-    if (hydrated.every(({ entry }) => entry.mutation === "archived")) {
+    if (nonRedacted.every((entry) => entry.mutation === "archived")) {
       items.push({
         id: burstKey,
         kind: "record_activity",
@@ -681,7 +727,7 @@ export function buildRecordActivityItems(
     }
 
     // 2. Single record -> SingleRecordCard (created) or UpdatedRecordDiffCard (updated)
-    if (hydrated.length === 1) {
+    if (nonRedacted.length === 1 && hydrated.length === 1) {
       const { entry, record } = hydrated[0]!;
       const db = databasesById.get(record.databaseId);
       const summary = buildRecordSummary(record, db);
@@ -714,20 +760,37 @@ export function buildRecordActivityItems(
       continue;
     }
 
-    // 3. Multiple records: check how many distinct databases were touched.
-    const byDatabase = new Map<
+    // 3. Multiple records: group all non-redacted receipts by database so totals
+    // remain accurate even when a large burst exceeds the client hydration cap.
+    const hydratedByDb = new Map<
       string,
       Array<{ entry: MergedRecordMutation; record: CompanyRecordDetail }>
     >();
-    for (const pair of hydrated) {
-      const dbId = pair.record.databaseId;
-      const list = byDatabase.get(dbId);
-      if (list) list.push(pair);
-      else byDatabase.set(dbId, [pair]);
+    const allEntriesByDb = new Map<string, MergedRecordMutation[]>();
+    const hydratedMap = new Map(hydrated.map((pair) => [pair.entry.recordId, pair]));
+
+    for (const entry of nonRedacted) {
+      const pair = hydratedMap.get(entry.recordId);
+      const dbId = pair?.record.databaseId ?? entry.databaseId ?? "unknown";
+      const allList = allEntriesByDb.get(dbId);
+      if (allList) allList.push(entry);
+      else allEntriesByDb.set(dbId, [entry]);
+
+      if (pair) {
+        const hydList = hydratedByDb.get(dbId);
+        if (hydList) hydList.push(pair);
+        else hydratedByDb.set(dbId, [pair]);
+      }
     }
 
-    if (byDatabase.size === 1) {
-      const [dbId, pairs] = Array.from(byDatabase.entries())[0]!;
+    const activeDbIds = Array.from(allEntriesByDb.keys()).filter(
+      (dbId) => (hydratedByDb.get(dbId)?.length ?? 0) > 0,
+    );
+
+    if (allEntriesByDb.size === 1 && activeDbIds.length === 1) {
+      const dbId = activeDbIds[0]!;
+      const pairs = hydratedByDb.get(dbId)!;
+      const allEntries = allEntriesByDb.get(dbId)!;
       const db = databasesById.get(dbId);
       const dbRef = toDatabaseRef(dbId, pairs[0]!.record.databasePath ?? null, db);
       const records = pairs.map((p) => p.record);
@@ -735,20 +798,19 @@ export function buildRecordActivityItems(
       const rows = pairs.map(({ entry, record }) =>
         buildTableRow(record, entry.mutation, sourceColumns, statusCol, optionsIndex),
       );
-      const createdCount = pairs.filter((p) => p.entry.mutation === "created").length;
-      const updatedCount = pairs.filter((p) => p.entry.mutation === "updated").length;
-      const allCreated = createdCount === pairs.length;
-      const allUpdated = updatedCount === pairs.length;
+      const totalCount = allEntries.length;
+      const createdCount = allEntries.filter((e) => e.mutation === "created").length;
+      const updatedCount = allEntries.filter((e) => e.mutation === "updated").length;
+      const allCreated = createdCount === totalCount;
+      const allUpdated = updatedCount === totalCount;
       const headline = allCreated
-        ? `Created ${pairs.length} ${dbRef.name.toLowerCase()}`
-        : allUpdated
-          ? `Updated ${pairs.length} ${dbRef.name.toLowerCase()}`
-          : `Updated ${pairs.length} ${dbRef.name.toLowerCase()}`;
+        ? `Created ${totalCount} ${dbRef.name.toLowerCase()}`
+        : `Updated ${totalCount} ${dbRef.name.toLowerCase()}`;
       const chipLabel = allCreated
         ? `+${createdCount} created`
         : allUpdated
           ? `${updatedCount} updated`
-          : `${pairs.length} changed`;
+          : `${totalCount} changed`;
       const chipCssVar = allCreated
         ? "--status-task-done"
         : "--status-task-in_progress";
@@ -762,7 +824,7 @@ export function buildRecordActivityItems(
           database: dbRef,
           columns,
           rows,
-          totalCount: pairs.length,
+          totalCount,
           headline,
           chipLabel,
           chipCssVar,
@@ -773,8 +835,10 @@ export function buildRecordActivityItems(
     }
 
     // 4. Multiple databases -> BulkMutationSummaryCard
-    const groups: ChatRecordBulkGroup[] = Array.from(byDatabase.entries()).map(
-      ([dbId, pairs]) => {
+    const groups: ChatRecordBulkGroup[] = Array.from(allEntriesByDb.entries())
+      .filter(([dbId]) => (hydratedByDb.get(dbId)?.length ?? 0) > 0)
+      .map(([dbId, allEntries]) => {
+        const pairs = hydratedByDb.get(dbId)!;
         const db = databasesById.get(dbId);
         const dbRef = toDatabaseRef(dbId, pairs[0]!.record.databasePath ?? null, db);
         const records = pairs.map((p) => p.record);
@@ -785,15 +849,14 @@ export function buildRecordActivityItems(
         return {
           id: dbId,
           database: dbRef,
-          createdCount: pairs.filter((p) => p.entry.mutation === "created").length,
-          updatedCount: pairs.filter((p) => p.entry.mutation === "updated").length,
-          archivedCount: pairs.filter((p) => p.entry.mutation === "archived").length,
+          createdCount: allEntries.filter((e) => e.mutation === "created").length,
+          updatedCount: allEntries.filter((e) => e.mutation === "updated").length,
+          archivedCount: allEntries.filter((e) => e.mutation === "archived").length,
           columns,
           rows,
-          totalCount: pairs.length,
+          totalCount: allEntries.length,
         };
-      },
-    );
+      });
 
     items.push({
       id: burstKey,
@@ -801,7 +864,7 @@ export function buildRecordActivityItems(
       timestamp: latestTimestamp,
       presentation: {
         variant: "bulk",
-        headline: `Updated ${hydrated.length} records across ${groups.length} databases`,
+        headline: `Updated ${nonRedacted.length} records across ${groups.length} databases`,
         groups,
       },
     });

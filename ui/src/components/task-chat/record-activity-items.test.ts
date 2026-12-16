@@ -299,7 +299,7 @@ describe("record-activity-items", () => {
     expect(items[0]?.presentation.variant).toBe("cleanup");
   });
 
-  it("renders a redacted edge notice when record access is denied", () => {
+  it("renders a redacted edge notice without leaking restricted databasePath", () => {
     const items = buildRecordActivityItems(
       [
         makeEvent({
@@ -314,7 +314,158 @@ describe("record-activity-items", () => {
     expect(items).toHaveLength(1);
     expect(items[0]?.presentation.variant).toBe("redacted");
     if (items[0]?.presentation.variant === "redacted") {
-      expect(items[0].presentation.notice.databasePath).toBe("finance/budgets");
+      expect(items[0].presentation.notice.databasePath).toBe("Restricted database");
+    }
+  });
+
+  it("renders server-redacted record receipts directly as a redacted notice", () => {
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          entityId: "rec-secret",
+          details: { sourceIssueId: "issue-1", redacted: true },
+        }),
+      ],
+      new Map(),
+      dbs,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("redacted");
+    if (items[0]?.presentation.variant === "redacted") {
+      expect(items[0].presentation.notice.databasePath).toBe("Restricted database");
+    }
+  });
+
+  it("resolves relation properties and column-ID property keys in UpdatedRecordDiffCard", () => {
+    const baseDb = dbs.get(DB_DELIVERABLES_ID)!;
+    const dbWithRelation: RecordDatabaseDetail = {
+      ...baseDb,
+      columns: [
+        ...baseDb.columns,
+        {
+          id: "col-rel-campaign",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "campaign",
+          name: "Campaign",
+          description: null,
+          kind: "relation",
+          required: false,
+          position: 3,
+          config: {},
+          relationTargetDatabaseId: DB_CAMPAIGNS_ID,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: true,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    };
+    const rec = makeRecord({
+      id: "rec-rel-1",
+      title: "X Launch Thread",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { status: "ready", wave: "Wave 1" },
+      relationsByColumnId: {
+        "col-rel-campaign": [
+          {
+            id: "camp-1",
+            recordKey: "slack-campaign",
+            title: "Slack in Paperclip",
+            databaseId: DB_CAMPAIGNS_ID,
+            databasePath: "marketing/campaigns",
+            redacted: false,
+          },
+        ],
+      },
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          action: "record.updated",
+          entityId: rec.id,
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            propertyKeys: ["col-wave", "col-rel-campaign"],
+          },
+        }),
+      ],
+      new Map([[rec.id, rec]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithRelation]]),
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("updated");
+    if (items[0]?.presentation.variant === "updated") {
+      expect(items[0].presentation.diffs).toEqual([
+        { key: "wave", label: "Wave", kind: "text", after: { text: "Wave 1", mono: false } },
+        {
+          key: "campaign",
+          label: "Campaign",
+          kind: "relation",
+          after: { text: "Slack in Paperclip" },
+        },
+      ]);
+    }
+  });
+
+  it("treats archive followed by restore in the same burst as active rather than cleanup", () => {
+    const rec = makeRecord({
+      id: "rec-restored",
+      title: "Restored Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: null,
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-1",
+          action: "record.updated",
+          entityId: rec.id,
+          createdAt: new Date("2026-12-16T01:00:00.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, archived: true },
+        }),
+        makeEvent({
+          id: "evt-2",
+          action: "record.updated",
+          entityId: rec.id,
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, archived: false, fields: ["title"] },
+        }),
+      ],
+      new Map([[rec.id, rec]]),
+      dbs,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("updated");
+  });
+
+  it("preserves receipt-based totals when a large burst exceeds hydrated records", () => {
+    const events = Array.from({ length: 45 }, (_, idx) =>
+      makeEvent({
+        id: `evt-${idx + 1}`,
+        entityId: `rec-${idx + 1}`,
+        createdAt: new Date(Date.parse("2026-12-16T01:00:00.000Z") + idx * 100),
+        details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+      }),
+    );
+    const hydrated = new Map<string, CompanyRecordDetail>();
+    for (let i = 0; i < 40; i += 1) {
+      const rec = makeRecord({
+        id: `rec-${i + 1}`,
+        title: `Deliverable ${i + 1}`,
+        databaseId: DB_DELIVERABLES_ID,
+      });
+      hydrated.set(rec.id, rec);
+    }
+    const items = buildRecordActivityItems(events, hydrated, dbs);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("table");
+    if (items[0]?.presentation.variant === "table") {
+      expect(items[0].presentation.totalCount).toBe(45);
+      expect(items[0].presentation.rows).toHaveLength(40);
+      expect(items[0].presentation.headline).toBe("Created 45 deliverables");
+      expect(items[0].presentation.chipLabel).toBe("+45 created");
     }
   });
 });

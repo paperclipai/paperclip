@@ -229,6 +229,7 @@ export {
   recordsService,
   RecordGenerationConflictError,
   RecordPropertiesValidationError,
+  redactUnauthorizedRecordActivityRows,
   resolveRecordServiceActor,
   evaluateEffectivePermissions,
   type RecordServiceActor,

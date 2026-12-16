@@ -99,9 +99,11 @@ afterEach(() => {
 });
 
 describe("ChatRecordCards", () => {
-  it("renders SingleRecordCard with link and properties", () => {
+  it("renders SingleRecordCard composing shared Card with link and properties", () => {
     const el = mount(<SingleRecordCard record={RECORD} />);
-    expect(el.querySelector('[data-testid="chat-record-single"]')).not.toBeNull();
+    const card = el.querySelector('[data-testid="chat-record-single"]');
+    expect(card).not.toBeNull();
+    expect(card?.getAttribute("data-slot")).toBe("card");
     expect(el.textContent).toContain("Slack in Paperclip");
     expect(el.textContent).toContain("Wave 1");
   });
@@ -150,7 +152,7 @@ describe("ChatRecordCards", () => {
     expect(el.textContent).toContain("Page body updated");
   });
 
-  it("switches database tabs in BulkMutationSummaryCard", () => {
+  it("switches database tabs with shared Tabs/TabBar and keyboard navigation in BulkMutationSummaryCard", async () => {
     const groups: ChatRecordBulkGroup[] = [
       {
         id: "g1",
@@ -183,20 +185,67 @@ describe("ChatRecordCards", () => {
         ],
         totalCount: 2,
       },
+      {
+        id: "g3",
+        database: {
+          path: "marketing/waves",
+          name: "Waves",
+          singularName: "Wave",
+          href: "/records/marketing/waves",
+        },
+        createdCount: 1,
+        updatedCount: 0,
+        archivedCount: 0,
+        columns: COLUMNS,
+        rows: [
+          {
+            ...ROWS[0]!,
+            id: "wave-1",
+            title: "Wave 1 Launch",
+          },
+        ],
+        totalCount: 1,
+      },
     ];
     const el = mount(<BulkMutationSummaryCard headline="Launch plan" groups={groups} />);
-    const tab = Array.from(el.querySelectorAll('[role="tab"]')).find((t) =>
-      t.textContent?.includes("Assets"),
-    ) as HTMLButtonElement | undefined;
-    expect(tab).toBeDefined();
-    act(() => {
-      tab!.click();
+    const tabs = Array.from(el.querySelectorAll('[role="tab"]')) as HTMLButtonElement[];
+    const activePanel = () => el.querySelector('[role="tabpanel"][data-state="active"]');
+    expect(tabs).toHaveLength(3);
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Launch Deliverable 1");
+
+    await act(async () => {
+      tabs[0]!.focus();
+      tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
     });
-    expect(el.textContent).toContain("Hero Banner");
+    expect(tabs[1]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Hero Banner");
+
+    await act(async () => {
+      tabs[1]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Launch Deliverable 1");
+
+    await act(async () => {
+      tabs[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[2]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Wave 1 Launch");
+
+    await act(async () => {
+      tabs[2]!.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    expect(activePanel()?.textContent).toContain("Launch Deliverable 1");
   });
 
-  it("invokes onToggleRestore in CleanupArchiveCard", async () => {
-    const onToggleRestore = vi.fn();
+  it("invokes onToggleRestore in CleanupArchiveCard and surfaces errors on failure", async () => {
+    const onToggleRestore = vi.fn().mockRejectedValueOnce(new Error("Permission denied"));
     const el = mount(
       <CleanupArchiveCard
         items={[
@@ -217,8 +266,12 @@ describe("ChatRecordCards", () => {
     expect(button).toBeDefined();
     await act(async () => {
       button!.click();
+      await new Promise((r) => setTimeout(r, 0));
     });
     expect(onToggleRestore).toHaveBeenCalledWith("old-1", true);
+    expect(el.querySelector('[role="alert"]')).not.toBeNull();
+    // Button stays "Restore" when the request fails
+    expect(button!.textContent).toContain("Restore");
   });
 
   it("renders redacted RecordEdgeNoticeCard", () => {

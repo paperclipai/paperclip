@@ -34,12 +34,17 @@ export function useRecordActivityItems(
 ): TaskChatRecordActivityItem[] {
   const receipts = useMemo(() => extractRecordActivityReceipts(events), [events]);
 
-  const { recordIds, databaseIds } = useMemo(() => {
+  const { recordIds, databaseIds, preRedactedIds } = useMemo(() => {
     const recSet = new Set<string>();
     const dbSet = new Set<string>();
+    const redactedSet = new Set<string>();
     // Keep the most recent records if a thread ever touches > MAX_HYDRATED_RECORDS.
     for (let i = receipts.length - 1; i >= 0; i -= 1) {
       const r = receipts[i]!;
+      if (r.redacted) {
+        redactedSet.add(r.recordId);
+        continue;
+      }
       if (recSet.size < MAX_HYDRATED_RECORDS) {
         recSet.add(r.recordId);
       }
@@ -50,6 +55,7 @@ export function useRecordActivityItems(
     return {
       recordIds: Array.from(recSet),
       databaseIds: Array.from(dbSet),
+      preRedactedIds: redactedSet,
     };
   }, [receipts]);
 
@@ -58,18 +64,17 @@ export function useRecordActivityItems(
       queryKey: queryKeys.records.detail(companyId ?? "", recordId),
       queryFn: () => recordsApi.getRecord(companyId!, recordId, { includeArchived: true }),
       enabled: Boolean(companyId),
-      retry: false,
       staleTime: 30_000,
     })),
     combine: (results: UseQueryResult<CompanyRecordDetail>[]) => {
       const records = new Map<string, CompanyRecordDetail>();
-      const redacted = new Set<string>();
+      const redacted = new Set<string>(preRedactedIds);
       results.forEach((result, idx) => {
         const id = recordIds[idx];
         if (!id) return;
-        if (result.isSuccess && result.data) {
+        if (result.data) {
           records.set(id, result.data);
-        } else if (result.isError && isRedactedError(result.error)) {
+        } else if (result.error && isRedactedError(result.error)) {
           redacted.add(id);
         }
       });
@@ -91,7 +96,6 @@ export function useRecordActivityItems(
       queryKey: queryKeys.records.database(companyId ?? "", dbId, false),
       queryFn: () => recordsApi.getDatabase(companyId!, dbId),
       enabled: Boolean(companyId),
-      retry: false,
       staleTime: 60_000,
     })),
     combine: (results: UseQueryResult<RecordDatabaseDetail>[]) => {
