@@ -1,7 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { and, eq, ne } from "drizzle-orm";
 import { agents, type Db } from "@paperclipai/db";
@@ -13,6 +12,8 @@ import {
 } from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import { unprocessable } from "../errors.js";
+import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
+import { pipelineToResponse } from "../http/response-pipeline.js";
 import {
   CloudTrialExhaustedError,
   CloudTrialWorkRequiresModelError,
@@ -544,7 +545,7 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       if (upstream.body) {
         try {
           const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeReadableStream);
-          await pipeline(nodeStream, res);
+          await pipelineToResponse(nodeStream, res);
         } catch (err) {
           if (!upstreamAbort.signal.aborted && !res.writableEnded) {
             throw err;
@@ -613,6 +614,12 @@ export function createCloudTrialProxy(keyStore: CloudTrialKeyStore) {
       requestId: string;
     },
   ): Promise<PreparedCloudTrialFastResponse> {
+    await assertCompanyAiBillingPolicyAllowsConnection(
+      db,
+      input.companyId,
+      { method: "api_key", provider: "openrouter" },
+      { forRunAdmission: true },
+    );
     const effective = await resolveEffectiveOnboardingConfig(db, keyStore);
     if (!effective.trialInferenceEnabled) {
       throw unprocessable("Cloud starter inference is not enabled on this instance.", {

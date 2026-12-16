@@ -4,6 +4,7 @@ import { findPluginWorkerUnavailableError } from "../../plugin-worker-unavailabl
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { assertSupportedConnection } from "../connections/setup-policy.js";
+import { ADD_APP_URL, CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createGitHubGrantContinuity } from "../github-grant-continuity.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
@@ -243,8 +244,12 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
           throw unprocessable("GitHub authorization must be connected", {
             code: "oauth_reauthorization_required",
           });
+        // A person's health check also repairs bindings Cloud may have lost.
+        // Background checks recur every 15 minutes, so they re-register only
+        // after the installation set changes or a binding sync is still owed.
         for (const grant of grantsToCheck)
-          await refreshManagedGitHubGrantAccess(connection, grant, actor);
+          await refreshManagedGitHubGrantAccess(connection, grant, actor, undefined,
+            actor?.actorType === "system" ? "changed" : "always");
       } else if (isBrowserUseConnection(connection) || nativeProviderCatalogFor(connection) || restConnectorFor(connection)
         || connection.transport === "plugin") {
         // A plugin-served connector is healthy when its tools can be listed
@@ -354,7 +359,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         code: failure.code,
         connection: toConnection(updated),
         runtimeSlot,
-        setupUrl: connectionSetupUrl(connection),
+        setupUrl: failure.code === CREDENTIAL_DESTINATION_CHANGED ? ADD_APP_URL : connectionSetupUrl(connection),
         reconnectUrl: connectionReconnectUrl(connection),
         ...githubRecovery,
         ...unreachableServerRemediation(error, actor),

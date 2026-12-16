@@ -3,13 +3,16 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type Issue, type IssueSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
+import { recentTasksApi } from "@/api/recentTasks";
 import { queryKeys } from "@/lib/queryKeys";
 import {
+  RECENT_TASKS_RESYNC_EVENT,
   RECENT_TASKS_UPDATED_EVENT,
+  applyServerRecentTasks,
+  beginRecentTasksFetch,
   getRecentTasksStorageKey,
+  importLegacyRecentTasks,
   mergeRecentTaskSnapshot,
-  migrateRecentTasks,
-  pruneRecentTasks,
   readRecentTasks,
   updateRecentTaskSnapshots,
   type RecentTaskEntry,
@@ -56,41 +59,50 @@ export function useRecentTasks({
   const setEntries = (next: RecentTaskEntry[]) => setSnapshot({ storageKey, entries: next });
 
   useEffect(() => {
-    if (storageKey && companyId) migrateRecentTasks(storageKey, companyId);
     setEntries(storageKey && companyId ? readRecentTasks(storageKey, companyId) : []);
-  }, [companyId, storageKey]);
-
-  useEffect(() => {
     if (!storageKey || !companyId) return;
-
-    const sync = () => setEntries(readRecentTasks(storageKey, companyId));
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === storageKey) sync();
-    };
     const onRecentTasksUpdated = (event: Event) => {
       const detail = (event as CustomEvent<RecentTasksUpdatedDetail>).detail;
       if (detail?.storageKey === storageKey) setEntries(detail.entries);
     };
-
-    window.addEventListener("storage", onStorage);
     window.addEventListener(RECENT_TASKS_UPDATED_EVENT, onRecentTasksUpdated);
-    return () => {
-      window.removeEventListener("storage", onStorage);
-      window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, onRecentTasksUpdated);
-    };
+    return () => window.removeEventListener(RECENT_TASKS_UPDATED_EVENT, onRecentTasksUpdated);
   }, [companyId, storageKey]);
+
+  // The server keeps the list, so every client shows the same Recents. Live
+  // `recent_tasks.*` activity for this person invalidates the query.
+  const listKey = queryKeys.recentTasks.list(companyId ?? "__none__", userId);
+  const listQuery = useQuery({
+    queryKey: listKey,
+    queryFn: async ({ signal }) => {
+      const fetchToken = beginRecentTasksFetch(getRecentTasksStorageKey(companyId!, userId));
+      // A browser that kept Recents locally imports them once.
+      const imported = await importLegacyRecentTasks(companyId!, userId);
+      const list = imported ?? await recentTasksApi.list(companyId!, { signal });
+      return { ...list, fetchToken };
+    },
+    enabled: Boolean(companyId),
+    staleTime: 30_000,
+  });
+  const serverList = listQuery.data;
+  useEffect(() => {
+    if (!storageKey || !companyId) return;
+    const onResync = (event: Event) => {
+      if ((event as CustomEvent<{ storageKey: string }>).detail?.storageKey !== storageKey) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.recentTasks.list(companyId, userId) });
+    };
+    window.addEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
+    return () => window.removeEventListener(RECENT_TASKS_RESYNC_EVENT, onResync);
+  }, [companyId, queryClient, storageKey, userId]);
+  useEffect(() => {
+    if (storageKey && companyId && serverList) {
+      applyServerRecentTasks(storageKey, companyId, serverList.entries, serverList.fetchToken);
+    }
+  }, [companyId, serverList, storageKey]);
 
   const recentIds = useMemo(() => entries.map((entry) => entry.id).sort(), [entries]);
   const queryIds = useMemo(() => pinnedTaskIds.length ? [...new Set([...recentIds, ...pinnedTaskIds])].sort() : recentIds, [recentIds, pinnedTaskIds]);
-  const scope = JSON.stringify([storageKey, recentIds, queryIds]);
   const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
-  // A cached omission predates IDs that the user has just added back. Only a
-  // response completed during this visit to the batch may remove those IDs.
-  const batchVisit = useMemo(() => ({
-    initialUpdateCount: queryClient.getQueryState(summaryKey)?.dataUpdateCount ?? 0,
-    // The serialized scope includes the account, company, and sorted ID set.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [queryClient, scope]);
   const summaryQuery = useQuery({
     queryKey: summaryKey,
     queryFn: async ({ signal }) => {
@@ -118,10 +130,6 @@ export function useRecentTasks({
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === companyId
       && previousQuery?.queryKey[3] === (userId ?? "__local_board__") ? previous : undefined,
   });
-  // Observe completion even when structural sharing preserves the data object.
-  // The successful-update counter itself is only available on the cache state.
-  const fetchingSummaries = summaryQuery.isFetching;
-  const updateCount = queryClient.getQueryState(summaryKey)?.dataUpdateCount ?? 0;
   const summaries = summaryQuery.isSuccess ? summaryQuery.data : undefined;
   const [lastConfirmed, setLastConfirmed] = useState<{
     storageKey: string | null;
@@ -141,35 +149,36 @@ export function useRecentTasks({
     const issue = confirmed.get(id);
     return issue ? [issue] : [];
   }), [confirmed, denied, pinnedTaskIds]);
-  // A local entry is only a candidate. Neither imported provenance nor a
-  // persisted browser snapshot proves activity for the current account; the
-  // server confirms it (participation, a read state from opening it, or a
+  // A stored entry is only a candidate. The navigation summary confirms it (participation, a read state from opening it, or a
   // manual routine run the viewer started).
   const refreshedEntries = useMemo(() => entries.flatMap((entry) => {
     const issue = confirmed.get(entry.id);
     if (!issue || recentEligibility(issue) !== true || issue.isArchivedForMe) return [];
     return [{ ...mergeRecentTaskSnapshot(entry, issue), isUnreadForMe: issue.isUnreadForMe }];
   }), [entries, confirmed]);
-  const processed = useRef<{ visit: typeof batchVisit; revision: number } | null>(null);
-
   useEffect(() => {
     if (!storageKey || !companyId || !summaries || summaryQuery.isPlaceholderData) return;
-    if (processed.current?.visit === batchVisit && processed.current.revision === updateCount) return;
-    processed.current = { visit: batchVisit, revision: updateCount };
-    // Older cached summaries without the new projection cannot prove either
-    // eligibility or ineligibility. Keep those candidates until a current read.
-    const returnedIds = new Set(summaries.filter((issue) => issue.companyId === companyId && recentEligibility(issue) !== false && !issue.isArchivedForMe).map((issue) => issue.id));
     updateRecentTaskSnapshots(storageKey, companyId, summaries);
-    const omittedIds = new Set(recentIds.filter((id) => !returnedIds.has(id)));
-    if (omittedIds.size && updateCount <= batchVisit.initialUpdateCount) {
-      void summaryQuery.refetch({ cancelRefetch: false });
-      return;
-    }
-    // Never prune IDs added after this particular batch was requested.
-    pruneRecentTasks(storageKey, companyId, omittedIds);
-    // A storage notification must not republish the same successful revision.
+  }, [companyId, summaries, summaryQuery.isPlaceholderData, storageKey]);
+
+  // New activity on a task that the loaded batch omits or calls ineligible
+  // (for example a task just opened or started again) asks for a fresh batch,
+  // because the cached answer predates that activity.
+  const lastActivity = useRef<{ storageKey: string | null; recordedAt: Map<string, number> }>({ storageKey, recordedAt: new Map() });
+  useEffect(() => {
+    const previous = lastActivity.current.storageKey === storageKey ? lastActivity.current.recordedAt : new Map<string, number>();
+    lastActivity.current = { storageKey, recordedAt: new Map(entries.map((entry) => [entry.id, entry.recordedAt])) };
+    if (previous.size === 0 || !summaries || summaryQuery.isPlaceholderData || summaryQuery.isFetching) return;
+    const loaded = new Map(summaries.map((issue) => [issue.id, issue]));
+    const needsFreshBatch = entries.some((entry) => {
+      const before = previous.get(entry.id);
+      if (before !== undefined && before >= entry.recordedAt) return false;
+      const issue = loaded.get(entry.id);
+      return !issue || recentEligibility(issue) !== true;
+    });
+    if (needsFreshBatch) void summaryQuery.refetch({ cancelRefetch: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [batchVisit, companyId, fetchingSummaries, scope, updateCount, summaries, storageKey, summaryQuery.isPlaceholderData]);
+  }, [entries, storageKey]);
 
   useEffect(() => {
     if (!storageKey || !companyId || !summaries) return;

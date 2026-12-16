@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { readNativeWorkspaceSyncReference, type NativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
@@ -36,26 +36,245 @@ export async function isLegacyWorkspaceTaskRelated(db: Pick<Db, "select">, input
   return false;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type MigrationRunRow = {
+  id: string;
+  companyId: string;
+  nativeIssueId: string | null;
+  resultJson: Record<string, unknown> | null;
+  runnerProfileJson: Record<string, unknown> | null;
+};
+
+type MigrationLeaseRow = {
+  id: string;
+  heartbeatRunId: string | null;
+  issueId: string | null;
+  providerLeaseId: string | null;
+  metadata: Record<string, unknown> | null;
+};
+
+function parseRecoveryLeaseIds(run: {
+  nativeIssueId: string | null;
+  resultJson: Record<string, unknown> | null;
+}): string[] | null {
+  const recovery = run.resultJson?.workspaceRestoreRecovery as { schema?: unknown; leaseIds?: unknown } | undefined;
+  const ids = recovery?.leaseIds;
+  if (recovery?.schema !== "paperclip.workspace-restore-recovery.v1" || !Array.isArray(ids) || !ids.length
+    || ids.some(id => typeof id !== "string" || !UUID_RE.test(id))
+    || new Set(ids).size !== ids.length || !run.nativeIssueId) return null;
+  return [...ids].sort();
+}
+
+function buildAllocationsFromLeases(
+  run: { id: string; nativeIssueId: string | null },
+  sortedIds: readonly string[],
+  leasesById: ReadonlyMap<string, MigrationLeaseRow>,
+): LegacyWorkspaceRecoverySource["recoveryAllocations"] {
+  const allocations = [];
+  for (const id of sortedIds) {
+    const lease = leasesById.get(id);
+    if (!lease || lease.heartbeatRunId !== run.id || lease.issueId !== run.nativeIssueId
+      || !lease.providerLeaseId || typeof lease.metadata?.remoteCwd !== "string"
+      || !lease.metadata.remoteCwd.startsWith("/")) return null;
+    allocations.push({ leaseId: id, providerLeaseId: lease.providerLeaseId, remoteCwd: lease.metadata.remoteCwd });
+  }
+  return allocations;
+}
+
 /** Record every declared source, or none: partial preservation cannot release
  * the task's recovery hold. The recovery owner separately verifies provenance,
  * provider termination and archive bytes before writing its receipts. */
 export async function readLegacyWorkspaceRecoveryAllocations(db: Pick<Db, "select">, run: {
   id: string; companyId: string; nativeIssueId: string | null; resultJson: Record<string, unknown> | null;
 }): Promise<LegacyWorkspaceRecoverySource["recoveryAllocations"]> {
-  const recovery = run.resultJson?.workspaceRestoreRecovery as { schema?: unknown; leaseIds?: unknown } | undefined;
-  const ids = recovery?.leaseIds;
-  if (recovery?.schema !== "paperclip.workspace-restore-recovery.v1" || !Array.isArray(ids) || !ids.length
-    || ids.some(id => typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))
-    || new Set(ids).size !== ids.length || !run.nativeIssueId) return null;
-  const allocations = [];
-  for (const id of [...ids].sort()) {
-    const [lease] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata })
-      .from(environmentLeases).where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.id, id),
-        eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.issueId, run.nativeIssueId)));
-    if (!lease?.providerLeaseId || typeof lease.metadata?.remoteCwd !== "string" || !lease.metadata.remoteCwd.startsWith("/")) return null;
-    allocations.push({ leaseId: id as string, providerLeaseId: lease.providerLeaseId, remoteCwd: lease.metadata.remoteCwd });
+  const sortedIds = parseRecoveryLeaseIds(run);
+  if (!sortedIds) return null;
+  const leaseRows = await db.select({
+    id: environmentLeases.id, heartbeatRunId: environmentLeases.heartbeatRunId, issueId: environmentLeases.issueId,
+    providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata,
+  }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, run.companyId), inArray(environmentLeases.id, sortedIds),
+    eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.issueId, run.nativeIssueId!),
+  ));
+  return buildAllocationsFromLeases(run, sortedIds, new Map(leaseRows.map(row => [row.id, row])));
+}
+
+export type MigratedLegacyWorkspaceLookup =
+  | { status: "none" }
+  | { status: "invalid" }
+  | { status: "migrated"; source: LegacyWorkspaceRecoverySource };
+
+/**
+ * Batched lookup backing both `readMigratedLegacyWorkspaceSource` and
+ * `verifiedWorkspaceRepairRunIds` so migrated legacy workspaces stay O(1)
+ * with a single validation path.
+ */
+export async function readMigratedLegacyWorkspaceSourcesForRuns(
+  db: Pick<Db, "select">,
+  companyId: string,
+  entries: ReadonlyArray<{
+    runId: string;
+    reference: NativeWorkspaceSyncReference | null;
+    run?: MigrationRunRow;
+  }>,
+  options?: { knownWorkspaceMetadataById?: ReadonlyMap<string, Record<string, unknown> | null> },
+): Promise<Map<string, MigratedLegacyWorkspaceLookup>> {
+  const results = new Map<string, MigratedLegacyWorkspaceLookup>();
+  if (!entries.length) return results;
+
+  const missingRunIds = [...new Set(entries.flatMap(entry => (entry.run ? [] : [entry.runId])))];
+  const fetchedRuns = missingRunIds.length
+    ? await db.select({
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, nativeIssueId: heartbeatRuns.nativeIssueId,
+      resultJson: sql<Record<string, unknown>>`jsonb_build_object('workspaceRestoreRecovery', ${heartbeatRuns.resultJson}->'workspaceRestoreRecovery')`,
+      runnerProfileJson: sql<Record<string, unknown>>`jsonb_build_object(
+        'legacyWorkspaceRecoveryMigration', ${heartbeatRuns.runnerProfileJson}->'legacyWorkspaceRecoveryMigration',
+        'finalizedWorkspaceRecoveryMigration', ${heartbeatRuns.runnerProfileJson}->'finalizedWorkspaceRecoveryMigration',
+        'nativeWorkspaceSync', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync',
+        'remoteWorkspace', ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace')`,
+    }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, missingRunIds)))
+    : [];
+  const runById = new Map<string, MigrationRunRow>(fetchedRuns.map(row => [row.id, row]));
+  for (const entry of entries) if (entry.run) runById.set(entry.runId, entry.run);
+
+  type Candidate = {
+    runId: string;
+    reference: NativeWorkspaceSyncReference | null;
+    run: MigrationRunRow | undefined;
+    runMarker: { workspaceId?: unknown } | undefined;
+    workspaceId: string;
+  };
+  const candidates: Candidate[] = [];
+  const missingWorkspaceIds = new Set<string>();
+
+  for (const entry of entries) {
+    const run = runById.get(entry.runId);
+    const runMarker = run?.runnerProfileJson?.[entry.reference?.state === "finalized"
+      ? "finalizedWorkspaceRecoveryMigration" : "legacyWorkspaceRecoveryMigration"] as { workspaceId?: unknown } | undefined;
+    if (entry.reference?.state === "finalized" && runMarker == null) {
+      results.set(entry.runId, { status: "none" });
+      continue;
+    }
+    if (entry.reference?.state === "finalized"
+      && !isDeepStrictEqual(entry.reference, readNativeWorkspaceSyncReference(run?.runnerProfileJson?.nativeWorkspaceSync))) {
+      results.set(entry.runId, { status: "invalid" });
+      continue;
+    }
+    const workspaceId = entry.reference?.workspaceId ?? runMarker?.workspaceId;
+    if (typeof workspaceId !== "string" || !UUID_RE.test(workspaceId)) {
+      results.set(entry.runId, { status: "none" });
+      continue;
+    }
+    if (!options?.knownWorkspaceMetadataById?.has(workspaceId)) missingWorkspaceIds.add(workspaceId);
+    candidates.push({ runId: entry.runId, reference: entry.reference, run, runMarker, workspaceId });
   }
-  return allocations;
+  if (!candidates.length) return results;
+
+  const workspaceMetaById = new Map<string, Record<string, unknown> | null>(options?.knownWorkspaceMetadataById ?? []);
+  if (missingWorkspaceIds.size) {
+    const wsRows = await db.select({ id: executionWorkspaces.id, metadata: executionWorkspaces.metadata })
+      .from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, companyId), inArray(executionWorkspaces.id, [...missingWorkspaceIds])));
+    for (const row of wsRows) workspaceMetaById.set(row.id, row.metadata);
+  }
+
+  type OpCandidate = Candidate & { operationId: string };
+  const opCandidates: OpCandidate[] = [];
+  for (const c of candidates) {
+    const wsMetadata = workspaceMetaById.get(c.workspaceId);
+    if (!readRemoteWorkspaceAuthority(wsMetadata)) {
+      results.set(c.runId, c.reference?.state === "finalized" && c.runMarker != null ? { status: "invalid" } : { status: "none" });
+      continue;
+    }
+    const marker = wsMetadata?.legacyWorkspaceRecoveryMigration as { schema?: unknown; operationId?: unknown } | undefined;
+    if (marker?.schema !== LEGACY_WORKSPACE_RECOVERY_MIGRATION || typeof marker.operationId !== "string" || !UUID_RE.test(marker.operationId)
+      || !isDeepStrictEqual(c.runMarker, { schema: LEGACY_WORKSPACE_RECOVERY_MIGRATION, operationId: marker.operationId, workspaceId: c.workspaceId })) {
+      results.set(c.runId, { status: "invalid" });
+      continue;
+    }
+    opCandidates.push({ ...c, operationId: marker.operationId });
+  }
+  if (!opCandidates.length) return results;
+
+  const operationIds = [...new Set(opCandidates.map(c => c.operationId))];
+  const opRows = await db.select({
+    id: workspaceOperations.id, executionWorkspaceId: workspaceOperations.executionWorkspaceId, metadata: workspaceOperations.metadata,
+  }).from(workspaceOperations).where(and(
+    eq(workspaceOperations.companyId, companyId), inArray(workspaceOperations.id, operationIds),
+    eq(workspaceOperations.phase, "remote_workspace_migration"), eq(workspaceOperations.status, "succeeded"),
+  ));
+  const opByKey = new Map(opRows.map(row => [`${row.executionWorkspaceId}:${row.id}`, row.metadata]));
+
+  type LeaseCandidate = OpCandidate & { source: LegacyWorkspaceRecoverySource; runLeaseIds: string[] | null };
+  const leaseCandidates: LeaseCandidate[] = [];
+  const allLeaseIds = new Set<string>();
+  const allLeaseRunIds = new Set<string>();
+
+  for (const c of opCandidates) {
+    const opMetadata = opByKey.get(`${c.workspaceId}:${c.operationId}`);
+    const sources = opMetadata?.legacyRecoverySources;
+    const source = Array.isArray(sources) ? sources.find(item => item && typeof item === "object"
+      && item.runId === c.runId && typeof item.issueId === "string" && isDeepStrictEqual(item.reference, c.reference)) as LegacyWorkspaceRecoverySource | undefined : undefined;
+    if (!source || source.issueId !== c.run?.nativeIssueId) {
+      results.set(c.runId, { status: "invalid" });
+      continue;
+    }
+    if (!c.reference && (c.run?.runnerProfileJson?.nativeWorkspaceSync != null || c.run?.runnerProfileJson?.remoteWorkspace != null)) {
+      results.set(c.runId, { status: "invalid" });
+      continue;
+    }
+    const runLeaseIds = !c.reference && c.run ? parseRecoveryLeaseIds(c.run) : null;
+    if (runLeaseIds) {
+      allLeaseRunIds.add(c.runId);
+      for (const id of runLeaseIds) allLeaseIds.add(id);
+    }
+    if (source.recoveryAllocations) {
+      let validIds = true;
+      for (const allocation of source.recoveryAllocations) {
+        if (typeof allocation.leaseId !== "string" || !UUID_RE.test(allocation.leaseId)) { validIds = false; break; }
+        allLeaseIds.add(allocation.leaseId);
+      }
+      if (!validIds) { results.set(c.runId, { status: "invalid" }); continue; }
+      allLeaseRunIds.add(c.runId);
+    }
+    leaseCandidates.push({ ...c, source, runLeaseIds });
+  }
+
+  const leaseRows = allLeaseIds.size
+    ? await db.select({
+      id: environmentLeases.id, heartbeatRunId: environmentLeases.heartbeatRunId, issueId: environmentLeases.issueId,
+      providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata,
+    }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, companyId),
+      inArray(environmentLeases.id, [...allLeaseIds]),
+      inArray(environmentLeases.heartbeatRunId, [...allLeaseRunIds]),
+    ))
+    : [];
+  const leasesById = new Map<string, MigrationLeaseRow>(leaseRows.map(row => [row.id, row]));
+
+  for (const c of leaseCandidates) {
+    if (!c.reference) {
+      const actualAllocations = c.run && c.runLeaseIds ? buildAllocationsFromLeases(c.run, c.runLeaseIds, leasesById) : null;
+      if (!isDeepStrictEqual(c.source.recoveryAllocations ?? null, actualAllocations)) {
+        results.set(c.runId, { status: "invalid" });
+        continue;
+      }
+    }
+    if (c.source.recoveryAllocations) {
+      let valid = true;
+      for (const allocation of c.source.recoveryAllocations) {
+        const lease = leasesById.get(allocation.leaseId);
+        if (!lease || lease.heartbeatRunId !== c.runId || lease.issueId !== c.source.issueId
+          || lease.providerLeaseId !== allocation.providerLeaseId || lease.metadata?.remoteCwd !== allocation.remoteCwd) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) { results.set(c.runId, { status: "invalid" }); continue; }
+    }
+    results.set(c.runId, { status: "migrated", source: c.source });
+  }
+  return results;
 }
 
 /** This receipt changes where recovery may save files; it never certifies that
@@ -64,62 +283,11 @@ export async function readLegacyWorkspaceRecoveryAllocations(db: Pick<Db, "selec
 export async function readMigratedLegacyWorkspaceSource(db: Pick<Db, "select">, input: {
   companyId: string; runId: string; reference: NativeWorkspaceSyncReference | null;
 }): Promise<LegacyWorkspaceRecoverySource | null> {
-  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
-    nativeIssueId: heartbeatRuns.nativeIssueId,
-    resultJson: sql<Record<string, unknown>>`jsonb_build_object('workspaceRestoreRecovery', ${heartbeatRuns.resultJson}->'workspaceRestoreRecovery')`,
-    runnerProfileJson: sql<Record<string, unknown>>`jsonb_build_object(
-      'legacyWorkspaceRecoveryMigration', ${heartbeatRuns.runnerProfileJson}->'legacyWorkspaceRecoveryMigration',
-      'finalizedWorkspaceRecoveryMigration', ${heartbeatRuns.runnerProfileJson}->'finalizedWorkspaceRecoveryMigration',
-      'nativeWorkspaceSync', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync',
-      'remoteWorkspace', ${heartbeatRuns.runnerProfileJson}->'remoteWorkspace')`,
-  }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
-  ));
-  const runMarker = run?.runnerProfileJson?.[input.reference?.state === "finalized"
-    ? "finalizedWorkspaceRecoveryMigration" : "legacyWorkspaceRecoveryMigration"] as { workspaceId?: unknown } | undefined;
-  if (input.reference?.state === "finalized" && runMarker == null) return null;
-  if (input.reference?.state === "finalized" && !isDeepStrictEqual(input.reference, readNativeWorkspaceSyncReference(run?.runnerProfileJson?.nativeWorkspaceSync)))
-    throw new Error("legacy_workspace_migration_receipt_invalid");
-  const workspaceId = input.reference?.workspaceId ?? runMarker?.workspaceId;
-  if (typeof workspaceId !== "string") return null;
-  const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
-    eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, workspaceId),
-  ));
-  if (!readRemoteWorkspaceAuthority(workspace?.metadata)) {
-    if (input.reference?.state === "finalized" && runMarker != null) throw new Error("legacy_workspace_migration_receipt_invalid");
-    return null;
-  }
-  const marker = workspace?.metadata?.legacyWorkspaceRecoveryMigration as { schema?: unknown; operationId?: unknown } | undefined;
-  if (marker?.schema !== LEGACY_WORKSPACE_RECOVERY_MIGRATION || typeof marker.operationId !== "string")
-    throw new Error("legacy_workspace_migration_receipt_invalid");
-  if (!isDeepStrictEqual(runMarker, {
-    schema: LEGACY_WORKSPACE_RECOVERY_MIGRATION, operationId: marker.operationId, workspaceId,
-  })) throw new Error("legacy_workspace_migration_receipt_invalid");
-  const [operation] = await db.select({ metadata: workspaceOperations.metadata }).from(workspaceOperations).where(and(
-    eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.executionWorkspaceId, workspaceId),
-    eq(workspaceOperations.id, marker.operationId), eq(workspaceOperations.phase, "remote_workspace_migration"),
-    eq(workspaceOperations.status, "succeeded"),
-  ));
-  const sources = operation?.metadata?.legacyRecoverySources;
-  const source = Array.isArray(sources) ? sources.find(source => source && typeof source === "object"
-    && source.runId === input.runId && typeof source.issueId === "string" && isDeepStrictEqual(source.reference, input.reference)) : null;
-  if (source && source.issueId !== run?.nativeIssueId) throw new Error("legacy_workspace_migration_receipt_invalid");
-  if (source && !input.reference && (run?.runnerProfileJson?.nativeWorkspaceSync != null
-    || run?.runnerProfileJson?.remoteWorkspace != null
-    || !isDeepStrictEqual(source.recoveryAllocations ?? null, run ? await readLegacyWorkspaceRecoveryAllocations(db, run) : null)))
-    throw new Error("legacy_workspace_migration_receipt_invalid");
-  if (source?.recoveryAllocations) {
-    for (const allocation of source.recoveryAllocations) {
-      const [lease] = await db.select({ providerLeaseId: environmentLeases.providerLeaseId, metadata: environmentLeases.metadata })
-        .from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
-          eq(environmentLeases.id, allocation.leaseId), eq(environmentLeases.heartbeatRunId, input.runId),
-          eq(environmentLeases.issueId, source.issueId)));
-      if (!lease || lease.providerLeaseId !== allocation.providerLeaseId || lease.metadata?.remoteCwd !== allocation.remoteCwd)
-        throw new Error("legacy_workspace_migration_receipt_invalid");
-    }
-  }
-  if (!source) throw new Error("legacy_workspace_migration_receipt_invalid");
-  return source as LegacyWorkspaceRecoverySource;
+  const lookup = (await readMigratedLegacyWorkspaceSourcesForRuns(db, input.companyId, [
+    { runId: input.runId, reference: input.reference },
+  ])).get(input.runId);
+  if (lookup?.status === "invalid") throw new Error("legacy_workspace_migration_receipt_invalid");
+  return lookup?.status === "migrated" ? lookup.source : null;
 }
 
 export async function hasMigratedLegacyWorkspaceSource(...args: Parameters<typeof readMigratedLegacyWorkspaceSource>) {

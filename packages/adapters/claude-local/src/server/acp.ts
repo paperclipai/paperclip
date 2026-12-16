@@ -38,6 +38,7 @@ import {
   asBoolean,
   asNumber,
   asString,
+  commandPathCandidates,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
 import { resolveEnvBillingIdentity, resolveManagedApiKeyBilling } from "./acp-billing.js";
@@ -181,12 +182,13 @@ export function resolveClaudeAcpBillingIdentity(
 ): { provider: string; biller: string; billingType: AdapterBillingType; preferRequestedModel?: true } {
   const connection = resolveManagedApiKeyBilling(ctx.config);
   if (connection) return connection;
-  const envConfig = parseObject(parseObject(ctx.config).env);
+  const config = parseObject(ctx.config);
+  const envConfig = parseObject(config.env);
   const target = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
     legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
   });
-  const considerHostEnv = target?.kind !== "remote";
+  const considerHostEnv = target?.kind !== "remote" && !config.managedAiConnection;
   const readEnvValue = (key: string): string => {
     const fromConfig = envConfig[key];
     if (typeof fromConfig === "string" && fromConfig.trim()) return fromConfig.trim();
@@ -381,11 +383,19 @@ export function classifyClaudeTerminalSessionFailure(
   };
 }
 
+const classifyClaudeOutputSafetyNotice: NonNullable<AcpxEngineExecutorOptions["classifyOutputSafetyNotice"]> = (event) => {
+  if (event.tag !== "agent_message_chunk" || event.messageId) return null;
+  const safeguardRetry = /^\*\*Notice:\*\* [^\r\n]+['’]s safeguards stopped the response above · continuing once with that noted$/;
+  if (!safeguardRetry.test(event.text.trim())) return null;
+  return { eventType: "claude_safeguard_retry", title: "Claude safeguard retry" };
+};
+
 function withClaudeAcpDefaults(options: ClaudeAcpExecutorOptions): AcpxEngineExecutorOptions {
   return {
     resolveBillingIdentity: resolveClaudeAcpBillingIdentity,
     prepareRemoteManagedHome: prepareClaudeRemoteManagedHome,
     classifyTerminalSessionFailure: classifyClaudeTerminalSessionFailure,
+    classifyOutputSafetyNotice: classifyClaudeOutputSafetyNotice,
     ...options,
     adapterType: "claude_local",
     moduleDir,
@@ -429,29 +439,39 @@ export function mapClaudeAcpAuthErrorCode(
   };
 }
 
-/**
- * Mirror the CLI lane's minimum-version check (`execute.ts`) for the Claude
- * Code bundled with the local ACP bridge. Without it an unsupported model
- * fails only as a generic terminal service failure. A remote target, a custom
- * agentCommand, or CLAUDE_CODE_EXECUTABLE brings its own Claude Code.
- */
-async function bundledClaudeCodeVersionFailure(
-  ctx: AdapterExecutionContext,
+/** A custom bridge or executable brings its own Claude Code. */
+async function localClaudeAcpVersionMismatch(
   config: Record<string, unknown>,
-  target: ReturnType<typeof readAdapterExecutionTarget>,
-): Promise<AdapterExecutionResult | null> {
+  readBundledVersion: () => Promise<string | null> = readBundledClaudeCodeVersion,
+): Promise<{ model: string; minimumCliVersion: string; bundledCliVersion: string } | null> {
   const model = asString(config.model, "");
   const minimumCliVersion = minimumClaudeCliVersionForModel(model);
   if (
     !minimumCliVersion ||
-    target?.kind === "remote" ||
     firstNonEmptyString(config.agentCommand) ||
     firstNonEmptyString(parseObject(config.env).CLAUDE_CODE_EXECUTABLE)
   ) {
     return null;
   }
-  const bundledCliVersion = await readBundledClaudeCodeVersion();
+  const bundledCliVersion = await readBundledVersion();
   if (!bundledCliVersion || claudeCliVersionAtLeast(bundledCliVersion, minimumCliVersion)) return null;
+  return { model, minimumCliVersion, bundledCliVersion };
+}
+
+/** Share one lazy SDK version read across an eligibility check for several tasks. */
+export function createLocalClaudeAcpVersionCheck() {
+  let version: Promise<string | null> | undefined;
+  return (config: Record<string, unknown>) =>
+    localClaudeAcpVersionMismatch(config, () => version ??= readBundledClaudeCodeVersion());
+}
+
+async function bundledClaudeCodeVersionFailure(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+): Promise<AdapterExecutionResult | null> {
+  const mismatch = await localClaudeAcpVersionMismatch(config);
+  if (!mismatch) return null;
+  const { model, minimumCliVersion, bundledCliVersion } = mismatch;
   const errorMessage =
     `${model} requires Claude Code ${minimumCliVersion} or newer; the ACP lane runs the bundled Claude Code ${bundledCliVersion}. ` +
     "Set CLAUDE_CODE_EXECUTABLE in the agent env to a newer Claude Code, or set engine=cli, before retrying.";
@@ -466,6 +486,7 @@ async function bundledClaudeCodeVersionFailure(
     model,
     resultJson: {
       stopReason: "claude_cli_version_incompatible",
+      claudeCodeEngine: "acp",
       requiredClaudeCodeVersion: minimumCliVersion,
       detectedClaudeCodeVersion: bundledCliVersion,
     },
@@ -486,7 +507,7 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
       legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
     });
     const config = buildClaudeAcpConfig(ctx.config, target?.kind === "remote" ? {} : process.env);
-    const versionFailure = await bundledClaudeCodeVersionFailure(ctx, config, target);
+    const versionFailure = target?.kind === "remote" ? null : await bundledClaudeCodeVersionFailure(ctx, config);
     if (versionFailure) return versionFailure;
     const result = await currentExecutor({ ...ctx, config });
     return mapClaudeAcpAuthErrorCode(result);
@@ -523,8 +544,9 @@ async function findCommandOnPath(binName: string): Promise<string | null> {
   const pathValue = process.env.PATH ?? "";
   for (const segment of pathValue.split(path.delimiter)) {
     if (!segment) continue;
-    const candidate = path.join(segment, binName);
-    if (await pathExists(candidate)) return candidate;
+    for (const candidate of commandPathCandidates(segment, binName, { includeBareName: true })) {
+      if (await pathExists(candidate)) return candidate;
+    }
   }
   return null;
 }

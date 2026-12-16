@@ -107,7 +107,7 @@ async function acceptBootstrapInvite(page: Page, inviteUrl: string) {
   await expect(page.getByRole("heading", { name: "Bootstrap complete" })).toBeVisible({
     timeout: 20_000,
   });
-  await page.getByRole("link", { name: "Open board" }).click();
+  await page.getByRole("link", { name: "Open Paperclip" }).click();
 }
 
 async function createCompanyForSession(page: Page, nextCompanyName: string) {
@@ -152,7 +152,7 @@ async function acceptHumanInvite(page: Page) {
   await expect(page.getByRole("heading", { name: "You joined the company" })).toBeVisible({
     timeout: 20_000,
   });
-  await page.getByRole("link", { name: "Open board" }).click();
+  await page.getByRole("link", { name: "Open Paperclip" }).click();
 }
 
 async function sessionJsonRequest<T>(

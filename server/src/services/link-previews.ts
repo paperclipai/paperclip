@@ -23,7 +23,7 @@ export function createLinkPreviewService(providers: readonly LinkPreviewProvider
   function remember(key: string, entry: StoredLinkPreview) {
     if ((cache.get(key)?.checkedAt ?? -Infinity) > entry.checkedAt) return;
     cache.delete(key);
-    while (cache.size >= (options.maxEntries ?? 1_000)) cache.delete(cache.keys().next().value!);
+    while (cache.size >= (options.maxEntries ?? 4_000)) cache.delete(cache.keys().next().value!);
     cache.set(key, entry);
   }
   const keyOf = (scope: LinkPreviewScope, url: string) => JSON.stringify([scope.companyId, scope.userId, url]);

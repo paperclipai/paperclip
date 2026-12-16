@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "slug": "apilayer-numverify",
+  "name": "Numverify",
+  "description": "Validate international and domestic phone numbers, look up carrier and line type, and list supported country dialing codes via the Numverify REST API.",
+  "categories": [
+    "data",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/apilayer-numverify.png"
+  },
+  "urlPatterns": [
+    "https://numverify.com/*",
+    "https://apilayer.net/api/*"
+  ],
+  "docsUrl": "https://numverify.com/documentation",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://numverify.com/documentation",
+    "read": [
+      "numverify_validate_phone",
+      "numverify_list_countries"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "apilayer-numverify-default-v1",
+    "version": 1,
+    "text": "Use Numverify read tools to validate phone numbers and inspect carrier, location, and line type (numverify_validate_phone) or list supported country dialing codes with pagination/search (numverify_list_countries); this connector is read-only and never modifies external accounts or phone records. Pass international numbers with country dialing prefix (or supply a 2-letter ISO country_code for national numbers), avoid redundant duplicate lookups to conserve monthly quota, and if a call fails or hits rate/quota limits, report the exact status and error without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Numverify",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Numverify using your APILayer Numverify API Access Key for phone validation and carrier lookup.",
+      "defaults": {
+        "serverUrl": "https://apilayer.net/api"
+      },
+      "guidanceMd": "Open your Numverify Dashboard (https://numverify.com/dashboard), copy your API Access Key, and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Numverify API Access Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Numverify API Access Key",
+          "secret": true,
+          "helperMd": "Find your API Access Key at https://numverify.com/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://numverify.com/dashboard",
+        "docs": "https://numverify.com/documentation"
+      }
+    }
+  ]
+}

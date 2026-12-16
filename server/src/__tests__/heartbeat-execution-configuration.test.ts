@@ -1,6 +1,8 @@
 import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
 import { createHash, randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
+import { recordS3Failure } from "../storage/s3-failure.js";
+import { promises as fs } from "node:fs";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { access, chmod, mkdir, readdir, readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -953,6 +955,42 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(finished.status).toBe("failed");
     expect(finished.error).toContain("referenced skill is unavailable");
     expect(input).toBeUndefined();
+  });
+
+  it.each(["configuration", "storage"])("keeps %s skill preparation failures actionable and prepares the same version after repair", async kind => {
+    const f = await seed(true);
+    const skill = await companySkillService(db).createLocalSkill(f.companyId, { name: "Referenced workflow", markdown: "# Workflow\nSaved instructions.\n" });
+    await db.update(issues).set({ description: `Use [workflow](skill://${skill.id}).` }).where(eq(issues.id, f.issueId));
+    const copy = fs.copyFile.bind(fs);
+    const error = Object.assign(new Error(`Fixture version copy failed: ${f.credential}`), {
+      name: kind === "storage" ? "ServiceUnavailable" : "AccessDenied", $metadata: { httpStatusCode: kind === "storage" ? 503 : 403 } });
+    recordS3Failure(error, "get_object");
+    const failure = vi.spyOn(fs, "copyFile").mockImplementation(async (...args) => {
+      if (String(args[1]).includes(`.${skill.currentVersionId}-`)) throw error;
+      return copy(...args);
+    });
+    const { finished, input } = await execute(f);
+    failure.mockRestore();
+    if (kind === "storage") {
+      expect(finished).toMatchObject({ status: "failed", errorCode: "storage_unavailable" });
+      const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId));
+      expect(runs).toContainEqual(expect.objectContaining({ status: "scheduled_retry", scheduledRetryReason: "storage_unavailable_wait" }));
+    } else {
+      expect(finished).toMatchObject({ status: "failed", errorCode: "configuration_incomplete", resultJson: {
+        configurationIncomplete: { reason: "skill_unavailable", skillKey: skill.key,
+          skillVersionId: skill.currentVersionId, detail: expect.stringContaining("Fixture version copy failed") },
+      } });
+      expect(finished.error).toContain("Fixture version copy failed");
+    }
+    expect(JSON.stringify({ error: finished.error, resultJson: finished.resultJson })).not.toContain(f.credential);
+    expect(finished.contextSnapshot?.skillVersions).toMatchObject({ [skill.key]: skill.currentVersionId });
+    expect(input).toBeUndefined();
+    const retry = await configuration(f, { provider: "codex", homeMode: "isolated" }, finished.contextSnapshot!);
+    const repaired = await retry.prepare();
+    expect(repaired.prepared).toBe(true);
+    if (!repaired.prepared) throw new Error("Skill repair did not finish");
+    expect(repaired.runtimeSkillEntries).toContainEqual(expect.objectContaining({ key: skill.key,
+      versionId: skill.currentVersionId, sourceStatus: "available" }));
   });
 });
 

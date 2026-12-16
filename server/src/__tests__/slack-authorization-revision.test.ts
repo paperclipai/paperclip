@@ -61,14 +61,42 @@ describeDatabase("Slack authorization revision", () => {
         toolName: `tool_${start + offset}`, effect: "include" as const, conditions: { allowed: ["read", "inspect"], text: "λ" },
       })));
     }
+    await db.execute(sql`analyze tool_profile_entries`);
     let reads = 0;
-    const measured = drizzle(db.$client, { logger: { logQuery: () => { reads++; } } }) as typeof db;
+    let capturedQuery = "";
+    let capturedParams: unknown[] = [];
+    const measured = drizzle(db.$client, {
+      logger: {
+        logQuery: (query, params) => {
+          reads++;
+          capturedQuery = query;
+          capturedParams = params;
+        },
+      },
+    }) as typeof db;
     const cpu = process.cpuUsage();
     const started = performance.now();
     const revision = await f.revision(measured);
     console.info(JSON.stringify({ entries: 47_930, reads, elapsedMs: performance.now() - started, cpuMicros: process.cpuUsage(cpu) }));
     expect(revision).toMatch(/^[0-9a-f]{64}$/);
     expect(reads).toBe(1);
+    const [explainRow] = await db.$client.unsafe(
+      `explain (format json) ${capturedQuery}`,
+      capturedParams as never[],
+    ) as Array<{ "QUERY PLAN": Array<{ Plan: Record<string, unknown> }> }>;
+    const planNodes: Array<Record<string, unknown>> = [];
+    const visitPlan = (node: Record<string, unknown>) => {
+      planNodes.push(node);
+      const children = node.Plans;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          if (child && typeof child === "object") visitPlan(child as Record<string, unknown>);
+        }
+      }
+    };
+    visitPlan(explainRow!["QUERY PLAN"][0]!.Plan);
+    expect(planNodes.some(node => node["Node Type"] === "Sort")).toBe(false);
+    expect(planNodes.some(node => node["Index Name"] === "tool_profile_entries_pkey")).toBe(false);
     expect(await f.revision()).toBe(revision);
     const canceled = await db.transaction(async tx => {
       await tx.execute(sql`set local statement_timeout = '1ms'`);
@@ -155,10 +183,21 @@ describeDatabase("Slack authorization revision", () => {
   it("distinguishes null, empty, Unicode, and delimited authorization values", async () => {
     const f = await fixture();
     const revisions = [await f.revision()];
-    for (const conditions of [{}, { text: "λ,{}" }, { text: "λ", other: "{}" }]) {
+    for (const conditions of [
+      {},
+      { text: "λ,{}" },
+      { text: "λ", other: "{}" },
+      { a: 1 },
+      { a: "1" },
+      { a: null },
+    ]) {
       await db.update(toolProfileEntries).set({ conditions }).where(eq(toolProfileEntries.id, f.entry.id));
       revisions.push(await f.revision());
     }
+    await db.update(toolProfileEntries).set({ toolName: "" }).where(eq(toolProfileEntries.id, f.entry.id));
+    revisions.push(await f.revision());
+    await db.update(toolProfileEntries).set({ toolName: "read" }).where(eq(toolProfileEntries.id, f.entry.id));
+    revisions.push(await f.revision());
     expect(new Set(revisions).size).toBe(revisions.length);
   });
 

@@ -12,7 +12,8 @@ export function parseTailscaleDevices(value: unknown): TailscaleDevice[] {
   const peers = "Peer" in value && value.Peer && typeof value.Peer === "object" ? Object.values(value.Peer) : [];
   return peers.flatMap((peer): TailscaleDevice[] => {
     if (!peer || typeof peer !== "object" || typeof peer.ID !== "string" || !peer.ID) return [];
-    const address = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs.find((ip: unknown) => typeof ip === "string" && isIP(ip)) : undefined;
+    const ips: string[] = Array.isArray(peer.TailscaleIPs) ? peer.TailscaleIPs.filter((ip: unknown): ip is string => typeof ip === "string" && isIP(ip) !== 0) : [];
+    const address = ips.find((ip) => isIP(ip) === 4) ?? ips[0];
     if (typeof address !== "string") return [];
     const hostname = typeof peer.DNSName === "string" ? peer.DNSName.replace(/\.$/, "") : address;
     return [{ id: peer.ID, name: typeof peer.HostName === "string" ? peer.HostName : hostname,

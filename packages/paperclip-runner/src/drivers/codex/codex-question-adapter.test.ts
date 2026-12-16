@@ -66,8 +66,8 @@ describe("Codex structured question adapter", () => {
       schema: "paperclip.question_set.v1",
       title: "Deployment",
       questions: [
-        { id: "environment", required: false, answerMode: "single_select" },
-        { id: "regions", required: true, answerMode: "multi_select" },
+        { id: "environment", required: false, answerMode: "single_select", customAnswer: { enabled: true } },
+        { id: "regions", required: true, answerMode: "multi_select", customAnswer: { enabled: true } },
         {
           id: "notes",
           required: false,
@@ -78,6 +78,14 @@ describe("Codex structured question adapter", () => {
     });
     expect(runtimeRequestKind("item/tool/requestUserInput")).toBe("user_input");
     expect(hasCodexQuestionForm("item/tool/requestUserInput", { questions: [] })).toBe(true);
+  });
+
+  it.each([{ isOther: false }, { allowOther: false }])("honors an explicit opt-out %j", (flags) => {
+    const form = normalizeCodexQuestionSet("item/tool/requestUserInput", {
+      questions: [{ id: "environment", question: "Where?", ...flags, options: [{ label: "Staging" }, { label: "Production" }] }],
+    });
+    expect(form?.questions).toHaveLength(1);
+    expect(form?.questions[0]?.customAnswer).toBeUndefined();
   });
 
   it("fails closed on a malformed native question form", () => {

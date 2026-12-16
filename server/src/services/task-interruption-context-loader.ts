@@ -1,0 +1,210 @@
+import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import {
+  agentWakeupRequests,
+  companies,
+  issues,
+  type Db,
+} from "@paperclipai/db";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
+
+export type ActiveInterruptionContextAndGates = {
+  agentRows: Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>;
+  projectRows: Array<{ id: string; pausedAt: Date | null; pauseReason: string | null }>;
+  pausedIssueIds: string[];
+  approvalIssueIds: string[];
+  questionIssueIds: string[];
+  company: { status: string; pauseReason: string | null } | null;
+};
+
+export async function loadActiveInterruptionContextAndGates(
+  db: Db,
+  companyId: string,
+  params: {
+    activeIds: readonly string[];
+    agentIds: readonly string[];
+    projectIds: readonly string[];
+  },
+): Promise<ActiveInterruptionContextAndGates> {
+  if (!params.activeIds.length) {
+    return {
+      agentRows: [],
+      projectRows: [],
+      pausedIssueIds: [],
+      approvalIssueIds: [],
+      questionIssueIds: [],
+      company: null,
+    };
+  }
+  const agentsSubquery = params.agentIds.length
+    ? sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>>`coalesce((
+        select jsonb_agg(jsonb_build_object(
+          'id', "agents"."id",
+          'status', "agents"."status",
+          'pauseReason', "agents"."pause_reason",
+          'adapterType', "agents"."adapter_type"
+        ))
+        from "agents"
+        where "agents"."company_id" = "companies"."id"
+          and "agents"."id" = any(${sql.param([...params.agentIds])}::uuid[])
+      ), '[]'::jsonb)`
+    : sql<Array<{ id: string; status: string; pauseReason: string | null; adapterType: string }>>`'[]'::jsonb`;
+
+  const projectsSubquery = params.projectIds.length
+    ? sql<Array<{ id: string; pausedAt: string | null; pauseReason: string | null }>>`coalesce((
+        select jsonb_agg(jsonb_build_object(
+          'id', "projects"."id",
+          'pausedAt', "projects"."paused_at",
+          'pauseReason', "projects"."pause_reason"
+        ))
+        from "projects"
+        where "projects"."company_id" = "companies"."id"
+          and "projects"."id" = any(${sql.param([...params.projectIds])}::uuid[])
+      ), '[]'::jsonb)`
+    : sql<Array<{ id: string; pausedAt: string | null; pauseReason: string | null }>>`'[]'::jsonb`;
+
+  const activeIdsParam = sql.param([...params.activeIds]);
+
+  const [row] = await db
+    .select({
+      companyStatus: companies.status,
+      companyPauseReason: companies.pauseReason,
+      agentRows: agentsSubquery,
+      projectRows: projectsSubquery,
+      pausedIssueIds: sql<string[]>`coalesce((
+        select jsonb_agg("issue_tree_hold_members"."issue_id")
+        from "issue_tree_hold_members"
+        inner join "issue_tree_holds"
+          on "issue_tree_holds"."company_id" = "issue_tree_hold_members"."company_id"
+          and "issue_tree_holds"."id" = "issue_tree_hold_members"."hold_id"
+        where "issue_tree_hold_members"."company_id" = "companies"."id"
+          and "issue_tree_hold_members"."issue_id" = any(${activeIdsParam}::uuid[])
+          and "issue_tree_holds"."status" = 'active'
+          and "issue_tree_holds"."mode" = 'pause'
+      ), '[]'::jsonb)`,
+      approvalIssueIds: sql<string[]>`coalesce((
+        select jsonb_agg("issue_approvals"."issue_id")
+        from "issue_approvals"
+        inner join "approvals"
+          on "approvals"."company_id" = "issue_approvals"."company_id"
+          and "approvals"."id" = "issue_approvals"."approval_id"
+        where "issue_approvals"."company_id" = "companies"."id"
+          and "issue_approvals"."issue_id" = any(${activeIdsParam}::uuid[])
+          and "approvals"."status" in ('pending', 'revision_requested')
+      ), '[]'::jsonb)`,
+      questionIssueIds: sql<string[]>`coalesce((
+        select jsonb_agg(distinct "issue_thread_interactions"."issue_id")
+        from "issue_thread_interactions"
+        where "issue_thread_interactions"."company_id" = "companies"."id"
+          and "issue_thread_interactions"."issue_id" = any(${activeIdsParam}::uuid[])
+          and "issue_thread_interactions"."kind" = 'ask_user_questions'
+          and "issue_thread_interactions"."status" = 'pending'
+          and ${activeIssueInteractionCondition()}
+      ), '[]'::jsonb)`,
+    })
+    .from(companies)
+    .where(eq(companies.id, companyId));
+
+  if (!row) {
+    return {
+      agentRows: [],
+      projectRows: [],
+      pausedIssueIds: [],
+      approvalIssueIds: [],
+      questionIssueIds: [],
+      company: null,
+    };
+  }
+  return {
+    agentRows: Array.isArray(row.agentRows) ? row.agentRows : [],
+    projectRows: Array.isArray(row.projectRows)
+      ? row.projectRows.map((project) => ({
+          id: project.id,
+          pausedAt: project.pausedAt ? new Date(project.pausedAt) : null,
+          pauseReason: project.pauseReason,
+        }))
+      : [],
+    pausedIssueIds: Array.isArray(row.pausedIssueIds) ? row.pausedIssueIds : [],
+    approvalIssueIds: Array.isArray(row.approvalIssueIds) ? row.approvalIssueIds : [],
+    questionIssueIds: Array.isArray(row.questionIssueIds) ? row.questionIssueIds : [],
+    company: { status: row.companyStatus, pauseReason: row.companyPauseReason },
+  };
+}
+
+export async function loadAdmissionWaits(
+  db: Db,
+  companyId: string,
+  startingIssueIdsWithoutRun: readonly string[],
+  wakeIssue: SQL<string>,
+  reasonSql: SQL<string | null>,
+) {
+  if (!startingIssueIdsWithoutRun.length) return [];
+  return db
+    .selectDistinctOn([wakeIssue], {
+      issueId: wakeIssue,
+      id: agentWakeupRequests.id,
+      status: agentWakeupRequests.status,
+      reason: reasonSql,
+      agentId: agentWakeupRequests.agentId,
+    })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      inArray(wakeIssue, [...startingIssueIdsWithoutRun]),
+    ))
+    .orderBy(wakeIssue, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id));
+}
+
+export async function loadInterruptWaits(
+  db: Db,
+  companyId: string,
+  interruptQueueIds: readonly string[],
+  wakeIssue: SQL<string>,
+  queuedInterruptRequestedAt: SQL<string | null>,
+) {
+  if (!interruptQueueIds.length) return [];
+  return db.select({
+    issueId: wakeIssue,
+    id: agentWakeupRequests.id,
+    requestedAt: agentWakeupRequests.requestedAt,
+    queuedInterruptRequestedAt,
+  })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      inArray(agentWakeupRequests.id, [...interruptQueueIds]),
+      sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+      sql`${agentWakeupRequests.payload}#>>'{queuedCommentInterrupt,actorId}' is not null`,
+    ));
+}
+
+export async function loadPersonRequestedRunIds(
+  db: Db,
+  companyId: string,
+  queuedContinuationIds: readonly string[],
+): Promise<Set<string>> {
+  if (!queuedContinuationIds.length) return new Set();
+  const rows = await db.select({ runId: agentWakeupRequests.runId })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      inArray(agentWakeupRequests.runId, [...queuedContinuationIds]),
+      sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
+    ));
+  return new Set(rows.flatMap((row) => (row.runId ? [row.runId] : [])));
+}
+
+export async function loadWaitingOnOpenSubtasks(
+  db: Db,
+  companyId: string,
+  parentIds: readonly string[],
+): Promise<Set<string>> {
+  if (!parentIds.length) return new Set();
+  const rows = await db.selectDistinct({ parentId: issues.parentId })
+    .from(issues)
+    .where(and(
+      eq(issues.companyId, companyId),
+      inArray(issues.parentId, [...parentIds]),
+      sql`${issues.status} not in ('done', 'cancelled')`,
+    ));
+  return new Set(rows.flatMap((row) => (row.parentId ? [row.parentId] : [])));
+}

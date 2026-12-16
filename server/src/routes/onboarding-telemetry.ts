@@ -11,8 +11,17 @@ import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_EVENTS_PER_WINDOW = 120;
 const MAX_TRACKED_ACTORS = 2_000;
+const MAX_CLIENT_CLOCK_SKEW_MS = 5 * 60_000;
 
 export const TELEMETRY_DELIVERED_HEADER = "X-Paperclip-Telemetry-Delivered";
+
+function resolveSafeOccurredAt(raw: string | undefined, serverNowMs: number): string | undefined {
+  if (!raw) return undefined;
+  const parsedMs = Date.parse(raw);
+  if (!Number.isFinite(parsedMs)) return undefined;
+  if (Math.abs(parsedMs - serverNowMs) > MAX_CLIENT_CLOCK_SKEW_MS) return undefined;
+  return new Date(parsedMs).toISOString();
+}
 
 export interface OnboardingTelemetryRouteOptions {
   windowMs?: number;
@@ -80,10 +89,16 @@ export function onboardingTelemetryRoutes(options: OnboardingTelemetryRouteOptio
       const delivered = isPostHogDirectTelemetryActive();
       if (delivered) {
         const properties = onboardingTelemetryEventToPostHogProperties(body);
-        trackCloudPostHogEvent(body.event, properties, {
-          userId: actor.actorId,
-          companyId: body.companyId ?? null,
-        });
+        const occurredAt = resolveSafeOccurredAt(body.occurredAt, now());
+        trackCloudPostHogEvent(
+          body.event,
+          properties,
+          {
+            userId: actor.actorId,
+            companyId: body.companyId ?? null,
+          },
+          occurredAt ? { occurredAt } : undefined,
+        );
       }
       res.setHeader(TELEMETRY_DELIVERED_HEADER, delivered ? "1" : "0");
       res.status(204).end();
