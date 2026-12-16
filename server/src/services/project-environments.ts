@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { and, eq, notInArray } from "drizzle-orm";
 import { agents, builtInManagedResources, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { ProjectEnvironmentOptions } from "@paperclipai/shared";
@@ -36,7 +37,7 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
   let preferred = environments.find(environment => environment.id === preferredEnvironmentId)
     ?? (!preferredEnvironmentId ? environments.find(environment => environment.driver === "local") : undefined);
   const forcedKubernetes = settings.general.executionMode === "kubernetes";
-  const managedOnly = settings.experimental.enableManagedSandboxOnly === true;
+  const managedOnly = managedSandboxRequired(settings.experimental);
   if (forcedKubernetes) {
     preferred = environments.find(environment => environment.driver === "sandbox" && environment.metadata?.managedKubernetesSandbox === true);
   } else if (managedOnly && (!preferred || preferred.driver === "local")) {

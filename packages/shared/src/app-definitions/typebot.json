@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "slug": "typebot",
+  "name": "Typebot",
+  "description": "Inspect Typebot workspaces, chatbots, submission results, and analytics, and create or publish typebots.",
+  "categories": [
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/typebot.svg"
+  },
+  "urlPatterns": [
+    "https://app.typebot.com/api/v1/*"
+  ],
+  "docsUrl": "https://docs.typebot.io/api-reference/authentication",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.typebot.io/api-reference/authentication",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "typebot_list_workspaces",
+      "typebot_get_workspace",
+      "typebot_list_typebots",
+      "typebot_get_typebot",
+      "typebot_list_results",
+      "typebot_get_analytics_stats"
+    ],
+    "write": [
+      "typebot_create_typebot",
+      "typebot_publish_typebot"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "typebot-default-v1",
+    "version": 1,
+    "title": "Tell agents to use Typebot",
+    "text": "Inspect workspaces and existing typebots before creating or publishing a bot. If a write returns an unknown outcome or times out, inspect the target workspace before retrying to avoid duplicate drafts or unintended publishes."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Typebot",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Typebot account with a personal API token.",
+      "defaults": {
+        "serverUrl": "https://app.typebot.com/api/v1"
+      },
+      "guidanceMd": "Create an API token in Typebot under Settings & Members → My account → API tokens. Paperclip stores the token in the encrypted vault and attaches it via Authorization: Bearer.",
+      "riskTier": "S3",
+      "askFirstRiskLevels": [],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Your Typebot API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter Typebot API token",
+          "secret": true,
+          "helperMd": "Create an API token in Typebot under Settings & Members → My account → API tokens."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.typebot.com",
+        "docs": "https://docs.typebot.io/api-reference/authentication"
+      }
+    }
+  ]
+}

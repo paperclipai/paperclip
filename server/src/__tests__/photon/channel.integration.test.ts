@@ -133,15 +133,24 @@ describe("iMessage Photon channel control plane", () => {
     );
   }, 30_000);
   afterEach(async () => {
-    await Promise.all(connectionEventWorkers.splice(0).map(worker => worker.stop()));
-    await Promise.all(coordinators.splice(0).map(coordinator => coordinator.stop()));
-    await Promise.all(services.splice(0).map((service) => service.shutdown()));
-    for (const id of companyIds.splice(0))
-      await db
-        .update(chatEndpoints)
-        .set({ status: "archived" })
-        .where(eq(chatEndpoints.companyId, id));
-    vi.restoreAllMocks();
+    try {
+      const results = [
+        ...(await Promise.allSettled(connectionEventWorkers.splice(0).map(worker => worker.stop()))),
+        ...(await Promise.allSettled(coordinators.splice(0).map(coordinator => coordinator.stop()))),
+        ...(await Promise.allSettled(services.splice(0).map((service) => service.shutdown()))),
+      ];
+      for (const id of companyIds.splice(0))
+        await db
+          .update(chatEndpoints)
+          .set({ status: "archived" })
+          .where(eq(chatEndpoints.companyId, id));
+      const firstRejection = results.find(
+        (result): result is PromiseRejectedResult => result.status === "rejected",
+      );
+      if (firstRejection) throw firstRejection.reason;
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
@@ -329,10 +338,12 @@ describe("iMessage Photon channel control plane", () => {
         endpoint.id,
         principal.principalId,
         1800,
+        null,
       );
       await service.confirmIdentityLink(
         new URL(intent.confirmationUrl).searchParams.get("token")!,
         person,
+        null,
       );
     };
     const start = async () => {

@@ -280,7 +280,7 @@ export function readAttentionHandledDetails(details: unknown): AttentionHandledD
 
 /** SQL: the entry names this person as the one a card was for. */
 export function handledForUserCondition(userId: string) {
-  return sql<boolean>`(${activityLog.details} ->> 'handledForUserId') = ${userId}`;
+  return sql<boolean>`((${activityLog.details} ->> 'handledForUserId') IS NOT NULL AND (${activityLog.details} ->> 'handledForUserId') = ${userId})`;
 }
 
 export function attentionReceiptService(db: Db) {

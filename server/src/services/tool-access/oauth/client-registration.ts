@@ -1,3 +1,4 @@
+import { destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthClientProtocol } from "./client.js";
 import { asRecord, oauthConfig, sameOAuthIssuer } from "./metadata.js";
@@ -135,22 +136,26 @@ export function createOAuthClientRegistration(db: Db, { now, options, store, get
         clientSecretExpiresAt,
       },
     };
-    const [updated] = await db
-      .update(toolConnections)
-      .set({
-        ownership: "dcr",
-        config: nextConfig,
-        transportConfig: nextConfig,
-        credentialSecretRefs: nextCredentialSecretRefs,
-        updatedAt: now(),
-      })
-      .where(
-        and(
-          eq(toolConnections.id, input.connection.id),
-          eq(toolConnections.companyId, input.connection.companyId),
-        ),
-      )
-      .returning();
+    const [updated] = await db.transaction(async (tx) => {
+      await lockConnectionAddress(tx, input.connection);
+      return tx
+        .update(toolConnections)
+        .set({
+          ownership: "dcr",
+          config: nextConfig,
+          transportConfig: nextConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
+          credentialSecretRefs: nextCredentialSecretRefs,
+          updatedAt: now(),
+        })
+        .where(
+          and(
+            eq(toolConnections.id, input.connection.id),
+            eq(toolConnections.companyId, input.connection.companyId),
+          ),
+        )
+        .returning();
+    });
     if (!updated) throw notFound("Tool connection not found");
     await syncCredentialBindings(updated);
     return updated;
@@ -205,22 +210,26 @@ async function adoptClientIdMetadataDocument(input: {
       input.connection.credentialSecretRefs.filter(
         (ref) => ref.configPath !== "oauth.client_secret",
       );
-    const [updated] = await db
-      .update(toolConnections)
-      .set({
-        authKind: "oauth",
-        config: nextConfig,
-        transportConfig: nextConfig,
-        credentialSecretRefs: nextCredentialSecretRefs,
-        updatedAt: now(),
-      })
-      .where(
-        and(
-          eq(toolConnections.id, input.connection.id),
-          eq(toolConnections.companyId, input.connection.companyId),
-        ),
-      )
-      .returning();
+    const [updated] = await db.transaction(async (tx) => {
+      await lockConnectionAddress(tx, input.connection);
+      return tx
+        .update(toolConnections)
+        .set({
+          authKind: "oauth",
+          config: nextConfig,
+          transportConfig: nextConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, input.connection, nextConfig),
+          credentialSecretRefs: nextCredentialSecretRefs,
+          updatedAt: now(),
+        })
+        .where(
+          and(
+            eq(toolConnections.id, input.connection.id),
+            eq(toolConnections.companyId, input.connection.companyId),
+          ),
+        )
+        .returning();
+    });
     if (!updated) throw notFound("Tool connection not found");
     await syncCredentialBindings(updated);
     return updated;

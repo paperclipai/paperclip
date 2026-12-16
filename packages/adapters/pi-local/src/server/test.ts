@@ -13,6 +13,7 @@ import {
   asStringArray,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
@@ -135,6 +136,7 @@ export async function testEnvironment(
       ...sanitizeInheritedPaperclipEnv(process.env),
       ...(preparedRuntimeConfig?.env ?? env),
     }));
+    const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
 
     const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");
     if (cwdInvalid) {
@@ -155,7 +157,7 @@ export async function testEnvironment(
       });
       if (installCheck) checks.push(installCheck);
       try {
-        await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+        await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
         checks.push({
           code: "pi_command_resolvable",
           level: "info",
@@ -277,7 +279,7 @@ export async function testEnvironment(
           args,
           {
             cwd,
-            env: runtimeEnv,
+            env: setupEnv,
             timeoutSec: 60,
             graceSec: 5,
             onLog: async () => {},

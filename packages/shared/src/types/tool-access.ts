@@ -95,6 +95,15 @@ export interface McpConnectionCredentialRef {
   prefix?: string | null;
 }
 
+/** Origins that receive a connection's saved credentials. */
+export interface ConnectionCredentialDestinations {
+  endpoint?: string;
+  tokenEndpoint?: string;
+  broker?: string[];
+  /** Connection settings that a provider client turns into its host, such as a cluster or a region. */
+  settings?: Record<string, string>;
+}
+
 export interface ToolCredentialSecretRef {
   secretId: string;
   versionSelector?: number | "latest";
