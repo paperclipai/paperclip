@@ -3,7 +3,6 @@ import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
-/** A card that relays a native runtime's or an app's question: its answer goes back in that runtime's own shape. */
 export function isRuntimeQuestionCard(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   return Boolean(payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:"));
 }
@@ -34,7 +33,6 @@ export function presentReviewQuestion(interaction: IssueThreadInteraction): Issu
 }
 
 export interface QuestionAnswerOptions {
-  /** Accept a note beside the one option of a single-select answer. Never for a runtime's own question. */
   noteWithChoice?: boolean;
 }
 
@@ -64,8 +62,6 @@ function prepareQuestionInteractionAnswers(
         ?.options.find((option) => option.freeText)?.id ?? null;
       const selectedOptionIds = answer.optionIds.filter((optionId) => optionId !== customOptionId);
       const note = answer.otherText?.trim() ? answer.otherText : null;
-      // A Paperclip card may take a note with its one choice ("I'll send footage" + the link). The portable contract
-      // keeps single-select to one value, because native runtimes have one slot for it, so the note is checked here.
       if (options.noteWithChoice && note && question.answerMode === "single_select" && selectedOptionIds.length === 1) {
         notes.set(question.id, note);
         response.answers[question.id] = { selectedOptionIds };
@@ -104,9 +100,10 @@ function prepareQuestionInteractionAnswers(
   };
   const parsed = parsePaperclipQuestionResponse(withoutPatterns, response);
   for (const [questionId, note] of notes) {
-    if (answerableQuestionSet.questions.find((question) => question.id === questionId)?.customAnswer?.enabled !== true) {
-      throw new Error(`/response/answers/${questionId}/customText: custom answers are not enabled for this question`);
-    }
+    parsePaperclipQuestionResponse(
+      { ...withoutPatterns, questions: withoutPatterns.questions.filter((question) => question.id === questionId) },
+      { schema: "paperclip.question_response.v1", answers: { [questionId]: { customText: note } } },
+    );
     if (note.length > 100_000) throw new Error(`/response/answers/${questionId}/customText: must be at most 100000 characters`);
     parsed.answers[questionId] = { ...parsed.answers[questionId], customText: note };
   }

@@ -64,6 +64,17 @@ describe("a note with a single choice", () => {
       .rejects.toThrow("custom answers are not enabled");
   });
 
+  it.each([
+    [{ minLength: 3 }, "ab", "at least 3"],
+    [{ maxLength: 4 }, "abcde", "at most 4"],
+    [{ inputType: "integer" as const }, "1.5", "valid integer"],
+    [{ inputType: "number" as const, maximum: 10 }, "11", "at most 10"],
+  ])("holds the note to the question's text limits %j", async (textValidation, otherText, message) => {
+    const limited = { ...set(true), questions: [{ ...set(true).questions[0], textValidation }] };
+    await expect(parseQuestionInteractionAnswers(limited, [{ questionId: "row6", optionIds: ["footage"], otherText }],
+      questionSetToAskUserQuestionsPayload(limited).questions, { noteWithChoice: true })).rejects.toThrow(message);
+  });
+
   it("still allows the note alone as the custom answer", async () => {
     const parsed = await parseQuestionInteractionAnswers(set(true), [{ questionId: "row6", optionIds: [], otherText: "a note" }],
       questionSetToAskUserQuestionsPayload(set(true)).questions, { noteWithChoice: true });

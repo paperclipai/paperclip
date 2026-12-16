@@ -394,6 +394,26 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect((await interactionsSvc.answerQuestions(issue, custom.id, { answers: [{ questionId: "scope", optionIds: [], otherText: "abc" }] }, { userId: "local-board" })).status).toBe("answered");
   });
 
+  it("keeps a note beside one choice on a Paperclip card and refuses it on a runtime card", async () => {
+    const { companyId, issueId } = await seedSourceQuestionFixture({});
+    const issue = { id: issueId, companyId };
+    const payload = { version: 1 as const, questionSet: {
+      schema: "paperclip.question_set.v1" as const, questions: [{ id: "scope", prompt: "Scope?", required: true, answerMode: "single_select" as const, options: [{ id: "all", label: "All" }, { id: "selected", label: "Selected" }], customAnswer: { enabled: true as const }, textValidation: { minLength: 3 } }],
+    } };
+    const answers = (otherText: string) => ({ answers: [{ questionId: "scope", optionIds: ["selected"], otherText }] });
+    const runtime = await interactionsSvc.create(issue, { kind: "ask_user_questions", payload }, { userId: "local-board" });
+    if (runtime.kind !== "ask_user_questions") throw new Error("expected questions");
+    await db.update(issueThreadInteractions).set({ payload: { ...runtime.payload, runtimeRequestId: "runtime-request-1" } }).where(eq(issueThreadInteractions.id, runtime.id));
+    await expect(interactionsSvc.answerQuestions(issue, runtime.id, answers("Specific files"), { userId: "local-board" })).rejects.toThrow("cannot select an option and a custom answer");
+    const keyed = await interactionsSvc.create(issue, { kind: "ask_user_questions", payload }, { userId: "local-board" });
+    await db.update(issueThreadInteractions).set({ idempotencyKey: "paperclip-runner-question:one" }).where(eq(issueThreadInteractions.id, keyed.id));
+    await expect(interactionsSvc.answerQuestions(issue, keyed.id, answers("Specific files"), { userId: "local-board" })).rejects.toThrow("cannot select an option and a custom answer");
+    const card = await interactionsSvc.create(issue, { kind: "ask_user_questions", payload }, { userId: "local-board" });
+    await expect(interactionsSvc.answerQuestions(issue, card.id, answers("ab"), { userId: "local-board" })).rejects.toThrow("at least 3");
+    const answered = await interactionsSvc.answerQuestions(issue, card.id, answers("Specific files"), { userId: "local-board" });
+    expect(answered).toMatchObject({ status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["selected"], otherText: "Specific files" }] } });
+  });
+
   it("accepts existing custom-answer IDs in compatible dual forms", async () => {
     const { companyId, issueId } = await seedSourceQuestionFixture({});
     const issue = { id: issueId, companyId };
