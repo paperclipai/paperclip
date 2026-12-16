@@ -392,6 +392,13 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       .where(eq(toolProfiles.id, managedAppProfile!.id));
     expect(diffFingerprints(afterManagedBoundToOther, await readFp())).toEqual([]);
 
+    await db
+      .update(toolProfiles)
+      .set({ status: "active", updatedAt: new Date(Date.now() + 30_000) })
+      .where(eq(toolProfiles.id, managedAppProfile!.id));
+    const afterBoundManagedRevived = await readFp();
+    expect(diffFingerprints(afterManagedBoundToOther, afterBoundManagedRevived)).toEqual(["toolAuthPoliciesRev"]);
+
     await db.insert(connectionGrantDelegations).values({
       companyId: f.companyId,
       grantId: grant!.id,
@@ -399,7 +406,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       createdByUserId: f.userId,
     });
     const afterDelegation = await readFp();
-    expect(diffFingerprints(afterManagedBoundToOther, afterDelegation)).toEqual(["connectionGrantAccessRev"]);
+    expect(diffFingerprints(afterBoundManagedRevived, afterDelegation)).toEqual(["connectionGrantAccessRev"]);
 
     await db.insert(toolConnectionInstalls).values({
       companyId: f.companyId,
