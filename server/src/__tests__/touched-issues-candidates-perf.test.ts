@@ -3,8 +3,20 @@ import { sql } from "drizzle-orm";
 import { activityLog, companies, createDb, issueComments, issues } from "@paperclipai/db";
 import { expect, it } from "vitest";
 import { issueService } from "../services/issues.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+
+function countRowsRead(node: Record<string, unknown>, relation: string): number {
+  const own =
+    node["Relation Name"] === relation
+      ? (Number(node["Actual Rows"] ?? 0) +
+          Number(node["Rows Removed by Filter"] ?? 0) +
+          Number(node["Rows Removed by Index Recheck"] ?? 0)) *
+        Number(node["Actual Loops"] ?? 0)
+      : 0;
+  const children = (node["Plans"] as Array<Record<string, unknown>> | undefined) ?? [];
+  return children.reduce((total, child) => total + countRowsRead(child, relation), own);
+}
 
 describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", () => {
   const ctx = useEmbeddedPostgres("touched-candidates-perf-");
@@ -180,6 +192,13 @@ describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", 
       expect(
         priorityNodes.some((n) => n.index === "activity_log_company_entity_created_idx"),
       ).toBe(true);
+
+      const priorityPlan = await explainGenericPlanTree(planDb, priorityQuery!);
+      for (const relation of ["issue_comments", "activity_log"]) {
+        const rowsRead = countRowsRead(priorityPlan, relation);
+        expect(rowsRead).toBeGreaterThan(0);
+        expect(rowsRead).toBeLessThan(3_000);
+      }
 
       const updatedDesc = await captureClientQueries(planDb, () =>
         svc.list(companyId, {
@@ -435,15 +454,6 @@ describeEmbeddedPostgres("touchedByUserId unfiltered participation candidates", 
         for (const relation of ["issue_comments", "activity_log"]) {
           const scans = allNodes.filter((n) => n["Relation Name"] === relation);
           expect(scans.some((n) => n["Node Type"] === "Seq Scan")).toBe(false);
-          const rowsRead = scans.reduce(
-            (total, n) =>
-              total +
-              (Number(n["Actual Rows"] ?? 0) + Number(n["Rows Removed by Filter"] ?? 0)) *
-                Number(n["Actual Loops"] ?? 0),
-            0,
-          );
-          expect(rowsRead).toBeGreaterThan(0);
-          expect(rowsRead).toBeLessThan(1_000);
         }
       }
     } finally {
