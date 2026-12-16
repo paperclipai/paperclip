@@ -229,7 +229,7 @@ import {
   normalizeLabelNameToKvKey,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { parseStatusFilter } from "./issue-status-filter.js";
+import { parseDisplayStatusFilter, parseStatusFilter } from "./issue-status-filter.js";
 
 export { parseStatusFilter };
 import { isForeignKeyViolation } from "../db-errors.js";
@@ -7215,7 +7215,7 @@ async function blockedInboxIssueConditions(
     filters?.lowTrustBoundary,
   );
   if (lowTrustCondition) conditions.push(lowTrustCondition);
-  const displayStatuses = parseStatusFilter(filters?.displayStatus);
+  const displayStatuses = parseDisplayStatusFilter(filters?.displayStatus);
   if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
   const statuses = parseStatusFilter(filters?.status);
   if (statuses.length > 0) {
@@ -9113,7 +9113,7 @@ export function issueService(db: Db) {
           )
         `);
       }
-      const displayStatuses = parseStatusFilter(filters?.displayStatus);
+      const displayStatuses = parseDisplayStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
       const statuses = parseStatusFilter(filters?.status);
       if (statuses.length === 1) {
@@ -9612,7 +9612,7 @@ export function issueService(db: Db) {
       if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
         conditions.push(nonIdleSlackIssueCondition());
       }
-      const displayStatuses = parseStatusFilter(filters?.displayStatus);
+      const displayStatuses = parseDisplayStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
       const statuses = parseStatusFilter(filters?.status);
       if (statuses.length === 1)

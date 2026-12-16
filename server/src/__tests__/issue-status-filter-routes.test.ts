@@ -1,22 +1,12 @@
-/**
- * Route-layer tests for status-filter validation (#16266).
- *
- * issueService is mocked, so these prove the routes reject unknown statuses
- * with a 400 BEFORE the service is called.
- */
-
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 
-// ── mocks ─────────────────────────────────────────────────────────────────────
-
 const mockIssueService = vi.hoisted(() => ({
   list: vi.fn(),
   count: vi.fn(),
-  // methods referenced during route initialisation
   clearExecutionRunIfTerminal: vi.fn(),
   clearCheckoutRunIfTerminal: vi.fn(),
   addStopRelayCommentIfNeeded: vi.fn(),
@@ -54,8 +44,6 @@ const mockDb = vi.hoisted(() => {
   return q;
 });
 
-// Spread the real module so constants and helpers such as parseStatusFilter
-// pass through; only the service factories are replaced.
 vi.mock("../services/index.js", async (importActual) => {
   const actual = await importActual<typeof import("../services/index.js")>();
   return {
@@ -110,12 +98,9 @@ vi.mock("../services/index.js", async (importActual) => {
   };
 });
 
-// ── app factory ───────────────────────────────────────────────────────────────
-
-function createApp() {
+const createApp = () => {
   const app = express();
   app.use(express.json());
-  // Simulate a board actor with full access to company-1.
   app.use((req, _res, next) => {
     (req as any).actor = {
       type: "board",
@@ -129,27 +114,12 @@ function createApp() {
   app.use("/api", issueRoutes(mockDb as any, {} as any));
   app.use(errorHandler);
   return app;
-}
+};
 
 const app = createApp();
 
-// ── helpers ───────────────────────────────────────────────────────────────────
-
-/** filters argument passed to the first svc.count() call */
-function capturedCountFilters() {
-  return mockIssueService.count.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
-}
-
-/** filters argument passed to the first svc.list() call */
-function capturedListFilters() {
-  return mockIssueService.list.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
-}
-
-// ── test setup ────────────────────────────────────────────────────────────────
-
 beforeEach(() => {
   vi.clearAllMocks();
-  // Allow full-scope company reads for the board actor.
   mockAccessService.decide.mockResolvedValue({
     allowed: true,
     action: "company_scope:read",
@@ -160,77 +130,64 @@ beforeEach(() => {
   mockIssueService.list.mockResolvedValue([]);
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /api/companies/:companyId/issues/count
-// ─────────────────────────────────────────────────────────────────────────────
+const endpoints = [
+  {
+    name: "count",
+    path: "/api/companies/company-1/issues/count",
+    baseQuery: { attention: "blocked" },
+    service: mockIssueService.count,
+  },
+  {
+    name: "list",
+    path: "/api/companies/company-1/issues",
+    baseQuery: {},
+    service: mockIssueService.list,
+  },
+] as const;
 
-describe("GET /api/companies/:companyId/issues/count – status filter", () => {
-  it("returns 400 and does not call the service for an unknown status value", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues/count")
-      .query({ attention: "blocked", status: "not_a_real_status" });
+const invalidQueries = [
+  ["an unknown status", { status: "not_a_real_status" }],
+  ["an unknown status in an array", { status: ["todo", "xyzzy"] }],
+  ["an unknown status in a CSV string", { status: "done,not_real" }],
+  ["monitoring as a status", { status: "monitoring" }],
+  ["an unknown display status", { displayStatus: "bogus" }],
+  ["an unknown display status next to monitoring", { displayStatus: ["monitoring", "bogus"] }],
+] as const;
 
+const validQueries = [
+  ["statuses in an array and CSV", { status: ["todo", "done,in_review"] }],
+  ["display status monitoring", { displayStatus: "monitoring" }],
+  ["display status monitoring with a status", { status: "todo", displayStatus: "monitoring" }],
+] as const;
+
+describe.each(endpoints)("GET $path – status filters", ({ path, baseQuery, service }) => {
+  const get = (query: Record<string, string | readonly string[]>) =>
+    request(app).get(path).query({ ...baseQuery, ...query });
+
+  const capturedFilters = () => service.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
+
+  it.each(invalidQueries)("returns 400 for %s", async (_case, query) => {
+    const res = await get(query);
     expect(res.status).toBe(400);
-    expect(mockIssueService.count).not.toHaveBeenCalled();
   });
 
-  it("returns 400 for an unknown status mixed into a valid array", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues/count")
-      .query({ attention: "blocked", status: ["todo", "xyzzy"] });
-
-    expect(res.status).toBe(400);
-    expect(mockIssueService.count).not.toHaveBeenCalled();
+  it.each(invalidQueries)("does not call the service for %s", async (_case, query) => {
+    await get(query);
+    expect(service).not.toHaveBeenCalled();
   });
 
-  it("returns 400 for an unknown token inside a CSV status string", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues/count")
-      .query({ attention: "blocked", status: "done,not_real" });
-
-    expect(res.status).toBe(400);
-    expect(mockIssueService.count).not.toHaveBeenCalled();
+  it.each(validQueries)("returns 200 for %s", async (_case, query) => {
+    const res = await get(query);
+    expect(res.status).toBe(200);
   });
 
   it("passes valid statuses to the service as a parsed array", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues/count")
-      .query({ attention: "blocked", status: "blocked,in_review" });
-
-    expect(res.status).toBe(200);
-    expect(capturedCountFilters()?.status).toEqual(["blocked", "in_review"]);
-  });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// GET /api/companies/:companyId/issues
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe("GET /api/companies/:companyId/issues – status filter", () => {
-  it("returns 400 and does not call the service for an unknown status value", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues")
-      .query({ status: "garbage_status" });
-
-    expect(res.status).toBe(400);
-    expect(mockIssueService.list).not.toHaveBeenCalled();
+    await get({ status: ["todo", "done,in_review"] });
+    expect(capturedFilters()?.status).toEqual(["todo", "done", "in_review"]);
   });
 
-  it("returns 400 for an unknown status mixed into a valid array", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues")
-      .query({ status: ["in_progress", "not_valid"] });
-
-    expect(res.status).toBe(400);
-    expect(mockIssueService.list).not.toHaveBeenCalled();
-  });
-
-  it("passes valid statuses to the service as a parsed array", async () => {
-    const res = await request(app)
-      .get("/api/companies/company-1/issues")
-      .query({ status: ["todo", "done,in_review"] });
-
-    expect(res.status).toBe(200);
-    expect(capturedListFilters()?.status).toEqual(["todo", "done", "in_review"]);
+  it("passes valid display statuses to the service as a parsed array", async () => {
+    await get({ status: "todo", displayStatus: "monitoring,blocked" });
+    expect(capturedFilters()?.displayStatus).toEqual(["monitoring", "blocked"]);
   });
 });

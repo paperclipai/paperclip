@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { ISSUE_DISPLAY_STATUSES, ISSUE_STATUSES } from "@paperclipai/shared";
 import { HttpError } from "../errors.ts";
 import { parseStatusFilter } from "../services/issues.ts";
+import { parseDisplayStatusFilter } from "../services/issue-status-filter.ts";
 
 /**
  * Unit tests for the helper introduced in https://github.com/paperclipai/paperclip/issues/4628
@@ -84,44 +85,84 @@ describe("parseStatusFilter", () => {
   });
 });
 
-// https://github.com/paperclipai/paperclip/issues/16266 — an unknown status
-// must be a client error, not a silent empty result.
-describe("parseStatusFilter – unknown statuses", () => {
-  function expectBadRequest(input: string | readonly string[]) {
-    let caught: unknown;
-    try {
-      parseStatusFilter(input);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(HttpError);
-    expect((caught as HttpError).status).toBe(400);
+const catchError = (parse: () => unknown) => {
+  try {
+    parse();
+  } catch (error) {
+    return error;
   }
+  return null;
+};
 
-  it("accepts every known status", () => {
-    expect(
-      parseStatusFilter("backlog,todo,in_progress,in_review,blocked,done,cancelled"),
-    ).toHaveLength(7);
+describe("parseStatusFilter – unknown statuses", () => {
+  it.each(ISSUE_STATUSES)("accepts the known status %s", (status) => {
+    expect(parseStatusFilter(status)).toEqual([status]);
   });
 
-  it("throws HttpError(400) for a single unknown status", () => {
-    expectBadRequest("not_a_status");
+  it("rejects monitoring, which is only a display status", () => {
+    expect(catchError(() => parseStatusFilter("monitoring"))).toMatchObject({ status: 400 });
   });
 
-  it("is case-sensitive", () => {
-    expectBadRequest("TODO");
+  it.each([
+    ["a single unknown status", "not_a_status"],
+    ["a case mismatch", "TODO"],
+    ["an unknown status inside an array", ["todo", "xyzzy"]],
+    ["an unknown status inside a CSV string", "done,not_real"],
+    ["an unknown status inside a CSV array entry", ["todo", "done,not_real"]],
+  ] as const)("throws HttpError(400) for %s", (_case, input) => {
+    expect(catchError(() => parseStatusFilter(input))).toMatchObject({ status: 400 });
   });
 
-  it("throws HttpError(400) for an unknown status inside an array", () => {
-    expectBadRequest(["todo", "xyzzy"]);
+  it("throws an HttpError", () => {
+    expect(catchError(() => parseStatusFilter("not_a_status"))).toBeInstanceOf(HttpError);
   });
 
-  it("throws HttpError(400) for an unknown status inside a CSV string", () => {
-    expectBadRequest("done,not_real");
+  it("names only the unknown values", () => {
+    expect(catchError(() => parseStatusFilter(["todo", "done,bogus", "nope"]))).toMatchObject({
+      message: "Unknown issue status: bogus, nope",
+    });
   });
 
-  it("throws HttpError(400) for an unknown status inside a CSV array entry", () => {
-    expectBadRequest(["todo", "done,not_real"]);
+  it("lists the allowed statuses", () => {
+    expect(catchError(() => parseStatusFilter("bogus"))).toMatchObject({
+      details: { allowed: ISSUE_STATUSES },
+    });
+  });
+});
+
+describe("parseDisplayStatusFilter", () => {
+  it.each(ISSUE_DISPLAY_STATUSES)("accepts the known display status %s", (status) => {
+    expect(parseDisplayStatusFilter(status)).toEqual([status]);
+  });
+
+  it("returns [] for undefined", () => {
+    expect(parseDisplayStatusFilter(undefined)).toEqual([]);
+  });
+
+  it("parses repeated and comma-separated values", () => {
+    expect(parseDisplayStatusFilter(["monitoring,todo", "blocked"])).toEqual([
+      "monitoring",
+      "todo",
+      "blocked",
+    ]);
+  });
+
+  it("throws HttpError(400) for an unknown display status", () => {
+    expect(catchError(() => parseDisplayStatusFilter(["monitoring", "bogus"]))).toMatchObject({
+      status: 400,
+    });
+  });
+
+  it("names only the unknown values", () => {
+    expect(catchError(() => parseDisplayStatusFilter(["monitoring", "bogus"]))).toMatchObject({
+      message: "Unknown issue display status: bogus",
+    });
+  });
+
+  it("lists the allowed display statuses", () => {
+    expect(catchError(() => parseDisplayStatusFilter("bogus"))).toMatchObject({
+      details: { allowed: ISSUE_DISPLAY_STATUSES },
+    });
   });
 });
 
@@ -129,19 +170,5 @@ describe("parseStatusFilter (services barrel export)", () => {
   it("is re-exported from the services barrel", async () => {
     const mod = await import("../services/index.ts");
     expect(mod.parseStatusFilter).toBe(parseStatusFilter);
-  });
-});
-
-describe("parseStatusFilter – error details", () => {
-  it("names only the unknown values and lists the allowed ones", () => {
-    let caught: unknown;
-    try {
-      parseStatusFilter(["todo", "done,bogus", "nope"]);
-    } catch (e) {
-      caught = e;
-    }
-    expect(caught).toBeInstanceOf(HttpError);
-    expect((caught as HttpError).message).toBe("Unknown issue status: bogus, nope");
-    expect((caught as HttpError).details).toEqual({ allowed: ISSUE_STATUSES });
   });
 });

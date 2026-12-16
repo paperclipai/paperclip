@@ -1,32 +1,29 @@
-import { ISSUE_STATUSES } from "@paperclipai/shared";
+import { ISSUE_DISPLAY_STATUSES, ISSUE_STATUSES } from "@paperclipai/shared";
 import { badRequest } from "../errors.js";
 
-const KNOWN_ISSUE_STATUSES: readonly string[] = ISSUE_STATUSES;
+const createStatusFilterParser =
+  (label: string, allowed: readonly string[]) =>
+  (input: string | readonly string[] | undefined): string[] => {
+    if (input == null) return [];
+    const entries = Array.isArray(input)
+      ? input
+      : typeof input === "string"
+        ? [input]
+        : [];
+    const statuses = entries
+      .flatMap((entry) => (typeof entry === "string" ? entry.split(",") : []))
+      .map((status) => status.trim())
+      .filter(Boolean);
+    const unknown = statuses.filter((status) => !allowed.includes(status));
+    if (unknown.length > 0) {
+      throw badRequest(`Unknown ${label}: ${unknown.join(", ")}`, { allowed });
+    }
+    return statuses;
+  };
 
-// Express's default `qs` parser binds repeated query keys to a `string[]`,
-// so a request like `?status=todo&status=in_progress` arrives here as an
-// array. Single-key + comma-separated forms remain valid too; normalize the
-// supported shapes once so the service contract matches runtime reality.
-// Unknown statuses are rejected with a 400 so a typo does not read as
-// "no matching issues".
-export function parseStatusFilter(
-  input: string | readonly string[] | undefined,
-): string[] {
-  if (input === undefined || input === null) return [];
-  const entries = Array.isArray(input)
-    ? input
-    : typeof input === "string"
-      ? [input]
-      : [];
-  const statuses = entries
-    .flatMap((entry) => (typeof entry === "string" ? entry.split(",") : []))
-    .map((status) => status.trim())
-    .filter(Boolean);
-  const unknown = statuses.filter((status) => !KNOWN_ISSUE_STATUSES.includes(status));
-  if (unknown.length > 0) {
-    throw badRequest(`Unknown issue status: ${unknown.join(", ")}`, {
-      allowed: ISSUE_STATUSES,
-    });
-  }
-  return statuses;
-}
+export const parseStatusFilter = createStatusFilterParser("issue status", ISSUE_STATUSES);
+
+export const parseDisplayStatusFilter = createStatusFilterParser(
+  "issue display status",
+  ISSUE_DISPLAY_STATUSES,
+);
