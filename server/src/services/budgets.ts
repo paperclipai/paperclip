@@ -1744,7 +1744,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
             SELECT 1 AS exempt
             FROM ${heartbeatRuns} AS lost_receipt_run
             WHERE uc.heartbeat_run_id IS NOT NULL
-              AND uc.idempotency_key = 'heartbeat:' || uc.heartbeat_run_id::text || ':final'
+              AND (
+                uc.idempotency_key IS NULL
+                OR uc.idempotency_key = 'heartbeat:' || uc.heartbeat_run_id::text || ':final'
+              )
               AND lost_receipt_run.id = uc.heartbeat_run_id
               AND lost_receipt_run.company_id = uc.company_id
               AND (

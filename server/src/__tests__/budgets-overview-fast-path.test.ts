@@ -1004,6 +1004,24 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
         costCents: 42,
         occurredAt: new Date(fixedNow.getTime() - 3 * 60 * 60_000),
       },
+      // NULL idempotency_key linked to a lost-receipt run must preserve 3-valued parity with computeObservedSpends
+      {
+        companyId,
+        agentId: agentIds[1]!,
+        projectId: projectIds[0]!,
+        heartbeatRunId: runIds[40]!,
+        idempotencyKey: null,
+        provider: "openai",
+        biller: "openai",
+        billingType: "unknown",
+        costStatus: "unpriced",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        outputTokens: 50,
+        costCents: 0,
+        occurredAt: new Date(fixedNow.getTime() - 4 * 60 * 60_000),
+      },
     ]);
 
     // Sub-scenario 1: Agent-only non-lifetime policies (no company or project policies).
@@ -1038,10 +1056,14 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
 
       const agentOnlyRaw = flattenRawPlan(await explainGenericPlanTree(planDb, agentOnlyCapture.queries[0]!));
       // Must NOT probe lost_receipt_run for the 20 unrelated agents or agent[0]'s out-of-window 5-day-old event
+      // (only agent[0]'s 1 in-window `:final` event + agent[1]'s 1 NULL-key lost-receipt parity event = 2 probes)
       const lostReceiptLoops = agentOnlyRaw
         .filter((n) => n["Alias"] === "lost_receipt_run")
         .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
-      expect(lostReceiptLoops).toBeLessThanOrEqual(1);
+      expect(lostReceiptLoops).toBeLessThanOrEqual(2);
+      // Agent[1] has a NULL-key unpriced event on a lost-receipt run; both overview and computeObservedSpends exclude it
+      expect(byId.get(agentOnlyPolicies[1]!.id)!.unpricedEventCount).toBe(0);
+      expect(byId.get(agentOnlyPolicies[1]!.id)!.unpricedUsageBlocked).toBe(false);
 
       // pending_runs must only materialize agent[0]'s 1 pending run, not the 30 unrelated agents' pending runs
       const pendingCte = agentOnlyRaw.find((n) => String(n["Subplan Name"] ?? "").includes("pending_runs"));
@@ -1070,12 +1092,12 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       }
 
       const overlapRaw = flattenRawPlan(await explainGenericPlanTree(planDb, overlapCapture.queries[0]!));
-      // 22 total unique `:final` unpriced events exist across the company/lifetime scopes; deduplicating before
-      // lost_receipt_run ensures at most 22 probes (not 24+ from duplicate branch evaluations).
+      // 23 total unique candidate unpriced events exist across the company/lifetime scopes; deduplicating before
+      // lost_receipt_run ensures at most 23 probes (not 25+ from duplicate branch evaluations).
       const overlapLostReceiptLoops = overlapRaw
         .filter((n) => n["Alias"] === "lost_receipt_run")
         .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
-      expect(overlapLostReceiptLoops).toBeLessThanOrEqual(22);
+      expect(overlapLostReceiptLoops).toBeLessThanOrEqual(23);
 
       // Sub-scenario 3: Company MTD + Agent MTD (NO project MTD) -> mtd_rollups must not compute a (project_id) grouping set
       await db.delete(budgetPolicies);
@@ -1108,6 +1130,43 @@ describe.skipIf(!support.supported)("budgetService.overview single-statement fas
       );
       expect(groupKeys).toHaveLength(2);
       expect(JSON.stringify(groupKeys)).not.toContain("project_id");
+
+      // Sub-scenario 3b: Company MTD + Project MTD (NO agent MTD) -> mtd_rollups must skip the (agent_id) grouping set
+      // and run at most one company-wide cost_events_company_occurred_idx scan.
+      await db.delete(budgetPolicies);
+      const companyProjectMtdPolicies = await db
+        .insert(budgetPolicies)
+        .values([
+          { companyId, scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 50_000, unpricedUsagePolicy: "allow" },
+          { companyId, scopeType: "project", scopeId: projectIds[0]!, metric: "billed_cents", windowKind: "calendar_month_utc", amount: 8000, unpricedUsagePolicy: "allow" },
+        ])
+        .returning();
+      await db.execute(sql`ANALYZE budget_policies`);
+
+      const projectMtdCapture = await captureClientQueries(planDb, () => budgetService(planDb).overview(companyId));
+      const projectMtdRefs = await computeObservedSpends(db, companyProjectMtdPolicies);
+      const projectMtdById = new Map(projectMtdCapture.result.policies.map((p) => [p.policyId, p]));
+      for (const [idx, pol] of companyProjectMtdPolicies.entries()) {
+        expect(projectMtdById.get(pol.id)!.observedAmountExact).toBe(projectMtdRefs[idx]!.totalExact);
+        expect(projectMtdById.get(pol.id)!.unpricedEventCount).toBe(projectMtdRefs[idx]!.unpricedEventCount);
+      }
+
+      const projectMtdRaw = flattenRawPlan(await explainGenericPlanTree(planDb, projectMtdCapture.queries[0]!));
+      const projectMtdCte = projectMtdRaw.find((n) => String(n["Subplan Name"] ?? "").includes("mtd_rollups"));
+      expect(projectMtdCte).toBeDefined();
+      const activeProjectMtdGroupingNodes = flattenRawPlan(projectMtdCte!).filter(
+        (n) => Array.isArray(n["Grouping Sets"]) && Number(n["Actual Loops"] ?? 0) > 0 && Number(n["Actual Rows"] ?? 0) > 0,
+      );
+      expect(activeProjectMtdGroupingNodes).toHaveLength(1);
+      const projectGroupKeys = (
+        activeProjectMtdGroupingNodes[0]!["Grouping Sets"] as Array<{ "Group Keys"?: unknown[] }>
+      ).flatMap((gs) => gs["Group Keys"] ?? []);
+      expect(projectGroupKeys).toHaveLength(2);
+      expect(JSON.stringify(projectGroupKeys)).not.toContain("agent_id");
+      const projectMtdCompanyScans = projectMtdRaw
+        .filter((n) => n["Index Name"] === "cost_events_company_occurred_idx")
+        .reduce((sum, n) => sum + Number(n["Actual Loops"] ?? 0), 0);
+      expect(projectMtdCompanyScans).toBeLessThanOrEqual(1);
 
       // Sub-scenario 4: attempted_runs-only policy with an open incident preserves activeIncidents and skips
       // billed_cents tables (cost_events, heartbeat_runs, browser_use_runs).
