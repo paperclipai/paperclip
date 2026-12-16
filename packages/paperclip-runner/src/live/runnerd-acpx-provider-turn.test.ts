@@ -283,16 +283,22 @@ it.skipIf(process.platform === "win32")("never opts a non-Claude ACPX agent in",
   expectCleanClose(run);
 }, 60_000);
 
-type BacklogAtReattach = "after-snapshots" | "after-a-6s-pause" | "never" | "foreign-snapshot";
+type BacklogAtReattach = "after-snapshots" | "after-a-6s-pause" | "after-a-process-stop" | "never" | "foreign-snapshot";
 
 function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtReattach) {
   let answered = false, waitingSince: number | null = null, released = false, disposed = false;
   const committedEventProgressAt = core.committedEventProgressAt.bind(core);
   core.committedEventProgressAt = () => {
-    if (answered) waitingSince ??= Date.now();
+    if (answered && waitingSince === null) {
+      waitingSince = Date.now();
+      if (mode === "after-a-process-stop") setTimeout(() => {
+        const now = Date.now;
+        vi.spyOn(Date, "now").mockImplementation(() => now() + 45_000);
+      }, 300);
+    }
     return committedEventProgressAt();
   };
-  const control = { waitedForTurnStart: () => waitingSince !== null, stop: () => { disposed = true; } };
+  const control = { waitedForTurnStart: () => waitingSince !== null, stop: () => { disposed = true; if (mode === "after-a-process-stop") vi.restoreAllMocks(); } };
   const getCommand = core.getCommand.bind(core);
   core.getCommand = commandId => {
     const command = getCommand(commandId);
@@ -306,7 +312,7 @@ function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtR
   if (mode === "foreign-snapshot") return control;
   const store = core.store as unknown as { commitEvent: (...args: unknown[]) => Promise<unknown> };
   const commitEvent = store.commitEvent.bind(store);
-  const pauseMs = mode === "after-a-6s-pause" ? 6_000 : 100;
+  const pauseMs = mode === "after-a-6s-pause" ? 6_000 : mode === "after-a-process-stop" ? 46_000 : 100;
   store.commitEvent = async (...args) => {
     while (!released) {
       await new Promise(done => setTimeout(done, 10));
@@ -691,7 +697,7 @@ it.skipIf(process.platform === "win32")("settles a provider turn that was runnin
   expect(run.serverRequests).toEqual([]);
 }, 60_000);
 
-it.skipIf(process.platform === "win32").each([undefined, "after-snapshots", "after-a-6s-pause"] as const)("delivers the rest of a provider turn active in the checkpoint without a second start, then the next provider turn (replayed events: %s)", async backlog => {
+it.skipIf(process.platform === "win32").each([undefined, "after-snapshots", "after-a-6s-pause", "after-a-process-stop"] as const)("delivers the rest of a provider turn active in the checkpoint without a second start, then the next provider turn (replayed events: %s)", async backlog => {
   const run = await runRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { waitMs: 3_500, lastTurnId: "provider-2", snapshotAtProviderTurn: true, backlog });
   if (backlog) expect(run.waitedForTurnStart).toBe(true);
   if (backlog === "after-a-6s-pause") expect(run.recoveryMs).toBeGreaterThan(6_000);

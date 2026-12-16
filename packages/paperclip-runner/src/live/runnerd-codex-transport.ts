@@ -5092,14 +5092,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (core === null) return;
     const turnStarts = createRunnerdTurnStartCursor(core.store.state.identity.runId, activeTurnId, this.#turnId);
     const stallMs = this.options.snapshotTurnStartStallMs ?? RUNNER_ANSWERED_RESULT_STALL_MS;
-    const deadline = this.#waitNow() + stallMs;
-    const extensionEndsAt = Date.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
+    const clock = this.#admissionClock ?? new RunnerStallLedger();
+    const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
+    let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
       && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
-      const progressAt = core.committedEventProgressAt() ?? 0;
-      const remainingMs = Math.max(deadline - this.#waitNow(), Math.min(progressAt + stallMs, extensionEndsAt) - Date.now());
+      const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
+      if (latestProgressAt !== progressAt) [progressAt, stalledSince] = [latestProgressAt, now];
+      const remainingMs = Math.min(stalledSince + stallMs, lastDeadline) - now;
       if (remainingMs <= 0) return;
       await this.#waitForStateChange(Math.min(remainingMs, 250));
     }
