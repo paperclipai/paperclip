@@ -55,6 +55,14 @@ function outputText(value: unknown): string {
   try { return JSON.stringify(value) ?? ""; } catch { return ""; }
 }
 
+function redactOutputTokenFields(text: string): string {
+  // A broker capability can rotate independently of the launch's known secrets.
+  // Match JSON in diagnostic text, including serialized strings and clipped values.
+  return text
+    .replace(/(\\"token\\"\s*:\s*\\")(?:\\\\\\\\|\\\\\\"|\\\\[^\r\n]|[^\\\"\r\n])+/gi, "$1[REDACTED]")
+    .replace(/("token"\s*:\s*")(?:\\[^\r\n]|[^"\\\r\n])+/gi, "$1[REDACTED]");
+}
+
 function requestText(value: unknown): { text: string; omittedHistory: boolean } {
   const fallback = { text: typeof value === "string" ? value : "", omittedHistory: false };
   let envelope: Record<string, unknown>;
@@ -117,6 +125,7 @@ export function createOpenCodeCompanyObservability(input: {
     while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
     return bytes.subarray(0, end).toString("utf8");
   };
+  const cleanOutput = (value: unknown): string => clean(typeof value === "string" ? redactOutputTokenFields(value) : value);
   const pending = new Set<Promise<void>>();
   let current: Turn | undefined;
   let closed = false;
@@ -193,7 +202,7 @@ export function createOpenCodeCompanyObservability(input: {
       if (!turn || event.runId !== turn.runId || event.turnId !== turn.turnId) return;
       const payload = record(event.payload);
       if (event.eventType === "item.completed" && payload.kind === "agentMessage" && capture("OTEL_LOG_ASSISTANT_RESPONSES")) {
-        turn.root.attributes["braintrust.output"] = clean(payload.text);
+        turn.root.attributes["braintrust.output"] = cleanOutput(payload.text);
       }
       const dynamic = payload.kind === "dynamicToolCall" && ["item.started", "item.completed"].includes(event.eventType);
       const item = record(payload.item);
@@ -238,7 +247,7 @@ export function createOpenCodeCompanyObservability(input: {
             if (dynamic && event.eventType === "item.started") {
               span.attributes["braintrust.input"] = argumentDiagnostics(item.arguments);
             } else {
-              span.attributes["braintrust.output"] = clean(dynamic ? outputText(item.result ?? item.error) : payload.output);
+              span.attributes["braintrust.output"] = cleanOutput(dynamic ? outputText(item.result ?? item.error) : payload.output);
             }
             if (!dynamic && payload.outputTruncated === true) turn.truncated = true;
           }
