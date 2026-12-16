@@ -441,22 +441,29 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
           },
         };
       };
-      return new _Proxy(source, {
-        get(target, prop) {
+      // Proxy an empty target {} so frozen/non-configurable properties on source never violate Proxy invariants.
+      return new _Proxy({}, {
+        get(_, prop) {
           if (prop === _SymbolIterator) return wrappedIterMethod;
-          return _ReflectGet(target, prop, target);
+          return _ReflectGet(source, prop, source);
+        },
+        has(_, prop) {
+          return prop === _SymbolIterator || prop in source;
         },
       });
     }
     // Array-like path without @@iterator: read length once, verify byte limit, and pin both
-    // length and Symbol.iterator so getters or valueOf cannot cause TOCTOU growth.
+    // length and Symbol.iterator on an empty-target Proxy so getters, valueOf, or freeze never conflict.
     const boundedLen = toBoundedLength(source.length);
     assertCanAllocate(boundedLen * elemBytes);
-    return new _Proxy(source, {
-      get(target, prop) {
+    return new _Proxy({}, {
+      get(_, prop) {
         if (prop === _SymbolIterator) return rawIter;
         if (prop === "length") return boundedLen;
-        return _ReflectGet(target, prop, target);
+        return _ReflectGet(source, prop, source);
+      },
+      has(_, prop) {
+        return prop === "length" || (prop !== _SymbolIterator && prop in source);
       },
     });
   };

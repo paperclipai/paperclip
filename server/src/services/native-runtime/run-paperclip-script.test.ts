@@ -772,6 +772,7 @@ describe("run_paperclip_script sandbox runtime", () => {
         'const sparse = []; sparse.length = 1073741824; return new Uint8Array(sparse).byteLength;',
         'return Object.getPrototypeOf(Uint8Array).from.call(Uint8Array, { length: "1073741824" }).byteLength;',
         'return Uint8Array.from("x".repeat(65 * 1024 * 1024)).byteLength;',
+        'return new Uint8Array(Object.freeze({ length: "1073741824" })).byteLength;',
       ]) {
         const blocked = await executePaperclipScript({
           tools: baseTools(),
@@ -798,6 +799,9 @@ describe("run_paperclip_script sandbox runtime", () => {
             const fromStr = Array.from(Uint8Array.from("abc", (ch) => ch.charCodeAt(0)));
             const fromSet = Array.from(new Uint8Array(new Set([4, 5])));
             const fromView = Array.from(new Int16Array(new Uint8Array([6, 7])));
+            const frozenIterable = Array.from(new Uint8Array(Object.freeze({ *[Symbol.iterator]() { yield 8; yield 9; } })));
+            const frozenFrom = Array.from(Uint8Array.from(Object.freeze({ *[Symbol.iterator]() { yield 10; } })));
+            const frozenArrayLike = Array.from(new Uint8Array(Object.freeze({ 0: 11, length: "1" })));
             return {
               pinnedLen: pinned.length,
               pinnedFirst: pinned[0],
@@ -805,6 +809,9 @@ describe("run_paperclip_script sandbox runtime", () => {
               fromStr,
               fromSet,
               fromView,
+              frozenIterable,
+              frozenFrom,
+              frozenArrayLike,
             };
           `,
           timeoutMs: 10_000,
@@ -818,6 +825,9 @@ describe("run_paperclip_script sandbox runtime", () => {
         fromStr: [97, 98, 99],
         fromSet: [4, 5],
         fromView: [6, 7],
+        frozenIterable: [8, 9],
+        frozenFrom: [10],
+        frozenArrayLike: [11],
       });
     },
     SANDBOX_TEST_TIMEOUT_MS,
