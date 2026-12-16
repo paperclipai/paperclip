@@ -8290,7 +8290,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!(await assertRunReadAllowed(req, res, run))) return;
 
     const executionWorkspaceId = asNonEmptyString(run.executionWorkspaceId);
-    const operations = await workspaceOperations.listForRun(runId, executionWorkspaceId);
+    const operations = await workspaceOperations.listForRun(runId, executionWorkspaceId, run.companyId);
     const visibleOperations = [];
     for (const operation of operations) {
       if (await canActorReadWorkspaceOperation(db, access, req.actor, operation)) visibleOperations.push(operation);
