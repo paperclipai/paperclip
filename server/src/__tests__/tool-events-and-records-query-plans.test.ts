@@ -230,7 +230,7 @@ describe.skipIf(!support.supported)("tool_call_events and records concurrent ind
     await db.$client.unsafe("VACUUM ANALYZE tool_call_events");
     await db.$client.unsafe("VACUUM ANALYZE records");
 
-    // 1. Verify listConnectionsSnapshot MAX(created_at) query plan under force_generic_plan.
+    // 1. Verify listConnectionsSnapshot LATERAL LIMIT 1 query plan under force_generic_plan.
     const connectionsCapture = await captureClientQueries(db, () =>
       toolAccessService(db).listConnections(targetCompanyId),
     );
@@ -239,7 +239,10 @@ describe.skipIf(!support.supported)("tool_call_events and records concurrent ind
     expect(Math.abs(new Date(targetConn0!.lastUsedAt!).getTime() - latestEventTime.getTime())).toBeLessThan(1000);
 
     const lastUsedQuery = connectionsCapture.queries.find(
-      (q) => q.query.includes('"tool_call_events"') && q.query.toLowerCase().includes("max("),
+      (q) =>
+        q.query.includes('"tool_call_events"') &&
+        q.query.toLowerCase().includes("lateral") &&
+        q.query.toLowerCase().includes("limit 1"),
     );
     expect(lastUsedQuery).toBeDefined();
 

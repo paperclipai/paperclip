@@ -480,6 +480,9 @@ export async function loadConsolidatedReviewAttentionFacts(
     loadActiveRuns?: boolean;
     loadActiveWakes?: boolean;
     loadRunLinkedToolWakes?: boolean;
+    activeRunIds?: string[];
+    toolActionReviewIds?: string[];
+    undeliveredToolDeliveryIssueIds?: string[];
     loadInteractions?: boolean;
     loadLivenessEscalations?: boolean;
     knownUserIds?: string[];
@@ -490,7 +493,20 @@ export async function loadConsolidatedReviewAttentionFacts(
   const loadIssues = options.loadIssues && hasTargets;
   const loadActiveRuns = options.loadActiveRuns !== false && hasTargets;
   const loadActiveWakes = options.loadActiveWakes !== false && hasTargets;
-  const loadRunLinkedToolWakes = options.loadRunLinkedToolWakes !== false && hasTargets;
+  const toolActionKeyIssueIds = loadActiveWakes
+    ? targetReviewIds
+    : (options.toolActionReviewIds ?? targetReviewIds);
+  const hasActiveRunsForToolWakes =
+    options.activeRunIds === undefined || options.activeRunIds.length > 0;
+  const loadRunLinkedToolWakes =
+    options.loadRunLinkedToolWakes !== false &&
+    hasTargets &&
+    hasActiveRunsForToolWakes &&
+    toolActionKeyIssueIds.length > 0;
+  const undeliveredToolDeliveryIssueIds =
+    options.undeliveredToolDeliveryIssueIds ?? targetReviewIds;
+  const loadUndeliveredToolDeliveries =
+    hasTargets && undeliveredToolDeliveryIssueIds.length > 0;
   const loadInteractions = options.loadInteractions !== false && hasTargets;
   const loadApprovals = options.loadApprovals && hasTargets;
   const loadRecoveryActions = options.loadRecoveryActions && hasTargets;
@@ -560,13 +576,13 @@ export async function loadConsolidatedReviewAttentionFacts(
             and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = any(${sql.param(targetReviewIds)}::text[])
         )`);
   }
-  if (loadActiveWakes || loadRunLinkedToolWakes) {
+  if ((loadActiveWakes || loadRunLinkedToolWakes) && toolActionKeyIssueIds.length > 0) {
     ctes.push(sql`_review_tool_action_keys as materialized (
           select
             'tool-action-response:' || tool_action_requests.id::text as "idempotencyKey"
           from tool_action_requests
           where tool_action_requests.company_id = ${companyId}
-            and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+            and tool_action_requests.issue_id = any(${sql.param(toolActionKeyIssueIds)}::uuid[])
         )`);
   }
   const withClause = ctes.length > 0 ? sql`with ${sql.join(ctes, sql`, `)}` : sql``;
@@ -638,7 +654,24 @@ export async function loadConsolidatedReviewAttentionFacts(
     : emptyJson;
 
   const runLinkedToolWakesExpr = loadRunLinkedToolWakes
-    ? sql`(
+    ? options.activeRunIds !== undefined
+      ? sql`(
+          select coalesce(json_agg(t), '[]'::json)
+          from (
+            select
+              agent_wakeup_requests.id as "id",
+              agent_wakeup_requests.run_id as "runId",
+              agent_wakeup_requests.idempotency_key as "idempotencyKey"
+            from _review_tool_action_keys
+            inner join agent_wakeup_requests
+              on agent_wakeup_requests.company_id = ${companyId}
+              and agent_wakeup_requests.idempotency_key = _review_tool_action_keys."idempotencyKey"
+              and agent_wakeup_requests.idempotency_key LIKE 'tool-action-response:%'
+              and agent_wakeup_requests.status NOT IN ('skipped', 'failed', 'cancelled')
+              and agent_wakeup_requests.run_id = any(${sql.param(options.activeRunIds)}::uuid[])
+          ) t
+        )`
+      : sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
             select
@@ -815,7 +848,7 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`
       : emptyJson;
 
-  const undeliveredToolDeliveriesExpr = hasTargets
+  const undeliveredToolDeliveriesExpr = loadUndeliveredToolDeliveries
     ? sql`(
           select coalesce(json_agg(t), '[]'::json)
           from (
@@ -841,7 +874,7 @@ export async function loadConsolidatedReviewAttentionFacts(
               and agents.company_id = ${companyId}
             where tool_action_deliveries.company_id = ${companyId}
               and tool_action_deliveries.delivered_at is null
-              and tool_action_requests.issue_id = any(${sql.param(targetReviewIds)}::uuid[])
+              and tool_action_requests.issue_id = any(${sql.param(undeliveredToolDeliveryIssueIds)}::uuid[])
               and issue_thread_interactions.status <> 'pending'
               and agents.status NOT IN ('paused', 'terminated', 'pending_approval')
           ) t

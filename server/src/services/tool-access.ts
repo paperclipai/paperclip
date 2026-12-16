@@ -15,7 +15,7 @@ import { createConnectionCredentialValidation } from "./tool-access/connections/
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
-import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
+import { connectionAwaitsFirstSignIn, connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
 import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
@@ -116,7 +116,7 @@ import { measureRunPhase } from "./execution-preparation-timing.js";
 
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { and, asc, desc, eq, inArray, max, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { AppDefinition, ConnectionGrantKind, CreateToolApplication, CreateToolConnection, ConnectToolApp, ConnectToolAppResult, CreateToolStdioCommandTemplate, FinishToolApp, FinishToolAppResult, CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, DeploymentExposure, DeploymentMode, ImportMcpJson, McpConnectionCredentialRef, McpJsonImportPreview, ToolApplication, ToolCatalogEntry, ToolCatalogRefreshResult, ToolConnection, ToolConnectionInstall, ToolConnectionHealthCheckResult, ToolConnectionAuthKind, ToolConnectionCredentialPolicy, ToolConnectionCredentialSource, ToolConnectionTransport, ToolAppMetadataPreflightResult, ToolExampleInstallResult, ToolExampleSmokeCheck, ToolExampleSmokeResult, ToolExampleSummary, ToolProfileBinding, ToolProfileEntry, ToolPolicyDecision, ToolStdioCommandTemplate, UpdateToolApplication, UpdateToolConnection, VercelConnectCredentialReference } from "@paperclipai/shared";
@@ -1094,12 +1094,78 @@ export function toolAccessService(
     }));
   }
 
-  async function annotateAiGrantHealth(connections: ToolConnection[]) {
+  type ConnectionAnnotationGrant = Pick<
+    typeof connectionGrants.$inferSelect,
+    | "companyId"
+    | "connectionId"
+    | "status"
+    | "kind"
+    | "subjectUserId"
+    | "credentialSecretRefs"
+  > & {
+    oauthConsentedAt: string | null;
+    hasExternalCredential: boolean;
+  };
+
+  async function loadConnectionAnnotationGrants(
+    companyId: string,
+    rows: ReadonlyArray<typeof toolConnections.$inferSelect>,
+    connections: readonly ToolConnection[],
+    viewerUserId?: string,
+  ): Promise<ConnectionAnnotationGrant[]> {
+    const neededConnectionIds = new Set<string>();
+    for (const connection of connections) {
+      if (
+        connection.connectionPurpose === "ai" ||
+        asRecord(connection.config).sourceTemplateKey === "github" ||
+        (Boolean(viewerUserId) &&
+          connection.authKind === "oauth" &&
+          connection.credentialPolicy === "per_user")
+      ) {
+        neededConnectionIds.add(connection.id);
+      }
+    }
+    for (const row of rows) {
+      if (connectionAwaitsFirstSignIn(row, [])) {
+        neededConnectionIds.add(row.id);
+      }
+    }
+    if (neededConnectionIds.size === 0) return [];
+    return db
+      .select({
+        companyId: connectionGrants.companyId,
+        connectionId: connectionGrants.connectionId,
+        status: connectionGrants.status,
+        kind: connectionGrants.kind,
+        subjectUserId: connectionGrants.subjectUserId,
+        credentialSecretRefs: connectionGrants.credentialSecretRefs,
+        oauthConsentedAt: sql<string | null>`${connectionGrants.providerTenant} -> 'oauth' ->> 'consentedAt'`,
+        hasExternalCredential: sql<boolean>`${connectionGrants.externalCredential} is not null`,
+      })
+      .from(connectionGrants)
+      .where(
+        and(
+          eq(connectionGrants.companyId, companyId),
+          inArray(connectionGrants.connectionId, [...neededConnectionIds]),
+        ),
+      );
+  }
+
+  async function annotateAiGrantHealth(
+    connections: ToolConnection[],
+    preloadedGrants?: readonly ConnectionAnnotationGrant[],
+  ) {
     const aiConnections = connections.filter(connection => connection.connectionPurpose === "ai");
     if (!aiConnections.length) return;
-    const grants = await db.select({ connectionId: connectionGrants.connectionId, status: connectionGrants.status })
-      .from(connectionGrants).where(and(eq(connectionGrants.companyId, aiConnections[0].companyId),
-        inArray(connectionGrants.connectionId, aiConnections.map(connection => connection.id))));
+    const companyId = aiConnections[0].companyId;
+    const aiConnectionIds = new Set(aiConnections.map(connection => connection.id));
+    const grants = preloadedGrants !== undefined
+      ? preloadedGrants.filter(
+          grant => grant.companyId === companyId && aiConnectionIds.has(grant.connectionId),
+        )
+      : await db.select({ connectionId: connectionGrants.connectionId, status: connectionGrants.status })
+          .from(connectionGrants).where(and(eq(connectionGrants.companyId, companyId),
+            inArray(connectionGrants.connectionId, [...aiConnectionIds])));
     for (const connection of aiConnections) {
       const identities = grants.filter(grant => grant.connectionId === connection.id);
       if (identities.length && identities.every(grant => grant.status === "revoked")) {
@@ -1113,29 +1179,36 @@ export function toolAccessService(
   async function annotateGitHubAuthorization(
     connections: ToolConnection[],
     viewerUserId?: string,
+    preloadedGrants?: readonly ConnectionAnnotationGrant[],
   ) {
     const github = connections.filter(
       (connection) =>
         asRecord(connection.config).sourceTemplateKey === "github",
     );
     if (!github.length) return;
-    const grants = await db
-      .select({
-        connectionId: connectionGrants.connectionId,
-        status: connectionGrants.status,
-        kind: connectionGrants.kind,
-        subjectUserId: connectionGrants.subjectUserId,
-      })
-      .from(connectionGrants)
-      .where(
-        and(
-          eq(connectionGrants.companyId, github[0].companyId),
-          inArray(
-            connectionGrants.connectionId,
-            github.map((connection) => connection.id),
-          ),
-        ),
-      );
+    const companyId = github[0].companyId;
+    const githubConnectionIds = new Set(github.map((connection) => connection.id));
+    const grants = preloadedGrants !== undefined
+      ? preloadedGrants.filter(
+          (grant) => grant.companyId === companyId && githubConnectionIds.has(grant.connectionId),
+        )
+      : await db
+          .select({
+            connectionId: connectionGrants.connectionId,
+            status: connectionGrants.status,
+            kind: connectionGrants.kind,
+            subjectUserId: connectionGrants.subjectUserId,
+          })
+          .from(connectionGrants)
+          .where(
+            and(
+              eq(connectionGrants.companyId, companyId),
+              inArray(
+                connectionGrants.connectionId,
+                [...githubConnectionIds],
+              ),
+            ),
+          );
     for (const connection of github) {
       const userId = viewerUserId ?? connection.createdByUserId;
       const eligible = grants.filter(
@@ -4242,9 +4315,10 @@ export function toolAccessService(
     const toolCallConnectionIds = connections
       .filter((connection) => connection.transport !== "runtime_auth")
       .map((connection) => connection.id);
-    // Enrich with installs, "last used" tool-call timestamp, and grant health/auth
-    // flags concurrently so independent reads do not serialize round trips.
-    const [installRows, lastUsedRows] = await Promise.all([
+    // Enrich with installs, "last used" tool-call timestamp (O(K) top-leaf LATERAL
+    // probes on tool_call_events_company_connection_created_idx), and a single shared
+    // connection_grants read across all grant annotators to avoid pool saturation.
+    const [installRows, lastUsedRows, annotationGrants] = await Promise.all([
       db
         .select()
         .from(toolConnectionInstalls)
@@ -4256,22 +4330,33 @@ export function toolAccessService(
       toolCallConnectionIds.length > 0
         ? db
             .select({
-              connectionId: toolCallEvents.connectionId,
-              lastUsedAt: max(toolCallEvents.createdAt),
+              connectionId: sql<string>`c.id`,
+              lastUsedAt: sql<Date | string | null>`latest.created_at`,
             })
-            .from(toolCallEvents)
-            .where(
-              and(
-                eq(toolCallEvents.companyId, companyId),
-                inArray(toolCallEvents.connectionId, toolCallConnectionIds),
-              ),
+            .from(
+              sql`unnest(${sql.param(toolCallConnectionIds)}::uuid[]) as c(id)
+                  left join lateral (
+                    select ${toolCallEvents.createdAt} as created_at
+                    from ${toolCallEvents}
+                    where ${toolCallEvents.companyId} = ${companyId}
+                      and ${toolCallEvents.connectionId} = c.id
+                    order by ${toolCallEvents.createdAt} desc nulls first
+                    limit 1
+                  ) latest on true`,
             )
-            .groupBy(toolCallEvents.connectionId)
         : Promise.resolve([]),
-      annotateAiGrantHealth(connections),
-      annotateGitHubAuthorization(connections, viewerUserId),
-      annotateSavedOAuthClientSecret(connections, viewerUserId),
-      firstSignInDrafts.annotateFirstSignInPending(companyId, rows, connections),
+      loadConnectionAnnotationGrants(companyId, rows, connections, viewerUserId),
+    ]);
+    await Promise.all([
+      annotateAiGrantHealth(connections, annotationGrants),
+      annotateGitHubAuthorization(connections, viewerUserId, annotationGrants),
+      annotateSavedOAuthClientSecret(connections, viewerUserId, annotationGrants),
+      firstSignInDrafts.annotateFirstSignInPending(
+        companyId,
+        rows,
+        connections,
+        annotationGrants,
+      ),
     ]);
     const installsByConnection = new Map<string, ToolConnectionInstall[]>();
     for (const row of installRows) {
@@ -4279,8 +4364,15 @@ export function toolAccessService(
       installs.push(toConnectionInstall(row));
       installsByConnection.set(row.connectionId, installs);
     }
-    const lastUsedByConnection = new Map(
-      lastUsedRows.map((row) => [row.connectionId, row.lastUsedAt]),
+    const lastUsedByConnection = new Map<string, Date | null>(
+      lastUsedRows.map((row) => [
+        row.connectionId,
+        row.lastUsedAt instanceof Date
+          ? row.lastUsedAt
+          : row.lastUsedAt
+            ? new Date(row.lastUsedAt)
+            : null,
+      ]),
     );
     for (const connection of connections) {
       connection.installs = installsByConnection.get(connection.id) ?? [];
@@ -5154,16 +5246,25 @@ export function toolAccessService(
     getConnection: async (connectionId: string, companyId?: string, viewerUserId?: string): Promise<ToolConnection> => {
       const row = await getConnectionRow(connectionId, companyId);
       const connection = toConnection(row);
-      const [installs] = await Promise.all([
+      const [installs, annotationGrants] = await Promise.all([
         listConnectionInstalls(connection.id, connection.companyId),
+        loadConnectionAnnotationGrants(
+          row.companyId,
+          [row],
+          [connection],
+          viewerUserId,
+        ),
+      ]);
+      await Promise.all([
         firstSignInDrafts.annotateFirstSignInPending(
           row.companyId,
           [row],
           [connection],
+          annotationGrants,
         ),
-        annotateAiGrantHealth([connection]),
-        annotateGitHubAuthorization([connection], viewerUserId),
-        annotateSavedOAuthClientSecret([connection], viewerUserId),
+        annotateAiGrantHealth([connection], annotationGrants),
+        annotateGitHubAuthorization([connection], viewerUserId, annotationGrants),
+        annotateSavedOAuthClientSecret([connection], viewerUserId, annotationGrants),
       ]);
       connection.installs = installs;
       return connection;
