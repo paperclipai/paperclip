@@ -135,4 +135,55 @@ describe("folder files", () => {
     execFileSync("mkfifo", [path.join(root, "pipe")]);
     await expect(readFileWithinFolder(root, "pipe")).rejects.toMatchObject({ code: "EINVAL" });
   });
+
+  describe("on a platform that cannot refuse links while opening", () => {
+    let files: typeof import("./folder-files.js");
+    beforeEach(async () => {
+      vi.resetModules();
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+      files = await import("./folder-files.js");
+    });
+    const refusedHere = (action: Promise<unknown>) => expect(action).rejects.toSatisfy(files.isOutsideFolderError);
+
+    it.each(["..\\outside\\a\\b\\file", "a\\..\\..\\outside", "C:file", "C:\\file", "a/C:/file", "a/b/file:stream"])("refuses the path %j", async (relative) => {
+      await refusedHere(files.readFileWithinFolder(root, relative));
+      await refusedHere(files.readFileWithinFolder(root, relative, "inside"));
+      await refusedHere(files.writeFileWithinFolder(root, relative, Buffer.from("x"), 0o644));
+      await refusedHere(files.createFolderWithinFolder(root, relative));
+      await refusedHere(files.removeWithinFolder(root, relative));
+      expect(await fs.readdir(root)).toEqual(["a"]);
+    });
+
+    it("creates nothing through a link to a file that does not exist", async () => {
+      await fs.symlink(path.join(outside, "missing"), path.join(root, "a/new"));
+      await refusedHere(files.writeFileWithinFolder(root, "a/new", Buffer.from("changed"), 0o644));
+      expect(await fs.readdir(outside)).toEqual(["a"]);
+    });
+
+    it("creates nothing when a new or an existing file becomes such a link just before it is opened", async () => {
+      for (const name of ["a/new", "a/b/file"]) {
+        const open = fs.open.bind(fs);
+        vi.spyOn(fs, "open").mockImplementationOnce((async (...args: Parameters<typeof fs.open>) => {
+          await fs.rm(path.join(root, name), { force: true });
+          await fs.symlink(path.join(outside, "missing"), path.join(root, name));
+          return open(...args);
+        }) as typeof fs.open);
+        await expect(files.writeFileWithinFolder(root, name, Buffer.from("changed"), 0o644)).rejects.toThrow();
+        expect(await fs.readdir(outside)).toEqual(["a"]);
+      }
+    });
+
+    it("still reads, writes and removes ordinary files", async () => {
+      await files.writeFileWithinFolder(root, "a/new", Buffer.from("text"), 0o644);
+      await files.writeFileWithinFolder(root, "a/new", Buffer.from("more"), 0o644);
+      expect((await files.readFileWithinFolder(root, "a/new")).bytes.toString()).toBe("more");
+      await files.removeWithinFolder(root, "a/new");
+      expect(await fs.readdir(path.join(root, "a"))).toEqual(["b"]);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("keeps a backslash and a colon in the name of a file", async () => {
+    await writeFileWithinFolder(root, "a/C:\\name", Buffer.from("text"), 0o644);
+    expect((await readFileWithinFolder(root, "a/C:\\name")).bytes.toString()).toBe("text");
+  });
 });

@@ -15,7 +15,7 @@ import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-
 import { isOutsideFolderError } from "@paperclipai/adapter-utils/folder-files";
 import {
   assertSkillFileChangeable, assertSkillPathInside, copySkillFolderEntry, describeLeftOutSkillFiles, describeLeftOutSkillFolder,
-  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, listSkillFolder, listSkillFolderEntries, readSkillFolderFile, removeFromSkillFolder,
+  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, isWrittenInProject, listSkillFolder, listSkillFolderEntries, readSkillFolderFile, removeFromSkillFolder,
   skillFolderInProject, skillLinksError, walkSkillFolder, skillFileLinkError, writeSkillFolderFile,
   type LeftOutSkillFile, type SkillFolder,
 } from "./project-skill-files.js";
@@ -3221,7 +3221,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function localImportPath(companyId: string, source: string): Promise<string> {
     const written = path.resolve(source);
     const isKnown = pathIsContained(resolveManagedSkillsRoot(companyId), written) && await isInManagedSkills(companyId, written)
-      || await findProjectFolder(written, await projectRootsFor(companyId, written, projectRootsOnce(companyId, db)), "inside");
+      || await isWrittenInProject(written, await projectRootsFor(companyId, written, projectRootsOnce(companyId, db)));
     return isKnown ? written : fs.realpath(written);
   }
 

@@ -363,6 +363,51 @@ describe.skipIf(!support.supported)("project skill files", () => {
     });
   });
 
+  describe("with a link in the outer project that leads to the inner one", () => {
+    let inner: string;
+    beforeEach(async () => {
+      inner = path.join(workspace, "packages/b");
+      await fs.mkdir(path.join(inner, "skills"), { recursive: true });
+      await fs.rename(skillDir, path.join(inner, "skills/example"));
+      await fs.symlink("b", path.join(workspace, "packages/link-to-b"));
+      await fs.mkdir(path.join(workspace, "secret/references"), { recursive: true });
+      for (const name of ["SKILL.md", "references/note.md"]) await fs.writeFile(path.join(workspace, "secret", name), OUTSIDE);
+      const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId));
+      await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Inner", cwd: inner });
+      await db.update(companySkills).set({ sourceLocator: path.join(workspace, "packages/link-to-b/skills/example"), metadata: { sourceKind: "local_path" } })
+        .where(eq(companySkills.id, skillId));
+      expect((await view("references/note.md")).body.content).toBe("inside note\n");
+      actor = admin();
+    });
+
+    it.each(["skills/example", "skills"])("uses nothing from the outer project when %s is replaced by a link", async (replaced) => {
+      await fs.mkdir(path.join(workspace, "secret/example"), { recursive: true });
+      await fs.cp(path.join(workspace, "secret/references"), path.join(workspace, "secret/example/references"), { recursive: true });
+      await fs.writeFile(path.join(workspace, "secret/example/SKILL.md"), OUTSIDE);
+      await replace(path.join(inner, replaced), path.join(workspace, "secret"));
+      expect((await view("references/note.md")).status).toBe(422);
+      expect((await request(app()).patch(files()).send({ path: "references/note.md", content: "changed" })).status).toBe(422);
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+      expect(await fs.readFile(path.join(workspace, "secret/references/note.md"), "utf8")).toBe(OUTSIDE);
+    });
+  });
+
+  it("does not accept a folder as a project only because the inner project was replaced by a link to it", async () => {
+    const inner = path.join(workspace, "packages/inner");
+    await fs.mkdir(path.dirname(inner), { recursive: true });
+    await fs.symlink(outside, inner);
+    const [project] = await db.select().from(projects).where(eq(projects.companyId, companyId));
+    await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Inner", cwd: inner });
+    await db.update(companySkills).set({ sourceLocator: outside, metadata: { sourceKind: "local_path" } }).where(eq(companySkills.id, skillId));
+    const restore = setHostProcessRestriction(() => true);
+    try {
+      expect((await view("references/note.md")).status).toBe(422);
+      expect(JSON.stringify((await runSkill()).read)).not.toContain(OUTSIDE);
+    } finally {
+      restore();
+    }
+  });
+
   it("refuses the import by path of a skill with links, and a run leaves them out of an earlier import", async () => {
     const source = path.join(workspace, "skills/other");
     await fs.cp(skillDir, source, { recursive: true });

@@ -20,7 +20,8 @@ export function isOutsideFolderError(error: unknown): error is OutsideFolderErro
 
 const HANDLE_PATHS = process.platform === "linux" ? "/proc/self/fd" : null;
 const CAN_OPEN_FOLDERS = process.platform !== "win32";
-const FOLDER_FLAGS = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
+const NO_FOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
+const FOLDER_FLAGS = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | NO_FOLLOW;
 
 type OpenFolder = { handle: fs.FileHandle | null; location: string };
 const entryPath = ({ handle, location }: OpenFolder, name: string) =>
@@ -33,7 +34,8 @@ function isWithin(root: string, candidate: string): boolean {
 
 function partsOf(relative: string): string[] {
   const parts = relative.split("/").filter((part) => part !== "" && part !== ".");
-  if (path.isAbsolute(relative) || relative.includes("\0") || parts.includes("..")) throw new OutsideFolderError(relative);
+  const isForeign = process.platform === "win32" && /[\\:]/.test(relative);
+  if (path.isAbsolute(relative) || relative.includes("\0") || parts.includes("..") || isForeign) throw new OutsideFolderError(relative);
   return parts;
 }
 
@@ -123,7 +125,17 @@ async function inParentFolder<T>(
 async function openFile(
   parent: OpenFolder, name: string, flags: number, linked: () => Promise<OutsideFolderError>,
 ): Promise<fs.FileHandle> {
-  const handle = await fs.open(entryPath(parent, name), flags | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)).catch(async (error: NodeJS.ErrnoException) => {
+  const target = entryPath(parent, name);
+  let openFlags = flags | NO_FOLLOW | (constants.O_NONBLOCK ?? 0);
+  if (!NO_FOLLOW) {
+    const existing = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (existing?.isSymbolicLink()) throw await linked();
+    if (flags & constants.O_CREAT) openFlags = existing ? openFlags & ~constants.O_CREAT : openFlags | constants.O_EXCL;
+  }
+  const handle = await fs.open(target, openFlags).catch(async (error: NodeJS.ErrnoException) => {
     throw error.code === "ELOOP" || error.code === "EMLINK" ? await linked() : error;
   });
   try {
