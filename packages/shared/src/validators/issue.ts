@@ -487,11 +487,17 @@ export const issueExecutionStageParticipantSchema =
       }
     });
 
+export const MAX_ISSUE_EXECUTION_STAGES = 20;
+export const MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS = 50;
+
 export const issueExecutionStageSchema = z.object({
   id: z.string().guid().optional(),
   type: z.enum(ISSUE_EXECUTION_STAGE_TYPES),
   approvalsNeeded: z.literal(1).optional().default(1),
-  participants: z.array(issueExecutionStageParticipantSchema).default([]),
+  participants: z
+    .array(issueExecutionStageParticipantSchema)
+    .max(MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS)
+    .default([]),
 });
 
 export const issueExecutionMonitorPolicySchema = z.object({
@@ -553,7 +559,7 @@ export const issueExecutionPolicySchema = z.object({
   requiredQualityReview: requiredQualityReviewSchema.optional(),
   mode: z.enum(ISSUE_EXECUTION_POLICY_MODES).optional().default("normal"),
   commentRequired: z.boolean().optional().default(true),
-  stages: z.array(issueExecutionStageSchema).default([]),
+  stages: z.array(issueExecutionStageSchema).max(MAX_ISSUE_EXECUTION_STAGES).default([]),
   monitor: issueExecutionMonitorPolicySchema.optional().nullable(),
   reviewPreset: lowTrustReviewPresetPolicySchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),

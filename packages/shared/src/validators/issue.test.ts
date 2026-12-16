@@ -21,6 +21,9 @@ import {
   updateIssueRequestSchema,
   updateIssueSchema,
   upsertIssueDocumentSchema,
+  issueExecutionPolicySchema,
+  MAX_ISSUE_EXECUTION_STAGES,
+  MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS,
 } from "./issue.js";
 import { createAgentSchema } from "./agent.js";
 
@@ -976,6 +979,25 @@ describe("structured parity fields on canonical issue and comment validators", (
         expectedStatusVersion: 1,
         expectedExecutionStageAttemptId: attemptId,
       }).success,
+    ).toBe(false);
+  });
+
+  it("caps execution policy stages and participants per stage", () => {
+    const participants = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        type: "agent" as const,
+        agentId: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      }));
+    const stages = (count: number, participantCount = 1) =>
+      Array.from({ length: count }, () => ({ type: "review" as const, participants: participants(participantCount) }));
+
+    expect(issueExecutionPolicySchema.safeParse({ stages: stages(MAX_ISSUE_EXECUTION_STAGES) }).success).toBe(true);
+    expect(issueExecutionPolicySchema.safeParse({ stages: stages(MAX_ISSUE_EXECUTION_STAGES + 1) }).success).toBe(false);
+    expect(
+      issueExecutionPolicySchema.safeParse({ stages: stages(1, MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS) }).success,
+    ).toBe(true);
+    expect(
+      issueExecutionPolicySchema.safeParse({ stages: stages(1, MAX_ISSUE_EXECUTION_STAGE_PARTICIPANTS + 1) }).success,
     ).toBe(false);
   });
 });
