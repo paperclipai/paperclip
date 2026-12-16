@@ -540,4 +540,84 @@ describe("record-activity-items", () => {
       );
     }
   });
+
+  it("labels saved JSON object/array properties as Updated and null/empty values as Cleared", () => {
+    const baseDb = dbs.get(DB_DELIVERABLES_ID)!;
+    const dbWithJson: RecordDatabaseDetail = {
+      ...baseDb,
+      columns: [
+        ...baseDb.columns,
+        {
+          id: "col-json-meta",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "metadata",
+          name: "Metadata",
+          description: null,
+          kind: "json",
+          config: {},
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          position: 10,
+          required: false,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          id: "col-json-cleared",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "cleared_json",
+          name: "Cleared JSON",
+          description: null,
+          kind: "json",
+          config: {},
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          position: 11,
+          required: false,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    };
+    const rec = makeRecord({
+      id: "rec-json-1",
+      title: "JSON Diff Record",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: {
+        metadata: { retries: 3, targets: ["web", "ios"] },
+        cleared_json: null,
+      },
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-json-1",
+          action: "record.updated",
+          entityId: rec.id,
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            propertyKeys: ["metadata", "cleared_json"],
+          },
+        }),
+      ],
+      new Map([[rec.id, rec]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithJson]]),
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("updated");
+    if (items[0]?.presentation.variant === "updated") {
+      expect(items[0].presentation.diffs).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ key: "metadata", after: expect.objectContaining({ text: "Updated" }) }),
+          expect.objectContaining({ key: "cleared_json", after: expect.objectContaining({ text: "Cleared" }) }),
+        ]),
+      );
+    }
+  });
 });

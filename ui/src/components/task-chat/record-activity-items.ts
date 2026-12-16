@@ -453,12 +453,17 @@ function buildUpdatedDiffs(
         }
       }
       const text = formatScalarText(raw, col);
+      const isCleared =
+        raw === null ||
+        raw === undefined ||
+        raw === "" ||
+        (Array.isArray(raw) && raw.length === 0);
       diffs.push({
         key: col.key,
         label: col.name,
         kind: col.kind,
         after: {
-          text: text ?? "Cleared",
+          text: text ?? (isCleared ? "Cleared" : "Updated"),
           mono: col.kind === "number" || col.kind === "date",
         },
       });

@@ -2018,4 +2018,56 @@ describeEmbeddedPostgres("activity service", () => {
       filename: "secret-payroll.pdf",
     });
   });
+
+  it("uses activity_log_company_source_issue_created_idx for both single-task and batched source-issue activity queries", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Index Plan Co",
+      issuePrefix: `I${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "agent",
+      actorId: randomUUID(),
+      action: "record.created",
+      entityType: "record",
+      entityId: randomUUID(),
+      details: { sourceIssueId: issueId, databaseId: randomUUID() },
+    });
+
+    const svc = activityService(db);
+    const singleCapture = await captureClientQueries(db, () => svc.forIssue(issueId, 50, companyId));
+    const batchCapture = await captureClientQueries(db, () => svc.forIssues(companyId, [issueId], 50));
+
+    const reserved = await (
+      db.$client as unknown as {
+        reserve: () => Promise<{ release: () => void; unsafe: (...args: unknown[]) => Promise<unknown[]> }>;
+      }
+    ).reserve();
+    try {
+      await reserved.unsafe("set enable_seqscan = off");
+      const pinnedDb = {
+        $client: Object.assign(
+          (strings: TemplateStringsArray, ...vals: unknown[]) => {
+            let text = strings[0] ?? "";
+            vals.forEach((_v, idx) => {
+              text += `$${idx + 1}${strings[idx + 1] ?? ""}`;
+            });
+            return reserved.unsafe(text, vals);
+          },
+          { unsafe: reserved.unsafe.bind(reserved) },
+        ),
+      } as unknown as typeof db;
+
+      const singlePlan = await explainGenericPlan(pinnedDb, singleCapture.queries[0]!);
+      const batchPlan = await explainGenericPlan(pinnedDb, batchCapture.queries[0]!);
+      expect(singlePlan.some((node) => node.index === "activity_log_company_source_issue_created_idx")).toBe(true);
+      expect(batchPlan.some((node) => node.index === "activity_log_company_source_issue_created_idx")).toBe(true);
+    } finally {
+      await reserved.unsafe("set enable_seqscan = on").catch(() => {});
+      reserved.release();
+    }
+  });
 });
