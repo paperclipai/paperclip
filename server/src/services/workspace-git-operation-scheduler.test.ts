@@ -1004,7 +1004,7 @@ describe("WorkspaceGitOperationScheduler", () => {
           {
             exitCode: 128,
             signal: null,
-            stderr: "fatal: unable to access 'https://fixture-user:fixture-password@example.test/repository.git': denied",
+            stderr: "fatal: unable to access 'https://fixture-user:fixture-pa'ssword@example.test/repository.git': denied",
           },
         );
       },
@@ -1022,7 +1022,7 @@ describe("WorkspaceGitOperationScheduler", () => {
       "Workspace Git scan failed (adapter_sync.remote_probe, exit 128): fatal: unable to access 'https://example.test/repository.git': denied",
     );
     expect(error.message).not.toContain("fixture-user");
-    expect(error.message).not.toContain("fixture-password");
+    expect(error.message).not.toContain("fixture-pa'ssword");
     expect(scheduler.snapshot()).toMatchObject({ activeCount: 0, inFlightCount: 0 });
   });
 

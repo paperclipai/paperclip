@@ -216,19 +216,22 @@ const CONTAINER_PERMIT_MUTEX_STALE_MS = 5_000;
 const CONTAINER_PERMIT_REAP_STALE_MS = 10_000;
 const CONTAINER_PERMIT_RELEASE_BACKOFF_MAX_MS = 50;
 const WORKSPACE_GIT_FAILURE_LINE_MAX_CHARS = 300;
+const HTTP_URL_CREDENTIALS_PATTERN = /(https?:\/\/)[^\s<>/]*@/gi;
 const HTTP_URL_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
 
 function redactWorkspaceGitFailureLine(input: string): string {
-  const withoutUrlCredentials = input.replace(HTTP_URL_PATTERN, (candidate) => {
-    try {
-      const url = new URL(candidate);
-      url.username = "";
-      url.password = "";
-      return url.toString();
-    } catch {
-      return candidate;
-    }
-  });
+  const withoutUrlCredentials = input
+    .replace(HTTP_URL_CREDENTIALS_PATTERN, "$1")
+    .replace(HTTP_URL_PATTERN, (candidate) => {
+      try {
+        const url = new URL(candidate);
+        url.username = "";
+        url.password = "";
+        return url.toString();
+      } catch {
+        return candidate;
+      }
+    });
   return [...redactSensitiveText(withoutUrlCredentials)
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
     .trim()]
