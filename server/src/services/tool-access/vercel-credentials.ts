@@ -7,6 +7,7 @@ import { connectionGrants, toolConnections } from "@paperclipai/db";
 import type { VercelConnectCredentialReference, VercelConnectGrantReference } from "@paperclipai/shared";
 import { conflict, HttpError, unprocessable } from "../../errors.js";
 import { deriveVercelConnectSubject, vercelGrantReference, vercelTokenRequest, VercelConnectClientError, type VercelConnectClient } from "../vercel-connect.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 
 export function vercelConnectHttpError(error: unknown): HttpError {
   if (error instanceof VercelConnectClientError) {
@@ -91,26 +92,28 @@ export function createVercelCredentialService(db: Db, now: () => Date, vercelCon
           502,
         );
       }
-      await db
-        .update(connectionGrants)
-        .set({
-          externalCredential: vercelGrantReference({
-            credential,
-            token,
-            subjectId: derived.subjectId,
-            verifiedAt: now(),
-          }),
-          status: "active",
-          revokedAt: null,
-          updatedAt: now(),
-        })
-        .where(
-          and(
-            eq(connectionGrants.id, grant.id),
-            eq(connectionGrants.companyId, connection.companyId),
-            eq(connectionGrants.connectionId, connection.id),
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        db
+          .update(connectionGrants)
+          .set({
+            externalCredential: vercelGrantReference({
+              credential,
+              token,
+              subjectId: derived.subjectId,
+              verifiedAt: now(),
+            }),
+            status: "active",
+            revokedAt: null,
+            updatedAt: now(),
+          })
+          .where(
+            and(
+              eq(connectionGrants.id, grant.id),
+              eq(connectionGrants.companyId, connection.companyId),
+              eq(connectionGrants.connectionId, connection.id),
+            ),
           ),
-        );
+      );
       return {
         [credential.headerName]: `${credential.headerPrefix ?? ""}${token.token}`,
       };

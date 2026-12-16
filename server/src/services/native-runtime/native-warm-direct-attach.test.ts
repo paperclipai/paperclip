@@ -363,8 +363,8 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     ).toBe(false);
   });
 
-  it("fails closed for non-plugin-task remote sandboxes so per-run backup and attachment callbacks run in full setup", () => {
-    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[3]); // opencode
+  it("admits non-plugin-task remote sandboxes when lease, cwd, and checkpoint factory match, and fails closed on every safety guard", () => {
+    const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[0]); // codex
     const directSandboxInput = {
       ...fixture.input,
       currentUsesPluginTask: false,
@@ -372,14 +372,69 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentRemoteCwd: "/workspace",
+      currentRemoteLeaseId: "lease-sandbox-1",
+      currentRemoteProviderLeaseId: "provider-sandbox-1",
       requiresRemoteOpencodeArtifactStorage: false,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
         remoteCwd: "/workspace",
+        remoteLeaseId: "lease-sandbox-1",
+        remoteProviderLeaseId: "provider-sandbox-1",
+        hasRemoteCheckpoint: true,
+        hasCredentialsOrCursorCloud: false,
       },
     };
-    expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(false);
+    expect(canFastPathWarmSessionAttach(directSandboxInput)).toBe(true);
+    expect(explainFastPathWarmSessionAttach(directSandboxInput)).toBeNull();
+
+    // Missing checkpoint factory fails closed.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        warmAttachState: { ...directSandboxInput.warmAttachState, hasRemoteCheckpoint: false },
+      }),
+    ).toBe("remote_checkpoint_missing");
+
+    // Durable OpenCode artifact storage fails closed.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        requiresRemoteOpencodeArtifactStorage: true,
+      }),
+    ).toBe("remote_opencode_artifact_storage");
+
+    // Credentials writeback / cursor cloud runtime fails closed.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        warmAttachState: { ...directSandboxInput.warmAttachState, hasCredentialsOrCursorCloud: true },
+      }),
+    ).toBe("remote_credentials_or_cursor_cloud");
+
+    // Changed remoteCwd fails closed.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        currentRemoteCwd: "/other-workspace",
+      }),
+    ).toBe("remote_cwd_mismatch");
+
+    // Changed sandbox lease or provider lease fails closed.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        currentRemoteLeaseId: "lease-sandbox-2",
+      }),
+    ).toBe("remote_lease_mismatch");
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...directSandboxInput,
+        currentRemoteProviderLeaseId: "provider-sandbox-2",
+      }),
+    ).toBe("remote_lease_mismatch");
+
+    // Local target still works without remote checkpoint.
     expect(
       canFastPathWarmSessionAttach({
         ...directSandboxInput,
@@ -387,6 +442,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
         warmAttachState: {
           ...directSandboxInput.warmAttachState,
           targetKind: "local",
+          hasRemoteCheckpoint: false,
         },
       }),
     ).toBe(true);

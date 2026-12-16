@@ -28,6 +28,7 @@ import {
   withToolDiscoveryScope,
 } from "../services/tool-gateway.js";
 import { createAssignedMcpTools, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../services/assigned-mcp-invalidation-guard.js";
 import { revokeHeartbeatRunGatewayTokens } from "../services/heartbeat/run-preparation.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { githubBotToolsForSession, syncGitHubBotTools } from "../services/chat-github-tools.js";
@@ -775,6 +776,32 @@ async function createMcpConnectionWithTools(
       runId: f.run.id,
     });
 
+    // Background connection health telemetry and guarded OAuth refresh / lease writes
+    // must NOT evict the warm digest catalog cache across runs.
+    const now = new Date();
+    await db
+      .update(toolConnections)
+      .set({
+        healthStatus: "ok",
+        healthMessage: null,
+        healthCheckedAt: now,
+        lastHealthAt: now,
+        lastError: null,
+        updatedAt: now,
+      })
+      .where(eq(toolConnections.companyId, f.company.id));
+
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({
+          providerTenant: { oauth: { refreshedAt: now.toISOString() } },
+          status: "active",
+          updatedAt: now,
+        })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+
     await expect(
       createAssignedMcpTools({
         gateway,
@@ -815,6 +842,26 @@ async function createMcpConnectionWithTools(
     });
     expect(otherIssue.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
     otherIssue.close();
+
+    // Fail-closed: a grant transitioning to needs_reauthorization MUST invalidate the
+    // digest cache even if called inside the background-refresh guard.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({ status: "needs_reauthorization", updatedAt: new Date() })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+    const afterReauthRequired = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterReauthRequired.cacheMeta).toEqual({ cacheHit: false, missReason: "no_digest_entry" });
+    afterReauthRequired.close();
 
     console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);
 

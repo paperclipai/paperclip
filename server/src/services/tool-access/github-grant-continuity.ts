@@ -1,6 +1,7 @@
 import { readConnectionGrantCredentialStates } from "../connection-credentials.js";
 import { randomUUID } from "node:crypto";
 import { notifyGitHubCredentialChange } from "../github-connection-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 import type { ActorInfo } from "./types.js";
 import { loadGitHubGrantMetadata } from "./github-access-discovery.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
@@ -298,10 +299,12 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
         if (failure?.status === "rejected") throw failure.reason;
       }
       await notifyGitHubCredentialChange(tx, connection);
-      const [settled] = await tx.update(connectionGrants).set({
-        providerTenant: sql`${connectionGrants.providerTenant} #- '{github,bindingSync}' #- '{github,continuityRetry}'`,
-        updatedAt: now(),
-      }).where(and(eq(connectionGrants.id, current.id), eq(connectionGrants.companyId, connection.companyId))).returning();
+      const [settled] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        tx.update(connectionGrants).set({
+          providerTenant: sql`${connectionGrants.providerTenant} #- '{github,bindingSync}' #- '{github,continuityRetry}'`,
+          updatedAt: now(),
+        }).where(and(eq(connectionGrants.id, current.id), eq(connectionGrants.companyId, connection.companyId))).returning(),
+      );
       return settled!;
     });
   }
@@ -320,12 +323,14 @@ export function createGitHubGrantContinuity(db: Db, { now, currentCloudConnector
       const at = new Date(Math.max(now().getTime() + Math.max(minimumMs, Math.min(60 * 60_000, 30_000 * 2 ** Math.min(attempts - 1, 7))),
         typeof advised === "number" ? advised : 0)).toISOString();
       await notifyGitHubCredentialChange(tx, connection);
-      await tx.update(connectionGrants).set({
-        providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github,continuityRetry}', ${JSON.stringify({
-          at, attempts, revision: attemptedRevision,
-        })}::jsonb)`,
-        updatedAt: now(),
-      }).where(and(eq(connectionGrants.id, current.id), eq(connectionGrants.companyId, connection.companyId)));
+      await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+        tx.update(connectionGrants).set({
+          providerTenant: sql`jsonb_set(${connectionGrants.providerTenant}, '{github,continuityRetry}', ${JSON.stringify({
+            at, attempts, revision: attemptedRevision,
+          })}::jsonb)`,
+          updatedAt: now(),
+        }).where(and(eq(connectionGrants.id, current.id), eq(connectionGrants.companyId, connection.companyId))),
+      );
     });
   }
 
