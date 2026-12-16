@@ -28,7 +28,7 @@ import { useToast } from "@/context/ToastContext";
 import { Link, Navigate, useSearchParams } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { cloudStackInviteUrl } from "@/lib/cloudLinks";
-import { usePluginSlots } from "@/plugins/slots";
+import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { PageTabBar } from "@/components/PageTabBar";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
@@ -46,10 +46,19 @@ export function CompanyAccess() {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const cloud = useCloudInstance();
+  const membersHeaderSlotsResult = usePluginSlots({
+    slotTypes: ["companyMembersHeaderAction"],
+    companyId: selectedCompanyId,
+    enabled: Boolean(selectedCompanyId),
+  });
+  const membersHeaderActionSlots = membersHeaderSlotsResult?.slots ?? [];
+  const membersHeaderActionError = membersHeaderSlotsResult?.errorMessage ?? null;
+  const hasPluginMembersHeaderAction =
+    !membersHeaderActionError && membersHeaderActionSlots.length > 0;
   const cloudStacksQuery = useQuery({
     queryKey: queryKeys.cloud.stacks,
     queryFn: () => cloudApi.listStacks(),
-    enabled: Boolean(cloud && selectedCompanyId),
+    enabled: Boolean(cloud && selectedCompanyId && !hasPluginMembersHeaderAction),
     staleTime: 30_000,
   });
   const cloudStacksView = useQueryView(cloudStacksQuery);
@@ -294,11 +303,25 @@ export function CompanyAccess() {
           <ShieldCheck className="h-5 w-5 text-muted-foreground" />
           <h1 className="text-lg font-semibold">Organization Members</h1>
         </div>
-        {cloudInviteUrl && (
+        {hasPluginMembersHeaderAction ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {membersHeaderActionSlots.map((slot) => (
+              <PluginSlotMount
+                key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                slot={slot}
+                context={{
+                  companyId: selectedCompanyId,
+                  companyPrefix: selectedCompany?.issuePrefix ?? null,
+                }}
+                fallback={null}
+              />
+            ))}
+          </div>
+        ) : cloudInviteUrl ? (
           <Button asChild>
             <a href={cloudInviteUrl}><UserPlus />Invite people</a>
           </Button>
-        )}
+        ) : null}
       </div>
 
       <Tabs value={activeTab} onValueChange={handleTabChange} className="flex min-w-0 max-w-full flex-col gap-4">
