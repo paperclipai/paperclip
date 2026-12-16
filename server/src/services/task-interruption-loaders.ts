@@ -18,6 +18,7 @@ import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import {
   exhaustedNativeFinalizationJoinedSql,
   savedResultRetryPendingJoinedSql,
@@ -231,6 +232,8 @@ export async function loadLatestInterruptionRuns(
         when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
           and ${heartbeatRuns.error} like ${`%${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}%`}
           then ${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER}
+        when ${heartbeatRuns.errorCode} = ${NATIVE_RUN_PAYLOAD_TOO_LARGE}
+          then left(${heartbeatRuns.error}, 1000)
         else null end`,
       errorCode: heartbeatRuns.errorCode,
       claudeExecutionPolicy: sql<unknown>`case when ${heartbeatRuns.errorCode} = 'claude_cli_version_incompatible'
