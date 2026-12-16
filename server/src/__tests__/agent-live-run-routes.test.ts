@@ -767,10 +767,14 @@ describe("agent live run routes", () => {
   );
 
   it("reads persisted plugin activation only after normal run-read authorization", async () => {
-    const limit = vi.fn(async () => [{ payload: { namespace: "example.runtime", activityKey: "desktop.used" }, pluginKey: "example.live-view",
-      manifest: { ui: { slots: [{ id: "screen", type: "detailTab", entityTypes: ["agent"], taskSidePanel: { availabilityPath: "/agents/:entityId/ready", activation: { namespace: "example.runtime", activityKey: "desktop.used" } } }] } } }]);
-    const query = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
-    const db = { selectDistinct: vi.fn(() => query) };
+    const installedPlugins = [{
+      pluginKey: "example.live-view",
+      manifest: { ui: { slots: [{ id: "screen", type: "detailTab", entityTypes: ["agent"], taskSidePanel: { availabilityPath: "/agents/:entityId/ready", activation: { namespace: "example.runtime", activityKey: "desktop.used" } } }] } },
+    }];
+    const pluginQuery = { from: vi.fn().mockReturnThis(), where: vi.fn(async () => installedPlugins) };
+    const limit = vi.fn(async () => [{ payload: { namespace: "example.runtime", activityKey: "desktop.used" } }]);
+    const eventQuery = { from: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
+    const db = { select: vi.fn(() => pluginQuery), selectDistinct: vi.fn(() => eventQuery) };
     const response = await requestApp(await createApp(db), url => request(url).get(
       "/api/heartbeat-runs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/events?view=plugin-panels"));
     expect(response.status).toBe(200);
@@ -780,7 +784,7 @@ describe("agent live run routes", () => {
     mockHeartbeatService.getRunReadAccess.mockResolvedValue(null);
     const denied = await requestApp(await createApp(db), url => request(url).get(
       "/api/heartbeat-runs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/events?view=plugin-panels"));
-    expect(denied.status).toBe(404); expect(limit).toHaveBeenCalledTimes(1);
+    expect(denied.status).toBe(404); expect(db.select).toHaveBeenCalledTimes(1); expect(limit).toHaveBeenCalledTimes(1);
   });
 
   it("lists workspace operations using narrow current run access", async () => {
