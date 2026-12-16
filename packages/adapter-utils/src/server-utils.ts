@@ -2360,16 +2360,23 @@ export function selectPaperclipPromptSections(
   } = {},
 ): { taskContextNote: string; wakePrompt: string } {
   const taskContextNote = selectPaperclipTaskMarkdown(context, options);
+  const wakePrompt = renderPaperclipWakePrompt(context?.paperclipWake, {
+    resumedSession: options.resumedSession,
+    includeExecutionContract: options.includeExecutionContract,
+    nativeWakeReaderAvailable: options.nativeWakeReaderAvailable,
+    boundContinuationForRunnerTurn: options.boundContinuationForRunnerTurn,
+    conversationMode: context?.conversationMode === true,
+    suppressIssueDescription: taskContextNote.length > 0,
+  });
+  // A resumed turn with a wake prompt skips the prompt template, which is where
+  // fresh turns get the connection block. The server sets the block only on wakes
+  // that may need it, so a resumed session that started on ordinary work gets it here.
+  const connectionGuidance = options.resumedSession && wakePrompt.length > 0
+    ? asString(context?.paperclipConnectionGuidance, "").trim()
+    : "";
   return {
     taskContextNote,
-    wakePrompt: renderPaperclipWakePrompt(context?.paperclipWake, {
-      resumedSession: options.resumedSession,
-      includeExecutionContract: options.includeExecutionContract,
-      nativeWakeReaderAvailable: options.nativeWakeReaderAvailable,
-      boundContinuationForRunnerTurn: options.boundContinuationForRunnerTurn,
-      conversationMode: context?.conversationMode === true,
-      suppressIssueDescription: taskContextNote.length > 0,
-    }),
+    wakePrompt: joinPromptSections([wakePrompt, connectionGuidance]),
   };
 }
 

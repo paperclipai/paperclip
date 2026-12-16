@@ -80,9 +80,18 @@ describe("heartbeat task markdown rendering", () => {
     expect(markdown).toContain("do not send the user to a separate chat or create a replacement task");
     expect(markdown).toContain("Reuse an existing relevant pending question");
     expect(markdown).toContain("an unanswered question is not consent");
+    // Native runs do not load the paperclip skill, so they get the full rule.
+    expect(markdown).toContain("A human-dismissed request is deferred to history");
+    expect(markdown).not.toContain("the paperclip skill's \"Historical questions\" rule");
+    expect(markdown).toContain("Do not invent material user intent or success criteria");
+  });
+
+  it("points skill-loading adapters to the paperclip skill for question rules", () => {
+    const markdown = buildPaperclipTaskMarkdown({ issue });
+
     expect(markdown).toContain("Dismissal never grants approval, permission or credentials");
     expect(markdown).toContain("the paperclip skill's \"Historical questions\" rule");
-    expect(markdown).toContain("Do not invent material user intent or success criteria");
+    expect(markdown).not.toContain("A human-dismissed request is deferred to history");
   });
 
   it("tells a native Plan-mode run that Paperclip opens the one plan review card", () => {
