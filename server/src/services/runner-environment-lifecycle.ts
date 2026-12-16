@@ -11,31 +11,21 @@ export interface RunnerLifecycleDefaultContext {
   reusableLeaseSupported?: boolean;
   /** The run uses a managed AI account. */
   managedAiCredentialIdentity?: string;
-  /** The provider and sign-in method of that account. */
-  managedAiAttribution?: { provider: string; method: string };
 }
 
-/** A new sandbox run that ignores a saved warm choice. Recovery keeps its admitted policy. */
-function ignoresSavedWarm(
-  driver: string,
-  adapterConfig: Record<string, unknown>,
-  admittedLifecycleMode: "warm" | "per_turn" | undefined,
-  context: RunnerLifecycleDefaultContext,
-): boolean {
-  return driver !== "plugin" && !admittedLifecycleMode && requiresPerTurnOutsideTaskHostForConfig(adapterConfig,
-    context.managedAiCredentialIdentity ? { attribution: context.managedAiAttribution } : null);
+function requiresPerTurn(driver: string, adapterConfig: Record<string, unknown>, admittedLifecycleMode?: "warm" | "per_turn"): boolean {
+  return requiresPerTurnNativeSessionForConfig(adapterConfig)
+    || (driver !== "plugin" && !admittedLifecycleMode && requiresPerTurnOutsideTaskHostForConfig(adapterConfig));
 }
 
 function explicitLifecycleMode(
   environment: Pick<Environment, "driver" | "config">,
   adapterConfig: Record<string, unknown>,
-  admittedLifecycleMode: "warm" | "per_turn" | undefined,
-  context: RunnerLifecycleDefaultContext,
+  admittedLifecycleMode?: "warm" | "per_turn",
 ): "warm" | "per_turn" | undefined {
   // Matches resolveHeartbeatNativeLifecyclePolicy: harnesses qualified only per-turn
   // never keep a warm task or reusable sandbox lease, even over a saved warm admission.
-  if (requiresPerTurnNativeSessionForConfig(adapterConfig)
-    || ignoresSavedWarm(environment.driver, adapterConfig, admittedLifecycleMode, context)) return "per_turn";
+  if (requiresPerTurn(environment.driver, adapterConfig, admittedLifecycleMode)) return "per_turn";
   const config = environment.config ?? {};
   if (admittedLifecycleMode) return admittedLifecycleMode;
   if (config.runnerLifecycleMode === "warm" || config.runnerLifecycleMode === "per_turn") return config.runnerLifecycleMode;
@@ -58,7 +48,9 @@ function sandboxRunDefaultsToWarm(
   return defaultsRemoteSandboxRunToWarm({
     profile,
     reusableLeaseSupported: context.reusableLeaseSupported === true,
-    managedAi: context.managedAiCredentialIdentity ? { attribution: context.managedAiAttribution } : null,
+    // The attribution is not known here; a harness that needs it for a managed
+    // warm session (Copilot) is not a measured default, so this is exact.
+    managedAi: context.managedAiCredentialIdentity ? {} : null,
   });
 }
 
@@ -69,7 +61,7 @@ function resolveRunnerLifecycleModeForRun(
   context: RunnerLifecycleDefaultContext,
 ): unknown {
   const config = environment.config ?? {};
-  const explicit = explicitLifecycleMode(environment, adapterConfig, admittedLifecycleMode, context);
+  const explicit = explicitLifecycleMode(environment, adapterConfig, admittedLifecycleMode);
   if (explicit) return explicit;
   if (environment.driver === "sandbox" && sandboxRunDefaultsToWarm(adapterConfig, context)) return "warm";
   return adapterConfig.lifecycleMode;
@@ -87,10 +79,8 @@ export function runnerLifecycleDefaultNeedsLeaseProbe(
   managedAiCredentialIdentity?: string,
 ): boolean {
   if (adapterType !== "paperclip_runner" || environment.driver !== "sandbox") return false;
-  // Copilot alone needs the account's attribution, and it is no measured default.
-  const context = { reusableLeaseSupported: true, managedAiCredentialIdentity };
-  if (explicitLifecycleMode(environment, adapterConfig, admittedLifecycleMode, context)) return false;
-  return sandboxRunDefaultsToWarm(adapterConfig, context);
+  if (explicitLifecycleMode(environment, adapterConfig, admittedLifecycleMode)) return false;
+  return sandboxRunDefaultsToWarm(adapterConfig, { reusableLeaseSupported: true, managedAiCredentialIdentity });
 }
 
 /** Resolve runner retention before acquiring a sandbox, not after it is ephemeral.
@@ -103,13 +93,13 @@ export function resolveRunnerEnvironmentForRun<T extends Pick<Environment, "driv
   adapterConfig: Record<string, unknown> = {},
   admittedLifecycleMode?: "warm" | "per_turn",
   managedAiCredentialIdentity?: string,
-  defaultContext: Omit<RunnerLifecycleDefaultContext, "managedAiCredentialIdentity"> = {},
+  defaultContext: Pick<RunnerLifecycleDefaultContext, "reusableLeaseSupported"> = {},
 ): T {
   if (adapterType !== "paperclip_runner" || !["sandbox", "plugin"].includes(environment.driver)) return environment;
   const config = environment.config ?? {};
-  const perTurnOnly = requiresPerTurnNativeSessionForConfig(adapterConfig);
-  const context = { ...defaultContext, managedAiCredentialIdentity };
-  const lifecycleMode = resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode, context);
+  const perTurnOnly = requiresPerTurn(environment.driver, adapterConfig, admittedLifecycleMode);
+  const lifecycleMode = resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode,
+    { ...defaultContext, managedAiCredentialIdentity });
   // Warm tasks need a managed credential identity; recovery keeps its admitted policy,
   // except per-turn-only harnesses which never retain a warm task or reusable sandbox.
   if (environment.driver === "plugin") return { ...environment, config: { ...config,
@@ -119,11 +109,7 @@ export function resolveRunnerEnvironmentForRun<T extends Pick<Environment, "driv
     runnerIdleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs),
   } };
   if (lifecycleMode !== "warm") {
-    // A saved warm environment is not kept for a run that ignores it. Lease reuse
-    // chosen without warm stays.
-    const dropsLease = perTurnOnly || (config.runnerLifecycleMode === "warm"
-      && ignoresSavedWarm(environment.driver, adapterConfig, admittedLifecycleMode, context));
-    if (dropsLease && config.reuseLease === true) {
+    if (perTurnOnly && config.reuseLease === true) {
       return {
         ...environment,
         config: {

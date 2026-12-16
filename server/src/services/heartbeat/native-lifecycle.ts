@@ -2,7 +2,7 @@ import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS, resolvePaperclipRunnerIdleTim
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import {
   defaultsRemoteSandboxRunToWarm, defaultsToWarmFollowUp, requiresPerTurnNativeSession, requiresPerTurnOutsideTaskHost,
-  type supportsManagedNativeWarmSession,
+  supportsManagedNativeWarmSession,
 } from "../native-runtime/native-warm-capability.js";
 
 export type NativeLifecyclePolicy = NonNullable<NativeExecutionInput["session"]["lifecyclePolicy"]>;
@@ -33,13 +33,12 @@ export function resolveHeartbeatNativeLifecyclePolicy(input: {
   // provider session between turns: on a local target, and on a remote sandbox
   // whose provider keeps the lease (the rule the run's environment view uses).
   const profile = { backend: input.backend, acpxAgent: input.acpxAgent };
-  const managedAi = input.managedAiSelected ? { attribution: input.managedAiAttribution } : null;
   const explicit = input.agentMode === "warm" || input.agentMode === "per_turn";
   const localDefault = input.localTarget === true && defaultsToWarmFollowUp(profile, "local");
   const remoteDefault = input.remoteSandboxTarget !== undefined && defaultsRemoteSandboxRunToWarm({
     profile,
     reusableLeaseSupported: input.remoteSandboxTarget.reusableLease,
-    managedAi,
+    managedAi: input.managedAiSelected ? { attribution: input.managedAiAttribution } : null,
   });
   const agentMode = explicit ? input.agentMode
     : input.adapterType === "paperclip_runner" && (localDefault || remoteDefault) ? "warm" : "per_turn";
@@ -51,11 +50,13 @@ export function resolveHeartbeatNativeLifecyclePolicy(input: {
       : remoteDefault ? resolvePaperclipRunnerIdleTimeoutMs(input.remoteSandboxTarget?.idleTimeoutMs ?? input.agentIdleTimeoutMs)
         : PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS }
     : { mode: "per_turn", idleTimeoutMs: null };
+  const supportsManagedWarm = input.adapterType === "paperclip_runner" && (input.taskOwned ||
+    supportsManagedNativeWarmSession(profile, input.managedAiAttribution));
   // A harness qualified only per-turn runs per-turn even when a saved policy
   // says warm: no release admitted a warm turn for it, so none can be live.
   if (requiresPerTurnNativeSession(profile)) return { mode: "per_turn", idleTimeoutMs: null };
   return input.persistedPolicy ??
-    ((managedAi && input.adapterType !== "paperclip_runner") || (!input.taskOwned && requiresPerTurnOutsideTaskHost(profile, managedAi))
+    ((input.managedAiSelected && !supportsManagedWarm) || (!input.taskOwned && requiresPerTurnOutsideTaskHost(profile))
       ? { mode: "per_turn", idleTimeoutMs: null }
       : input.environmentPolicy ?? agentPolicy);
 }

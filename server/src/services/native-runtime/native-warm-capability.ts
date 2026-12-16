@@ -71,6 +71,20 @@ export function requiresPerTurnNativeSessionForConfig(adapterConfig: unknown, co
 }
 
 /**
+ * Google Antigravity has a proven warm session only on a plugin task host that
+ * declares it. Everywhere else a new run uses one turn at a time, whatever
+ * lifecycle is saved.
+ */
+export function requiresPerTurnOutsideTaskHost(profile: WarmProviderSelection): boolean {
+  return profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity";
+}
+
+export function requiresPerTurnOutsideTaskHostForConfig(adapterConfig: unknown): boolean {
+  const profile = resolveWarmProviderSelection(adapterConfig) ?? resolveDeclaredWarmProviderSelection(adapterConfig);
+  return profile !== null && requiresPerTurnOutsideTaskHost(profile);
+}
+
+/**
  * Harnesses whose warm session is proven with a managed AI account outside a
  * plugin task host. Add one only with successful warm follow-up runs.
  * Copilot carries a token in its fenced session environment, not a temporary
@@ -83,27 +97,6 @@ export function supportsManagedNativeWarmSession(
   return profile.backend === "codex_app_server" ||
     (profile.backend === "acpx_runtime" && profile.acpxAgent === "copilot" &&
       attribution?.provider === "github" && attribution.method === "api_key");
-}
-
-/** The managed AI account of a run; null when it uses none. */
-export type ManagedAiSelection = { attribution?: { provider: string; method: string } } | null;
-
-/**
- * The one rule for a new run outside a plugin task host that must use one turn
- * at a time whatever lifecycle is saved. The environment view (lease retention)
- * and the native session policy both ask it, so a run never keeps an
- * environment for a session that is not warm. Google Antigravity has a proven
- * warm session only on a plugin task host that declares it; a managed AI
- * account needs a harness with a proven managed warm session.
- */
-export function requiresPerTurnOutsideTaskHost(profile: WarmProviderSelection, managedAi: ManagedAiSelection): boolean {
-  return (profile.backend === "acpx_runtime" && profile.acpxAgent === "antigravity") ||
-    (managedAi !== null && !supportsManagedNativeWarmSession(profile, managedAi.attribution));
-}
-
-export function requiresPerTurnOutsideTaskHostForConfig(adapterConfig: unknown, managedAi: ManagedAiSelection): boolean {
-  const profile = resolveWarmProviderSelection(adapterConfig) ?? resolveDeclaredWarmProviderSelection(adapterConfig);
-  return profile !== null && requiresPerTurnOutsideTaskHost(profile, managedAi);
 }
 
 /**
@@ -131,7 +124,7 @@ export function defaultsToWarmFollowUp(profile: WarmProviderSelection, target: "
 export function defaultsRemoteSandboxRunToWarm(input: {
   profile: WarmProviderSelection;
   reusableLeaseSupported: boolean;
-  managedAi: ManagedAiSelection;
+  managedAi: { attribution?: { provider: string; method: string } } | null;
 }): boolean {
   return input.reusableLeaseSupported
     && defaultsToWarmFollowUp(input.profile, "remote_sandbox")

@@ -340,7 +340,7 @@ export function environmentRunOrchestrator(
     adapterType: string;
     adapterConfig?: Record<string, unknown>;
     admittedLifecycleMode?: "warm" | "per_turn";
-    managedAiCredentialIdentity?: string; managedAiAttribution?: { provider: string; method: string };
+    managedAiCredentialIdentity?: string;
     issueId: string | null;
     heartbeatRunId: string;
     agentId: string;
@@ -372,7 +372,7 @@ export function environmentRunOrchestrator(
     ) && await measureRunPhase("environment.acquire.reusable_lease_probe", () =>
       Promise.resolve(environmentRuntime.providerSupportsReusableLeases?.(selectedEnvironment)).then(
         (supported) => supported === true, () => false));
-    const lifecycleDefaultContext = { reusableLeaseSupported, managedAiCredentialIdentity: input.managedAiCredentialIdentity, managedAiAttribution: input.managedAiAttribution };
+    const lifecycleDefaultContext = { reusableLeaseSupported, managedAiCredentialIdentity: input.managedAiCredentialIdentity };
     const environment = resolveRunnerEnvironmentForRun(
       selectedEnvironment, input.adapterType, input.adapterConfig, input.admittedLifecycleMode, input.managedAiCredentialIdentity,
       lifecycleDefaultContext,

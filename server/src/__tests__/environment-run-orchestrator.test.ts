@@ -898,23 +898,6 @@ describe("native runner lifecycle changes before lease acquisition", () => {
     expect(environment.config.reuseLease).toBe(false);
   });
 
-  it.each([["api_key", true], ["subscription", false]])(
-    "passes the managed account's sign-in method to the lifecycle rule (Copilot, %s)", async (method, warm) => {
-      const environment = { ...makeEnvironment("sandbox"), config: { provider: "daytona", reuseLease: false } };
-      mockGetEnvironment.mockResolvedValue(environment);
-      const acquireRunLease = vi.fn(async (input) => ({ environment: input.environment, lease: makeLease(), leaseContext: { executionWorkspaceId: null, executionWorkspaceMode: null } }));
-      const orchestrator = environmentRunOrchestrator({} as never, { environmentRuntime: makeMockRuntime({ acquireRunLease }) });
-      await orchestrator.acquireForRun({
-        companyId: "company-1", selectedEnvironmentId: "env-1", localEnvironmentId: "local", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna", lifecycleMode: "warm" },
-        managedAiCredentialIdentity: "account:generation", managedAiAttribution: { provider: "github", method },
-        issueId: "task-1", heartbeatRunId: "run-1", agentId: "agent-1",
-        persistedExecutionWorkspace: null, executionWorkspaceSettings: null,
-      });
-      expect(acquireRunLease.mock.calls[0][0].environment.config.reuseLease).toBe(warm);
-      expect(acquireRunLease.mock.calls[0][0].warmRunnerIdleTimeoutMs).toBe(warm ? 300_000 : undefined);
-    });
-
   it.each([
     ["paperclip_runner", undefined, undefined, false],
     ["paperclip_runner", "inherit", "per_turn", false],

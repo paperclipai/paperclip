@@ -575,13 +575,11 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
   it("persists the workspace and issue binding before acquiring its environment", async () => {
     const { input, source, issue, envOrchestrator } = await fixture();
     input.config.managedAiCredentialIdentity = "account:generation";
-    input.config.managedAiAttribution = { provider: "github", method: "api_key" };
     const acquire = envOrchestrator.acquireForRun;
     vi.spyOn(envOrchestrator, "acquireForRun").mockImplementation(async args => {
       expect((await readIssue(issue.id)).executionWorkspaceId).toBe(args.persistedExecutionWorkspace?.id);
       expect((await readRun(input.run.id)).contextSnapshot?.executionWorkspaceId).toBe(args.persistedExecutionWorkspace?.id);
       expect(args.managedAiCredentialIdentity).toBe("account:generation");
-      expect(args.managedAiAttribution).toEqual({ provider: "github", method: "api_key" });
       return acquire(args);
     });
     const result = await prepareHeartbeatWorkspace(db, input);
