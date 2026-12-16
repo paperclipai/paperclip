@@ -19,6 +19,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { companySkillService } from "../services/company-skills.js";
 import {
   createPackageIoQueue,
+  createVersionFileLruCache,
   flushPendingSkillPackageCacheTrims,
   SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY,
   SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES,
@@ -1373,12 +1374,14 @@ describe.skipIf(!support.supported)("external skill packages", () => {
         new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("second readVersionFile waited on trimSkillPackageCache")), 1_000)),
       ]);
       expect(secondResult).toMatchObject({ path: "SKILL.md", content: secondFiles[0]!.content });
-      // Concurrent cold fills for the same company coalesce onto the active background trim.
+      // Concurrent cold fills for the same company serialize onto one active background trim
+      // (no parallel trim storm) and run a follow-up pass sequentially after it finishes.
       expect(trimSpy).toHaveBeenCalledTimes(1);
     } finally {
       releaseTrim();
       await flushPendingSkillPackageCacheTrims(db);
     }
+    expect(trimSpy).toHaveBeenCalledTimes(2);
 
     // Background trim failures are swallowed cleanly with zero unhandled rejections.
     const thirdFiles = files.map((file, index) => index ? file : { ...file, content: `${file.content}Third\n` });
@@ -1465,5 +1468,43 @@ describe.skipIf(!support.supported)("external skill packages", () => {
     openSpy.mockClear();
     expect(await f1.store.readVersionFile(legacyVersion!, "SKILL.md")).toMatchObject({ content: "# Legacy\n" });
     expect(openSpy).toHaveBeenCalled();
+  });
+
+  it("enforces LRU recency promotion, entry-count, byte-budget, and encoded per-entry caps", () => {
+    const cache = createVersionFileLruCache(16, 24, 2);
+    const make = (content: string, size = Buffer.byteLength(content, "utf8"), encoding: "utf8" | "base64" = "utf8") => ({
+      size,
+      kind: "skill" as const,
+      encoding,
+      executable: false,
+      content,
+    });
+
+    // Rejects entries whose encoded string exceeds maxEntryBytes (e.g. base64 expansion).
+    expect(cache.set("too-big-base64", make("A".repeat(20), 15, "base64"))).toBe(false);
+    expect(cache.entries.size).toBe(0);
+    expect(cache.bytes).toBe(0);
+
+    expect(cache.set("a", make("1234567890"))).toBe(true); // 10 bytes
+    expect(cache.set("b", make("abcdefghij"))).toBe(true); // 10 bytes -> total 20
+    expect(cache.bytes).toBe(20);
+
+    // Accessing "a" promotes it above "b" so inserting "c" evicts "b" (entry cap = 2).
+    expect(cache.get("a")?.content).toBe("1234567890");
+    expect(cache.set("c", make("1234567890"))).toBe(true);
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.get("a")?.content).toBe("1234567890");
+    expect(cache.bytes).toBe(20);
+
+    // Replacing an existing key updates byte accounting accurately.
+    expect(cache.set("c", make("12345678901234"))).toBe(true); // 14 bytes -> total 24
+    expect(cache.bytes).toBe(24);
+
+    // Exceeding byte budget evicts oldest ("a") to fit "d" (12 bytes).
+    expect(cache.set("d", make("123456789012"))).toBe(true); // 12 + 14 > 24 -> evicts "a", wait "c" is newest so "a" evicted: 14 + 12 = 26 > 24 -> evicts "c" too -> 12
+    expect(cache.get("a")).toBeUndefined();
+    expect(cache.get("c")).toBeUndefined();
+    expect(cache.get("d")?.content).toBe("123456789012");
+    expect(cache.bytes).toBe(12);
   });
 });

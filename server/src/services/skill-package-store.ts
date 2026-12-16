@@ -219,8 +219,7 @@ export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES = 1024;
 
-type CachedVersionFile = {
-  sha256: string;
+export type CachedVersionFile = {
   size: number;
   kind: CompanySkillVersionFileInventoryEntry["kind"];
   encoding: "utf8" | "base64";
@@ -228,59 +227,90 @@ type CachedVersionFile = {
   content: string;
   approxBytes: number;
 };
-type VersionFileLru = { entries: Map<string, CachedVersionFile>; bytes: number };
-const versionFileCaches = new WeakMap<Db, VersionFileLru>();
+export type VersionFileLruCache = {
+  entries: Map<string, CachedVersionFile>;
+  bytes: number;
+  maxEntryBytes: number;
+  maxBytes: number;
+  maxEntries: number;
+  get: (key: string) => CachedVersionFile | undefined;
+  set: (key: string, entry: Omit<CachedVersionFile, "approxBytes">) => boolean;
+};
 
-function versionFileCacheFor(owner: Db): VersionFileLru {
+export function createVersionFileLruCache(
+  maxEntryBytes = SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES,
+  maxBytes = SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES,
+  maxEntries = SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES,
+): VersionFileLruCache {
+  const cache: VersionFileLruCache = {
+    entries: new Map(),
+    bytes: 0,
+    maxEntryBytes,
+    maxBytes,
+    maxEntries,
+    get(key) {
+      const hit = cache.entries.get(key);
+      if (!hit) return undefined;
+      cache.entries.delete(key);
+      cache.entries.set(key, hit);
+      return hit;
+    },
+    set(key, entry) {
+      const approxBytes = Math.max(entry.size, Buffer.byteLength(entry.content, "utf8"));
+      if (approxBytes > cache.maxEntryBytes || approxBytes > cache.maxBytes) return false;
+      const previous = cache.entries.get(key);
+      if (previous) {
+        cache.bytes -= previous.approxBytes;
+        cache.entries.delete(key);
+      }
+      while (
+        cache.entries.size > 0 &&
+        (cache.entries.size >= cache.maxEntries || cache.bytes + approxBytes > cache.maxBytes)
+      ) {
+        const oldestKey = cache.entries.keys().next().value!;
+        cache.bytes -= cache.entries.get(oldestKey)!.approxBytes;
+        cache.entries.delete(oldestKey);
+      }
+      cache.entries.set(key, { ...entry, approxBytes });
+      cache.bytes += approxBytes;
+      return true;
+    },
+  };
+  return cache;
+}
+
+const versionFileCaches = new WeakMap<Db, VersionFileLruCache>();
+
+function versionFileCacheFor(owner: Db): VersionFileLruCache {
   let cache = versionFileCaches.get(owner);
   if (!cache) {
-    cache = { entries: new Map(), bytes: 0 };
+    cache = createVersionFileLruCache();
     versionFileCaches.set(owner, cache);
   }
   return cache;
 }
 
 function getCachedVersionFile(owner: Db, key: string): CachedVersionFile | undefined {
-  const cache = versionFileCaches.get(owner);
-  if (!cache) return undefined;
-  const hit = cache.entries.get(key);
-  if (!hit) return undefined;
-  cache.entries.delete(key);
-  cache.entries.set(key, hit);
-  return hit;
+  return versionFileCaches.get(owner)?.get(key);
 }
 
 function setCachedVersionFile(owner: Db, key: string, entry: Omit<CachedVersionFile, "approxBytes">) {
-  if (entry.size > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) return;
-  const approxBytes = Math.max(entry.size, Buffer.byteLength(entry.content, "utf8"));
-  if (approxBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES) return;
-  const cache = versionFileCacheFor(owner);
-  const previous = cache.entries.get(key);
-  if (previous) {
-    cache.bytes -= previous.approxBytes;
-    cache.entries.delete(key);
-  }
-  while (
-    cache.entries.size > 0 &&
-    (cache.entries.size >= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES ||
-      cache.bytes + approxBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES)
-  ) {
-    const oldestKey = cache.entries.keys().next().value!;
-    cache.bytes -= cache.entries.get(oldestKey)!.approxBytes;
-    cache.entries.delete(oldestKey);
-  }
-  cache.entries.set(key, { ...entry, approxBytes });
-  cache.bytes += approxBytes;
+  versionFileCacheFor(owner).set(key, entry);
 }
 
-const pendingCacheTrims = new WeakMap<Db, Map<string, Promise<void>>>();
+type PendingCacheTrim = {
+  work: Promise<void>;
+  pendingPasses: number;
+  latestDirectory: string;
+};
+const pendingCacheTrims = new WeakMap<Db, Map<string, PendingCacheTrim>>();
 const activeCacheTrims = new Set<Promise<void>>();
 
 export async function flushPendingSkillPackageCacheTrims(db?: Db): Promise<void> {
   if (db) {
     const pending = pendingCacheTrims.get(db);
     if (!pending || pending.size === 0) return;
-    await Promise.allSettled([...pending.values()]);
+    await Promise.allSettled([...pending.values()].map(entry => entry.work));
     return;
   }
   while (activeCacheTrims.size > 0) {
@@ -521,30 +551,45 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       pendingCacheTrims.set(cacheOwner, pending);
     }
     const trimKey = `${companyId}:${path.dirname(directory)}`;
-    if (pending.has(trimKey)) return;
+    const existing = pending.get(trimKey);
+    if (existing) {
+      existing.latestDirectory = directory;
+      existing.pendingPasses = Math.min(existing.pendingPasses + 1, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      return;
+    }
     const activeStorage = storage();
-    const work = withDedicatedDbConnection(cacheOwner, async database => {
-      // Verify possible eviction candidates outside both the preparation lock
-      // and the storage slot used for this fill; take the lock only to remove.
-      const reader = skillPackageStore(database, activeStorage, cacheOwner);
-      await trimSkillPackageCache(
-        database,
-        companyId,
-        directory,
-        (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
-        async remove => {
-          try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
-          catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-        },
-      );
-    }, { admitWithoutWaiting: true })
-      .catch(() => undefined)
-      .finally(() => {
-        activeCacheTrims.delete(work);
-        if (pending!.get(trimKey) === work) pending!.delete(trimKey);
-      });
+    const state: PendingCacheTrim = {
+      work: Promise.resolve(),
+      pendingPasses: 1,
+      latestDirectory: directory,
+    };
+    const work = (async () => {
+      while (state.pendingPasses > 0) {
+        state.pendingPasses--;
+        const targetDirectory = state.latestDirectory;
+        await withDedicatedDbConnection(cacheOwner, async database => {
+          // Verify possible eviction candidates outside both the preparation lock
+          // and the storage slot used for this fill; take the lock only to remove.
+          const reader = skillPackageStore(database, activeStorage, cacheOwner);
+          await trimSkillPackageCache(
+            database,
+            companyId,
+            targetDirectory,
+            (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
+            async remove => {
+              try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
+              catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
+            },
+          );
+        }, { admitWithoutWaiting: true }).catch(() => undefined);
+      }
+    })().finally(() => {
+      activeCacheTrims.delete(work);
+      if (pending!.get(trimKey) === state) pending!.delete(trimKey);
+    });
+    state.work = work;
     activeCacheTrims.add(work);
-    pending.set(trimKey, work);
+    pending.set(trimKey, state);
   }
   // Archive reads and verification own private scratch space outside the warm
   // preparation lock. Administrative reads briefly try that lock to publish.
@@ -1134,7 +1179,6 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     ) => {
       if (row.storage) {
         setCachedVersionFile(cacheOwner, fileCacheKey, {
-          sha256: entry.sha256,
           size: entry.size,
           kind: entry.kind,
           encoding: result.encoding,
