@@ -480,6 +480,19 @@ describe("agent instructions bundle routes", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("rejects unknown keys on the instructions bundle patch", async () => {
+    mockAgentInstructionsService.updateBundle.mockResolvedValue({
+      bundle: { mode: "managed", rootPath: "/managed/root", entryFile: "AGENTS.md" },
+      adapterConfig: { instructionsBundleMode: "managed" },
+    });
+    const app = await createApp();
+    const res = await request(app)
+      .patch("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle")
+      .send({ files: [{ path: "AGENTS.md", content: "# new" }] });
+    expect(res.status, JSON.stringify(res.body)).toBe(400);
+    expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
+  });
+
   it("rejects external instruction roots through the generic agent patch", async () => {
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
     const app = await createApp({
