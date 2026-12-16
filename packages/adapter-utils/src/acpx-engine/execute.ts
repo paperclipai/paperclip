@@ -1674,10 +1674,10 @@ interface PaperclipClaudeSettingsResult {
   preRunDirLink: string | null;
   /** The exact bytes this run wrote, when `wrote` is true. */
   writtenContents: string | null;
-  /** The allow rules this run added (not the merged list). */
-  paperclipAllow: string[];
-  /** The read roots this run added (not the merged list). */
-  paperclipAdditionalDirectories: string[];
+  /** The allow rules this run added that were not the user's already. */
+  addedAllow: string[];
+  /** The read roots this run added that were not the user's already. */
+  addedAdditionalDirectories: string[];
 }
 
 function uniqueSorted(values: Array<string | null | undefined>): string[] {
@@ -1754,6 +1754,12 @@ async function preparePaperclipClaudeSettings(input: {
   const defaultMode =
     existingDefaultMode && existingDefaultMode !== "dontAsk" ? existingDefaultMode : "default";
   const overrodeDontAsk = existingDefaultMode === "dontAsk";
+  // Only the rules the run itself added may ever be stripped again: a
+  // `Bash(curl:*)` the user allowed before the run is theirs, not ours.
+  const addedAllow = paperclipAllow.filter((rule) => !existingAllow.includes(rule));
+  const addedAdditionalDirectories = paperclipAdditionalDirectories.filter(
+    (dir) => !existingAdditionalDirectories.includes(dir),
+  );
 
   const nextPermissions: Record<string, unknown> = {
     ...existingPerms,
@@ -1778,8 +1784,8 @@ async function preparePaperclipClaudeSettings(input: {
     wrote: input.persist,
     preRunDirLink,
     writtenContents,
-    paperclipAllow,
-    paperclipAdditionalDirectories,
+    addedAllow,
+    addedAdditionalDirectories,
   };
 }
 
@@ -1876,18 +1882,18 @@ function stripPaperclipClaudeRules(
     if (!permsRaw || typeof permsRaw !== "object" || Array.isArray(permsRaw)) return null;
     const perms = { ...(permsRaw as Record<string, unknown>) };
 
-    const ourAllow = new Set(result.paperclipAllow);
+    const addedAllowSet = new Set(result.addedAllow);
     if (Array.isArray(perms.allow)) {
       const kept = (perms.allow as unknown[]).filter(
-        (value) => !(typeof value === "string" && ourAllow.has(value)),
+        (value) => !(typeof value === "string" && addedAllowSet.has(value)),
       );
       if (kept.length > 0) perms.allow = kept;
       else delete perms.allow;
     }
-    const ourDirs = new Set(result.paperclipAdditionalDirectories);
+    const addedDirsSet = new Set(result.addedAdditionalDirectories);
     if (Array.isArray(perms.additionalDirectories)) {
       const kept = (perms.additionalDirectories as unknown[]).filter(
-        (value) => !(typeof value === "string" && ourDirs.has(value)),
+        (value) => !(typeof value === "string" && addedDirsSet.has(value)),
       );
       if (kept.length > 0) perms.additionalDirectories = kept;
       else delete perms.additionalDirectories;

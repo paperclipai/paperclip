@@ -3251,6 +3251,36 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(JSON.stringify(after)).not.toContain("Bash(curl:*)");
   });
 
+  it("keeps a rule the user allowed before the run when stripping", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const cwd = path.join(root, "worktree");
+    await fs.mkdir(path.join(cwd, ".claude"), { recursive: true });
+    await fs.writeFile(
+      path.join(cwd, ".claude", "settings.local.json"),
+      JSON.stringify(
+        { permissions: { allow: ["Bash(curl:*)"], defaultMode: "acceptEdits" } },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    await runExecutor(
+      { agent: "claude", stateDir, cwd },
+      { context: { paperclipWorkspace: { cwd } } },
+    );
+
+    // `Bash(curl:*)` was the user's before the run: preparation merged it in,
+    // but the strip only ever removes the rules the run itself added.
+    const after = JSON.parse(
+      await fs.readFile(path.join(cwd, ".claude", "settings.local.json"), "utf8"),
+    ) as { permissions?: { allow?: string[]; defaultMode?: string } };
+    expect(after.permissions?.allow).toContain("Bash(curl:*)");
+    expect(after.permissions?.defaultMode).toBe("acceptEdits");
+    expect(after.permissions?.allow).not.toContain("Bash(env:*)");
+  });
+
   it("removes the .claude/settings.local.json that Paperclip created once the run is done", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
