@@ -163,8 +163,40 @@ const coldResponses = createPackageIoQueue(SKILL_PACKAGE_COLD_RESPONSE_CONCURREN
 // verified cached reads, including reads inside an existing DB transaction.
 const inventoryIo = createPackageIoQueue(SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY);
 // Bound detached background cache trims across all companies so eviction work
-// cannot compete unboundedly with foreground DB connections or storage I/O.
-const cacheTrimIo = createPackageIoQueue(SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY);
+// cannot compete unboundedly with foreground DB connections or storage I/O,
+// without dropping queued company trims on a waiter cap.
+let activeCacheTrimSlots = 0;
+const cacheTrimWaiters: Array<{ wake: () => void }> = [];
+async function withCacheTrimSlot<T>(signal: AbortSignal, action: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  if (activeCacheTrimSlots < SKILL_PACKAGE_CACHE_TRIM_CONCURRENCY) {
+    activeCacheTrimSlots++;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        wake: () => {
+          signal.removeEventListener("abort", aborted);
+          resolve();
+        },
+      };
+      const aborted = () => {
+        const index = cacheTrimWaiters.indexOf(waiter);
+        if (index >= 0) cacheTrimWaiters.splice(index, 1);
+        reject(signal.reason);
+      };
+      cacheTrimWaiters.push(waiter);
+      signal.addEventListener("abort", aborted, { once: true });
+    });
+  }
+  try {
+    signal.throwIfAborted();
+    return await action(signal);
+  } finally {
+    const next = cacheTrimWaiters.shift();
+    if (next) next.wake();
+    else activeCacheTrimSlots--;
+  }
+}
 export function skillPackageStorageIoDepth() {
   return { active: storageIo.active, waiting: storageIo.waiting.length };
 }
@@ -575,7 +607,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const existing = pending.get(trimKey);
     if (existing) {
       existing.latestDirectory = directory;
-      existing.pendingPasses = Math.min(existing.pendingPasses + 1, SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY);
+      existing.pendingPasses++;
       return;
     }
     const activeStorage = storage();
@@ -589,7 +621,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       while (state.pendingPasses > 0 && !state.controller.signal.aborted) {
         state.pendingPasses--;
         const targetDirectory = state.latestDirectory;
-        await withPackageIo(
+        await withCacheTrimSlot(
+          state.controller.signal,
           signal => withDedicatedDbConnection(cacheOwner, async database => {
             // Verify possible eviction candidates outside both the preparation lock
             // and the storage slot used for this fill; take the lock only to remove.
@@ -606,8 +639,6 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
               signal,
             );
           }),
-          state.controller.signal,
-          cacheTrimIo,
         ).catch(() => undefined);
       }
     })().finally(() => {
