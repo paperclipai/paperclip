@@ -223,6 +223,22 @@
       "keyPermissions": "Create an Apify personal API token in Apify Console -> Settings -> Integrations. Paperclip stores the token in its encrypted vault and sends it as a Bearer token to https://mcp.apify.com."
     },
     {
+      "app": "apilayer-numverify",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Validate phone numbers with carrier, location, and line-type lookup (numverify_validate_phone) and list/search supported country dialing codes (numverify_list_countries) via the Numverify REST API.",
+      "evidence": [
+        "https://numverify.com/documentation",
+        "https://apilayer.net/api/countries"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API Access Key (sent in `access_key` query param with `Authorization` stripped against `https://apilayer.net/api`), verified both read-only tools default to Allowed, and executed live Paperclip Runner task CON-57 invoking both tools (`numverify_validate_phone` `14158586273`: `valid: true`, `US`, `Novato`, `AT&T Mobility LLC`, `mobile`; `numverify_list_countries` `query: United`: `totalCount: 3` — `AE +971`, `GB +44`, `US +1`). (reconnect/revocation not separately exercised live; unit tests cover bounded HTTP 429 retry + fail-fast, APILayer `success:false` error mapping, malformed payloads, and raw+encoded key redaction)",
+      "keyPermissions": "Copy your Numverify API Access Key from https://numverify.com/dashboard."
+    },
+    {
       "app": "apollo",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -730,6 +746,22 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live: Connected live with a vaulted Browserbase API key (`X-BB-API-Key`) against `https://api.browserbase.com/v1`, registered 9 reviewed REST actions (7 read, 2 write) all defaulted to Allowed, and executed a strictly read-only Paperclip Runner agent task returning live project metadata, usage metrics, and session list. (write mutations not exercised in automated run)",
       "keyPermissions": "Copy your Browserbase API key (`bb_live_...`) from Dashboard -> Settings -> API Keys. The key grants access to projects and browser sessions for your Browserbase workspace."
+    },
+    {
+      "app": "browserless",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Fetch rendered HTML, scrape CSS selectors, and capture PNG/JPEG screenshots or PDFs of public web pages via Browserless headless Chromium REST API.",
+      "evidence": [
+        "https://docs.browserless.io/rest-apis/intro",
+        "https://docs.browserless.io/rest-apis/content"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Browserless API token against `https://production-sfo.browserless.io`, probed inline HTML render (`POST /content`), verified all 4 read-only tools defaulted to Allowed, and executed a live Paperclip agent task invoking `browserless_get_content`, `browserless_scrape`, and `browserless_screenshot` on `https://example.com`. (reconnect and token revocation not separately exercised in automated run)",
+      "keyPermissions": "Copy your API token from your Browserless account dashboard."
     },
     {
       "app": "buffer",
@@ -1384,6 +1416,36 @@
       "liveProof": "Verified live on 2026-12-13 via vaulted cron-job.org Bearer API key (CON-48): connected in Paperclip UI (6 actions available: 3 read + 3 write, all Allowed, Track D cron-job-org-default-v1 enabled) and executed all 3 read tools (cron_job_org_list_jobs, cron_job_org_get_job, cron_job_org_get_job_history) via Paperclip Runner returning job 9071689 (Paperclip Test Job, https://example.com/, enabled=false, America/Chicago), 0 history entries, and 0 predictions with zero mutations. Write tools (cron_job_org_create_job, cron_job_org_update_job, cron_job_org_delete_job) verified via unit tests only (not run live). Not run: reconnect and revocation."
     },
     {
+      "app": "cronitor",
+      "method": "cronitor-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "List/inspect Cronitor monitors, issues, and notification templates (read), create/update/pause monitors (write), and delete monitors (destructive) via Cronitor REST API using HTTP Basic Auth.",
+      "evidence": [
+        "https://cronitor.io/docs/api",
+        "https://cronitor.io/api/monitors"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Cronitor API key (HTTP Basic Auth against https://cronitor.io/api) in Chrome, verified 7 actions enabled (4 read, 2 write, 1 destructive, all defaulting to Allowed), and ran read-only Paperclip Runner task CON-56 across all 4 read tools (cronitor_list_monitors, cronitor_get_monitor on 6nl0tG, cronitor_list_issues, cronitor_list_notification_templates). Write and delete tools (cronitor_upsert_monitor, cronitor_pause_monitor, cronitor_delete_monitor) are unit-tested only; reconnect and token revocation not run.",
+      "keyPermissions": "Create an SDK or API key in Cronitor Settings -> API with monitor read/write permissions. Paperclip stores it in its encrypted vault and authenticates over HTTP Basic Auth."
+    },
+    {
+      "app": "crossref",
+      "method": "public-rest",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search scholarly works, look up DOI bibliographic metadata and citation counts, search indexed journals, and search the Open Funder Registry via Crossref's open REST API. All four reviewed tools are read-only; no write actions are exposed.",
+      "evidence": [
+        "https://api.crossref.org/swagger-ui/index.html"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live against https://api.crossref.org with zero auth, synced all 4 reviewed read-only REST tools (crossref_search_works, crossref_get_work, crossref_search_journals, crossref_search_funders) defaulted to Allowed with Track D crossref-default-v1 enabled, and executed a real Paperclip agent task invoking all 4 read tools live via transport rest_api. Not run: reconnect and revocation were not separately exercised live."
+    },
+    {
       "app": "crowdin",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -1398,6 +1460,22 @@
       "keyPermissions": "Create a Personal Access Token in Crowdin under Account Settings -> API. Access reflects the scopes granted to the token.",
       "reviewedAt": "2026-12-12",
       "liveProof": "verified-live (consent=pass, discovery=pass, read=pass; write=not-run, refresh=not-run, removal=not-run, denied=not-run, secrets=not-run) — Connected live via browser UI with Crowdin Personal Access Token against `https://api.crowdin.com/api/v2`, discovered 10 reviewed REST tools (7 read, 3 write) all defaulted to Allowed with Agent instructions ON, and executed a real Paperclip agent task invoking `crowdin_get_user`, `crowdin_list_projects`, and `crowdin_get_language_progress` returning live user `dotta`, project `953743` (`Paperclip Test Project`), and German (`de`) progress."
+    },
+    {
+      "app": "currencyfreaks",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Retrieve live fiat and crypto FX exchange rates, convert amounts across currency pairs, and list supported currencies and symbols via CurrencyFreaks v2.0 API.",
+      "evidence": [
+        "https://currencyfreaks.com/documentation.html",
+        "https://billing.currencyfreaks.com/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected CurrencyFreaks live in Chrome via vaulted API key sent as apikey query param on /v2.0/rates/* without Authorization (Reads 4 Allowed, Track D currencyfreaks-default-v1 ON), and executed a live Paperclip Runner task (CON-55) invoking all 4 read-only tools (USD->EUR 0.927343 / GBP 0.773964 / JPY 161.375, 100 EUR -> 83.460381 GBP cross-rate conversion, supported currencies euro -> EUROC/EUR, and currency symbols yen -> GYEN/JPY). (Reconnect and revocation not run.)",
+      "keyPermissions": "Copy your API key from https://billing.currencyfreaks.com/. All exposed tools are strictly read-only."
     },
     {
       "app": "customer-io",
@@ -1566,6 +1644,22 @@
       "reviewedAt": "2026-12-13",
       "liveProof": "verified",
       "evidenceLimit": "Public read-only Forem/DEV.to REST endpoints live-verified end-to-end; write endpoints are excluded in v1."
+    },
+    {
+      "app": "diffbot",
+      "method": "diffbot-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only Diffbot Knowledge Graph DQL search, entity enrichment, account credit usage (stripping token/email/name), and public web page/article extraction.",
+      "evidence": [
+        "https://docs.diffbot.com/reference/introduction",
+        "https://docs.diffbot.com/reference/authentication"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live in local Paperclip test-drive on 2026-12-13 (CON-63): connected Diffbot API token via GET /v4/account probe, confirmed Reads 5 Allowed, and invoked diffbot_get_account (kgfree / 10000 credits, no token/email), diffbot_search_knowledge_graph (4 hits, Diffbot), diffbot_enhance_entity (Diffbot / diffbot.com), and diffbot_analyze_url (https://www.diffbot.com/, objectCount 1) via Paperclip Runner.",
+      "keyPermissions": "Copy your Diffbot developer API token from https://app.diffbot.com/dev."
     },
     {
       "app": "ditto",
@@ -2037,6 +2131,21 @@
       "liveProof": "not-run"
     },
     {
+      "app": "fixer",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "List supported ISO-4217 currencies, retrieve live and historical FX rates, and convert amounts via cross-rate calculation on Fixer.",
+      "evidence": [
+        "https://fixer.io/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Fixer API access key over HTTPS against `https://data.fixer.io/api`, probed `GET /api/symbols`, verified all 4 read-only tools defaulted to Allowed, and executed a live Paperclip agent task invoking `fixer_list_symbols`, `fixer_get_latest_rates`, and `fixer_convert_currency`. (reconnect and token revocation not separately exercised in automated run)",
+      "keyPermissions": "Copy your API Access Key from Fixer Dashboard."
+    },
+    {
       "app": "flagsmith",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -2088,6 +2197,21 @@
       "liveProof": "verified"
     },
     {
+      "app": "frankfurter",
+      "method": "mcp",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Convert currencies, look up current and historical central bank foreign exchange reference rates, list supported currencies, and list official rate providers via Frankfurter's public hosted MCP server. All four reviewed tools are read-only; no write actions are exposed.",
+      "evidence": [
+        "https://frankfurter.dev/mcp/",
+        "https://mcp.frankfurter.dev/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live against https://mcp.frankfurter.dev/ with zero auth, synced all 4 reviewed read-only MCP tools (convert, get_rates, list_currencies, list_providers) defaulted to Allowed with Track D frankfurter-default-v1 enabled, and executed a real Paperclip agent task invoking get_rates, convert, list_currencies, and list_providers live. Not run: reconnect and revocation were not separately exercised live."
+    },
+    {
       "app": "gauge",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -2120,6 +2244,22 @@
       ],
       "reviewedAt": "2026-10-08",
       "liveProof": "not-run"
+    },
+    {
+      "app": "geoapify",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Geocode addresses (geoapify_geocode_search), reverse-geocode coordinates (geoapify_geocode_reverse), autocomplete place queries (geoapify_autocomplete), search nearby places by category (geoapify_search_places), and geolocate IP addresses (geoapify_ip_geolocation) via the Geoapify REST API.",
+      "evidence": [
+        "https://apidocs.geoapify.com/",
+        "https://api.geoapify.com/v1/geocode/search"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `apiKey` query param with `Authorization` stripped against `https://api.geoapify.com`), verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-63 across 4 tools (`geoapify_geocode_search` `Berlin`: `52.5173885, 13.3951309`; `geoapify_geocode_reverse`: `U Unter den Linden, Unter den Linden 26, 10117 Berlin, Germany`; `geoapify_search_places` `catering.cafe`: `count: 2` / `Coffee Lab`; `geoapify_ip_geolocation` `8.8.8.8`: `Mountain View, United States / US`). `geoapify_autocomplete` verified via unit tests. Reconnect and revocation not run live.",
+      "keyPermissions": "Create or copy a project API key from https://myprojects.geoapify.com/."
     },
     {
       "app": "giphy",
@@ -3025,6 +3165,21 @@
       "liveProof": "verified-live: connected on local Paperclip with Gumroad access token; strictly read-only agent run CON-37 called all 6 read tools — gumroad_get_user (127123918896 Dotta B), gumroad_list_products, gumroad_get_product (X1Tv_yacd6mHN54olxXAkQ== Paperclip Test Product, price 0, published false), gumroad_list_offer_codes (0), gumroad_list_subscribers (0), and gumroad_list_sales (0) with zero mutations. Unit-tested (not run live): write actions (gumroad_enable_product, gumroad_disable_product) and secret-leak redaction. Not run: reconnect and revocation."
     },
     {
+      "app": "hacker-news",
+      "method": "public-api",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search Hacker News stories and comments by relevance or date (hacker_news_search, hacker_news_search_by_date), read front-page stories (hacker_news_get_front_page), inspect items with bounded comment trees (hacker_news_get_item), and fetch user profiles (hacker_news_get_user) via the public Algolia HN Search API.",
+      "evidence": [
+        "https://hn.algolia.com/api",
+        "https://hn.algolia.com/api/v1/search"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with zero credentials (`auth: none`, `Authorization` stripped) against `https://hn.algolia.com/api/v1`, verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-61 across 4 tools (`hacker_news_get_front_page`: `nbHits: 30`; `hacker_news_search` `paperclip`: `nbHits: 6,121` / `Universal Paperclips`; `hacker_news_get_item(1)`: `Y Combinator` by `pg`; `hacker_news_get_user(pg)`: karma `157,316`). (`hacker_news_search_by_date` and error/abort paths verified by unit tests)"
+    },
+    {
       "app": "harvest",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -3228,6 +3383,22 @@
       "keyPermissions": "Create a Permanent Auth Token in Hygraph Project Settings -> Permanent Auth Tokens and copy your Content API endpoint URL from Project Settings -> Endpoints."
     },
     {
+      "app": "imgbb",
+      "method": "imgbb-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Upload images to ImgBB from base64 payloads or validated public HTTP(S) URLs with optional expiration, omitting secret delete_url tokens.",
+      "evidence": [
+        "https://api.imgbb.com/",
+        "https://api.imgbb.com/1/upload"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted ImgBB API key (zero-upload probe against https://api.imgbb.com/1/upload returning error code 130) in Chrome, verified 2 write actions enabled (both defaulting to Allowed), and ran Paperclip Runner task CON-61 invoking imgbb_upload_image_url with an auto-expiring (60s) test image (id 3Y1SdFNg, 300x300, expiration 60s, delete_url confirmed absent). imgbb_upload_image_base64 is unit-tested only; reconnect and key revocation not run.",
+      "keyPermissions": "Copy your API v1 key from https://api.imgbb.com/. Paperclip stores it in its encrypted vault and verifies it with a zero-upload probe."
+    },
+    {
       "app": "inngest",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -3306,6 +3477,21 @@
       ],
       "reviewedAt": "2026-12-13",
       "liveProof": "Verified live on 2026-12-13 via vaulted IPinfo Bearer API token (CON-45): connected in Paperclip UI (4 read-only actions available, all Allowed, Track D ipinfo-default-v1 enabled) and executed all 4 tools (ipinfo_get_account, ipinfo_lookup_ip, ipinfo_get_current_ip, ipinfo_batch_lookup) via Paperclip Runner returning monthly quota (6/50,000 used, 49,994 remaining, no raw token returned), 8.8.8.8 (Mountain View, CA, US, AS15169 Google LLC), current egress IP geolocation, and 2/2 batch lookup including 1.1.1.1 (AS13335 Cloudflare, Inc.). Not run: reconnect and revocation."
+    },
+    {
+      "app": "ipstack",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Look up IPv4/IPv6 geolocation, requester public IP geolocation, and bulk IP geolocation via the ipstack REST API.",
+      "evidence": [
+        "https://ipstack.com/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted ipstack API Access Key against https://api.ipstack.com, verified all 3 read-only REST tools defaulted to Allowed with Track D ipstack-default-v1 enabled, and executed a live read-only Paperclip agent task calling ipstack_lookup_ip and ipstack_lookup_requester. Not run: ipstack_bulk_lookup (requires Standard plan or higher), reconnect, and revocation flows.",
+      "keyPermissions": "Copy your ipstack API Access Key from https://dashboard.ipstack.com/."
     },
     {
       "app": "jam-dev",
@@ -3443,6 +3629,22 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run"
+    },
+    {
+      "app": "kickbox",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Verify email deliverability and Sendex quality scores, inspect batch verification job status, and check disposable email domains via Kickbox.",
+      "evidence": [
+        "https://api.kickbox.com/v2/verify",
+        "https://docs.kickbox.com/docs/using-the-api"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Kickbox Sandbox API key against `https://api.kickbox.com`, verified all 3 read tools defaulted to Allowed with Track D `kickbox-default-v1` ON, and executed a live Paperclip agent task invoking `kickbox_verify_email` and `kickbox_check_disposable_domain` returning live verification results. Not run: `kickbox_check_batch_status`, reconnect, and revocation.",
+      "keyPermissions": "Create a Production or Sandbox API key in the Kickbox dashboard under API."
     },
     {
       "app": "kit",
@@ -3715,6 +3917,21 @@
       "liveProof": "not-run"
     },
     {
+      "app": "mailboxlayer",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Verify email address syntax, MX records, SMTP deliverability, disposable/role/free classification, and quality scores via Mailboxlayer REST API (3 read-only tools).",
+      "evidence": [
+        "https://mailboxlayer.com/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via API access key against https://apilayer.net/api, verified 3 read-only tools defaulted to Allowed with Track D guidance active, and executed a live Paperclip Runner agent task verifying email addresses.",
+      "keyPermissions": "Copy the API Access Key from the Mailboxlayer dashboard. Read-only email verification; catch-all detection requires a paid plan."
+    },
+    {
       "app": "mailchimp",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -3838,6 +4055,37 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "not-run"
+    },
+    {
+      "app": "marketstack",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Look up latest and historical end-of-day stock prices, search global ticker symbols, and search stock exchanges via the Marketstack v1 REST API using a vaulted API Access Key. All four reviewed tools are read-only; no write actions are exposed.",
+      "evidence": [
+        "https://marketstack.com/documentation"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API Access Key against https://api.marketstack.com, synced all 4 reviewed read-only REST tools (marketstack_get_latest_eod, marketstack_get_eod, marketstack_list_tickers, marketstack_list_exchanges) defaulted to Allowed with Track D marketstack-default-v1 enabled, and executed a real Paperclip agent task invoking marketstack_get_latest_eod, marketstack_list_tickers, and marketstack_list_exchanges live via transport rest_api. Not run: marketstack_get_eod, reconnect, and revocation were not separately exercised live.",
+      "keyPermissions": "Copy your API Access Key from the Marketstack dashboard at marketstack.com/dashboard."
+    },
+    {
+      "app": "mediastack",
+      "method": "mediastack-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search live and historical global news articles and list supported media sources via Mediastack REST API (read-only).",
+      "evidence": [
+        "https://mediastack.com/documentation",
+        "https://api.mediastack.com/v1/news"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Mediastack API access key (sent as access_key query param over HTTPS against https://api.mediastack.com/v1) in Chrome, verified 2 read-only actions enabled (both defaulting to Allowed), and ran read-only Paperclip Runner task CON-57 invoking both tools (mediastack_search_news returning 10,000 total / 2 English articles and mediastack_list_sources returning 16 total / 2 BBC sources). Reconnect and key revocation not run.",
+      "keyPermissions": "Copy your API Access Key from the Mediastack Dashboard. Read-only access to /v1/news and /v1/sources."
     },
     {
       "app": "meilisearch",
@@ -4228,6 +4476,36 @@
       "keyPermissions": "Copy your environment API key from Novu Dashboard -> API Keys."
     },
     {
+      "app": "npm-registry",
+      "method": "public-api",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search public npm packages (npm_registry_search_packages), inspect package version manifests and dist-tags (npm_registry_get_package_version, npm_registry_get_dist_tags), and query aggregate or daily package download analytics (npm_registry_get_downloads_point, npm_registry_get_downloads_range) via registry.npmjs.org and api.npmjs.org.",
+      "evidence": [
+        "https://github.com/npm/registry/blob/main/docs/REGISTRY-API.md",
+        "https://api.npmjs.org/downloads/point/last-week/react"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live with zero credentials (`auth: none`, `Authorization` stripped) against `https://registry.npmjs.org` and `https://api.npmjs.org`, verified all 5 read-only tools (`Reads 5 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-62 across 4 tools (`npm_registry_search_packages` `react`: `total: 575,157` / `react@19.3.1`; `npm_registry_get_package_version` `@types/node` `latest`: `26.6.12` / `MIT`; `npm_registry_get_dist_tags` `react`: `latest: 19.3.1`; `npm_registry_get_downloads_point` `react` `last-week`: `292,772,599` downloads). (`npm_registry_get_downloads_range` and error/abort paths verified by unit tests)"
+    },
+    {
+      "app": "ntfy",
+      "method": "public-rest",
+      "auth": "none",
+      "policy": "public-endpoint",
+      "requestedScopes": [],
+      "capability": "read-write",
+      "supportedActions": "Check ntfy.sh service health, poll cached messages on a topic, and publish push notifications over HTTP pub-sub topics.",
+      "evidence": [
+        "https://docs.ntfy.sh/publish/",
+        "https://docs.ntfy.sh/subscribe/api/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via zero-config public REST against https://ntfy.sh, verified all 3 tools (2 read, 1 write) defaulted to Allowed with Track D ntfy-default-v1 enabled, and executed a live read-only Paperclip agent task calling ntfy_check_health and ntfy_poll_messages against paperclip-sandbox-connector-test. Not run: ntfy_publish_message, reconnect, and revocation flows."
+    },
+    {
       "app": "oauth-generic",
       "method": "oauth",
       "auth": "oauth",
@@ -4242,6 +4520,22 @@
       "liveProof": "not-run",
       "providerDefaultReason": "Operator-defined OAuth endpoints have no provider-specific reviewed scope list. Request only the scopes supplied by the operator; this template is not a curated provider allowlist.",
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
+    },
+    {
+      "app": "oh-dear",
+      "method": "oh-dear-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Inspect Oh Dear monitors, uptime/downtime, broken links, SSL certificate health, and status pages (read), and trigger check runs or snooze check alerts (write) via Oh Dear REST API using Bearer auth.",
+      "evidence": [
+        "https://ohdear.app/docs/integrations/the-oh-dear-api",
+        "https://ohdear.app/api/me"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Oh Dear API token (Bearer auth against https://ohdear.app/api) in Chrome, verified 9 actions enabled (7 read, 2 write, all defaulting to Allowed), and ran read-only Paperclip Runner task CON-58 across 6 read tools (oh_dear_list_monitors, oh_dear_get_monitor, oh_dear_get_uptime, oh_dear_get_certificate_health, oh_dear_list_broken_links, oh_dear_list_status_pages). oh_dear_get_downtime and write tools (oh_dear_request_check_run, oh_dear_snooze_check) are unit-tested only; reconnect and token revocation not run.",
+      "keyPermissions": "Create an API token in Oh Dear -> User -> API Tokens. Paperclip stores it in its encrypted vault."
     },
     {
       "app": "okara",
@@ -4309,6 +4603,67 @@
       ],
       "reviewedAt": "2026-12-13",
       "liveProof": "verified-live: Connected live via zero-config public REST against https://openlibrary.org, verified all 7 read-only REST tools defaulted to Allowed, and executed a real Paperclip agent task calling open_library_search_books, open_library_get_work, open_library_get_author, open_library_lookup_isbn, and open_library_get_subject. Not run: open_library_search_authors, open_library_list_author_works, reconnect, and revocation flows."
+    },
+    {
+      "app": "open-meteo",
+      "method": "open-meteo-public",
+      "auth": "none",
+      "policy": "public-unauthenticated",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only Open-Meteo weather forecasts, location geocoding, air quality (AQI/PM2.5), and historical daily weather archive queries.",
+      "evidence": [
+        "https://open-meteo.com/en/docs",
+        "https://api.open-meteo.com/v1/forecast"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live in local Paperclip test-drive on 2026-12-13 (CON-65): connected Open-Meteo public REST API (No sign-in) via GET /v1/forecast probe, confirmed Reads 4 Allowed, and invoked open_meteo_geocode_location (San Francisco 5391959), open_meteo_get_forecast (9.8 C), open_meteo_get_air_quality (US AQI 38, PM2.5 8.5 ug/m3), and open_meteo_get_historical_weather (2025-07-01/02 highs 17.1/16.8 C) via Paperclip Runner."
+    },
+    {
+      "app": "open-pagerank",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Look up single-domain (opr_get_domain_rank) and bulk-domain (opr_bulk_domain_ranks, up to 100 domains) Open PageRank scores, global ranks, referring domains, and optional monthly history via POST /v1/domains/bulk.",
+      "evidence": [
+        "https://openpagerank.keywordseverywhere.com/",
+        "https://openpagerank.keywordseverywhere.com/v1/domains/bulk"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Bearer API key against `https://openpagerank.keywordseverywhere.com/v1`, verified both read-only tools default to Allowed, and executed live Paperclip Runner task CON-54 invoking both tools (`opr_get_domain_rank` for `example.com`: `as_of: 2026-11-01`, `open_page_rank: 9.11`, `rank: 192`, `referring_domains: 59494`; `opr_bulk_domain_ranks` for `example.com` + `github.com`: `count: 2`, `github.com` `9.54` rank `18`). (reconnect/revocation not separately exercised live; unit tests cover 401/429/500/502, read-only POST error semantics, and raw+encoded secret redaction)",
+      "keyPermissions": "Copy your Open PageRank v1 API key from https://keywordseverywhere.com/account/openpagerank (allowlist server IP if required)."
+    },
+    {
+      "app": "openalex",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search scholarly works, fetch work details, and search academic authors, institutions, and topics via OpenAlex's public read-only REST API (5 read-only tools).",
+      "evidence": [
+        "https://docs.openalex.org/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via public unauthenticated REST method against https://api.openalex.org, verified all 5 read-only tools defaulted to Allowed with Track D guidance active, and executed a live Paperclip Runner agent task invoking OpenAlex tools against live bibliographic data."
+    },
+    {
+      "app": "opencage",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Forward geocode addresses (opencage_forward_geocode), reverse geocode coordinates with timezone and currency annotations (opencage_reverse_geocode), and inspect daily rate-limit quota (opencage_get_rate_limit) via the OpenCage Geocoding API v1.",
+      "evidence": [
+        "https://opencagedata.com/api",
+        "https://api.opencagedata.com/geocode/v1/json"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `key` query param with `Authorization` stripped against `https://api.opencagedata.com/geocode/v1`), verified all 3 read-only tools (`Reads 3 · Allowed`) default to Allowed, and executed live Paperclip Runner task CON-64 across all 3 tools (`opencage_forward_geocode` `Berlin`: `Berlin, Germany` / `52.5173885, 13.3951309`; `opencage_reverse_geocode`: `Unter den Linden 26, 10117 Berlin, Germany` / `Europe/Berlin` / `EUR`; `opencage_get_rate_limit`: `limit: 2500`, `remaining: 2492`). Reconnect and revocation not run live.",
+      "keyPermissions": "Copy or create an API key from https://opencagedata.com/dashboard."
     },
     {
       "app": "oreilly",
@@ -4512,6 +4867,22 @@
       "keyPermissions": "Use a Pinecone project API key from the Pinecone Console (API Keys). The key scopes access to its Pinecone project."
     },
     {
+      "app": "pixabay",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Search and retrieve royalty-free stock photos, illustrations, vectors, and videos via Pixabay REST API (pixabay_search_images, pixabay_get_image, pixabay_search_videos, pixabay_get_video).",
+      "evidence": [
+        "https://pixabay.com/api/docs/",
+        "https://pixabay.com/api/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `key` query param with `Authorization` stripped against `https://pixabay.com/api`), verified all 4 read-only tools default to Allowed, and executed live Paperclip Runner task CON-55 invoking all 4 tools (`pixabay_search_images`: 49,289 total / 500 totalHits, first id 113735; `pixabay_get_image` 113735: photo, 184,661 views; `pixabay_search_videos`: 13,400 total / 500 totalHits, first id 244754; `pixabay_get_video` 244754: 30s sea turtle video). (reconnect/revocation not separately exercised live; unit tests cover 401/429/404/502, per_page < 3 rejection, and raw+encoded key redaction)",
+      "keyPermissions": "Copy your personal Pixabay API key from https://pixabay.com/api/docs/ while signed in."
+    },
+    {
       "app": "plain",
       "method": "mcp-oauth",
       "auth": "oauth",
@@ -4599,6 +4970,22 @@
       "reviewedAt": "2026-12-13",
       "liveProof": "verified-live: Connected live via vaulted Bearer API key against https://api.polygon.io (probe GET /v1/marketstatus/now HTTP 200), verified 7 read-only tools defaulted to Allowed in UI with Track D polygon-io-default-v1 enabled, and ran real Paperclip Runner task CON-44 returning live US market status (equities closed, crypto open), AAPL previous-day close ($338.65, volume 41,328,814), and Apple Inc. reference details (XNAS, CIK 0000320193).",
       "evidenceLimit": "Read-only live proof only; reconnect and API key revocation were not run live."
+    },
+    {
+      "app": "positionstack",
+      "method": "positionstack-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only Positionstack forward and reverse geocoding via https://api.apilayer.net/positionstack/v1.",
+      "evidence": [
+        "https://positionstack.com/documentation",
+        "https://app.apilayer.com/api-details/positionstack"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live in local Paperclip test-drive on 2026-12-13 (CON-66): connected Positionstack API key via GET /forward probe against https://api.apilayer.net/positionstack/v1, confirmed Reads 2 Allowed, and invoked positionstack_forward_geocode (Mountain View, 94043, 37.422002 / -122.084936) and positionstack_reverse_geocode (Amphitheatre Parkway, Mountain View, California) via Paperclip Runner.",
+      "keyPermissions": "Copy your Positionstack API access key from https://app.apilayer.com/api-details/positionstack."
     },
     {
       "app": "posthog",
@@ -5126,6 +5513,21 @@
       "keyPermissions": "Create a Personal Access Token in SavvyCal under Settings -> Integrations -> Personal Access Tokens."
     },
     {
+      "app": "scrapingant",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Check ScrapingAnt credit usage, scrape public web pages as Markdown or bounded HTML, and extract structured fields via ScrapingAnt REST API (4 read-only tools).",
+      "evidence": [
+        "https://docs.scrapingant.com/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted x-api-key against https://api.scrapingant.com/v2, verified all 4 read-only tools defaulted to Allowed with Track D guidance active, and executed a live Paperclip Runner agent task checking usage and scraping example.com as Markdown and extended HTML.",
+      "keyPermissions": "Copy the ScrapingAnt API key from https://app.scrapingant.com/dashboard. Read-only web scraping subject to account credit balance."
+    },
+    {
       "app": "scrapingbee",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -5272,6 +5674,22 @@
       "reviewedAt": "2026-12-13",
       "liveProof": "verified",
       "keyPermissions": "Shippo Live and Test API tokens inherit the owning Shippo account's shipping and carrier permissions; use a Test token for non-production workflows."
+    },
+    {
+      "app": "shodan",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Inspect Shodan API plan/credits (shodan_get_api_info), resolve DNS and reverse-DNS (shodan_dns_resolve, shodan_dns_reverse), list crawled ports and protocols (shodan_list_ports, shodan_list_protocols), and look up host intelligence (shodan_get_host) via the Shodan REST API.",
+      "evidence": [
+        "https://developer.shodan.io/api",
+        "https://api.shodan.io/api-info"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted API key (sent in `key` query param with `Authorization` stripped against `https://api.shodan.io`), verified all 6 read-only tools default to Allowed, and executed live Paperclip Runner task CON-59 across 4 free-tier tools (`shodan_get_api_info`: `plan: oss`, `0` credits; `shodan_dns_resolve` `google.com`: `142.250.217.14`; `shodan_list_ports`: `3,846` total ports; `shodan_list_protocols` `http`: `6` matches). (`shodan_dns_reverse`, `shodan_get_host`, reconnect, and revocation not exercised live on free `oss` plan; unit tests cover all 6 tools, 401/403/429 mapping, malformed payloads, and raw+encoded key redaction)",
+      "keyPermissions": "Copy your Shodan API Key from https://account.shodan.io/."
     },
     {
       "app": "shopify",
@@ -6162,6 +6580,37 @@
       "liveProof": "verified-live: connected on local Paperclip with UptimeRobot Main API key; strictly read-only agent run CON-33 called uptimerobot_get_account_details (userId 4027517, monitorLimit 50, upMonitors 1), uptimerobot_list_monitors (monitor 805009837 example.com status 2 up), uptimerobot_list_alert_contacts (1), and uptimerobot_list_status_pages (0) with zero mutations. Unit-tested (not run live): write/delete actions (uptimerobot_create_monitor, uptimerobot_edit_monitor, uptimerobot_delete_monitor) and secret-leak redaction. Not run: reconnect and revocation."
     },
     {
+      "app": "urlbox",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-write",
+      "supportedActions": "Render public webpages synchronously or asynchronously into screenshots, PDFs, Markdown, or HTML and check render status via the Urlbox REST API.",
+      "evidence": [
+        "https://urlbox.com/docs/overview",
+        "https://urlbox.com/docs/api/render-sync"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted Urlbox Secret API Key with zero-cost render-ID probe, verified all 3 tools (2 read, 1 write) defaulted to Allowed with Track D urlbox-default-v1 enabled, and executed a live read-only Paperclip agent task calling urlbox_render_sync against https://paperclip.ing. Not run: urlbox_get_render, urlbox_render_async, reconnect, and revocation flows.",
+      "keyPermissions": "Copy your Secret API Key from https://urlbox.com/dashboard."
+    },
+    {
+      "app": "urlscan",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search historical urlscan.io web scans, inspect scan results and security verdicts, and submit public URLs for scanning via the reviewed REST adapter.",
+      "evidence": [
+        "https://urlscan.io/docs/api/"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted `API-Key` header against `https://urlscan.io/api/v1`, probed `GET /api/v1/search/?q=domain:example.com&size=1`, verified all 3 tools (2 read, 1 write) defaulted to Allowed, and executed a strictly read-only Paperclip agent task invoking `urlscan_search` (`domain:paperclip.ing`) and `urlscan_get_result` (`01a2700a-b7c0-77b9-871a-95fd903ec8b0`). (scan submission writes, reconnect, and token revocation not exercised live in automated run; write paths covered by unit tests)",
+      "keyPermissions": "Create or copy an API key from urlscan.io -> Settings & API."
+    },
+    {
       "app": "vercel",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -6262,6 +6711,38 @@
       "providerDefaultReason": "The official MCP setup installs the Bridge App and asks users to authorize sites. Neither protected-resource nor authorization-server metadata publishes a request-scope list; the installed app and site selection govern writes."
     },
     {
+      "app": "whoisxml",
+      "method": "api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "read-only",
+      "supportedActions": "Look up structured WHOIS domain registration records, DNS records, domain availability, and zero-cost API credit balances via WhoisXML API.",
+      "evidence": [
+        "https://whois.whoisxmlapi.com/documentation/making-requests",
+        "https://dns-lookup.whoisxmlapi.com/api/documentation/making-requests",
+        "https://domain-availability.whoisxmlapi.com/api/documentation/making-requests"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via vaulted WhoisXML API key with zero-cost account-balance probe, verified all 4 read-only REST tools defaulted to Allowed with Track D whoisxml-default-v1 enabled, and executed a live read-only Paperclip agent task calling whoisxml_lookup_whois, whoisxml_lookup_dns, whoisxml_check_availability, and whoisxml_get_balance. Not run: reconnect and revocation flows.",
+      "keyPermissions": "Copy your WhoisXML API key from https://user.whoisxmlapi.com/products."
+    },
+    {
+      "app": "wikipedia",
+      "method": "rest-public",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Search English Wikipedia articles, fetch concise page summaries and plain-text extracts, and query On This Day historical feeds via Wikipedia's public read-only REST and MediaWiki APIs (4 read-only tools).",
+      "evidence": [
+        "https://en.wikipedia.org/api/rest_v1/",
+        "https://www.mediawiki.org/wiki/API:Main_page"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "verified-live: Connected live via public unauthenticated REST method against https://en.wikipedia.org, verified all 4 read-only tools defaulted to Allowed with Track D guidance active, and executed a live Paperclip Runner agent task invoking all 4 tools against live Wikipedia data."
+    },
+    {
       "app": "windsor-ai",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -6345,6 +6826,21 @@
       "reviewedAt": "2026-12-12",
       "liveProof": "Live-verified via WorkOS environment API key in Paperclip Chrome UI (probe GET https://api.workos.com/organizations?limit=1 succeeded, 9 actions loaded with Read 6 / Write 3 defaulting to Allowed, Track D agent instructions ON) and real Paperclip agent task invoking workos_list_organizations, workos_get_organization, and workos_list_connections against the live WorkOS Staging environment.",
       "keyPermissions": "Copy an environment API key (sk_test_... or sk_live_...) from the WorkOS Dashboard under API Keys. Access is scoped to that WorkOS environment."
+    },
+    {
+      "app": "world-bank",
+      "method": "world-bank-public",
+      "auth": "none",
+      "policy": "public-unauthenticated",
+      "requestedScopes": [],
+      "capability": "read",
+      "supportedActions": "Read-only World Bank Open Data Indicators v2 queries for countries, macroeconomic indicators, and historical country-indicator time series.",
+      "evidence": [
+        "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+        "https://api.worldbank.org/v2/country/US?format=json"
+      ],
+      "reviewedAt": "2026-12-13",
+      "liveProof": "Verified live in local Paperclip test-drive on 2026-12-13 (CON-64): connected World Bank public REST API (No sign-in) via GET /v2/country/US probe, confirmed Reads 4 Allowed, and invoked world_bank_get_country (US/USA), world_bank_list_countries (NAC, total 3), world_bank_list_indicators (NY.GDP.MKTP.CD), and world_bank_get_indicator_data (US 2025 GDP US$30,769,700,000,000, lastUpdated 2026-11-11) via Paperclip Runner."
     },
     {
       "app": "xero",

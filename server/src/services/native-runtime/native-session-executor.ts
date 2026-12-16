@@ -367,6 +367,7 @@ import {
 import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
 import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
+import { nativeSupervisorBusyError, type NativeSupervisorBusyReason } from "./native-supervisor-busy-diagnostics.js";
 import { resolveNativeStagedAttachmentRecovery, type NativeStagedAttachmentRecovery } from "./native-staged-attachment-recovery.js";
 import { emitStartupReuse, environmentStartupReuse } from "@paperclipai/adapter-utils/startup-reuse";
 import { persistActivity, publishActivity } from "../activity-log.js";
@@ -2765,6 +2766,14 @@ function nativeSessionOwnerScope(
   });
 }
 
+function warmRetirementBusyReasons(scope: string, entry: WarmNativeSession, ownReservationRunId?: string): NativeSupervisorBusyReason[] {
+  return [
+    ...(entry.busy ? ["busy" as const] : []),
+    ...(entry.preparingRunId && entry.preparingRunId !== ownReservationRunId ? ["other_run_preparing" as const] : []),
+    ...(executingRunnerdSessionScopes.has(scope) ? ["runner_executing" as const] : []),
+  ];
+}
+
 async function retireSupersededWarmNativeSessions(
   ownerScope: string,
   nextSessionScope: string,
@@ -2785,13 +2794,19 @@ async function retireSupersededWarmNativeSessions(
     // saved session reserves that directory, then must retire the old provider
     // while keeping the directory it adopted. Any other reservation is busy.
     const ownReservation = logicalOwner && entry.preparingRunId === runId;
-    if (entry.busy || (entry.preparingRunId && !ownReservation) || executingRunnerdSessionScopes.has(scope)) {
-      throw new Error("native_session_supervisor_busy");
-    }
+    const owner = logicalOwner && physicalOwner ? "task_and_ingress" : logicalOwner ? "task" : "ingress";
+    const busyReasons = warmRetirementBusyReasons(scope, entry, ownReservation ? runId : undefined);
+    if (busyReasons.length) throw nativeSupervisorBusyError({ stage: "warm_retirement", owner, reasons: busyReasons });
     if (!logicalOwner) {
       await assertNativeWarmIngressRetirement(ingress!.db, ingress!.claim, priorIngress!);
-      if (warmNativeSessions.get(scope) !== entry || entry.ingressOwner !== priorIngress
-        || entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(scope)) throw new Error("native_session_supervisor_busy");
+      const recheckReasons: NativeSupervisorBusyReason[] = [
+        ...(warmNativeSessions.get(scope) !== entry ? ["replaced_during_ingress_check" as const] : []),
+        ...(entry.ingressOwner !== priorIngress ? ["ingress_owner_changed" as const] : []),
+        ...warmRetirementBusyReasons(scope, entry),
+      ];
+      if (recheckReasons.length) {
+        throw nativeSupervisorBusyError({ stage: "warm_ingress_recheck", owner, reasons: recheckReasons });
+      }
     }
     if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
     entry.idleTimer = null;
@@ -8439,6 +8454,62 @@ function hasRetiredSessionContinuityBreak(
   return false;
 }
 
+export async function resolveResumedIncompleteHarnessRecovery(input: {
+  root: string;
+  backupAvailable: boolean;
+  incompleteReason: string | null | undefined;
+  reusableLeaseConfigured: boolean | undefined;
+  restartableBootstrap: boolean;
+  restoreDurableBackup: () => Promise<void>;
+  takeProvenBootstrapRestart: () => Promise<boolean>;
+  retiredSourceBackupAuthorized: () => Promise<boolean>;
+  claimUntouchedRemoteSession: () => Promise<boolean>;
+}): Promise<"proven_restart" | "restore_retired_source" | "untouched_session" | "fail_closed"> {
+  let resumedBackupAvailable = input.backupAvailable;
+  if (!resumedBackupAvailable) {
+    // A warm fast path may have skipped eager failover backup prefetch when a
+    // live owner was retained; lazily load any durable backup now that resumed
+    // remote state is incomplete.
+    await input.restoreDurableBackup();
+    resumedBackupAvailable = harnessBackupCandidates(input.root).some(
+      (candidate) => existsSync(resolve(candidate, "manifest.json")),
+    );
+  }
+  const provenRestart = input.restartableBootstrap && !resumedBackupAvailable
+    && await input.takeProvenBootstrapRestart();
+  // A resumed allocation that never held this session (for example the created
+  // lease of a run that failed before restoring) takes the backup under the
+  // same retired-or-idle source proof.
+  const restoresRetiredSource = !provenRestart && input.incompleteReason === "unavailable"
+    && resumedBackupAvailable && input.reusableLeaseConfigured === true
+    && await input.retiredSourceBackupAuthorized();
+  if (restoresRetiredSource) return "restore_retired_source";
+  if ((input.incompleteReason !== "unavailable" && !provenRestart) || resumedBackupAvailable
+    || !(await input.claimUntouchedRemoteSession())) {
+    return "fail_closed";
+  }
+  return provenRestart ? "proven_restart" : "untouched_session";
+}
+
+export function shouldFastPathWarmControllerRestore(input: {
+  execution: NativeExecutionInput;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredContinuityBreak: boolean;
+  retainedRunId: string | undefined;
+  existingIdentity: Record<string, unknown> | null;
+}): boolean {
+  if (input.retiredContinuityBreak || !input.retainedRunId) return false;
+  if (input.runnerExecutionTarget?.kind !== "remote") return false;
+  // Require explicit proven sandbox lease reuse for sandbox targets; created,
+  // replacement, or unproven leases still prefetch durable failover backups.
+  if (input.runnerExecutionTarget.transport === "sandbox"
+    && input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome !== "resumed") {
+    return false;
+  }
+  return durableIdentityMatchesSession(input.existingIdentity, input.execution)
+    && input.existingIdentity.runId === input.retainedRunId;
+}
+
 /** Materialize opaque controller state before ordinary warm admission reads it.
  * A retained owner or server checkpoint identifies the last completed run;
  * the original external marker can precede several in-process warm turns. */
@@ -8452,6 +8523,20 @@ async function restoreWarmRunnerdController(input: {
       input.execution.session.lifecyclePolicy.mode !== "warm") return;
   const root = scopedRunnerdStateRoot(input.execution);
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
+  // Fast-path an active in-memory warm owner reusing a proven resumed sandbox
+  // when the durable identity on disk already matches that owner. Retaining
+  // that owner makes the checkpoint restore steps below no-ops; if a resumed
+  // sandbox later discovers incomplete remote harness state, that path lazily
+  // restores the durable backup before deciding recovery or fail-closed.
+  if (shouldFastPathWarmControllerRestore({
+    execution: input.execution,
+    runnerExecutionTarget: input.runnerExecutionTarget,
+    retiredContinuityBreak,
+    retainedRunId: idleWarmNativeSessionOwnerRunId(input),
+    existingIdentity: readRunnerdDurableIdentity(root),
+  })) {
+    return;
+  }
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
@@ -19726,22 +19811,25 @@ async function createRunnerdBackendWithinSessionClaim(
                       !state.runnerState ||
                       !state.providerSessionIdentity
                     ) {
-                      const provenRestart = restartableBootstrapState(state) && !backupAvailable
-                        && await moveInterruptedBootstrapSessionAside()
-                        && takeRemoteBootstrapRestartProof(input.execution.binding.runId);
-                      // A resumed allocation that never held this session (for example
-                      // the created lease of a run that failed before restoring) takes
-                      // the backup under the same retired-or-idle source proof.
-                      const restoresRetiredSource = !provenRestart && state.incompleteReason === "unavailable"
-                        && backupAvailable && remoteTarget.reusableLeaseConfigured === true
-                        && await retiredSourceBackupAuthorized();
-                      if (restoresRetiredSource) {
+                      const decision = await resolveResumedIncompleteHarnessRecovery({
+                        root,
+                        backupAvailable,
+                        incompleteReason: state.incompleteReason,
+                        reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
+                        restartableBootstrap: restartableBootstrapState(state),
+                        restoreDurableBackup: () => restoreDurableHarnessForExecution(input.db, input.execution, root),
+                        takeProvenBootstrapRestart: async () =>
+                          await moveInterruptedBootstrapSessionAside()
+                          && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
+                        retiredSourceBackupAuthorized,
+                        claimUntouchedRemoteSession,
+                      });
+                      if (decision === "restore_retired_source") {
                         await measureNativeRunnerSpan(input.trace, "sandbox.lease.replacement", restoreVerifiedHarnessBackup, {
                           attributes: { provider: remoteTarget.providerKey ?? "sandbox", harness: input.execution.session.driverKind,
                             lifecycleMode: input.execution.session.lifecyclePolicy.mode, outcome: "resumed", reason: "state_absent" },
                         });
-                      } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
-                          !(await claimUntouchedRemoteSession())) {
+                      } else if (decision === "fail_closed") {
                         throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
                     } else {
