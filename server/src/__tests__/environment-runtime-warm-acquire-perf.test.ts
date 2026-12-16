@@ -29,7 +29,11 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
  */
 function instrumentSelectQueries(
   db: ReturnType<typeof createDb>,
-  options?: { requirePluginsLeasesOverlap?: boolean; barrierTimeoutMs?: number },
+  options?: {
+    requirePluginsLeasesOverlap?: boolean;
+    barrierTimeoutMs?: number;
+    onInitialCandidateAndSettlingObserved?: () => void;
+  },
 ) {
   const requireOverlap = options?.requirePluginsLeasesOverlap ?? false;
   const barrierTimeoutMs = options?.barrierTimeoutMs ?? 1500;
@@ -38,6 +42,16 @@ function instrumentSelectQueries(
   let pluginsBarrierHit = false;
   let overlapObserved = false;
   let fullLeaseSelectCount = 0;
+  let firstCandidateResolved = false;
+  let firstSettlingResolved = false;
+  let initialObservedFired = false;
+
+  const maybeNotifyInitialObserved = () => {
+    if (!initialObservedFired && firstCandidateResolved && firstSettlingResolved) {
+      initialObservedFired = true;
+      options?.onInitialCandidateAndSettlingObserved?.();
+    }
+  };
 
   const leasesStartedPromise = new Promise<void>((resolve) => {
     releaseBarrier = resolve;
@@ -79,9 +93,21 @@ function instrumentSelectQueries(
                 }
               }
 
+              const isCandidateQuery = table === environmentLeases && selectArgs.length === 0 && !hasInnerJoin;
+              const isSettlingQuery = table === environmentLeases && hasInnerJoin;
+
               const runQuery = () =>
                 (target.then as (f?: (v: unknown) => unknown, r?: (e: unknown) => unknown) => Promise<unknown>)(
-                  onFulfilled,
+                  (value) => {
+                    if (isCandidateQuery) {
+                      firstCandidateResolved = true;
+                      maybeNotifyInitialObserved();
+                    } else if (isSettlingQuery) {
+                      firstSettlingResolved = true;
+                      maybeNotifyInitialObserved();
+                    }
+                    return onFulfilled ? onFulfilled(value) : value;
+                  },
                   onRejected,
                 );
 
@@ -490,14 +516,18 @@ describeEmbeddedPostgres("environment-runtime warm acquire parallelization", () 
       .set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, run1Id));
 
-    const tracker = instrumentSelectQueries(db, { requirePluginsLeasesOverlap: true });
-    const settleTimer = setTimeout(() => {
-      void db
-        .update(environmentLeases)
-        .set({ status: "retained" })
-        .where(eq(environmentLeases.id, lease1.lease.id))
-        .execute();
-    }, 80);
+    const tracker = instrumentSelectQueries(db, {
+      requirePluginsLeasesOverlap: true,
+      onInitialCandidateAndSettlingObserved: () => {
+        // Deterministically transition lease1 to "retained" only after BOTH the
+        // Wave-1 candidate query and the first settling poll have observed "active".
+        void db
+          .update(environmentLeases)
+          .set({ status: "retained" })
+          .where(eq(environmentLeases.id, lease1.lease.id))
+          .execute();
+      },
+    });
     try {
       const lease2 = await runtime.acquireRunLease({
         companyId,
@@ -521,7 +551,6 @@ describeEmbeddedPostgres("environment-runtime warm acquire parallelization", () 
         expect.any(Number),
       );
     } finally {
-      clearTimeout(settleTimer);
       tracker.restore();
     }
   });

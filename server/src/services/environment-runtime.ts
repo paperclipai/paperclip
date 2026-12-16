@@ -1931,7 +1931,10 @@ function createSandboxEnvironmentDriver(
             preResolvedSecretMetadata,
             preResolvedWorkspaceMigration,
           }),
-          preResolvedSettling !== null && !preResolvedSettling.waited && preResolvedCandidates !== null
+          preResolvedSettling !== null &&
+          !preResolvedSettling.waited &&
+          preResolvedCandidates !== null &&
+          preResolvedCandidates.length > 0
             ? Promise.resolve(preResolvedCandidates)
             : (preResolvedSettling !== null
                 ? Promise.resolve(preResolvedSettling)
