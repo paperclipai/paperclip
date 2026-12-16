@@ -95,7 +95,7 @@ export const GITHUB_BOT_TOOLS = [
     name: "publish_artifact",
     title: "Publish a pull request artifact",
     description:
-      "Create or replace a Markdown or self-contained HTML artifact in this PR's Artifacts tab, pinned to the exact PR head commit. Publishing with the same name replaces the bot's existing artifact of that name (the format cannot change once created). Uses the bot App; does not post a comment, complete a review, or change the review rating. Supply a stable idempotencyKey for retries.",
+      "Create or replace a Markdown or self-contained HTML artifact in this PR's Artifacts tab, pinned to the exact PR head commit. Provide either body (for short Markdown/HTML) or attachmentId (UUID of a file attached to this Paperclip task — strongly recommended for HTML reports with embedded screenshots so base64 bytes are read verbatim without LLM transcription). GitHub's embedded_html preview does not execute <script> tags: render all HTML content statically with HTML + CSS (<input type=\"radio\"> + :checked, <details>/<summary>) and optional inline oninput/onclick handlers. Publishing with the same name replaces the bot's existing artifact of that name (the format cannot change once created). Uses the bot App; does not post a comment, complete a review, or change the review rating. Supply a stable idempotencyKey for retries.",
     risk: "write",
     schema: objectSchema(
       {
@@ -108,10 +108,16 @@ export const GITHUB_BOT_TOOLS = [
           ...text,
           maxLength: GITHUB_PR_ARTIFACT_BODY_MAX_LENGTH,
         },
+        attachmentId: {
+          type: "string",
+          format: "uuid",
+          description:
+            "UUID of a UTF-8 Markdown or HTML attachment uploaded to this Paperclip task. Mutually exclusive with body.",
+        },
         reviewedCommit: { type: "string", pattern: "^[a-fA-F0-9]{40}$" },
         idempotencyKey: { ...text, maxLength: 160 },
       },
-      ["name", "format", "body", "reviewedCommit", "idempotencyKey"],
+      ["name", "format", "reviewedCommit", "idempotencyKey"],
     ),
   },
   {

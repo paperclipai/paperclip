@@ -25,6 +25,7 @@ import {
   parseObject,
   queryToolActionDeliveryCandidates,
   reviewAttentionIssueSelect,
+  type ActiveChatEndpointFact,
   type ActiveRunFact,
   type ActiveWakeFact,
   type InteractionFact,
@@ -68,7 +69,15 @@ export type IssueReviewAttentionInput = Pick<
   assigneeAgentId?: string | null;
 };
 
-export type { ReviewAttentionAgentRow, ReviewAttentionFactRow };
+export type {
+  ActiveChatEndpointFact,
+  ActiveRunFact,
+  ActiveWakeFact,
+  InteractionFact,
+  RecoveryIssueFact,
+  ReviewAttentionAgentRow,
+  ReviewAttentionFactRow,
+};
 
 export type PreloadedReviewAttentionIssue = SelectedReviewIssue & {
   externalConversationState: "active" | "waiting" | null;
@@ -90,6 +99,16 @@ export type ListReviewAttentionOptions = {
     activeRecoveryActions?: readonly ReviewAttentionFactRow[];
     /** Complete pending or revision_requested linked approvals for the review set. */
     pendingOrRevisionApprovals?: readonly ReviewAttentionFactRow[];
+    /** Complete pending interactions for the company. */
+    pendingInteractions?: readonly InteractionFact[];
+    /** Complete live (`queued` / `running`) runs for the company. */
+    activeRuns?: readonly ActiveRunFact[];
+    /** Complete active wakeup requests for the company. */
+    activeWakes?: readonly ActiveWakeFact[];
+    /** Complete active visible `harness_liveness_escalation` issues for the company. */
+    livenessEscalationIssues?: readonly RecoveryIssueFact[];
+    /** Complete active chat endpoints for the company. */
+    activeChatEndpoints?: readonly ActiveChatEndpointFact[];
   };
 };
 
@@ -251,19 +270,42 @@ export async function listIssueReviewAttentionMap(
   ): Promise<T> =>
     traceSubPhase ? traceSubPhase(subPhase, work, attributes) : work(() => undefined);
 
+  const preloaded = options.preloaded;
+  const preloadedActiveChatEndpoints = !options.readExternalReviewWaits
+    ? preloaded?.activeChatEndpoints
+    : undefined;
+  const activeChatEndpointAgentIds = preloadedActiveChatEndpoints
+    ? new Set(preloadedActiveChatEndpoints.map((endpoint) => endpoint.assignedAgentId))
+    : null;
+  const isExternalWaitCandidate = (issue: {
+    lastStatusDecisionId?: string | null;
+    assigneeAgentId?: string | null;
+  }) =>
+    Boolean(
+      issue.lastStatusDecisionId &&
+        issue.assigneeAgentId &&
+        (!activeChatEndpointAgentIds || activeChatEndpointAgentIds.has(issue.assigneeAgentId)),
+    );
+
   const readExternalReviewWaits: ExternalReviewWaitReader =
     options.readExternalReviewWaits ??
     createExternalReviewWaitReader(
       dbOrTx as Db,
       companyId,
       undefined,
-      traceSubPhase ? { traceSubPhase } : undefined,
+      traceSubPhase || preloadedActiveChatEndpoints
+        ? {
+            ...(traceSubPhase ? { traceSubPhase } : {}),
+            ...(preloadedActiveChatEndpoints
+              ? { activeEndpoints: preloadedActiveChatEndpoints }
+              : {}),
+          }
+        : undefined,
     );
 
   const result = new Map<string, IssueReviewAttention>();
   for (const row of issueRows) result.set(row.id, reviewAttentionNone());
 
-  const preloaded = options.preloaded;
   let reviewIssues: SelectedReviewIssue[] = [];
   let externalResponseWaits: Awaited<ReturnType<ExternalReviewWaitReader>> = [];
   let companyActiveRunRows: ActiveRunFact[] = [];
@@ -325,7 +367,7 @@ export async function listIssueReviewAttentionMap(
       if (reviewIssues.length === 0) return result;
       targetReviewIds = reviewIssues.map((issue) => issue.id);
       earlyExternalWaitCandidateIds = reviewIssues
-        .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
+        .filter(isExternalWaitCandidate)
         .map((issue) => issue.id);
     } else {
       const knownNonWaitingReviewRows: IssueReviewAttentionInput[] = [];
@@ -362,7 +404,7 @@ export async function listIssueReviewAttentionMap(
         );
         if (hasExternalWaitHints) {
           earlyExternalWaitCandidateIds = knownNonWaitingReviewRows
-            .filter((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)
+            .filter(isExternalWaitCandidate)
             .map((row) => row.id);
         }
       } else {
@@ -381,10 +423,18 @@ export async function listIssueReviewAttentionMap(
         if (reviewIssues.length === 0) return result;
         targetReviewIds = reviewIssues.map((issue) => issue.id);
         earlyExternalWaitCandidateIds = reviewIssues
-          .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
+          .filter(isExternalWaitCandidate)
           .map((issue) => issue.id);
       }
     }
+
+    const hasPreloadedEmptyActiveRuns =
+      preloaded?.activeRuns !== undefined &&
+      !preloaded.activeRuns.some(
+        (row) =>
+          row.companyId === companyId &&
+          (row.status === "queued" || row.status === "running"),
+      );
 
     const bundlePromise = runSubPhase("consolidated_facts", async (setAttrs) => {
       const loaded = await loadConsolidatedReviewAttentionFacts(
@@ -396,6 +446,11 @@ export async function listIssueReviewAttentionMap(
           loadAgents: !preloaded?.agents,
           loadApprovals: preloaded?.pendingOrRevisionApprovals === undefined,
           loadRecoveryActions: preloaded?.activeRecoveryActions === undefined,
+          loadActiveRuns: preloaded?.activeRuns === undefined,
+          loadActiveWakes: preloaded?.activeWakes === undefined,
+          loadRunLinkedToolWakes: !hasPreloadedEmptyActiveRuns,
+          loadInteractions: preloaded?.pendingInteractions === undefined,
+          loadLivenessEscalations: preloaded?.livenessEscalationIssues === undefined,
           knownUserIds: loadIssuesInBundle ? undefined : collectReviewUserIds(reviewIssues),
         },
       );
@@ -433,12 +488,27 @@ export async function listIssueReviewAttentionMap(
     const activeReviewIds = reviewIssues.map((issue) => issue.id);
     const reviewIdSet = new Set(activeReviewIds);
 
+    const resolvedActiveRuns =
+      preloaded?.activeRuns !== undefined
+        ? preloaded.activeRuns.filter(
+            (row) =>
+              row.companyId === companyId &&
+              (row.status === "queued" || row.status === "running") &&
+              row.issueId !== null &&
+              reviewIdSet.has(row.issueId),
+          )
+        : bundle.activeRuns;
+    const resolvedActiveWakes =
+      preloaded?.activeWakes !== undefined
+        ? preloaded.activeWakes.filter((row) => row.companyId === companyId)
+        : bundle.activeWakes;
+
     const lateExternalWaitsPromise =
       earlyWaits !== null
         ? Promise.resolve(earlyWaits)
         : (() => {
             const candidateIds = reviewIssues
-              .filter((issue) => issue.lastStatusDecisionId !== null && issue.assigneeAgentId !== null)
+              .filter(isExternalWaitCandidate)
               .map((issue) => issue.id);
             return candidateIds.length > 0
               ? runSubPhase(
@@ -462,8 +532,8 @@ export async function listIssueReviewAttentionMap(
           activeReviewIds,
           reviewIdSet,
           bundle.undeliveredToolDeliveries,
-          bundle.activeRuns,
-          bundle.activeWakes,
+          resolvedActiveRuns,
+          resolvedActiveWakes,
           bundle.runLinkedToolWakes,
         );
         setAttrs({ "attention.read.review_liveness.row_count": paths.length });
@@ -472,11 +542,19 @@ export async function listIssueReviewAttentionMap(
     ]);
 
     externalResponseWaits = resolvedWaits;
-    companyActiveRunRows = bundle.activeRuns;
-    companyActiveWakeRows = bundle.activeWakes;
+    companyActiveRunRows = resolvedActiveRuns;
+    companyActiveWakeRows = resolvedActiveWakes;
     toolReviewContinuationPaths = resolvedToolContinuations;
     agentRows = preloaded?.agents ? [...preloaded.agents] : bundle.agents;
-    interactionRows = bundle.interactions;
+    interactionRows =
+      preloaded?.pendingInteractions !== undefined
+        ? preloaded.pendingInteractions.filter(
+            (row) =>
+              row.companyId === companyId &&
+              row.status === "pending" &&
+              reviewIdSet.has(row.issueId),
+          )
+        : bundle.interactions;
     approvalRows =
       preloaded?.pendingOrRevisionApprovals !== undefined
         ? preloaded.pendingOrRevisionApprovals.filter(
@@ -495,7 +573,20 @@ export async function listIssueReviewAttentionMap(
               (row.status === "active" || row.status === "escalated"),
           )
         : bundle.recoveryActions;
-    recoveryIssueRows = bundle.recoveryIssues;
+    recoveryIssueRows =
+      preloaded?.livenessEscalationIssues !== undefined
+        ? [
+            ...bundle.recoveryIssues,
+            ...preloaded.livenessEscalationIssues.filter(
+              (row) =>
+                row.companyId === companyId &&
+                row.originKind === RECOVERY_ORIGIN_KINDS.issueGraphLivenessEscalation &&
+                row.originId !== null &&
+                row.status !== "done" &&
+                row.status !== "cancelled",
+            ),
+          ]
+        : bundle.recoveryIssues;
     userRows = bundle.users;
   }
 

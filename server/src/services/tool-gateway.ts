@@ -4203,10 +4203,10 @@ export function createToolGatewayService(
     candidateToolNames?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
-    if (session.agentId) {
-      await measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId));
-    }
-    const [connectionTools, agentTools] = await Promise.all([
+    const [, connectionTools, agentTools] = await Promise.all([
+      session.agentId
+        ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
+        : Promise.resolve(),
       connectionToolsForContext(session),
       toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
@@ -12646,6 +12646,41 @@ export function createToolGatewayService(
         },
       }));
       return tools;
+    },
+
+    async validateNamedGatewayToken(input: {
+      gatewayId?: string | null;
+      gatewayPublicId?: string | null;
+      bearerToken: string;
+      expectedAssignmentDigest: string;
+      callerHeaders?: Record<string, string | string[] | undefined>;
+      signal?: AbortSignal;
+    }): Promise<boolean> {
+      input.signal?.throwIfAborted();
+      const session = await measureRunPhase("connectors.discovery.auth", async () => {
+        const resolved = await namedGatewaySessionFromBearer({
+          gatewayId: input.gatewayId ?? null,
+          gatewayPublicId: input.gatewayPublicId ?? null,
+          bearerToken: input.bearerToken,
+          protocolMethod: "tools/list",
+          callerHeaders: input.callerHeaders,
+        });
+        await assertGatewayTokenAction(resolved, "tools/list");
+        return resolved;
+      });
+      const expectedDigest = input.expectedAssignmentDigest?.trim();
+      if (!expectedDigest || !input.gatewayPublicId) {
+        return false;
+      }
+      const [gw] = await db
+        .select({ metadata: toolMcpGateways.metadata })
+        .from(toolMcpGateways)
+        .where(and(
+          eq(toolMcpGateways.companyId, session.companyId),
+          eq(toolMcpGateways.gatewayPublicId, input.gatewayPublicId),
+        ))
+        .limit(1);
+      return gw?.metadata?.nativeRuntimeAssignmentDigest === expectedDigest;
     },
 
     async executeContextForNamedGateway(input: {

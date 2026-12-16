@@ -1,3 +1,5 @@
+import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
+import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
@@ -287,7 +289,6 @@ type EmbeddedPostgresCtor = new (opts: {
   onError?: (message: unknown) => void;
 }) => EmbeddedPostgresInstance;
 
-
 export interface StartedServer {
   server: Server;
   host: string;
@@ -345,6 +346,8 @@ async function startServerWithDatabaseTeardown(
   startupDatabase: StartupDatabaseTeardown,
 ): Promise<StartedServer> {
   setStartupRecoveryPhase("starting");
+  markServerEnvironment();
+  setRemoteCommandEnvironmentReporter((entry) => logger.warn(entry, "Removed inherited settings from a remote command"));
   warnIfUnsupportedNodeVersion(process.versions.node, (message) => logger.warn(message));
 
   // Tracing must be active (or have failed and logged) before the first DB
@@ -1021,6 +1024,7 @@ async function startServerWithDatabaseTeardown(
   // createApp fills the chat Retry callback; the continuation and
   // provider-limit Retry workers read it.
   const budgetResumeDelivery: BudgetResumeDelivery = {};
+  await installManagedSandboxFloor(db as any);
   const app = await createApp(db as any, {
     idleDeadlineOwners,
     budgetResumeDelivery,

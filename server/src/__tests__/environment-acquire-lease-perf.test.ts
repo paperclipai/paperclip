@@ -5,6 +5,7 @@ import {
   companies,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  environmentLeases,
   environments,
   executionWorkspaces,
   heartbeatRuns,
@@ -15,7 +16,11 @@ import type { Environment } from "@paperclipai/shared";
 import * as executionTimingModule from "../services/execution-preparation-timing.js";
 import * as environmentConfigModule from "../services/environment-config.js";
 const { createRunPreparationTiming, withRunExecutionTiming } = executionTimingModule;
-import { environmentRuntimeService } from "../services/environment-runtime.js";
+import {
+  environmentRuntimeService,
+  listReusableSandboxLeaseCandidates,
+} from "../services/environment-runtime.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../services/reusable-sandbox-resume-replacement.js";
 import { environmentService } from "../services/environments.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import * as exportStateModule from "../services/native-runtime/native-workspace-finalization-state.js";
@@ -421,6 +426,168 @@ describePostgres("environment-runtime acquireRunLease overlap and sub-spans", ()
       } finally {
         configSpy.mockRestore();
         measureSpy.mockRestore();
+      }
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "filters reusable sandbox lease candidates in SQL instead of scanning historical environment leases",
+    async () => {
+      const f = await seedPluginSandboxFixture();
+      const otherAgentId = randomUUID();
+      const otherWorkspaceId = randomUUID();
+      const now = new Date();
+      let createdProviderLeaseId = "";
+      const call = vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "environmentAcquireLease") {
+          createdProviderLeaseId = `sandbox-sql-filter-${randomUUID().slice(0, 8)}`;
+          return {
+            providerLeaseId: createdProviderLeaseId,
+            metadata: { remoteCwd: "/workspace" },
+          };
+        }
+        if (method === "environmentResumeLease") {
+          return {
+            providerLeaseId: createdProviderLeaseId,
+            metadata: { remoteCwd: "/workspace" },
+          };
+        }
+        if (method === "environmentStopLease" || method === "environmentReleaseLease") {
+          return { providerLeaseId: createdProviderLeaseId, state: "stopped" };
+        }
+        throw new Error(`Unexpected method: ${method}`);
+      });
+      const workerManager = {
+        isRunning: () => true,
+        call,
+        getWorker: () => ({
+          supportedMethods: [
+            "environmentResumeLease",
+            "environmentReleaseLease",
+            "environmentStopLease",
+            "environmentDestroyLease",
+          ],
+        }),
+      } as unknown as PluginWorkerManager;
+
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+      const baseInput = {
+        companyId: f.companyId,
+        environment: f.environment,
+        issueId: null,
+        agentId: f.agentId,
+        adapterType: "paperclip_runner",
+        persistedExecutionWorkspace: {
+          id: f.executionWorkspaceId,
+          mode: "shared_workspace" as const,
+        },
+      };
+
+      // Turn 1: create and release a reusable lease for (f.agentId, f.executionWorkspaceId).
+      await runtime.acquireRunLease({ ...baseInput, heartbeatRunId: f.run1Id });
+      await runtime.releaseRunLeases(f.run1Id, "released", undefined, "stop_and_retain");
+
+      // Seed 150 historical noise leases on the SAME shared environment:
+      // destroyed/failed/ephemeral/other-agent/keptAfterReplacement rows.
+      const noiseRows = Array.from({ length: 150 }, (_, index) => {
+        const variant = index % 5;
+        return {
+          id: randomUUID(),
+          companyId: f.companyId,
+          environmentId: f.environment.id,
+          executionWorkspaceId: variant === 3 ? null : f.executionWorkspaceId,
+          issueId: null,
+          heartbeatRunId: null,
+          status: variant === 0 ? "destroyed" : variant === 1 ? "failed" : "released",
+          leasePolicy: variant === 2 ? "ephemeral" : "reuse_by_environment",
+          provider: f.environment.config.provider as string,
+          providerLeaseId: `noise-lease-${index}`,
+          acquiredAt: now,
+          lastUsedAt: now,
+          metadata: {
+            agentId: variant === 4 ? otherAgentId : f.agentId,
+            ...(variant === 3 ? { otherWorkspaceId } : {}),
+            ...(variant === 1 ? { reusableSandboxKeptAfterReplacement: true } : {}),
+            largePayload: "x".repeat(512),
+          },
+          createdAt: now,
+          updatedAt: now,
+        };
+      });
+      // Also insert an otherwise-matching released lease carrying the real kept-after-replacement
+      // marker object so SQL exclusion of replaced leases is independently covered.
+      await db.insert(environmentLeases).values([
+        ...noiseRows,
+        {
+          id: randomUUID(),
+          companyId: f.companyId,
+          environmentId: f.environment.id,
+          executionWorkspaceId: f.executionWorkspaceId,
+          issueId: null,
+          heartbeatRunId: null,
+          status: "released",
+          leasePolicy: "reuse_by_environment",
+          provider: f.environment.config.provider as string,
+          providerLeaseId: "noise-kept-after-replacement",
+          acquiredAt: now,
+          lastUsedAt: new Date(now.getTime() + 1_000),
+          metadata: {
+            agentId: f.agentId,
+            [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
+              runId: f.run1Id,
+              replacementLeaseId: randomUUID(),
+              recordedAt: now.toISOString(),
+            },
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+
+      // Direct SQL candidate helper must return ONLY the 1 matching lease.
+      const directCandidates = await listReusableSandboxLeaseCandidates(db, {
+        companyId: f.companyId,
+        environmentId: f.environment.id,
+        executionWorkspaceId: f.executionWorkspaceId,
+        issueId: null,
+        agentId: f.agentId,
+        heartbeatRunId: f.run2Id,
+      });
+      expect(directCandidates).toHaveLength(1);
+      expect(directCandidates[0]?.providerLeaseId).toBe(createdProviderLeaseId);
+
+      // Turn 2: acquireRunLease must resume the exact 1 lease without any unbounded
+      // SELECT * FROM environment_leases WHERE environment_id = $1 scan.
+      const startMs = performance.now();
+      const { result: resumed, queries } = await captureClientQueries(db, () =>
+        runtime.acquireRunLease({ ...baseInput, heartbeatRunId: f.run2Id }),
+      );
+      const elapsedMs = performance.now() - startMs;
+
+      expect(resumed.lease.providerLeaseId).toBe(createdProviderLeaseId);
+      expect(resumed.lease.metadata?.sandboxLeaseAcquisition).toEqual({ outcome: "resumed" });
+      expect(elapsedMs).toBeLessThan(1_000);
+
+      const envScopedLeaseSelects = queries.filter((entry) => {
+        const lower = entry.query.toLowerCase();
+        const whereClause = lower.slice(lower.lastIndexOf(" where ") + 7);
+        return (
+          lower.startsWith("select") &&
+          lower.includes('from "environment_leases"') &&
+          lower.includes(" where ") &&
+          whereClause.includes('"environment_id"')
+        );
+      });
+      expect(envScopedLeaseSelects.length).toBeGreaterThan(0);
+      for (const entry of envScopedLeaseSelects) {
+        const lower = entry.query.toLowerCase();
+        const whereClause = lower.slice(lower.lastIndexOf(" where ") + 7);
+        // Every environment-scoped environment_leases SELECT during acquire must narrow by
+        // company_id, lease_policy, and workspace/issue scope — never an unbounded full-history scan.
+        expect(whereClause).toContain('"company_id"');
+        expect(whereClause).toContain('"lease_policy"');
+        expect(whereClause.includes('"execution_workspace_id"') || whereClause.includes('"issue_id"')).toBe(true);
       }
     },
     EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,

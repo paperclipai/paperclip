@@ -1,3 +1,4 @@
+import { assertHostProcessAllowed } from "@paperclipai/adapter-utils/host-process-policy";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
@@ -204,6 +205,7 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
     }
     return { path: input.path, sha256: digest(bytes), byteSize: bytes.length };
   }
+  await assertHostProcessAllowed();
   if (name !== "workspace_run" || !workspaceCommandSandboxAvailable()) throw new Error("runner_workspace_command_sandbox_unavailable");
   const cwd = await fs.realpath(root), privateHome = path.join(cwd, ".paperclip-dot-home");
   await fs.mkdir(privateHome, { recursive: true, mode: 0o700 });

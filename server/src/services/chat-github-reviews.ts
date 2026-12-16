@@ -20,6 +20,7 @@ import {
   parseReadGitHubArtifactsInput,
   publishGitHubPullRequestArtifact,
   readGitHubPullRequestArtifacts,
+  resolveGitHubArtifactBodyFromAttachment,
 } from "./chat-channels/github/pr-artifacts.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
@@ -1160,6 +1161,14 @@ export function githubChatReviewService(
         throw conflict("The PR head changed. Review the new commits first.", {
           reasonCode: "github_review_head_changed",
         });
+      if (parsed.attachmentId) {
+        await resolveGitHubArtifactBodyFromAttachment(db, {
+          companyId: session.companyId,
+          issueId: source.issue.id,
+          attachmentId: parsed.attachmentId,
+          format: parsed.format,
+        });
+      }
       const actionId = await stage(
         source,
         "publish_artifact",
@@ -1454,7 +1463,12 @@ export function githubChatReviewService(
             const parsed = parsePublishGitHubArtifactInput({
               name: action.payload.name,
               format: action.payload.format,
-              body: action.payload.body,
+              ...(action.payload.body !== undefined
+                ? { body: action.payload.body }
+                : {}),
+              ...(action.payload.attachmentId !== undefined
+                ? { attachmentId: action.payload.attachmentId }
+                : {}),
               reviewedCommit: action.payload.reviewedCommit,
               idempotencyKey: action.payload.idempotencyKey,
             });
@@ -1476,11 +1490,20 @@ export function githubChatReviewService(
               )
               .limit(1);
             if (newerArtifact) throw conflict("github_review_superseded");
+            const resolvedBody = parsed.attachmentId
+              ? await resolveGitHubArtifactBodyFromAttachment(db, {
+                  companyId: session.companyId,
+                  issueId: source.issue.id,
+                  attachmentId: parsed.attachmentId,
+                  format: parsed.format,
+                })
+              : undefined;
             await currentHead(parsed.reviewedCommit);
             receipt = await publishGitHubPullRequestArtifact(api, {
               repository: source.repository,
               pullNumber: source.number,
               input: parsed,
+              resolvedBody,
             });
           } else if (operation === "formal_review") {
             const parsed = formalSchema.parse({

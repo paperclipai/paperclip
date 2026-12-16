@@ -976,5 +976,6 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
         || node.index === "heartbeat_runs_company_ctx_issue_created_idx",
       ),
     ).toBe(true);
+    expect(settledPlan.some((node) => node.index === "heartbeat_runs_company_agent_created_id_idx")).toBe(false);
   });
 });

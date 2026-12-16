@@ -111,10 +111,67 @@ export function createActionsReader({
       }
       const delay = Math.max(waitMs, retryAfterMs(response, now()) ?? 0);
       if (!TRANSIENT_READ_STATUSES.has(response.status) || !retryable(delay)) {
-        throw new Error(`GitHub Actions read failed (HTTP ${response.status}).`);
+        throw Object.assign(new Error(`GitHub Actions read failed (HTTP ${response.status}).`), { status: response.status });
       }
       log(`GitHub Actions read failed (HTTP ${response.status}); retrying (${attempt}/${attempts - 1}).`);
       await sleep(delay);
     }
   };
+}
+
+const DEFAULT_ATTEMPT_JOB_PER_PAGES = [25, 10, 5];
+
+function isGatewayTimeoutError(error) {
+  return error?.status === 502 || error?.status === 504 ||
+    /\bHTTP (?:502|504)\b/.test(error?.message ?? "");
+}
+
+/**
+ * Paginate a workflow run attempt's jobs with bounded page sizes and automatic
+ * step-down on HTTP 502/504 gateway timeouts. GitHub's jobs endpoint includes
+ * all steps per job, so per_page=100 can exceed its upstream response timeout on
+ * large runs.
+ */
+export async function listAttemptJobs({
+  api,
+  repository,
+  runId,
+  attempt,
+  perPages = DEFAULT_ATTEMPT_JOB_PER_PAGES,
+  maxJobs = 1_000,
+  requireTotal = false,
+  malformedMessage = "Job listing is malformed.",
+  incompleteMessage = "Job listing is incomplete.",
+} = {}) {
+  for (let sizeIndex = 0; sizeIndex < perPages.length; sizeIndex += 1) {
+    const perPage = perPages[sizeIndex];
+    const maxPages = Math.max(1, Math.ceil(maxJobs / perPage));
+    const jobs = [];
+    let total;
+    try {
+      for (let page = 1; page <= maxPages; page += 1) {
+        const batch = await api(`/repos/${repository}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=${perPage}&page=${page}`);
+        if (!Array.isArray(batch?.jobs)) throw new Error(malformedMessage);
+        if (requireTotal) {
+          if (!Number.isSafeInteger(batch.total_count) || batch.total_count < 0) throw new Error(malformedMessage);
+          if (batch.total_count > maxJobs) throw new Error(incompleteMessage);
+          if ((total !== undefined && total !== batch.total_count) ||
+              batch.jobs.length !== Math.min(perPage, Math.max(0, batch.total_count - (page - 1) * perPage))) {
+            throw new Error(incompleteMessage);
+          }
+          total = batch.total_count;
+          jobs.push(...batch.jobs);
+          if (page * perPage >= total) return jobs;
+        } else {
+          jobs.push(...batch.jobs);
+          if (batch.jobs.length < perPage) return jobs;
+        }
+      }
+      throw new Error(incompleteMessage);
+    } catch (error) {
+      if (isGatewayTimeoutError(error) && sizeIndex + 1 < perPages.length) continue;
+      throw error;
+    }
+  }
+  throw new Error(incompleteMessage);
 }
