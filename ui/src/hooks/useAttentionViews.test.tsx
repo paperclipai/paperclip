@@ -317,4 +317,105 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     expect(container.querySelector("[data-badge]")?.textContent).toBe("2");
     expect(fixture.summary).not.toHaveBeenCalled();
   });
+
+  it("keeps previous feed items visible across compatible needs-folder view switches without leaking across companies or incompatible folders", async () => {
+    const scopedClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const deferredAll = (() => {
+      let resolve!: (value: unknown) => void;
+      const promise = new Promise((res) => { resolve = res; });
+      return { promise, resolve };
+    })();
+    const deferredCompanyB = (() => {
+      let resolve!: (value: unknown) => void;
+      const promise = new Promise((res) => { resolve = res; });
+      return { promise, resolve };
+    })();
+    const deferredWaiting = (() => {
+      let resolve!: (value: unknown) => void;
+      const promise = new Promise((res) => { resolve = res; });
+      return { promise, resolve };
+    })();
+
+    fixture.list
+      .mockResolvedValueOnce({
+        companyId: "company-a",
+        generatedAt: "2026-12-15T12:00:00.000Z",
+        totalCount: 1,
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        nextSnoozeAt: null,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 2 },
+        countsBySourceKind: {},
+        nextCursor: null,
+        items: [item("card-mine-1")],
+        receipts: [],
+      })
+      .mockReturnValueOnce(deferredAll.promise)
+      .mockReturnValueOnce(deferredWaiting.promise)
+      .mockReturnValueOnce(deferredCompanyB.promise);
+
+    let latest: ReturnType<typeof useAttentionViewFeed> | null = null;
+    function FeedHarness({ companyId, view }: { companyId: string; view: "mine" | "all" | "waiting" }) {
+      latest = useAttentionViewFeed(companyId, view);
+      return (
+        <div
+          data-placeholder={String(latest.isPlaceholderData)}
+          data-items={(latest.data?.items ?? []).map((entry) => entry.id).join(",")}
+        />
+      );
+    }
+
+    await act(async () => {
+      root.render(<QueryClientProvider client={scopedClient}><FeedHarness companyId="company-a" view="mine" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-items]")?.getAttribute("data-items")).toBe("card-mine-1"));
+
+    // Switching mine -> all within company-a keeps previous items rendered as placeholderData
+    // and does NOT prematurely overwrite summary cache with `view: "all"` totals from `mine`.
+    await act(async () => {
+      root.render(<QueryClientProvider client={scopedClient}><FeedHarness companyId="company-a" view="all" /></QueryClientProvider>);
+    });
+    expect(container.querySelector("[data-placeholder]")?.getAttribute("data-placeholder")).toBe("true");
+    expect(container.querySelector("[data-items]")?.getAttribute("data-items")).toBe("card-mine-1");
+    expect(
+      (scopedClient.getQueryData(coordinatorAttentionSummaryQueryKey("company-a", "scott")) as { totalCount?: number } | undefined)?.totalCount,
+    ).toBeUndefined();
+
+    // Resolving `all` replaces placeholderData with the real `all` feed.
+    await act(async () => {
+      deferredAll.resolve({
+        companyId: "company-a",
+        generatedAt: "2026-12-15T12:01:00.000Z",
+        totalCount: 2,
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        nextSnoozeAt: null,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 2 },
+        countsBySourceKind: {},
+        nextCursor: null,
+        items: [item("card-mine-1"), item("card-all-2")],
+        receipts: [],
+      });
+      await Promise.resolve();
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-items]")?.getAttribute("data-items")).toBe("card-mine-1,card-all-2"));
+    expect(container.querySelector("[data-placeholder]")?.getAttribute("data-placeholder")).toBe("false");
+
+    // Switching to incompatible `waiting` folder must NOT keep `all` cards as placeholderData.
+    await act(async () => {
+      root.render(<QueryClientProvider client={scopedClient}><FeedHarness companyId="company-a" view="waiting" /></QueryClientProvider>);
+    });
+    expect(container.querySelector("[data-items]")?.getAttribute("data-items")).toBe("");
+    expect(container.querySelector("[data-placeholder]")?.getAttribute("data-placeholder")).toBe("false");
+
+    // Switching back to cached `all` then switching to `company-b` must NOT bleed `company-a` cards.
+    await act(async () => {
+      root.render(<QueryClientProvider client={scopedClient}><FeedHarness companyId="company-a" view="all" /></QueryClientProvider>);
+    });
+    await act(async () => {
+      root.render(<QueryClientProvider client={scopedClient}><FeedHarness companyId="company-b" view="all" /></QueryClientProvider>);
+    });
+    expect(container.querySelector("[data-items]")?.getAttribute("data-items")).toBe("");
+    expect(container.querySelector("[data-placeholder]")?.getAttribute("data-placeholder")).toBe("false");
+  });
 });

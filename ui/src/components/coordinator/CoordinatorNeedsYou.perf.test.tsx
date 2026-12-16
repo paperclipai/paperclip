@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -558,5 +558,88 @@ describe("Decisions attention N+1 elimination, history gating, and page content 
     flushFrames(3);
     expect(ended).toHaveLength(1);
     expect(ended[0]).toMatchObject({ outcome: "ready", readySignal: "content" });
+  });
+
+  it("keeps rendered cards visible without flashing Loading decisions during a view switch", async () => {
+    mocks.coordinatorEnabled = true;
+    const mineCard = buildAttentionCard(1, false);
+    const allCard = buildAttentionCard(2, false);
+    let resolveAll!: (value: unknown) => void;
+    const allPromise = new Promise((resolve) => {
+      resolveAll = resolve;
+    });
+
+    mocks.boardAccess.mockResolvedValue({
+      userId: "reviewer",
+      source: "session",
+      isInstanceAdmin: false,
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "owner" }],
+    });
+    mocks.attentionList.mockImplementation((_companyId: string, params: { view?: string }) => {
+      if (params.view === "all") return allPromise;
+      return Promise.resolve({
+        companyId: "company-1",
+        generatedAt: "2026-12-04T15:00:00.000Z",
+        totalCount: 1,
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 2 },
+        countsBySourceKind: {},
+        items: [mineCard],
+        receipts: [],
+      });
+    });
+
+    let navigateTo!: ReturnType<typeof useNavigate>;
+    function NavCapture() {
+      navigateTo = useNavigate();
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/decisions?view=mine"]}>
+              <NavCapture />
+              <CoordinatorNeedsYou />
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector(`[data-testid="hydrated-card-${mineCard.subject.id}"]`)).not.toBeNull();
+    expect(container.textContent).not.toContain("Loading decisions…");
+
+    // Navigate to ?view=all while the `all` fetch is still in flight.
+    await act(async () => {
+      navigateTo("/decisions?view=all");
+    });
+    await flush();
+
+    expect(container.querySelector(`[data-testid="hydrated-card-${mineCard.subject.id}"]`)).not.toBeNull();
+    expect(container.textContent).not.toContain("Loading decisions…");
+
+    await act(async () => {
+      resolveAll({
+        companyId: "company-1",
+        generatedAt: "2026-12-04T15:01:00.000Z",
+        totalCount: 2,
+        deskBadgeCount: 1,
+        waitingCount: 0,
+        viewCounts: { mine: 1, unassigned: 0, company: 0, archived: 0, all: 2 },
+        countsBySourceKind: {},
+        items: [mineCard, allCard],
+        receipts: [],
+      });
+      await Promise.resolve();
+    });
+    await flush();
+    await flush();
+
+    expect(container.querySelector(`[data-testid="hydrated-card-${allCard.subject.id}"]`)).not.toBeNull();
   });
 });
