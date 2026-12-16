@@ -117,9 +117,12 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
         eq(chatActions.kind, "github_response_comment")));
       expect(response).toMatchObject({ status: "processed", result: { id: String(replyId), final: true } });
       expect((await db.select().from(chatActions).where(eq(chatActions.id, sharedBefore!.id)))[0]!.result).toEqual(sharedBefore!.result);
-      await expect(f.service.execute(session, "update_comment", {
+      const late = await f.service.execute(session, "update_comment", {
         body: "Late progress", idempotencyKey: "question-late-progress",
-      })).rejects.toMatchObject({ status: 409, message: "This GitHub response is already final" });
+      });
+      expect(late).toMatchObject({ status: "failed", receipt: { code: "publication_failed", retryable: false } });
+      expect(f.responseComments.get(replyId)?.body).toContain("Here is the answer");
+      expect(f.responseComments.get(mainId)!.body).toBe(mainBody);
     });
     it("publishes a later request's failure in its detached progress comment", async () => {
       const f = await publicationRetryFixture();
