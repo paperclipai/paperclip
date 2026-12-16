@@ -34,7 +34,7 @@ test("tagged release verification and local runs default to zero retries", () =>
 });
 
 test("cloud-readiness.yml enables vitest_retry while release-verify.yml keeps 0 as default for releases", () => {
-  const cloudReadiness = readFileSync(new URL("../../.github/workflows/cloud-readiness.yml", import.meta.url), "utf8");
+  const cloudReadiness = readFileSync(new URL("../../.github/retired-workflows/cloud-readiness.yml", import.meta.url), "utf8");
   const releaseVerify = readFileSync(new URL("../../.github/workflows/release-verify.yml", import.meta.url), "utf8");
   assert.match(cloudReadiness, /vitest_retry:\s*\$\{\{\s*vars\.CI_VITEST_RETRY \|\| '1'\s*\}\}/);
   assert.match(releaseVerify, /vitest_retry:[\s\S]*default:\s*"0"/);
