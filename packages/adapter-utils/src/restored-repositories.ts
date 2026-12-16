@@ -197,13 +197,13 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
 
   const changes = new Map<string, Promise<boolean>>();
   const arrives = async (relative: string): Promise<boolean> => {
-    if (!source.has(relative) || isWithheldEntry(relative, withheld)) return false;
+    if (isWithheldEntry(relative, withheld)) return false;
     let changed = changes.get(relative);
-    if (!changed) changes.set(relative, changed = Promise.resolve(input.isChanged(relative)));
+    if (!changed) changes.set(relative, changed = Promise.resolve(source.has(relative) && input.isChanged(relative)));
     return await changed;
   };
   const isReplaced = async (relative: string) => {
-    for (const ancestor of ancestorsOf(relative)) if (source.has(ancestor) && !sourceFolders.has(ancestor) && await arrives(ancestor)) return true;
+    for (const ancestor of ancestorsOf(relative)) if (!sourceFolders.has(ancestor) && await arrives(ancestor)) return true;
     return false;
   };
   const blockedFolders = new Map<string, Promise<boolean>>();
@@ -219,8 +219,14 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
     return await isBlocked(relative);
   };
   const localEntry = async (relative: string) => await isBlocked(relative) ? null : await readEntry(path.join(targetDir, relative));
+  const removals = new Map<string, boolean>();
+  const isRemoved = (relative: string): boolean => {
+    let removed = removals.get(relative);
+    if (removed === undefined) removals.set(relative, removed = input.isRemoved(relative));
+    return removed;
+  };
   const stays = async (relative: string): Promise<boolean> => {
-    if (!input.isRemoved(relative) || kept.has(relative)) return true;
+    if (!isRemoved(relative) || kept.has(relative)) return true;
     if ((await localEntry(relative))?.kind !== "dir") return false;
     for (const name of await fs.readdir(path.join(targetDir, relative))) if (await stays(at(relative, name))) return true;
     return false;
@@ -260,12 +266,13 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
   const started = Date.now();
   let overLimit = false;
   const settingsFiles = new Map<string, Promise<RepositorySetting[] | null>>();
-  const readSettings = (entry: Entry | null): Promise<RepositorySetting[] | null> => {
-    if (entry?.kind !== "file") return Promise.resolve(null);
+  const settingsTexts = new Map<string, Promise<RepositorySetting[] | null>>();
+  const readSettings = (entry: Entry | null, text: string | null): Promise<RepositorySetting[] | null> => {
+    if (entry?.kind !== "file" || text === null) return Promise.resolve(null);
     let result = settingsFiles.get(entry.file);
     if (result) return result;
     const remaining = started + limits.timeMs - Date.now();
-    if (settingsFiles.size < limits.files && remaining > 0) result = readRepositorySettingsFile(entry.file, Math.min(10_000, remaining));
+    if (settingsFiles.size < limits.files && remaining > 0) settingsTexts.set(text, result = settingsTexts.get(text) ?? readRepositorySettingsFile(entry.file, Math.min(10_000, remaining)));
     else {
       overLimit = true;
       result = Promise.resolve(null);
@@ -280,7 +287,7 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
       const place = target === null ? null : await view.locate(directory, target);
       return { place, input: { paths: [relative], same: null, effects: async () => place?.inside != null ? [] : [`pointer ${place?.outside ?? "unreadable"}`] } };
     };
-    const addSettings = async (found: Input[], directory: string, name: string, depth = 0): Promise<void> => {
+    const addSettings = async (found: Input[], owner: string, directory: string, name: string, depth = 0): Promise<void> => {
       const place = await view.locate(directory, name);
       const entry = place.inside === null ? null : await view.entry(place.inside);
       if (place.inside !== null && !entry) return;
@@ -291,19 +298,25 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
         same: text !== null && !/include|worktree/i.test(text) ? `settings ${entry!.file}` : null,
         settings: entry ?? undefined,
         effects: async () => {
-          const settings = text === null ? null : await readSettings(entry);
+          const settings = await readSettings(entry, text);
           if (!settings) return [`settings ${place.outside || (entry?.kind === "file" ? await contentHash(entry.file) : "unreadable")}`];
           const effects: string[] = [];
           for (const setting of settings) {
-            const worktree = setting.key === "core.worktree" ? await view.locate(directory, setting.value) : null;
-            if (worktree ? worktree.inside === null : !isPlainRepositorySetting(setting)) effects.push(`setting ${setting.key}=${worktree?.outside ?? setting.value}`);
+            if (setting.key !== "core.worktree") {
+              if (!isPlainRepositorySetting(setting)) effects.push(`setting ${setting.key}=${setting.value}`);
+              continue;
+            }
+            for (const folder of new Set([owner, directory])) {
+              const worktree = await view.locate(folder, setting.value);
+              if (worktree.inside === null) effects.push(`setting core.worktree=${worktree.outside}`);
+            }
           }
           return effects;
         },
       });
       if (text === null || depth >= MAX_INCLUDES || !/include/i.test(text)) return;
-      for (const { key, value } of await readSettings(entry) ?? []) {
-        if (/^include(if\..*)?\.path$/.test(key) && !value.startsWith("~")) await addSettings(found, settingsAt, value, depth + 1);
+      for (const { key, value } of await readSettings(entry, text) ?? []) {
+        if (/^include(if\..*)?\.path$/.test(key) && !value.startsWith("~")) await addSettings(found, owner, settingsAt, value, depth + 1);
       }
     };
     const addHooks = async (found: Input[], hooks: string) => {
@@ -345,7 +358,7 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
       }
       if (common !== null && ((await view.named(common, "objects")).length === 0 || (await view.named(common, "refs")).length === 0)) return;
       for (const folder of new Set([directory, common ?? directory])) {
-        for (const name of SETTINGS_FILES) for (const file of await view.named(folder, name)) await addSettings(found, folder, baseName(file));
+        for (const name of SETTINGS_FILES) for (const file of await view.named(folder, name)) await addSettings(found, directory, folder, baseName(file));
         for (const hooks of await view.named(folder, "hooks")) await addHooks(found, hooks);
       }
       inputs.set(directory, found);
@@ -384,7 +397,7 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
     for (const relative of paths) {
       if (!await arrives(relative)) continue;
       withheld.add(relative);
-      const ordinary = settings && !await localEntry(relative) ? await readSettings(settings) : null;
+      const ordinary = settings && !await localEntry(relative) ? await readSettings(settings, await readText(settings)) : null;
       if (ordinary) ordinarySettings.set(relative, formatRepositorySettings(ordinary.filter((setting) => setting.key !== "core.worktree" && isPlainRepositorySetting(setting))));
     }
   }
@@ -392,7 +405,7 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
     if (!inputsAfter.has(owner)) continue;
     for (const relative of inputs.flatMap(({ paths }) => paths)) {
       const isSettingOrHook = SETTINGS_FILES.has(baseName(relative).toLowerCase()) || isNamed(parentOf(relative), "hooks");
-      if (isSettingOrHook && input.isRemoved(relative) && !await isReplaced(relative)) kept.add(relative);
+      if (isSettingOrHook && isRemoved(relative) && !await isReplaced(relative)) kept.add(relative);
     }
   }
 
@@ -403,8 +416,8 @@ async function planOnce(input: PlanInput): Promise<RestoredRepositoryPlan | null
     const protect = async (relative: string) => {
       if (await arrives(relative)) withheld.add(relative);
       if (!await localEntry(relative)) return;
-      if (input.isRemoved(relative)) kept.add(relative);
-      for (const ancestor of ancestorsOf(relative)) if (source.has(ancestor) && !sourceFolders.has(ancestor) && await arrives(ancestor)) withheld.add(ancestor);
+      if (isRemoved(relative)) kept.add(relative);
+      for (const ancestor of ancestorsOf(relative)) if (!sourceFolders.has(ancestor) && await arrives(ancestor)) withheld.add(ancestor);
     };
     for (const relative of [...links, ...before.touched]) await protect(relative);
     for (const [directory, names] of folders) for (const name of names) await protect(at(directory, name));

@@ -565,6 +565,21 @@ describe("sandbox managed runtime", () => {
     expect(lines.filter((line) => line.includes("did not copy back some Git settings"))).toHaveLength(1);
   }, 30_000);
 
+  const makeCheckpointClient = () => {
+    const client = makeFilesystemClient();
+    const sync = async (operations: SandboxSyncOperation[]) => {
+      for (const operation of operations) {
+        for (const file of operation.files) {
+          await mkdir(path.dirname(file.targetPath), { recursive: true });
+          await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+        }
+        for (const command of operation.postUploadCommands ?? []) await client.run(command.command, { timeoutMs: 30_000 });
+      }
+      return { operations: operations.map(({ operationId }) => ({ operationId, filesTransferred: 0, bytesTransferred: 0 })) };
+    };
+    return Object.assign(client, { syncIn: sync, syncOut: sync });
+  };
+
   it.each([
     ["sparse", "a shared repository"], ["sparse", "a HEAD file that another run completed"],
     ["full", "a shared repository"], ["full", "a HEAD file that another run completed"],
@@ -580,19 +595,9 @@ describe("sandbox managed runtime", () => {
       await writeFile(path.join(local, name), text);
     }
     const lines: string[] = [], modes: string[] = [];
-    const client = makeFilesystemClient();
-    const sync = async (operations: SandboxSyncOperation[]) => {
-      for (const operation of operations) {
-        for (const file of operation.files) {
-          await mkdir(path.dirname(file.targetPath), { recursive: true });
-          await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
-        }
-        for (const command of operation.postUploadCommands ?? []) await client.run(command.command, { timeoutMs: 30_000 });
-      }
-      return { operations: operations.map(({ operationId }) => ({ operationId, filesTransferred: 0, bytesTransferred: 0 })) };
-    };
+    const client = makeCheckpointClient();
     const prepared = await prepareSandboxManagedRuntime({
-      ...sandboxRuntimeInput(sandboxSpec("checkpoint-repository", remote), "test-adapter", Object.assign(client, { syncIn: sync, syncOut: sync }), local),
+      ...sandboxRuntimeInput(sandboxSpec("checkpoint-repository", remote), "test-adapter", client, local),
       workspaceCheckpoint: mode === "sparse", onWorkspaceCheckpoint: async (metrics) => { modes.push(metrics.mode); },
       onProgress: (line: string) => { lines.push(line); },
     });
@@ -605,6 +610,34 @@ describe("sandbox managed runtime", () => {
     expect(await readFile(path.join(local, "common/config"), "utf8")).toBe(settings);
     expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
     expect(lines.filter((line) => line.includes('"common/config"'))).toHaveLength(1);
+  }, 30_000);
+
+  it.each(["sparse", "full"])("keeps the local link in a %s restore when the new link leads to unknown settings", async (mode) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-checkpoint-link-"));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    const settings = "[core]\n\tbare = false\n", parts = (name: string) => ({ [`${name}/objects/example`]: "1", [`${name}/refs/example`]: "1" });
+    for (const [name, text] of Object.entries({ "work/HEAD": "ref: refs/heads/main\n", "work/commondir": "../link\n", ...parts("common"), "common/config": settings,
+      ...parts("second"), "second/config": `${settings}[example]\n\tunknown = 1\n` })) {
+      await mkdir(path.dirname(path.join(local, name)), { recursive: true });
+      await writeFile(path.join(local, name), text);
+    }
+    await symlink("common", path.join(local, "link"));
+    const lines: string[] = [], modes: string[] = [];
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(sandboxSpec("checkpoint-link", remote), "test-adapter", makeCheckpointClient(), local),
+      workspaceCheckpoint: mode === "sparse", onWorkspaceCheckpoint: async (metrics) => { modes.push(metrics.mode); },
+      onProgress: (line: string) => { lines.push(line); },
+    });
+    await rm(path.join(remote, "link"));
+    await symlink("second", path.join(remote, "link"));
+    await writeFile(path.join(remote, "added.txt"), "added");
+    await prepared.restoreWorkspace();
+
+    expect(modes).toEqual(mode === "sparse" ? ["sparse"] : []);
+    expect(await readlink(path.join(local, "link"))).toBe("common");
+    expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
+    expect(lines.filter((line) => line.includes('"link"'))).toHaveLength(1);
   }, 30_000);
 
   it.each([1, 3])("changes nothing when the check of Git data stops a restore %s times, and the next run works", async (failures) => {

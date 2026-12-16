@@ -484,6 +484,13 @@ describe("files that stay, change or disappear next to a restored repository", (
     expect(await restore((directory) => write(directory, { "odd/HEAD": HEAD, "new/.git/HEAD": HEAD, "new/.git/commondir": "../../odd\n" }))).toEqual(["new/.git", "odd/HEAD"]);
   });
 
+  it.each(["shared", "c/.git"])("finds the core.worktree setting of a shared repository from the folder of each worktree (%s)", async (owner) => {
+    const settings = "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\tworktree = ../link\n[extensions]\n\tworktreeConfig = true\n";
+    await write(local, { "shared/HEAD": HEAD, "shared/config": settings, "shared/objects/x": "1", "shared/refs/x": "1", "c/.git/HEAD": HEAD, "c/.git/commondir": "../../shared\n" });
+    const link = path.join(path.dirname(owner), "link");
+    expect(await restore((directory) => write(directory, { [link]: `link:${path.join(root, "outside")}` }))).toEqual([link]);
+  });
+
   it("checks the core.worktree setting of a local settings file that stays after the run deleted it", async () => {
     await write(local, { ...plain, "r/config": "[core]\n\tbare = false\n\tworktree = ../link\n", "link/x": "1" });
     expect(await restore(async (directory) => {

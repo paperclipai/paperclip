@@ -41,6 +41,7 @@ const PROJECTS = ["a", "a/b", "c"];
 const REPOSITORIES = ["a/.git", "a/b/.git", "c/.git", "a/data", "c/shared", ""];
 const LINKS = ["link", "a/link", "c/link"];
 const ORDINARY = "[core]\n\tbare = false\n";
+const PER_WORKTREE = "[extensions]\n\tworktreeConfig = true\n";
 const UNKNOWN = "[example]\n\tunknown = 1\n";
 const LARGE = `${ORDINARY}# ${"a".repeat(1100 * 1024)}\n[example]\n\tknown   = 1\n`;
 
@@ -68,10 +69,10 @@ function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPi
     ["unknown settings", (directory) => put(path.join(directory, repository, "config"), ORDINARY + UNKNOWN)],
     ["ordinary settings", (directory) => put(path.join(directory, repository, "config"), ORDINARY)],
     ["worktree settings", async (directory) => {
-      await put(path.join(directory, repository, "config"), `${ORDINARY}[extensions]\n\tworktreeConfig = true\n`);
+      await put(path.join(directory, repository, "config"), PER_WORKTREE + ORDINARY);
       await put(path.join(directory, repository, "config.worktree"), UNKNOWN);
     }],
-    ["worktree folder", (directory) => put(path.join(directory, repository, "config"), `${ORDINARY}\tworktree = ${pointTo(repository, project)}\n`)],
+    ["worktree folder", (directory) => put(path.join(directory, repository, "config"), `${random.pick(["", PER_WORKTREE])}${ORDINARY}\tworktree = ${pointTo(repository, project)}\n`)],
     ["included settings", (directory) => put(path.join(directory, "included"), UNKNOWN)],
     ["HEAD", (directory) => put(path.join(directory, repository, "HEAD"), "ref: refs/heads/main\n")],
     ["HEAD", (directory) => put(path.join(directory, repository, "HEAD"), "ref: refs/heads/main\n")],
@@ -103,7 +104,8 @@ function makeChange(random: ReturnType<typeof randomOf>, outside: string, withPi
     ["other settings and a link outside", async (directory) => {
       for (const name of REPOSITORIES) {
         const config = path.join(directory, name, "config");
-        const used = /worktree = (.*)/.exec(await fs.readFile(config, "utf8").catch(() => ""))?.[1];
+        if (!(await fs.stat(config).catch(() => null))?.isFile()) continue;
+        const used = /worktree = (.*)/.exec(await fs.readFile(config, "utf8"))?.[1];
         const target = used && path.join(directory, name, used);
         if (!target || !target.startsWith(`${directory}/`) || !LINKS.includes(path.relative(directory, target))) continue;
         if (random.next() < 0.5) await fs.rm(config);
@@ -154,7 +156,7 @@ async function prepareLocal(random: ReturnType<typeof randomOf>, local: string) 
     if (random.next() < 0.7) await put(path.join(local, repository, "HEAD"), "ref: refs/heads/main\n");
     const link = random.pick(LINKS);
     if (random.next() < 0.5) await fs.mkdir(path.join(local, link), { recursive: true });
-    await put(path.join(local, repository, "config"), random.pick([ORDINARY, LARGE, `${ORDINARY}[example]\n\tknown = 1\n`, `${ORDINARY}\tworktree = ${path.relative(repository, link)}\n`,
+    await put(path.join(local, repository, "config"), random.pick([ORDINARY, LARGE, `${ORDINARY}[example]\n\tknown = 1\n`, `${ORDINARY}\tworktree = ${path.relative(repository, link)}\n`, `${PER_WORKTREE}${ORDINARY}\tworktree = ../link\n`,
       `${ORDINARY}[include]\n\tpath = ${path.relative(repository, "included")}\n`]));
   }
   await put(path.join(local, "included"), "[example]\n\tknown = 2\n");
