@@ -109,7 +109,7 @@ export async function writeGitHubResponseComment(
     ? await db.select({ id: chatGitHubReviews.id }).from(chatGitHubReviews).where(and(
         eq(chatGitHubReviews.companyId, source.endpoint.companyId),
         eq(chatGitHubReviews.endpointId, source.endpoint.id),
-        eq(chatGitHubReviews.repositoryId, source.repositoryId),
+        eq(chatGitHubReviews.repositoryId, String(source.repositoryId)),
         eq(chatGitHubReviews.pullNumber, source.number),
         eq(chatGitHubReviews.summaryId, String(mainTarget.result.id)),
         ne(chatGitHubReviews.deliveryId, source.delivery.id),
