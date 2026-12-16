@@ -132,7 +132,6 @@ function jsonbObjectNumberJsonField(
 }
 
 const HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS = 120;
-const HEARTBEAT_RUN_SUMMARY_SECRET_SCAN_MAX_CHARS = 4096;
 
 const heartbeatRunSummaryUsageJsonColumn = sql<Record<string, unknown> | null>`case
   when ${heartbeatRuns.usageJson} is not null and jsonb_typeof(${heartbeatRuns.usageJson}) = 'object' then nullif(
@@ -244,32 +243,32 @@ const heartbeatRunSummaryListColumns = {
 const heartbeatRunSummaryResultColumns = {
   summaryResultSummary: sql<string | null>`case
     when ${heartbeatRuns.resultJson} is not null and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then
-      left(
-        ${heartbeatRuns.resultJson} ->> 'summary',
-        case
-          when ${heartbeatRuns.contextSnapshot} is not null
-            and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
-            and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
-            then ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_SECRET_SCAN_MAX_CHARS)}
-          else ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)}
-        end
-      )
+      case
+        when ${heartbeatRuns.contextSnapshot} is not null
+          and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
+          and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
+          then ${heartbeatRuns.resultJson} ->> 'summary'
+        else left(
+          ${heartbeatRuns.resultJson} ->> 'summary',
+          ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)}
+        )
+      end
     else null
   end`.as("summaryResultSummary"),
   summaryResultText: sql<string | null>`case
     when ${heartbeatRuns.resultJson} is not null
       and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object'
       and nullif(btrim(${heartbeatRuns.resultJson} ->> 'summary'), '') is null
-      then left(
-        ${heartbeatRuns.resultJson} ->> 'result',
-        case
-          when ${heartbeatRuns.contextSnapshot} is not null
-            and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
-            and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
-            then ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_SECRET_SCAN_MAX_CHARS)}
-          else ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)}
-        end
-      )
+      then case
+        when ${heartbeatRuns.contextSnapshot} is not null
+          and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
+          and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
+          then ${heartbeatRuns.resultJson} ->> 'result'
+        else left(
+          ${heartbeatRuns.resultJson} ->> 'result',
+          ${sqlPositiveIntLiteral(HEARTBEAT_RUN_SUMMARY_RESULT_EXCERPT_MAX_CHARS)}
+        )
+      end
     else null
   end`.as("summaryResultText"),
   summaryResultBillingType: jsonbObjectBoundedTextField(
@@ -2189,30 +2188,48 @@ export function createHeartbeatRunState(db: Db) {
         const limited = query.limit(boundedLimit);
         return offset ? await limited.offset(offset) : await limited;
       });
+      type ProjectedListExtras = {
+        contextSecretRedactions?: unknown;
+        resultSummary?: string | null;
+        resultResult?: string | null;
+        resultMessage?: string | null;
+        resultError?: string | null;
+        resultTotalCostUsd?: string | null;
+        resultCostUsd?: string | null;
+        resultCostUsdCamel?: string | null;
+        summaryResultSummary?: string | null;
+        summaryResultText?: string | null;
+        summaryResultBillingType?: string | null;
+        summaryResultCacheAdjustedCostUsd?: string | null;
+        summaryResultCostUsdExact?: string | null;
+        summaryResultCostUsd?: string | null;
+        summaryResultCostUsdSnake?: string | null;
+        summaryResultTotalCostUsd?: string | null;
+        summaryProviderAccountingUnavailable?: boolean | null;
+        summarySourceResolvedWatchdogFold?: Record<string, unknown> | null;
+      };
+      const projectedRows = rows as Array<(typeof rows)[number] & ProjectedListExtras>;
+
       // Redact summary excerpts before truncating to the 120-char excerpt cap
-      // whenever a run has registered secrets, so a secret crossing the cap
-      // boundary is removed whole instead of leaving an unredacted prefix.
+      // whenever a run has registered secrets, so a secret of any length
+      // crossing the cap boundary is removed whole instead of leaving an
+      // unredacted prefix.
       const redactedExcerptsByRunId = new Map<string, { summary: string | null; result: string | null }>();
       if (summary && !safeForLegacyEncoding) {
         const secretTargets: Array<{ id: string; summary: string | null; result: string | null }> = [];
         const preloadedForExcerpt = new Map<string, PreloadedRunRedactionRow>();
-        for (const row of rows) {
-          const typedRow = row as typeof row & {
-            contextSecretRedactions?: unknown;
-            summaryResultSummary?: string | null;
-            summaryResultText?: string | null;
-          };
+        for (const row of projectedRows) {
           if (
-            typedRow.contextSecretRedactions != null &&
-            (typedRow.summaryResultSummary || typedRow.summaryResultText)
+            row.contextSecretRedactions != null &&
+            (row.summaryResultSummary || row.summaryResultText)
           ) {
             secretTargets.push({
-              id: typedRow.id,
-              summary: typedRow.summaryResultSummary ?? null,
-              result: typedRow.summaryResultText ?? null,
+              id: row.id,
+              summary: row.summaryResultSummary ?? null,
+              result: row.summaryResultText ?? null,
             });
-            preloadedForExcerpt.set(typedRow.id, {
-              contextSnapshot: { paperclipSecretRedactions: typedRow.contextSecretRedactions },
+            preloadedForExcerpt.set(row.id, {
+              contextSnapshot: { paperclipSecretRedactions: row.contextSecretRedactions },
               credentialConnectionName: null,
             });
           }
@@ -2233,7 +2250,7 @@ export function createHeartbeatRunState(db: Db) {
         }
       }
 
-      return rows.map((row) => {
+      return projectedRows.map((row) => {
         const hasContextSecretRedactions = "contextSecretRedactions" in row;
         const {
           contextIssueId,
@@ -2264,26 +2281,7 @@ export function createHeartbeatRunState(db: Db) {
           summaryProviderAccountingUnavailable,
           summarySourceResolvedWatchdogFold,
           ...rest
-        } = row as typeof row & {
-          contextSecretRedactions?: unknown;
-          resultSummary?: string | null;
-          resultResult?: string | null;
-          resultMessage?: string | null;
-          resultError?: string | null;
-          resultTotalCostUsd?: string | null;
-          resultCostUsd?: string | null;
-          resultCostUsdCamel?: string | null;
-          summaryResultSummary?: string | null;
-          summaryResultText?: string | null;
-          summaryResultBillingType?: string | null;
-          summaryResultCacheAdjustedCostUsd?: string | null;
-          summaryResultCostUsdExact?: string | null;
-          summaryResultCostUsd?: string | null;
-          summaryResultCostUsdSnake?: string | null;
-          summaryResultTotalCostUsd?: string | null;
-          summaryProviderAccountingUnavailable?: boolean | null;
-          summarySourceResolvedWatchdogFold?: Record<string, unknown> | null;
-        };
+        } = row;
 
         const mapped = {
           ...rest,
