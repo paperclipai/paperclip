@@ -25,6 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { explainGenericPlanTree } from "./helpers/query-plan.js";
 import { errorHandler } from "../middleware/index.js";
 import { companyRoutes } from "../routes/companies.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -433,23 +434,53 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     // and uses literal status predicates so partial indexes match under generic prepared plans.
     expect(candidateRunQuery!.query).toMatch(/union all[\s\S]*order by\s+"created_at"\s+desc\s+limit/i);
     expect(candidateRunQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
-    const explain = await db.$client.begin(async (tx) => {
-      await tx.unsafe("set local plan_cache_mode = force_generic_plan");
-      return tx.unsafe(
-        `explain (analyze, format json) ${candidateRunQuery!.query}`,
-        candidateRunQuery!.parameters as any[],
-      );
-    });
+
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    const runScans = collectNodes(explain[0]!["QUERY PLAN"][0].Plan).filter(
+
+    // 1) With actual window bounds, all 3 arms avoid scanning the 1,500 historical finished runs.
+    const customExplain = await db.$client.unsafe(
+      `explain (analyze, format json) ${candidateRunQuery!.query}`,
+      candidateRunQuery!.parameters as any[],
+    );
+    const customRunScans = collectNodes(customExplain[0]!["QUERY PLAN"][0].Plan).filter(
       (node) => node["Relation Name"] === "heartbeat_runs",
     );
-    expect(runScans.length).toBeGreaterThan(0);
-    const totalScannedRows = runScans.reduce(
+    expect(customRunScans.length).toBeGreaterThan(0);
+    const totalScannedRows = customRunScans.reduce(
       (sum, node) => sum + (node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0),
       0,
     );
     expect(totalScannedRows).toBeLessThan(100);
+
+    // 2) Under a forced generic prepared plan (PREPARE + EXPLAIN EXECUTE), the live partial
+    // index and created_at range index still match with zero filtered historical rows.
+    const planDb = createDb(tempDb!.connectionString, { max: 1 });
+    let genericPlanTree: Record<string, unknown>;
+    try {
+      genericPlanTree = await explainGenericPlanTree(planDb, {
+        query: candidateRunQuery!.query,
+        params: candidateRunQuery!.parameters,
+      });
+    } finally {
+      await planDb.$client.end();
+    }
+    const genericRunScans = collectNodes(genericPlanTree).filter(
+      (node) => node["Relation Name"] === "heartbeat_runs",
+    );
+    expect(genericRunScans).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          "Node Type": expect.stringMatching(/Index/),
+          "Index Name": "heartbeat_runs_company_live_ctx_issue_idx",
+          "Rows Removed by Filter": 0,
+        }),
+        expect.objectContaining({
+          "Node Type": expect.stringMatching(/Index/),
+          "Index Name": "heartbeat_runs_company_created_at_desc_idx",
+          "Rows Removed by Filter": 0,
+        }),
+      ]),
+    );
   });
 
   it("short-circuits company-wide candidate discovery queries when issueId is specified", async () => {
