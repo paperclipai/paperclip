@@ -4961,7 +4961,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         snapshot.activeProviderTurnId.length > 0
           ? snapshot.activeProviderTurnId
           : null;
-      if (activeProviderTurnId !== null) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
+      if (activeProviderTurnId !== null && this.#recoveryTurnBindingPending) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
       if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
       const recoveredTurns: Array<Record<string, unknown>> =
