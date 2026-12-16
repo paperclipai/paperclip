@@ -115,7 +115,6 @@ function makePluginFastPathFixture(profile: HarnessProfile) {
       currentRetainedPluginTaskOwner: owner,
       currentPluginCredentialKey: pluginCredentialKey,
       requiresRemoteOpencodeArtifactStorage: false,
-      requiresHarnessBackupOwner: false,
       warmAttachState: {
         assignedMcpKey,
         providerKind: profile.providerKind,
@@ -336,7 +335,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     ).toBe(false);
   });
 
-  it("fails closed for non-plugin-task opencode sandboxes with durable artifact storage or missing backup owner", () => {
+  it("fails closed for non-plugin-task opencode sandboxes with durable artifact storage or mismatched remoteCwd", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[3]); // opencode
     const directSandboxInput = {
       ...fixture.input,
@@ -346,7 +345,6 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentPluginCredentialKey: undefined,
       currentRemoteCwd: "/workspace",
       requiresRemoteOpencodeArtifactStorage: true,
-      requiresHarnessBackupOwner: false,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
@@ -358,21 +356,13 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       canFastPathWarmSessionAttach({
         ...directSandboxInput,
         requiresRemoteOpencodeArtifactStorage: false,
-        requiresHarnessBackupOwner: true,
-        currentBootId: "boot-1",
+        currentRemoteCwd: "/other-workspace",
       }),
     ).toBe(false);
     expect(
       canFastPathWarmSessionAttach({
         ...directSandboxInput,
         requiresRemoteOpencodeArtifactStorage: false,
-        requiresHarnessBackupOwner: true,
-        currentBootId: "boot-1",
-        warmAttachState: {
-          ...directSandboxInput.warmAttachState,
-          harnessBackupOwner: { id: "backup-owner-1" },
-          harnessBackupBootId: "boot-1",
-        },
       }),
     ).toBe(true);
   });

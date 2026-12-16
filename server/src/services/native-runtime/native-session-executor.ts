@@ -947,8 +947,6 @@ type WarmAttachReusableState = {
     readRemoteApiFile?: PaperclipRunnerToolAuthority["binding"]["readRemoteApiFile"];
     streamRemoteApiFile?: PaperclipRunnerToolAuthority["binding"]["streamRemoteApiFile"];
   };
-  harnessBackupOwner?: Awaited<ReturnType<typeof nativeHarnessBackupOwner>>;
-  harnessBackupBootId?: string;
   remoteCleanupLease?: { leaseId: string; provider: string | null; providerLeaseId: string | null } | null;
   managedAiCredentialHome?: string;
   isNativeReview: boolean;
@@ -978,8 +976,6 @@ export function canFastPathWarmSessionAttach(input: {
   currentPluginCredentialKey?: string;
   currentRemoteCwd?: string;
   requiresRemoteOpencodeArtifactStorage: boolean;
-  requiresHarnessBackupOwner: boolean;
-  currentBootId?: string;
   managedAiCredentialHome?: string;
   hasManagedAiCredentialWriteback?: boolean;
   warmAttachState?: {
@@ -993,8 +989,6 @@ export function canFastPathWarmSessionAttach(input: {
     pluginTaskOwner?: unknown;
     pluginTaskCredentialKey?: string;
     remoteCwd?: string;
-    harnessBackupOwner?: unknown;
-    harnessBackupBootId?: string;
     managedAiCredentialHome?: string;
     isNativeReview: boolean;
     isReleased: () => boolean;
@@ -1039,12 +1033,6 @@ export function canFastPathWarmSessionAttach(input: {
   } else if (input.currentTargetKind === "remote") {
     if (input.requiresRemoteOpencodeArtifactStorage) return false;
     if (state.remoteCwd !== input.currentRemoteCwd) return false;
-    if (
-      input.requiresHarnessBackupOwner &&
-      (!state.harnessBackupOwner || state.harnessBackupBootId !== input.currentBootId)
-    ) {
-      return false;
-    }
   }
   if (!input.currentUsesPluginTask && (input.managedAiCredentialHome !== undefined || input.hasManagedAiCredentialWriteback === true)) {
     return false;
@@ -13992,8 +13980,6 @@ async function executePaperclipNativeSessionAttempt(
           currentPluginCredentialKey,
           currentRemoteCwd: remoteTarget?.remoteCwd,
           requiresRemoteOpencodeArtifactStorage,
-          requiresHarnessBackupOwner,
-          currentBootId: controller.bootId,
           managedAiCredentialHome: input.managedAiCredentialHome,
           hasManagedAiCredentialWriteback: Boolean(input.managedAiCredentialWriteback),
           warmAttachState: warmState,
@@ -14002,16 +13988,25 @@ async function executePaperclipNativeSessionAttempt(
       ) {
         return null;
       }
-      const [reviewRun] = await input.db
-        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.id, input.execution.binding.runId),
-            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-          ),
-        )
-        .limit(1);
+      const [reviewRows, freshHarnessBackupOwner] = await Promise.all([
+        input.db
+          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, input.execution.binding.runId),
+              eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+            ),
+          )
+          .limit(1),
+        requiresHarnessBackupOwner
+          ? nativeHarnessBackupOwner(input.db, {
+              ...input.execution.binding,
+              bootId: controller.bootId,
+            })
+          : Promise.resolve(undefined),
+      ]);
+      const [reviewRun] = reviewRows;
       if (readNativeReviewAssignmentContext(reviewRun?.contextSnapshot)) {
         return null;
       }
@@ -14166,8 +14161,8 @@ async function executePaperclipNativeSessionAttempt(
         priorAuthorityEpoch.revoke();
       }
       sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
-      if (warmState.harnessBackupOwner) {
-        sessionHarnessBackupOwners.set(authorityEpoch, warmState.harnessBackupOwner);
+      if (freshHarnessBackupOwner) {
+        sessionHarnessBackupOwners.set(authorityEpoch, freshHarnessBackupOwner);
       }
       return {
         descriptor: () => warmState.descriptor(),
@@ -21653,8 +21648,6 @@ async function createRunnerdBackendWithinSessionClaim(
     usesPluginTask: false,
     remoteCwd: remoteTarget?.remoteCwd,
     remoteWorkspaceBindings,
-    harnessBackupOwner: sessionHarnessBackupOwners.get(authorityEpoch),
-    harnessBackupBootId: input.controllerPersistence?.bootId,
     managedAiCredentialHome: input.managedAiCredentialHome,
     isNativeReview: Boolean(nativeReview),
     isReleased: () => assignedMcpHandle.isClosed(),
