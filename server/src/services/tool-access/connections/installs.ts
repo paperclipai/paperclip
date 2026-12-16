@@ -106,12 +106,15 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function resolveInstalledConnectionsForAgent(
     companyId: string,
     agentId: string,
+    options?: { agentVerified?: boolean },
   ): Promise<ToolConnection[]> {
-    await assertOptionalAgent(
-      companyId,
-      agentId,
-      "Tool connection install agent",
-    );
+    if (!options?.agentVerified) {
+      await assertOptionalAgent(
+        companyId,
+        agentId,
+        "Tool connection install agent",
+      );
+    }
     const installRows = await db
       .select()
       .from(toolConnectionInstalls)
