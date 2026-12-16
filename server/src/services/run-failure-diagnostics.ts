@@ -22,6 +22,7 @@ import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js"
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
+import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -273,6 +274,12 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     if (remoteRunnerRecovery.runnerSettled !== undefined) execution.remoteRunnerSettled = remoteRunnerRecovery.runnerSettled;
     const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
     if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
+  }
+  const supervisorBusy = readNativeSupervisorBusyError(options.error);
+  if (supervisorBusy) {
+    execution.nativeSupervisorBusyStage = supervisorBusy.stage;
+    execution.nativeSupervisorBusyOwner = supervisorBusy.owner;
+    if (supervisorBusy.reasons.length) execution.nativeSupervisorBusyReasons = supervisorBusy.reasons.join(",");
   }
   const configuration = read(result, "configurationIncomplete");
   if (run.errorCode === "configuration_incomplete" && read(configuration, "reason") === "workspace_base_ref_unresolved") {
