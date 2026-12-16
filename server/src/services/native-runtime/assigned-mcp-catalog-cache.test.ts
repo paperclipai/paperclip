@@ -245,14 +245,31 @@ describe("assigned-MCP digest-indexed catalog cache", () => {
     expect(turn2.cacheMeta).toEqual({ cacheHit: true });
     expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(1);
 
-    // After a company-scoped invalidation, rebindForRun on an existing warm handle must fail closed (null).
+    // Invalidation occurring *while* validateNamedGatewayToken is in flight must also fail closed (null).
+    let resolveInFlightValidation!: (valid: boolean) => void;
+    validateNamedGatewayToken.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => {
+        resolveInFlightValidation = resolve;
+      }),
+    );
+    const inFlightRebind = turn2.rebindForRun!({
+      gatewayPublicId: f.gatewayPublicId,
+      bearerToken: "tok-rebind-in-flight",
+      expectedAssignmentDigest: digest,
+    });
     invalidateAssignedMcpToolsCache({ companyId: company });
+    resolveInFlightValidation(true);
+    expect(await inFlightRebind).toBeNull();
+
+    // Subsequent rebind after invalidation also fails closed before calling validateNamedGatewayToken.
+    const callsBeforePostInvalidation = validateNamedGatewayToken.mock.calls.length;
     const reboundAfterInvalidation = await turn2.rebindForRun!({
       gatewayPublicId: f.gatewayPublicId,
       bearerToken: "tok-rebind-2",
       expectedAssignmentDigest: digest,
     });
     expect(reboundAfterInvalidation).toBeNull();
+    expect(validateNamedGatewayToken).toHaveBeenCalledTimes(callsBeforePostInvalidation);
     turn2.close();
   });
 });
