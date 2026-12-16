@@ -82,6 +82,83 @@ it.skipIf(!enabled).each([true, false])("exports the current request through ins
   }
 }, 60_000);
 
+it.skipIf(!enabled)("redacts synthetic shell output at the installed OpenCode OTLP boundary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-observability-shell-"));
+  const canary = "disposable-output-marker";
+  const output = JSON.stringify({ url: "http://127.0.0.1:9876", token: canary });
+  const exports: string[] = [];
+  let requests = 0;
+  const model = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* Consume the model request. */ }
+    const step = requests++;
+    const send = (delta: object, finishReason: string | null = null) => {
+      const chunk = { id: "chatcmpl-shell-" + step, object: "chat.completion.chunk", created: 1,
+        model: "qualification", choices: [{ index: 0, delta, finish_reason: finishReason }] };
+      response.write("data: " + JSON.stringify(chunk) + "\n\n");
+    };
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    send({ role: "assistant" });
+    if (step === 0) {
+      send({ tool_calls: [{
+        index: 0, id: "fixture-shell-call", type: "function",
+        function: { name: "bash", arguments: JSON.stringify({
+          command: "printf '%s\\n' '" + output + "'",
+          description: "Print a disposable diagnostic fixture", workdir: root, timeout: 10_000,
+        }) },
+      }] });
+      send({}, "tool_calls");
+    } else {
+      send({ content: "Fixture complete." });
+      send({}, "stop");
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  const receiver = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    exports.push(Buffer.concat(chunks).toString());
+    response.end("{}");
+  });
+  let session: Awaited<ReturnType<OpenCodeServerDriver["openSession"]>> | undefined;
+  try {
+    const modelUrl = await listen(model), receiverUrl = await listen(receiver);
+    const driver = new OpenCodeServerDriver({
+      command: process.env.PAPERCLIP_TEST_OPENCODE_BINARY ?? "opencode", model: "paperclip/qualification",
+      runtimeDirectory: root, conversationMode: "prepared", permissionMode: "allow",
+      environment: { PATH: process.env.PATH, PAPERCLIP_AI_PROVIDER_URL: modelUrl + "/v1", PAPERCLIP_AI_PROVIDER_KEY: "local-fixture-only",
+        PAPERCLIP_OBSERVABILITY_OPENCODE: "1", OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: receiverUrl + "/v1/traces",
+        OTEL_LOG_TOOL_DETAILS: "1", OTEL_LOG_TOOL_CONTENT: "1" },
+    });
+    session = await driver.openSession({ runId: "shell-run", normalizedSessionId: "shell-session", workingDirectory: root });
+    await session.startTurn({ message: { role: "user", text: "Run the disposable shell fixture." } });
+    const events: PrpEvent[] = [];
+    for await (const event of session.events()) {
+      events.push(event);
+      if (["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType)) break;
+    }
+    expect(events.at(-1)?.eventType).toBe("turn.completed");
+    expect(events.find(event => event.eventType === "tool.execution.completed")?.payload).toMatchObject({
+      name: "bash", output: expect.stringContaining(output), status: "completed",
+    });
+    await session.close({ reason: "test" });
+    session = undefined;
+    expect(exports).toHaveLength(1);
+    const spans = JSON.parse(exports[0]!).resourceSpans[0].scopeSpans[0].spans;
+    expect(spans).toContainEqual(expect.objectContaining({
+      name: "tool bash", status: { code: 1 },
+      attributes: expect.arrayContaining([{
+        key: "braintrust.output",
+        value: { stringValue: expect.stringContaining(output.replace(canary, "[REDACTED]")) },
+      }]),
+    }));
+    expect(exports[0]).not.toContain(canary);
+  } finally {
+    await session?.close({ reason: "test" });
+    await Promise.all([close(model), close(receiver)]);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 it.skipIf(!enabled)("exports both cancellation spans on the installed OpenCode stop path", async () => {
   const root = await mkdtemp(join(tmpdir(), "opencode-observability-stop-"));
   const name = "paperclip_call_assigned_tool";

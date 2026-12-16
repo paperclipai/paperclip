@@ -809,6 +809,23 @@ async function createMcpConnectionWithTools(
         .where(eq(connectionGrants.companyId, f.company.id));
     });
 
+    // Expired-token garbage collection (`cleanupExpiredSessions`) deleting already-expired
+    // gateway tokens must NOT wipe the warm digest catalog cache across runs.
+    const expiredTok = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Expired Token",
+        subjectType: "heartbeat_run",
+        subjectId: randomUUID(),
+        clientLabel: "Expired",
+        ownerNote: "",
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    expect(expiredTok.id).toBeTruthy();
+    await gateway.cleanupExpiredSessions({ now: new Date() });
+
     await expect(
       createAssignedMcpTools({
         gateway,
