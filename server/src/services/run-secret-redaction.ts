@@ -78,6 +78,23 @@ function redactText(input: string, values: readonly string[]) {
   return result;
 }
 
+function setOwnDataProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+) {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function copyPrefixBeforeKey(
   record: Record<string, unknown>,
   stopKey: string,
@@ -86,7 +103,7 @@ function copyPrefixBeforeKey(
   for (const existingKey in record) {
     if (!Object.prototype.hasOwnProperty.call(record, existingKey)) continue;
     if (existingKey === stopKey) break;
-    copy[existingKey] = record[existingKey];
+    setOwnDataProperty(copy, existingKey, record[existingKey]);
   }
   return copy;
 }
@@ -143,10 +160,10 @@ function redactRegisteredSecretValuesInternal<T>(
           credentialConnectionName,
         );
     if (mutated) {
-      mutated[key] = nextValue;
+      setOwnDataProperty(mutated, key, nextValue);
     } else if (nextValue !== currentValue) {
       mutated = copyPrefixBeforeKey(record, key);
-      mutated[key] = nextValue;
+      setOwnDataProperty(mutated, key, nextValue);
     }
   }
   return (mutated ?? input) as T;

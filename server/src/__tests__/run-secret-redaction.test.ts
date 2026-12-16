@@ -133,6 +133,27 @@ describe("registered run secret redaction", () => {
     });
     expect(Object.keys(dirtyInput.nested[1]!).sort()).toEqual(snapshotBefore.nestedSecondKeys);
   });
+
+  it("preserves an own __proto__ JSON key without mutating the prototype when copying", () => {
+    const parsedWithSecret = JSON.parse(
+      `{"before":"ok","__proto__":{"nested":"${secret}"},"legacyProcessSettlement":{"pid":7},"after":"${secret}"}`,
+    ) as Record<string, unknown>;
+    const redacted = redactRegisteredSecretValues(parsedWithSecret, [secret]);
+    expect(Object.getPrototypeOf(redacted)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(redacted, "__proto__")).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(redacted, "legacyProcessSettlement")).toBe(false);
+    expect(redacted["__proto__"]).toEqual({ nested: REDACTED_EVENT_VALUE });
+    expect(redacted.before).toBe("ok");
+    expect(redacted.after).toBe(REDACTED_EVENT_VALUE);
+
+    const protoAfterPrefix = JSON.parse(
+      `{"legacyProcessSettlement":{"pid":7},"__proto__":{"safe":1}}`,
+    ) as Record<string, unknown>;
+    const strippedOnly = redactRegisteredSecretValues(protoAfterPrefix, []);
+    expect(Object.getPrototypeOf(strippedOnly)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(strippedOnly, "__proto__")).toBe(true);
+    expect(strippedOnly["__proto__"]).toEqual({ safe: 1 });
+  });
 });
 
 const { resolveVersion, createSecret } = vi.hoisted(() => ({

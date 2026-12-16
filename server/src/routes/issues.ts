@@ -38,9 +38,9 @@ import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import {
+  createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
   readRecentCommentWindowsForIssues,
-  runTasksWithConcurrency,
 } from "../services/issue-chat-bootstrap.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
@@ -9010,45 +9010,6 @@ export function issueRoutes(
     );
     const interactionsSvc = issueThreadInteractionService(db);
 
-    let presenceByIssue!: Awaited<ReturnType<typeof issueRunPresence.presenceForIssues>>;
-    let resolvePresenceProjections!: (
-      projections: Map<
-        string,
-        Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
-      >,
-    ) => void;
-    let rejectPresenceProjections!: (reason?: unknown) => void;
-    const precomputedExecutionProjections = new Promise<
-      Map<
-        string,
-        Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
-      >
-    >((resolve, reject) => {
-      resolvePresenceProjections = resolve;
-      rejectPresenceProjections = reject;
-    });
-    // Prevent unhandled rejection warning if another branch throws before runsForIssues awaits this promise.
-    precomputedExecutionProjections.catch(() => {});
-
-    const readBatchedPresence = async () => {
-      try {
-        presenceByIssue = await issueRunPresence.presenceForIssues(companyId, readableIssues);
-        const merged = new Map<
-          string,
-          Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
-        >();
-        for (const presence of presenceByIssue.values()) {
-          for (const [runId, projection] of presence.executionProjections) {
-            merged.set(runId, projection);
-          }
-        }
-        resolvePresenceProjections(merged);
-      } catch (err) {
-        rejectPresenceProjections(err);
-        throw err;
-      }
-    };
-
     const readBatchedCommentsAndFacts = async () => {
       const commentWindowsByIssue = await readRecentCommentWindowsForIssues(db, companyId, readableIssues);
 
@@ -9149,48 +9110,47 @@ export function issueRoutes(
       return namedByIssue;
     };
 
-    let documentPayloadsByIssue!: Awaited<ReturnType<typeof documentsSvc.getIssueDocumentPayloads>>;
-    let workProductsByIssue!: Awaited<ReturnType<typeof workProductsSvc.listForIssues>>;
-    let attachmentsByIssue!: Awaited<ReturnType<typeof svc.listAttachmentsForIssues>>;
-    let rawInteractionsByIssue!: Awaited<ReturnType<typeof interactionsSvc.listForIssues>>;
-    let channelPathsByChannelId!: Awaited<ReturnType<typeof resolveVisibleChannelPathsForIssues>>;
-    let recentCommentsByIssue!: Map<string, Awaited<ReturnType<typeof readRecentComments>>>;
-    let inputFactsByIssue!: Awaited<ReturnType<typeof activitySvc.inputFactsForIssues>>;
-    let recentActivityByIssue!: Awaited<ReturnType<typeof readBatchedRecentActivity>>;
-    let recentRunsByIssue!: Awaited<ReturnType<typeof activitySvc.runsForIssues>>;
-
-    await runTasksWithConcurrency(concurrency, [
-      readBatchedPresence,
-      async () => {
-        const commentsAndFacts = await readBatchedCommentsAndFacts();
-        recentCommentsByIssue = commentsAndFacts.recentCommentsByIssue;
-        inputFactsByIssue = commentsAndFacts.inputFactsByIssue;
-      },
-      async () => {
-        recentActivityByIssue = await readBatchedRecentActivity();
-      },
-      async () => {
-        recentRunsByIssue = await activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
-          skipLivenessBackfill: true,
-          precomputedExecutionProjections,
-          conversationIssueIds,
-        });
-      },
-      async () => {
-        documentPayloadsByIssue = await documentsSvc.getIssueDocumentPayloads(companyId, readableIssues);
-      },
-      async () => {
-        workProductsByIssue = await workProductsSvc.listForIssues(companyId, issueIds);
-      },
-      async () => {
-        attachmentsByIssue = await svc.listAttachmentsForIssues(companyId, issueIds);
-      },
-      async () => {
-        rawInteractionsByIssue = await interactionsSvc.listForIssues(companyId, readableIssues);
-      },
-      async () => {
-        channelPathsByChannelId = await resolveVisibleChannelPathsForIssues(req, companyId, readableIssues);
-      },
+    const limitBatch = createChatBootstrapConcurrencyLimiter(concurrency);
+    const presencePromise = limitBatch(() =>
+      issueRunPresence.presenceForIssues(companyId, readableIssues),
+    );
+    const [
+      presenceByIssue,
+      { recentCommentsByIssue, inputFactsByIssue },
+      recentActivityByIssue,
+      recentRunsByIssue,
+      documentPayloadsByIssue,
+      workProductsByIssue,
+      attachmentsByIssue,
+      rawInteractionsByIssue,
+      channelPathsByChannelId,
+    ] = await Promise.all([
+      presencePromise,
+      limitBatch(readBatchedCommentsAndFacts),
+      limitBatch(readBatchedRecentActivity),
+      presencePromise.then((byIssue) => {
+        const merged = new Map<
+          string,
+          Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
+        >();
+        for (const presence of byIssue.values()) {
+          for (const [runId, projection] of presence.executionProjections) {
+            merged.set(runId, projection);
+          }
+        }
+        return limitBatch(() =>
+          activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
+            skipLivenessBackfill: true,
+            precomputedExecutionProjections: Promise.resolve(merged),
+            conversationIssueIds,
+          }),
+        );
+      }),
+      limitBatch(() => documentsSvc.getIssueDocumentPayloads(companyId, readableIssues)),
+      limitBatch(() => workProductsSvc.listForIssues(companyId, issueIds)),
+      limitBatch(() => svc.listAttachmentsForIssues(companyId, issueIds)),
+      limitBatch(() => interactionsSvc.listForIssues(companyId, readableIssues)),
+      limitBatch(() => resolveVisibleChannelPathsForIssues(req, companyId, readableIssues)),
     ]);
     let googleInteractionIds: Set<string> | null = null;
     if (isCloudSupportSession(req.actor)) {

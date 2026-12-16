@@ -65,6 +65,12 @@ import type { PreloadedRunRedactionRow } from "../run-secret-redaction.js";
 
 const preloadedRunRedactionsByRow = new WeakMap<object, PreloadedRunRedactionRow>();
 
+function supportsMaterializedDerivedPaging(db: Db): boolean {
+  // Lightweight unit-test select stubs omit `$with`/`with` and assert direct
+  // `.from(heartbeatRuns).limit(...)` chaining; full Drizzle databases expose both.
+  return typeof db.$with === "function" && typeof db.with === "function";
+}
+
 export function readPreloadedHeartbeatRunRedactions(
   runs: ReadonlyArray<{ id: string }>,
 ): ReadonlyMap<string, PreloadedRunRedactionRow> | undefined {
@@ -1942,7 +1948,7 @@ export function createHeartbeatRunState(db: Db) {
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         }
 
-        if (typeof db.$with === "function" && typeof db.with === "function") {
+        if (supportsMaterializedDerivedPaging(db)) {
           const materializedPagedRuns = sql`(
             with "paged_runs_cte" as materialized (
               select
