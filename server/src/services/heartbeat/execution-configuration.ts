@@ -728,7 +728,10 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const aiRuntimeOutcome = preparedAiRuntime.value;
     const preAiResolvedConfig = warmEligible ? structuredClone(resolvedConfig) : null;
     const preAiSecretKeys = warmEligible ? new Set(secretKeys) : null;
-    const preAiIdentityRedactorValues = warmEligible ? [...identityRedactor.values] : null;
+    const earlyObsSecretSet = new Set(observabilitySecretValues(earlyObservability));
+    const preAiIdentityRedactorValues = warmEligible
+      ? identityRedactor.values.filter((value) => !earlyObsSecretSet.has(value))
+      : null;
     if (aiRuntimeOutcome?.kind === "managed") {
       managedAiRuntime = aiRuntimeOutcome.runtime;
       const savedAiAccount = parseObject(run.contextSnapshot?.aiConnection);

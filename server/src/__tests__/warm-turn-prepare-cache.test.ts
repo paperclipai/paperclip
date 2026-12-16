@@ -121,6 +121,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       existingExecutionWorkspace?: { id: string } | null;
       sourceWorkspaceConfig?: Record<string, unknown>;
       appendRunEvent?: ReturnType<typeof vi.fn>;
+      onIdentityRedactorPrepared?: (redactor: { values: string[] }) => void;
     },
   ) {
     const [agent] = overrides?.agentOverride
@@ -175,7 +176,7 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       },
       onFailureSecretsResolved: overrides?.onFailureSecretsResolved ?? vi.fn(),
       onManagedAiRuntimeAcquired: vi.fn(),
-      onIdentityRedactorPrepared: vi.fn(),
+      onIdentityRedactorPrepared: (overrides?.onIdentityRedactorPrepared ?? vi.fn()) as never,
     });
     const elapsedMs = performance.now() - startedAt;
     return { prepared, run: run!, context, elapsedMs };
@@ -527,13 +528,20 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(cache.size).toBe(1);
     connectorSpy.mockClear();
 
-    const turn2 = await runPrepare(f, cache);
+    let turn2Redactor: { values: string[] } | undefined;
+    const turn2 = await runPrepare(f, cache, {
+      onIdentityRedactorPrepared: (redactor) => { turn2Redactor = redactor; },
+    });
     expect(turn2.prepared.prepared).toBe(true);
     expect(connectorSpy).not.toHaveBeenCalled();
     expect(obsCalls).toBe(2);
+    expect(turn2Redactor?.values).toContain("hc-turn-2-secret");
+    expect(turn2Redactor?.values).not.toContain("hc-turn-1-secret");
     if (turn2.prepared.prepared) {
       const span = turn2.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
       expect(span?.attributes).toMatchObject({ outcome: "hit", reason: "hit" });
+      expect(JSON.stringify(turn2.prepared.observability)).toContain("hc-turn-2-secret");
+      expect(JSON.stringify(turn2.prepared.observability)).not.toContain("hc-turn-1-secret");
     }
 
     // When live observability resolution returns "unavailable" on a warm hit, emit the diagnostic run event.
