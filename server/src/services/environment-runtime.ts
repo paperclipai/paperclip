@@ -1,3 +1,4 @@
+import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-command-environment";
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
@@ -4965,7 +4966,7 @@ export function environmentRuntimeService(
       if (!driver.execute) {
         throw new Error(`Environment driver "${driver.driver}" does not support command execution.`);
       }
-      return await driver.execute(input);
+      return await driver.execute({ ...input, env: ownRemoteCommandEnvironment(input.env, "sandbox command") });
     },
 
     supportsSync(input: EnvironmentDriverLeaseInput): boolean {

@@ -1968,6 +1968,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   environment?: NodeJS.ProcessEnv;
+  inheritControllerNetworkSettings?: boolean;
   /** Provider system instructions supplied by a native execution caller. */
   baseInstructions?: string;
   closeGraceMs?: number;
@@ -4139,7 +4140,7 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
   }
   if (input.provider === "opencode") {
     return {
-      ...createSanitizedOpenCodeRunnerEnvironment(input.options.environment),
+      ...createSanitizedOpenCodeRunnerEnvironment(input.options.environment, input.options.inheritControllerNetworkSettings),
       PAPERCLIP_OPENCODE_PERMISSION_MODE:
         input.options.opencodePermissionMode ?? "allow",
       PAPERCLIP_OPENCODE_RUNTIME_DIR:
@@ -4229,6 +4230,12 @@ export function createCapabilityRunnerdProviderEnvironment(input: Parameters<typ
   return applyProviderObservabilityEnvironment(createCapabilityRunnerdProviderEnvironmentBase(input), input.options.observability, input.provider === "acpx");
 }
 
+const CONTROLLER_NETWORK_ENVIRONMENT_KEYS = [
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+] as const;
+
 export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "PAPERCLIP_AI_PROVIDER_KEY",
   "PAPERCLIP_AI_PROVIDER_URL",
@@ -4265,8 +4272,15 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
 
 export function createSanitizedOpenCodeRunnerEnvironment(
   source: NodeJS.ProcessEnv | undefined,
+  inheritControllerNetworkSettings = true,
 ): NodeJS.ProcessEnv {
   const candidate = { ...process.env, ...source };
+  if (!inheritControllerNetworkSettings) {
+    for (const key of CONTROLLER_NETWORK_ENVIRONMENT_KEYS) {
+      delete candidate[key];
+      if (source?.[key] !== undefined) candidate[key] = source[key];
+    }
+  }
   for (const key of [
     "PAPERCLIP_AGENT_KEY_ID",
     "PAPERCLIP_AGENT_PUBLIC_KEY",
@@ -4690,7 +4704,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               options.acpxAgent ?? "codex",
             ).env
           : options.provider === "opencode"
-            ? createSanitizedOpenCodeRunnerEnvironment(options.environment)
+            ? createSanitizedOpenCodeRunnerEnvironment(options.environment, options.inheritControllerNetworkSettings)
             : options.provider === "claude_managed"
               ? createSanitizedClaudeManagedEnvironment(options.environment)
               : options.provider === "aws_agentcore"
