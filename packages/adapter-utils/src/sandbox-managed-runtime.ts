@@ -2346,6 +2346,7 @@ export async function prepareSandboxManagedRuntime(input: {
                       sourceDir: extractedDir,
                       ...(checkpointSnapshot ? { snapshots: { source: checkpointSnapshot } } : {}),
                       targetDir: input.workspaceLocalDir,
+                      checkRepositories: true,
                       onRepositoryFilesLeftOut: (message) => restoreSink?.(message),
                       // Runs under the merge lock, before the first host write.
                       beforeApply: async () => {

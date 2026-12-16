@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { formatRepositorySettings, readRepositorySettingsFile } from "./repository-settings.js";
 import { applyRepositoryPlanToStaging, planRestoredRepositories } from "./restored-repositories.js";
-import { captureDirectorySnapshot, mergeDirectoryWithBaseline } from "./workspace-restore-merge.js";
+import { captureDirectorySnapshot, mergeDirectoryWithBaseline, type DirectorySnapshot } from "./workspace-restore-merge.js";
 
 const git = async (...args: string[]) => (await promisify(execFile)("git", args, {
   env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull },
@@ -29,13 +29,34 @@ beforeEach(async () => {
 });
 afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
-async function restore(change: (directory: string) => Promise<void>) {
+type Sent = "all files" | "only changed files";
+const SENT: Sent[] = ["all files", "only changed files"];
+let sent: Sent = "all files";
+
+async function removeUnchangedFiles(directory: string, baseline: DirectorySnapshot, source: DirectorySnapshot) {
+  const changed = [...source.entries].filter(([relative, entry]) => JSON.stringify(entry) !== JSON.stringify(baseline.entries.get(relative))).map(([relative]) => relative);
+  for (const [relative, entry] of [...source.entries].reverse()) {
+    if (changed.includes(relative)) continue;
+    if (entry.kind !== "dir") await fs.rm(path.join(directory, relative));
+    else if (!changed.some((name) => name.startsWith(`${relative}/`))) await fs.rm(path.join(directory, relative), { recursive: true });
+  }
+}
+
+async function restore(change: (directory: string) => Promise<void>, meanwhile?: (directory: string) => Promise<void>) {
   const baseline = await captureDirectorySnapshot(local, { exclude: [] });
   await fs.rm(incoming, { recursive: true, force: true });
   await fs.cp(local, incoming, { recursive: true, verbatimSymlinks: true });
   await change(incoming);
+  await meanwhile?.(local);
   messages = [];
-  await mergeDirectoryWithBaseline({ baseline, sourceDir: incoming, targetDir: local, onRepositoryFilesLeftOut: (message) => { messages.push(message); } });
+  const source = sent === "only changed files" ? await captureDirectorySnapshot(incoming, { exclude: [] }) : null;
+  const sourceDir = source ? path.join(root, "changed") : incoming;
+  if (source) {
+    await fs.rm(sourceDir, { recursive: true, force: true });
+    await fs.cp(incoming, sourceDir, { recursive: true, verbatimSymlinks: true });
+    await removeUnchangedFiles(sourceDir, baseline, source);
+  }
+  await mergeDirectoryWithBaseline({ baseline, sourceDir, targetDir: local, ...source ? { snapshots: { source } } : {}, checkRepositories: true, onRepositoryFilesLeftOut: (message) => { messages.push(message); } });
   return [...(messages[0] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]!).sort();
 }
 const exists = (relative: string) => fs.lstat(path.join(local, relative)).then(() => true, () => false);
@@ -45,6 +66,9 @@ const place = async (directory: string, at: string) => {
 };
 const at = (directory: string, name: string) => directory === "." ? name : `${directory}/${name}`;
 
+describe.each(SENT)("when the run sends %s", (mode) => {
+beforeEach(() => { sent = mode; });
+
 describe("Git data in restored files", () => {
   it.each([".", ".git", "fixtures/sample.git", "project/.git"])("keeps a repository with ordinary settings at %s", async (place_) => {
     const reported = await restore(async (directory) => {
@@ -52,7 +76,7 @@ describe("Git data in restored files", () => {
       const config = path.join(directory, place_, "config");
       await git("config", "-f", config, "remote.origin.url", "https://example.test/repository.git");
       for (const [key, value] of [["branch.main.merge", "refs/heads/main"], ["user.name", "Example"], ["user.email", "example@example.test"],
-        ["core.autocrlf", "input"], ["core.untrackedCache", "true"], ["pull.rebase", "true"], ["filter.lfs.clean", "git-lfs clean -- %f"],
+        ["core.autocrlf", "input"], ["core.untrackedCache", "true"], ["core.protectHFS", "true"], ["core.protectNTFS", "true"], ["pull.rebase", "true"], ["filter.lfs.clean", "git-lfs clean -- %f"],
         ["filter.lfs.smudge", "git-lfs smudge -- %f"], ["filter.lfs.required", "true"], ["lfs.https://example.test/repository.git/info/lfs.access", "basic"]] as const) await git("config", "-f", config, key, value);
       await git("config", "-f", config, "filter.lfs.process", "git-lfs filter-process");
       await fs.mkdir(path.join(directory, place_, "hooks"));
@@ -65,7 +89,7 @@ describe("Git data in restored files", () => {
 
   it.each([
     ["core.fsmonitor", "example"], ["core.hooksPath", "hooks"], ["core.sshCommand", "example"], ["core.pager", "example"], ["core.editor", "example"],
-    ["core.worktree", "../../../.."], ["filter.example.clean", "example"], ["filter.lfs.process", "example"], ["diff.example.command", "example"],
+    ["core.worktree", "../../../.."], ["core.protectHFS", "false"], ["core.protectNTFS", "0"], ["filter.example.clean", "example"], ["filter.lfs.process", "example"], ["diff.example.command", "example"],
     ["diff.example.textconv", "example"], ["diff.external", "example"], ["merge.example.driver", "example"], ["credential.helper", "example"],
     ["include.path", "other"], ["includeIf.gitdir:/.path", "other"], ["gpg.program", "example"], ["alias.example", "example"],
     ["url.example.insteadOf", "https://example.test/"], ["remote.origin.uploadpack", "example"], ["remote.origin.receivepack", "example"],
@@ -126,7 +150,8 @@ describe("Git data in restored files", () => {
     const reported = await restore((directory) => fs.cp(path.join(seed, ".git", "objects"), path.join(directory, "objects"), { recursive: true })
       .then(() => fs.cp(path.join(seed, ".git", "refs"), path.join(directory, "refs"), { recursive: true }))
       .then(() => fs.copyFile(path.join(seed, ".git", "HEAD"), path.join(directory, "HEAD"))));
-    expect(reported).toEqual(["HEAD"]);
+    expect(reported).toEqual(["HEAD", "objects", "refs"]);
+    expect(messages[0]).toContain("left out all of them");
     for (const name of reported) expect(await exists(name)).toBe(false);
   });
 
@@ -173,7 +198,7 @@ describe("Git data in restored files", () => {
       await fs.mkdir(path.join(directory, "project/.git/hooks"));
       await fs.writeFile(path.join(directory, "project/.git/hooks/post-checkout"), "example");
     });
-    expect(reported).toEqual(["project/.git/HEAD", "project/.git/hooks/post-checkout"]);
+    expect(reported).toEqual(["project/.git/HEAD", "project/.git/hooks", "project/.git/hooks/post-checkout", "project/.git/logs/HEAD", "project/.git/logs/refs"]);
   });
 
   it("completes a repository when the same run replaces unknown settings from an earlier run", async () => {
@@ -355,25 +380,232 @@ describe("files that a run deletes from a repository", () => {
   });
 });
 
+describe("files that stay, change or disappear next to a restored repository", () => {
+  const ORDINARY = "[core]\n\tbare = false\n";
+  const UNKNOWN = "[core]\n\tbare = false\n[example]\n\tunknown = 1\n";
+  const write = async (directory: string, files: Record<string, string>) => {
+    for (const [name, text] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(directory, name)), { recursive: true });
+      await fs.rm(path.join(directory, name), { recursive: true, force: true });
+      if (text.startsWith("link:")) await fs.symlink(text.slice(5), path.join(directory, name));
+      else await fs.writeFile(path.join(directory, name), text);
+    }
+  };
+  const HEAD = "ref: refs/heads/main\n";
+  const worktree = { "w/HEAD": HEAD, "w/commondir": "../common\n" };
+  const common = { "common/objects/x": "1", "common/refs/x": "1", "common/config": ORDINARY };
+  const plain = { "r/HEAD": HEAD, "r/objects/x": "1", "r/refs/x": "1", "r/config": ORDINARY };
+  const text = (name: string) => fs.readFile(path.join(local, name), "utf8");
+
+  it("checks the settings of a shared repository when only they change", async () => {
+    await write(local, { ...worktree, ...common });
+    expect(await restore((directory) => write(directory, { "common/config": UNKNOWN }))).toEqual(["common/config"]);
+    expect(await text("common/config")).toBe(ORDINARY);
+  });
+
+  it("does not let a new link move an unchanged .git file out of the workspace", async () => {
+    await write(local, { "p/.git": "gitdir: ../link/repo\n", "link/repo/a": "1" });
+    expect(await restore(async (directory) => {
+      await fs.rm(path.join(directory, "link"), { recursive: true });
+      await write(directory, { link: `link:${path.join(root, "outside")}` });
+    })).toEqual(["link", "link/repo"]);
+  });
+
+  it("uses a local HEAD file that became valid during the run", async () => {
+    await write(local, { ...plain, "r/HEAD": "not yet\n" });
+    expect(await restore((directory) => write(directory, { "r/config": UNKNOWN }), (directory) => write(directory, { "r/HEAD": HEAD }))).toEqual(["r/config"]);
+    expect(await text("r/config")).toBe(ORDINARY);
+  });
+
+  it.each(["objects", "refs", "HEAD"])("does not count a local %s that another run deleted during the run", async (part) => {
+    await write(local, { ...plain, "r/config": UNKNOWN, "other/HEAD": HEAD, "other/objects/x": "1", "other/refs/x": "1" });
+    expect(await restore((directory) => write(directory, { "other/config": UNKNOWN }), (directory) => fs.rm(path.join(directory, "r", part), { recursive: true }))).toEqual(["other/config"]);
+    expect(await text("other/config")).not.toContain("unknown");
+    expect(await exists(`r/${part}`)).toBe(false);
+  });
+
+  it("uses a worktree folder that another run added during the run", async () => {
+    await write(local, common);
+    expect(await restore((directory) => write(directory, { "common/config": UNKNOWN }), (directory) => write(directory, worktree))).toEqual(["common/config"]);
+  });
+
+  it("uses a .git file that another run added during the run", async () => {
+    await write(local, { "link/repo/a": "1" });
+    expect(await restore(async (directory) => {
+      await fs.rm(path.join(directory, "link"), { recursive: true });
+      await write(directory, { link: `link:${path.join(root, "outside")}` });
+    }, (directory) => write(directory, { "p/.git": "gitdir: ../link/repo\n" }))).toEqual(["link", "link/repo"]);
+  });
+
+  it("keeps a local file that changed during the run although the run deleted it", async () => {
+    await write(local, { ...plain, "r/HEAD": "not yet\n" });
+    expect(await restore(async (directory) => {
+      await fs.rm(path.join(directory, "r/HEAD"));
+      await write(directory, { "r/config": UNKNOWN });
+    }, (directory) => write(directory, { "r/HEAD": HEAD }))).toEqual(["r/config"]);
+  });
+
+  it("still checks the old shared repository when the new commondir file is left out", async () => {
+    await write(local, { ...worktree, ...common, "second/config": UNKNOWN, "second/objects/x": "1", "second/refs/x": "1" });
+    expect(await restore((directory) => write(directory, { "w/commondir": "../second\n", "common/config": UNKNOWN }))).toEqual(["common/config", "w/commondir"]);
+  });
+
+  it("does not let a changed link give an unchanged commondir file another repository with unknown settings", async () => {
+    await write(local, { "w/HEAD": HEAD, "w/commondir": "../link\n", ...common, link: "link:common", "second/config": UNKNOWN, "second/objects/x": "1", "second/refs/x": "1" });
+    expect(await restore((directory) => write(directory, { link: "link:second" }))).toEqual(["link"]);
+    expect(await fs.readlink(path.join(local, "link"))).toBe("common");
+  });
+
+  it("does not let a folder that replaces a link move an unchanged .git file out of the workspace", async () => {
+    await write(local, { "a/b/c/x": "1", link: "link:a/b/c", "repo/x": "1", "p/.git": "gitdir: ../link/../../../repo\n" });
+    expect(await restore(async (directory) => {
+      await fs.rm(path.join(directory, "link"));
+      await fs.mkdir(path.join(directory, "link"));
+    })).toEqual(["link"]);
+    expect(await fs.readlink(path.join(local, "link"))).toBe("a/b/c");
+  });
+
+  it("keeps a link that a .git file needs to stay in the workspace", async () => {
+    await write(local, { "a/b/c/x": "1", link: "link:a/b/c", "repo/x": "1", "p/.git": "gitdir: ../link/../../../repo\n" });
+    expect(await restore((directory) => fs.rm(path.join(directory, "link")))).toEqual(["link"]);
+    expect(await fs.readlink(path.join(local, "link"))).toBe("a/b/c");
+  });
+
+  it("checks the local core.worktree setting when the new settings file is left out", async () => {
+    await write(local, { ...plain, "r/config": "[core]\n\tbare = false\n\tworktree = ../link\n", "link/x": "1" });
+    expect(await restore(async (directory) => {
+      await fs.rm(path.join(directory, "link"), { recursive: true });
+      await write(directory, { "r/config": UNKNOWN, link: `link:${path.join(root, "outside")}` });
+    })).toEqual(["link", "r/config"]);
+  });
+
+  it("does not complete a repository around unknown settings when a new worktree points to it in the same run", async () => {
+    await write(local, { "odd/config": UNKNOWN, "odd/objects/x": "1", "odd/refs/x": "1" });
+    expect(await restore((directory) => write(directory, { "odd/HEAD": HEAD, "new/.git/HEAD": HEAD, "new/.git/commondir": "../../odd\n" }))).toEqual(["new/.git", "odd/HEAD"]);
+  });
+
+  it("checks the core.worktree setting of a local settings file that stays after the run deleted it", async () => {
+    await write(local, { ...plain, "r/config": "[core]\n\tbare = false\n\tworktree = ../link\n", "link/x": "1" });
+    expect(await restore(async (directory) => {
+      await fs.rm(path.join(directory, "r/config"));
+      await fs.rm(path.join(directory, "link"), { recursive: true });
+      await write(directory, { link: `link:${path.join(root, "outside")}` });
+    })).toEqual(["link", "r/config"]);
+  });
+
+  it.runIf(process.platform === "darwin")("follows names in another letter case where the file system does", async () => {
+    await write(local, { ...worktree, "w/commondir": "../COMMON\n", ...common });
+    expect(await restore((directory) => write(directory, { "common/config": UNKNOWN }))).toEqual(["common/config"]);
+  });
+});
+});
+
+describe("a workspace that changes during the check", () => {
+  it.each([1, 3])("makes a new plan, and stops when the workspace changes %s times", async (times) => {
+    for (let index = 0; index < times; index += 1) {
+      await place(local, `modules/${index}`);
+      await git("config", "-f", path.join(local, `modules/${index}/config`), "example.unknown", "1");
+      await fs.writeFile(path.join(local, `modules/${index}/HEAD`), "not yet");
+    }
+    await fs.cp(local, incoming, { recursive: true });
+    let changes = 0;
+    const entries = (await captureDirectorySnapshot(incoming, { exclude: [] })).entries;
+    const plan = planRestoredRepositories({
+      sourceDir: incoming, targetDir: local, source: entries, local: entries, isRemoved: () => false,
+      isChanged: async (relative) => {
+        if (relative === "modules/0/HEAD" && changes < times) await fs.copyFile(path.join(seed, ".git/HEAD"), path.join(local, `modules/${changes++}/HEAD`));
+        return false;
+      },
+    });
+    if (times === 1) expect((await plan).withheld.size).toBe(0);
+    else await expect(plan).rejects.toMatchObject({ code: "WORKSPACE_RESTORE_INVALID_GIT_METADATA" });
+  });
+});
+
+describe("a restore without a baseline", () => {
+  const plan = () => applyRepositoryPlanToStaging({ stagingDir: incoming, localDir: local, isPreserved: () => false });
+
+  it.each(["config", "hooks/pre-commit"])("finds a change in a large %s file with the same size and time", async (name) => {
+    await place(local, "project/.git");
+    await fs.mkdir(path.join(local, "project/.git/hooks"));
+    const file = path.join(local, "project/.git", name);
+    await fs.writeFile(file, `# ${"a".repeat(1100 * 1024)}\n[core]\n\tpager = first\n`);
+    await fs.cp(local, incoming, { recursive: true });
+    const changed = path.join(incoming, "project/.git", name);
+    await fs.writeFile(changed, (await fs.readFile(file, "utf8")).replace("pager = first", "pager = other"));
+    const { atime, mtime } = await fs.stat(file);
+    await fs.utimes(changed, atime, mtime);
+    expect([...(await plan()).withheld]).toEqual([`project/.git/${name}`]);
+    expect(await fs.readFile(changed, "utf8")).toBe(await fs.readFile(file, "utf8"));
+  });
+
+  it.skipIf(process.platform === "win32").each(["config", "HEAD", "commondir", "hooks/pre-commit", "../.git"])("does not wait for a named pipe at %s", async (name) => {
+    await place(incoming, name === "../.git" ? "project/other" : "project/.git");
+    const file = path.join(incoming, "project/.git", name);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.rm(file, { recursive: true, force: true });
+    await promisify(execFile)("mkfifo", [file === path.join(incoming, "project/.git") ? path.join(incoming, "project/.git") : file]);
+    const result = await Promise.race([plan().then(() => "finished"), new Promise((resolve) => setTimeout(resolve, 5_000, "waiting"))]);
+    expect(result).toBe("finished");
+  }, 10_000);
+});
+
+describe.each(SENT)("ordinary projects when the run sends %s", (mode) => {
+  beforeEach(() => { sent = mode; });
+  const as = ["-c", "user.name=Example", "-c", "user.email=example@example.test", "-c", "protocol.file.allow=always"];
+
+  it("keep their clones, worktrees, submodules, LFS settings and bare repositories", async () => {
+    const steps: Array<(directory: string) => Promise<unknown>> = [
+      (directory) => git("clone", "-q", seed, path.join(directory, "clone")),
+      (directory) => git("-C", path.join(directory, "clone"), ...as, "worktree", "add", "-q", "--relative-paths", "../tree", "-b", "second").catch(() =>
+        git("-C", path.join(directory, "clone"), "worktree", "add", "-q", "../tree", "-b", "second").then(async () => {
+          await fs.writeFile(path.join(directory, "tree/.git"), "gitdir: ../clone/.git/worktrees/tree\n");
+        })),
+      (directory) => git("-C", path.join(directory, "clone"), ...as, "submodule", "--quiet", "add", seed, "modules/example"),
+      async (directory) => {
+        const config = path.join(directory, "clone/.git/config");
+        for (const [key, value] of [["clean", "git-lfs clean -- %f"], ["smudge", "git-lfs smudge -- %f"], ["process", "git-lfs filter-process"], ["required", "true"]] as const) {
+          await git("config", "-f", config, `filter.lfs.${key}`, value);
+        }
+      },
+      (directory) => git("clone", "-q", "--bare", seed, path.join(directory, "fixtures/bare.git")),
+      (directory) => git("-C", path.join(directory, "clone"), ...as, "commit", "-q", "--allow-empty", "-m", "second"),
+      (directory) => fs.rm(path.join(directory, "fixtures"), { recursive: true }),
+      async (directory) => {
+        await fs.rm(path.join(directory, "tree"), { recursive: true });
+        await git("clone", "-q", seed, path.join(directory, "tree"));
+      },
+    ];
+    for (const step of steps) {
+      expect(await restore(async (directory) => { await step(directory); })).toEqual([]);
+      expect(messages).toEqual([]);
+    }
+    expect(await git("-C", path.join(local, "clone"), "log", "-1", "--format=%s")).toBe("second");
+    expect(await git("-C", path.join(local, "tree"), "log", "-1", "--format=%s")).toBe("first");
+    expect(await git("-C", path.join(local, "clone/modules/example"), "log", "-1", "--format=%s")).toBe("first");
+  }, 60_000);
+});
+
 describe("the limit for settings files in one restore", () => {
+  beforeEach(() => { sent = "all files"; });
   const plan = async (limits: { files: number; timeMs: number }) => {
     const entries = (await captureDirectorySnapshot(incoming, { exclude: [] })).entries;
-    return await planRestoredRepositories({ sourceDir: incoming, targetDir: local, source: entries, isChanged: () => true, isRemoved: () => false, limits });
+    return await planRestoredRepositories({ sourceDir: incoming, targetDir: local, source: entries, local: new Map(), isChanged: () => true, isRemoved: () => false, limits });
   };
 
-  it.each([["files", { files: 3, timeMs: 30_000 }, 2], ["time", { files: 1_000, timeMs: 0 }, 5]] as const)("leaves out the settings and the HEAD file above the limit for %s", async (_name, limits, count) => {
+  it.each([["files", { files: 3, timeMs: 30_000 }, 2], ["time", { files: 1_000, timeMs: 0 }, 5]] as const)("leaves out the settings above the limit for %s", async (_name, limits, count) => {
     for (let index = 0; index < 5; index += 1) await place(incoming, `modules/${index}`);
     const result = await plan(limits);
     expect(result.overLimit).toBe(true);
     expect([...result.withheld].filter((relative) => relative.endsWith("/config"))).toHaveLength(count);
-    expect([...result.withheld].filter((relative) => relative.endsWith("/HEAD"))).toHaveLength(count);
+    expect(result.allGitChanges).toBe(false);
   });
 
   it("does not count files that did not change, and reports the limit in plain words", async () => {
     for (let index = 0; index < 4; index += 1) await place(local, `modules/${index}`);
     expect(await restore((directory) => fs.writeFile(path.join(directory, "modules/0/refs/heads/second"), "example"))).toEqual([]);
     const entries = (await captureDirectorySnapshot(local, { exclude: [] })).entries;
-    const result = await planRestoredRepositories({ sourceDir: local, targetDir: local, source: entries, isChanged: () => false, isRemoved: () => false, limits: { files: 0, timeMs: 30_000 } });
+    const result = await planRestoredRepositories({ sourceDir: local, targetDir: local, source: entries, local: entries, isChanged: () => false, isRemoved: () => false, limits: { files: 0, timeMs: 30_000 } });
     expect(result.overLimit).toBe(false);
   });
 });

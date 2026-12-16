@@ -4,7 +4,7 @@ import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createWorkspaceManifest, WorkspaceManifestMap, workspacePathMatcher, type PathManifest, type WorkspacePaths, type WorkspaceManifestWriter } from "./workspace-manifest.js";
-import { describeRestoredRepositories, isWithheldEntry, planRestoredRepositories, writeOrdinarySettings } from "./restored-repositories.js";
+import { describeRestoredRepositories, isWithheldEntry, planRestoredRepositories, writeOrdinarySettings, opensRepository } from "./restored-repositories.js";
 import { shouldExcludePath } from "./exclude-patterns.js";
 import { runSnapshotThread } from "./workspace-snapshot-thread.js";
 import type { WorkspaceRestoreDiagnostic } from "./workspace-restore-diagnostics.js";
@@ -796,6 +796,7 @@ export async function mergeDirectoryWithBaseline(input: {
   /** Caller holds the target's writer lock and validated an immutable sparse
    * source. Unchanged entries need no payload and are never copied. */
   snapshots?: { source: DirectorySnapshot; current?: DirectorySnapshot };
+  checkRepositories: boolean;
   onRepositoryFilesLeftOut?: (message: string) => void | Promise<void>;
 }): Promise<void> {
   const capture = input.workspaceSnapshotIsolation === "worker" ? captureDirectorySnapshotOffThread : captureDirectorySnapshot;
@@ -803,8 +804,8 @@ export async function mergeDirectoryWithBaseline(input: {
   const source = input.snapshots?.source ?? await capture(input.sourceDir, options);
   try {
     await withDirectoryMergeLock(input.targetDir, async (canonicalTargetDir) => {
-      await input.beforeApply?.();
       if (!input.snapshots?.current && directorySnapshotsMatch(input.baseline, source)) {
+        await input.beforeApply?.();
         await input.afterApply?.();
         return;
       }
@@ -817,13 +818,14 @@ export async function mergeDirectoryWithBaseline(input: {
           const conflicts = directoryMergeConflicts(input.baseline, source, current);
           if (conflicts.length) throw new DirectoryMergeConflict(conflicts);
         }
-        const plan = input.onRepositoryFilesLeftOut ? await planRestoredRepositories({
-          sourceDir: input.sourceDir, targetDir: canonicalTargetDir, source: source.entries,
+        const plan = input.checkRepositories ? await planRestoredRepositories({
+          sourceDir: input.sourceDir, targetDir: canonicalTargetDir, source: source.entries, local: current.entries,
           isChanged: (relative) => !entriesMatch(input.baseline.entries.get(relative), source.entries.get(relative)),
-          isRemoved: (relative) => input.baseline.entries.has(relative) && !source.entries.has(relative),
+          isRemoved: (relative) => !source.entries.has(relative) && entriesMatch(current.entries.get(relative), input.baseline.entries.get(relative)),
         }) : null;
         const message = plan && describeRestoredRepositories(plan);
         if (message) await input.onRepositoryFilesLeftOut?.(message);
+        await input.beforeApply?.();
         for (const [relative, baselineEntry] of orderedEntries(input.baseline)) {
           if (baselineEntry.kind === "dir" || source.entries.has(relative) || plan?.kept.has(relative)) continue;
           if (!entriesMatch(current.entries.get(relative), baselineEntry)) continue;
@@ -831,16 +833,22 @@ export async function mergeDirectoryWithBaseline(input: {
         }
         // Reverse path order visits descendants before their parent directory.
         for (const [relative, entry] of orderedEntries(input.baseline, true)) {
-          if (entry.kind === "dir" && !source.entries.has(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
+          if (entry.kind === "dir" && !source.entries.has(relative) && !plan?.kept.has(relative)) await fs.rmdir(path.join(canonicalTargetDir, relative)).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY" && error.code !== "ENOTDIR") throw error;
           });
         }
-        for (const [relative, entry] of orderedEntries(source)) {
-          if (plan && isWithheldEntry(relative, plan.withheld)) continue;
+        const apply = async (relative: string, entry: SnapshotEntry) => {
+          if (plan && isWithheldEntry(relative, plan.withheld)) return;
           if (!entriesMatch(input.baseline.entries.get(relative), entry) &&
               !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude);
         }
+        const last: Array<[string, SnapshotEntry]> = [];
+        for (const [relative, entry] of orderedEntries(source)) {
+          if (plan && opensRepository(relative, entry.kind)) last.push([relative, entry]);
+          else await apply(relative, entry);
+        }
         if (plan) await writeOrdinarySettings(plan, canonicalTargetDir);
+        for (const [relative, entry] of last) await apply(relative, entry);
         await input.afterApply?.();
       } finally { await disposeDirectorySnapshot(current); }
     });

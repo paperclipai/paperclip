@@ -1,6 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
+import { cp, mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -94,6 +94,21 @@ describe("atomic managed repository publication", () => {
     expect(result.warning).toBeNull();
     expect(JSON.parse(await readFile(path.join(target, ".git", "paperclip-workspace-owner.json"), "utf8"))).toMatchObject({ repositoryId: "receipt", pinnedCommit: expect.stringMatching(/^[a-f0-9]{40}$/) });
     expect(await readFile(path.join(target, "source.txt"), "utf8")).toBe("initial\n");
+  });
+  it("copies a loose repository from a local source without settings that name a program", async () => {
+    const { root, source, target } = await fixture();
+    const marker = path.join(root, "marker"), nested = path.join(source, "fixtures", "sample");
+    await mkdir(nested, { recursive: true });
+    for (const name of ["HEAD", "objects", "refs", "config"]) await cp(path.join(source, ".git", name), path.join(nested, name), { recursive: true });
+    for (const [key, value] of [["core.bare", "false"], ["core.worktree", "."], ["core.fsmonitor", `echo ran >> '${marker}'`]] as const) {
+      await execFile("git", ["config", "-f", path.join(nested, "config"), key, value]);
+    }
+    await writeFile(path.join(nested, "notes.txt"), "notes");
+    expect((await materializeManagedProjectWorkspace(target, { repoUrl: "https://github.com/test/source", localSource: source })).warning).toBeNull();
+    await stat(path.join(target, "fixtures/sample/HEAD"));
+    await execFile("git", ["-C", path.join(target, "fixtures/sample"), "status"]).catch(() => {});
+    expect(await stat(marker).catch(() => null)).toBeNull();
+    expect(await readFile(path.join(target, "fixtures/sample/notes.txt"), "utf8")).toBe("notes");
   });
   it("authorizes the empty staging root before copying any source bytes", async () => {
     const { root, source, target } = await fixture();

@@ -5,7 +5,7 @@ import os from "node:os";
 export type RepositorySetting = { key: string; value: string };
 
 const PLAIN_SETTINGS = [
-  /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sharedrepository|abbrev|quotepath|longpaths|trustctime|checkstat|compression|loosecompression|bigfilethreshold|untrackedcache|preloadindex|whitespace|commentchar|commentstring|fscache|hidedotfiles|protecthfs|protectntfs|multipackindex|commitgraph|splitindex|deltabasecachelimit|sparsecheckout|sparsecheckoutcone)$/,
+  /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|sharedrepository|abbrev|quotepath|longpaths|trustctime|checkstat|compression|loosecompression|bigfilethreshold|untrackedcache|preloadindex|whitespace|commentchar|commentstring|fscache|hidedotfiles|multipackindex|commitgraph|splitindex|deltabasecachelimit|sparsecheckout|sparsecheckoutcone)$/,
   /^extensions\.(objectformat|refstorage|worktreeconfig|partialclone|relativeworktrees)$/,
   /^init\.defaultbranch$/,
   /^user\.(name|email)$/,
@@ -24,6 +24,7 @@ const LFS_FILTER: Record<string, readonly string[]> = {
   "filter.lfs.process": ["git-lfs filter-process", "git-lfs filter-process --skip"],
   "filter.lfs.required": ["true"],
 };
+const PATH_PROTECTION = /^core\.protect(hfs|ntfs)$/;
 const REPOSITORY_LOCATION = /^(remote\..+\.(url|pushurl)|submodule\..+\.url)$/;
 
 export function isPlainRepositoryLocation(value: string): boolean {
@@ -32,6 +33,7 @@ export function isPlainRepositoryLocation(value: string): boolean {
 
 export function isPlainRepositorySetting({ key, value }: RepositorySetting): boolean {
   if (REPOSITORY_LOCATION.test(key)) return isPlainRepositoryLocation(value);
+  if (PATH_PROTECTION.test(key)) return /^(true|yes|on|1)$/i.test(value);
   if (LFS_FILTER[key]) return LFS_FILTER[key].includes(value);
   return PLAIN_SETTINGS.some((pattern) => pattern.test(key));
 }

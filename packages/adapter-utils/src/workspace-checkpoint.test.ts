@@ -55,7 +55,7 @@ describe("workspace sparse checkpoint", () => {
     let failure: unknown;
     try {
       await validateCheckpointPayload({ baseline, snapshot, payload });
-      await mergeDirectoryWithBaseline({ baseline, sourceDir: payload, targetDir: f.root, snapshots: { source: snapshot } });
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: payload, targetDir: f.root, snapshots: { source: snapshot } });
     } catch (error) { failure = error; }
     expect(await fs.readFile(path.join(f.root, child), "utf8")).toBe("retained child");
     expect(await fs.readFile(path.join(f.root, "unchanged"), "utf8")).toBe("retained");
@@ -85,7 +85,7 @@ describe("workspace sparse checkpoint", () => {
     await execute(process.execPath, [path.join(f.temp, "checkpoint.mjs"), f.root, manifest, output, JSON.stringify(baseline.exclude)]);
     const snapshot = readCheckpointSnapshot(path.join(output, "manifest.sqlite"), baseline), payload = path.join(output, "payload");
     await validateCheckpointPayload({ baseline, snapshot, payload });
-    await mergeDirectoryWithBaseline({ baseline, sourceDir: payload, targetDir: host, snapshots: { source: snapshot } });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: payload, targetDir: host, snapshots: { source: snapshot } });
     expect(await fs.readFile(path.join(host, transition === "file_to_directory" ? "a/nested/new" : "a"), "utf8"))
       .toBe(transition === "file_to_directory" ? "new child" : "new file");
     expect(await fs.readFile(path.join(host, "unchanged"), "utf8")).toBe("retained");
@@ -104,7 +104,7 @@ describe("workspace sparse checkpoint", () => {
     const name = "new\nfile"; await fs.writeFile(path.join(f.root, name), "changed");
     await fs.unlink(path.join(f.root, "deleted")); await fs.symlink(name, path.join(f.root, "link"));
     const result = await f.capture(); expect(result.receipt.files).toBe(1); expect(result.receipt.bytes).toBe(7);
-    await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: result.snapshot } });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: result.snapshot } });
     expect(await fs.readFile(path.join(host, name), "utf8")).toBe("changed");
     expect(await fs.readFile(path.join(host, "unchanged"), "utf8")).toBe("retained");
     expect(await fs.readlink(path.join(host, "link"))).toBe(name);
@@ -124,7 +124,7 @@ describe("workspace sparse checkpoint", () => {
     const result = await f.capture();
     expect(result.snapshot.entries.has("unsafe")).toBe(false);
     await expect(fs.lstat(path.join(result.payload, "unsafe"))).rejects.toMatchObject({ code: "ENOENT" });
-    await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: result.snapshot } });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: result.snapshot } });
     expect(await fs.readFile(path.join(host, "unchanged"), "utf8")).toBe("edited");
     expect(await fs.readFile(path.join(host, "new"), "utf8")).toBe("new output");
     expect(await fs.readlink(path.join(host, "safe"))).toBe("new");
@@ -146,10 +146,10 @@ describe("workspace sparse checkpoint", () => {
     await fs.writeFile(path.join(f.root, "new"), "remote"); await fs.unlink(path.join(f.root, "deleted"));
     await fs.writeFile(path.join(host, "deleted"), "host edit");
     const result = await f.capture();
-    await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: result.snapshot } });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: result.snapshot } });
     const replay = readCheckpointSnapshot(path.join(f.temp, "output", "manifest.sqlite"), f.baseline);
     await validateCheckpointPayload({ baseline: f.baseline, snapshot: replay, payload: result.payload });
-    await mergeDirectoryWithBaseline({ baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: replay } });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline: f.baseline, sourceDir: result.payload, targetDir: host, snapshots: { source: replay } });
     expect(await fs.readFile(path.join(host, "deleted"), "utf8")).toBe("host edit");
     expect(await fs.readFile(path.join(host, "new"), "utf8")).toBe("remote");
     await disposeDirectorySnapshot(f.baseline);
@@ -191,7 +191,7 @@ describe("workspace sparse checkpoint", () => {
       try {
         await expect((async () => {
           await validateCheckpointPayload({ baseline, snapshot, payload });
-          await mergeDirectoryWithBaseline({ baseline, sourceDir: payload, targetDir: f.root, snapshots: { source: snapshot } });
+          await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: payload, targetDir: f.root, snapshots: { source: snapshot } });
         })()).rejects.toThrow(attack.startsWith("ancestor") ? "ignored path ancestor" : "Excluded workspace checkpoint entry");
         expect(await fs.readFile(path.join(f.root, "unchanged"), "utf8")).toBe("retained");
         expect(await fs.readFile(path.join(f.root, "deleted"), "utf8")).toBe("delete me");
@@ -212,7 +212,7 @@ describe("workspace sparse checkpoint", () => {
     const captured = await captureDirectorySnapshot(payload);
     const snapshot = { ...baseline, entries: new Map(captured.entries) };
     await validateCheckpointPayload({ baseline, snapshot, payload });
-    await mergeDirectoryWithBaseline({ baseline, sourceDir: payload, targetDir: f.root, snapshots: { source: snapshot } });
+    await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: payload, targetDir: f.root, snapshots: { source: snapshot } });
     expect(await fs.readFile(path.join(f.root, "config", ".env"), "utf8")).toBe("host only");
     expect(await fs.readFile(path.join(f.root, "unchanged"), "utf8")).toBe("valid edit");
     await expect(fs.stat(path.join(f.root, "config", "tracked"))).rejects.toMatchObject({ code: "ENOENT" });

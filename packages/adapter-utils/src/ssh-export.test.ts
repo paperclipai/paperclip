@@ -151,6 +151,23 @@ describe("Git data in files restored over SSH", () => {
       expect(lines.filter((line) => line.includes("did not copy back some Git settings"))).toHaveLength(1);
     });
 
+  it.skipIf(process.platform === "win32").each(["data/pipe", "sample.git/config"])("does not delete local files when the remote folder has a named pipe at %s", async (name) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
+    roots.push(root);
+    const [localDir, remoteDir] = [path.join(root, "local"), path.join(root, "remote")];
+    for (const directory of [localDir, path.join(remoteDir, path.dirname(name))]) await mkdir(directory, { recursive: true });
+    await writeFile(path.join(localDir, "notes.txt"), "local");
+    await writeFile(path.join(remoteDir, "notes.txt"), "remote");
+    await run("mkfifo", [path.join(remoteDir, name)]);
+    const restored = restoreWorkspaceFromSshExecution({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: false }, localDir,
+    });
+    if (name === "data/pipe") await expect(restored).rejects.toThrow("is not a file, a folder or a link");
+    else await restored;
+    expect(await readFile(path.join(localDir, "notes.txt"), "utf8")).toBe(name === "data/pipe" ? "local" : "remote");
+  }, 15_000);
+
   it("keeps the local settings of a repository and does not read other local files, without a baseline", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
     roots.push(root);

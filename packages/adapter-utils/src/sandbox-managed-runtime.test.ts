@@ -1,4 +1,5 @@
 import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
+import * as restoredRepositories from "./restored-repositories.js";
 import { randomBytes } from "node:crypto";
 import { promises as fsPromises } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -562,6 +563,86 @@ describe("sandbox managed runtime", () => {
     await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(path.join(local, folder, "config"), "utf8")).not.toContain(marker);
     expect(lines.filter((line) => line.includes("did not copy back some Git settings"))).toHaveLength(1);
+  }, 30_000);
+
+  it.each([
+    ["sparse", "a shared repository"], ["sparse", "a HEAD file that another run completed"],
+    ["full", "a shared repository"], ["full", "a HEAD file that another run completed"],
+  ] as const)("leaves out unknown settings in a %s restore of %s", async (mode, layout) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-checkpoint-repository-"));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    const head = "ref: refs/heads/main\n", settings = "[core]\n\tbare = false\n";
+    const files = layout === "a shared repository"
+      ? { "work/HEAD": head, "work/commondir": "../common\n" } : { "common/HEAD": "not yet\n" };
+    for (const [name, text] of Object.entries({ ...files, "common/config": settings, "common/objects/example": "1", "common/refs/example": "1" })) {
+      await mkdir(path.dirname(path.join(local, name)), { recursive: true });
+      await writeFile(path.join(local, name), text);
+    }
+    const lines: string[] = [], modes: string[] = [];
+    const client = makeFilesystemClient();
+    const sync = async (operations: SandboxSyncOperation[]) => {
+      for (const operation of operations) {
+        for (const file of operation.files) {
+          await mkdir(path.dirname(file.targetPath), { recursive: true });
+          await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+        }
+        for (const command of operation.postUploadCommands ?? []) await client.run(command.command, { timeoutMs: 30_000 });
+      }
+      return { operations: operations.map(({ operationId }) => ({ operationId, filesTransferred: 0, bytesTransferred: 0 })) };
+    };
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(sandboxSpec("checkpoint-repository", remote), "test-adapter", Object.assign(client, { syncIn: sync, syncOut: sync }), local),
+      workspaceCheckpoint: mode === "sparse", onWorkspaceCheckpoint: async (metrics) => { modes.push(metrics.mode); },
+      onProgress: (line: string) => { lines.push(line); },
+    });
+    await writeFile(path.join(remote, "common/config"), `${settings}[example]\n\tunknown = 1\n`);
+    await writeFile(path.join(remote, "added.txt"), "added");
+    if (layout !== "a shared repository") await writeFile(path.join(local, "common/HEAD"), head);
+    await prepared.restoreWorkspace();
+
+    expect(modes).toEqual(mode === "sparse" ? ["sparse"] : []);
+    expect(await readFile(path.join(local, "common/config"), "utf8")).toBe(settings);
+    expect(await readFile(path.join(local, "added.txt"), "utf8")).toBe("added");
+    expect(lines.filter((line) => line.includes('"common/config"'))).toHaveLength(1);
+  }, 30_000);
+
+  it.each([1, 3])("changes nothing when the check of Git data stops a restore %s times, and the next run works", async (failures) => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-stopped-restore-"));
+    cleanupDirs.push(rootDir);
+    const local = path.join(rootDir, "local"), remote = path.join(rootDir, "remote");
+    await mkdir(local);
+    await git(local, ["init", "-q", "-b", "main"]);
+    for (const [key, value] of [["user.name", "Test"], ["user.email", "test@example.com"]] as const) await git(local, ["config", key, value]);
+    await writeFile(path.join(local, "notes.txt"), "before");
+    await git(local, ["add", "."]);
+    await git(local, ["commit", "-qm", "first"]);
+    const state = async () => [await git(local, ["rev-parse", "HEAD"]), await git(local, ["status", "--porcelain"]), await git(local, ["for-each-ref"]), await readFile(path.join(local, "notes.txt"), "utf8")];
+    const before = await state();
+    const input = { ...sandboxRuntimeInput(sandboxSpec("stopped-restore", remote), "test-adapter", makeFilesystemClient(), local), workspaceRestoreRetryDelaysMs: [0, 0] };
+    const prepared = await prepareSandboxManagedRuntime(input);
+    await writeFile(path.join(remote, "notes.txt"), "after");
+    await git(remote, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "second"]);
+    const check = vi.spyOn(restoredRepositories, "planRestoredRepositories");
+    for (let count = 0; count < failures; count += 1) check.mockImplementationOnce(async () => {
+      expect(await state()).toEqual(before.map((value, index) => index === 2 ? expect.stringContaining(value) : value));
+      throw new Error("stopped");
+    });
+    if (failures === 3) {
+      await expect(prepared.restoreWorkspace()).rejects.toThrow("stopped");
+      expect(await state()).toEqual(before);
+      expect(await readFile(path.join(remote, "notes.txt"), "utf8")).toBe("after");
+      const next = path.join(rootDir, "next");
+      const second = await prepareSandboxManagedRuntime({ ...input, spec: sandboxSpec("next-run", next) });
+      expect(await readFile(path.join(next, "notes.txt"), "utf8")).toBe("before");
+      await writeFile(path.join(next, "notes.txt"), "after");
+      await git(next, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "second"]);
+      await second.restoreWorkspace();
+    } else await prepared.restoreWorkspace();
+    check.mockRestore();
+    expect(await readFile(path.join(local, "notes.txt"), "utf8")).toBe("after");
+    expect(await git(local, ["log", "-1", "--format=%s"])).toContain("second");
+    expect(await git(local, ["status", "--porcelain"])).toBe("");
   }, 30_000);
 
   it("adopts a warm remote workspace without inbound overwrite and still merges outbound changes", async () => {
