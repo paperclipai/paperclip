@@ -351,6 +351,7 @@ function TaskSidePanelForScope({
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollPositionsRef = useRef(new Map(Object.entries(restoredRef.current?.scroll ?? {})));
   const pendingScrollRef = useRef<(() => void) | null>(null);
+  const pendingAnchorTabRef = useRef<string | null>(null);
   const scrollTimerRef = useRef<number | undefined>(undefined);
   const userInteractedRef = useRef(restoredRef.current?.userInteracted ?? false);
   const autoPlanHandledRef = useRef(restoredRef.current?.autoPlanHandled ?? false);
@@ -412,7 +413,10 @@ function TaskSidePanelForScope({
   const rememberActiveScrollRef = useRef<(() => void) | null>(null);
   const nativeOpenTab = tabsController.openTab;
   const addTab = useCallback((tab: SidePanelTabRecord<TaskSidePanelTabPayload>, activate = true) => {
-    if (activate) rememberActiveScrollRef.current?.();
+    if (activate) {
+      pendingAnchorTabRef.current = null;
+      rememberActiveScrollRef.current?.();
+    }
     nativeOpenTab(tab, activate);
   }, [nativeOpenTab]);
   const controller = { ...tabsController, openTab: addTab };
@@ -573,7 +577,7 @@ function TaskSidePanelForScope({
     controller.openTab(taskPanelDocumentTab("plan", documentDisplayTitle(planDocument)));
   }, [controller.openTab, planDocument, coordinatorWorkspaceEnabled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!documentDeepLink) {
       handledDocumentRequestRef.current = undefined;
       return;
@@ -594,6 +598,10 @@ function TaskSidePanelForScope({
     const tab = taskPanelDocumentTab(documentDeepLink.documentKey, label, target?.revisionId, documentIssueId);
     if (documentDeepLink.focusActivePlan && documentDeepLink.documentKey === "plan" && tab.id === controller.activeTabId) focusPlanPane(bodyRef.current);
     controller.openTab(tab);
+    if (target?.threadId || target?.commentId || target?.interactionId || target?.image) {
+      pendingScrollRef.current?.();
+      pendingAnchorTabRef.current = tab.id;
+    }
   }, [controller.activeTabId, controller.openTab, documentDeepLink, documents, planDocument, location.hash, issue.id]);
 
   // Existing URL-backed workspace links remain the external integration API.
@@ -664,13 +672,6 @@ function TaskSidePanelForScope({
   }
 
   const scrollTabId = activeTab && activeTab.contentMode !== "full-bleed" ? activeTab.id : null;
-  const annotation = parseDocumentAnnotationHash(location.hash);
-  const hasScrollAnchor = Boolean(activeTab?.payload.kind === "issue-document" &&
-    annotation?.documentKey === activeTab.payload.documentKey &&
-    annotation.revisionId === activeTab.payload.revisionId &&
-    (annotation.documentIssueId ?? issue.id) === (activeTab.payload.documentIssueId ?? issue.id) &&
-    (annotation.threadId || annotation.commentId || annotation.interactionId || annotation.image));
-  const scrollAnchorRef = useRef(hasScrollAnchor);
 
   const captureScroll = useCallback((id: string | null, viewport: HTMLDivElement | null) => {
     if (!id || !viewport || pendingScrollRef.current) return false;
@@ -701,17 +702,15 @@ function TaskSidePanelForScope({
   }, []);
 
   useLayoutEffect(() => {
-    scrollAnchorRef.current = hasScrollAnchor;
-    if (hasScrollAnchor) pendingScrollRef.current?.();
-  }, [hasScrollAnchor]);
-
-  useLayoutEffect(() => {
     const viewport = bodyRef.current;
     if (!viewport) return;
     const clearPlanFocus = () => {
       if (viewport.hasAttribute("data-plan-pane-attention")) viewport.blur();
     };
-    if (scrollAnchorRef.current) return clearPlanFocus;
+    if (scrollTabId && pendingAnchorTabRef.current === scrollTabId) {
+      pendingAnchorTabRef.current = null;
+      return clearPlanFocus;
+    }
     const top = scrollTabId ? scrollPositionsRef.current.get(scrollTabId) ?? 0 : 0;
     if (!top) return scheduleTaskPaneScroll(viewport, 0);
     if (viewport.clientHeight > 0 && top <= viewport.scrollHeight - viewport.clientHeight) {
@@ -755,6 +754,7 @@ function TaskSidePanelForScope({
   }
 
   function selectTab(tabId: string) {
+    pendingAnchorTabRef.current = null;
     captureScroll(scrollTabId, bodyRef.current);
     markInteracted();
     controller.selectTab(tabId);

@@ -122,7 +122,9 @@ for (const mode of ["classic", "streamlined", "mobile"] as const) {
         data: { title: "Scroll fixture document", body, format: "markdown", baseRevisionId: null },
       }));
       await json(await request.post(`/api/issues/${issue.id}/comments`, {
-        data: { body: `[Open fixed document](#document-spec&revision=${document.latestRevisionId})` },
+        data: { body: `[Open fixed document](#document-spec&revision=${document.latestRevisionId})
+
+[Open approval document](#document-spec&revision=${document.latestRevisionId}&interaction=approval-fixture)` },
       }));
       const mobile = mode === "mobile";
       const pane = mobile ? page.getByTestId("mobile-task-side-panel") : page.locator("aside").filter({
@@ -178,6 +180,19 @@ for (const mode of ["classic", "streamlined", "mobile"] as const) {
         await expect(pane).toHaveCount(0);
       }
       await expect(composer).toContainText("Unsent task draft");
+      if (mode === "classic") {
+        await page.getByRole("link", { name: "Open approval document" }).click();
+        await expect(page).toHaveURL(/interaction=approval-fixture/);
+        await expect(end).toBeAttached();
+        await viewport.evaluate((node) => { node.scrollTop = 1160; });
+        await expect.poll(top).toBe(1160);
+        await pane.getByRole("tab", { name: "Properties", exact: true }).click();
+        await expect(viewport).toHaveAttribute("id", "side-panel-content-properties");
+        await expect.poll(top).toBe(0);
+        await pane.locator(`[data-side-panel-tab-target="document:spec:${document.latestRevisionId}"]`).click();
+        await expect.poll(top).toBe(1160);
+        await expect(page).toHaveURL(/interaction=approval-fixture/);
+      }
       if (!mobile) {
         await pane.getByRole("button", { name: "Open a new tab", exact: true }).click();
         const artifacts = page.getByRole("option", { name: /Artifacts/ });
