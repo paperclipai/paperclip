@@ -371,3 +371,32 @@ Common error responses:
 - `422`: Agent does not have an active Paperclip Computer environment, checksum/size mismatch, or invalid gzip stream.
 - `429`: Per-company active upload session or byte quota exceeded.
 
+## Agent Skills Sync
+
+```
+POST /api/agents/{id}/skills/sync
+```
+
+Updates the desired skills pinned to an agent (`mode`: `"replace"` or `"add"`).
+
+For `paperclip_runner` agents, Paperclip validates the requested selection against verified provider hard limits **before** persisting any changes:
+
+| Provider | Hard limit |
+| --- | --- |
+| `aws_agentcore` | Max 49 pinned skills (50 total skill sources including instructions) |
+| `claude_managed` | Max 499 pinned skills and 32 MiB combined instructions + skills |
+| `cursor_cloud` | Max 1,024 files, 1 MiB combined instructions + skills, UTF-8 text files only |
+
+If a request exceeds the configured provider's hard limit, the endpoint rejects the save with HTTP `422` and leaves the agent's saved skill selection unchanged (skills are never silently dropped):
+
+```json
+{
+  "error": "Too many pinned skills for AWS AgentCore (50 selected; maximum is 49). Unpin skills you don't need always-on — agents can still discover library skills on demand.",
+  "code": "agent_skill_limit_exceeded",
+  "provider": "aws_agentcore",
+  "limit": 49,
+  "current": 50
+}
+```
+
+

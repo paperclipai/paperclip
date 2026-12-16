@@ -34,6 +34,17 @@ const MATERIALIZATION_NOTE =
 
 export const RECOMMENDED_MAX_PINNED_SKILLS = 10;
 
+export function supportsOnDemandSkillDiscovery(
+  agent: Pick<Agent, "adapterType" | "adapterConfig">,
+): boolean {
+  if (agent.adapterType !== "paperclip_runner") return false;
+  const provider =
+    typeof agent.adapterConfig?.provider === "string"
+      ? agent.adapterConfig.provider.trim().toLowerCase()
+      : null;
+  return provider !== "muse";
+}
+
 /** Company skill key of the Paperclip core skill that carries beta releases. */
 const PAPERCLIP_CORE_SKILL_KEY = "paperclipai/paperclip/paperclip";
 
@@ -230,7 +241,7 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   );
 
   const unsupported = skillSnapshot?.mode === "unsupported";
-  const supportsOnDemandLibrary = agent.adapterType === "paperclip_runner";
+  const supportsOnDemandLibrary = supportsOnDemandSkillDiscovery(agent);
 
   // Library skills → row models (the store's visual language, tuned for rows).
   const libraryRows = useMemo<AgentSkillRowData[]>(

@@ -1062,7 +1062,7 @@ function SelectStep({
       {selection.size > RECOMMENDED_MAX_PINNED_SKILLS && (
         <div className="shrink-0 border-b border-border/60 px-5 py-2.5">
           <InlineBanner tone="warning" compact>
-            {selection.size} skills selected. Imported skills are available on demand in the library — keep always-on pinned skills per agent to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+            {selection.size} skills selected. Imported skills stay in the company library (discoverable on demand by supported Paperclip Runner agents) — keep always-on skills per agent to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
           </InlineBanner>
         </div>
       )}

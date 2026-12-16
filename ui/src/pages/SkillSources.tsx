@@ -376,7 +376,7 @@ function SourceDialog({ companyId, source, onClose, onSaved }: {
         {selectionTree}
         {selectedCount > RECOMMENDED_MAX_PINNED_SKILLS ? (
           <InlineBanner tone="warning" compact>
-            {selectedCount} skills selected. Imported skills are available on demand in the library — if you assign them to an agent later, keep always-on pinned skills to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
+            {selectedCount} skills selected. Imported skills stay in the company library (discoverable on demand by supported Paperclip Runner agents) — if you assign them to an agent later, keep always-on skills to ≤{RECOMMENDED_MAX_PINNED_SKILLS} for fast startup and context quality.
           </InlineBanner>
         ) : null}
         <SkillImportWarnings warnings={warnings} />

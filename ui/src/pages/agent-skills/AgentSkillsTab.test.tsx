@@ -192,6 +192,19 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     expect(container.textContent).not.toContain("Pinned (always-on)");
   });
 
+  it("keeps Enabled/Available framing for paperclip_runner muse agents without on-demand search", async () => {
+    const museAgent: Agent = {
+      ...makeAgent("paperclip_runner"),
+      adapterConfig: { provider: "muse" },
+    };
+    await renderTab(museAgent, 4, 2);
+
+    expect(container.textContent).toContain("Enabled on this agent");
+    expect(container.textContent).toContain("Available from the library");
+    expect(container.textContent).not.toContain("Pinned (always-on)");
+    expect(container.textContent).not.toContain("search_skills");
+  });
+
   it("shows a non-blocking soft warning banner above 10 pinned skills with an unpin action", async () => {
     mockAgentsApi.syncSkills.mockResolvedValue(makeSnapshot([]));
     await renderTab(makeAgent("paperclip_runner"), 13, 11);

@@ -122,4 +122,37 @@ describe("agent-skill-limits", () => {
     });
     expect(result).toEqual({ ok: true });
   });
+
+  it("includes agent instruction files when checking combined cursor_cloud and claude_managed budgets", async () => {
+    const instructionsDir = await makeSkillDir({
+      "AGENTS.md": "x".repeat(600 * 1024),
+    });
+    const skillDir = await makeSkillDir({
+      "SKILL.md": "y".repeat(500 * 1024),
+    });
+    const smallSkillDir = await makeSkillDir({
+      "SKILL.md": "z".repeat(200 * 1024),
+    });
+
+    const combinedOk = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud", instructionsRootPath: instructionsDir },
+      desiredSkills: ["org/small-skill"],
+      runtimeSkillEntries: [{ key: "org/small-skill", source: smallSkillDir }],
+    });
+    expect(combinedOk).toEqual({ ok: true });
+
+    const combinedExceeded = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud", instructionsRootPath: instructionsDir },
+      desiredSkills: ["org/skill"],
+      runtimeSkillEntries: [{ key: "org/skill", source: skillDir }],
+    });
+    expect(combinedExceeded).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "cursor_cloud",
+      limit: 1024 * 1024,
+    });
+  });
 });
