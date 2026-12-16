@@ -1551,6 +1551,47 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
+.tc-question-markdown {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown > :first-child { margin-top: 0; }
+.tc-question-markdown > :last-child { margin-bottom: 0; }
+.tc-question-markdown img {
+  max-height: 11rem;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  margin-block: 0.375rem;
+}
+.tc-question-markdown-inline {
+  display: inline;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown-inline p {
+  display: inline;
+  margin: 0;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown-inline img {
+  display: inline-block;
+  max-height: 4rem;
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  vertical-align: middle;
+  margin-block: 0.125rem;
+}
 
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
