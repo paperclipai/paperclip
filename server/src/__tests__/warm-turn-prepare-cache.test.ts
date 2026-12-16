@@ -21,6 +21,9 @@ import {
   issues,
   projectAccessMembers,
   projects,
+  toolProfileBindings,
+  toolProfileEntries,
+  toolProfiles,
 } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
@@ -797,5 +800,139 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     expect(turn3.prepared.prepared).toBe(true);
     expect(connectorSpy).toHaveBeenCalledTimes(1);
     expect(githubSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches and hits when observability is deterministically unavailable (unsupported_harness) and emits store span", async () => {
+    const f = await seedFixture();
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+    let obsCalls = 0;
+    vi.spyOn(agentObservability, "agentObservabilityService").mockReturnValue({
+      resolve: async () => {
+        obsCalls += 1;
+        return {
+          state: "unavailable" as const,
+          companyId: f.companyId,
+          revision: "obs-rev-1",
+          reason: "unsupported_harness" as const,
+          compatibilityKey: "compat-unsupported",
+        };
+      },
+    } as unknown as ReturnType<typeof agentObservability.agentObservabilityService>);
+
+    const appendEventT1 = vi.fn(async () => {});
+    const turn1 = await runPrepare(f, cache, { appendRunEvent: appendEventT1 });
+    expect(turn1.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(obsCalls).toBe(1);
+    expect(cache.size).toBe(1);
+    if (turn1.prepared.prepared) {
+      const storeSpan = turn1.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache.store");
+      expect(storeSpan?.attributes).toMatchObject({
+        stored: true,
+        reason: "stored",
+        observabilityMode: "unavailable_deterministic",
+      });
+    }
+    connectorSpy.mockClear();
+
+    const appendEventT2 = vi.fn(async () => {});
+    const turn2 = await runPrepare(f, cache, { appendRunEvent: appendEventT2 });
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+    expect(obsCalls).toBe(1);
+    expect(appendEventT2).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        eventType: "agent_observability.unavailable",
+        payload: expect.objectContaining({ reason: "unsupported_harness", revision: "obs-rev-1" }),
+      }),
+    );
+    if (turn2.prepared.prepared) {
+      const lookupSpan = turn2.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(lookupSpan?.attributes).toMatchObject({ outcome: "hit", reason: "hit" });
+    }
+  });
+
+  it("ignores unrelated same-company agent profile/access churn while invalidating on own or company-wide profile changes", async () => {
+    const f = await seedFixture();
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "Other Bot",
+      adapterType: "paperclip_runner",
+      status: "idle",
+      adapterConfig: { provider: "codex" },
+      runtimeConfig: {},
+    });
+    const [otherProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: "Other Bot Profile",
+      profileKey: `other-bot-${otherAgentId.slice(0, 8)}`,
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.companyId,
+      profileId: otherProfile!.id,
+      targetType: "agent",
+      targetId: otherAgentId,
+    });
+    const [ownProfile] = await db.insert(toolProfiles).values({
+      companyId: f.companyId,
+      name: "Own Profile",
+      profileKey: `own-bot-${f.agentId.slice(0, 8)}`,
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.companyId,
+      profileId: ownProfile!.id,
+      targetType: "agent",
+      targetId: f.agentId,
+    });
+
+    const cache = new WarmTurnPrepareCache();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
+
+    await runPrepare(f, cache);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    expect(cache.size).toBe(1);
+    connectorSpy.mockClear();
+
+    // Unrelated bot mutating its own profile entries and project access MUST NOT invalidate f.agentId's cache.
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: otherProfile!.id,
+      selectorType: "tool_name",
+      effect: "include",
+      toolName: "other_bot_tool",
+    });
+    await db.insert(projectAccessMembers).values({
+      companyId: f.companyId,
+      projectId: f.projectId,
+      subjectType: "agent",
+      subjectId: otherAgentId,
+    });
+    const turn2 = await runPrepare(f, cache);
+    expect(turn2.prepared.prepared).toBe(true);
+    expect(connectorSpy).not.toHaveBeenCalled();
+
+    // Mutating f.agentId's own bound profile entry MUST invalidate with toolAuthPoliciesRev.
+    await db.insert(toolProfileEntries).values({
+      companyId: f.companyId,
+      profileId: ownProfile!.id,
+      selectorType: "tool_name",
+      effect: "include",
+      toolName: "own_bot_tool",
+    });
+    const turn3 = await runPrepare(f, cache);
+    expect(turn3.prepared.prepared).toBe(true);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
+    if (turn3.prepared.prepared) {
+      const lookupSpan = turn3.prepared.nativeRunnerPreparationSpans.find((s) => s.name === "warm_prepare_cache");
+      expect(lookupSpan?.attributes).toMatchObject({
+        outcome: "miss",
+        reason: "fingerprint_changed",
+        changedFields: "toolAuthPoliciesRev",
+      });
+    }
   });
 });

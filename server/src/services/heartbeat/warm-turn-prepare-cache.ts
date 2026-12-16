@@ -51,6 +51,8 @@ export interface WarmTurnPrepareRevisionFingerprint {
   pluginSettingsRev: string;
 }
 
+export type WarmTurnObservabilityCacheMode = "disabled" | "enabled" | "unavailable_deterministic";
+
 export interface WarmTurnExecutionConfigurationSnapshot {
   mergedConfig: Record<string, unknown>;
   configSnapshot: ExecutionWorkspaceConfigSnapshot;
@@ -66,6 +68,8 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   agentIdentity: ResolvedAgentIdentity | undefined;
   observability: AgentObservabilityLaunchConfig | undefined;
   observabilityEnabled?: boolean;
+  observabilityMode?: WarmTurnObservabilityCacheMode;
+  observabilityUnavailable?: { reason: string; revision: string | null } | null;
   connectionInstructions: ConnectionInstructionsSnapshot | null;
   connectorSkillInstructions: string | null;
   mcpAppContext: unknown;
@@ -211,16 +215,16 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skills WHERE company_id = ${params.companyId}::uuid) AS skills_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_skill_policies WHERE company_id = ${params.companyId}::uuid) AS skill_policies_rev,
         (SELECT coalesce(md5(string_agg(id::text || ':' || access_scope || ':' || enabled::text || ':' || revision::text || ':' || coalesce(removed_at::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM company_skill_sources WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || project_id::text || ':' || coalesce(source_id::text, '') || ':' || active::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM project_skill_sources WHERE company_id = ${params.companyId}::uuid) AS skill_sources_rev,
-        (SELECT coalesce(md5(string_agg(project_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY project_id, subject_type, subject_id)), '') || ':' || count(*)::text FROM project_access_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || visibility || ':' || coalesce(privacy_owner_user_id, '') || ':' || coalesce(personal_owner_user_id, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM projects WHERE company_id = ${params.companyId}::uuid) AS project_access_rev,
+        (SELECT coalesce(md5(string_agg(project_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY project_id, subject_type, subject_id)), '') || ':' || count(*)::text FROM project_access_members WHERE company_id = ${params.companyId}::uuid AND (subject_type != 'agent' OR subject_id = ${params.agentId}::text)) || '|' || (SELECT coalesce(md5(string_agg(id::text || ':' || visibility || ':' || coalesce(privacy_owner_user_id, '') || ':' || coalesce(personal_owner_user_id, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM projects WHERE company_id = ${params.companyId}::uuid) AS project_access_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(max(latest_version)::text, '0') FROM company_secrets WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_definitions WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM company_secret_bindings WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM user_secret_declarations WHERE company_id = ${params.companyId}::uuid) AS secrets_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM connection_grants WHERE company_id = ${params.companyId}::uuid) AS connection_grants_rev,
-        (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_delegations WHERE company_id = ${params.companyId}::uuid) AS connection_grant_access_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid) AS tool_profile_bindings_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
+        (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_delegations WHERE company_id = ${params.companyId}::uuid AND agent_id = ${params.agentId}::uuid) AS connection_grant_access_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid AND (target_type != 'agent' OR target_id = ${params.agentId}::text)) AS tool_profile_bindings_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries WHERE company_id = ${params.companyId}::uuid AND profile_id IN (SELECT profile_id FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid AND (target_type != 'agent' OR target_id = ${params.agentId}::text))) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid AND (target_type != 'agent' OR target_id = ${params.agentId}::text)) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_skills WHERE company_id = ${params.companyId}::uuid) AS tool_mcp_skills_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(md5(string_agg(principal_type || ':' || principal_id || ':' || status || ':' || coalesce(membership_role, ''), ',' ORDER BY id)), '') FROM company_memberships WHERE company_id = ${params.companyId}::uuid) AS company_memberships_rev,
-        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid) AS chat_endpoints_rev,
+        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid AND (assigned_agent_id IS NULL OR assigned_agent_id = ${params.agentId}::uuid)) AS chat_endpoints_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
         (SELECT coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
@@ -313,6 +317,7 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     runtimeConfig: structuredClone(snapshot.runtimeConfig),
     agentIdentity: snapshot.agentIdentity ? { ...snapshot.agentIdentity } : undefined,
     observability: snapshot.observability ? structuredClone(snapshot.observability) : undefined,
+    observabilityUnavailable: snapshot.observabilityUnavailable ? { ...snapshot.observabilityUnavailable } : null,
     connectionInstructions: snapshot.connectionInstructions ? { ...snapshot.connectionInstructions } : null,
     mcpAppContext: structuredClone(snapshot.mcpAppContext),
     skillSnapshotPatch: snapshot.skillSnapshotPatch ? structuredClone(snapshot.skillSnapshotPatch) : null,
@@ -560,14 +565,74 @@ export function recordWarmPrepareCacheLookupTelemetry(params: {
 export function resolveWarmPrepareCacheStoreSkipReason(
   beforeFp: WarmTurnFingerprintReadResult | null,
   afterFp: WarmTurnFingerprintReadResult | null,
-): string {
-  if (!beforeFp) return "before_fp_missing";
-  if (!beforeFp.ok) return `before_fp_failed:${beforeFp.reason}`;
-  if (beforeFp.wakeCommentSkillMentions > 0) return "wake_comment_skill_mentions";
-  if (!afterFp) return "after_fp_missing";
-  if (!afterFp.ok) return `after_fp_failed:${afterFp.reason}`;
-  if (afterFp.wakeCommentSkillMentions > 0) return "wake_comment_skill_mentions";
-  return "before_after_fingerprint_changed";
+): { reason: string; detail?: string } {
+  if (!beforeFp) return { reason: "before_fp_missing" };
+  if (!beforeFp.ok) {
+    return {
+      reason: `before_fp_failed:${beforeFp.reason}`,
+      detail: beforeFp.errorCode ? `${beforeFp.errorCode}:${beforeFp.errorMessage ?? ""}` : beforeFp.errorMessage,
+    };
+  }
+  if (beforeFp.wakeCommentSkillMentions > 0) return { reason: "wake_comment_skill_mentions" };
+  if (!afterFp) return { reason: "after_fp_missing" };
+  if (!afterFp.ok) {
+    return {
+      reason: `after_fp_failed:${afterFp.reason}`,
+      detail: afterFp.errorCode ? `${afterFp.errorCode}:${afterFp.errorMessage ?? ""}` : afterFp.errorMessage,
+    };
+  }
+  if (afterFp.wakeCommentSkillMentions > 0) return { reason: "wake_comment_skill_mentions" };
+  return { reason: "before_after_fingerprint_changed" };
+}
+
+export function recordWarmPrepareCacheStoreTelemetry(params: {
+  runId: string;
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  startedAtMs: number;
+  endedAtMs: number;
+  stored: boolean;
+  reason: string;
+  changedFields?: string[];
+  detail?: string;
+  observabilityMode?: WarmTurnObservabilityCacheMode;
+}): {
+  name: string;
+  parentName: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  attributes: Record<string, string | boolean>;
+} {
+  logger.info(
+    {
+      runId: params.runId,
+      companyId: params.companyId,
+      agentId: params.agentId,
+      issueId: params.issueId,
+      outcome: params.stored ? "stored" : "skipped",
+      reason: params.reason,
+      ...(params.changedFields?.length ? { changedFields: params.changedFields } : {}),
+      ...(params.detail ? { detail: params.detail } : {}),
+      ...(params.observabilityMode ? { observabilityMode: params.observabilityMode } : {}),
+      elapsedMs: params.endedAtMs - params.startedAtMs,
+    },
+    params.stored ? "WarmTurnPrepareCache stored" : "WarmTurnPrepareCache store skipped",
+  );
+  return {
+    name: "warm_prepare_cache.store",
+    parentName: "task.prepare",
+    startedAtMs: params.startedAtMs,
+    endedAtMs: params.endedAtMs,
+    attributes: {
+      stored: params.stored,
+      skipReason: params.stored ? "" : params.reason,
+      reason: params.reason,
+      ...(params.changedFields?.length ? { changedFields: params.changedFields.join(",") } : {}),
+      ...(params.detail ? { detail: params.detail } : {}),
+      ...(params.observabilityMode ? { observabilityMode: params.observabilityMode } : {}),
+    },
+  };
 }
 
 export function isWarmTurnPrepareCacheEligible(input: {
