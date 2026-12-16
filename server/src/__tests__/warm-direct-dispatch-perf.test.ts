@@ -575,38 +575,64 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     });
 
     const queue = createHeartbeatQueue(db, deps);
-    const { result: enqueuedRun, queries } = await captureClientQueries(db, () =>
-      queue.enqueueWakeup(agentId, {
-        source: "automation",
-        triggerDetail: "system",
-        reason: "issue_reopened_via_comment",
-        requestedByActorType: "user",
-        requestedByActorId: userId,
-        payload: { issueId, commentId, reopenedFrom: "done", mutation: "comment" },
-        contextSnapshot: {
-          issueId,
-          projectId,
-          taskId: issueId,
-          commentId,
-          wakeCommentId: commentId,
-          source: "issue.comment.reopen",
-          wakeReason: "issue_reopened_via_comment",
-          reopenedFrom: "done",
+    let maxHeartbeatRunsUpdatesPerTx = 0;
+    const originalTransaction = db.transaction.bind(db);
+    const txSpy = vi.spyOn(db, "transaction").mockImplementation(((fn: unknown, ...rest: unknown[]) =>
+      (originalTransaction as unknown as (cb: (tx: typeof db) => Promise<unknown>, ...args: unknown[]) => Promise<unknown>)(
+        async (tx) => {
+          let txHeartbeatRunsUpdates = 0;
+          const origUpdate = tx.update.bind(tx);
+          tx.update = ((table: unknown) => {
+            if (table === heartbeatRuns) txHeartbeatRunsUpdates += 1;
+            return origUpdate(table as never);
+          }) as typeof tx.update;
+          try {
+            return await (fn as (t: typeof db) => Promise<unknown>)(tx);
+          } finally {
+            maxHeartbeatRunsUpdatesPerTx = Math.max(maxHeartbeatRunsUpdatesPerTx, txHeartbeatRunsUpdates);
+          }
         },
-      }),
-    );
+        ...rest,
+      )) as typeof db.transaction);
+
+    let enqueuedRun: typeof heartbeatRuns.$inferSelect | null;
+    let queries: Array<{ query: string }>;
+    try {
+      const captured = await captureClientQueries(db, () =>
+        queue.enqueueWakeup(agentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_reopened_via_comment",
+          requestedByActorType: "user",
+          requestedByActorId: userId,
+          payload: { issueId, commentId, reopenedFrom: "done", mutation: "comment" },
+          contextSnapshot: {
+            issueId,
+            projectId,
+            taskId: issueId,
+            commentId,
+            wakeCommentId: commentId,
+            source: "issue.comment.reopen",
+            wakeReason: "issue_reopened_via_comment",
+            reopenedFrom: "done",
+          },
+        }),
+      );
+      enqueuedRun = captured.result;
+      queries = captured.queries;
+    } finally {
+      txSpy.mockRestore();
+    }
 
     expect(enqueuedRun).toBeTruthy();
     expect(deps.executeRun).toHaveBeenCalledWith(enqueuedRun!.id);
-    // Both recordRunAttempt and Batch 2 listDependencyReadiness started concurrently.
     expect(events).toContain("recordRunAttempt:start");
     expect(events).toContain("listDependencyReadiness:start");
-    // projectId in contextSnapshot avoids the redundant SELECT id, project_id, created_at FROM issues.
+    expect(maxHeartbeatRunsUpdatesPerTx).toBe(1);
     expect(
       queries.some((q) => /select\s+"id",\s*"project_id",\s*"created_at"\s+from\s+"issues"/i.test(q.query)),
     ).toBe(false);
 
-    // Verify runnerProfileJson has both adapterDispatch and chatControlRecoveryAdmission stamped.
     const [claimedRun] = await db
       .select({ status: heartbeatRuns.status, runnerProfileJson: heartbeatRuns.runnerProfileJson })
       .from(heartbeatRuns)

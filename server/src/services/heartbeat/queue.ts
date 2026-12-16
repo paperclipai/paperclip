@@ -1279,9 +1279,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
-    // Overlap budgets.recordRunAttempt (when configured) with Batch 2 read-only
-    // issue-level checks after Batch 1 agent/budget/daily-cap gates pass.
-    // Evaluate attemptResult first to preserve exact cancellation precedence.
     const [
       attemptResultOutcome,
       settlingOwnerOutcome,
@@ -2711,16 +2708,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
     async function claimQueuedRunsForAgent(): Promise<Array<typeof heartbeatRuns.$inferSelect>> {
-      // Null unless this server has not read the run-start hand-over recently.
       const refreshing = refreshRunAdmission();
       if (refreshing) await refreshing;
       if (isRunAdmissionClosed()) return [];
 
-      // When enqueueWakeup hands off a freshly-created run + agent, collapse
-      // suppression, Wave 1, and Wave 2 into a single parallel round-trip using
-      // hintedAgent.companyId while still refreshing the agent row in parallel so
-      // policy/daily-limit updates saved while waiting behind another pass are
-      // always observed. Without a hint, check suppression before any DB/agent access.
       const hintedAgent = directHint && directHint.agent.id === agentId ? directHint.agent : null;
       let cutoff: Date | null;
       let agent: typeof agents.$inferSelect | null;

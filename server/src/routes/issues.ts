@@ -22240,8 +22240,6 @@ export function issueRoutes(
         // the wrong (or no-longer-relevant) agent off stale state. The comment
         // is already committed, so a failed re-fetch is logged and falls back to
         // the in-hand snapshot rather than aborting this best-effort wake block.
-        // Overlap the workspace wake-hold check for the in-hand assignee so it
-        // does not add a serial round-trip before heartbeat.wakeup().
         const inHandAssigneeId = currentIssue.assigneeAgentId;
         const [refetchedWakeIssue, prefetchedWakeHeldByWorkspace] = await Promise.all([
           svc.getById(currentIssue.id).catch((err) => {
