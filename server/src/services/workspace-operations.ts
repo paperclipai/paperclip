@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
 import { asc, desc, eq, gte, inArray, isNull, lt, and } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import { conflict, notFound } from "../errors.js";
 import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -857,52 +858,37 @@ export function workspaceOperationService(db: Db) {
         ? and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.heartbeatRunId, runId))!
         : eq(workspaceOperations.heartbeatRunId, runId);
 
-      const queryRunRows = () => db
+      const runQuery = db
         .select()
         .from(workspaceOperations)
-        .where(runCondition)
-        .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id));
+        .where(runCondition);
 
-      if (!executionWorkspaceId) {
-        const rows = await queryRunRows();
-        return rows.map(toWorkspaceOperation);
-      }
+      const rows = executionWorkspaceId
+        ? await unionAll(
+            runQuery,
+            db
+              .select()
+              .from(workspaceOperations)
+              .where(
+                companyId
+                  ? and(
+                      eq(workspaceOperations.companyId, companyId),
+                      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+                      isNull(workspaceOperations.heartbeatRunId),
+                    )!
+                  : and(
+                      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+                      isNull(workspaceOperations.heartbeatRunId),
+                    )!,
+              ),
+          ).orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id))
+        : await runQuery.orderBy(
+            asc(workspaceOperations.startedAt),
+            asc(workspaceOperations.createdAt),
+            asc(workspaceOperations.id),
+          );
 
-      const cleanupCondition = companyId
-        ? and(
-            eq(workspaceOperations.companyId, companyId),
-            eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-            isNull(workspaceOperations.heartbeatRunId),
-          )!
-        : and(
-            eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-            isNull(workspaceOperations.heartbeatRunId),
-          )!;
-
-      // Split the disjoint run-scoped and workspace-null-run predicates into two
-      // parallel indexed queries instead of a single OR/BitmapOr plan.
-      const [runRows, cleanupRows] = await Promise.all([
-        queryRunRows(),
-        db
-          .select()
-          .from(workspaceOperations)
-          .where(cleanupCondition)
-          .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id)),
-      ]);
-
-      if (cleanupRows.length === 0) return runRows.map(toWorkspaceOperation);
-      if (runRows.length === 0) return cleanupRows.map(toWorkspaceOperation);
-
-      const toEpochMs = (value: Date | string) => (value instanceof Date ? value.getTime() : new Date(value).getTime());
-      const merged = [...runRows, ...cleanupRows].sort((a, b) => {
-        const startedDiff = toEpochMs(a.startedAt) - toEpochMs(b.startedAt);
-        if (startedDiff !== 0) return startedDiff;
-        const createdDiff = toEpochMs(a.createdAt) - toEpochMs(b.createdAt);
-        if (createdDiff !== 0) return createdDiff;
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-      });
-
-      return merged.map(toWorkspaceOperation);
+      return rows.map(toWorkspaceOperation);
     },
 
     listForExecutionWorkspace: async (executionWorkspaceId: string, companyId?: string | null) => {

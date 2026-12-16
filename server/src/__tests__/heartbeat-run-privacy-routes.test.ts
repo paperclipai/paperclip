@@ -55,6 +55,7 @@ import { attentionService } from "../services/attention.js";
 import { executionWorkspaceRoutes } from "../routes/execution-workspaces.js";
 import { authorizationService } from "../services/authorization.js";
 import { SHOWN_ACTIVITY_FIELDS, SHOWN_EXECUTION_FIELDS, SHOWN_OPERATION_FIELDS, SHOWN_RUN_FIELDS } from "../services/cloud-support-session.js";
+import { workspaceOperationService } from "../services/workspace-operations.js";
 import {
   canActorReadWorkspaceOperation,
   filterReadableWorkspaceOperations,
@@ -1139,6 +1140,16 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       derivedFromExecutionWorkspaceId: null,
       metadata: null,
     }).returning();
+    const [secondWorkspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Second Shared Workspace",
+      status: "active",
+      sourceIssueId: fixture.issueId,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
     await db.update(heartbeatRuns)
       .set({ contextSnapshot: { executionWorkspaceId: workspace!.id } })
       .where(eq(heartbeatRuns.id, fixture.privateRunId));
@@ -1146,7 +1157,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       .set({ executionWorkspaceId: workspace!.id })
       .where(eq(workspaceOperations.id, fixture.operationId));
 
-    // Seed 24 additional operations sharing the same verified run + workspace (25 total).
     const extraOps = Array.from({ length: 24 }, (_, idx) => ({
       companyId: fixture.companyId,
       executionWorkspaceId: workspace!.id,
@@ -1158,7 +1168,14 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     }));
     await db.insert(workspaceOperations).values(extraOps);
 
-    // Seed a secondary private issue + run + workspace that grantedAgentId CANNOT read.
+    const [allowedCompanyRun] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId,
+      agentId: fixture.ownerAgentId,
+      scopeKind: "company",
+      issueId: null,
+      invocationSource: "on_demand",
+      status: "succeeded",
+    }).returning();
     const [secretIssue] = await db.insert(issues).values({
       companyId: fixture.companyId,
       title: "Unshared Secret",
@@ -1200,7 +1217,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       .where(eq(workspaceOperations.heartbeatRunId, fixture.privateRunId));
     expect(allRunOps).toHaveLength(25);
 
-    // 1. O(1) DB queries when 25 operations share verifiedRun + executionWorkspaceId
     const queries: string[] = [];
     const observedDb = drizzle(db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof db;
     const batchedReadable = await filterReadableWorkspaceOperations(
@@ -1211,43 +1227,46 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       { verifiedRun },
     );
     expect(batchedReadable).toHaveLength(25);
-    const heartbeatRunSelects = queries.filter((q) => q.includes('from "heartbeat_runs"'));
-    const executionWorkspaceSelects = queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'));
-    const directIssueSelects = queries.filter((q) => q.startsWith('select "id" from "issues"'));
-    expect(heartbeatRunSelects).toHaveLength(0);
-    expect(directIssueSelects).toHaveLength(0);
-    expect(executionWorkspaceSelects).toHaveLength(1);
+    expect(queries.filter((q) => q.includes('from "heartbeat_runs"'))).toHaveLength(0);
+    expect(queries.filter((q) => q.startsWith('select "id" from "issues"'))).toHaveLength(0);
+    expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
     expect(queries.length).toBeLessThanOrEqual(3);
 
-    // 2. Exact parity with canActorReadWorkspaceOperation across mixed allow/deny edge cases
     const deletedRunId = randomUUID();
     const otherCompanyId = randomUUID();
+    const allowedSecondaryOp = {
+      ...allRunOps[0]!,
+      id: randomUUID(),
+      executionWorkspaceId: secondWorkspace!.id,
+      metadata: { _runPrivacySources: { [allowedCompanyRun!.id]: true } },
+    };
     const mixedBatch = [
-      allRunOps[0]!, // readable (verifiedRun + readable workspace)
+      allRunOps[0]!,
+      allowedSecondaryOp,
       {
         ...allRunOps[0]!,
         id: randomUUID(),
-        metadata: { _runPrivacySources: { [secretRun!.id]: true } }, // secondary private run -> deny
+        metadata: { _runPrivacySources: { [secretRun!.id]: true } },
       },
       {
         ...allRunOps[0]!,
         id: randomUUID(),
-        metadata: { _issuePrivacySources: { [secretIssue!.id]: true } }, // secondary private issue -> deny
+        metadata: { _issuePrivacySources: { [secretIssue!.id]: true } },
       },
       {
         ...allRunOps[0]!,
         id: randomUUID(),
-        metadata: { _runPrivacySources: { [deletedRunId]: true } }, // deleted run tombstone -> deny
+        metadata: { _runPrivacySources: { [deletedRunId]: true } },
       },
       {
         ...allRunOps[0]!,
         id: randomUUID(),
-        metadata: { _issuePrivacySources: { "not-a-uuid": true } }, // invalid UUID -> deny without SQL error
+        metadata: { _issuePrivacySources: { "not-a-uuid": true } },
       },
       {
         ...allRunOps[0]!,
         id: randomUUID(),
-        executionWorkspaceId: secretWorkspace!.id, // inaccessible workspace -> deny
+        executionWorkspaceId: secretWorkspace!.id,
       },
       {
         ...allRunOps[0]!,
@@ -1255,12 +1274,12 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         issueId: null,
         heartbeatRunId: null,
         executionWorkspaceId: null,
-        metadata: null, // no privacy source -> deny
+        metadata: null,
       },
       {
         ...allRunOps[0]!,
         id: randomUUID(),
-        companyId: otherCompanyId, // cross-company even with same heartbeatRunId -> deny
+        companyId: otherCompanyId,
       },
     ];
 
@@ -1271,19 +1290,75 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
         expectedIds.push(op.id);
       }
     }
-    const actualIds = (await filterReadableWorkspaceOperations(db, access, actor, mixedBatch, { verifiedRun }))
-      .map((op) => op.id);
-    expect(expectedIds).toEqual([allRunOps[0]!.id]);
+    queries.length = 0;
+    const actualIds = (await filterReadableWorkspaceOperations(
+      observedDb,
+      authorizationService(observedDb),
+      actor,
+      mixedBatch,
+      { verifiedRun },
+    )).map((op) => op.id);
+    expect(expectedIds).toEqual([allRunOps[0]!.id, allowedSecondaryOp.id]);
     expect(actualIds).toEqual(expectedIds);
+    expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
 
-    // 3. End-to-end route check: GET /api/heartbeat-runs/:runId/workspace-operations stays O(1) for 25 operations
+    const boardActor = {
+      type: "board" as const,
+      userId: "board-member-1",
+      source: "session" as const,
+      companyIds: [fixture.companyId],
+      isInstanceAdmin: false,
+    };
+    const boardActual = (await filterReadableWorkspaceOperations(
+      db,
+      access,
+      boardActor,
+      mixedBatch,
+      { verifiedCompanyScopeReadId: fixture.companyId },
+    )).map((op) => op.id);
+    const boardExpected: string[] = [];
+    for (const op of mixedBatch) {
+      if (await canActorReadWorkspaceOperation(db, access, boardActor, op)) {
+        boardExpected.push(op.id);
+      }
+    }
+    expect(boardActual).toEqual(boardExpected);
+
     queries.length = 0;
     const app = createApp(fixture.companyId, fixture.grantedAgentId, observedDb);
     const response = await request(app).get(`/api/heartbeat-runs/${fixture.privateRunId}/workspace-operations`).expect(200);
     expect(response.body).toHaveLength(25);
-    // Only 1 narrow heartbeat_runs read (getRunWorkspaceAccess), 0 per-operation re-reads
     expect(queries.filter((q) => q.includes('from "heartbeat_runs"'))).toHaveLength(1);
-    expect(queries.filter((q) => q.includes('from "execution_workspaces"'))).toHaveLength(1);
+    expect(queries.filter((q) => q.startsWith('select "id" from "execution_workspaces"'))).toHaveLength(1);
+  });
+
+  it("preserves sub-millisecond PostgreSQL timestamp order across UNION ALL branches in listForRun", async () => {
+    const fixture = await seedFixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: fixture.companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "Microsecond Order Workspace",
+      status: "active",
+      sourceIssueId: fixture.issueId,
+      derivedFromExecutionWorkspaceId: null,
+      metadata: null,
+    }).returning();
+    await db.delete(workspaceOperations).where(eq(workspaceOperations.companyId, fixture.companyId));
+
+    const firstId = "ffffffff-0000-4000-8000-000000000001";
+    const secondId = "aaaaaaaa-0000-4000-8000-000000000002";
+    const thirdId = "11111111-0000-4000-8000-000000000003";
+    await db.$client`
+      insert into workspace_operations (id, company_id, execution_workspace_id, heartbeat_run_id, phase, status, started_at, created_at, updated_at)
+      values
+        (${firstId}::uuid, ${fixture.companyId}::uuid, ${workspace!.id}::uuid, ${fixture.privateRunId}::uuid, 'prepare', 'succeeded', '2026-01-01T00:00:00.123100Z'::timestamptz, '2026-01-01T00:00:00.123100Z'::timestamptz, '2026-01-01T00:00:00.123100Z'::timestamptz),
+        (${secondId}::uuid, ${fixture.companyId}::uuid, ${workspace!.id}::uuid, null, 'cleanup', 'succeeded', '2026-01-01T00:00:00.123456Z'::timestamptz, '2026-01-01T00:00:00.123456Z'::timestamptz, '2026-01-01T00:00:00.123456Z'::timestamptz),
+        (${thirdId}::uuid, ${fixture.companyId}::uuid, ${workspace!.id}::uuid, ${fixture.privateRunId}::uuid, 'teardown', 'succeeded', '2026-01-01T00:00:00.123900Z'::timestamptz, '2026-01-01T00:00:00.123900Z'::timestamptz, '2026-01-01T00:00:00.123900Z'::timestamptz)
+    `;
+
+    const ordered = await workspaceOperationService(db).listForRun(fixture.privateRunId, workspace!.id, fixture.companyId);
+    expect(ordered.map((op) => op.id)).toEqual([firstId, secondId, thirdId]);
   });
 
 });
