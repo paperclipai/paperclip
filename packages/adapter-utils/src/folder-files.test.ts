@@ -174,6 +174,13 @@ describe("folder files", () => {
     expect(await fs.readdir(path.join(root, "copy/a/b"))).toEqual(["file"]);
   });
 
+  it.each([["a", "a/b/copy"], ["a", "a"], ["a/b", "a"], ["linked", "a/b/copy"]])("does not copy %s into %s", async (source, target) => {
+    await fs.symlink("a", path.join(root, "linked"));
+    const before = await fs.readdir(root, { recursive: true });
+    await expect(copyFolderWithinFolder(path.join(root, source), root, target)).rejects.toThrow("into itself");
+    expect(await fs.readdir(root, { recursive: true })).toEqual(before);
+  });
+
   describe("on a platform that cannot refuse links while opening", () => {
     let files: typeof import("./folder-files.js");
     beforeEach(async () => {

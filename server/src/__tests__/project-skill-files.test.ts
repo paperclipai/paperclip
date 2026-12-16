@@ -361,7 +361,7 @@ describe.skipIf(!support.supported)("project skill files", () => {
         actor = admin();
         const original = path.join(path.dirname(workspace), "original");
         await fs.cp(skillDir, original, { recursive: true });
-        const [{ projectId }] = await db.select().from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId)) as [{ projectId: string }];
+        const projectId = (await db.select().from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId)))[0]!.projectId;
         let refused = 0;
         for (let moment = 1; ; moment += 1) {
           await db.delete(companySkills).where(eq(companySkills.companyId, companyId));

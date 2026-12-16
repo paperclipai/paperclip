@@ -260,6 +260,9 @@ export async function removeWithinFolder(root: FolderRoot, relative: string, opt
 }
 
 export async function copyFolderWithinFolder(source: string, root: FolderRoot, relative: string): Promise<void> {
+  const from = await fs.realpath(source);
+  const target = path.join(await fs.realpath(rootPath(root)), ...partsOf(relative));
+  if (isWithin(from, target) || isWithin(target, from)) throw new Error(`${relative} can't be a copy of ${source}, because that would copy a folder into itself.`);
   const copy = async (current: string): Promise<void> => {
     await createFolderWithinFolder(root, path.posix.join(relative, current));
     for (const { name, kind } of await listWithinFolder(source, current)) {

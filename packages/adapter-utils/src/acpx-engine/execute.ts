@@ -1706,7 +1706,7 @@ async function preparePaperclipClaudeSettings(input: {
   if (input.persist) await fs.mkdir(input.cwd, { recursive: true });
   const claudeDir = await findWithinFolder(input.cwd, ".claude", "inside").then(({ relative }) => relative,
     (error) => isOutsideFolderError(error) ? null : ".claude");
-  const settingsFile = claudeDir && path.posix.join(claudeDir, "settings.local.json");
+  const settingsFile = claudeDir === null ? null : path.posix.join(claudeDir, "settings.local.json");
   const existingRaw = settingsFile
     ? await readFileWithinFolder(input.cwd, settingsFile, "inside").then(({ bytes }) => bytes.toString("utf8"), () => null) : null;
   if (existingRaw) {

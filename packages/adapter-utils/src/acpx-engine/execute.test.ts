@@ -3074,11 +3074,11 @@ describe("shared ACPX engine runtime behavior", () => {
 
   it.each([
     [".claude/settings.local.json", "settings.local.json", "outside"], [".claude", "", "outside"],
-    [".claude/settings.local.json", "settings.local.json", "inside"], [".claude", "", "inside"],
+    [".claude/settings.local.json", "settings.local.json", "inside"], [".claude", "", "inside"], [".claude", "", "at the top of"],
   ])("handles Claude settings when %s is a link (target %s, %s the workspace)", async (link, target, place) => {
     const root = await makeTempRoot();
     const cwd = path.join(root, "worktree");
-    const folder = place === "inside" ? path.join(cwd, "shared") : path.join(root, "outside");
+    const folder = place === "outside" ? path.join(root, "outside") : place === "inside" ? path.join(cwd, "shared") : cwd;
     const contents = JSON.stringify({ theme: "MADE-UP", permissions: { defaultMode: "dontAsk" } });
     await fs.mkdir(folder, { recursive: true });
     await fs.writeFile(path.join(folder, "settings.local.json"), contents);
@@ -3095,7 +3095,7 @@ describe("shared ACPX engine runtime behavior", () => {
     if (place === "outside" && link === ".claude") return expect(logs.map(({ text }) => text).join("")).toContain(".claude is a link that points outside the workspace");
     const settings = JSON.parse(await fs.readFile(path.join(cwd, ".claude/settings.local.json"), "utf8"));
     expect(settings.permissions.defaultMode).toBe("default");
-    expect(settings.theme).toBe(place === "inside" ? "MADE-UP" : undefined);
+    expect(settings.theme).toBe(place === "outside" ? undefined : "MADE-UP");
   });
 
   it("merges Paperclip allowlist into an existing .claude/settings.local.json without losing user entries", async () => {
