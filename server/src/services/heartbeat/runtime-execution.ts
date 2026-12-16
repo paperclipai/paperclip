@@ -1427,6 +1427,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     }
     throw adapterErr;
   } finally {
+    drainRunPreparationPhases(run.id);
     // Never throws, so a failed cleanup below cannot keep the workers waiting.
     await releaseLiveNativeFinalization?.();
     try {

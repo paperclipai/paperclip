@@ -352,6 +352,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     })).rejects.toBe(initiating);
     expect(phases).toEqual(["instructions", "runtime_selection"]);
     expect(await coordinators(run.id)).toEqual([]);
+    expect(await db.select().from(completionContracts).where(eq(completionContracts.companyId, run.companyId))).toEqual([]);
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
   });
 

@@ -641,37 +641,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       });
       return requested.provider === "codex" ? { model: requested.model } : null;
     })();
-    const loadFreshExecutionInputs = () => Promise.allSettled([
-      context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
-        ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
-            db,
-            binding: {
-              companyId: agent.companyId,
-              issueId: issueRef.id,
-              runId: run.id,
-              agentId: agent.id,
-            },
-            contextSnapshot: context,
-          }))
-        : measureRunPhase("runtime_selection.interactions", () => materializeNativeInteractionResponses({
-            db,
-            companyId: agent.companyId,
-            issueId: issueRef.id,
-            runId: run.id,
-            agentId: agent.id,
-            interactionIds: Array.isArray(context.interactionIds)
-              ? [
-                  ...new Set([
-                    ...(interactionId ? [interactionId] : []),
-                    ...context.interactionIds.filter(
-                      (id): id is string => typeof id === "string",
-                    ),
-                  ]),
-                ]
-              : interactionId
-                ? [interactionId]
-                : [],
-          })),
+    const loadFreshReadOnlyInputs = () => Promise.allSettled([
       nativeRuntimeResolution.profile.backend === "claude_managed_agents_api"
         ? measureRunPhase("runtime_selection.profile", () => managedAgentProfileService(db).requireQualified(
             agent.companyId,
@@ -708,28 +678,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
           )
         : Promise.resolve(undefined),
-      (async () => {
-        const prepared = input.config.preparedInstructionsPromise
-          ? await input.config.preparedInstructionsPromise
-          : { runtimeConfig, instructionCopy };
-        return measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
-          db,
-          agent,
-          runId: run.id,
-          runtimeConfig: prepared.runtimeConfig,
-          runtimeSkillEntries,
-          instructionWorkingCopy: prepared.instructionCopy ? { rootPath: prepared.instructionCopy.executionRoot, entryPath: prepared.instructionCopy.entryFile, ...(isAgentDirectoryCopy(prepared.instructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
-        }));
-      })(),
       persistedExecutionWorkspace?.metadata?.nativeWorkspaceMigration
         ? readNativeWorkspaceMigration(db, { companyId: agent.companyId, id: nativeExecutionWorkspaceId })
         : Promise.resolve(null),
-      agent.adapterType === "paperclip_runner"
-        ? resolveAntigravitySwarmRun(db, {
-            companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
-            context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
-          })
-        : Promise.resolve(false as const),
       precomputedCodexModel
         ? measureRunPhase("runtime_selection.codex_cli_version", () => readRemoteCodexModelCliVersion({
             model: precomputedCodexModel.model,
@@ -739,16 +690,68 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           }))
         : Promise.resolve(null),
     ]);
-    const [completionContractResult, resumeStateResult, freshInputsResult, preparedInstructionsResult] = await Promise.allSettled([
-      loadCompletionContract(),
+    const [resumeStateResult, readOnlyInputsResult, preparedInstructionsResult] = await Promise.allSettled([
       loadResumeState(),
-      persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshExecutionInputs(),
+      persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshReadOnlyInputs(),
       input.config.preparedInstructionsPromise ?? Promise.resolve({ runtimeConfig, instructionCopy }),
     ]);
     if (preparedInstructionsResult.status === "rejected") throw preparedInstructionsResult.reason;
-    if (completionContractResult.status === "rejected") throw completionContractResult.reason;
     if (resumeStateResult.status === "rejected") throw resumeStateResult.reason;
-    if (freshInputsResult.status === "rejected") throw freshInputsResult.reason;
+    if (readOnlyInputsResult.status === "rejected") throw readOnlyInputsResult.reason;
+    const preparedRuntimeConfig = preparedInstructionsResult.value.runtimeConfig;
+    const preparedInstructionCopy = preparedInstructionsResult.value.instructionCopy;
+    const loadFreshPostInstructionInputs = () => Promise.allSettled([
+      context[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY]
+        ? measureRunPhase("runtime_selection.interactions", () => materializeExternalChatQuestionResponseInput({
+            db,
+            binding: {
+              companyId: agent.companyId,
+              issueId: issueRef.id,
+              runId: run.id,
+              agentId: agent.id,
+            },
+            contextSnapshot: context,
+          }))
+        : measureRunPhase("runtime_selection.interactions", () => materializeNativeInteractionResponses({
+            db,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            runId: run.id,
+            agentId: agent.id,
+            interactionIds: Array.isArray(context.interactionIds)
+              ? [
+                  ...new Set([
+                    ...(interactionId ? [interactionId] : []),
+                    ...context.interactionIds.filter(
+                      (id): id is string => typeof id === "string",
+                    ),
+                  ]),
+                ]
+              : interactionId
+                ? [interactionId]
+                : [],
+          })),
+      measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        db,
+        agent,
+        runId: run.id,
+        runtimeConfig: preparedRuntimeConfig,
+        runtimeSkillEntries,
+        instructionWorkingCopy: preparedInstructionCopy ? { rootPath: preparedInstructionCopy.executionRoot, entryPath: preparedInstructionCopy.entryFile, ...(isAgentDirectoryCopy(preparedInstructionCopy) ? { kind: "agent_files" as const } : {}) } : undefined,
+      })),
+      agent.adapterType === "paperclip_runner"
+        ? resolveAntigravitySwarmRun(db, {
+            companyId: agent.companyId, issueId: issueRef.id, runId: run.id, agent,
+            context, remote: executionTarget?.kind === "remote", planning: executionMode === "plan", workMode: issueRef.workMode ?? null,
+          })
+        : Promise.resolve(false as const),
+    ]);
+    const [completionContractResult, postInstructionInputsResult] = await Promise.allSettled([
+      loadCompletionContract(),
+      persistedNativeExecutionInput ? Promise.resolve(null) : loadFreshPostInstructionInputs(),
+    ]);
+    if (completionContractResult.status === "rejected") throw completionContractResult.reason;
+    if (postInstructionInputsResult.status === "rejected") throw postInstructionInputsResult.reason;
     const completionContract = completionContractResult.value;
     const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
     if (portable) pluginTaskDescription = portable.description;
@@ -849,18 +852,20 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       }
     } else {
       const [
-        interactionResponsesResult,
         managedProfileResult,
         agentCoreProfileResult,
         pinnedPlanResult,
         pinnedReviewContextResult,
         museBindingResult,
         dotBindingResult,
-        nativeRuntimeContextResult,
         workspaceMigrationResult,
-        antigravitySwarmResult,
         codexCliVersionResult,
-      ] = freshInputsResult.value!;
+      ] = readOnlyInputsResult.value!;
+      const [
+        interactionResponsesResult,
+        nativeRuntimeContextResult,
+        antigravitySwarmResult,
+      ] = postInstructionInputsResult.value!;
       const interactionResponses = unwrapSettled(interactionResponsesResult);
       const managedProfile = unwrapSettled(managedProfileResult);
       const agentCoreProfile = unwrapSettled(agentCoreProfileResult);
@@ -913,9 +918,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
             managedAiRuntime ? readNonEmptyString(resolvedConfig.model) ?? undefined : undefined,
           )
         : agent.adapterConfig;
-      const runnerHomeMode = runtimeConfig.homeMode === "preconfigured" && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+      const runnerHomeMode = preparedRuntimeConfig.homeMode === "preconfigured" && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
         && !supportsPaperclipRunnerPreconfiguredHome(projectedNativeProviderConfig, { companyId: agent.companyId })
-        ? "isolated" : runtimeConfig.homeMode;
+        ? "isolated" : preparedRuntimeConfig.homeMode;
       const nativeProviderConfig = agent.adapterType === "paperclip_runner" && runnerHomeMode !== undefined
         ? { ...parseObject(projectedNativeProviderConfig), homeMode: runnerHomeMode }
         : projectedNativeProviderConfig;
