@@ -5,7 +5,12 @@ import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
-import { accessService, heartbeatService, issueService } from "../services/index.js";
+import {
+  accessService,
+  heartbeatService,
+  issueService,
+} from "../services/index.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -404,7 +409,8 @@ export function activityRoutes(db: Db) {
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
-    const result = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
+    const result = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, withoutGoogle);
     res.json(await svc.withActorNames(result));
   });
 

@@ -7,6 +7,7 @@ import {
   agents,
   authUsers,
   companies,
+  companyMemberships,
   companySkills,
   companySkillSources,
   createDb,
@@ -19,6 +20,8 @@ import {
   issues,
   projectSkillSources,
   projects,
+  recordDatabases,
+  records,
 } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import {
@@ -31,6 +34,7 @@ import { activityService } from "../services/activity.ts";
 import { issueReadSqlCondition } from "../services/authorization.ts";
 import { issueService } from "../services/issues.ts";
 import { documentService } from "../services/documents.ts";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.ts";
 import { withSkillActor } from "../services/skill-access.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -80,6 +84,9 @@ describeEmbeddedPostgres("activity service", () => {
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(records);
+    await db.delete(recordDatabases);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -1003,6 +1010,16 @@ describeEmbeddedPostgres("activity service", () => {
           createdAt: new Date("2026-12-04T10:02:00Z"),
         },
         {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "record.created",
+          entityType: "record",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId, databasePath: "marketing/campaigns" },
+          createdAt: new Date("2026-12-04T10:02:30Z"),
+        },
+        {
           companyId: otherCompanyId,
           actorType: "agent",
           actorId: randomUUID(),
@@ -1012,17 +1029,30 @@ describeEmbeddedPostgres("activity service", () => {
           details: { sourceIssueId: issueId },
           createdAt: new Date("2026-12-04T10:03:00Z"),
         },
+        {
+          companyId: otherCompanyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "record.created",
+          entityType: "record",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:03:30Z"),
+        },
       ]);
 
       const service = activityService(db);
       const scoped = await service.forIssue(issueId, undefined, companyId);
       const inferred = await service.forIssue(issueId);
+      const batched = await service.forIssues(companyId, [issueId]);
       expect(scoped.map((row) => row.action)).toEqual([
+        "record.created",
         "company.skill_created",
         "project.created",
         "issue.updated",
       ]);
       expect(inferred.map((row) => row.id)).toEqual(scoped.map((row) => row.id));
+      expect((batched.get(issueId) ?? []).map((row) => row.id)).toEqual(scoped.map((row) => row.id));
     });
   });
 
@@ -1650,5 +1680,179 @@ describeEmbeddedPostgres("activity service", () => {
       await svc.inputFactsForIssue(companyId, ordinaryIssueId, [recentCommentId]),
     );
     expect(capturedFacts.queries[0]!.query.toLowerCase()).toMatch(/"created_at"\s*>=/);
+  });
+
+  it("redacts restricted record metadata in issue activity for actors lacking record-database read access", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const restrictedDbId = randomUUID();
+    const openDbId = randomUUID();
+    const restrictedRecordId = randomUUID();
+    const openRecordId = randomUUID();
+    const fallbackOpenRecordId = randomUUID();
+    const memberUserId = `member-${randomUUID()}`;
+    const ownerUserId = `owner-${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Record Authz Co",
+      issuePrefix: `R${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: memberUserId,
+        membershipRole: "member",
+        status: "active",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: ownerUserId,
+        membershipRole: "owner",
+        status: "active",
+      },
+    ]);
+    await db.insert(recordDatabases).values([
+      {
+        id: restrictedDbId,
+        companyId,
+        path: "finance/secret-budgets",
+        name: "Secret Budgets",
+        singularName: "Budget",
+        accessMode: "restricted",
+        createdByUserId: ownerUserId,
+      },
+      {
+        id: openDbId,
+        companyId,
+        path: "marketing/deliverables",
+        name: "Deliverables",
+        singularName: "Deliverable",
+        accessMode: "company_open",
+        createdByUserId: ownerUserId,
+      },
+    ]);
+    await db.insert(records).values({
+      id: fallbackOpenRecordId,
+      companyId,
+      databaseId: openDbId,
+      title: "Fallback Lookup Record",
+      createdByUserId: ownerUserId,
+    });
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: randomUUID(),
+        action: "record.attachment_uploaded",
+        entityType: "record",
+        entityId: restrictedRecordId,
+        details: {
+          sourceIssueId: issueId,
+          databaseId: restrictedDbId,
+          databasePath: "finance/secret-budgets",
+          recordKey: "fy26-comp-plan",
+          filename: "executive-salaries.pdf",
+          propertyKeys: ["salary", "bonus"],
+        },
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: randomUUID(),
+        action: "record.created",
+        entityType: "record",
+        entityId: openRecordId,
+        details: {
+          sourceIssueId: issueId,
+          databaseId: openDbId,
+          databasePath: "marketing/deliverables",
+          recordKey: "launch-thread",
+        },
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: randomUUID(),
+        action: "record.updated",
+        entityType: "record",
+        entityId: fallbackOpenRecordId,
+        details: {
+          sourceIssueId: issueId,
+          recordKey: "fallback-lookup",
+        },
+      },
+    ]);
+
+    const rawRows = await activityService(db).forIssue(issueId, 50, companyId);
+    expect(rawRows).toHaveLength(3);
+
+    // 1. Issue-scoped agent token without standard company_scope:read gets all record rows redacted
+    const scopedAgentActor = {
+      type: "agent" as const,
+      agentId: randomUUID(),
+      companyId,
+      keyScope: { kind: "low_trust_issue" as const, issueId },
+    };
+    const scopedResult = await redactUnauthorizedRecordActivityRows(
+      db,
+      scopedAgentActor as Parameters<typeof redactUnauthorizedRecordActivityRows>[1],
+      companyId,
+      rawRows,
+    );
+    for (const row of scopedResult) {
+      expect(row.details).toEqual({ sourceIssueId: issueId, redacted: true });
+    }
+
+    // 2. Company member without restricted-database grant gets restricted row redacted, open row preserved
+    const memberActor = {
+      type: "board" as const,
+      userId: memberUserId,
+      companyIds: [companyId],
+      source: "session" as const,
+      isInstanceAdmin: false,
+    };
+    const memberResult = await redactUnauthorizedRecordActivityRows(
+      db,
+      memberActor,
+      companyId,
+      rawRows,
+    );
+    const restrictedForMember = memberResult.find((r) => r.entityId === restrictedRecordId);
+    const openForMember = memberResult.find((r) => r.entityId === openRecordId);
+    const fallbackOpenForMember = memberResult.find((r) => r.entityId === fallbackOpenRecordId);
+    expect(restrictedForMember?.details).toEqual({ sourceIssueId: issueId, redacted: true });
+    expect(openForMember?.details).toMatchObject({
+      sourceIssueId: issueId,
+      databasePath: "marketing/deliverables",
+      recordKey: "launch-thread",
+    });
+    expect(fallbackOpenForMember?.details).toMatchObject({
+      sourceIssueId: issueId,
+      recordKey: "fallback-lookup",
+    });
+
+    // 3. Company owner retains full metadata on both restricted and open databases
+    const ownerActor = {
+      type: "board" as const,
+      userId: ownerUserId,
+      companyIds: [companyId],
+      source: "session" as const,
+      isInstanceAdmin: false,
+    };
+    const ownerResult = await redactUnauthorizedRecordActivityRows(
+      db,
+      ownerActor,
+      companyId,
+      rawRows,
+    );
+    const restrictedForOwner = ownerResult.find((r) => r.entityId === restrictedRecordId);
+    expect(restrictedForOwner?.details).toMatchObject({
+      sourceIssueId: issueId,
+      databasePath: "finance/secret-budgets",
+      filename: "executive-salaries.pdf",
+    });
   });
 });

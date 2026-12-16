@@ -46,6 +46,7 @@ import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { activityService } from "../services/activity.js";
+import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { listIssueNavigationState, listIssueReadAuthzRows, listIssueSummaries } from "../services/issue-summaries.js";
 import { listIssueStatusBlockerAttention } from "../services/issue-status-presentation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
@@ -9099,7 +9100,14 @@ export function issueRoutes(
         for (const row of rows) flatRows.push(row);
       }
       const namedFlat = flatRows.length > 0
-        ? await activitySvc.withActorNames(await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows))
+        ? await activitySvc.withActorNames(
+            await redactUnauthorizedRecordActivityRows(
+              db,
+              req.actor,
+              companyId,
+              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
+            ),
+          )
         : [];
       const namedByIssue = new Map<string, typeof namedFlat>();
       let offset = 0;
@@ -9217,6 +9225,7 @@ export function issueRoutes(
         ? Promise.resolve(preloaded.recentActivity)
         : activitySvc.forIssue(issue.id, 50, issue.companyId)
             .then(rows => withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows))
+            .then(rows => redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, rows))
             .then(rows => activitySvc.withActorNames(rows)),
       (preloaded?.recentRuns !== undefined
         ? Promise.resolve(preloaded.recentRuns)

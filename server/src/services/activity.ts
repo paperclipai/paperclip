@@ -719,13 +719,32 @@ export function activityService(db: Db) {
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),
         );
+      const recordBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "record"),
+            inArray(activityLog.action, [
+              "record.created",
+              "record.upserted",
+              "record.updated",
+              "record.document_updated",
+              "record.attachment_uploaded",
+              "record.relations_linked",
+            ]),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
       const combined = limit === undefined
-        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase)
+        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase)
           .orderBy(...orderCols)
         : unionAll(
             issueBranchBase.orderBy(...orderCols).limit(limit),
             projectBranchBase.orderBy(...orderCols).limit(limit),
             skillBranchBase.orderBy(...orderCols).limit(limit),
+            recordBranchBase.orderBy(...orderCols).limit(limit),
           )
           .orderBy(...orderCols)
           .limit(limit);
