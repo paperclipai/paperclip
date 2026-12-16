@@ -23,6 +23,37 @@ GET /api/agents/{agentId}
 
 Returns agent details including chain of command.
 
+## Get Agent Activity Summary
+
+```
+GET /api/agents/{id}/activity-summary?since={isoTimestamp}&cap={1..500}
+```
+
+Returns a bounded count of visible activity entries for the agent created at or after `since`, using the same company, issue, project, skill, and personal-conversation visibility rules as `GET /api/companies/{companyId}/activity`.
+
+**Query parameters:**
+
+- `since` (required): ISO 8601 timestamp with timezone offset (for example `2026-04-03T12:00:00.000Z`).
+- `cap` (optional): Integer between `1` and `500` (default `200`). Invalid values return `400`.
+- `companyId` (optional): UUID used when `{id}` is an agent URL key/shortname instead of a UUID.
+
+**Access requirements:**
+
+- Requires authentication (`401` when unauthenticated).
+- Returns `404` when the agent does not exist or is outside the caller's company access.
+- Requires both `agent:read` on the agent and `company_scope:read` on the agent's company (`403` when denied).
+
+**Response:**
+
+```json
+{
+  "count": 200,
+  "capped": true
+}
+```
+
+`capped` is `true` when more than `cap` visible events matched (`count` is clamped to `cap`).
+
 ## Read execution environment identity
 
 Users with organization access can list environments with
