@@ -15,6 +15,12 @@ import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js
 import { antigravityReleasePending } from "./antigravity-release.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
 import { setupProbeFailure } from "./setup-probe-failure.js";
+import { logger } from "../../middleware/logger.js";
+
+// Fixed prefixes of the Runner's own shutdown facts. Anything else, such as
+// process output, can carry provider content and is never logged.
+const SHUTDOWN_FACTS = ["native_session_settlement_incomplete ", "provider suffix did not prove durable drain",
+  "runner did not prove durable suspension", "runner suspension proven from its durable state"];
 
 /** Core verifies a real Runner; providers only implement their task API. */
 export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTestContext,
@@ -75,6 +81,12 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       environment: {},
       transportOptions: {
         ...owner.driver, runnerArtifact: description.runner,
+        onDiagnostic: message => {
+          if (SHUTDOWN_FACTS.some(prefix => message.startsWith(prefix))) {
+            logger.warn({ provider: profile.provider, environmentLeaseId: target.leaseId, probeRunId: binding.runId, detail: message.slice(0, 4_096) },
+              "native account test shutdown is unconfirmed");
+          }
+        },
         ...(profile.provider === "opencode" ? { opencodePermissionMode: "deny" } : {}),
         ...(profile.provider === "acpx" ? { acpxAgent: profile.acpxAgent, acpxPermissionMode: "deny-all", acpxPermissionModePinned: true,
           ...(profile.acpxAgent === "pi" ? { piThinkingLevel: resolvePaperclipRunnerPiThinkingLevel("acpx", "pi", context.config.piThinkingLevel) } : {}),

@@ -132,6 +132,15 @@ describe("lifecycle failure diagnostics", () => {
     await worker.stop();
   });
 
+  it("says that the environment is still getting ready without calling it a failure", () => {
+    const context = { stage: "host" as const, phase: "verifying" as const };
+    const error = Object.assign(new Error("private detail"), { code: "test_environment_starting" });
+    expect(lifecycleVerificationNeedsRetry(context, error)).toBe(false);
+    const message = lifecycleFailureMessage(context, error);
+    expect(message).toMatch(/^The agent's environment is taking longer than usual to get ready\./);
+    expect(message).not.toMatch(/failed|administrator|private/);
+  });
+
   it("does not treat prototype properties as allowed failure codes", () => {
     expect(lifecycleFailureMessage({ stage: "host", phase: "verifying" }, { code: "toString" }))
       .toContain("Paperclip could not complete this step");

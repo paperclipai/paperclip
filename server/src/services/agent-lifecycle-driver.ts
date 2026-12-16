@@ -10,8 +10,13 @@ import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
+import { NATIVE_PROBE_CLEANUP_PENDING, isNativeProbeCleanupPending } from "./ai-connection-runtime.js";
+import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+
+// Waits of 2, 4, 8, 16, 32 and 60 seconds stay quiet; later ones tell the user.
+const MAX_QUIET_CLEANUP_PASSES = 6;
 
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
@@ -68,7 +73,18 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
       return result.status;
     },
     async runHost(agent) {
-      if (agent.lifecycleState === "verifying") return verify(agent);
+      if (agent.lifecycleState === "verifying") {
+        try { return await verify(agent); }
+        catch (error) {
+          if (!isNativeProbeCleanupPending(error)) throw error;
+          // The test ended before its Runner was seen to stop. That says nothing
+          // about the configuration, so setup continues instead of failing.
+          const passes = agent.lifecycleOperation?.pendingPasses ?? 0;
+          logger.info({ agentId: agent.id, companyId: agent.companyId, passes }, "agent verification is waiting for its test to shut down");
+          if (passes < MAX_QUIET_CLEANUP_PASSES) return { pending: NATIVE_PROBE_CLEANUP_PENDING };
+          throw Object.assign(new Error("The agent's environment is not ready yet", { cause: error }), { code: "test_environment_starting" });
+        }
+      }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {
         const ids = agent.lifecycleState === "pausing" ? [agent.id]
           : [agent.id, ...listInvalidOrgChainDescendantIds(agent.id,

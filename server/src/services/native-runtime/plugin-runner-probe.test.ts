@@ -16,6 +16,7 @@ import { bindRunnerLaunchResources, createRunnerProviderLaunch, runnerLaunchRequ
 import type { PluginEnvironmentTaskOperation, PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
 import { probePluginRunnerEnvironment } from "./plugin-runner-probe.js";
+import { logger } from "../../middleware/logger.js";
 
 // Provider ingress TLS/reconnect is tested separately. This fixture connects
 // the real PRP authority and Runner over loopback without a provider account.
@@ -64,6 +65,25 @@ describe("plugin Runner setup", () => {
       physical = true; await failure.retryCleanup!();
       await expect(fsStat(root!)).rejects.toMatchObject({ code: "ENOENT" });
     } finally { probe.mockRestore(); if (root) await rm(root, { recursive: true, force: true }); }
+  });
+  it("records why a test's shutdown is unconfirmed, without other Runner output", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    const probe = vi.spyOn(runnerRuntime, "probeNativeRunnerEnvironment").mockImplementation(async input => {
+      input.transportOptions!.onDiagnostic!("private provider output");
+      input.transportOptions!.onDiagnostic!('native_session_settlement_incomplete {"providerDrained":false}');
+      await input.onCleanupConfirmed?.();
+      return { provider: "opencode", providerDriver: "opencode_server", effectiveModel: "openrouter/fixture/model", helloProbePassed: true };
+    });
+    try {
+      await probePluginRunnerEnvironment({ companyId: "fixture-company", adapterType: "paperclip_runner", config: { provider: "opencode", model: "openrouter/fixture/model" },
+        executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "probe-lease",
+          runnerTaskProbe: { runId: "probe-run", sessionId: "probe-session" },
+          runnerTask: async () => ({ kind: "description", launchPreparationVersion: 1, projectAuthCheckVersion: 1, taskId: "probe-task", runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } }),
+        } } as Parameters<typeof probePluginRunnerEnvironment>[0]);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith({ provider: "opencode", environmentLeaseId: "probe-lease", probeRunId: "probe-run",
+        detail: 'native_session_settlement_incomplete {"providerDrained":false}' }, expect.any(String));
+    } finally { probe.mockRestore(); warn.mockRestore(); }
   });
   it.each([
     { config: { provider: "acpx", acpxAgent: "pi", model: "fixture-model", piThinkingLevel: "high" }, options: { transportOptions: { acpxAgent: "pi", piThinkingLevel: "high" } } },
