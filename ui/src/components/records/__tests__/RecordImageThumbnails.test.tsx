@@ -8,6 +8,7 @@ import type {
   RecordColumn,
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
+import { stripArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
 import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPreviewDialog";
@@ -368,5 +369,26 @@ describe("Records image thumbnail sizing", () => {
     const downloadLink = links.find((a) => a.textContent?.includes("Download"));
     expect(openLink?.getAttribute("href")).toBe("/api/assets/asset-1/content");
     expect(downloadLink?.getAttribute("href")).toBe("/api/assets/asset-1/content");
+  });
+
+  it("stripArtifactThumbnailSize removes only ?size= on local content paths while preserving params, hashes, and external URLs", () => {
+    expect(stripArtifactThumbnailSize("/api/assets/a1/content?size=512")).toBe(
+      "/api/assets/a1/content",
+    );
+    expect(stripArtifactThumbnailSize("/api/attachments/a2/content?size=128#frag")).toBe(
+      "/api/attachments/a2/content#frag",
+    );
+    expect(stripArtifactThumbnailSize("/api/assets/a1/content?foo=1&size=96&bar=2#top")).toBe(
+      "/api/assets/a1/content?foo=1&bar=2#top",
+    );
+    expect(stripArtifactThumbnailSize("/api/assets/a1/content?download=1")).toBe(
+      "/api/assets/a1/content?download=1",
+    );
+    expect(stripArtifactThumbnailSize("https://cdn.example.com/photo.png?size=large")).toBe(
+      "https://cdn.example.com/photo.png?size=large",
+    );
+    expect(stripArtifactThumbnailSize("/api/files/photo.png?size=64")).toBe(
+      "/api/files/photo.png?size=64",
+    );
   });
 });

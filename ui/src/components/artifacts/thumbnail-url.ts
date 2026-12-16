@@ -2,6 +2,25 @@ import { resolveAssetThumbnailSize } from "@paperclipai/shared";
 
 const LOCAL_THUMBNAIL_CONTENT_PATH_PATTERN = /^\/api\/(?:attachments|assets)\/[^/?#]+\/content$/;
 
+interface ParsedLocalContentUrl {
+  pathname: string;
+  params: URLSearchParams;
+  hash: string;
+}
+
+function parseLocalContentUrl(url: string): ParsedLocalContentUrl | null {
+  const trimmed = url.trim();
+  if (!trimmed.startsWith("/api/")) return null;
+  const hashIndex = trimmed.indexOf("#");
+  const hash = hashIndex === -1 ? "" : trimmed.slice(hashIndex);
+  const beforeHash = hashIndex === -1 ? trimmed : trimmed.slice(0, hashIndex);
+  const queryIndex = beforeHash.indexOf("?");
+  const pathname = queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex);
+  if (!LOCAL_THUMBNAIL_CONTENT_PATH_PATTERN.test(pathname)) return null;
+  const search = queryIndex === -1 ? "" : beforeHash.slice(queryIndex + 1);
+  return { pathname, params: new URLSearchParams(search), hash };
+}
+
 /**
  * Append `?size=<bucket>` to local `/api/attachments/<id>/content` or
  * `/api/assets/<id>/content` URLs when not already sized (and not a forced
@@ -13,19 +32,11 @@ export function withArtifactThumbnailSize(
   requestedPx: number,
 ): string | null | undefined {
   if (!url) return url;
-  const trimmed = url.trim();
-  if (!trimmed.startsWith("/api/")) return url;
-  const hashIndex = trimmed.indexOf("#");
-  const hash = hashIndex === -1 ? "" : trimmed.slice(hashIndex);
-  const beforeHash = hashIndex === -1 ? trimmed : trimmed.slice(0, hashIndex);
-  const queryIndex = beforeHash.indexOf("?");
-  const pathname = queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex);
-  if (!LOCAL_THUMBNAIL_CONTENT_PATH_PATTERN.test(pathname)) return url;
-  const search = queryIndex === -1 ? "" : beforeHash.slice(queryIndex + 1);
-  const params = new URLSearchParams(search);
-  if (params.has("size") || params.has("download")) return url;
-  params.set("size", String(resolveAssetThumbnailSize(requestedPx)));
-  return `${pathname}?${params.toString()}${hash}`;
+  const parsed = parseLocalContentUrl(url);
+  if (!parsed) return url;
+  if (parsed.params.has("size") || parsed.params.has("download")) return url;
+  parsed.params.set("size", String(resolveAssetThumbnailSize(requestedPx)));
+  return `${parsed.pathname}?${parsed.params.toString()}${parsed.hash}`;
 }
 
 /**
@@ -35,18 +46,9 @@ export function withArtifactThumbnailSize(
  * External URLs and non-content paths are returned unchanged.
  */
 export function stripArtifactThumbnailSize(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed.startsWith("/api/")) return url;
-  const hashIndex = trimmed.indexOf("#");
-  const hash = hashIndex === -1 ? "" : trimmed.slice(hashIndex);
-  const beforeHash = hashIndex === -1 ? trimmed : trimmed.slice(0, hashIndex);
-  const queryIndex = beforeHash.indexOf("?");
-  if (queryIndex === -1) return url;
-  const pathname = beforeHash.slice(0, queryIndex);
-  if (!LOCAL_THUMBNAIL_CONTENT_PATH_PATTERN.test(pathname)) return url;
-  const params = new URLSearchParams(beforeHash.slice(queryIndex + 1));
-  if (!params.has("size")) return url;
-  params.delete("size");
-  const remaining = params.toString();
-  return `${pathname}${remaining ? `?${remaining}` : ""}${hash}`;
+  const parsed = parseLocalContentUrl(url);
+  if (!parsed || !parsed.params.has("size")) return url;
+  parsed.params.delete("size");
+  const remaining = parsed.params.toString();
+  return `${parsed.pathname}${remaining ? `?${remaining}` : ""}${parsed.hash}`;
 }
