@@ -317,9 +317,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       const secretKeys = new Set<string>(cached.secretKeys);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
-      const cachedObsMode: WarmTurnObservabilityCacheMode =
-        cached.observabilityMode ?? (cached.observabilityEnabled ? "enabled" : "disabled");
-      const observabilityPromise = cachedObsMode === "enabled"
+      const cachedObs = cached.observabilityCache;
+      const observabilityPromise = cachedObs.mode === "enabled"
         ? agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
             .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"))
         : Promise.resolve(null);
@@ -394,20 +393,16 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       });
       const resolvedObsSnapshot = await observabilityPromise;
       const harness = agentHarnessType(agent.adapterType, cached.runtimeConfig);
-      let observability = cached.observability;
-      if (cachedObsMode === "enabled" && resolvedObsSnapshot) {
+      let observability = cachedObs.mode === "disabled" ? cachedObs.observability : undefined;
+      if (cachedObs.mode === "enabled" && resolvedObsSnapshot) {
         observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
           ? agentObservabilityLaunch(resolvedObsSnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id })
           : undefined;
         await reportUnavailableObservability(resolvedObsSnapshot);
-      } else if (cachedObsMode === "unavailable_deterministic" && cached.observabilityUnavailable) {
-        await reportUnavailableObservability({
-          state: "unavailable",
-          companyId: agent.companyId,
-          reason: cached.observabilityUnavailable.reason,
-          revision: cached.observabilityUnavailable.revision,
-          compatibilityKey: "",
-        } as ResolvedAgentObservability);
+      } else if (cachedObs.mode === "unavailable_deterministic") {
+        await reportUnavailableObservability(
+          unavailableAgentObservability(agent.companyId, cachedObs.reason, cachedObs.revision),
+        );
       }
       if (observability) {
         identityRedactor.values.push(...observabilitySecretValues(observability));
@@ -864,15 +859,18 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   await reportUnavailableObservability(observabilitySnapshot);
   onIdentityRedactorPrepared(identityRedactor);
   if (agentIdentity) secretKeys.add("PAPERCLIP_AGENT_PRIVATE_KEY");
-  const isDeterministicUnavailableObs =
-    observabilitySnapshot.state === "unavailable" &&
-    (observabilitySnapshot.reason === "unsupported_harness" || observabilitySnapshot.reason === "unsupported_home_mode");
-  const observabilityMode: WarmTurnObservabilityCacheMode =
+  const observabilityCache =
     observabilitySnapshot.state === "disabled"
-      ? "disabled"
-      : isDeterministicUnavailableObs
-        ? "unavailable_deterministic"
-        : "enabled";
+      ? ({ mode: "disabled", observability } as const)
+      : observabilitySnapshot.state === "unavailable" &&
+          (observabilitySnapshot.reason === "unsupported_harness" || observabilitySnapshot.reason === "unsupported_home_mode")
+        ? ({
+            mode: "unavailable_deterministic",
+            reason: observabilitySnapshot.reason,
+            revision: observabilitySnapshot.revision,
+          } as const)
+        : ({ mode: "enabled" } as const);
+  const observabilityMode: WarmTurnObservabilityCacheMode = observabilityCache.mode;
   if (
     warmEligible &&
     !hasStoredVersions &&
@@ -941,12 +939,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         runtimeSkillEntries,
         runtimeConfig: cachedRuntimeConfig,
         agentIdentity,
-        observability: observabilityMode === "disabled" ? observability : undefined,
-        observabilityEnabled: observabilityMode === "enabled",
-        observabilityMode,
-        observabilityUnavailable: isDeterministicUnavailableObs
-          ? { reason: observabilitySnapshot.reason ?? "unsupported_harness", revision: observabilitySnapshot.revision }
-          : null,
+        observabilityCache,
         connectionInstructions: preparedInstructions.value,
         connectorSkillInstructions: connectorDelivery.instructions ?? null,
         mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
@@ -969,13 +962,17 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         stored: false, reason: skip.reason, changedFields, detail: skip.detail, observabilityMode,
       }));
     }
-  } else if (warmEligible && warmCacheKey) {
+  } else {
     const nowMs = Date.now();
+    const skipReason = !warmEligible
+      ? `ineligible:${warmIneligibilityReason ?? "unknown"}`
+      : hasStoredVersions
+        ? "stored_skill_versions"
+        : "missing_pre_ai_snapshot";
     nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: nowMs, endedAtMs: nowMs,
-      stored: false, reason: hasStoredVersions ? "stored_skill_versions" : "missing_pre_ai_snapshot",
-      observabilityMode,
+      stored: false, reason: skipReason, observabilityMode,
     }));
   }
   return {

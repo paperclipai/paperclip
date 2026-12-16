@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import type { AiConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
+import type { AgentObservabilityUnavailableReason, AiConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import type { agentIdentityService } from "../agent-identity.js";
 import type { agentObservabilityLaunch } from "../agent-observability-launch.js";
@@ -53,6 +53,15 @@ export interface WarmTurnPrepareRevisionFingerprint {
 
 export type WarmTurnObservabilityCacheMode = "disabled" | "enabled" | "unavailable_deterministic";
 
+export type WarmTurnObservabilityCacheState =
+  | { mode: "disabled"; observability: AgentObservabilityLaunchConfig | undefined }
+  | { mode: "enabled" }
+  | {
+      mode: "unavailable_deterministic";
+      reason: AgentObservabilityUnavailableReason;
+      revision: string | null;
+    };
+
 export interface WarmTurnExecutionConfigurationSnapshot {
   mergedConfig: Record<string, unknown>;
   configSnapshot: ExecutionWorkspaceConfigSnapshot;
@@ -66,10 +75,7 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   runtimeSkillEntries: CompanySkillRuntimeEntry[];
   runtimeConfig: Record<string, unknown>;
   agentIdentity: ResolvedAgentIdentity | undefined;
-  observability: AgentObservabilityLaunchConfig | undefined;
-  observabilityEnabled?: boolean;
-  observabilityMode?: WarmTurnObservabilityCacheMode;
-  observabilityUnavailable?: { reason: string; revision: string | null } | null;
+  observabilityCache: WarmTurnObservabilityCacheState;
   connectionInstructions: ConnectionInstructionsSnapshot | null;
   connectorSkillInstructions: string | null;
   mcpAppContext: unknown;
@@ -206,6 +212,13 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
     const environmentExpr = params.selectedEnvironmentId && /^[0-9a-f-]{36}$/i.test(params.selectedEnvironmentId)
       ? sql`(SELECT coalesce(status, '') || ':' || coalesce(driver, '') || ':' || md5(coalesce(config::text, '') || ':' || coalesce(env_vars::text, '') || ':' || coalesce(metadata::text, '')) FROM environments WHERE id = ${params.selectedEnvironmentId}::uuid)`
       : sql`''::text`;
+    const bindingAppliesToAgent = sql`(target_type != 'agent' OR target_id = ${params.agentId}::text)`;
+    const profileBoundToAgent = (profileIdRef: ReturnType<typeof sql.raw>) => sql`EXISTS (
+      SELECT 1 FROM tool_profile_bindings b
+      WHERE b.company_id = ${params.companyId}::uuid
+        AND b.profile_id = ${profileIdRef}
+        AND (b.target_type != 'agent' OR b.target_id = ${params.agentId}::text)
+    )`;
 
     const rows = await db.execute<Record<string, unknown>>(sql`
       SELECT
@@ -220,11 +233,11 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_connections WHERE company_id = ${params.companyId}::uuid) AS tool_connections_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM connection_grants WHERE company_id = ${params.companyId}::uuid) AS connection_grants_rev,
         (SELECT coalesce(md5(string_agg(grant_id::text || ':' || subject_type || ':' || subject_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_members WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(md5(string_agg(grant_id::text || ':' || agent_id::text, ',' ORDER BY id)), '') || ':' || count(*)::text FROM connection_grant_delegations WHERE company_id = ${params.companyId}::uuid AND agent_id = ${params.agentId}::uuid) AS connection_grant_access_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid AND (target_type != 'agent' OR target_id = ${params.agentId}::text)) AS tool_profile_bindings_rev,
-        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries WHERE company_id = ${params.companyId}::uuid AND profile_id IN (SELECT profile_id FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid AND (target_type != 'agent' OR target_id = ${params.agentId}::text))) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid AND (target_type != 'agent' OR target_id = ${params.agentId}::text)) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_bindings WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) AS tool_profile_bindings_rev,
+        (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_policies WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profiles tp WHERE tp.company_id = ${params.companyId}::uuid AND ${profileBoundToAgent(sql.raw("tp.id"))}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_profile_entries tpe WHERE tpe.company_id = ${params.companyId}::uuid AND ${profileBoundToAgent(sql.raw("tpe.profile_id"))}) || '|' || (SELECT coalesce(md5(string_agg(connection_id::text || ':' || target_type || ':' || target_id, ',' ORDER BY id)), '') || ':' || count(*)::text FROM tool_connection_installs WHERE company_id = ${params.companyId}::uuid AND ${bindingAppliesToAgent}) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_catalog_entries WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_gateways WHERE company_id = ${params.companyId}::uuid) || '|' || (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_applications WHERE company_id = ${params.companyId}::uuid) AS tool_auth_policies_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM tool_mcp_skills WHERE company_id = ${params.companyId}::uuid) AS tool_mcp_skills_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text || ':' || coalesce(md5(string_agg(principal_type || ':' || principal_id || ':' || status || ':' || coalesce(membership_role, ''), ',' ORDER BY id)), '') FROM company_memberships WHERE company_id = ${params.companyId}::uuid) AS company_memberships_rev,
-        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid AND (assigned_agent_id IS NULL OR assigned_agent_id = ${params.agentId}::uuid)) AS chat_endpoints_rev,
+        (SELECT coalesce(md5(string_agg(id::text || ':' || coalesce(connection_id::text, '') || ':' || coalesce(provider, '') || ':' || coalesce(status, '') || ':' || coalesce(assigned_agent_id::text, '') || ':' || coalesce(sponsor_user_id, '') || ':' || coalesce(publication_mode, '') || ':' || coalesce(external_execution_policy, '') || ':' || coalesce(communication_instructions, '') || ':' || coalesce(execution_defaults::text, ''), ',' ORDER BY id)), '') || ':' || count(*)::text FROM chat_endpoints WHERE company_id = ${params.companyId}::uuid AND assigned_agent_id = ${params.agentId}::uuid) AS chat_endpoints_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || coalesce(max(revision_id::text), '') || ':' || count(*)::text FROM agent_instruction_heads WHERE agent_id = ${params.agentId}::uuid AND company_id = ${params.companyId}::uuid) AS instruction_head_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM instance_settings) AS instance_settings_rev,
         (SELECT coalesce(project_id::text, '') || ':' || coalesce(work_mode, '') || ':' || coalesce(assignee_agent_id::text, '') || ':' || coalesce(md5(coalesce(description, '')), '') || ':' || coalesce(md5(coalesce(assignee_adapter_overrides::text, '')), '') FROM issues WHERE id = ${params.issueId}::uuid AND company_id = ${params.companyId}::uuid) AS issue_config_rev,
@@ -316,8 +329,14 @@ export function cloneWarmTurnExecutionConfigurationSnapshot(
     runtimeSkillEntries: structuredClone(snapshot.runtimeSkillEntries),
     runtimeConfig: structuredClone(snapshot.runtimeConfig),
     agentIdentity: snapshot.agentIdentity ? { ...snapshot.agentIdentity } : undefined,
-    observability: snapshot.observability ? structuredClone(snapshot.observability) : undefined,
-    observabilityUnavailable: snapshot.observabilityUnavailable ? { ...snapshot.observabilityUnavailable } : null,
+    observabilityCache: snapshot.observabilityCache.mode === "disabled"
+      ? {
+          mode: "disabled",
+          observability: snapshot.observabilityCache.observability
+            ? structuredClone(snapshot.observabilityCache.observability)
+            : undefined,
+        }
+      : { ...snapshot.observabilityCache },
     connectionInstructions: snapshot.connectionInstructions ? { ...snapshot.connectionInstructions } : null,
     mcpAppContext: structuredClone(snapshot.mcpAppContext),
     skillSnapshotPatch: snapshot.skillSnapshotPatch ? structuredClone(snapshot.skillSnapshotPatch) : null,
@@ -619,6 +638,10 @@ export function recordWarmPrepareCacheStoreTelemetry(params: {
     },
     params.stored ? "WarmTurnPrepareCache stored" : "WarmTurnPrepareCache store skipped",
   );
+  const changedFieldsText = params.changedFields?.length
+    ? params.changedFields.join(",").slice(0, 120)
+    : undefined;
+  const detailText = params.detail ? params.detail.slice(0, 120) : undefined;
   return {
     name: "warm_prepare_cache.store",
     parentName: "task.prepare",
@@ -626,10 +649,10 @@ export function recordWarmPrepareCacheStoreTelemetry(params: {
     endedAtMs: params.endedAtMs,
     attributes: {
       stored: params.stored,
-      skipReason: params.stored ? "" : params.reason,
-      reason: params.reason,
-      ...(params.changedFields?.length ? { changedFields: params.changedFields.join(",") } : {}),
-      ...(params.detail ? { detail: params.detail } : {}),
+      skipReason: (params.stored ? "" : params.reason).slice(0, 120),
+      reason: params.reason.slice(0, 120),
+      ...(changedFieldsText ? { changedFields: changedFieldsText } : {}),
+      ...(detailText ? { detail: detailText } : {}),
       ...(params.observabilityMode ? { observabilityMode: params.observabilityMode } : {}),
     },
   };
