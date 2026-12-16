@@ -2780,7 +2780,7 @@ export function agentRoutes(
     for (const location of instructionLocationPaths(after, adapterTypes)) {
       if (location.key === "instructionsFilePath" || location.key === "instructionsRootPath") continue;
       if (asNonEmptyString(after[location.key]) === asNonEmptyString(before[location.key])) continue;
-      if (!(await permittedInstructionsRoot(proposed, location.absolute))) {
+      if (location.absolute === null || !(await permittedInstructionsRoot(proposed, location.absolute))) {
         throw unprocessable("This instance keeps agent instructions in managed storage.");
       }
     }

@@ -23,18 +23,23 @@ export async function permittedInstructionsConfig(
   if (!(await hostCommandsRestricted())) return { config, omitted: false, blocked: false };
   const locations = instructionLocationPaths(config, adapterType ? [adapterType] : []);
   if (locations.length === 0) return { config, omitted: false, blocked: false };
-  const permitted = (candidate: string) => permittedInstructionsRoot(agent, candidate);
+  const permitted = async (absolute: string | null) => absolute !== null && (await permittedInstructionsRoot(agent, absolute));
   if ((await Promise.all(locations.map((location) => permitted(location.absolute)))).every(Boolean)) {
     return { config, omitted: false, blocked: false };
   }
-  const next = { ...config };
+  const locationKeys = new Set(locations.map((location) => location.key));
   const root = resolveManagedInstructionsRoot(agent);
   const state = deriveBundleState({ ...agent, adapterConfig: config });
   const entry = path.resolve(root, state.entryFile);
   if (agentInstructionsBundleMode({ ...agent, adapterConfig: config }) === "managed" && await permitted(entry)) {
-    return { config: { ...next, [ROOT_KEY]: root, [FILE_KEY]: entry }, omitted: false, blocked: false };
+    const managed = { ...config };
+    for (const key of locationKeys) delete managed[key];
+    managed[ROOT_KEY] = root;
+    managed[FILE_KEY] = entry;
+    return { config: managed, omitted: false, blocked: false };
   }
-  for (const key of new Set([MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY, ...locations.map((location) => location.key)])) delete next[key];
+  const next = { ...config };
+  for (const key of new Set([MODE_KEY, ROOT_KEY, ENTRY_KEY, FILE_KEY, ...locationKeys])) delete next[key];
   if (await externalInstructionsHaveContent(agent, config, adapterType)) return { config: next, omitted: false, blocked: true };
   return { config: next, omitted: true, blocked: false };
 }

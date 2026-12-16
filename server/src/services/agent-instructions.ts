@@ -189,26 +189,30 @@ const INSTRUCTION_FILE_KEYS = [FILE_KEY, "agentsMdPath"] as const;
 export function instructionLocationPaths(
   config: Record<string, unknown>,
   adapterTypes: Array<string | null | undefined> = [],
-): Array<{ key: string; absolute: string; isRoot: boolean }> {
+): Array<{ key: string; absolute: string | null; isRoot: boolean }> {
   const fileKeys = new Set<string>(INSTRUCTION_FILE_KEYS);
   for (const type of adapterTypes) {
     const key = adapterInstructionsPathKey(type);
     if (key && key !== ROOT_KEY) fileKeys.add(key);
   }
-  const out: Array<{ key: string; absolute: string; isRoot: boolean }> = [];
-  for (const key of fileKeys) {
-    const value = asString(config[key]);
-    if (!value) continue;
-    let absolute: string;
+  const out: Array<{ key: string; absolute: string | null; isRoot: boolean }> = [];
+  const resolveFile = (raw: unknown): string | null => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
     try {
-      absolute = resolveLegacyInstructionsPath(value, config);
+      return resolveLegacyInstructionsPath(raw, config);
     } catch {
-      continue;
+      return null;
     }
-    out.push({ key, absolute, isRoot: false });
+  };
+  for (const key of fileKeys) {
+    if (!(key in config) || config[key] === undefined) continue;
+    out.push({ key, absolute: resolveFile(config[key]), isRoot: false });
   }
-  const rootValue = asString(config[ROOT_KEY]);
-  if (rootValue) out.push({ key: ROOT_KEY, absolute: resolveHomeAwarePath(rootValue), isRoot: true });
+  if (ROOT_KEY in config && config[ROOT_KEY] !== undefined) {
+    const rootValue = config[ROOT_KEY];
+    const absolute = typeof rootValue === "string" && rootValue.trim() ? resolveHomeAwarePath(rootValue) : null;
+    out.push({ key: ROOT_KEY, absolute, isRoot: true });
+  }
   return out;
 }
 

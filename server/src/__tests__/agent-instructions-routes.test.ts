@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 import { unprocessable } from "../errors.js";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 
 const mockAgentService = vi.hoisted(() => ({
   create: vi.fn(),
@@ -448,6 +449,20 @@ describe("agent instructions bundle routes", () => {
       expect(patch.status, JSON.stringify(patch.body)).toBe(422);
       expect(mockAgentService.update).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("refuses a generic patch that changes adapterType and points agentsMdPath outside managed storage", async () => {
+    mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
+    mockAgentService.getById.mockResolvedValue({ ...makeAgent(), adapterType: "codex_local", adapterConfig: { model: "gpt-5.4" } });
+    vi.stubEnv("PAPERCLIP_HOME", "/tmp/pc-routes-managed-home");
+    const restoreFloor = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    try {
+      const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
+        .patch("/api/agents/11111111-1111-4111-8111-111111111111?companyId=company-1")
+        .send({ adapterType: "claude_local", replaceAdapterConfig: true, adapterConfig: { model: "claude-sonnet-4", agentsMdPath: "/srv/outside/AGENTS.md" } }));
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    } finally { restoreFloor(); vi.unstubAllEnvs(); }
   });
 
   it("refuses rolling back to a revision with an outside instruction root on a Cloud managed instance", async () => {

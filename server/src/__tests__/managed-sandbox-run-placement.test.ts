@@ -90,6 +90,11 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("run placement when 
       await expect(prepare(adapter, kind)).rejects.toMatchObject(REFUSED);
     }, 30_000);
 
+  it.each([["cwd", { cwd: "/srv/outside" }], ["command", { command: "/usr/bin/host-tool" }]] as const)(
+    "refuses a restored revision whose host adapter config still carries a saved %s, so nothing runs on the host", async (_key, saved) => {
+      await expect(prepare("process", "sandbox", true, saved)).rejects.toMatchObject(REFUSED);
+    }, 30_000);
+
   it("leaves placement alone when the managed sandbox is not required", async () => {
     expect((await prepare("process", "sandbox", false)).executionTarget).toBeNull();
   }, 30_000);
@@ -205,9 +210,59 @@ describe("permittedInstructionsConfig", () => {
       .toEqual({ config: { model: "m" }, omitted: false, blocked: true });
   });
 
+  it.each([
+    ["a relative path with no cwd", { instructionsFilePath: "AGENTS.md" }],
+    ["a relative path with a relative cwd", { instructionsFilePath: "AGENTS.md", cwd: "rel/dir" }],
+    ["a malformed non-string value", { instructionsFilePath: 123 }],
+    ["a malformed agentsMdPath value", { agentsMdPath: { nested: true } }],
+  ])("never leaves %s pointing at a host file in the returned run config", async (_label, extra) => {
+    const { agent } = await agentWithFiles(true);
+    const result = await permittedInstructionsConfig(agent, { model: "m", ...extra });
+    expect(result.config).not.toHaveProperty("instructionsFilePath");
+    expect(result.config).not.toHaveProperty("agentsMdPath");
+    expect((result.config as Record<string, unknown>).model).toBe("m");
+  });
+
+  it("drops a relative traversal that escapes the managed cwd from the returned run config", async () => {
+    const { agent, managed } = await agentWithFiles(true);
+    const result = await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: "../../../../etc/passwd", cwd: managed });
+    expect(result.config).not.toHaveProperty("instructionsFilePath");
+    expect((result.config as Record<string, unknown>).model).toBe("m");
+  });
+
+  it("rewrites a managed bundle to managed storage and removes an outside agentsMdPath", async () => {
+    const { agent, managed } = await agentWithFiles(true);
+    const earlier = `/earlier-host/companies/${agent.companyId}/agents/${agent.id}/instructions`;
+    const result = await permittedInstructionsConfig(agent, {
+      instructionsBundleMode: "managed", instructionsRootPath: earlier, instructionsEntryFile: "AGENTS.md",
+      instructionsFilePath: `${earlier}/AGENTS.md`, agentsMdPath: "/srv/outside/AGENTS.md",
+    });
+    expect(result).toMatchObject({ omitted: false, blocked: false });
+    expect(result.config).not.toHaveProperty("agentsMdPath");
+    expect(result.config).toMatchObject({
+      instructionsBundleMode: "managed", instructionsRootPath: managed,
+      instructionsEntryFile: "AGENTS.md", instructionsFilePath: path.join(managed, "AGENTS.md"),
+    });
+  });
+
+  it("does not pass a cursor_cloud legacy instruction file on the host into the run config", async () => {
+    const { agent, outside } = await agentWithFiles(true);
+    const relative = await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: "AGENTS.md" }, "cursor_cloud");
+    expect(relative.config).not.toHaveProperty("instructionsFilePath");
+    const absolute = await permittedInstructionsConfig(agent, { model: "m", instructionsFilePath: outside }, "cursor_cloud");
+    expect(absolute).toMatchObject({ blocked: true });
+    expect(absolute.config).not.toHaveProperty("instructionsFilePath");
+  });
+
   it("changes nothing when the managed sandbox is not required", async () => {
     const { agent, outside } = await agentWithFiles(false);
     const config = { instructionsFilePath: outside };
+    expect((await permittedInstructionsConfig(agent, config)).config).toBe(config);
+  });
+
+  it("leaves a relative path with no cwd untouched on a self-hosted instance", async () => {
+    const { agent } = await agentWithFiles(false);
+    const config = { model: "m", instructionsFilePath: "AGENTS.md" };
     expect((await permittedInstructionsConfig(agent, config)).config).toBe(config);
   });
 });
