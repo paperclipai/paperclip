@@ -137,6 +137,9 @@ export async function executionProjectionsForRuns(
     .filter((run) => run.status === "running" && run.runtimeMode === "native" && run.driverKind === driverKind)
     .map((run) => run.id);
   const nativeRunIds = [...new Set(runs.filter((run) => run.runtimeMode === "native").map((run) => run.id))];
+  const coordinatorTargetRunIds = options.preloadedRuns
+    ? nativeRunIds
+    : (nativeRunIds.length ? nativeRunIds : uniqueRunIds);
   const museRunIds = externalRunIds("muse_external");
   const dotRunIds = externalRunIds("openai_dot_mcp");
   const queuedRuns = runs.filter((run) => run.status === "queued");
@@ -173,14 +176,14 @@ export async function executionProjectionsForRuns(
     lookedUpIssues,
     latestSettled,
   ] = await timePhase("finalizations", () => Promise.all([
-    nativeRunIds.length
+    coordinatorTargetRunIds.length
       ? read(async () => db
         .select(coordinatorColumns)
         .from(nativeRunFinalizations)
         .where(
           and(
             eq(nativeRunFinalizations.companyId, companyId),
-            inUuidArray(nativeRunFinalizations.runId, nativeRunIds),
+            inUuidArray(nativeRunFinalizations.runId, coordinatorTargetRunIds),
           ),
         ))
       : Promise.resolve([]),

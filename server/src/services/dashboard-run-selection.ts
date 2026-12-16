@@ -1,17 +1,10 @@
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 
 const MAX_CANDIDATES_PER_POOL = 1_000;
 const ACTIVE_STATUSES = ["queued", "running"];
-
-function sqlPositiveIntLiteral(value: number) {
-  const normalized = Math.max(1, Math.floor(value));
-  if (!Number.isSafeInteger(normalized)) {
-    throw new RangeError(`Invalid SQL integer limit: ${value}`);
-  }
-  return sql.raw(String(normalized));
-}
 
 /** Task identity for a card: bound issue, then native issue, then context issue, then task id. */
 function dashboardTaskIssueId() {

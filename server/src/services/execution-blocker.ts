@@ -96,18 +96,32 @@ const blockerRunFields = {
 export const EXECUTION_BLOCKER_PERSON_RETRY_ACTION =
   "A person can use Retry on this task, or send it a new message, to continue once the previous execution has stopped. Agents cannot retry it for them.";
 
+/** SQL predicate for environment leases whose runtime or cleanup ownership has not settled. */
+function uncleanedEnvironmentLeaseCondition() {
+  return sql`((${environmentLeases.releasedAt} IS NULL AND NOT COALESCE(
+      ${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+        AND ${environmentLeases.cleanupStatus} = 'success', false))
+    OR ${environmentLeases.status} IN ('active', 'pending_cleanup') OR ${environmentLeases.cleanupStatus} = 'failed'
+    OR COALESCE(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'false'
+    OR (${heartbeatRuns.runtimeMode} = 'native' AND NOT COALESCE(
+      (${environmentLeases.status} IN ('released', 'expired', 'failed')
+        AND ${environmentLeases.releasedAt} IS NOT NULL AND (${environmentLeases.cleanupStatus} = 'success'
+          OR (${environmentLeases.cleanupStatus} IS NULL AND (
+            (${environmentLeases.provider} = 'local' AND ${environmentLeases.providerLeaseId} IS NULL)
+            OR (${environmentLeases.provider} = 'ssh' AND ${environmentLeases.metadata}->>'driver' = 'ssh'
+              AND ${environmentLeases.providerLeaseId} LIKE 'ssh://%')))))
+      OR (${environmentLeases.status} = 'retained' AND ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+        AND ${environmentLeases.cleanupStatus} = 'success'), false)))`;
+}
+
 /**
- * Batched cleanup-pending check for a set of predecessor runs in one company.
- * Preserves the exact admission predicate used by `hasPendingRunCleanup` in one
- * fixed-arity SQL pass without `SELECT * FROM environment_leases` or serial sub-waves.
+ * Batched cleanup-pending check for predecessor runs in one company. Preserves the
+ * `hasPendingRunCleanup` predicate in one fixed-arity SQL pass without `SELECT *`.
  */
 export async function pendingRunCleanupRunIds(
-  db: Db,
-  companyId: string,
-  runIds: readonly string[],
+  db: Db, companyId: string, runIds: readonly string[],
 ): Promise<Set<string>> {
-  const uniqueIds = [...new Set(runIds)];
-  const pending = new Set<string>();
+  const uniqueIds = [...new Set(runIds)], pending = new Set<string>();
   if (uniqueIds.length === 0) return pending;
 
   type ProjectedLease = {
@@ -117,64 +131,53 @@ export async function pendingRunCleanupRunIds(
   };
   type ProjectedManualHoldOwner = Parameters<typeof nativeManualAdmissionHoldMatches>[1];
 
-  const uncleanedLeaseSql = sql`((el.released_at IS NULL AND NOT COALESCE(
-      el.status = 'retained' AND el.lease_policy = 'reuse_by_environment' AND el.cleanup_status = 'success', false))
-    OR el.status IN ('active', 'pending_cleanup') OR el.cleanup_status = 'failed'
-    OR COALESCE(el.metadata->>'pendingCleanupInFlight', 'false') <> 'false'
-    OR (${heartbeatRuns.runtimeMode} = 'native' AND NOT COALESCE(
-      (el.status IN ('released', 'expired', 'failed') AND el.released_at IS NOT NULL AND (el.cleanup_status = 'success'
-        OR (el.cleanup_status IS NULL AND ((el.provider = 'local' AND el.provider_lease_id IS NULL)
-          OR (el.provider = 'ssh' AND el.metadata->>'driver' = 'ssh' AND el.provider_lease_id LIKE 'ssh://%')))))
-      OR (el.status = 'retained' AND el.lease_policy = 'reuse_by_environment' AND el.cleanup_status = 'success'), false)))`;
-  const directPendingSql = sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations} nrf
-      WHERE nrf.company_id = ${companyId} AND nrf.run_id = ${heartbeatRuns.id}
-        AND (nrf.lease_owner IS NOT NULL OR nrf.phase NOT IN ('committed', 'applied', 'terminal_failure')))
+  const uncleanedLeaseSql = uncleanedEnvironmentLeaseCondition();
+  const directPendingSql = sql`(EXISTS (SELECT 1 FROM ${nativeRunFinalizations}
+      WHERE ${nativeRunFinalizations.companyId} = ${companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        AND (${nativeRunFinalizations.leaseOwner} IS NOT NULL
+          OR ${nativeRunFinalizations.phase} NOT IN ('committed', 'applied', 'terminal_failure')))
     OR ${heartbeatRuns.runnerProfileJson}->>'nativeWorkspaceFinalizationOwner' IS NOT NULL)`;
-  const manualHoldWhereSql = sql`${heartbeatRuns.runtimeMode} = 'native' AND nrf.company_id = ${heartbeatRuns.companyId}
-    AND nrf.run_id = ${heartbeatRuns.id} AND nrf.issue_id = ${heartbeatRuns.nativeIssueId} AND nrf.phase = 'terminal_failure'
-    AND nrf.failure_code IN ('native_restart_recovery_blocked', 'native_retry_cancelled') AND nrf.result_id IS NULL`;
+  const manualHoldWhereSql = sql`${heartbeatRuns.runtimeMode} = 'native'
+    AND ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} AND ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+    AND ${nativeRunFinalizations.issueId} = ${heartbeatRuns.nativeIssueId} AND ${nativeRunFinalizations.phase} = 'terminal_failure'
+    AND ${nativeRunFinalizations.failureCode} IN ('native_restart_recovery_blocked', 'native_retry_cancelled')
+    AND ${nativeRunFinalizations.resultId} IS NULL`;
+  const leaseExistsSql = sql`EXISTS (SELECT 1 FROM ${environmentLeases}
+    WHERE ${environmentLeases.companyId} = ${companyId} AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id} AND ${uncleanedLeaseSql})`;
 
-  // A missing predecessor row owns nothing (invariants 3 and 7). Clean predecessors return 0 rows.
+  // Missing or clean predecessor rows return 0 rows (invariants 3 and 7).
   const rows = await db.execute<{
-    id: string;
-    directPending: boolean;
-    uncleanedLeases: ProjectedLease[];
-    manualHold: ProjectedManualHoldOwner | null;
+    id: string; directPending: boolean; uncleanedLeases: ProjectedLease[]; manualHold: ProjectedManualHoldOwner | null;
   }>(sql`
-    SELECT
-      ${heartbeatRuns.id} AS id,
-      (${directPendingSql}) AS "directPending",
+    SELECT ${heartbeatRuns.id} AS id, (${directPendingSql}) AS "directPending",
       COALESCE((SELECT jsonb_agg(jsonb_build_object(
-          'id', el.id, 'companyId', el.company_id, 'heartbeatRunId', el.heartbeat_run_id,
-          'leasePolicy', el.lease_policy, 'status', el.status, 'releasedAt', el.released_at,
-          'cleanupStatus', el.cleanup_status, 'provider', el.provider, 'providerLeaseId', el.provider_lease_id,
-          'metadata', jsonb_strip_nulls(jsonb_build_object('workspaceRecoveryCleanup', el.metadata->'workspaceRecoveryCleanup',
-            'runnerTaskLease', el.metadata->'runnerTaskLease', 'runnerTaskExecutionStopped', el.metadata->'runnerTaskExecutionStopped',
-            'remoteExecutionTermination', el.metadata->'remoteExecutionTermination'))))
-        FROM ${environmentLeases} el WHERE el.company_id = ${companyId} AND el.heartbeat_run_id = ${heartbeatRuns.id} AND ${uncleanedLeaseSql}), '[]'::jsonb) AS "uncleanedLeases",
+          'id', ${environmentLeases.id}, 'companyId', ${environmentLeases.companyId},
+          'heartbeatRunId', ${environmentLeases.heartbeatRunId}, 'leasePolicy', ${environmentLeases.leasePolicy},
+          'status', ${environmentLeases.status}, 'releasedAt', ${environmentLeases.releasedAt},
+          'cleanupStatus', ${environmentLeases.cleanupStatus}, 'provider', ${environmentLeases.provider},
+          'providerLeaseId', ${environmentLeases.providerLeaseId},
+          'metadata', jsonb_strip_nulls(jsonb_build_object(
+            'workspaceRecoveryCleanup', ${environmentLeases.metadata}->'workspaceRecoveryCleanup',
+            'runnerTaskLease', ${environmentLeases.metadata}->'runnerTaskLease',
+            'runnerTaskExecutionStopped', ${environmentLeases.metadata}->'runnerTaskExecutionStopped',
+            'remoteExecutionTermination', ${environmentLeases.metadata}->'remoteExecutionTermination'))))
+        FROM ${environmentLeases} WHERE ${environmentLeases.companyId} = ${companyId}
+          AND ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id} AND ${uncleanedLeaseSql}), '[]'::jsonb) AS "uncleanedLeases",
       (SELECT jsonb_build_object(
-          'runId', nrf.run_id, 'companyId', nrf.company_id, 'issueId', nrf.issue_id, 'phase', nrf.phase,
-          'resultId', nrf.result_id, 'failureCode', nrf.failure_code,
-          'failureDetail', jsonb_build_object('systemRecovery', nrf.failure_detail->'systemRecovery'))
-        FROM ${nativeRunFinalizations} nrf WHERE ${manualHoldWhereSql} LIMIT 1) AS "manualHold"
-    FROM ${heartbeatRuns}
-    WHERE ${heartbeatRuns.companyId} = ${companyId}
-      AND ${inUuidArray(heartbeatRuns.id, uniqueIds)}
-      AND (${directPendingSql}
-        OR EXISTS (SELECT 1 FROM ${environmentLeases} el WHERE el.company_id = ${companyId} AND el.heartbeat_run_id = ${heartbeatRuns.id} AND ${uncleanedLeaseSql})
-        OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations} nrf WHERE ${manualHoldWhereSql}))
-  `);
+          'runId', ${nativeRunFinalizations.runId}, 'companyId', ${nativeRunFinalizations.companyId},
+          'issueId', ${nativeRunFinalizations.issueId}, 'phase', ${nativeRunFinalizations.phase},
+          'resultId', ${nativeRunFinalizations.resultId}, 'failureCode', ${nativeRunFinalizations.failureCode},
+          'failureDetail', jsonb_build_object('systemRecovery', ${nativeRunFinalizations.failureDetail}->'systemRecovery'))
+        FROM ${nativeRunFinalizations} WHERE ${manualHoldWhereSql} LIMIT 1) AS "manualHold"
+    FROM ${heartbeatRuns} WHERE ${heartbeatRuns.companyId} = ${companyId} AND ${inUuidArray(heartbeatRuns.id, uniqueIds)}
+      AND (${directPendingSql} OR ${leaseExistsSql} OR EXISTS (SELECT 1 FROM ${nativeRunFinalizations} WHERE ${manualHoldWhereSql}))`);
 
   const manualHoldChecks: string[] = [];
   for (const row of rows) {
     if (row.directPending) { pending.add(row.id); continue; }
-    const hasBlockingLease = (row.uncleanedLeases ?? []).some((lease) => {
-      const recoveredCleanup = lease.metadata?.workspaceRecoveryCleanup != null && hasRecoveredCleanupStopReceipt(lease);
-      const stoppedEphemeral = lease.leasePolicy === "ephemeral" && lease.status === "pending_cleanup"
-        && lease.metadata?.runnerTaskLease === true && lease.metadata?.runnerTaskExecutionStopped === true
-        && lease.metadata?.remoteExecutionTermination != null && hasStoppedEphemeralPluginTaskCleanupReceipt(lease);
-      return !(recoveredCleanup || stoppedEphemeral);
-    });
+    const hasBlockingLease = (row.uncleanedLeases ?? []).some(
+      (lease) => !(hasRecoveredCleanupStopReceipt(lease) || hasStoppedEphemeralPluginTaskCleanupReceipt(lease)),
+    );
     if (hasBlockingLease) pending.add(row.id);
     else if (row.manualHold && nativeManualAdmissionHoldMatches({ companyId, runId: row.id }, row.manualHold)) manualHoldChecks.push(row.id);
   }

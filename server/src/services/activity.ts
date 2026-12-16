@@ -28,7 +28,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { inUuidArray, textAsUuid } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -589,7 +589,7 @@ export function activityService(db: Db) {
     list: async (filters: ActivityFilters) => {
       if (filters.entityType === "case") return [];
       const limit = normalizeActivityLimit(filters.limit);
-      const limitLiteral = sql.raw(String(limit));
+      const limitLiteral = sqlPositiveIntLiteral(limit);
       const joinsIssues = !filters.entityType || filters.entityType === "issue";
       const needsDashboardActivityFilter = !filters.entityType || isDashboardActivity(filters.entityType);
       const needsConversationFilter = !filters.entityType
@@ -606,20 +606,29 @@ export function activityService(db: Db) {
       if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
       if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
       if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+      if (joinsIssues) {
+        conditions.push(or(
+          sql`${activityLog.entityType} != 'issue'`,
+          and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
+        )!);
+      }
 
-      const matchedSubquery = !joinsIssues
-        ? sql`(select inner_matched.matched_id, row_number() over () as ord from (
-            select ${activityLog.id} as matched_id from ${activityLog}
-            where ${and(...conditions)} order by ${activityLog.createdAt} desc limit ${limitLiteral}
-          ) inner_matched) as matched`
-        : sql`(select inner_matched.matched_id, row_number() over () as ord from (
-            select ${activityLog.id} as matched_id from ${activityLog}
-            left join ${issues} on ${activityLog.entityType} = 'issue'
-              and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}
-            where ${and(...conditions, or(sql`${activityLog.entityType} != 'issue'`,
-              and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`)))}
-            order by ${activityLog.createdAt} desc limit ${limitLiteral}
-          ) inner_matched) as matched`;
+      const optionalIssuesJoinSql = joinsIssues
+        ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
+            and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
+        : sql``;
+      const matchedSubquery = sql`(
+        select inner_matched.matched_id,
+          row_number() over (order by inner_matched.matched_created_at desc, inner_matched.matched_id desc) as ord
+        from (
+          select ${activityLog.id} as matched_id, ${activityLog.createdAt} as matched_created_at
+          from ${activityLog}
+          ${optionalIssuesJoinSql}
+          where ${and(...conditions)}
+          order by ${activityLog.createdAt} desc
+          limit ${limitLiteral}
+        ) inner_matched
+      ) as matched`;
 
       return db.select({ activityLog }).from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)

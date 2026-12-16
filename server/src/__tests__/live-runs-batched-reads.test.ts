@@ -8,16 +8,20 @@ import { environmentLeases, heartbeatRunWatchdogDecisions, heartbeatRuns, issues
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
+import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { hasPendingRunCleanup, pendingRunCleanupRunIds } from "../services/execution-blocker.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import {
   canActorReadHeartbeatRun, getHeartbeatRunReadDecisions, redactHeartbeatRunListRow,
 } from "../services/heartbeat-run-privacy.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "../services/native-runtime/status-arbiter.js";
 import {
   ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS, ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS, recoveryService,
 } from "../services/recovery/service.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { createSystemRecovery, failSystemRecovery, SystemRecoveryFailure } from "../services/system-recovery-state.js";
 import { captureClientQueries, explainGenericPlan, type CapturedQuery, type GenericPlanNode } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -595,6 +599,130 @@ describeEmbeddedPostgres("live runs read in a bounded number of statements", () 
     expect(coalescedCapture.result[1].status).toBe(200);
     expect(coalescedCapture.result[0].body).toEqual(coalescedCapture.result[1].body);
     expect(coalescedCapture.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(1);
+
+    // Seed an owner-only private active run and a skill_test active run to prove
+    // concurrent reads with different actors or supportSession flags never share
+    // a coalesced DB read or leak unredacted private/support-restricted fields.
+    const skillTestIssueId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: skillTestIssueId,
+      companyId: perfFixture.companyId,
+      title: "Skill test task",
+      status: "todo",
+      originKind: "skill_test",
+    });
+    const privateRunId = randomUUID();
+    const skillTestRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values([
+      {
+        id: privateRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.readerAgentId,
+        scopeKind: "issue",
+        issueId: perfFixture.ownedPrivateIds[0]!,
+        status: "running",
+        runtimeMode: "legacy",
+        nextAction: "owner-only private next action",
+        createdAt: new Date(NOW.getTime() - 15_000),
+        startedAt: new Date(NOW.getTime() - 10_000),
+        contextSnapshot: { issueId: perfFixture.ownedPrivateIds[0]! },
+        resultJson: { costUsd: 0.09 },
+      },
+      {
+        id: skillTestRunId,
+        companyId: perfFixture.companyId,
+        agentId: perfFixture.assigneeAgentId,
+        scopeKind: "issue",
+        issueId: skillTestIssueId,
+        status: "running",
+        runtimeMode: "legacy",
+        nextAction: "skill-test private next action",
+        createdAt: new Date(NOW.getTime() - 12_000),
+        startedAt: new Date(NOW.getTime() - 8_000),
+        contextSnapshot: { issueId: skillTestIssueId },
+        resultJson: { costUsd: 0.05 },
+      },
+    ]);
+
+    const crossActorCapture = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        request(app(perfFixture.actors["board owner"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+        request(app(perfFixture.actors["board member"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+      ]),
+    );
+    expect(crossActorCapture.result[0].status).toBe(200);
+    expect(crossActorCapture.result[1].status).toBe(200);
+    expect(crossActorCapture.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(2);
+    const ownerPrivateRow = (crossActorCapture.result[0].body as Array<Record<string, unknown>>).find((r) => r.id === privateRunId)!;
+    const memberPrivateRow = (crossActorCapture.result[1].body as Array<Record<string, unknown>>).find((r) => r.id === privateRunId)!;
+    expect(ownerPrivateRow.redacted).toBeUndefined();
+    expect(ownerPrivateRow.issueId).toBe(perfFixture.ownedPrivateIds[0]);
+    expect(ownerPrivateRow.nextAction).toBe("owner-only private next action");
+    expect(ownerPrivateRow.outputSilence).toBeDefined();
+    expect(memberPrivateRow.redacted).toBe(true);
+    expect(memberPrivateRow.issueId).toBeUndefined();
+    expect(memberPrivateRow.nextAction).toBeUndefined();
+    expect(memberPrivateRow.outputSilence).toBeUndefined();
+
+    const supportSessionActor: AuthorizationActor = {
+      ...perfFixture.actors["cloud tenant owner"],
+      supportSession: true,
+    };
+    const supportFlagCapture = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        request(app(perfFixture.actors["cloud tenant owner"], ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+        request(app(supportSessionActor, ctx.db))
+          .get(`/api/companies/${perfFixture.companyId}/live-runs?limit=10`),
+      ]),
+    );
+    expect(supportFlagCapture.result[0].status).toBe(200);
+    expect(supportFlagCapture.result[1].status).toBe(200);
+    expect(supportFlagCapture.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(2);
+    const tenantOwnerSkillRow = (supportFlagCapture.result[0].body as Array<Record<string, unknown>>).find((r) => r.id === skillTestRunId)!;
+    const supportSkillRow = (supportFlagCapture.result[1].body as Array<Record<string, unknown>>).find((r) => r.id === skillTestRunId)!;
+    expect(tenantOwnerSkillRow.redacted).toBeUndefined();
+    expect(tenantOwnerSkillRow.issueId).toBe(skillTestIssueId);
+    expect(tenantOwnerSkillRow.nextAction).toBe("skill-test private next action");
+    expect(supportSkillRow.redacted).toBe(true);
+    expect(supportSkillRow.issueId).toBeUndefined();
+    expect(supportSkillRow.nextAction).toBeUndefined();
+
+    // Direct in-process coalesced callers receive deep-cloned row trees so nested
+    // mutations on one caller's response cannot corrupt a sibling caller's payload.
+    const liveDeps = {
+      db: ctx.db,
+      access: authorizationService(ctx.db),
+      heartbeat: heartbeatService(ctx.db),
+      runRedactions: createRunSecretRedactionRegistry(ctx.db),
+      executionProjectionsForRuns,
+    };
+    const makeDirectInput = () => ({
+      companyId: perfFixture.companyId,
+      actor: perfFixture.actors["board owner"],
+      viewerUserId: perfFixture.actors["board owner"].userId ?? null,
+      limit: 10,
+      targetRunCount: 0,
+      distinctTasks: false,
+      timing: createLiveRunsReadTiming({ "live_runs.mode": "live", "live_runs.limit": 10, "live_runs.min_count": 0 }),
+    });
+    const directCoalesced = await captureClientQueries(ctx.db, () =>
+      Promise.all([
+        listCompanyLiveRuns(liveDeps, makeDirectInput()),
+        listCompanyLiveRuns(liveDeps, makeDirectInput()),
+      ]),
+    );
+    expect(directCoalesced.queries.filter((q) => q.query.includes("\"_wdSilence\""))).toHaveLength(1);
+    const [firstRows, secondRows] = directCoalesced.result as [Array<Record<string, any>>, Array<Record<string, any>>];
+    expect(firstRows[0]).not.toBe(secondRows[0]);
+    const origSilenceLevel = secondRows[0]!.outputSilence?.level;
+    const origAppearanceIcon = secondRows[0]!.agentAppearance?.icon;
+    if (firstRows[0]!.outputSilence) firstRows[0]!.outputSilence.level = "mutated";
+    if (firstRows[0]!.agentAppearance) firstRows[0]!.agentAppearance.icon = "mutated-icon";
+    expect(secondRows[0]!.outputSilence?.level).toBe(origSilenceLevel);
+    expect(secondRows[0]!.agentAppearance?.icon).toBe(origAppearanceIcon);
   });
 
   it("executes pendingRunCleanupRunIds in 1 narrow query and latestSettled via O(K) lateral LIMIT 1 probes under force_generic_plan", async () => {

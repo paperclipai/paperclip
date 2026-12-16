@@ -1,7 +1,7 @@
-import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents as agentsTable, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
-import { inUuidArray } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import {
   parsePreloadedRunOutputSilenceState,
@@ -63,22 +63,64 @@ type CoalescedLiveRunsResult = {
   };
 };
 
-const inFlightReadsByDb = new WeakMap<object, Map<string, Promise<CoalescedLiveRunsResult>>>();
+type InFlightLiveRunsEntry = {
+  promise: Promise<CoalescedLiveRunsResult>;
+  hasFollowers: boolean;
+};
 
-function sqlPositiveIntLiteral(value: number) {
-  const normalized = Math.max(1, Math.floor(value));
-  if (!Number.isSafeInteger(normalized)) {
-    throw new RangeError(`Invalid SQL integer limit: ${value}`);
+const inFlightReadsByDb = new WeakMap<object, Map<string, InFlightLiveRunsEntry>>();
+
+// Compile-time exhaustive key map for AuthorizationActor. Adding any field to
+// AuthorizationActor causes typecheck to fail here until explicitly covered.
+const KNOWN_ACTOR_KEYS: Record<keyof Required<AuthorizationActor>, true> = {
+  type: true,
+  userId: true,
+  sessionId: true,
+  companyIds: true,
+  memberships: true,
+  onBehalfOfMemberships: true,
+  isInstanceAdmin: true,
+  ignoreInstanceAdmin: true,
+  agentId: true,
+  companyId: true,
+  keyId: true,
+  keyScope: true,
+  runId: true,
+  onBehalfOfUserId: true,
+  supportSession: true,
+  authorizingUserId: true,
+  source: true,
+};
+const ORDERED_ACTOR_KEYS = (Object.keys(KNOWN_ACTOR_KEYS) as Array<keyof AuthorizationActor>).sort();
+
+function cloneDeepValue<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
+    if (Array.isArray(value)) return value.map(cloneDeepValue) as unknown as T;
+    if (value && typeof value === "object") {
+      const copy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        copy[k] = cloneDeepValue(v);
+      }
+      return copy as T;
+    }
+    return value;
   }
-  return sql.raw(String(normalized));
 }
 
-function cloneLiveRunsBody(body: unknown[]): unknown[] {
-  return body.map((item) => (item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : item));
-}
-
-function buildLiveRunsCoalesceKey(input: CompanyLiveRunsRequest): string {
+function buildLiveRunsCoalesceKey(input: CompanyLiveRunsRequest): string | null {
   const { actor } = input;
+  // Fail closed (skip coalescing) if an unexpected runtime property is attached to actor.
+  for (const key of Object.keys(actor)) {
+    if (!Object.hasOwn(KNOWN_ACTOR_KEYS, key)) return null;
+  }
+  const actorTuple = ORDERED_ACTOR_KEYS.map((key) => {
+    const val = actor[key];
+    if (key === "companyIds" && Array.isArray(val)) return [...val].sort();
+    return val ?? null;
+  });
   return JSON.stringify([
     input.companyId,
     input.viewerUserId,
@@ -86,23 +128,7 @@ function buildLiveRunsCoalesceKey(input: CompanyLiveRunsRequest): string {
     input.targetRunCount,
     input.distinctTasks,
     issuePrivacyMode(),
-    actor.type,
-    actor.source ?? null,
-    actor.userId ?? null,
-    actor.sessionId ?? null,
-    actor.agentId ?? null,
-    actor.companyId ?? null,
-    actor.keyId ?? null,
-    actor.keyScope ?? null,
-    actor.runId ?? null,
-    actor.onBehalfOfUserId ?? null,
-    actor.authorizingUserId ?? null,
-    Boolean(actor.isInstanceAdmin),
-    Boolean(actor.ignoreInstanceAdmin),
-    Boolean(actor.supportSession),
-    actor.companyIds ? [...actor.companyIds].sort() : null,
-    actor.memberships ?? null,
-    actor.onBehalfOfMemberships ?? null,
+    actorTuple,
   ]);
 }
 
@@ -112,11 +138,9 @@ async function executeCompanyLiveRuns(
 ): Promise<CoalescedLiveRunsResult> {
   const { db, access, heartbeat, runRedactions } = deps;
   const { companyId, actor, viewerUserId, limit, targetRunCount, distinctTasks, timing } = input;
-  const isRealPostgresDb = typeof (db as { execute?: unknown }).execute === "function";
   const now = new Date();
   const canInlineBoardReadDecision = Boolean(
-    isRealPostgresDb
-    && access.decideReads
+    access.decideReads
     && actor.type === "board"
     && actor.source !== "mcp_oauth"
     && !actor.ignoreInstanceAdmin
@@ -179,61 +203,41 @@ async function executeCompanyLiveRuns(
   };
 
   const boundedLimit = Math.max(1, Math.floor(limit));
-  let liveRuns: Array<Record<string, unknown> & { id: string }> = [];
-  if (!distinctTasks) {
-    if (isRealPostgresDb) {
-      const limitLiteral = sqlPositiveIntLiteral(boundedLimit);
-      const selectedActiveSubquery = sql`(
-        select hr.id as selected_id,
-          row_number() over (
-            order by case when hr.status = 'running' then 0 else 1 end,
-              hr.created_at desc,
-              hr.id desc
-          ) as ord
-        from ${heartbeatRuns} hr
-        where hr.company_id = ${companyId}
-          and hr.status in ('queued', 'running')
+  const limitLiteral = sqlPositiveIntLiteral(boundedLimit);
+  const selectedActiveSubquery = sql`(
+    select hr.id as selected_id,
+      row_number() over (
         order by case when hr.status = 'running' then 0 else 1 end,
           hr.created_at desc,
           hr.id desc
-        limit ${limitLiteral}
-      ) as selected_active`;
-      liveRuns = await timing.time("query", () =>
-        db
-          .select(columns)
-          .from(heartbeatRuns)
-          .innerJoin(selectedActiveSubquery, sql`${heartbeatRuns.id} = selected_active.selected_id`)
-          .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-          .where(eq(heartbeatRuns.companyId, companyId))
-          .orderBy(sql`selected_active.ord asc`),
-      );
-    } else {
-      liveRuns = await timing.time("query", () =>
-        db
-          .select(columns)
-          .from(heartbeatRuns)
-          .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              inArray(heartbeatRuns.status, ["queued", "running"]),
-            ),
-          )
-          .orderBy(sql`case when ${heartbeatRuns.status} = 'running' then 0 else 1 end`, desc(heartbeatRuns.createdAt))
-          .limit(limit),
-      );
-    }
-  }
+      ) as ord
+    from ${heartbeatRuns} hr
+    where hr.company_id = ${companyId}
+      and hr.status in ('queued', 'running')
+    order by case when hr.status = 'running' then 0 else 1 end,
+      hr.created_at desc,
+      hr.id desc
+    limit ${limitLiteral}
+  ) as selected_active`;
 
-  let rawRows = liveRuns as Awaited<ReturnType<typeof selectColumnsSample>>;
-  function selectColumnsSample() {
-    return db.select(columns).from(heartbeatRuns).innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id));
-  }
+  const liveRunsQuery = () =>
+    db
+      .select(columns)
+      .from(heartbeatRuns)
+      .innerJoin(selectedActiveSubquery, sql`${heartbeatRuns.id} = selected_active.selected_id`)
+      .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
+      .where(eq(heartbeatRuns.companyId, companyId))
+      .orderBy(sql`selected_active.ord asc`)
+      .limit(boundedLimit);
+
+  let rawRows: Awaited<ReturnType<typeof liveRunsQuery>> = distinctTasks
+    ? []
+    : await timing.time("query", liveRunsQuery);
 
   if (distinctTasks) {
     // Return enough representatives for the dashboard to count cards beyond
     // its visible four, rather than stopping at the minimum display count.
-    const selectedIds = await timing.time("distinct_tasks", () => selectDashboardRunIds(db, companyId, limit));
+    const selectedIds = await timing.time("distinct_tasks", () => selectDashboardRunIds(db, companyId, boundedLimit));
     const selectedRows = selectedIds.length === 0 ? [] : await timing.time("query", () => db
       .select(columns)
       .from(heartbeatRuns)
@@ -246,43 +250,28 @@ async function executeCompanyLiveRuns(
     });
   } else if (targetRunCount > 0 && rawRows.length < targetRunCount) {
     const activeIds = rawRows.map((r) => r.id);
-    const padCount = targetRunCount - rawRows.length;
-    const recentRuns = isRealPostgresDb
-      ? await timing.time("recent_pad", () => {
-          const padLimitLiteral = sqlPositiveIntLiteral(padCount);
-          const selectedRecentSubquery = sql`(
-            select hr.id as selected_id,
-              row_number() over (order by hr.created_at desc, hr.id desc) as ord
-            from ${heartbeatRuns} hr
-            where hr.company_id = ${companyId}
-              and hr.status not in ('queued', 'running')
-              ${activeIds.length > 0 ? sql`and not (hr.id = any(${sql.param(activeIds)}::uuid[]))` : sql``}
-            order by hr.created_at desc, hr.id desc
-            limit ${padLimitLiteral}
-          ) as selected_recent`;
-          return db
-            .select(columns)
-            .from(heartbeatRuns)
-            .innerJoin(selectedRecentSubquery, sql`${heartbeatRuns.id} = selected_recent.selected_id`)
-            .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-            .where(eq(heartbeatRuns.companyId, companyId))
-            .orderBy(sql`selected_recent.ord asc`);
-        })
-      : await timing.time("recent_pad", () =>
-          db
-            .select(columns)
-            .from(heartbeatRuns)
-            .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
-            .where(
-              and(
-                eq(heartbeatRuns.companyId, companyId),
-                not(inArray(heartbeatRuns.status, ["queued", "running"])),
-                ...(activeIds.length > 0 ? [not(inArray(heartbeatRuns.id, activeIds))] : []),
-              ),
-            )
-            .orderBy(desc(heartbeatRuns.createdAt))
-            .limit(padCount),
-        );
+    const padCount = Math.max(1, Math.floor(targetRunCount - rawRows.length));
+    const padLimitLiteral = sqlPositiveIntLiteral(padCount);
+    const selectedRecentSubquery = sql`(
+      select hr.id as selected_id,
+        row_number() over (order by hr.created_at desc, hr.id desc) as ord
+      from ${heartbeatRuns} hr
+      where hr.company_id = ${companyId}
+        and hr.status not in ('queued', 'running')
+        ${activeIds.length > 0 ? sql`and not (hr.id = any(${sql.param(activeIds)}::uuid[]))` : sql``}
+      order by hr.created_at desc, hr.id desc
+      limit ${padLimitLiteral}
+    ) as selected_recent`;
+    const recentRuns = await timing.time("recent_pad", () =>
+      db
+        .select(columns)
+        .from(heartbeatRuns)
+        .innerJoin(selectedRecentSubquery, sql`${heartbeatRuns.id} = selected_recent.selected_id`)
+        .innerJoin(agentsTable, eq(heartbeatRuns.agentId, agentsTable.id))
+        .where(eq(heartbeatRuns.companyId, companyId))
+        .orderBy(sql`selected_recent.ord asc`)
+        .limit(padCount),
+    );
 
     rawRows = [...rawRows, ...recentRuns];
   }
@@ -400,14 +389,14 @@ async function executeCompanyLiveRuns(
 /**
  * Fetches, enriches, privacy-filters, and secret-redacts company live runs in
  * bounded parallel DB waves while detoasting each JSONB column at most once.
- * Concurrent identical reads against the same real Db instance coalesce in flight.
+ * Concurrent identical reads against the same Db instance coalesce in flight.
  */
 export async function listCompanyLiveRuns(
   deps: CompanyLiveRunsDependencies,
   input: CompanyLiveRunsRequest,
 ): Promise<unknown[]> {
-  const isRealPostgresDb = typeof (deps.db as { execute?: unknown }).execute === "function";
-  if (!isRealPostgresDb) {
+  const key = buildLiveRunsCoalesceKey(input);
+  if (key === null) {
     return (await executeCompanyLiveRuns(deps, input)).body;
   }
 
@@ -417,19 +406,23 @@ export async function listCompanyLiveRuns(
     inFlight = new Map();
     inFlightReadsByDb.set(dbKey, inFlight);
   }
-  const key = buildLiveRunsCoalesceKey(input);
   const existing = inFlight.get(key);
   if (existing) {
-    const shared = await input.timing.time("query", () => existing);
+    existing.hasFollowers = true;
+    const shared = await existing.promise;
     input.timing.setAttributes(shared.attributes);
-    return cloneLiveRunsBody(shared.body);
+    return cloneDeepValue(shared.body);
   }
 
-  const promise = executeCompanyLiveRuns(deps, input).finally(() => {
-    if (inFlight.get(key) === promise) {
-      inFlight.delete(key);
-    }
-  });
-  inFlight.set(key, promise);
-  return (await promise).body;
+  const entry: InFlightLiveRunsEntry = {
+    hasFollowers: false,
+    promise: executeCompanyLiveRuns(deps, input).finally(() => {
+      if (inFlight.get(key) === entry) {
+        inFlight.delete(key);
+      }
+    }),
+  };
+  inFlight.set(key, entry);
+  const result = await entry.promise;
+  return entry.hasFollowers ? cloneDeepValue(result.body) : result.body;
 }
