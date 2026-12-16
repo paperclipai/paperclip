@@ -45,7 +45,7 @@ describe("remote-sandbox warm default", () => {
     ["an omitted provider (Codex)", {}, true],
     ["OpenCode", opencode, true],
     ["ACPX Claude", claude, true],
-    ["ACPX Grok", grok, true],
+    ["ACPX Grok, which has no proven warm session", grok, false],
     ["an unmeasured ACPX harness", cursor, false],
     ["a config the runtime refuses", { provider: "opencode" }, false],
   ] as const)("%s on a provider with reusable leases: warm=%s", (_name, adapterConfig, warm) => {
@@ -80,17 +80,19 @@ describe("remote-sandbox warm default", () => {
       "paperclip_runner", { idleTimeoutMs: 900_000 }, undefined, supported)).toBe(600_000);
   });
 
-  it("defaults managed AI runs for all 5 supported warm harnesses and keeps unmeasured harnesses per-turn", () => {
-    for (const adapterConfig of [{}, opencode, claude, grok]) {
+  it("defaults a managed AI run to warm only for a harness with a proven managed warm session", () => {
+    for (const adapterConfig of [{}, { provider: "codex" }]) {
       expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation", supported).config.reuseLease).toBe(true);
       expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation")).toBe(true);
       expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", adapterConfig, undefined,
         { ...supported, managedAiCredentialIdentity: "account:generation" })).toBe(300_000);
     }
-    expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", cursor, undefined, "account:generation", supported)).toBe(inheriting);
-    expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", cursor, undefined, "account:generation")).toBe(false);
-    expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", cursor, undefined,
-      { ...supported, managedAiCredentialIdentity: "account:generation" })).toBeUndefined();
+    for (const adapterConfig of [opencode, claude, grok, cursor]) {
+      expect(resolveRunnerEnvironmentForRun(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation", supported)).toBe(inheriting);
+      expect(runnerLifecycleDefaultNeedsLeaseProbe(inheriting, "paperclip_runner", adapterConfig, undefined, "account:generation")).toBe(false);
+      expect(resolveWarmRunnerIdleTimeoutMsForRun(inheriting, "paperclip_runner", adapterConfig, undefined,
+        { ...supported, managedAiCredentialIdentity: "account:generation" })).toBeUndefined();
+    }
   });
 
   it("never applies to plugin tasks or other adapters", () => {
@@ -157,7 +159,7 @@ describe("per-turn-only harnesses on a warm environment", () => {
         .toBeUndefined();
     });
 
-  it("still lets other harnesses and Google Antigravity use warm plugin tasks and reusable sandboxes", () => {
+  it("still lets other harnesses use warm plugin tasks and reusable sandboxes, and Google Antigravity only a warm plugin task", () => {
     expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { provider: "codex" }, undefined, "account:generation"))
       .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
     expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { provider: "codex" }, "warm"))
@@ -165,7 +167,7 @@ describe("per-turn-only harnesses on a warm environment", () => {
     expect(resolveRunnerEnvironmentForRun(sandboxWarm, "paperclip_runner", { provider: "codex" }).config).toMatchObject({ reuseLease: true });
     expect(resolveRunnerEnvironmentForRun(sandboxWarmReusable, "paperclip_runner", { provider: "codex" }, "warm").config).toMatchObject({ reuseLease: true });
 
-    // Google Antigravity retains warm plugin tasks and reusable sandboxes (including managed Google accounts).
+    // On a plugin task host the driver decides about Google Antigravity.
     expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", { ...antigravity, lifecycleMode: "warm" }, undefined, "account:generation"))
       .toMatchObject({ config: { runnerLifecycleMode: "warm" } });
     expect(resolveRunnerEnvironmentForRun(pluginWarm, "paperclip_runner", antigravity, "warm"))
@@ -175,14 +177,15 @@ describe("per-turn-only harnesses on a warm environment", () => {
     expect(resolveRunnerEnvironmentForRun({ ...pluginWarm, config: { ...pluginWarm.config, runnerLifecycleMode: undefined } },
       "paperclip_runner", { ...antigravity, lifecycleMode: "per_turn" }, undefined, "account:generation"))
       .toMatchObject({ config: { runnerLifecycleMode: "per_turn" } });
-    expect(resolveRunnerEnvironmentForRun(sandboxWarm, "paperclip_runner", antigravity, undefined, "account:generation", { reusableLeaseSupported: true }).config)
-      .toMatchObject({ reuseLease: true });
+    for (const adapterConfig of [antigravity, { ...antigravity, lifecycleMode: "warm" }]) {
+      expect(resolveRunnerEnvironmentForRun(sandboxWarm, "paperclip_runner", adapterConfig, undefined, "account:generation", { reusableLeaseSupported: true })).toBe(sandboxWarm);
+      expect(resolveRunnerEnvironmentForRun(sandboxWarmReusable, "paperclip_runner", adapterConfig, undefined, "account:generation", { reusableLeaseSupported: true }).config.reuseLease).toBe(false);
+      expect(resolveWarmRunnerIdleTimeoutMsForRun(sandboxWarmReusable, "paperclip_runner", adapterConfig)).toBeUndefined();
+      expect(runnerLifecycleDefaultNeedsLeaseProbe({ driver: "sandbox", config: { provider: "daytona" } }, "paperclip_runner", adapterConfig, undefined, "account:generation")).toBe(false);
+    }
+    // A run admitted as warm by an earlier release keeps its policy during restart recovery.
     expect(resolveRunnerEnvironmentForRun(sandboxWarmReusable, "paperclip_runner", antigravity, "warm", "account:generation", { reusableLeaseSupported: true }).config)
       .toMatchObject({ reuseLease: true });
-    expect(resolveWarmRunnerIdleTimeoutMsForRun(sandboxWarmReusable, "paperclip_runner", { ...antigravity, lifecycleMode: "warm" }))
-      .toBe(300_000);
-    expect(runnerLifecycleDefaultNeedsLeaseProbe({ driver: "sandbox", config: { provider: "daytona" } }, "paperclip_runner", antigravity, undefined, "account:generation"))
-      .toBe(true);
   });
 });
 
