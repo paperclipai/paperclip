@@ -418,8 +418,14 @@ export function Costs({
     [costOverview?.byAgent],
   );
 
-  const { data: agentModelList, isLoading: agentModelLoading, error: agentModelError } = useQuery({
-    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model", overviewEventTotal],
+  const {
+    data: agentModelList,
+    isLoading: agentModelLoading,
+    isFetching: agentModelFetching,
+    error: agentModelError,
+    refetch: refetchAgentModels,
+  } = useQuery({
+    queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-agent-model"],
     queryFn: ({ signal }) => costsApi.byAgentModel(companyId, from || undefined, to || undefined, { signal }),
     enabled:
       !!selectedCompanyId &&
@@ -430,6 +436,47 @@ export function Costs({
     refetchInterval: 30_000,
     staleTime: 10_000,
   });
+
+  const modelEventTotal = useMemo(
+    () => (agentModelList ?? []).reduce((sum, row) => sum + row.eventCount, 0),
+    [agentModelList],
+  );
+  const lastRefetchedOverviewTotalRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !selectedCompanyId ||
+      !customReady ||
+      !showSummaryChrome ||
+      activeMainTab !== "overview" ||
+      expandedAgents.size === 0 ||
+      !agentModelList ||
+      agentModelFetching
+    ) {
+      return;
+    }
+    if (overviewEventTotal === modelEventTotal) {
+      lastRefetchedOverviewTotalRef.current = `${companyId}:${reportQueryFrom ?? ""}:${reportQueryTo ?? ""}:${overviewEventTotal}`;
+      return;
+    }
+    const token = `${companyId}:${reportQueryFrom ?? ""}:${reportQueryTo ?? ""}:${overviewEventTotal}`;
+    if (lastRefetchedOverviewTotalRef.current === token) return;
+    lastRefetchedOverviewTotalRef.current = token;
+    void refetchAgentModels();
+  }, [
+    activeMainTab,
+    agentModelFetching,
+    agentModelList,
+    companyId,
+    customReady,
+    expandedAgents.size,
+    modelEventTotal,
+    overviewEventTotal,
+    refetchAgentModels,
+    reportQueryFrom,
+    reportQueryTo,
+    selectedCompanyId,
+    showSummaryChrome,
+  ]);
 
   const { data: userSpendData, error: userSpendError } = useQuery({
     queryKey: [...queryKeys.costs(companyId, reportQueryFrom, reportQueryTo), "by-user"],
@@ -983,7 +1030,7 @@ export function Costs({
                                     );
                                   })}
                                 </div>
-                              ) : isExpanded && agentModelLoading ? (
+                              ) : isExpanded && (agentModelLoading || agentModelFetching) ? (
                                 <div className="mt-3 border-l border-border pl-4 text-xs text-muted-foreground">
                                   Loading model breakdown…
                                 </div>

@@ -723,6 +723,61 @@ describe("Costs, AuditHub, and AgentBudgetsPanel network efficiency", () => {
       expect(container.textContent).toContain("claude-sonnet-4");
     });
 
+    // If overview event totals advance while a row is expanded and the triggered model refresh fails,
+    // previously loaded model totals remain visible alongside the stale warning instead of disappearing.
+    mockCostsByAgent.mockResolvedValue([
+      {
+        agentId: "agent-1",
+        agentName: "Builder",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 300,
+        costCentsExact: "300.0000000",
+        inputTokens: 1200,
+        cachedInputTokens: 200,
+        outputTokens: 350,
+        apiRunCount: 3,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 3,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+      {
+        agentId: "agent-2",
+        agentName: "Reviewer",
+        agentAppearance: null,
+        agentStatus: "active",
+        costCents: 120,
+        costCentsExact: "120.0000000",
+        inputTokens: 500,
+        cachedInputTokens: 0,
+        outputTokens: 150,
+        apiRunCount: 1,
+        subscriptionRunCount: 0,
+        subscriptionCachedInputTokens: 0,
+        subscriptionInputTokens: 0,
+        subscriptionOutputTokens: 0,
+        eventCount: 1,
+        estimatedEventCount: 0,
+        unpricedEventCount: 0,
+      },
+    ]);
+    mockCostsByAgentModel.mockRejectedValueOnce(new Error("Transient model refresh failure"));
+
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["costs", "company-1"],
+        predicate: (query) => query.queryKey.includes("overview"),
+      });
+    });
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("claude-sonnet-4");
+      expect(container.textContent).toContain("Model breakdown could not be refreshed. Showing the last loaded data.");
+    });
+
     await act(async () => {
       root.unmount();
     });
