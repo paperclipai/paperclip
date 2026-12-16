@@ -359,7 +359,6 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
   it("shows Databases under More by default and allows pinning when enableRecords is enabled", () => {
     renderSidebar("/PAP/issues", { enableRecords: true });
 
-    // Hidden from primary sidebar by default until pinned or opened via More
     expect(container.querySelector('a[href="/PAP/records"]')).toBeNull();
 
     const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
