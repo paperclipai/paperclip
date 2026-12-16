@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
   GITHUB_PR_ARTIFACT_FORMAT_TO_PROVIDER,
@@ -7,6 +9,7 @@ import {
   parseReadGitHubArtifactsInput,
   publishGitHubPullRequestArtifact,
   readGitHubPullRequestArtifacts,
+  resolveGitHubArtifactBodyFromAttachment,
   sanitizeGitHubPullRequestArtifactBody,
 } from "./pr-artifacts.js";
 
@@ -252,5 +255,101 @@ describe("GitHub PR artifacts helpers", () => {
       commitOid: HEAD_SHA,
       url: "https://github.com/paperclipai/paperclip/pull/77/artifacts/3",
     });
+  });
+
+  it("requires exactly one of body or attachmentId and resolves UTF-8 task attachments safely", async () => {
+    const attachmentId = "11111111-1111-4111-8111-111111111111";
+    expect(() =>
+      parsePublishGitHubArtifactInput({
+        name: "storie-visual-diff",
+        format: "html",
+        reviewedCommit: HEAD_SHA,
+        idempotencyKey: "k-none",
+      }),
+    ).toThrow(/exactly one of body or attachmentId/);
+    expect(() =>
+      parsePublishGitHubArtifactInput({
+        name: "storie-visual-diff",
+        format: "html",
+        body: "<h1>Hi</h1>",
+        attachmentId,
+        reviewedCommit: HEAD_SHA,
+        idempotencyKey: "k-both",
+      }),
+    ).toThrow(/exactly one of body or attachmentId/);
+
+    const parsed = parsePublishGitHubArtifactInput({
+      name: "storie-visual-diff",
+      format: "html",
+      attachmentId,
+      reviewedCommit: HEAD_SHA,
+      idempotencyKey: "k-att",
+    });
+    expect(parsed.attachmentId).toBe(attachmentId);
+
+    const htmlBytes = Buffer.from('<main><img src="data:image/jpeg;base64,/9j/4AAQ==" /></main>', "utf8");
+    const sha256 = createHash("sha256").update(htmlBytes).digest("hex");
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({
+            where: async () => [
+              {
+                asset: {
+                  objectKey: "company/file.html",
+                  byteSize: htmlBytes.length,
+                  sha256,
+                },
+              },
+            ],
+          }),
+        }),
+      }),
+    } as never;
+    const fakeStorage = {
+      getObject: async () => ({ stream: Readable.from([htmlBytes]) }),
+    } as never;
+
+    const resolved = await resolveGitHubArtifactBodyFromAttachment(
+      fakeDb,
+      {
+        companyId: "c1",
+        issueId: "i1",
+        attachmentId,
+        format: "html",
+      },
+      fakeStorage,
+    );
+    expect(resolved).toBe(htmlBytes.toString("utf8"));
+
+    // Reject SHA-256 mismatch
+    const tamperedStorage = {
+      getObject: async () => ({ stream: Readable.from([Buffer.from("tampered", "utf8")]) }),
+    } as never;
+    await expect(
+      resolveGitHubArtifactBodyFromAttachment(
+        fakeDb,
+        { companyId: "c1", issueId: "i1", attachmentId, format: "html" },
+        tamperedStorage,
+      ),
+    ).rejects.toThrow(/changed before publication/);
+
+    // Reject missing / cross-task attachment
+    const emptyDb = {
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({
+            where: async () => [],
+          }),
+        }),
+      }),
+    } as never;
+    await expect(
+      resolveGitHubArtifactBodyFromAttachment(
+        emptyDb,
+        { companyId: "c1", issueId: "i1", attachmentId, format: "html" },
+        fakeStorage,
+      ),
+    ).rejects.toThrow(/must belong to this task/);
   });
 });
