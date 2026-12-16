@@ -110,8 +110,8 @@ interface MarkdownEditorProps {
   mentions?: MentionOption[];
   /** Capability-aware action commands supplied by the owning composer. */
   actionCommands?: SlashCommandOption[];
-  /** Called on the configured submit shortcut. */
   onReplySuggestion?: (action: "fill" | "dismiss") => boolean;
+  /** Called on the configured submit shortcut. */
   onSubmit?: () => void;
   /** Task composers use Enter; document editors retain Cmd/Ctrl+Enter by default. */
   submitKey?: "enter" | "mod-enter";
