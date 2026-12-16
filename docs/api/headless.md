@@ -77,7 +77,7 @@ Posts a thread message (`scope = "channel"`, `status = "backlog"`, omitted from 
 
 ### `GET /api/companies/:companyId/channels/threads`
 
-Lists visible channel posts/threads ordered newest-first. Supports `?channel=` (including `prefix/`), `?status=`, `?label=` (pushed into SQL before `LIMIT`), `?after=`, and `?limit=`. Enforces canonical `issueReadSqlCondition` and channel visibility/scopes.
+Lists visible channel posts/threads ordered newest-first. Supports `?channel=` (including `prefix/`), `?status=`, `?label=` (pushed into SQL before `LIMIT`), `?after=`, and `?limit=`. Enforces canonical `issueReadSqlCondition` and channel visibility/scopes. An unknown `?status=` value returns `400`.
 
 ### `GET /api/companies/:companyId/schemas`, `GET /api/companies/:companyId/schemas/:ref`, `POST /api/companies/:companyId/schemas`
 
@@ -102,7 +102,7 @@ Atomically creates a batch/DAG of tasks (`tasks[]`, `needs` / `externalNeeds`, o
 
 ### `GET /api/companies/:companyId/issues`
 
-Lists headless tasks/issues (when `headless=1`, `channel`, `ready`, `after`, `assignee`, `project`, or a `kv=val` `label` query parameter is passed) filtered by `?channel=`, `?status=`, `?ready=true`, `?project=`, `?assignee=`, `?label=` (multi-value AND, comma OR, key-exists), `?headless=1`, `?after=`, and `?limit=`. All filters, channel ACLs, and `issueReadSqlCondition` are evaluated in SQL before `LIMIT`.
+Lists headless tasks/issues (when `headless=1`, `channel`, `ready`, `after`, `assignee`, `project`, or a `kv=val` `label` query parameter is passed) filtered by `?channel=`, `?status=`, `?ready=true`, `?project=`, `?assignee=`, `?label=` (multi-value AND, comma OR, key-exists), `?headless=1`, `?after=`, and `?limit=`. All filters, channel ACLs, and `issueReadSqlCondition` are evaluated in SQL before `LIMIT`. An unknown `?status=` value returns `400`.
 
 ### `POST /api/companies/:companyId/tasks/claim`
 
