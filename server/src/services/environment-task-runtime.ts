@@ -888,15 +888,66 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
   if (startupCleanup && current?.metadata?.runnerTaskExecutionStopped === true && current.metadata.runnerTaskDispatched === false &&
       !current.metadata.runnerTaskAdmissionRejection && !startup &&
       (!startupCleanup.requiresPreparationStop || current.metadata.runnerTaskPreparationStopped === true)) return "completed";
-  if (current?.metadata?.runnerTaskDispatched !== true && !startup && !startupCleanup) {
-    if (current?.metadata) await settlePluginTaskCredentialHandoff(db, {
-      companyId: lease.companyId, leaseId: lease.id, expectedTaskId: current.taskId ?? undefined,
-    }, current.metadata, async accountIdentity => {
-      const snapshot = await executeEnvironmentTask(db, workers, { companyId: lease.companyId, leaseId: lease.id,
-        expectedTaskId: current.taskId ?? undefined, operation: { kind: "credentials", accountIdentity } });
-      if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
-      return snapshot.credential;
+  const recordCleanupFailure = async (
+    error: unknown,
+    stateInfo: { stage: PluginTaskCleanupStage; terminationConfirmed: boolean },
+  ): Promise<never> => {
+    const pluginTaskError = readPluginTaskError(error);
+    const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
+    const reason: PluginTaskCleanupFailureReason =
+      !stateInfo.terminationConfirmed
+        ? (pluginTaskError ? "task_operation_unavailable" : "termination_unconfirmed")
+        : credentialHandoffReason
+          ?? (pluginTaskError ? "task_operation_unavailable" : "cleanup_failed");
+    const cleanupDiagnostic: PluginTaskCleanupDiagnostic = {
+      stage: stateInfo.stage,
+      terminationConfirmed: stateInfo.terminationConfirmed,
+      reason,
+      ...(pluginTaskError ? { pluginTaskError } : {}),
+      recordedAt: new Date().toISOString(),
+    };
+    await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
+      failureReason: "plugin_runner_task_cleanup_unconfirmed", releasedAt: new Date(), updatedAt: new Date(),
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskCleanupDiagnostic: cleanupDiagnostic })}::jsonb`,
+    }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId))), { companyId: lease.companyId, runId: current?.heartbeatRunId ?? undefined });
+    // Log only closed-enum cleanup metadata; never forward raw worker or credential text.
+    logger.warn(
+      {
+        companyId: lease.companyId,
+        leaseId: lease.id,
+        runId: current?.heartbeatRunId ?? undefined,
+        ...cleanupDiagnostic,
+      },
+      "Plugin Runner task cleanup failed; retaining lease for cleanup",
+    );
+    throw Object.assign(new Error("Plugin Runner termination is unconfirmed; the saved lease requires cleanup"), {
+      cleanupDiagnostic,
+      ...(pluginTaskError ? { pluginTaskError } : {}),
     });
+  };
+  if (current?.metadata?.runnerTaskDispatched !== true && !startup && !startupCleanup) {
+    if (current?.metadata) {
+      try {
+        await settlePluginTaskCredentialHandoff(db, {
+          companyId: lease.companyId, leaseId: lease.id, expectedTaskId: current.taskId ?? undefined,
+        }, current.metadata, async accountIdentity => {
+          const snapshot = await executeEnvironmentTask(db, workers, { companyId: lease.companyId, leaseId: lease.id,
+            expectedTaskId: current.taskId ?? undefined, operation: { kind: "credentials", accountIdentity } });
+          if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
+          return snapshot.credential;
+        });
+        if (current.metadata.runnerTaskCleanupDiagnostic !== undefined) {
+          await db.update(environmentLeases).set({
+            metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskCleanupDiagnostic'`,
+          }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+        }
+      } catch (error) {
+        await recordCleanupFailure(error, {
+          stage: "complete",
+          terminationConfirmed: current.metadata.runnerTaskExecutionStopped === true,
+        });
+      }
+    }
     return current?.metadata?.runnerTaskExecutionStopped === true ? "stopped" : false;
   }
   const scope = { companyId: lease.companyId, leaseId: lease.id };
@@ -924,37 +975,6 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
     await executeEnvironmentTask(db, workers, { ...scope, operation: { kind: "complete" } });
     return "completed";
   } catch (error) {
-    const pluginTaskError = readPluginTaskError(error);
-    const credentialHandoffReason = readPluginTaskCredentialHandoffFailureReason(error);
-    const reason: PluginTaskCleanupFailureReason =
-      !terminationConfirmed
-        ? (pluginTaskError ? "task_operation_unavailable" : "termination_unconfirmed")
-        : credentialHandoffReason
-          ?? (pluginTaskError ? "task_operation_unavailable" : "cleanup_failed");
-    const cleanupDiagnostic: PluginTaskCleanupDiagnostic = {
-      stage,
-      terminationConfirmed,
-      reason,
-      ...(pluginTaskError ? { pluginTaskError } : {}),
-      recordedAt: new Date().toISOString(),
-    };
-    await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
-      failureReason: "plugin_runner_task_cleanup_unconfirmed", releasedAt: new Date(), updatedAt: new Date(),
-      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskCleanupDiagnostic: cleanupDiagnostic })}::jsonb`,
-    }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId))), { companyId: lease.companyId, runId: current.heartbeatRunId ?? undefined });
-    // Log only closed-enum cleanup metadata; never forward raw worker or credential text.
-    logger.warn(
-      {
-        companyId: lease.companyId,
-        leaseId: lease.id,
-        runId: current?.heartbeatRunId ?? undefined,
-        ...cleanupDiagnostic,
-      },
-      "Plugin Runner task cleanup failed; retaining lease for cleanup",
-    );
-    throw Object.assign(new Error("Plugin Runner termination is unconfirmed; the saved lease requires cleanup"), {
-      cleanupDiagnostic,
-      ...(pluginTaskError ? { pluginTaskError } : {}),
-    });
+    return await recordCleanupFailure(error, { stage, terminationConfirmed });
   }
 }

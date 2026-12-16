@@ -289,4 +289,34 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     expect(recovered.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
     expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
   });
+
+  it("records and clears cleanup diagnostics on the undispatched-with-identity credential handoff path", async () => {
+    const f = await fixture(undefined, true);
+    await db.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+        runnerTaskDispatched: false,
+        runnerTaskExecutionStopped: true,
+        runnerTaskIdentity: { runnerId: "runner-1", leaseId: f.leaseId, runId: "run-1", sessionId: "session-1", turnId: "turn-1", itemId: "item-1" },
+      })}::jsonb`,
+    }).where(eq(environmentLeases.id, f.leaseId));
+    f.failExport(true);
+    const failed = await f.settle().catch((error: Error) => error);
+    expect(failed).toBeInstanceOf(Error);
+    expect(leaked(String(failed))).toEqual([]);
+    const pending = await f.lease();
+    expect(pending).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed", failureReason: "plugin_runner_task_cleanup_unconfirmed" });
+    expect(pending.metadata?.runnerTaskCleanupDiagnostic).toMatchObject({
+      stage: "complete",
+      terminationConfirmed: true,
+      reason: "credential_export_failed",
+      pluginTaskError: { operation: "credentials" },
+    });
+
+    f.failExport(false);
+    f.exportCredential({ type: "auth-file", provider: "antigravity", content: signIn("fixture-refreshed", { project_id: "fixture-project" }) });
+    expect(await f.settle()).toBe("stopped");
+    const recovered = await f.lease();
+    expect(recovered.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
+    expect(recovered.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
+  });
 });
