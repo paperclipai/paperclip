@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, budgetPolicies, companies,
+  agents, agentApiKeys, agentWakeupRequests, budgetPolicies, companies,
   feedbackExports, feedbackVotes, companySkills, companySkillVersions, companySkillRepositorySnapshots,
   heartbeatRuns, issues, issueThreadInteractions, issueQuestionResponseDeliveries,
   routines, routineTriggers, type Db,

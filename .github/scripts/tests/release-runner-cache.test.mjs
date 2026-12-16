@@ -51,13 +51,14 @@ test("parallel lanes cover check:all exactly once and never bypass verification"
   assert.deepEqual(matrixEntries.map((row) => row.lane), [
     "protocol-static", "protocol (1/4)", "protocol (2/4)", "protocol (3/4)", "protocol (4/4)",
     "rust", "api-authority",
-    "server-integration (1/5)", "server-integration (2/5)", "server-integration (3/5)",
-    "server-integration (4/5)", "server-integration (5/5)",
+    "server-integration (1/8)", "server-integration (2/8)", "server-integration (3/8)",
+    "server-integration (4/8)", "server-integration (5/8)", "server-integration (6/8)",
+    "server-integration (7/8)", "server-integration (8/8)",
   ]);
   assert.deepEqual(matrixEntries.filter((row) => row.vitest_lane).map((row) => row.vitest_lane), ["1/4", "2/4", "3/4", "4/4"]);
   assert.deepEqual(
     matrixEntries.filter((row) => row.lane.startsWith("server-integration")).map((row) => [row.server_integration_shard_index, row.server_integration_shard_count]),
-    [["0", "5"], ["1", "5"], ["2", "5"], ["3", "5"], ["4", "5"]],
+    [["0", "8"], ["1", "8"], ["2", "8"], ["3", "8"], ["4", "8"], ["5", "8"], ["6", "8"], ["7", "8"]],
   );
   assert.match(runner, /fail-fast: false/);
   assert.doesNotMatch(runner, /max-parallel: 1|^    needs:|continue-on-error:/m);

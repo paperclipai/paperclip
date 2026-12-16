@@ -21,7 +21,7 @@ export const ownerId = "d0b833f4-4098-42de-8420-1907f3aa4895";
 export const owned = () => ({ ...held(), ownerId });
 export const emptyLocal = async () => "none" as const;
 
-export const externalDatabaseUrl = resolveExternalTestDatabaseUrl();
+export const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_IDLE_SLEEP_SAFETY_TEST_DATABASE_URL");
 
 export async function getIdleSleepPostgresSupport() {
   return externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();

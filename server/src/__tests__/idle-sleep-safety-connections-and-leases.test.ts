@@ -7,12 +7,14 @@ import {
   heartbeatRuns, issues, issueWatchdogs,
   routines, toolApplications, toolConnections,
 } from "@paperclipai/db";
+import { beginIdleTrackedWork } from "../services/task-admission.js";
 import {
   createIdleSleepDurableWorkHarness,
   getIdleSleepPostgresSupport,
   none,
   now,
   present,
+  unknown,
 } from "./helpers/idle-sleep-safety-harness.js";
 
 const support = await getIdleSleepPostgresSupport();

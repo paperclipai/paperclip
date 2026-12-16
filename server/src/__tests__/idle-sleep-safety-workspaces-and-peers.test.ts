@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   agentApiKeys, agents, companies, controllerInstances,
   environments, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRuns, projects, projectWorkspaces, workspaceOperations, executionWorkspaceRuntimeLeases,
+  heartbeatRuns, issues, projects, projectWorkspaces, workspaceOperations, executionWorkspaceRuntimeLeases,
 } from "@paperclipai/db";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
