@@ -122,6 +122,12 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
         policy: "preserve_without_replay_v1", replay: "blocked" } },
       nextAction: "Inspect the prior run",
     }).returning();
+    await db.update(heartbeatRuns).set({ processStartedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    await settleUnrecoverableExecutions(db);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]?.outcome).toBe("blocked");
+    await db.update(heartbeatRuns).set({ processStartedAt: null }).where(eq(heartbeatRuns.id, run!.id));
+
     const [lease] = await db.insert(environmentLeases).values({
       companyId: f.companyId, heartbeatRunId: run!.id, issueId: f.issueId, status: "pending_cleanup",
     }).returning();

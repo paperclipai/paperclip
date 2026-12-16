@@ -745,6 +745,11 @@ export function resolvedQueuedReassignmentDispositions(db: Db, limit: number) {
       sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
       sql`${issueRecoveryActions.status} = 'resolved'`,
       sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+      // Expose necessary run conditions to the planner outside the coalesced proof.
+      sql`${heartbeatRuns.status} = 'cancelled'`,
+      sql`${heartbeatRuns.runtimeMode} = 'legacy'`,
+      sql`${heartbeatRuns.errorCode} = 'issue_reassigned'`,
+      isNull(heartbeatRuns.processStartedAt),
       freshContinuationCheckDue(new Date()),
       queuedReassignmentHoldPredicate(),
     )).orderBy(asc(issueRecoveryActions.id)).limit(limit);
