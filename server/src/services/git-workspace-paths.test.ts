@@ -2,10 +2,11 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PROJECT_REPOSITORY_STAGING_PATTERN } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { isolatedTaskSourceIdentity } from "./workspace-source-lock.js";
-import { workspaceGitOptions } from "./git-workspace-paths.js";
+import { managedClonePrefix, workspaceGitOptions } from "./git-workspace-paths.js";
 import { materializeFreshWorkspaceSeed } from "./fresh-workspace-seed.js";
 
 vi.mock("./fresh-workspace-continuation.js", () => ({}));
@@ -92,5 +93,13 @@ describe("repository seed directories", () => {
     expect(workspaceGitOptions("win32")).toEqual(["-c", "core.longpaths=true"]);
     expect(workspaceGitOptions("linux")).toEqual([]);
     expect(workspaceGitOptions("darwin")).toEqual([]);
+  });
+
+  it("keeps interrupted Windows clones discoverable by workspace sync", async () => {
+    const cwd = path.join(home, "long-repository-name");
+    const staging = await mkdtemp(path.join(home, managedClonePrefix(cwd, "win32")));
+    expect(path.basename(staging)).toMatch(PROJECT_REPOSITORY_STAGING_PATTERN);
+    expect(path.basename(staging)).toHaveLength(14);
+    expect(managedClonePrefix(cwd, "linux")).toBe("long-repository-name.clone-");
   });
 });

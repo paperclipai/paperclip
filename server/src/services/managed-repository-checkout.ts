@@ -1,6 +1,6 @@
 import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
-import { workspaceGitOptions } from "./git-workspace-paths.js";
+import { managedClonePrefix, workspaceGitOptions } from "./git-workspace-paths.js";
 import { isGitMountBoundaryMessage } from "./git-mount-boundary-message.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -133,8 +133,7 @@ export async function materializeManagedProjectWorkspace(
   let auth = input.resolveGitAuth && !input.localSource && !input.gitObjectSource
     ? await measureRunPhase("workspace.checkout.git_auth", () => input.resolveGitAuth!(input.repoUrl!))
     : null;
-  const cloneTmpDir = await fs.mkdtemp(path.join(input.stagingParent ?? path.dirname(cwd),
-    process.platform === "win32" ? ".clone-" : `${path.basename(cwd)}.clone-`));
+  const cloneTmpDir = await fs.mkdtemp(path.join(input.stagingParent ?? path.dirname(cwd), managedClonePrefix(cwd)));
   const cloneSource = input.localSource ?? input.repoUrl;
   let objectCache = input.objectCacheCompanyDirectory && !input.localSource && !input.gitObjectSource
     ? await measureRunPhase("workspace.checkout.cache_lookup", async () => {

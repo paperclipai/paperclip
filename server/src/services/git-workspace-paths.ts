@@ -3,6 +3,11 @@ import path from "node:path";
 
 export const COMPACT_SEED_DIRECTORY = "wa";
 
+/** Staging discovery requires a nonempty repository prefix before .clone-. */
+export function managedClonePrefix(cwd: string, platform = process.platform) {
+  return platform === "win32" ? "r.clone-" : `${path.basename(cwd)}.clone-`;
+}
+
 async function exists(target: string) {
   try {
     await lstat(target);
