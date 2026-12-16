@@ -171,7 +171,7 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const AGGREGATOR_SYNC_INTERVAL_MS = 60_000;
+const AGGREGATOR_SYNC_INTERVAL_MS = 5 * 60_000;
 const aggregatorSyncRetry = retryTransientOnly(0);
 
 function aggregatorAccountsRefetchInterval(query: { state: { data?: AggregatorAppsResponse } }): number {
@@ -636,7 +636,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       staleTime: AGGREGATOR_SYNC_INTERVAL_MS,
       refetchInterval: AGGREGATOR_SYNC_INTERVAL_MS,
       refetchOnWindowFocus: false as const,
-      // Every attempt starts an upstream account sync; the 60s poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
+      // Every attempt starts an upstream account sync; the 5-minute poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
       retry: aggregatorSyncRetry,
     };
   }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
