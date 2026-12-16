@@ -69,8 +69,12 @@ describe("plugin Runner setup", () => {
   it("records why a test's shutdown is unconfirmed, without other Runner output", async () => {
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
     const probe = vi.spyOn(runnerRuntime, "probeNativeRunnerEnvironment").mockImplementation(async input => {
-      input.transportOptions!.onDiagnostic!("private provider output");
-      input.transportOptions!.onDiagnostic!('native_session_settlement_incomplete {"providerDrained":false}');
+      const suspend = "runner did not prove durable suspension before checkpoint: ";
+      for (const message of ["private provider output", `${suspend}private provider output`, suspend + JSON.stringify({
+        commandStatus: "pending", runnerLifecycle: "private provider output", providerDrained: false, connections: 1,
+        detail: "private provider output", timings: { drainMs: 5_000, "private provider output": 1 } })]) {
+        input.transportOptions!.onDiagnostic!(message);
+      }
       await input.onCleanupConfirmed?.();
       return { provider: "opencode", providerDriver: "opencode_server", effectiveModel: "openrouter/fixture/model", helloProbePassed: true };
     });
@@ -82,7 +86,7 @@ describe("plugin Runner setup", () => {
         } } as Parameters<typeof probePluginRunnerEnvironment>[0]);
       expect(warn).toHaveBeenCalledOnce();
       expect(warn).toHaveBeenCalledWith({ provider: "opencode", environmentLeaseId: "probe-lease", probeRunId: "probe-run",
-        detail: 'native_session_settlement_incomplete {"providerDrained":false}' }, expect.any(String));
+        step: "suspend", commandStatus: "pending", providerDrained: false, connections: 1, timings: { drainMs: 5_000 } }, expect.any(String));
     } finally { probe.mockRestore(); warn.mockRestore(); }
   });
   it.each([

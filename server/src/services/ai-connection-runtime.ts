@@ -726,8 +726,9 @@ export async function prepareManagedAiRuntime(
 
 export const NATIVE_PROBE_CLEANUP_PENDING = "native_probe_cleanup_pending";
 
+/** A test without a managed AI connection reports the Runner's own error. */
 export function isNativeProbeCleanupPending(error: unknown): boolean {
-  return error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === NATIVE_PROBE_CLEANUP_PENDING;
+  return error instanceof NativeEnvironmentProbeCleanupError || error instanceof HttpError && (error.details as { code?: unknown } | undefined)?.code === NATIVE_PROBE_CLEANUP_PENDING;
 }
 
 export async function withManagedAiProbe<T>(

@@ -15,9 +15,6 @@ import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
 
-// Waits of 2, 4, 8, 16, 32 and 60 seconds stay quiet; later ones tell the user.
-const MAX_QUIET_CLEANUP_PASSES = 6;
-
 export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): LifecycleDriver {
   const { verify } = agentHarnessVerificationService(db, manager);
   const heartbeat = heartbeatService(db, { pluginWorkerManager: manager });
@@ -78,11 +75,10 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
         catch (error) {
           if (!isNativeProbeCleanupPending(error)) throw error;
           // The test ended before its Runner was seen to stop. That says nothing
-          // about the configuration, so setup continues instead of failing.
-          const passes = agent.lifecycleOperation?.pendingPasses ?? 0;
-          logger.info({ agentId: agent.id, companyId: agent.companyId, passes }, "agent verification is waiting for its test to shut down");
-          if (passes < MAX_QUIET_CLEANUP_PASSES) return { pending: NATIVE_PROBE_CLEANUP_PENDING };
-          throw Object.assign(new Error("The agent's environment is not ready yet", { cause: error }), { code: "test_environment_starting" });
+          // about the configuration, so setup continues with growing pauses.
+          logger.warn({ agentId: agent.id, companyId: agent.companyId, attempts: agent.lifecycleOperation?.attempts },
+            "agent verification continues because its last test has not shut down");
+          return { pending: NATIVE_PROBE_CLEANUP_PENDING };
         }
       }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {

@@ -6367,7 +6367,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               && recoveryIdentityMatches(state, this.#core.store.state.identity),
         };
         this.#diagnostic(
-          "runner did not prove durable suspension before checkpoint",
+          `runner did not prove durable suspension before checkpoint: ${JSON.stringify({
+            ...suspensionState, providerDrained, proofWindowEnd, connections: this.#core.activeRunnerConnectionCount(),
+            timings: { ...timings, totalMs: Date.now() - closeStartedAt },
+          })}`,
         );
         runnerRetained = remoteRunnerRetainable && !runnerLost
           && !(await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "retainProbe"));
