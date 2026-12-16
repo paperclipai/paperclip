@@ -230,33 +230,59 @@ export function createChatBootstrapConcurrencyLimiter(concurrency: number) {
   const maxActive = Math.max(1, Math.floor(concurrency));
   let active = 0;
   let aborted = false;
-  const queue: Array<() => void> = [];
+  let abortError: unknown;
+  const queue: Array<{ start: () => void; reject: (reason?: unknown) => void }> = [];
+  const abortQueued = (error: unknown) => {
+    if (!aborted) {
+      aborted = true;
+      abortError = error;
+    }
+    const pending = queue.splice(0, queue.length);
+    for (const entry of pending) {
+      entry.reject(abortError);
+    }
+  };
   const drain = () => {
-    while (active < maxActive && queue.length > 0) {
-      queue.shift()!();
+    while (!aborted && active < maxActive && queue.length > 0) {
+      queue.shift()!.start();
     }
   };
   return <T>(task: () => Promise<T>): Promise<T> =>
     new Promise<T>((resolve, reject) => {
+      if (aborted) {
+        reject(abortError);
+        return;
+      }
       const start = () => {
-        if (aborted) return;
+        if (aborted) {
+          reject(abortError);
+          return;
+        }
         active += 1;
-        task().then(
+        let promise: Promise<T>;
+        try {
+          promise = Promise.resolve(task());
+        } catch (error) {
+          active -= 1;
+          abortQueued(error);
+          reject(error);
+          return;
+        }
+        promise.then(
           (value) => {
             active -= 1;
             resolve(value);
             drain();
           },
           (error) => {
-            aborted = true;
-            queue.length = 0;
             active -= 1;
+            abortQueued(error);
             reject(error);
           },
         );
       };
       if (active < maxActive) start();
-      else queue.push(start);
+      else queue.push({ start, reject });
     });
 }
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import {
   activityLog,
@@ -27,6 +27,7 @@ import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { recordAntigravitySwarmRequest } from "../services/antigravity-swarm.js";
+import { createChatBootstrapConcurrencyLimiter } from "../services/issue-chat-bootstrap.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres, type BoardActor } from "./helpers/route-test-harness.js";
 
@@ -969,5 +970,28 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     expect(zeroCommentBatch.result.body.items).toHaveLength(2);
     expect(zeroCommentBatch.statements.filter((s) => /paperclipSecretRedactions/i.test(s))).toHaveLength(0);
     expect(zeroCommentBatch.statements.filter((s) => /details"\s*->>\s*'commentId'/i.test(s))).toHaveLength(0);
+  });
+});
+
+describe("createChatBootstrapConcurrencyLimiter", () => {
+  it("rejects queued and subsequent callers on async failure or synchronous throw without hanging", async () => {
+    const boom = new Error("first-failed");
+    const limit = createChatBootstrapConcurrencyLimiter(2);
+    let thirdStarted = false;
+    const settled = await Promise.allSettled([
+      limit(() => Promise.reject(boom)),
+      limit(() => new Promise((resolve) => setTimeout(() => resolve("second"), 5))),
+      limit(async () => { thirdStarted = true; return "third"; }),
+    ]);
+    expect(thirdStarted).toBe(false);
+    expect(settled).toEqual([
+      { status: "rejected", reason: boom }, { status: "fulfilled", value: "second" }, { status: "rejected", reason: boom },
+    ]);
+    await expect(limit(async () => "after-abort")).rejects.toBe(boom);
+    const syncErr = new Error("sync-throw");
+    const syncLimit = createChatBootstrapConcurrencyLimiter(1);
+    expect(await Promise.allSettled([syncLimit(() => { throw syncErr; }), syncLimit(async () => "never-runs")])).toEqual([
+      { status: "rejected", reason: syncErr }, { status: "rejected", reason: syncErr },
+    ]);
   });
 });
