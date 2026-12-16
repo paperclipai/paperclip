@@ -283,7 +283,35 @@ it.skipIf(process.platform === "win32")("never opts a non-Claude ACPX agent in",
   expectCleanClose(run);
 }, 60_000);
 
-async function restartFixture(tokens: string, sidecarArgs = "", optIn = true) {
+type BacklogAtReattach = "after-snapshots" | "never" | "foreign-snapshot";
+
+function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtReattach) {
+  const answered = new Set<string>();
+  let lastAnswerAt: number | null = null;
+  const getCommand = core.getCommand.bind(core);
+  core.getCommand = commandId => {
+    const command = getCommand(commandId);
+    if (command?.type !== "session.snapshot" || command.status !== "completed") return command;
+    if (!answered.has(commandId)) { answered.add(commandId); lastAnswerAt = Date.now(); }
+    if (mode !== "foreign-snapshot") return command;
+    const foreign = structuredClone(command) as typeof command & { result: { result: Record<string, unknown> } };
+    foreign.result.result.activeProviderTurnId = "foreign-turn";
+    return foreign;
+  };
+  if (mode === "foreign-snapshot") return;
+  const store = core.store as unknown as { commitEvent: (...args: unknown[]) => Promise<unknown> };
+  const commitEvent = store.commitEvent.bind(store);
+  let released = false;
+  store.commitEvent = async (...args) => {
+    while (!released) {
+      await new Promise(done => setTimeout(done, 10));
+      released = mode === "after-snapshots" && lastAnswerAt !== null && Date.now() - lastAnswerAt > 500;
+    }
+    return commitEvent(...args);
+  };
+}
+
+async function restartFixture(tokens: string, sidecarArgs = "", optIn = true, backlog?: BacklogAtReattach) {
   const n = ++scenario;
   const root = await realpath(await mkdtemp(join(tmpdir(), "runner-acpx-provider-turn-restart-")));
   const journal = join(root, "calls"), fault = join(root, "fault"), wrapper = join(root, "sidecar"), script = join(root, "sidecar-entry");
@@ -319,6 +347,7 @@ async function restartFixture(tokens: string, sidecarArgs = "", optIn = true) {
     lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null }, runnerProcessReconnectGraceMs: null, runnerReconnectGraceMs: 10_000,
     controlPlaneRegistration: async next => {
       const generation = ++registrations; authority = next;
+      if (backlog && generation === 2) controlBacklogAtReattach(next, backlog);
       return { connectUrl: `ws://127.0.0.1:${address.port}/runner`, release: () => { if (generation === registrations) authority = null; } };
     },
     prepareLaunch: async launch => {
@@ -379,8 +408,8 @@ async function restartFixture(tokens: string, sidecarArgs = "", optIn = true) {
   return { root, identity, nativeIdentity, execution, diagnostics, calls, backend, first, restarted, atRestart, fail, dispose };
 }
 
-async function runRestartScenario(tokens: string, options: { waitMs: number; lastTurnId: string; detachDelayMs?: number; holdFirstToolCall?: boolean; snapshotAtProviderTurn?: boolean }) {
-  const fixture = await restartFixture(tokens);
+async function runRestartScenario(tokens: string, options: { waitMs: number; lastTurnId: string; detachDelayMs?: number; holdFirstToolCall?: boolean; snapshotAtProviderTurn?: boolean; backlog?: BacklogAtReattach }) {
+  const fixture = await restartFixture(tokens, "", true, options.backlog);
   try {
     const first = fixture.first(options.holdFirstToolCall);
     const session = await fixture.backend(first).openSession({ identity: fixture.nativeIdentity, workingDirectory: fixture.root });
@@ -393,8 +422,10 @@ async function runRestartScenario(tokens: string, options: { waitMs: number; las
     await new Promise(done => setTimeout(done, options.waitMs));
     const atRestart = await fixture.atRestart();
     const { second, pid, serverRequests } = restart();
+    const recoveryStarted = Date.now();
     const recovery = await fixture.backend(second).recoverSession!(checkpoint, { signal: new AbortController().signal });
-    const result = { checkpoint, pid, recoveredPid: second.evidence().runnerPid, recovered: recovery.recovered, reason: recovery.reason, atRestart, serverRequests,
+    const recoveryMs = Date.now() - recoveryStarted;
+    const result = { checkpoint, pid, recoveredPid: second.evidence().runnerPid, recovered: recovery.recovered, reason: recovery.reason, recoveryMs, atRestart, serverRequests,
       delivered: [] as PrpEvent[], snapshot: null as unknown, closeOutcome: "not closed", journalled: [] as Array<Record<string, any>>, diagnostics: fixture.diagnostics, durable: "" };
     if (recovery.session) {
       const events = recovery.session.events()[Symbol.asyncIterator]();
@@ -420,8 +451,8 @@ const replyResult: PrpStructuredRunResult = { schema: "paperclip.run_result.v1",
   evidence: [], verification: [], attentionRequests: [], artifacts: [] };
 
 async function runConsumerRestartScenario(tokens: string, options: { at: "wait" | "provider-turn" | "turn"; waitMs: number; replyResult?: boolean; holdFirstToolCall?: boolean; sidecarArgs?: string; optIn?: boolean;
-  slowAppend?: (event: PrpEvent) => boolean; holdWaitCheckpoint?: boolean }) {
-  const fixture = await restartFixture(tokens, options.sidecarArgs, options.optIn ?? true);
+  slowAppend?: (event: PrpEvent) => boolean; holdWaitCheckpoint?: boolean; backlog?: BacklogAtReattach }) {
+  const fixture = await restartFixture(tokens, options.sidecarArgs, options.optIn ?? true, options.backlog);
   const { identity, execution } = fixture;
   const appended: PrpEvent[] = [], committed: PrpEvent[] = [], appendedAt: number[] = [], checkpoints: PersistedNativeSession[] = [];
   const completeRun = vi.fn(async (_value: unknown) => undefined);
@@ -650,8 +681,8 @@ it.skipIf(process.platform === "win32")("settles a provider turn that was runnin
   expect(run.serverRequests).toEqual([]);
 }, 60_000);
 
-it.skipIf(process.platform === "win32")("delivers the rest of a provider turn active in the checkpoint without a second start, then the next provider turn", async () => {
-  const run = await runRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { waitMs: 3_500, lastTurnId: "provider-2", snapshotAtProviderTurn: true });
+it.skipIf(process.platform === "win32").each([undefined, "after-snapshots"] as const)("delivers the rest of a provider turn active in the checkpoint without a second start, then the next provider turn (replayed events: %s)", async backlog => {
+  const run = await runRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { waitMs: 3_500, lastTurnId: "provider-2", snapshotAtProviderTurn: true, backlog });
   expect(run.checkpoint).toMatchObject({ activeTurnId: "provider-1" });
   expect(ackedStarts(run)).toContainEqual(["provider-1", "provider"]);
   expect(ackedTerminals(run)).not.toContain("provider-1");
@@ -665,6 +696,17 @@ it.skipIf(process.platform === "win32")("delivers the rest of a provider turn ac
   expect(run.serverRequests.map(request => [request.params.turnId, request.params.tool, request.response.success])).toEqual([["provider-2", "paperclip_finish", true]]);
   const sequence = run.delivered.map(event => event.sourceSeq);
   expect(sequence).toEqual([...new Set(sequence)].sort((left, right) => left - right));
+}, 60_000);
+
+it.skipIf(process.platform === "win32").each([
+  ["never", "provider-2"],
+  ["foreign-snapshot", "foreign-turn"],
+] as const)("refuses the active turn within a limit when the replayed events do not show its start (%s)", async (backlog, turnId) => {
+  const run = await runRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { waitMs: 3_500, lastTurnId: "provider-2", snapshotAtProviderTurn: true, backlog });
+  expect(run.recovered).toBe(false);
+  expect(run.reason).toContain(`thread/read exposed active turn ${turnId} instead of persisted active turn`);
+  expect(run.delivered).toEqual([]);
+  expect(run.recoveryMs).toBeLessThan(25_000);
 }, 60_000);
 
 const answeredCalls = (run: ConsumerRun) => run.serverRequests.map(request => [request.params.turnId, request.params.tool, request.response.success]);
@@ -718,8 +760,8 @@ it.skipIf(process.platform === "win32")("R4 appends the rest of a provider turn 
   expect(resolvedCalls(run.journalled)).toEqual([["provider-1", "call-provider-finish", null]]);
 }, 60_000);
 
-it.skipIf(process.platform === "win32")("R5 appends both provider turns after a restart during the first, from the checkpoint saved when it started", async () => {
-  const run = await runConsumerRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { at: "provider-turn", waitMs: 3_500 });
+it.skipIf(process.platform === "win32").each([undefined, "after-snapshots"] as const)("R5 appends both provider turns after a restart during the first, from the checkpoint saved when it started (replayed events: %s)", async backlog => {
+  const run = await runConsumerRestartScenario("live provider-turn provider-turns=live/resolved provider-goal-at-terminal provider-turn-delay-ms=300 provider-turn-gap-ms=2500", { at: "provider-turn", waitMs: 3_500, backlog });
   expect(run.checkpoint).toMatchObject(providerTurnCheckpoint);
   expect(run.atRestart.journalled.filter(entry => entry.command === "session.provider_turn").map(entry => entry.params.turnId)).toEqual([expect.any(String), "provider-1"]);
   expect(providerTurnEvents(run.appended)).toEqual([

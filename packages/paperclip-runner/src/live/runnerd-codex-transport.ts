@@ -1021,6 +1021,26 @@ function runnerdPriorTurnTerminals(
   return priorTerminals;
 }
 
+const SNAPSHOT_TURN_START_STALL_MS = 5_000;
+
+function runnerdEventLogBehindTurn(
+  events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[],
+  runId: string | undefined,
+  activeTurnId: string,
+  boundTurnId: string,
+): boolean {
+  let latestStartedTurnId = "";
+  for (const event of events) {
+    if (event.eventType !== "turn.started" || event.envelope.runId !== runId) continue;
+    const payload = record(record(event.envelope.payload).payload);
+    const turnId = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
+    if (turnId === activeTurnId) return false;
+    if (turnId) latestStartedTurnId = turnId;
+  }
+  const knownTurnId = latestStartedTurnId || boundTurnId;
+  return knownTurnId !== "" && knownTurnId !== activeTurnId;
+}
+
 const RUNNERD_TURN_TERMINAL_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled"]);
 
 /**
@@ -4933,6 +4953,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         snapshot.activeProviderTurnId.length > 0
           ? snapshot.activeProviderTurnId
           : null;
+      if (activeProviderTurnId !== null) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
       if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
       const recoveredTurns: Array<Record<string, unknown>> =
@@ -5056,6 +5077,28 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     throw new Error(
       `PRP Codex transport does not expose provider method ${method}`,
     );
+  }
+
+  #unstartedSnapshotTurnId: string | null = null;
+
+  async #awaitSnapshotTurnStart(activeTurnId: string): Promise<void> {
+    const core = this.#core;
+    if (core === null || this.#unstartedSnapshotTurnId === activeTurnId) return;
+    const behind = () => runnerdEventLogBehindTurn(
+      core.store.state.committedEvents, core.store.state.identity.runId, activeTurnId, this.#turnId);
+    const startedAt = Date.now();
+    const lastDeadline = startedAt + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
+    while (this.#core === core && behind()) {
+      this.#throwIfFailed();
+      if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
+      const progressAt = Math.max(startedAt, core.committedEventProgressAt() ?? 0);
+      const remainingMs = Math.min(progressAt + SNAPSHOT_TURN_START_STALL_MS, lastDeadline) - Date.now();
+      if (remainingMs <= 0) {
+        this.#unstartedSnapshotTurnId = activeTurnId;
+        return;
+      }
+      await this.#waitForStateChange(Math.min(remainingMs, 250));
+    }
   }
 
   notify(_method: string, _params?: Record<string, unknown>): void {}
