@@ -220,7 +220,10 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         AND b.profile_id = ${profileIdRef}
         AND (b.target_type != 'agent' OR b.target_id = ${params.agentId}::text)
     )`;
-    const volatileOAuthKeysSql = sql.join(VOLATILE_OAUTH_TENANT_KEYS.map((key) => sql`${key}`), sql`, `);
+    const volatileOAuthKeysSql = sql.join(
+      VOLATILE_OAUTH_TENANT_KEYS.filter((key) => key !== "scopeSource").map((key) => sql`${key}`),
+      sql`, `,
+    );
     const volatileGithubKeysSql = sql.join(VOLATILE_GITHUB_TENANT_KEYS.map((key) => sql`${key}`), sql`, `);
     const normalizedOAuthTenantExpr = sql`CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth') = 'object' THEN jsonb_set(jsonb_set((cg.provider_tenant->'oauth') - ARRAY[${volatileOAuthKeysSql}], '{scopes}', CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth'->'scopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements(cg.provider_tenant->'oauth'->'scopes') elem) ELSE coalesce(cg.provider_tenant->'oauth'->'scopes', 'null'::jsonb) END, false), '{requestedScopes}', CASE WHEN jsonb_typeof(cg.provider_tenant->'oauth'->'requestedScopes') = 'array' THEN (SELECT coalesce(jsonb_agg(DISTINCT elem ORDER BY elem), '[]'::jsonb) FROM jsonb_array_elements(cg.provider_tenant->'oauth'->'requestedScopes') elem) ELSE coalesce(cg.provider_tenant->'oauth'->'requestedScopes', 'null'::jsonb) END, false) ELSE coalesce(cg.provider_tenant->'oauth', 'null'::jsonb) END`;
     const normalizedGithubTenantExpr = sql`CASE WHEN jsonb_typeof(cg.provider_tenant->'github') = 'object' THEN (cg.provider_tenant->'github') - ARRAY[${volatileGithubKeysSql}] ELSE coalesce(cg.provider_tenant->'github', 'null'::jsonb) END`;

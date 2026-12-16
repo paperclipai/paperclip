@@ -489,7 +489,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
           scopes: ["read", "write"],
           requestedScopes: ["write", "read"],
           scope: "read write",
-          scopeSource: "token_response",
+          scopeSource: "requested_fallback",
           unrequestedScopes: [],
           expiresAt: "2026-12-16T12:00:00Z",
           accessTokenExpiresAt: "2026-12-16T12:00:00Z",
@@ -578,7 +578,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
             scopes: ["write", "read", "read"],
             requestedScopes: ["read", "write"],
             scope: "write read",
-            scopeSource: "refresh_response",
+            scopeSource: "requested_fallback",
             unrequestedScopes: ["offline_access"],
             expiresAt: "2026-12-16T13:00:00Z",
             accessTokenExpiresAt: "2026-12-16T13:00:00Z",
@@ -672,10 +672,36 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
     expect(diffFingerprints(afterConnRecovered, afterConnConfigChange)).toEqual(["toolConnectionsRev"]);
 
     await db.update(connectionGrants)
-      .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 10_000) })
+      .set({
+        updatedAt: new Date(Date.now() + 13_000),
+        providerTenant: {
+          oauth: {
+            strategy: "oauth2",
+            scopes: ["write", "read"],
+            requestedScopes: ["read", "write"],
+            scopeSource: "provider",
+          } as never,
+          github: {
+            userId: "123",
+            login: "octocat",
+            installationCount: 1,
+            repositoryCount: 1,
+            repositorySelection: "all",
+            installationIds: ["1"],
+            installationOwnerLogins: ["octocat"],
+            accessRevision: "rev-1",
+          } as never,
+        },
+      })
+      .where(eq(connectionGrants.id, orgGrant!.id));
+    const afterScopeSourceChange = await readFp();
+    expect(diffFingerprints(afterConnConfigChange, afterScopeSourceChange)).toEqual(["connectionGrantsRev"]);
+
+    await db.update(connectionGrants)
+      .set({ status: "needs_reauthorization", updatedAt: new Date(Date.now() + 14_000) })
       .where(eq(connectionGrants.id, orgGrant!.id));
     const afterGrantStatusChange = await readFp();
-    expect(diffFingerprints(afterConnConfigChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
+    expect(diffFingerprints(afterScopeSourceChange, afterGrantStatusChange)).toEqual(["connectionGrantsRev"]);
 
     await db.insert(connectionGrants).values({
       companyId: f.companyId,
