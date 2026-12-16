@@ -56,3 +56,27 @@ test("reopens the saved instruction file while an unrelated asset is still loadi
     finishAsset();
   }
 });
+
+test("waits for the source control when an empty file is still loading", async ({ page }) => {
+  const url = "https://settings-navigation.test/QA/agents/disposable/instructions";
+  await page.route(url, route => route.fulfill({ contentType: "text/html", body: `
+    <div role="treeitem" data-file-tree-path="AGENTS.md">AGENTS.md</div>
+    <button aria-label="Edit AGENTS.md">Edit</button>
+    <button aria-label="Edit source for AGENTS.md" hidden>Source</button>
+    <textarea aria-label="Instruction file editor" hidden></textarea>
+    <script>
+      const edit = document.querySelector('button');
+      const source = edit.nextElementSibling;
+      const editor = document.querySelector('textarea');
+      edit.onclick = () => { editor.value = 'Rich Markdown editor'; editor.hidden = false; };
+      source.onclick = () => { editor.hidden = !editor.hidden; };
+      document.querySelector('[role="treeitem"]').onclick = () => {
+        setTimeout(() => { source.hidden = false; }, 500);
+      };
+    </script>
+  ` }));
+
+  const opened = await openAgentSettingsInstructions(page, url, "AGENTS.md", "");
+  expect(opened.renderedContent).toBe("");
+  await expect(page.getByRole("textbox", { name: "Instruction file editor" })).toBeHidden();
+});

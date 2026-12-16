@@ -31,7 +31,8 @@ export async function openAgentSettingsInstructions(page: Page, url: string, ent
   const source = page.getByRole("button", { name: `Edit source for ${entry}`, exact: true });
   const raw = page.getByTestId("instructions-raw-source");
   const empty = !expectedContent.trim();
-  await expect(source.or(empty ? edit : raw).first()).toBeVisible();
+  const legacyPreview = empty ? page.getByText("This instruction file is empty.", { exact: true }) : raw;
+  await expect(source.or(legacyPreview).first()).toBeVisible();
   const hasSourceEditor = await source.isVisible();
   if (hasSourceEditor || empty) {
     const open = hasSourceEditor ? source : edit;
@@ -86,8 +87,6 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     const save = context.page.getByRole("button", { name: "Save changes", exact: true });
     await expect(save).toBeEnabled();
     await save.click();
-    // The save control can change its name or disappear while saving. Wait for
-    // the persisted bytes and the new audit before navigating.
     return waitFor(options.deadlineAt, snapshot, point => point.file.content === content
       && Boolean(matchedBoardSaveAudit(point, beforePoint, scope)), "agent_settings_save_not_persisted");
   };

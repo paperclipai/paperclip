@@ -51,6 +51,7 @@ import {
   classifyInstructionFile,
   isSvgInstructionFile,
   preloadMarkdownEditor,
+  type InstructionViewMode,
 } from "./agent-detail/AgentInstructionFileView";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
@@ -1970,7 +1971,7 @@ export function PromptsTab({
     return typeof configured === "string" && configured.trim().length > 0 ? configured.trim() : "AGENTS.md";
   }, [agent.adapterConfig]);
   const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
-  const [instructionMode, setInstructionMode] = useState<"edit" | "raw" | "source">("raw");
+  const [instructionMode, setInstructionMode] = useState<InstructionViewMode>("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
   const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
   const draftBaseRevisionRef = useRef<string | null | undefined>(undefined);
@@ -2014,21 +2015,23 @@ export function PromptsTab({
   const markEditorInteracted = useCallback(() => {
     editorInteractedRef.current = true;
   }, []);
-  const setSelectedFile = useCallback((filePath: string) => {
+  const changeInstructionMode = useCallback((mode: InstructionViewMode) => {
     editorInteractedRef.current = false;
+    setInstructionMode(mode);
+  }, []);
+  const setSelectedFile = useCallback((filePath: string, mode: InstructionViewMode = "raw") => {
+    changeInstructionMode(mode);
     draftBaseRevisionRef.current = undefined;
     draftBaseHashRef.current = undefined;
     setCandidateRunId(null);
     setSelectedFileState(filePath);
-  }, []);
+  }, [changeInstructionMode]);
 
   const initialEntryFileRef = useRef(initialEntryFile);
   initialEntryFileRef.current = initialEntryFile;
 
   useEffect(() => {
-    editorInteractedRef.current = false;
     setSelectedFile(initialEntryFileRef.current);
-    setInstructionMode("raw");
     setShowFilePanel(false);
     setDraft(null);
     setReadOnlyCandidateRunId(null);
@@ -2144,12 +2147,11 @@ export function PromptsTab({
     },
     onSuccess: ({ candidate, file, agentId: requestedAgentId }) => {
       if (candidateAgentRef.current !== requestedAgentId) return;
-      setSelectedFile(candidate.entryFile);
+      setSelectedFile(candidate.entryFile, "edit");
       if (file) queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, candidate.entryFile), file);
       draftBaseRevisionRef.current = file?.revision?.id ?? null;
       setCandidateRunId(candidate.runId);
       setDraft(candidate.content === null ? null : { path: candidate.entryFile, content: candidate.content });
-      setInstructionMode("edit");
     },
   });
   const resolveCandidate = useMutation({
@@ -2569,7 +2571,6 @@ export function PromptsTab({
     setEditingFileName(false);
     setFileNameError(null);
     setBundleDraft(null);
-    setInstructionMode("raw");
     setSelectedFile(currentEntryFile);
     queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
   }, [agent.id, currentEntryFile, queryClient, resolveCandidate, saveFile, setSelectedFile]);
@@ -2685,14 +2686,13 @@ export function PromptsTab({
                     let suffix = 2;
                     while (fileOptions.some(path => path.toLowerCase() === candidate.toLowerCase())) candidate = `Untitled-${suffix++}.md`;
                     setPendingFiles([candidate]);
-                    setSelectedFile(candidate);
+                    setSelectedFile(candidate, "edit");
                     draftBaseRevisionRef.current = null;
                     draftBaseHashRef.current = null;
                     setDraft({ path: candidate, content: "" });
                     setFileNameDraft(null);
                     setFileNameError(null);
                     setEditingFileName(true);
-                    setInstructionMode("edit");
                     setShowFilePanel(false);
                   }}
                 >
@@ -2735,7 +2735,6 @@ export function PromptsTab({
               setEditingFileName(false);
               setFileNameError(null);
               setSelectedFile(filePath);
-              setInstructionMode("raw");
               if (!fileOptions.includes(filePath)) setDraft({ path: filePath, content: "" });
               if (isMobile) setShowFilePanel(false);
             }}
@@ -2846,10 +2845,7 @@ export function PromptsTab({
                 disabled={!canEditSelectedFile}
                 onMouseEnter={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
                 onFocus={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
-                onClick={() => {
-                  editorInteractedRef.current = false;
-                  setInstructionMode(instructionMode === "edit" ? "raw" : "edit");
-                }}
+                onClick={() => changeInstructionMode(instructionMode === "edit" ? "raw" : "edit")}
               >
                 <Pencil className="size-4" />
               </Button>
@@ -2862,7 +2858,7 @@ export function PromptsTab({
                   aria-pressed={instructionMode === "source"}
                   aria-label={`Edit source for ${selectedOrEntryFile}`}
                   title="Edit Markdown source"
-                  onClick={() => setInstructionMode(instructionMode === "source" ? "raw" : "source")}
+                  onClick={() => changeInstructionMode(instructionMode === "source" ? "raw" : "source")}
                 >
                   <CodeXml className="size-4" />
                 </Button>
@@ -3020,10 +3016,7 @@ export function PromptsTab({
               downloadUrl={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
               autoFocus={!editingFileName}
               editorSkeleton={<PromptEditorSkeleton />}
-              onEnterEdit={() => {
-                editorInteractedRef.current = false;
-                setInstructionMode("edit");
-              }}
+              onEnterEdit={() => changeInstructionMode("edit")}
               onEditorInteract={() => {
                 editorInteractedRef.current = true;
               }}
@@ -3036,7 +3029,11 @@ export function PromptsTab({
               onTextChange={(next) => {
                 if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
                 if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                setDraft({ path: selectedOrEntryFile, content: next });
+                const lineEnding = currentContent.match(/\r\n|\r|\n/)?.[0];
+                const content = instructionMode === "source" && lineEnding === "\r\n"
+                  ? next.replaceAll("\n", "\r\n")
+                  : next;
+                setDraft({ path: selectedOrEntryFile, content });
               }}
               onUploadImage={async (file) => {
                 // A drop can upload before the first click or keystroke. Mark

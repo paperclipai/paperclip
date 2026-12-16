@@ -179,7 +179,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     queryClient.clear();
   });
 
-  it("refreshes the file tree and selection when entryFile changes externally with no active draft", async () => {
+  it("resets source mode when a bundle refresh switches the selected entry file", async () => {
     let currentBundle = makeBundle("AGENTS.md", ["AGENTS.md", "notes/context.txt"]);
     instructionsBundleMock.mockImplementation(async () => currentBundle);
     instructionsFileMock.mockImplementation(async (_id: string, filePath: string) =>
@@ -213,8 +213,12 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     });
 
     await waitForCondition(() => {
-      expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeTruthy();
+      expect(container.querySelector('button[aria-label="Edit source for AGENTS.md"]')).toBeTruthy();
     });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Edit source for AGENTS.md"]')!.click();
+    });
+    expect(container.querySelector('[data-testid="instructions-text-editor"]')).toBeTruthy();
 
     // External operator replaces AGENTS.md with SOUL.md as the new entry file.
     currentBundle = makeBundle("SOUL.md", ["SOUL.md", "notes/context.txt"]);
@@ -226,6 +230,8 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
       expect(container.textContent).toContain("SOUL.md");
       expect(container.textContent).toContain("context.txt");
       expect(container.querySelector('button[aria-label="Edit SOUL.md"]')).toBeTruthy();
+      expect(container.querySelector('[data-testid="instructions-markdown-preview"]')?.textContent).toContain("Content for SOUL.md");
+      expect(container.querySelector('[data-testid="instructions-text-editor"]')).toBeNull();
     });
 
     act(() => root.unmount());
@@ -714,8 +720,9 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     reloaded.clear();
   });
 
-  it("does not offer a blank editor that can overwrite saved instructions when the bundle request fails", async () => {
-    const savedInstructions = "# Agents\n\n*Existing saved instructions.*  \n\n";
+  it.each(["\n", "\r\n"])("protects saved instructions after a bundle request failure and preserves %j line endings", async (lineEnding) => {
+    const editorInstructions = "# Agents\n\n*Existing saved instructions.*  \n\n";
+    const savedInstructions = editorInstructions.replaceAll("\n", lineEnding);
     let bundleFails = true;
     instructionsBundleMock.mockImplementation(async () => {
       if (bundleFails) throw new Error("Bundle request failed");
@@ -786,17 +793,17 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
       (container.querySelector('button[aria-label="Edit AGENTS.md"]') as HTMLButtonElement).click();
     });
     await waitForCondition(() => {
-      expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(savedInstructions);
+      expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(editorInstructions);
     });
     const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Edit source for AGENTS.md"]');
     expect(sourceButton).toBeTruthy();
     await act(async () => sourceButton!.click());
     const sourceEditor = container.querySelector<HTMLTextAreaElement>('[data-testid="instructions-text-editor"]');
-    expect(sourceEditor?.value).toBe(savedInstructions);
+    expect(sourceEditor?.value).toBe(editorInstructions);
     expect(latestDirty).toBe(false);
     expect(saveInstructionsFileMock).not.toHaveBeenCalled();
 
-    const editedInstructions = `${savedInstructions}_New instruction._  \n`;
+    const editedInstructions = `${editorInstructions}_New instruction._  \n`;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(sourceEditor, editedInstructions);
       sourceEditor!.dispatchEvent(new Event("input", { bubbles: true }));
@@ -806,7 +813,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     await waitForCondition(() => {
       expect(saveInstructionsFileMock).toHaveBeenCalledWith(
         agent.id,
-        expect.objectContaining({ path: "AGENTS.md", content: editedInstructions }),
+        expect.objectContaining({ path: "AGENTS.md", content: editedInstructions.replaceAll("\n", lineEnding) }),
         "company-1",
       );
     });
