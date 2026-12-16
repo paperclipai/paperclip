@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CONNECTION_INSTRUCTIONS_MAX_LENGTH,
@@ -9,11 +9,9 @@ import {
   type ConnectionAgentInstructions,
   type ConnectionInstructionTemplate,
   type ToolConnection,
-  type ToolProfileEffectiveSummary,
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { toolsApi } from "@/api/tools";
-import { useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -81,102 +79,13 @@ export function ConnectionInstructionsSettings({ connection, provider, template,
   </div>;
 }
 
-const INITIAL_COMPANY_OPEN_FRESH_MS = 2_000;
-
-/**
- * Shared effective-profiles query for Agent Detail panels (`AgentConnectionInstructions`
- * and `AgentAllowedConnectors`).
- *
- * `LiveUpdatesProvider` already skips fresh `["tools", companyId]` reads on the app's
- * first socket open (`isInitialOpenFreshSkippableQuery`), but a `route_sync` company
- * switch opens the target company's socket after `hasOpenedSocket` is already true and
- * calls `invalidateQueries(..., { cancelRefetch: false })`. Absorb at most that single
- * initial `false -> true` socket-open reconcile when the mount read settled moments
- * earlier; every WebSocket disconnect-to-reconnect or post-connect invalidation fetches
- * fresh server data (`{ fresh: true }` on reconnects).
- */
-export function useEffectiveProfilesForAgentQuery(companyId: string, agentId: string) {
-  const queryClient = useQueryClient();
-  const liveConnected = useHasCompanyLiveConnection(companyId);
-  const queryKey = queryKeys.tools.effectiveProfilesForAgent(companyId, agentId);
-  const scopeKey = `${companyId}:${agentId}`;
-  const liveConnectedRef = useRef(liveConnected);
-  liveConnectedRef.current = liveConnected;
-  const scopeRef = useRef<{
-    scopeKey: string;
-    wasConnectedAtFirstFetch: boolean | null;
-    wasConnected: boolean;
-    everDisconnected: boolean;
-    initialConnectAt: number | null;
-    absorbedInitialConnectReconcile: boolean;
-  }>({
-    scopeKey,
-    wasConnectedAtFirstFetch: null,
-    wasConnected: liveConnected,
-    everDisconnected: false,
-    initialConnectAt: liveConnected ? Date.now() : null,
-    absorbedInitialConnectReconcile: false,
-  });
-
-  if (scopeRef.current.scopeKey !== scopeKey) {
-    scopeRef.current = {
-      scopeKey,
-      wasConnectedAtFirstFetch: null,
-      wasConnected: liveConnected,
-      everDisconnected: false,
-      initialConnectAt: liveConnected ? Date.now() : null,
-      absorbedInitialConnectReconcile: false,
-    };
-  } else {
-    if (scopeRef.current.wasConnected && !liveConnected) {
-      scopeRef.current.everDisconnected = true;
-    } else if (!scopeRef.current.wasConnected && liveConnected && !scopeRef.current.everDisconnected && scopeRef.current.initialConnectAt === null) {
-      scopeRef.current.initialConnectAt = Date.now();
-    }
-    scopeRef.current.wasConnected = liveConnected;
-  }
-
-  return useQuery({
-    queryKey,
-    queryFn: () => {
-      const scope = scopeRef.current;
-      const connectedNow = liveConnectedRef.current;
-      if (scope.wasConnectedAtFirstFetch === null) {
-        scope.wasConnectedAtFirstFetch = connectedNow;
-        return toolsApi.getEffectiveProfilesForAgent(companyId, agentId);
-      }
-      const now = Date.now();
-      if (
-        !scope.wasConnectedAtFirstFetch &&
-        connectedNow &&
-        !scope.everDisconnected &&
-        !scope.absorbedInitialConnectReconcile &&
-        scope.initialConnectAt !== null &&
-        now - scope.initialConnectAt < INITIAL_COMPANY_OPEN_FRESH_MS
-      ) {
-        const existing = queryClient.getQueryState<ToolProfileEffectiveSummary>(queryKey);
-        if (
-          existing?.status === "success" &&
-          existing.data !== undefined &&
-          now - existing.dataUpdatedAt < INITIAL_COMPANY_OPEN_FRESH_MS
-        ) {
-          scope.absorbedInitialConnectReconcile = true;
-          return Promise.resolve(existing.data);
-        }
-      }
-      return toolsApi.getEffectiveProfilesForAgent(
-        companyId,
-        agentId,
-        scope.everDisconnected ? { fresh: true } : undefined,
-      );
-    },
+export function AgentConnectionInstructions({ companyId, agentId }: { companyId: string; agentId: string }) {
+  const query = useQuery({
+    queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId),
+    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
-}
-
-export function AgentConnectionInstructions({ companyId, agentId }: { companyId: string; agentId: string }) {
-  const query = useEffectiveProfilesForAgentQuery(companyId, agentId);
   const view = useQueryView(query);
   const sources = query.data?.installedConnections.filter((connection) => connection.agentInstructions && connection.enabled && connection.status === "active") ?? [];
   if (query.isLoading || view.kind === "reconnecting") return <p className="text-sm text-muted-foreground">Loading connection instructions…</p>;

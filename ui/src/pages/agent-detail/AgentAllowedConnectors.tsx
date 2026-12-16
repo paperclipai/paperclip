@@ -4,7 +4,6 @@ import { useQuery } from "@tanstack/react-query";
 import { toolsApi } from "@/api/tools";
 import { AgentPanel } from "@/components/agent-detail/AgentPanels";
 import { Button } from "@/components/ui/button";
-import { useEffectiveProfilesForAgentQuery } from "@/features/connections/ConnectionInstructions";
 import { Link } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { AppLogo } from "../apps/AppLogo";
@@ -12,7 +11,12 @@ import { AppLogo } from "../apps/AppLogo";
 const SHOWN_LOGOS = 3;
 
 export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string; companyId: string }) {
-  const effective = useEffectiveProfilesForAgentQuery(companyId, agentId);
+  const effective = useQuery({
+    queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId),
+    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const connections = useQuery({
     queryKey: queryKeys.tools.connections(companyId),
     queryFn: () => toolsApi.listConnections(companyId),
