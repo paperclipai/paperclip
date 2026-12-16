@@ -1021,30 +1021,29 @@ function runnerdPriorTurnTerminals(
   return priorTerminals;
 }
 
-const SNAPSHOT_TURN_START_STALL_MS = 5_000;
+
+const TURN_START_AFTER_END_EVENTS = 64;
 
 export function createRunnerdTurnStartCursor(runId: string | undefined, activeTurnId: string, boundTurnId: string) {
   let scannedSourceSeq = 0;
-  let latestStartedTurnId = "";
+  let boundTurnEndSeq: number | null = null;
+  let current = boundTurnId === "" || boundTurnId === activeTurnId;
   return {
     behind(events: readonly Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "eventType" | "envelope">[]): boolean {
-      if (boundTurnId === activeTurnId || latestStartedTurnId === activeTurnId) return false;
-      let newestStartedTurnId = "";
-      for (let index = events.length - 1; index >= 0; index -= 1) {
+      const newestSourceSeq = events.at(-1)?.sourceSeq ?? 0;
+      for (let index = events.length - 1; !current && index >= 0; index -= 1) {
         const event = events[index]!;
         if (event.sourceSeq <= scannedSourceSeq) break;
-        if (event.eventType !== "turn.started" || event.envelope.runId !== runId) continue;
+        const { eventType } = event;
+        const isStart = eventType === "turn.started";
+        if ((!isStart && !TURN_TERMINAL_EVENT_TYPES.has(eventType)) || event.envelope.runId !== runId) continue;
         const payload = record(record(event.envelope.payload).payload);
         const turnId = String(payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id ?? "");
-        if (turnId === activeTurnId) {
-          latestStartedTurnId = activeTurnId;
-          return false;
-        }
-        newestStartedTurnId ||= turnId;
+        if (isStart && turnId === activeTurnId) current = true;
+        if (!isStart && turnId === boundTurnId) boundTurnEndSeq = event.sourceSeq;
       }
-      scannedSourceSeq = Math.max(scannedSourceSeq, events.at(-1)?.sourceSeq ?? 0);
-      latestStartedTurnId = newestStartedTurnId || latestStartedTurnId;
-      return (latestStartedTurnId || boundTurnId) !== "";
+      scannedSourceSeq = Math.max(scannedSourceSeq, newestSourceSeq);
+      return !current && (boundTurnEndSeq === null || newestSourceSeq - boundTurnEndSeq < TURN_START_AFTER_END_EVENTS);
     },
   };
 }
@@ -2005,6 +2004,7 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   /** Bounded provider turn-admission wait; defaults to 30 seconds. */
   turnStartTimeoutMs?: number;
   turnStartProgressCeilingMs?: number;
+  snapshotTurnStartStallMs?: number;
   /** Controller-owned opt-in operation timing. No exporter lives in Runner. */
   measureOperation?<T>(phase: string, work: () => Promise<T>, attributes?: Record<string, number | boolean>): Promise<T>;
   recordTimingReceipt?(receipt: unknown): void;
@@ -5091,13 +5091,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const core = this.#core;
     if (core === null) return;
     const turnStarts = createRunnerdTurnStartCursor(core.store.state.identity.runId, activeTurnId, this.#turnId);
-    const startedAt = Date.now();
-    const lastDeadline = startedAt + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
-    while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)) {
+    const stallMs = this.options.snapshotTurnStartStallMs ?? RUNNER_ANSWERED_RESULT_STALL_MS;
+    const deadline = this.#waitNow() + stallMs;
+    const extensionEndsAt = Date.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
+    while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
+      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
-      const progressAt = Math.max(startedAt, core.committedEventProgressAt() ?? 0);
-      const remainingMs = Math.min(progressAt + SNAPSHOT_TURN_START_STALL_MS, lastDeadline) - Date.now();
+      const progressAt = core.committedEventProgressAt() ?? 0;
+      const remainingMs = Math.max(deadline - this.#waitNow(), Math.min(progressAt + stallMs, extensionEndsAt) - Date.now());
       if (remainingMs <= 0) return;
       await this.#waitForStateChange(Math.min(remainingMs, 250));
     }
