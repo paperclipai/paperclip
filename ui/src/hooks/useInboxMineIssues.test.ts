@@ -293,6 +293,10 @@ describe("useInboxMinePrefetchHandlers & TaskViewsMenu hover dwell", () => {
     vi.spyOn(accessApi, "listJoinRequests").mockResolvedValue([] as never);
     vi.spyOn(inboxDismissalsApi, "list").mockResolvedValue([] as never);
 
+    client.setQueryData(queryKeys.workspacePreferences.mine("user-1"), {
+      userId: "user-1",
+      coordinatorWorkspaceEnabled: true,
+    });
     window.localStorage.setItem(
       JSON.stringify(["paperclip:coordinator-task-view:v2", "company-1", "user-1"]),
       "mine",

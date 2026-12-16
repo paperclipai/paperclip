@@ -9941,26 +9941,29 @@ export function issueService(db: Db) {
           delete row.hasExternalConversation;
         }
       }
-      // For "rows" projections, `listIssueReviewAttentionMap` inspects
-      // `row.externalConversationState === "waiting"`. Resolve candidate Slack/Speko
-      // states before firing `onPageRows` / `review_attention` when any candidate
-      // exists; for `"index"` projections, overlap it with Wave 3 as before.
-      const resolveExtConvBeforeAttention =
-        extConvCandidateIds.length > 0 && filters?.listProjection !== "index";
-      if (resolveExtConvBeforeAttention) {
-        const earlyExtConvStateByIssueId = await externalConversationStateMapForIssueIds(
-          db,
-          companyId,
-          extConvCandidateIds,
-        );
-        if (earlyExtConvStateByIssueId.size > 0) {
-          for (let i = 0; i < pageRows.length; i++) {
-            const state = earlyExtConvStateByIssueId.get(pageRows[i]!.id);
-            if (state !== undefined) {
-              pageRows[i]!.externalConversationState = state;
+      const applyExternalConversationStates =
+        extConvCandidateIds.length > 0
+          ? async () => {
+              const statesByIssueId = await externalConversationStateMapForIssueIds(
+                db,
+                companyId,
+                extConvCandidateIds,
+              );
+              if (statesByIssueId.size === 0) return;
+              for (let i = 0; i < pageRows.length; i++) {
+                const state = statesByIssueId.get(pageRows[i]!.id);
+                if (state !== undefined) {
+                  pageRows[i]!.externalConversationState = state;
+                }
+              }
             }
-          }
-        }
+          : null;
+      // Non-index projections run `listIssueReviewAttentionMap`, which reads
+      // `row.externalConversationState === "waiting"`.
+      const resolveExtConvBeforeAttention =
+        applyExternalConversationStates !== null && filters?.listProjection !== "index";
+      if (resolveExtConvBeforeAttention) {
+        await applyExternalConversationStates!();
       }
       options?.onPageRows?.(pageRows);
       if (!(overlapPageQueryWithWave3 && pageIds && candidateSelection?.parentIdByIssueId)) {
@@ -9986,7 +9989,6 @@ export function issueService(db: Db) {
           reviewAttentionByIssueId,
           blockedInboxAttentionByIssueId,
         ],
-        extConvStateByIssueId,
       ] = await Promise.all([
         overlappedLabelsPromise
           ? overlappedLabelsPromise.then(([labelsByIssueId, catalogByCompanyId]): LoadedIssueLabelData => ({
@@ -10016,18 +10018,10 @@ export function issueService(db: Db) {
                 ? timePhase("blocked_inbox_attention", () => listIssueBlockedInboxAttentionMap(db, companyId, pageRows, readExternalReviewWaits))
                 : Promise.resolve(new Map<string, IssueBlockedInboxAttention>()),
             ] as const)),
-        extConvCandidateIds.length > 0 && !resolveExtConvBeforeAttention
-          ? externalConversationStateMapForIssueIds(db, companyId, extConvCandidateIds)
-          : Promise.resolve(null),
+        applyExternalConversationStates && !resolveExtConvBeforeAttention
+          ? applyExternalConversationStates()
+          : Promise.resolve(),
       ]);
-      if (extConvStateByIssueId && extConvStateByIssueId.size > 0) {
-        for (let i = 0; i < pageRows.length; i++) {
-          const state = extConvStateByIssueId.get(pageRows[i]!.id);
-          if (state !== undefined) {
-            pageRows[i]!.externalConversationState = state;
-          }
-        }
-      }
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
       );

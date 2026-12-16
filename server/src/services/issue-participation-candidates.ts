@@ -16,7 +16,11 @@ import {
   userParticipationActivityCondition,
 } from "./issue-participation.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
-import { buildParticipationCutoffCtes } from "./issue-participation-cutoff.js";
+import {
+  buildParticipationCutoffCtes,
+  nonNegativeIntSqlLiteral,
+  positiveIntSqlLiteral,
+} from "./issue-participation-cutoff.js";
 
 /**
  * Local inbox audit actions that do not count as canonical task activity when
@@ -86,20 +90,6 @@ export function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean
   return sql`octet_length(${expr}) = 36
     AND (${expr} COLLATE "C") LIKE '________-____-____-____-____________'
     AND translate(${expr}, '0123456789abcdef', '') = '----'`;
-}
-
-function positiveIntSqlLiteral(value: number): SQL {
-  if (!Number.isFinite(value)) {
-    throw new Error(`Expected finite positive integer SQL literal, got ${String(value)}`);
-  }
-  return sql.raw(String(Math.max(1, Math.trunc(value))));
-}
-
-function nonNegativeIntSqlLiteral(value: number): SQL {
-  if (!Number.isFinite(value)) {
-    throw new Error(`Expected finite non-negative integer SQL literal, got ${String(value)}`);
-  }
-  return sql.raw(String(Math.max(0, Math.trunc(value))));
 }
 
 export function buildBoundedRecentCutoffCtes(
@@ -216,21 +206,21 @@ function archiveReactivationUserMentionFilter(companyId: string, userId: string)
     AND POSITION(${`](user://${userId})`} IN ${issueComments.body}) > 0`;
 }
 
-export function inboxArchiveReactivatedCondition(
+function inboxArchiveReactivationBranchConditions(
   companyId: string,
   userId: string,
   ref: { issueId: SQL; status: SQL; completedAt: SQL; archivedAt: SQL },
-) {
-  return sql<boolean>`(
-    EXISTS (
+): readonly [SQL, SQL, SQL, SQL] {
+  return [
+    sql`EXISTS (
       SELECT 1
       FROM ${issueThreadInteractions}
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
         AND ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.createdAt} > ${ref.archivedAt}
         AND ${archiveReactivationInteractionPredicate(companyId, userId, ref.status)}
-    )
-    OR EXISTS (
+    )`,
+    sql`EXISTS (
       SELECT 1
       FROM ${activityLog}
       WHERE ${archiveReactivationStatusLogFilter(companyId)}
@@ -240,22 +230,32 @@ export function inboxArchiveReactivatedCondition(
           (${activityLog.details}->>'status') <> 'done'
           OR ${archiveReactivationDoneAllowedCondition(ref.archivedAt, ref.completedAt)}
         )
-    )
-    OR EXISTS (
+    )`,
+    sql`EXISTS (
       SELECT 1
       FROM ${issueComments}
       WHERE ${archiveReactivationOtherHumanCommentFilter(companyId, userId)}
         AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-    )
-    OR EXISTS (
+    )`,
+    sql`EXISTS (
       SELECT 1
       FROM ${issueComments}
       WHERE ${archiveReactivationUserMentionFilter(companyId, userId)}
         AND ${issueComments.issueId} = ${ref.issueId}
         AND ${issueComments.createdAt} > ${ref.archivedAt}
-    )
-  )`;
+    )`,
+  ];
+}
+
+export function inboxArchiveReactivatedCondition(
+  companyId: string,
+  userId: string,
+  ref: { issueId: SQL; status: SQL; completedAt: SQL; archivedAt: SQL },
+) {
+  const [interaction, statusLog, otherHumanComment, userMention] =
+    inboxArchiveReactivationBranchConditions(companyId, userId, ref);
+  return sql<boolean>`(${interaction} OR ${statusLog} OR ${otherHumanComment} OR ${userMention})`;
 }
 
 export type ParticipationSortField = "id" | "created" | "updated" | undefined;
@@ -597,7 +597,15 @@ export async function selectParticipationCandidates(
     ? sql`CASE WHEN ${aboveBoundaryExpr} THEN '-infinity'::timestamptz ELSE COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz) END`
     : sql`COALESCE((SELECT t_cutoff FROM cutoff), '-infinity'::timestamptz)`;
 
-  const earlyArchiveCtes = inboxArchivedByUserId
+  const earlyArchiveBranches = inboxArchivedByUserId
+    ? inboxArchiveReactivationBranchConditions(companyId, inboxArchivedByUserId, {
+        issueId: sql`ea.id`,
+        status: sql`ea.status`,
+        completedAt: sql`ea.completed_at`,
+        archivedAt: sql`ea.archived_at`,
+      })
+    : null;
+  const earlyArchiveCtes = earlyArchiveBranches
     ? sql`,
       early_archived AS MATERIALIZED (
         SELECT e.id, e.status, e.completed_at, e.archived_at
@@ -611,50 +619,13 @@ export async function selectParticipationCandidates(
           )
       ),
       early_reactivated AS MATERIALIZED (
-        SELECT ea.id
-        FROM early_archived ea
-        WHERE EXISTS (
-          SELECT 1
-          FROM ${issueThreadInteractions}
-          WHERE ${issueThreadInteractions.companyId} = ${companyId}
-            AND ${issueThreadInteractions.issueId} = ea.id
-            AND ${issueThreadInteractions.createdAt} > ea.archived_at
-            AND ${archiveReactivationInteractionPredicate(companyId, inboxArchivedByUserId, sql`ea.status`)}
-        )
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[0]}
         UNION
-        SELECT ea.id
-        FROM early_archived ea
-        WHERE EXISTS (
-          SELECT 1
-          FROM ${activityLog}
-          WHERE ${archiveReactivationStatusLogFilter(companyId)}
-            AND ${activityLog.entityId} = ea.id::text
-            AND ${activityLog.createdAt} > ea.archived_at
-            AND (
-              (${activityLog.details}->>'status') <> 'done'
-              OR ${archiveReactivationDoneAllowedCondition(sql`ea.archived_at`, sql`ea.completed_at`)}
-            )
-        )
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[1]}
         UNION
-        SELECT ea.id
-        FROM early_archived ea
-        WHERE EXISTS (
-          SELECT 1
-          FROM ${issueComments}
-          WHERE ${archiveReactivationOtherHumanCommentFilter(companyId, inboxArchivedByUserId)}
-            AND ${issueComments.issueId} = ea.id
-            AND ${issueComments.createdAt} > ea.archived_at
-        )
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[2]}
         UNION
-        SELECT ea.id
-        FROM early_archived ea
-        WHERE EXISTS (
-          SELECT 1
-          FROM ${issueComments}
-          WHERE ${archiveReactivationUserMentionFilter(companyId, inboxArchivedByUserId)}
-            AND ${issueComments.issueId} = ea.id
-            AND ${issueComments.createdAt} > ea.archived_at
-        )
+        SELECT ea.id FROM early_archived ea WHERE ${earlyArchiveBranches[3]}
       )`
     : sql``;
 

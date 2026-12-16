@@ -1,11 +1,23 @@
 import { sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments } from "@paperclipai/db";
 
-function positiveIntSqlLiteral(value: number): SQL {
+export function nonNegativeIntSqlLiteral(value: number): SQL {
   if (!Number.isFinite(value)) {
     throw new Error(`Expected finite integer SQL literal, got ${String(value)}`);
   }
-  return sql.raw(String(Math.max(1, Math.trunc(value))));
+  const clamped = Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.trunc(value)));
+  const rendered = String(clamped);
+  if (!/^\d+$/.test(rendered)) {
+    throw new Error(`Invalid integer SQL literal: ${rendered}`);
+  }
+  return sql.raw(rendered);
+}
+
+export function positiveIntSqlLiteral(value: number): SQL {
+  if (!Number.isFinite(value)) {
+    throw new Error(`Expected finite integer SQL literal, got ${String(value)}`);
+  }
+  return nonNegativeIntSqlLiteral(Math.max(1, Math.trunc(value)));
 }
 
 export function buildParticipationCutoffCtes(params: {

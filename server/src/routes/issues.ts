@@ -9227,7 +9227,6 @@ export function issueRoutes(
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
       skipEtag?: boolean;
-      verifiedReadableIssueIds?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -9243,39 +9242,6 @@ export function issueRoutes(
     const pageLimit = options.reportPagination && canReadCompanyScope && typeof listFilters.limit === "number"
       ? listFilters.limit
       : null;
-    const earlyVerifiedIds =
-      options.verifiedReadableIssueIds &&
-      canReadCompanyScope &&
-      view !== "index" &&
-      !listFilters.offset &&
-      listFilters.issueIds?.length
-        ? [...new Set(listFilters.issueIds.map((id) => id.trim().toLowerCase()).filter(Boolean))]
-        : null;
-    const effectiveMaxIds = pageLimit ?? listFilters.limit ?? null;
-    const canPrestartIdDownstream =
-      earlyVerifiedIds !== null &&
-      earlyVerifiedIds.length > 0 &&
-      (effectiveMaxIds === null || earlyVerifiedIds.length <= effectiveMaxIds);
-    const prestartedHandoffPromise = canPrestartIdDownstream
-      ? time("handoff", () =>
-          listSuccessfulRunHandoffStates(
-            db,
-            companyId,
-            earlyVerifiedIds!,
-            timing
-              ? {
-                  observePhase: (phase, read, attrs) =>
-                    timing.subphase(`handoff.${phase}`, read, attrs),
-                }
-              : undefined,
-          ),
-        )
-      : null;
-    const prestartedRecoveryPromise = canPrestartIdDownstream
-      ? time("recovery", () => recoveryActionsSvc.listActiveForIssues(companyId, earlyVerifiedIds!))
-      : null;
-    prestartedHandoffPromise?.catch(() => {});
-    prestartedRecoveryPromise?.catch(() => {});
 
     type DownstreamEnrichment = {
       interruptions: Awaited<ReturnType<typeof taskInterruptionPresentations>>;
@@ -9316,22 +9282,20 @@ export function issueRoutes(
               : undefined,
           ),
         ),
-        prestartedHandoffPromise ??
-          time("handoff", () =>
-            listSuccessfulRunHandoffStates(
-              db,
-              companyId,
-              targetIds,
-              timing
-                ? {
-                    observePhase: (phase, read, attrs) =>
-                      timing.subphase(`handoff.${phase}`, read, attrs),
-                  }
-                : undefined,
-            ),
+        time("handoff", () =>
+          listSuccessfulRunHandoffStates(
+            db,
+            companyId,
+            targetIds,
+            timing
+              ? {
+                  observePhase: (phase, read, attrs) =>
+                    timing.subphase(`handoff.${phase}`, read, attrs),
+                }
+              : undefined,
           ),
-        prestartedRecoveryPromise ??
-          time("recovery", () => recoveryActionsSvc.listActiveForIssues(companyId, targetIds)),
+        ),
+        time("recovery", () => recoveryActionsSvc.listActiveForIssues(companyId, targetIds)),
         compactView
           ? Promise.resolve(null)
           : time("channels", () => resolveVisibleChannelPathsForIssues(req, companyId, targetRows)),
@@ -9505,17 +9469,11 @@ export function issueRoutes(
       sortField: "updated", sortDir: "desc", limit: 100,
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
-    const readCompact = async (
-      filters: IssueFilters,
-      projection: "index" | "rows",
-      listOptions?: IssueListOptions,
-      extraOptions?: { verifiedReadableIssueIds?: boolean },
-    ) => {
+    const readCompact = async (filters: IssueFilters, projection: "index" | "rows", listOptions?: IssueListOptions) => {
       const prepared = await prepareIssueListForActor(req, companyId, filters, projection, {
         listOptions,
         canReadCompanyScope,
         skipEtag: true,
-        verifiedReadableIssueIds: extraOptions?.verifiedReadableIssueIds,
       });
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
@@ -9559,7 +9517,7 @@ export function issueRoutes(
           }),
           loadContext: (ids, projection) => timing.time(projection === "index" ? "parents" : "failure_context", () => readCompact({
             readCondition, issueIds: ids, listProjection: projection, sortField: "id", sortDir: "asc", limit: 100, includeRoutineExecutions: true,
-          }, projection, undefined, { verifiedReadableIssueIds: projection === "rows" })),
+          }, projection)),
           sourceError: (error, source) => {
             logger.warn({ err: error, companyId, source }, "inbox source read failed");
             return {

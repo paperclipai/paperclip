@@ -84,6 +84,9 @@ export const TASK_LAST_VIEW_KEY = "paperclip:tasks:last-view";
 export const COORDINATOR_TASK_VIEW_V2_PREFIX = "paperclip:coordinator-task-view:v2";
 export const COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX = "paperclip:task-list-view:v1:coordinator:";
 export const SELECTED_COMPANY_STORAGE_KEY = "paperclip.selectedCompanyId";
+export const TASKS_BARE_ROUTE_CONTEXT_KEY = "paperclip:tasks:bare-route-context:v1";
+
+export type TasksBareRouteShellMode = "coordinator" | "streamlined" | "organization";
 
 export function isTaskViewKey(value: unknown): value is TaskViewKey {
   return typeof value === "string" && VIEWS_BY_KEY.has(value as TaskViewKey);
@@ -147,6 +150,15 @@ export const ORGANIZATION_SCOPED_PARAMS = [
   "q",
 ] as const;
 
+export const COORDINATOR_ORGANIZATION_SCOPED_PARAMS = [
+  ...ORGANIZATION_SCOPED_PARAMS,
+  "workspaceId",
+  "status",
+  "label",
+  "sortField",
+  "sortDir",
+] as const;
+
 /** Resolves which view a `/issues` visit opens. */
 export function resolveInitialTaskView(
   requested: string | null,
@@ -161,7 +173,7 @@ export function resolveInitialTaskView(
 }
 
 export type BareIssuesViewStorage = Pick<Storage, "getItem"> &
-  Partial<Pick<Storage, "length" | "key">>;
+  Partial<Pick<Storage, "length" | "key" | "setItem" | "removeItem">>;
 
 export interface ResolveStoredBareIssuesViewOptions {
   storage?: BareIssuesViewStorage | null;
@@ -171,143 +183,238 @@ export interface ResolveStoredBareIssuesViewOptions {
   combinedInboxTasksEnabled?: boolean;
 }
 
-function defaultBrowserStorage(): BareIssuesViewStorage | null {
-  try {
-    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
-    if (typeof localStorage !== "undefined") return localStorage;
-    return null;
-  } catch {
-    return null;
-  }
+export interface MineRouteEvaluationConstants {
+  defaultView: TaskViewKey;
+  viewParam: string;
+  lastViewKey: string;
+  v2Prefix: string;
+  v1Prefix: string;
+  selectedCompanyKey: string;
+  bareRouteContextKey: string;
+  taskViewKeys: readonly TaskViewKey[];
+  streamlinedOrgParams: readonly string[];
+  coordinatorOrgParams: readonly string[];
 }
 
-function mapLegacyCoordinatorTaskListView(value: string | null | undefined): TaskViewKey | null {
-  switch (value) {
-    case "inbox":
-      return "mine";
-    case "blocked":
-      return "needs_attention";
-    case "unread":
-      return "unread";
-    case "all":
-      return "all";
-    default:
-      return null;
+export const MINE_ROUTE_EVALUATION_CONSTANTS: MineRouteEvaluationConstants = {
+  defaultView: DEFAULT_TASK_VIEW,
+  viewParam: TASK_VIEW_PARAM,
+  lastViewKey: TASK_LAST_VIEW_KEY,
+  v2Prefix: COORDINATOR_TASK_VIEW_V2_PREFIX,
+  v1Prefix: COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX,
+  selectedCompanyKey: SELECTED_COMPANY_STORAGE_KEY,
+  bareRouteContextKey: TASKS_BARE_ROUTE_CONTEXT_KEY,
+  taskViewKeys: TASK_VIEW_KEYS,
+  streamlinedOrgParams: ORGANIZATION_SCOPED_PARAMS,
+  coordinatorOrgParams: COORDINATOR_ORGANIZATION_SCOPED_PARAMS,
+};
+
+export function saveTasksBareRouteContext(
+  context: { userId: string | null; mode: TasksBareRouteShellMode },
+  storage?: Pick<Storage, "setItem" | "removeItem"> | null,
+): void {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined" && window.localStorage
+          ? window.localStorage
+          : null;
+    if (!target) return;
+    if (!context.userId) {
+      target.removeItem(TASKS_BARE_ROUTE_CONTEXT_KEY);
+      return;
+    }
+    target.setItem(
+      TASKS_BARE_ROUTE_CONTEXT_KEY,
+      JSON.stringify({ userId: context.userId, mode: context.mode }),
+    );
+  } catch {
+    /* Navigation still works when storage is unavailable. */
   }
 }
 
 /**
+ * Pure, self-contained evaluator shared directly with `vite-issue-detail-preload.ts`
+ * (via `.toString()`) so the inline `<head>` preload script and the React runtime
+ * execute one identical implementation with zero drift.
+ *
+ * IMPORTANT: Do not reference outer module identifiers inside this function body;
+ * read all constants from `constants`.
+ */
+export function evaluateMineRouteDecision(
+  pathname: string | null | undefined,
+  search: string | null | undefined,
+  options: ResolveStoredBareIssuesViewOptions | undefined,
+  constants: MineRouteEvaluationConstants,
+): { mode: TasksBareRouteShellMode | "unknown"; storedView: TaskViewKey; minePrefix: string | null } {
+  const validViews = new Set<string>(constants.taskViewKeys);
+  const normalizeKey = (value: string | null | undefined): TaskViewKey | null =>
+    typeof value === "string" && validViews.has(value) ? (value as TaskViewKey) : null;
+  const mapLegacyKey = (value: string | null | undefined): TaskViewKey | null => {
+    if (value === "inbox") return "mine";
+    if (value === "blocked") return "needs_attention";
+    if (value === "unread" || value === "all") return value;
+    return null;
+  };
+
+  let storage: BareIssuesViewStorage | null = null;
+  try {
+    if (options && "storage" in options) {
+      storage = options.storage ?? null;
+    } else if (typeof window !== "undefined" && window.localStorage) {
+      storage = window.localStorage;
+    } else if (typeof localStorage !== "undefined") {
+      storage = localStorage;
+    }
+  } catch {
+    storage = null;
+  }
+
+  let storedContextMode: TasksBareRouteShellMode | null = null;
+  let storedContextUserId: string | null = null;
+  if (storage && typeof storage.getItem === "function") {
+    try {
+      const rawContext = storage.getItem(constants.bareRouteContextKey);
+      if (rawContext) {
+        const parsed = JSON.parse(rawContext);
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          typeof parsed.userId === "string" &&
+          parsed.userId.length > 0 &&
+          (parsed.mode === "coordinator" || parsed.mode === "streamlined" || parsed.mode === "organization")
+        ) {
+          storedContextUserId = parsed.userId;
+          storedContextMode = parsed.mode;
+        }
+      }
+    } catch {
+      /* Ignore malformed context entries. */
+    }
+  }
+
+  const contextMatchesOptionUser =
+    options?.userId === undefined ||
+    (options.userId !== null && storedContextUserId === options.userId);
+
+  let mode: TasksBareRouteShellMode | "unknown" = "unknown";
+  if (options?.coordinatorEnabled === true) {
+    mode = "coordinator";
+  } else if (options?.coordinatorEnabled === false) {
+    if (options.combinedInboxTasksEnabled === true) {
+      mode = "streamlined";
+    } else if (options.combinedInboxTasksEnabled === false) {
+      mode = "organization";
+    } else {
+      mode = contextMatchesOptionUser && storedContextMode === "streamlined" ? "streamlined" : "organization";
+    }
+  } else if (contextMatchesOptionUser && storedContextMode !== null) {
+    mode = storedContextMode;
+  }
+
+  let storedView: TaskViewKey = constants.defaultView;
+  if (storage && typeof storage.getItem === "function") {
+    try {
+      const effectiveUserId =
+        options?.userId !== undefined
+          ? options.userId
+          : contextMatchesOptionUser
+            ? storedContextUserId
+            : null;
+      const effectiveCompanyId =
+        options?.companyId !== undefined && options.companyId !== null
+          ? options.companyId
+          : storage.getItem(constants.selectedCompanyKey) || null;
+
+      if (mode === "streamlined") {
+        storedView = normalizeKey(storage.getItem(constants.lastViewKey)) ?? constants.defaultView;
+      } else if (mode === "coordinator" && effectiveUserId) {
+        let resolved: TaskViewKey | null = null;
+        if (effectiveCompanyId) {
+          const v2Key = JSON.stringify([constants.v2Prefix, effectiveCompanyId, effectiveUserId]);
+          resolved = normalizeKey(storage.getItem(v2Key));
+        }
+        if (!resolved) {
+          const legacyKey = constants.v1Prefix + encodeURIComponent(effectiveUserId);
+          resolved = mapLegacyKey(storage.getItem(legacyKey));
+        }
+        storedView = resolved ?? constants.defaultView;
+      }
+    } catch {
+      storedView = constants.defaultView;
+    }
+  }
+
+  if (!pathname) {
+    return { mode, storedView, minePrefix: null };
+  }
+  const parts = pathname.split("/").filter(Boolean);
+  if (parts.length < 2) {
+    return { mode, storedView, minePrefix: null };
+  }
+  const prefix = parts[0]!;
+  const second = parts[1];
+  if (second === "inbox") {
+    const minePrefix =
+      parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
+    return { mode, storedView, minePrefix };
+  }
+  if (parts.length === 2 && (second === "issues" || second === "tasks")) {
+    try {
+      const params = new URLSearchParams(search || "");
+      const orgParams =
+        mode === "streamlined" ? constants.streamlinedOrgParams : constants.coordinatorOrgParams;
+      const hasOrgScopedParam = orgParams.some((param) =>
+        params.getAll(param).some((val) => val.length > 0),
+      );
+      if (hasOrgScopedParam) {
+        return { mode, storedView, minePrefix: null };
+      }
+      const requestedView = params.get(constants.viewParam);
+      if (requestedView === "mine" || requestedView === "inbox") {
+        return { mode, storedView, minePrefix: prefix };
+      }
+      if (requestedView !== null) {
+        return { mode, storedView, minePrefix: null };
+      }
+      return {
+        mode,
+        storedView,
+        minePrefix: storedView === "mine" ? prefix : null,
+      };
+    } catch {
+      return { mode, storedView, minePrefix: null };
+    }
+  }
+  return { mode, storedView, minePrefix: null };
+}
+
+/**
  * Resolves which view a bare `/issues` or `/tasks` navigation will land on from
- * stored preferences, defaulting to `DEFAULT_TASK_VIEW` (`"all"`).
+ * stored preferences when the active workspace mode and viewer are known,
+ * failing closed to `DEFAULT_TASK_VIEW` (`"all"`) when the workspace mode is
+ * inactive, organization-only, or unknown.
  */
 export function resolveStoredBareIssuesView(
   options?: ResolveStoredBareIssuesViewOptions,
 ): TaskViewKey {
-  const storage = options && "storage" in options ? options.storage : defaultBrowserStorage();
-  if (!storage) return DEFAULT_TASK_VIEW;
-  try {
-    if (options?.coordinatorEnabled === false) {
-      if (options.combinedInboxTasksEnabled === false) return DEFAULT_TASK_VIEW;
-      return normalizeTaskViewKey(storage.getItem(TASK_LAST_VIEW_KEY)) ?? DEFAULT_TASK_VIEW;
-    }
-
-    const targetCompanyId = options?.companyId ?? storage.getItem(SELECTED_COMPANY_STORAGE_KEY) ?? null;
-    const targetUserId = options?.userId ?? null;
-
-    if (targetCompanyId && targetUserId) {
-      const v2Key = JSON.stringify([COORDINATOR_TASK_VIEW_V2_PREFIX, targetCompanyId, targetUserId]);
-      const savedV2 = normalizeTaskViewKey(storage.getItem(v2Key));
-      if (savedV2) return savedV2;
-      const legacyKey = `${COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX}${encodeURIComponent(targetUserId)}`;
-      const savedLegacy = mapLegacyCoordinatorTaskListView(storage.getItem(legacyKey));
-      if (savedLegacy) return savedLegacy;
-      if (options?.coordinatorEnabled === true) return DEFAULT_TASK_VIEW;
-    } else if (typeof storage.length === "number" && typeof storage.key === "function") {
-      const v2Prefix = `["${COORDINATOR_TASK_VIEW_V2_PREFIX}",`;
-      const matchedV2 = new Set<TaskViewKey>();
-      for (let index = 0; index < storage.length; index += 1) {
-        const key = storage.key(index);
-        if (!key || !key.startsWith(v2Prefix)) continue;
-        try {
-          const parsed = JSON.parse(key);
-          if (
-            Array.isArray(parsed)
-            && parsed[0] === COORDINATOR_TASK_VIEW_V2_PREFIX
-            && (!targetCompanyId || parsed[1] === targetCompanyId)
-            && (!targetUserId || parsed[2] === targetUserId)
-          ) {
-            const view = normalizeTaskViewKey(storage.getItem(key));
-            if (view) matchedV2.add(view);
-          }
-        } catch {
-          /* Ignore malformed storage keys. */
-        }
-      }
-      if (matchedV2.size === 1) return [...matchedV2][0]!;
-      if (matchedV2.size > 1) return DEFAULT_TASK_VIEW;
-
-      if (targetUserId) {
-        const legacyKey = `${COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX}${encodeURIComponent(targetUserId)}`;
-        const savedLegacy = mapLegacyCoordinatorTaskListView(storage.getItem(legacyKey));
-        if (savedLegacy) return savedLegacy;
-      } else {
-        const matchedV1 = new Set<TaskViewKey>();
-        for (let index = 0; index < storage.length; index += 1) {
-          const key = storage.key(index);
-          if (!key || !key.startsWith(COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX)) continue;
-          const view = mapLegacyCoordinatorTaskListView(storage.getItem(key));
-          if (view) matchedV1.add(view);
-        }
-        if (matchedV1.size === 1) return [...matchedV1][0]!;
-        if (matchedV1.size > 1) return DEFAULT_TASK_VIEW;
-      }
-
-      if (options?.coordinatorEnabled === true) return DEFAULT_TASK_VIEW;
-    } else if (targetUserId) {
-      const legacyKey = `${COORDINATOR_LEGACY_TASK_LIST_VIEW_PREFIX}${encodeURIComponent(targetUserId)}`;
-      const savedLegacy = mapLegacyCoordinatorTaskListView(storage.getItem(legacyKey));
-      if (savedLegacy) return savedLegacy;
-      if (options?.coordinatorEnabled === true) return DEFAULT_TASK_VIEW;
-    } else if (options?.coordinatorEnabled === true) {
-      return DEFAULT_TASK_VIEW;
-    }
-
-    if (options?.combinedInboxTasksEnabled === false) return DEFAULT_TASK_VIEW;
-    return normalizeTaskViewKey(storage.getItem(TASK_LAST_VIEW_KEY)) ?? DEFAULT_TASK_VIEW;
-  } catch {
-    return DEFAULT_TASK_VIEW;
-  }
+  return evaluateMineRouteDecision(null, null, options, MINE_ROUTE_EVALUATION_CONSTANTS).storedView;
 }
 
 /**
  * Extracts the raw company prefix segment from a pathname + search when the URL
  * targets the Mine inbox surface (`/inbox`, `/inbox/mine`, explicit `?view=mine`
- * or `?view=inbox`, or bare `/issues`/`/tasks` whose stored view resolves to
- * `"mine"` without an organization-scoped query parameter).
+ * or `?view=inbox` without overriding organization filters, or bare `/issues` /
+ * `/tasks` whose active workspace view resolves to `"mine"`).
  */
 export function extractLikelyMineCompanyPrefix(
   pathname: string,
   search: string,
   options?: ResolveStoredBareIssuesViewOptions,
 ): string | null {
-  const parts = pathname.split("/").filter(Boolean);
-  if (parts.length < 2) return null;
-  const prefix = parts[0]!;
-  const second = parts[1];
-  if (second === "inbox") {
-    return parts.length === 2 || (parts.length === 3 && parts[2] === "mine") ? prefix : null;
-  }
-  if (parts.length === 2 && (second === "issues" || second === "tasks")) {
-    const params = new URLSearchParams(search);
-    const view = params.get(TASK_VIEW_PARAM);
-    if (view === "mine" || view === "inbox") return prefix;
-    if (view !== null) return null;
-    if (ORGANIZATION_SCOPED_PARAMS.some((param) => (params.get(param) ?? "").length > 0)) {
-      return null;
-    }
-    return resolveStoredBareIssuesView(options) === "mine" ? prefix : null;
-  }
-  return null;
+  return evaluateMineRouteDecision(pathname, search, options, MINE_ROUTE_EVALUATION_CONSTANTS)
+    .minePrefix;
 }
 
 export function isLikelyMineRoute(
