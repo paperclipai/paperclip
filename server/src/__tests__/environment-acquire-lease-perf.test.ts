@@ -20,6 +20,7 @@ import {
   environmentRuntimeService,
   listReusableSandboxLeaseCandidates,
 } from "../services/environment-runtime.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../services/reusable-sandbox-resume-replacement.js";
 import { environmentService } from "../services/environments.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import * as exportStateModule from "../services/native-runtime/native-workspace-finalization-state.js";
@@ -514,7 +515,35 @@ describePostgres("environment-runtime acquireRunLease overlap and sub-spans", ()
           updatedAt: now,
         };
       });
-      await db.insert(environmentLeases).values(noiseRows);
+      // Also insert an otherwise-matching released lease carrying the real kept-after-replacement
+      // marker object so SQL exclusion of replaced leases is independently covered.
+      await db.insert(environmentLeases).values([
+        ...noiseRows,
+        {
+          id: randomUUID(),
+          companyId: f.companyId,
+          environmentId: f.environment.id,
+          executionWorkspaceId: f.executionWorkspaceId,
+          issueId: null,
+          heartbeatRunId: null,
+          status: "released",
+          leasePolicy: "reuse_by_environment",
+          provider: f.environment.config.provider as string,
+          providerLeaseId: "noise-kept-after-replacement",
+          acquiredAt: now,
+          lastUsedAt: new Date(now.getTime() + 1_000),
+          metadata: {
+            agentId: f.agentId,
+            [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
+              runId: f.run1Id,
+              replacementLeaseId: randomUUID(),
+              recordedAt: now.toISOString(),
+            },
+          },
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
 
       // Direct SQL candidate helper must return ONLY the 1 matching lease.
       const directCandidates = await listReusableSandboxLeaseCandidates(db, {
