@@ -676,7 +676,7 @@
     "packages/shared/src/types/chat-github.ts": "29312bf1987bfb4cad15e95eacf03f4162867560",
     "packages/shared/src/types/company-portability.ts": "76ce2cd19c05d788f57cde743c83b663a584648b",
     "packages/shared/src/types/company-skill.ts": "259ee322e01e0c97532a6d5ff2e9753e3c1de460",
-    "packages/shared/src/types/company.ts": "0feb396d5284b82bb4f749b16faebf6fa09bdc6c",
+    "packages/shared/src/types/company.ts": "75078bc651a83471a817635c4059ebae382aaf7d",
     "packages/shared/src/types/computer-file-upload.ts": "1c5108233eb65c33fc4fcb47d69de2917ab49bf9",
     "packages/shared/src/types/connection-intent.ts": "883a9ea5d509780422a668906be058acf8c0eaeb",
     "packages/shared/src/types/coordination.ts": "9af839d6a1ec06c1d7aad8e1360b97f6ae755bdc",
