@@ -1031,8 +1031,10 @@ export function canFastPathWarmSessionAttach(input: {
       return false;
     }
   } else if (input.currentTargetKind === "remote") {
-    if (input.requiresRemoteOpencodeArtifactStorage) return false;
-    if (state.remoteCwd !== input.currentRemoteCwd) return false;
+    // Non-plugin remote warm sessions register per-run backup owners,
+    // attachment contexts, and provider-artifact admission callbacks in
+    // createRunnerdBackendWithinSessionClaim; fail closed to full setup.
+    return false;
   }
   if (!input.currentUsesPluginTask && (input.managedAiCredentialHome !== undefined || input.hasManagedAiCredentialWriteback === true)) {
     return false;
@@ -13955,9 +13957,6 @@ async function executePaperclipNativeSessionAttempt(
           input.execution.provider.kind === "opencode" &&
           durableNativeHarnessStorage(),
       );
-      const requiresHarnessBackupOwner = Boolean(
-        !usesPluginTask && remoteTarget !== null && durableNativeHarnessStorage(),
-      );
       if (
         !canFastPathWarmSessionAttach({
           useRunnerd: input.useRunnerd === true,
@@ -13988,25 +13987,16 @@ async function executePaperclipNativeSessionAttempt(
       ) {
         return null;
       }
-      const [reviewRows, freshHarnessBackupOwner] = await Promise.all([
-        input.db
-          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.id, input.execution.binding.runId),
-              eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-            ),
-          )
-          .limit(1),
-        requiresHarnessBackupOwner
-          ? nativeHarnessBackupOwner(input.db, {
-              ...input.execution.binding,
-              bootId: controller.bootId,
-            })
-          : Promise.resolve(undefined),
-      ]);
-      const [reviewRun] = reviewRows;
+      const [reviewRun] = await input.db
+        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.id, input.execution.binding.runId),
+            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+          ),
+        )
+        .limit(1);
       if (readNativeReviewAssignmentContext(reviewRun?.contextSnapshot)) {
         return null;
       }
@@ -14161,9 +14151,6 @@ async function executePaperclipNativeSessionAttempt(
         priorAuthorityEpoch.revoke();
       }
       sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
-      if (freshHarnessBackupOwner) {
-        sessionHarnessBackupOwners.set(authorityEpoch, freshHarnessBackupOwner);
-      }
       return {
         descriptor: () => warmState.descriptor(),
         openSession: () => Promise.reject(new Error("native_warm_direct_attach_cannot_open_session")),

@@ -335,7 +335,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     ).toBe(false);
   });
 
-  it("fails closed for non-plugin-task opencode sandboxes with durable artifact storage or mismatched remoteCwd", () => {
+  it("fails closed for non-plugin-task remote sandboxes so per-run backup and attachment callbacks run in full setup", () => {
     const fixture = makePluginFastPathFixture(ALL_FIVE_HARNESSES[3]); // opencode
     const directSandboxInput = {
       ...fixture.input,
@@ -344,7 +344,7 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       currentRetainedPluginTaskOwner: undefined,
       currentPluginCredentialKey: undefined,
       currentRemoteCwd: "/workspace",
-      requiresRemoteOpencodeArtifactStorage: true,
+      requiresRemoteOpencodeArtifactStorage: false,
       warmAttachState: {
         ...fixture.input.warmAttachState,
         usesPluginTask: false,
@@ -355,14 +355,11 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
     expect(
       canFastPathWarmSessionAttach({
         ...directSandboxInput,
-        requiresRemoteOpencodeArtifactStorage: false,
-        currentRemoteCwd: "/other-workspace",
-      }),
-    ).toBe(false);
-    expect(
-      canFastPathWarmSessionAttach({
-        ...directSandboxInput,
-        requiresRemoteOpencodeArtifactStorage: false,
+        currentTargetKind: "local",
+        warmAttachState: {
+          ...directSandboxInput.warmAttachState,
+          targetKind: "local",
+        },
       }),
     ).toBe(true);
   });
