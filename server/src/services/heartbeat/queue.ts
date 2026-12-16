@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
@@ -4951,7 +4952,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     .then((rows) => rows[0]?.driver ?? null);
                 }
                 if (
-                  experimentalSettings?.enableManagedSandboxOnly === true &&
+                  managedSandboxRequired(experimentalSettings) &&
                   (environmentDriver === null || environmentDriver === "local")
                 ) {
                   environmentDriver = "sandbox";

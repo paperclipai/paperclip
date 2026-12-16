@@ -38,6 +38,7 @@ import { accessService, projectService, logActivity, workspaceOperationService }
 import { conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { assertManagedSandboxAllowsHostWorkspaceCommand, assertManagedSandboxAllowsHostWorkspaceFolder } from "../services/managed-sandbox-host-floor.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
 import {
@@ -102,14 +103,7 @@ export function projectRoutes(db: Db) {
    * when the payload actually carries a path.
    */
   async function assertNoManagedSandboxWorkspacePath(workspacePatch: unknown) {
-    if (typeof workspacePatch !== "object" || workspacePatch === null || Array.isArray(workspacePatch)) return;
-    const patch = workspacePatch as Record<string, unknown>;
-    if (!Object.prototype.hasOwnProperty.call(patch, "cwd")) return;
-    if (patch.cwd === null || patch.cwd === undefined) return;
-    if ((await instanceSettings.getExperimental()).enableManagedSandboxOnly !== true) return;
-    throw unprocessable(
-      "This instance runs agents only in the platform-managed environment; local folders are not configurable.",
-    );
+    await assertManagedSandboxAllowsHostWorkspaceFolder(instanceSettings, workspacePatch);
   }
 
   /**
@@ -825,6 +819,8 @@ export function projectRoutes(db: Db) {
       return;
     }
     if (!(await assertRuntimeManageAllowed(req, res, project.companyId))) return;
+
+    await assertManagedSandboxAllowsHostWorkspaceCommand(instanceSettings, action);
 
     const isSharedWorkspace = Boolean(workspace.sharedWorkspaceKey);
     if (

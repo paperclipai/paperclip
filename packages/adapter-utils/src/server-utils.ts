@@ -1,4 +1,5 @@
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { assertHostProcessAllowed } from "./host-process-policy.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, promises as fs, type Dirent } from "node:fs";
@@ -5013,8 +5014,10 @@ export async function runChildProcess(
     stdin?: string;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
+    paperclipOwnedCommand?: boolean;
   },
 ): Promise<RunProcessResult> {
+  if (!opts.remoteExecution && !opts.paperclipOwnedCommand) await assertHostProcessAllowed();
   const onLogError =
     opts.onLogError ??
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
