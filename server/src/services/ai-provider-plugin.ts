@@ -322,46 +322,28 @@ export function aiProviderPluginService(
     }
     if (targets.length === 0) return;
 
-    const concurrency = Math.min(8, targets.length);
-    const deadlineMs = Date.now() + REVOKE_RPC_TIMEOUT_MS;
-    let nextIndex = 0;
-    let skippedByDeadline = 0;
-
-    await Promise.all(
-      Array.from({ length: concurrency }, async () => {
-        while (nextIndex < targets.length) {
-          const target = targets[nextIndex++]!;
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs <= 0) {
-            skippedByDeadline += 1;
-            continue;
-          }
-          if (!workerManager.isRunning(plugin.id)) return;
-          try {
-            await withTimeout(
-              workerManager.call(plugin.id, "revokeAiProviderRuntime", target),
-              remainingMs,
-              "Timed out revoking AI provider runtime lease",
-            );
-          } catch (error) {
-            logger.warn(
-              {
-                pluginKey,
-                connectionId: target.connectionId,
-                err: error instanceof Error ? error.message : String(error),
-              },
-              "Failed to revoke AI provider plugin runtime lease during plugin shutdown",
-            );
-          }
-        }
-      }),
+    const results = await Promise.allSettled(
+      targets.map((target) =>
+        withTimeout(
+          workerManager.call(plugin.id, "revokeAiProviderRuntime", target),
+          REVOKE_RPC_TIMEOUT_MS,
+          "Timed out revoking AI provider runtime lease",
+        ),
+      ),
     );
 
-    if (skippedByDeadline > 0) {
-      logger.warn(
-        { pluginKey, skippedConnections: skippedByDeadline, totalConnections: targets.length },
-        "Skipped remaining AI provider plugin connection revocations after shutdown deadline",
-      );
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i]!;
+      if (result.status === "rejected") {
+        logger.warn(
+          {
+            pluginKey,
+            connectionId: targets[i]!.connectionId,
+            err: result.reason instanceof Error ? result.reason.message : String(result.reason),
+          },
+          "Failed to revoke AI provider plugin runtime lease during plugin shutdown",
+        );
+      }
     }
   }
 

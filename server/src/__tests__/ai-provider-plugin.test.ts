@@ -612,25 +612,28 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       leaseId: "lease-codex-1",
     });
 
-    // 4. revokeAllForPlugin revokes active plugin connections in bounded parallel before worker shutdown
-    const secondCreateRes = await request(app)
-      .post(`/api/companies/${companyId}/ai-connections`)
-      .send({
-        provider: "openai",
-        method: "api_key",
-        name: "Codex Plugin AI 2",
-        ownership: "shared",
-        allAgents: false,
-        agentIds: [agentId],
-        routing: {
-          kind: "plugin",
-          pluginKey,
-          protocol: "responses",
-          auth: "bearer",
-        },
-      });
-    expect(secondCreateRes.status).toBe(201);
-    const secondConnectionId = (secondCreateRes.body as { connectionId: string }).connectionId;
+    // 4. revokeAllForPlugin dispatches revocations concurrently for ALL plugin connections (even >8) within a single timeout window
+    const extraConnectionIds: string[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      const extraRes = await request(app)
+        .post(`/api/companies/${companyId}/ai-connections`)
+        .send({
+          provider: "openai",
+          method: "api_key",
+          name: `Codex Plugin AI Extra ${i}`,
+          ownership: "shared",
+          allAgents: false,
+          agentIds: [agentId],
+          routing: {
+            kind: "plugin",
+            pluginKey,
+            protocol: "responses",
+            auth: "bearer",
+          },
+        });
+      expect(extraRes.status).toBe(201);
+      extraConnectionIds.push((extraRes.body as { connectionId: string }).connectionId);
+    }
 
     let activeRevokes = 0;
     let maxConcurrentRevokes = 0;
@@ -642,15 +645,17 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       activeRevokes -= 1;
     });
     await aiProviderPluginService(db, workerManager).revokeAllForPlugin(pluginKey);
-    expect(maxConcurrentRevokes).toBeGreaterThanOrEqual(2);
+    expect(maxConcurrentRevokes).toBeGreaterThanOrEqual(10);
     expect(revokeHandler).toHaveBeenCalledWith({
       companyId,
       connectionId,
     });
-    expect(revokeHandler).toHaveBeenCalledWith({
-      companyId,
-      connectionId: secondConnectionId,
-    });
+    for (const extraId of extraConnectionIds) {
+      expect(revokeHandler).toHaveBeenCalledWith({
+        companyId,
+        connectionId: extraId,
+      });
+    }
     revokeHandler.mockImplementation(async () => undefined);
 
     // 5. If access is revoked mid-flight while prepareAiProviderRuntime awaits, newly minted lease is immediately revoked
