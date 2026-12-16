@@ -128,6 +128,23 @@ describe("live-event run read boundaries", () => {
     await record(run2.id, agentB.id, 2, "desktop.used");
     await record(run2.id, agentB.id, 3, "view.opened", "control_plane");
     await record(otherRun.id, agentA.id, 1, "view.opened");
+    // Unrelated activities across multiple runs must be filtered before LIMIT 256 so older embeds never disappear.
+    await db.insert(heartbeatRunEvents).values(
+      Array.from({ length: 260 }, (_, idx) => ({
+        companyId,
+        agentId: idx % 2 === 0 ? agentA.id : agentB.id,
+        runId: idx % 2 === 0 ? run1.id : run2.id,
+        seq: 100 + idx,
+        eventType: "runtime.activity.recorded",
+        payload: {
+          prpEvent: {
+            sourceKind: "runner",
+            eventType: "runtime.activity.recorded",
+            payload: { namespace: "example.unrelated", activityKey: `noise.${idx}` },
+          },
+        },
+      })),
+    );
 
     const embeds = await readIssuePluginChatEmbeds(db, companyId, issueId);
     expect(embeds.map(({ runId, agentId, pluginKey: pk, slotId, lastSeq }) => ({ runId, agentId, pluginKey: pk, slotId, lastSeq }))).toEqual([

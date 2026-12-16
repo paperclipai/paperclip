@@ -668,6 +668,7 @@ export type {
   ToolCatalogSummaryEntry,
   ToolProfileEffectiveSummary,
   ToolProfileEffectiveSummaryView,
+  ToolProfileEffectiveConnectionsView,
   ToolProfileNewToolReviewDecision,
   ToolProfileNewToolReviewItem,
   ToolProfileNewToolsReview,

@@ -1,10 +1,13 @@
 import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
+import { agentsApi } from "@/api/agents";
+import { companySkillsApi } from "@/api/companySkills";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const OVERVIEW_RECENT_TASKS_LIMIT = 5;
 const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
+const OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS = 60_000;
 
 export function selectAgentOverviewRecentIssues<T>(issues: readonly T[] | undefined): T[] {
   // The server ranks participant issues by canonical activity (latest of
@@ -69,4 +72,56 @@ export function agentDetailHeartbeatsQueryOptions(input: {
         }
       : {}),
   };
+}
+
+export function agentOverviewSkillsSnapshotQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  enabled: boolean;
+  getAgentSkills?: typeof agentsApi.skills;
+}) {
+  const getAgentSkills = input.getAgentSkills ?? agentsApi.skills;
+  return {
+    queryKey: queryKeys.agents.skills(input.agentId ?? "__none__"),
+    queryFn: () => getAgentSkills(input.agentId!, input.companyId ?? undefined),
+    enabled: Boolean(input.companyId && input.agentId && input.enabled),
+    staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function agentOverviewCompanySkillsCacheQueryOptions(input: {
+  companyId: string | null | undefined;
+  listCompanySkills?: typeof companySkillsApi.list;
+}) {
+  const listCompanySkills = input.listCompanySkills ?? companySkillsApi.list;
+  return {
+    queryKey: queryKeys.companySkills.list(input.companyId ?? "__none__"),
+    queryFn: () => listCompanySkills(input.companyId!),
+    enabled: false as const,
+    staleTime: OVERVIEW_COMPANY_SKILLS_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function selectAgentOverviewSkillNames(
+  skillSnapshot:
+    | {
+        desiredSkills?: readonly string[] | null;
+        entries?: readonly { key: string; runtimeName?: string | null }[] | null;
+      }
+    | null
+    | undefined,
+  cachedCompanySkills: readonly { key: string; name: string }[] | null | undefined,
+): string[] {
+  const desiredSkills = skillSnapshot?.desiredSkills ?? [];
+  if (desiredSkills.length === 0) return [];
+  const namesByKey = new Map((cachedCompanySkills ?? []).map((skill) => [skill.key, skill.name]));
+  const runtimeNamesByKey = new Map<string, string>();
+  for (const entry of skillSnapshot?.entries ?? []) {
+    if (entry.runtimeName && !runtimeNamesByKey.has(entry.key)) {
+      runtimeNamesByKey.set(entry.key, entry.runtimeName);
+    }
+  }
+  return desiredSkills.map((key) => namesByKey.get(key) ?? runtimeNamesByKey.get(key) ?? key);
 }

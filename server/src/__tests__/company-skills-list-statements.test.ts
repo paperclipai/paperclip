@@ -370,4 +370,65 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills statements per re
       statements.uninstall();
     }
   }, 60_000);
+
+  it("overlaps warm release verification and unfiltered lastEditor queries into a single DB round-trip wave", async () => {
+    const statements = meter();
+    try {
+      const company = await seedCompanyWithBoardAccess(ctx.db, "Skills single wave");
+      const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+      const created = await request(app)
+        .post(`/api/companies/${company.companyId}/skills`)
+        .send({
+          name: "Overlap Check Skill",
+          slug: "overlap-check-skill",
+          markdown: "---\nname: Overlap Check Skill\n---\n\n# Overlap Check Skill\n",
+        })
+        .expect(201);
+      expect(created.body.id).toBeTruthy();
+
+      const warmBaseline = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .expect(200);
+      const warmLastEditorBaseline = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .query({ include: "lastEditor" })
+        .expect(200);
+      expect(
+        warmLastEditorBaseline.body.find((item: { id: string }) => item.id === created.body.id)?.lastEditor?.kind,
+      ).toBe("user");
+
+      const beforeDefault = statements.read();
+      const warmDefault = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .expect(200);
+      const afterDefault = statements.read();
+
+      expect(warmDefault.body).toEqual(warmBaseline.body);
+      expect(afterDefault.transactions - beforeDefault.transactions).toBe(0);
+      expect(afterDefault.waits - beforeDefault.waits).toBe(1);
+
+      const beforeLastEditor = statements.read();
+      const warmLastEditor = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .query({ include: "lastEditor" })
+        .expect(200);
+      const afterLastEditor = statements.read();
+
+      expect(warmLastEditor.body).toEqual(warmLastEditorBaseline.body);
+      expect(afterLastEditor.transactions - beforeLastEditor.transactions).toBe(0);
+      expect(afterLastEditor.waits - beforeLastEditor.waits).toBe(1);
+
+      const coreSkill = warmBaseline.body.find((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip");
+      expect(coreSkill?.id).toBeTruthy();
+      await ctx.db.delete(companySkills).where(eq(companySkills.id, coreSkill.id));
+
+      const recovered = await request(app)
+        .get(`/api/companies/${company.companyId}/skills`)
+        .expect(200);
+      expect(recovered.body.some((item: { key: string }) => item.key === "paperclipai/paperclip/paperclip")).toBe(true);
+    } finally {
+      statements.uninstall();
+    }
+  }, 60_000);
 });

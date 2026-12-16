@@ -3977,10 +3977,13 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   skipHostProvision?: boolean;
   beforeSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   afterSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
+  finishingAdmittedRun?: boolean;
+  taskAgentId?: string | null;
 }): Promise<RealizedExecutionWorkspace | null> {
   const cwd = asString(input.workspace.cwd ?? input.workspace.providerRef, "").trim();
   if (!cwd) return null;
-  if (!await permittedHostFolder(cwd, { companyId: input.agent.companyId, agentId: input.agent.id })) return null;
+  const permitted = await permittedHostFolder(cwd, { companyId: input.agent.companyId, agentId: input.taskAgentId ?? input.agent.id }) !== null;
+  if (!permitted && !input.finishingAdmittedRun) return null;
   assertGitRefNames(input.workspace.branchName, input.workspace.baseRef);
 
   const strategy = input.workspace.strategyType === "git_worktree" ? "git_worktree" : "project_primary";
@@ -4008,7 +4011,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   };
   const provisionCommand = asString(input.workspace.config?.provisionCommand, "").trim();
 
-  if (strategy !== "git_worktree") {
+  if (strategy !== "git_worktree" || !permitted) {
     if (!await directoryExists(cwd)) {
       return null;
     }
@@ -7738,6 +7741,20 @@ function selectRuntimeServiceEntries(input: {
   });
 }
 
+function selectRuntimeServicesForRun(config: Record<string, unknown>) {
+  return selectRuntimeServiceEntries({
+    config,
+    respectDesiredStates: true,
+    defaultDesiredState: readDesiredRuntimeState(config.desiredState) ?? "running",
+    serviceStates: readConfiguredServiceStates(config),
+  });
+}
+
+export async function listServicesNotStartedForRun(config: Record<string, unknown>): Promise<string[]> {
+  if (!(await hostCommandsRestricted())) return [];
+  return selectRuntimeServicesForRun(config).map((service) => asString(service.name, "").trim() || "unnamed service");
+}
+
 async function inspectPersistedRuntimeWorkspace(input: {
   db?: Db;
   companyId: string;
@@ -7775,12 +7792,7 @@ type EnsureRuntimeServicesForRunInput = {
 async function ensureRuntimeServicesForRunInvocation(
   input: EnsureRuntimeServicesForRunInput,
 ): Promise<RuntimeServiceRef[]> {
-  const rawServices = selectRuntimeServiceEntries({
-    config: input.config,
-    respectDesiredStates: true,
-    defaultDesiredState: readDesiredRuntimeState(input.config.desiredState) ?? "running",
-    serviceStates: readConfiguredServiceStates(input.config),
-  });
+  const rawServices = selectRuntimeServicesForRun(input.config);
   const acquiredServiceIds: string[] = [];
   const refs: RuntimeServiceRef[] = [];
   const persistedWorkspace = await inspectPersistedRuntimeWorkspace({
@@ -7987,12 +7999,7 @@ export async function ensureRuntimeServicesForRun(
   input: EnsureRuntimeServicesForRunInput,
 ): Promise<RuntimeServiceRef[]> {
   if (await hostCommandsRestricted()) return [];
-  const services = selectRuntimeServiceEntries({
-    config: input.config,
-    respectDesiredStates: true,
-    defaultDesiredState: readDesiredRuntimeState(input.config.desiredState) ?? "running",
-    serviceStates: readConfiguredServiceStates(input.config),
-  });
+  const services = selectRuntimeServicesForRun(input.config);
   const mutexPlan = resolveRuntimeStartMutexPlan({
     services,
     workspace: input.workspace,

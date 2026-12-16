@@ -12,6 +12,16 @@ import {
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
+import {
+  RUN_PAPERCLIP_SCRIPT,
+  RUN_PAPERCLIP_SCRIPT_DEFINITION,
+  executePaperclipScript,
+  isScriptDeniedTool,
+  resolveScriptReceiptEntry,
+  runPaperclipScriptSchema,
+  scriptInputDigest,
+  type ScriptExecutionEnvelope,
+} from "./run-paperclip-script.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { createCostEventInTransaction } from "../costs.js";
 import { withOperationAccountingTransaction } from "../accounting-transaction.js";
@@ -421,7 +431,17 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
-  close() { this.#fullContextSnapshot = null; this.#fullContextCoverage.clear(); this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); }
+  #scriptAbortController = new AbortController();
+  close() {
+    this.#fullContextSnapshot = null;
+    this.#fullContextCoverage.clear();
+    this.#taskAttachmentCache.close();
+    this.#skillLibraryCache.close();
+    if (!this.#scriptAbortController.signal.aborted) {
+      this.#scriptAbortController.abort(new Error("Authority closed"));
+    }
+    this.binding.assignedMcpTools?.close?.();
+  }
 
   async scheduleToolCallLoopContinuation(loop: ToolCallLoopError): Promise<boolean> {
     const review = this.binding.nativeReview;
@@ -535,6 +555,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
+    definitions.push(RUN_PAPERCLIP_SCRIPT_DEFINITION);
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -565,6 +586,9 @@ export class PaperclipRunnerToolAuthority {
         }
         throw error;
       }
+    }
+    if (call.tool === RUN_PAPERCLIP_SCRIPT) {
+      return this.#recoverPaperclipScript(call, run, context.issue);
     }
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
     const input = record(call.arguments);
@@ -673,9 +697,12 @@ export class PaperclipRunnerToolAuthority {
     }
   }
 
-  async #recoverRead(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]) {
+  async #recoverRead(
+    call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0],
+    executeCall: () => Promise<unknown> = () => this.execute(call),
+  ) {
     try {
-      const result = await this.execute(call);
+      const result = await executeCall();
       return record(result).outcome === "failed" ? { result, isError: true } : { result };
     } catch (error) {
       // A known read failure is a tool outcome, not a failed transport. Keep
@@ -719,6 +746,13 @@ export class PaperclipRunnerToolAuthority {
     callId: string;
     arguments: unknown;
   }): Promise<unknown> {
+    return this.#execute(call);
+  }
+
+  async #execute(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceScriptReadOnly?: boolean },
+  ): Promise<unknown> {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
     if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
@@ -727,6 +761,9 @@ export class PaperclipRunnerToolAuthority {
     }
     await this.#assertToolScope(call.tool);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
+    if (call.tool === RUN_PAPERCLIP_SCRIPT) {
+      return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });
+    }
     if (Object.hasOwn(TASK_ATTACHMENT_SCHEMAS, call.tool)) {
       const authorize = async () => {
         const current = await this.#boundContext({ tool: call.tool });
@@ -4237,6 +4274,289 @@ export class PaperclipRunnerToolAuthority {
     );
     if (publication) publishActivity(publication);
     return result;
+  }
+
+  async #saveScriptToolReceipt(
+    canonicalKey: string,
+    aliasKey: string | null,
+    receipt: Record<string, unknown>,
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [run] = await tx
+        .select()
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId)))
+        .for("update");
+      if (!run) return;
+      const resultJson = record(run.resultJson);
+      const receipts = record(resultJson.scriptToolReceipts);
+      receipts[canonicalKey] = receipt;
+      if (aliasKey && aliasKey !== canonicalKey) {
+        receipts[aliasKey] = {
+          digest: receipt.digest,
+          state: receipt.state,
+          readOnly: false,
+          resultRef: canonicalKey,
+        };
+      }
+      await tx
+        .update(heartbeatRuns)
+        .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+        .where(eq(heartbeatRuns.id, this.binding.runId));
+    });
+  }
+
+  #isScriptToolCatalogReadOnly(name: string): boolean {
+    if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
+    if (this.binding.assignedMcpTools?.has(name)) {
+      return Boolean(this.binding.assignedMcpTools.isReadOnlyTool?.({ tool: name, arguments: {} }));
+    }
+    return false;
+  }
+
+  #isScriptToolCallReadOnly(name: string, args: unknown): boolean {
+    if (RECOVERABLE_READ_OPERATIONS.has(name)) return true;
+    if (name === "call_api") {
+      if (!runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)) return false;
+      const validated = validateRunnerApiCall(args, {
+        ...this.binding,
+        workMode: "standard",
+      });
+      return validated.operation.method === "GET" || validated.operation.method === "HEAD";
+    }
+    if (this.binding.assignedMcpTools?.has(name)) {
+      return Boolean(this.binding.assignedMcpTools.isReadOnlyTool?.({ tool: name, arguments: args }));
+    }
+    // Fail closed for connectors and any unknown side-effect tool in read-only mode.
+    return false;
+  }
+
+  async #recoverPaperclipScript(
+    call: { tool: string; callId: string; arguments: unknown },
+    run: { resultJson: unknown },
+    issue: { workMode: string },
+  ): Promise<{ result: unknown; isError?: boolean } | null> {
+    const input = runPaperclipScriptSchema.safeParse(call.arguments);
+    if (!input.success) return null;
+    const digest = scriptInputDigest(input.data);
+    const receipts = record(record(run.resultJson).scriptToolReceipts);
+    const idempotencyKey = input.data.idempotencyKey?.trim();
+    const idempotencyReceipt = idempotencyKey
+      ? resolveScriptReceiptEntry(receipts, `idempotency:${idempotencyKey}`)
+      : null;
+    const callReceipt = resolveScriptReceiptEntry(receipts, toolCallKey(call.callId));
+    for (const receipt of [idempotencyReceipt, callReceipt]) {
+      if (!receipt) continue;
+      if (
+        receipt.state === "completed" &&
+        receipt.digest === digest &&
+        (Boolean(receipt.encryptedResult) || Object.hasOwn(receipt, "result"))
+      ) {
+        return { result: await this.#apiReceiptResult(receipt) };
+      }
+      // Fail closed whenever an existing write receipt is pending, failed, or mismatched,
+      // even if issue.workMode later moved to planning/ask.
+      return null;
+    }
+    const effectiveReadOnly = Boolean(input.data.readOnly) || issue.workMode !== "standard";
+    if (effectiveReadOnly) {
+      return this.#recoverRead(call, () => this.#execute(call, { forceScriptReadOnly: true }));
+    }
+    return null;
+  }
+
+  async #runPaperclipScript(
+    call: { tool: string; callId: string; arguments: unknown },
+    options?: { forceReadOnly?: boolean },
+  ): Promise<unknown> {
+    const parsed = runPaperclipScriptSchema.safeParse(call.arguments);
+    if (!parsed.success) {
+      throw badRequest("Invalid run_paperclip_script arguments", { issues: parsed.error.issues });
+    }
+    const input = parsed.data;
+    const initial = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
+    if (nativeRunHasStopRequest(initial.run.resultJson)) {
+      throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+    }
+    const effectiveReadOnly =
+      options?.forceReadOnly === true ||
+      Boolean(input.readOnly) ||
+      initial.issue.workMode !== "standard";
+    const idempotencyKey = input.idempotencyKey?.trim();
+    const callKey = toolCallKey(call.callId);
+    const idempotencyReceiptKey = idempotencyKey ? `idempotency:${idempotencyKey}` : null;
+    const canonicalReceiptKey = idempotencyReceiptKey ?? callKey;
+    const aliasReceiptKey = idempotencyReceiptKey && idempotencyReceiptKey !== callKey ? callKey : null;
+    const digest = scriptInputDigest(input);
+    const findExistingScriptReceipt = (receipts: Record<string, unknown>) => {
+      for (const key of idempotencyReceiptKey ? [idempotencyReceiptKey, callKey] : [callKey]) {
+        const existing = resolveScriptReceiptEntry(receipts, key);
+        if (!existing) continue;
+        if (existing.digest !== digest) {
+          throw badRequest(
+            "paperclip_runner_tool_idempotency_conflict: Script call ID or idempotencyKey was reused with different arguments",
+          );
+        }
+        if (
+          existing.state === "completed" &&
+          (Boolean(existing.encryptedResult) || Object.hasOwn(existing, "result"))
+        ) {
+          return existing;
+        }
+        throw new SemanticToolOutcomeUnknownError(
+          "An earlier attempt of this write script did not finish. Inspect task state before retrying with a new key.",
+        );
+      }
+      return null;
+    };
+
+    // Replay or fail closed on saved write-script receipts before enforcing the current workMode's
+    // read-only gate so switching from standard -> planning/ask still honors prior write receipts.
+    const existingInitialReceipt = findExistingScriptReceipt(
+      record(record(initial.run.resultJson).scriptToolReceipts),
+    );
+    if (existingInitialReceipt) {
+      return await this.#apiReceiptResult(existingInitialReceipt);
+    }
+
+    const secretProvider = !effectiveReadOnly ? getSecretProvider("local_encrypted") : null;
+
+    if (secretProvider) {
+      if (!call.callId || call.callId.length > 500) {
+        throw badRequest("Use a stable bounded call ID");
+      }
+      await secretProvider.createSecret({ value: "runner-script-receipt-key-check" });
+      const priorReceipt = await this.db.transaction(async (tx) => {
+        const context = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+        assertNativeSkillTestTool(this.#apiScope(context), RUN_PAPERCLIP_SCRIPT);
+        if (nativeRunHasStopRequest(context.run.resultJson)) {
+          throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+        }
+        const resultJson = record(context.run.resultJson);
+        const receipts = record(resultJson.scriptToolReceipts);
+        const existingLockedReceipt = findExistingScriptReceipt(receipts);
+        if (existingLockedReceipt) return existingLockedReceipt;
+        if (context.issue.workMode !== "standard") {
+          throw new Error("paperclip_runner_tool_mode_denied");
+        }
+        if (Object.keys(receipts).length >= 1000) {
+          throw badRequest("Script execution receipt limit reached");
+        }
+        const pendingReceipt = {
+          digest,
+          state: "pending",
+          readOnly: false,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+        };
+        receipts[canonicalReceiptKey] = pendingReceipt;
+        if (aliasReceiptKey) {
+          receipts[aliasReceiptKey] = {
+            digest,
+            state: "pending",
+            readOnly: false,
+            resultRef: canonicalReceiptKey,
+          };
+        }
+        await tx
+          .update(heartbeatRuns)
+          .set({ resultJson: { ...resultJson, scriptToolReceipts: receipts } })
+          .where(eq(heartbeatRuns.id, this.binding.runId));
+        return null;
+      });
+      if (priorReceipt) return await this.#apiReceiptResult(priorReceipt);
+    }
+
+    const availableTools = this.definitions()
+      .filter((definition) => !isScriptDeniedTool(String(definition.name)))
+      .map((definition) => ({
+        name: String(definition.name),
+        description: typeof definition.description === "string" ? definition.description : "",
+        readOnly: this.#isScriptToolCatalogReadOnly(String(definition.name)),
+      }));
+    const baseCallId = call.callId.length <= 480 ? call.callId : callKey;
+
+    let envelope: ScriptExecutionEnvelope;
+    try {
+      envelope = await executePaperclipScript({
+        input,
+        tools: availableTools,
+        signal: this.#scriptAbortController.signal,
+        checkNotStopped: async () => {
+          const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
+          if (nativeRunHasStopRequest(current.run.resultJson)) {
+            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+          }
+        },
+        dispatchToolCall: async ({ tool: innerTool, arguments: innerArgs, stepSeq, signal }) => {
+          if (signal.aborted) {
+            throw forbidden("paperclip_runner_script_aborted: Script execution is terminating.");
+          }
+          const current = await this.#boundContext({ tool: RUN_PAPERCLIP_SCRIPT });
+          if (nativeRunHasStopRequest(current.run.resultJson)) {
+            throw forbidden("paperclip_runner_script_run_stopped: The run was requested to stop.");
+          }
+          const currentReadOnly = effectiveReadOnly || current.issue.workMode !== "standard";
+          if (currentReadOnly && !this.#isScriptToolCallReadOnly(innerTool, innerArgs)) {
+            throw unprocessable(
+              `paperclip_runner_script_readonly_denied: Tool "${innerTool}" is not permitted in read-only mode.`,
+              { code: "paperclip_runner_script_readonly_denied" },
+            );
+          }
+          return await this.execute({
+            tool: innerTool,
+            callId: `${baseCallId}:step:${stepSeq}`,
+            arguments: innerArgs,
+          });
+        },
+      });
+    } catch (error) {
+      if (secretProvider) {
+        try {
+          const encryptedError = (
+            await secretProvider.createSecret({
+              value: error instanceof Error ? error.message.slice(0, 500) : "Script failed",
+            })
+          ).material;
+          await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
+            digest,
+            state: "failed",
+            readOnly: false,
+            encryptedError,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          });
+        } catch {}
+      }
+      throw error;
+    }
+
+    if (secretProvider) {
+      const encryptedResult = (
+        await secretProvider.createSecret({ value: JSON.stringify(envelope) })
+      ).material;
+      await this.#saveScriptToolReceipt(canonicalReceiptKey, aliasReceiptKey, {
+        digest,
+        state: "completed",
+        readOnly: false,
+        encryptedResult,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      });
+      await logActivity(this.db, {
+        companyId: this.binding.companyId,
+        actorType: "agent",
+        actorId: this.binding.agentId,
+        runId: this.binding.runId,
+        action: "runner.script_executed",
+        entityType: "issue",
+        entityId: this.binding.issueId,
+        details: {
+          toolCalls: envelope.stats.toolCalls,
+          durationMs: envelope.stats.durationMs,
+          readOnly: false,
+          outcome: "completed",
+        },
+      });
+    }
+    return envelope;
   }
 }
 

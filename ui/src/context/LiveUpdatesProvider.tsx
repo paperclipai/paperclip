@@ -1381,6 +1381,159 @@ function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string
   }, wait);
 }
 
+const COSTS_INVALIDATION_THROTTLE_MS = 5_000;
+type CostsInvalidationState = {
+  lastInvalidatedAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  pendingClient: ReturnType<typeof useQueryClient> | null;
+  awaitingSettle: boolean;
+  generation: number;
+};
+const costsInvalidations = new WeakMap<object, Map<string, CostsInvalidationState>>();
+
+function getCostsInvalidationStoreKey(queryClient: ReturnType<typeof useQueryClient>): object {
+  if (typeof queryClient.getQueryCache === "function") {
+    const first = queryClient.getQueryCache();
+    const second = queryClient.getQueryCache();
+    if (first && first === second) return first;
+  }
+  return queryClient;
+}
+
+function inspectCostsQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } {
+  if (typeof queryClient.getQueryCache !== "function") {
+    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+  }
+  const cache = queryClient.getQueryCache();
+  if (!cache || typeof cache.findAll !== "function") {
+    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+  }
+  const queries = cache.findAll({ queryKey: ["costs", companyId] });
+  let hasFetching = false;
+  const fetchingPromises: Array<Promise<unknown>> = [];
+  let latestUpdatedAt = 0;
+  for (const query of queries) {
+    if (query.state.fetchStatus === "fetching") {
+      hasFetching = true;
+      if (query.promise) {
+        fetchingPromises.push(query.promise);
+      }
+    }
+    if (query.state.dataUpdatedAt > latestUpdatedAt) {
+      latestUpdatedAt = query.state.dataUpdatedAt;
+    }
+  }
+  return { hasFetching, fetchingPromises, latestUpdatedAt };
+}
+
+function scheduleCostsInvalidation(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+) {
+  const storeKey = getCostsInvalidationStoreKey(queryClient);
+  let byCompany = costsInvalidations.get(storeKey);
+  if (!byCompany) {
+    byCompany = new Map();
+    costsInvalidations.set(storeKey, byCompany);
+  }
+  const state = byCompany.get(companyId) ?? {
+    lastInvalidatedAt: 0,
+    timer: null,
+    pendingClient: null,
+    awaitingSettle: false,
+    generation: 0,
+  };
+  byCompany.set(companyId, state);
+
+  const now = Date.now();
+  const { hasFetching, latestUpdatedAt } = inspectCostsQueries(queryClient, companyId);
+  const lastRefresh = Math.max(latestUpdatedAt, state.lastInvalidatedAt);
+  const remainingMs = hasFetching
+    ? COSTS_INVALIDATION_THROTTLE_MS
+    : Math.max(0, lastRefresh + COSTS_INVALIDATION_THROTTLE_MS - now);
+
+  if (remainingMs === 0 && state.timer === null && !state.awaitingSettle) {
+    state.lastInvalidatedAt = now;
+    queryClient.invalidateQueries(
+      { queryKey: ["costs", companyId] },
+      { cancelRefetch: false },
+    );
+    return;
+  }
+
+  state.pendingClient = queryClient;
+  if (state.timer !== null || state.awaitingSettle) return;
+
+  const flushCostsInvalidation = () => {
+    const clientToInvalidate = state.pendingClient ?? queryClient;
+    const { fetchingPromises } = inspectCostsQueries(clientToInvalidate, companyId);
+    if (fetchingPromises.length > 0) {
+      // Keep the refresh pending until the in-flight request settles so slow
+      // reads are neither cancelled nor allowed to hide newer cost events.
+      state.awaitingSettle = true;
+      const gen = state.generation;
+      void Promise.allSettled(fetchingPromises).then(() => {
+        if (byCompany.get(companyId) !== state || state.generation !== gen) return;
+        state.awaitingSettle = false;
+        const settledClient = state.pendingClient ?? clientToInvalidate;
+        state.pendingClient = null;
+        state.lastInvalidatedAt = Date.now();
+        settledClient.invalidateQueries(
+          { queryKey: ["costs", companyId] },
+          { cancelRefetch: false },
+        );
+      });
+      return;
+    }
+    state.pendingClient = null;
+    state.lastInvalidatedAt = Date.now();
+    clientToInvalidate.invalidateQueries(
+      { queryKey: ["costs", companyId] },
+      { cancelRefetch: false },
+    );
+  };
+
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    flushCostsInvalidation();
+  }, remainingMs);
+}
+
+function clearPendingCostsInvalidations(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId?: string | null,
+) {
+  const storeKey = getCostsInvalidationStoreKey(queryClient);
+  const byCompany = costsInvalidations.get(storeKey);
+  if (!byCompany) return;
+  if (companyId) {
+    const state = byCompany.get(companyId);
+    if (!state) return;
+    state.generation += 1;
+    state.awaitingSettle = false;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.pendingClient = null;
+    byCompany.delete(companyId);
+    return;
+  }
+  for (const state of byCompany.values()) {
+    state.generation += 1;
+    state.awaitingSettle = false;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.pendingClient = null;
+  }
+  byCompany.clear();
+}
+
 const ISSUE_DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_created",
   "issue.document_updated",
@@ -1788,7 +1941,14 @@ function invalidateHeartbeatQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
   }
   queryClient.invalidateQueries({ queryKey: queryKeys.dashboard(companyId) });
-  queryClient.invalidateQueries({ queryKey: ["costs", companyId] });
+  const runStatus = readString(payload.status);
+  if (
+    options?.eventType !== "heartbeat.run.queued" &&
+    runStatus !== null &&
+    TERMINAL_RUN_STATUSES.has(runStatus)
+  ) {
+    scheduleCostsInvalidation(queryClient, companyId);
+  }
   queryClient.invalidateQueries({
     queryKey: queryKeys.sidebarBadges(companyId),
   });
@@ -2112,6 +2272,22 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
     });
+    // Refresh only cached routine history queries that already list this issue,
+    // leaving routine history untouched on unrelated company-wide issue updates
+    // (new runs invalidate ["routines"] via routine_run events).
+    if (entityId && typeof queryClient.getQueriesData === "function") {
+      const cachedRoutineHistories = queryClient.getQueriesData<{ pages?: Array<Array<{ id?: string }>> }>({
+        queryKey: queryKeys.routines.historyPrefix(companyId),
+      });
+      for (const [historyKey, data] of cachedRoutineHistories) {
+        const containsIssue = Boolean(
+          data?.pages?.some((page) => Array.isArray(page) && page.some((row) => row?.id === entityId)),
+        );
+        if (containsIssue) {
+          queryClient.invalidateQueries({ queryKey: historyKey, exact: true });
+        }
+      }
+    }
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }
@@ -2399,7 +2575,7 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "cost_event") {
-    queryClient.invalidateQueries({ queryKey: ["costs", companyId] });
+    scheduleCostsInvalidation(queryClient, companyId);
     queryClient.invalidateQueries({
       queryKey: ["usage-by-provider", companyId],
     });
@@ -2788,6 +2964,8 @@ export const __liveUpdatesTestUtils = {
   shouldRefreshInboxMineForHeartbeat,
   MENTION_POOL_REFRESH_WINDOW_MS,
   TASK_INDEX_REFRESH_WINDOW_MS,
+  COSTS_INVALIDATION_THROTTLE_MS,
+  clearPendingCostsInvalidations,
   buildActivityToast,
   applyRunLifecycleToCompanyLiveRuns,
   buildAgentStatusToast,
@@ -2899,7 +3077,13 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     () => createLiveInvalidationBatcher(queryClient, liveCompanyId, AMBIENT_INVALIDATION_SPACING_MS),
     [queryClient, liveCompanyId],
   );
-  useEffect(() => () => invalidationBatcher.dispose(), [invalidationBatcher]);
+  useEffect(
+    () => () => {
+      invalidationBatcher.dispose();
+      clearPendingCostsInvalidations(queryClient, liveCompanyId);
+    },
+    [invalidationBatcher, queryClient, liveCompanyId],
+  );
 
   useEffect(() => {
     const nextSearch = location.search ?? "";
@@ -2929,6 +3113,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       wasHidden.current = true;
       hasNeededSocketRecovery.current = true;
       invalidationBatcher.dispose();
+      clearPendingCostsInvalidations(queryClient, liveCompanyId);
       return;
     }
     if (!canConnectSocket || !liveCompanyId) return;
@@ -3120,6 +3305,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(connectTimer);
       clearReconnect();
       stopPolling();
+      clearPendingCostsInvalidations(queryClient, liveCompanyId);
       const activeSocket = socket;
       socket = null;
       transcripts.close();

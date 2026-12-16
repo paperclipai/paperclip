@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
-import { withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
+import { readDurableAgentFileBytes, resolveDurableAgentFileEntry, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -36,6 +36,7 @@ import {
   assertInstructionPathSafe,
   readInstructionBytes,
   materializeInstructionBytes,
+  MAX_INSTRUCTION_BYTES,
 } from "./agent-instruction-files.js";
 import {
   authorizeInstructionCommit,
@@ -210,15 +211,21 @@ export function agentInstructionRevisionService(db: Db) {
       actorUserId: save.actorType === "user" ? save.actorId : null,
       responsibleUserId: save.responsibleUserId, sourceRunId: save.runId, createdAt: save.createdAt };
   }
-  // The content ETag carries no history. Its writer is the latest save of these
-  // exact bytes, never the reader; bytes with no recorded save have no writer.
-  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision): Promise<Revision> {
+  async function findSaveRecord(tx: Pick<Db, "select">, target: InstructionTarget, entryFile: string, contentHash: string): Promise<SaveRecord | undefined> {
     const [saved] = await tx.select().from(activityLog)
-      .where(and(saveRecords(row, row.entryFile), eq(sql<string>`${activityLog.details}->>'contentHash'`, row.contentHash)))
+      .where(and(saveRecords(target, entryFile), eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
       .orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+    return saved;
+  }
+  function applySaveRecord(row: Revision, saved: SaveRecord | undefined): Revision {
     if (!saved) return row;
     const { id: _saveId, byteLength: _byteLength, ...writer } = saveRevision(saved, row.entryFile, row);
     return { ...row, ...writer, id: row.id, byteLength: row.byteLength };
+  }
+  // The content ETag carries no history. Its writer is the latest save of these
+  // exact bytes, never the reader; bytes with no recorded save have no writer.
+  async function withSaveRecord(tx: Pick<Db, "select">, row: Revision): Promise<Revision> {
+    return applySaveRecord(row, await findSaveRecord(tx, row, row.entryFile, row.contentHash));
   }
   // A history ID is a legacy revision, a save record, or the current content
   // ETag. A save's bytes are kept only while they are still current.
@@ -265,7 +272,25 @@ export function agentInstructionRevisionService(db: Db) {
         await authorizeRead(tx, actor, target);
         const row = await currentFile(tx, target, lockedState);
         return row ? snapshot(await withSaveRecord(tx, row)) : null;
-      })),
+      }), { singleflight: true }),
+      async (tx, agent, _root, durableHead) => {
+        await authorizeRead(tx, actor, target);
+        const resolved = resolveDurableAgentFileEntry(durableHead, deriveBundleState(agent).entryFile, {
+          maxBytes: MAX_INSTRUCTION_BYTES,
+          oversizedError: () => unprocessable(
+            "Instructions must be a regular UTF-8 file of at most 1 MiB",
+            { code: "INSTRUCTION_CONTENT_INVALID" },
+          ),
+        });
+        if (!resolved) return async () => null;
+        const { normalizedPath: entryFile, entry } = resolved;
+        const saved = await findSaveRecord(tx, target, entryFile, entry.sha256);
+        return async () => {
+          const raw = await readDurableAgentFileBytes(agent, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+          const bytes = instructionBytes(raw);
+          return snapshot(applySaveRecord(currentRow(target, entryFile, bytes), saved));
+        };
+      },
     );
   }
   /** Trusted orchestration read for the already authorized run target. This
@@ -275,14 +300,14 @@ export function agentInstructionRevisionService(db: Db) {
       const state = await lockTarget(tx, target);
       const current = await currentFile(tx, target, state);
       return current ? snapshot(current) : null;
-    }));
+    }), { singleflight: true });
   }
   /** Rebuild disk from the current committed head under the same lock as commits. Safe after restart. */
   async function materializeCurrent(target: InstructionTarget): Promise<void> {
     await withAgentFilesRestoredBeforeLock(() => db.transaction(async (tx) => {
       const state = await lockTarget(tx, target);
       await adoptAgentFiles(tx, state.agent);
-    }));
+    }), { singleflight: true });
   }
   async function commitInternal(
     input:
@@ -446,7 +471,7 @@ export function agentInstructionRevisionService(db: Db) {
         revisions: rows.slice(0, limit).map(metadata),
         nextCursor: rows.length > limit ? rows[limit - 1]!.id : null,
       };
-    }));
+    }), { singleflight: true });
   }
   async function readRevision(
     target: InstructionTarget & { entryFile: string; revisionId: string },
@@ -464,7 +489,7 @@ export function agentInstructionRevisionService(db: Db) {
           await currentFile(tx, target, state),
         ),
       );
-    }));
+    }), { singleflight: true });
   }
   async function diff(
     target: InstructionTarget & {
