@@ -1,8 +1,13 @@
 import type { SidebarBadges } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { api } from "./client";
 
 export interface GetSidebarBadgesOptions {
   scope?: "all" | "joins";
+}
+
+export function sidebarBadgesJoinsQueryKey(companyId: string) {
+  return [...queryKeys.sidebarBadges(companyId), "joins"] as const;
 }
 
 export const sidebarBadgesApi = {
