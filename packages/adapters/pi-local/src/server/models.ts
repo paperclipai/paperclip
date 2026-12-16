@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import type { AdapterModel } from "@paperclipai/adapter-utils";
-import { asString, runChildProcess, sanitizeInheritedPaperclipEnv } from "@paperclipai/adapter-utils/server-utils";
+import {
+  asString,
+  ensurePathInEnv,
+  runChildProcess,
+  sanitizeInheritedPaperclipEnv,
+} from "@paperclipai/adapter-utils/server-utils";
 
 const MODELS_CACHE_TTL_MS = 60_000;
 
@@ -100,6 +105,28 @@ function pruneExpiredDiscoveryCache(now: number) {
   }
 }
 
+export async function runPiCommand(
+  command: string,
+  args: string[],
+  opts: { cwd: string; env?: unknown; timeoutSec: number; graceSec: number },
+) {
+  const runtimeEnv = normalizeEnv(
+    ensurePathInEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...normalizeEnv(opts.env) }),
+  );
+  return runChildProcess(
+    `pi-${args[0]?.replace(/^-+/, "") || "command"}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    command,
+    args,
+    {
+      cwd: opts.cwd,
+      env: runtimeEnv,
+      timeoutSec: opts.timeoutSec,
+      graceSec: opts.graceSec,
+      onLog: async () => {},
+    },
+  );
+}
+
 export async function discoverPiModels(input: {
   command?: unknown;
   cwd?: unknown;
@@ -107,21 +134,12 @@ export async function discoverPiModels(input: {
 } = {}): Promise<AdapterModel[]> {
   const command = resolvePiCommand(input.command);
   const cwd = asString(input.cwd, process.cwd());
-  const env = normalizeEnv(input.env);
-  const runtimeEnv = normalizeEnv({ ...sanitizeInheritedPaperclipEnv(process.env), ...env });
-
-  const result = await runChildProcess(
-    `pi-models-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    command,
-    ["--list-models"],
-    {
-      cwd,
-      env: runtimeEnv,
-      timeoutSec: 20,
-      graceSec: 3,
-      onLog: async () => {},
-    },
-  );
+  const result = await runPiCommand(command, ["--list-models"], {
+    cwd,
+    env: input.env,
+    timeoutSec: 20,
+    graceSec: 3,
+  });
 
   if (result.timedOut) {
     throw new Error("`pi --list-models` timed out.");
