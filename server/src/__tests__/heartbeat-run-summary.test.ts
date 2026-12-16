@@ -768,6 +768,71 @@ describe("resolveHeartbeatRunResponse", () => {
     });
   });
 
+  it("falls back to nativeResult.summary for a server-authorized Board yielded turn when no complete assistant message exists", () => {
+    const nativeResult = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "yielded",
+      summary: "Both the launch blog and docs are live in production.",
+      continuation: {
+        kind: "response_wake",
+        summary: "Waiting for user decision on Wave 1 go-live.",
+        idempotencyKey: "stage6-yield-v2",
+      },
+    };
+    const boardYieldResult = {
+      finalizationPhase: "committed",
+      finalizationReasonCode: "board_response_wait_superseded",
+      nativeResult,
+    };
+
+    expect(resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      resultJson: boardYieldResult,
+    })).toMatchObject({
+      text: nativeResult.summary,
+      decision: {
+        chosenSource: "semantic_result_summary",
+        commentAction: "create",
+        reasonCodes: ["accepted_semantic_result_summary"],
+      },
+    });
+
+    expect(resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      resultJson: boardYieldResult,
+      finalAgentMessage: {
+        text: JSON.stringify(nativeResult),
+        sourceEventId: "serialized-1",
+        channel: "final",
+      },
+    })).toMatchObject({
+      text: nativeResult.summary,
+      decision: {
+        chosenSource: "semantic_result_summary",
+        commentAction: "create",
+        reasonCodes: ["accepted_semantic_result_summary"],
+      },
+    });
+
+    expect(resolveHeartbeatRunResponse({
+      boardResponseTurnFinished: true,
+      resultJson: boardYieldResult,
+      finalAgentMessage: {
+        text: "Yes — both the launch blog and docs...",
+        sourceEventId: "bounded-1",
+        channel: "final",
+        bounded: true,
+      },
+    })).toMatchObject({
+      text: nativeResult.summary,
+      decision: {
+        chosenSource: "semantic_result_summary",
+        commentAction: "create",
+        reasonCodes: ["bounded_final_agent_message_replaced_by_semantic_summary"],
+      },
+    });
+  });
+
   it("does not render a serialized semantic result as the final prose", () => {
     expect(
       resolveHeartbeatRunResponse({

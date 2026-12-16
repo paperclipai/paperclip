@@ -339,14 +339,17 @@ export function readCompletedAssistantMessageCandidate(input: {
   };
 }
 
-function readAcceptedSemanticSummary(resultJson: Record<string, unknown>) {
+function readAcceptedSemanticSummary(
+  resultJson: Record<string, unknown>,
+  allowYielded = false,
+) {
   const candidates = semanticResultCandidates(resultJson);
   for (const candidate of candidates) {
     if (candidate.schema !== "paperclip.run_result.v1") continue;
     // A yielded result is a control-plane liveness fact, not a final assistant
     // response. Its summary belongs in diagnostics/system state while the
     // durable interaction card remains the user-facing surface.
-    if (candidate.reportedWorkDisposition === "yielded") continue;
+    if (candidate.reportedWorkDisposition === "yielded" && !allowYielded) continue;
     const summary = readCommentText(candidate.summary);
     if (summary) return summary;
   }
@@ -544,7 +547,10 @@ export function resolveHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
-  const resolveCompletedUpstreamResponse = (allowCompatibility = true) => {
+  const resolveCompletedUpstreamResponse = (
+    allowCompatibility = true,
+    allowYieldedSemanticSummary = false,
+  ) => {
     if (
       explicitProviderFinal &&
       finalAgentText &&
@@ -592,7 +598,10 @@ export function resolveHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const semanticSummary = readAcceptedSemanticSummary(resultJson);
+    const semanticSummary = readAcceptedSemanticSummary(
+      resultJson,
+      allowYieldedSemanticSummary,
+    );
     if (semanticSummary) {
       return {
         text: semanticSummary,
@@ -663,7 +672,10 @@ export function resolveHeartbeatRunResponse(input: {
         }),
       };
     }
-    const upstream = resolveCompletedUpstreamResponse();
+    const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
     if (upstream) {
       return {
         ...upstream,
@@ -740,7 +752,10 @@ export function resolveHeartbeatRunResponse(input: {
     };
   }
 
-  const upstream = resolveCompletedUpstreamResponse();
+  const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
   if (upstream) return upstream;
 
   const legacyText =
