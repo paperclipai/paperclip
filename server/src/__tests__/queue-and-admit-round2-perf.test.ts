@@ -291,13 +291,15 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     expect(blockReason).toBe("Agent is paused or its lifecycle is not ready for new work");
   });
 
-  it("claims a queued comment run cleanly and skips recordRunAttempt when blocked by an active subtree pause hold", async () => {
+  it("claims a queued comment run cleanly and marks pre-lease failed when blocked by an active subtree pause hold", async () => {
     const activeFixture = await seedFixture({ runStatus: "queued" });
     const pausedFixture = await seedFixture({ runStatus: "queued", paused: true });
 
     const deps = createHeartbeatQueueTestDependencies(db);
     const recordRunAttempt = vi.fn(async () => ({ allowed: true as const, block: null }));
+    const markRunAttemptPreLeaseFailed = vi.fn(async () => {});
     deps.budgets.recordRunAttempt = recordRunAttempt;
+    deps.budgets.markRunAttemptPreLeaseFailed = markRunAttemptPreLeaseFailed;
     deps.getAgent.mockImplementation(async (id) =>
       db
         .select()
@@ -329,6 +331,6 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     );
     const pausedClaim = await queue.claimQueuedRun(pausedRun!);
     expect(pausedClaim).toBeNull();
-    expect(recordRunAttempt).toHaveBeenCalledTimes(1);
+    expect(markRunAttemptPreLeaseFailed).toHaveBeenCalledTimes(1);
   });
 });
