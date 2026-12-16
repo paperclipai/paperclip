@@ -798,6 +798,18 @@ describe("agent instructions bundle routes", () => {
     expect(svgRes.headers["content-type"]).toContain("image/svg+xml");
     expect(svgRes.headers["content-security-policy"]).toBe("default-src 'none'; sandbox");
     expect(svgRes.headers["content-disposition"]).toContain('inline; filename="logo.svg"');
+    expect(svgRes.headers["cache-control"]).toBe("private, no-store");
+
+    // Versioned raw requests allow short private caching and stream updated bytes for a new version hash.
+    const svgV2Bytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><rect width='8' height='8'/></svg>", "utf8");
+    mockDownloadAgentFile.mockResolvedValueOnce({ size: svgV2Bytes.length, stream: Readable.from([svgV2Bytes]) });
+    const versionedSvgRes = await requestApp(await createApp(), url => request(url)
+      .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file")
+      .query({ path: "assets/logo.svg", raw: "true", v: "hash-v2" }));
+    expect(versionedSvgRes.status).toBe(200);
+    expect(versionedSvgRes.headers["content-type"]).toContain("image/svg+xml");
+    expect(versionedSvgRes.headers["cache-control"]).toBe("private, max-age=60");
+    expect(versionedSvgRes.body.toString("utf8")).toBe(svgV2Bytes.toString("utf8"));
 
     const binBytes = Buffer.from([0, 1, 2]);
     mockDownloadAgentFile.mockResolvedValueOnce({ size: binBytes.length, stream: Readable.from([binBytes]) });

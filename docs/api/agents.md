@@ -266,7 +266,8 @@ For **managed** bundles (`instructionsBundleMode: "managed"`):
 
 - `raw=true` streams raw file bytes inline (`Content-Disposition: inline`,
   RFC 5987 encoded for non-ASCII filenames) with `X-Content-Type-Options: nosniff`
-  and `Cache-Control: private, max-age=60` for supported media types:
+  and `Cache-Control: private, no-store` by default (or `private, max-age=60`
+  when versioned with `v={contentHash}`) for supported media types:
   `.png`, `.jpg`/`.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico`, `.svg`
   (additionally served with `Content-Security-Policy: default-src 'none'; sandbox`),
   `.mp4`, `.webm`, `.mp3`, `.wav`, `.ogg`, and `.pdf`.

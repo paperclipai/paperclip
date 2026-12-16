@@ -2372,9 +2372,23 @@ export function PromptsTab({
       isSvgInstructionFile(selectedOrEntryFile) &&
       !selectedFileBinary &&
       (selectedFileDetail !== undefined || !selectedFileExists));
+  const fileContentHashByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const file of bundle?.files ?? []) {
+      if (file.contentHash) map.set(file.path, file.contentHash);
+    }
+    return map;
+  }, [bundle?.files]);
+  const selectedFileContentHash = selectedFileDetail?.contentHash ?? selectedFileSummary?.contentHash;
   const resolveRelativeAssetUrl = useCallback(
-    (relativePath: string) => agentsApi.rawInstructionsFile(agent.id, relativePath, companyId),
-    [agent.id, companyId],
+    (relativePath: string) => {
+      const version =
+        relativePath === selectedOrEntryFile
+          ? selectedFileContentHash
+          : fileContentHashByPath.get(relativePath);
+      return agentsApi.rawInstructionsFile(agent.id, relativePath, companyId, version);
+    },
+    [agent.id, companyId, fileContentHashByPath, selectedFileContentHash, selectedOrEntryFile],
   );
   const bundleDirty = Boolean(
     bundleDraft &&
@@ -2993,7 +3007,7 @@ export function PromptsTab({
               mode={canEditSelectedFile ? instructionMode : "raw"}
               value={displayValue}
               size={selectedFileDetail?.size ?? selectedFileSummary?.size}
-              rawUrl={agentsApi.rawInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
+              rawUrl={agentsApi.rawInstructionsFile(agent.id, selectedOrEntryFile, companyId, selectedFileContentHash)}
               downloadUrl={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
               autoFocus={!editingFileName}
               editorSkeleton={<PromptEditorSkeleton />}

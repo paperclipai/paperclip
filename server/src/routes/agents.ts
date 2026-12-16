@@ -5594,7 +5594,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
           if (inlineMime === "image/svg+xml") {
             res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
           }
-          res.setHeader("Cache-Control", "private, max-age=60");
+          const hasContentVersion = typeof req.query.v === "string" && req.query.v.trim().length > 0;
+          res.setHeader("Cache-Control", hasContentVersion ? "private, max-age=60" : "private, no-store");
         } else {
           res.attachment(filename);
           res.setHeader("Content-Type", "application/octet-stream");
