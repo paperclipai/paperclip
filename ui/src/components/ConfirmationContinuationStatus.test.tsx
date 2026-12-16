@@ -1,5 +1,10 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import { confirmationContinuation } from "./ConfirmationContinuationStatus";
+import { ThemeProvider } from "@/context/ThemeContext";
+import { runningToolActionInteraction } from "@/fixtures/issueThreadInteractionFixtures";
+import { TaskChatInteractionCard } from "./task-chat/TaskChatInteractionCard";
+import { ConfirmationContinuationContext, confirmationContinuation } from "./ConfirmationContinuationStatus";
 
 const card = { id: "card-a", issueId: "issue-a", companyId: "company-a", kind: "request_confirmation", status: "accepted", continuationPolicy: "wake_assignee" } as any;
 const run = { runId: "run-a", confirmationInteractionId: "card-a", status: "queued" } as any;
@@ -67,4 +72,23 @@ it("keeps lookup work linear across an expanded history of hundreds of runs and 
   expect(result.get("card-3")).toBe("Response received · run failed");
   expect(result.get(`card-${cardCount - 1}`)).toBe("Response received · run cancelled");
   expect(reads).toBeLessThanOrEqual(limit);
+});
+
+it.each(["queued", "process started", "run completed"])("shows a verified tool approval continuation as %s", (status) => {
+  const interaction = { ...runningToolActionInteraction, continuationPolicy: "wake_assignee" as const };
+  const notice = `Response received · ${status}`;
+  const render = (byCard: ReadonlyMap<string, string>, value = interaction) => renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <ThemeProvider>
+        <ConfirmationContinuationContext.Provider value={byCard}>
+          <TaskChatInteractionCard item={{ id: value.id, kind: "interaction", interaction: value }} />
+        </ConfirmationContinuationContext.Provider>
+      </ThemeProvider>
+    </QueryClientProvider>,
+  );
+
+  const matched = new Map([[interaction.id, notice]]);
+  expect(render(matched)).toContain(notice);
+  expect(render(new Map([["other-card", notice]]))).not.toContain(notice);
+  expect(render(matched, { ...interaction, status: "pending", result: null })).not.toContain(notice);
 });

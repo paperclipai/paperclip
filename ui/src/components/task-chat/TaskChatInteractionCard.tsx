@@ -65,6 +65,10 @@ export function TaskChatInteractionCard({
   // shows the same interaction at the same time, so it carries only the data
   // attribute: a DOM id must stay unique.
   const anchorId = presentation === "takeover" ? undefined : `interaction-${interaction.id}`;
+  const continuationStatus = interaction.kind === "request_confirmation" &&
+    interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee"
+    ? <ConfirmationContinuationStatus cardId={interaction.id} />
+    : null;
   // A routine offer follows the agent's completion message in the timeline;
   // it never takes over the composer.
   if (interaction.kind === "suggest_routine") {
@@ -119,7 +123,10 @@ export function TaskChatInteractionCard({
             <Button className="ml-auto" size="sm" variant="outline" disabled={!onReviewRequest} onClick={() => onReviewRequest?.(interaction.id)}>Review request</Button>
           </div>
         ) : (
-          <IssueThreadInteractionCard interaction={interaction} {...cardProps} />
+          <>
+            <IssueThreadInteractionCard interaction={interaction} {...cardProps} />
+            {continuationStatus}
+          </>
         )}
       </div>
     );
@@ -219,7 +226,7 @@ export function TaskChatInteractionCard({
           draftKey={draftKey}
           {...cardProps}
         />
-        {interaction.kind === "request_confirmation" && interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee" ? <ConfirmationContinuationStatus cardId={interaction.id} /> : null}
+        {continuationStatus}
       </div>
     );
   }
@@ -238,7 +245,7 @@ export function TaskChatInteractionCard({
           draftKey={draftKey}
           {...cardProps}
         />
-        {interaction.kind === "request_confirmation" && interaction.status === "accepted" && interaction.continuationPolicy === "wake_assignee" ? <ConfirmationContinuationStatus cardId={interaction.id} /> : null}
+        {continuationStatus}
       </div>
     );
   }

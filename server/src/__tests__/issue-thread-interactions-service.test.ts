@@ -5327,6 +5327,8 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         const afterRead = await rowStamp();
         expect(afterRead).toEqual(beforeRead);
         expect(bootstrap.body.recentRuns.some((r: { confirmationInteractionId: string | null }) => r.confirmationInteractionId === card.id)).toBe(true);
+        const batch = await activityService(db).runsForIssues(companyId, [iid], null, 2, { skipLivenessBackfill: true });
+        expect(batch.get(iid)?.some(run => run.confirmationInteractionId === card.id)).toBe(true);
         const queued = runs.find(r => r.id !== sourceRunId);
         expect(queued?.status).toBe("queued");
         expect(queued?.processStartedAt).toBeNull();
@@ -5529,6 +5531,9 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         });
         expect(window.some(r => r.runId === duplicateRun)).toBe(false);
         expect(window.find(r => r.runId === active.id)?.confirmationInteractionId).toBeNull();
+        const batchWithDuplicates = await svc.runsForIssues(companyId, [iid, otherIssue], actor, 2, { skipLivenessBackfill: true });
+        expect(batchWithDuplicates.get(iid)?.find(run => run.runId === active.id)?.confirmationInteractionId).toBeNull();
+        expect(batchWithDuplicates.get(otherIssue)?.find(run => run.runId === wrongTaskRun)?.confirmationInteractionId).toBeNull();
         const wrong = await http.post(path + "/interactions/" + randomUUID() + "/accept").set("x-fixture-actor", actor).send({});
         expect([403, 404]).toContain(wrong.status);
       }
