@@ -60,19 +60,10 @@ function resolveWorkerTarget(): { url: URL; isTypeScriptSource: boolean; hasType
 let cachedWorkerTarget: ReturnType<typeof resolveWorkerTarget> | undefined;
 
 /** Lazy, bounded workers isolate geometry/rasterization from the API event loop. */
-export function createAgentAvatarPool(
-  concurrencyOrOptions: number | AgentAvatarPoolOptions = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY,
-  maxQueueArg = 64,
-  idleTimeoutMsArg = DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
-  optionsArg?: AgentAvatarPoolOptions,
-) {
-  const options = typeof concurrencyOrOptions === "object" ? concurrencyOrOptions : optionsArg;
-  const concurrency =
-    typeof concurrencyOrOptions === "number"
-      ? concurrencyOrOptions
-      : (options?.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY);
-  const maxQueue = options?.maxQueue ?? maxQueueArg;
-  const idleTimeoutMs = options?.idleTimeoutMs ?? idleTimeoutMsArg;
+export function createAgentAvatarPool(options: AgentAvatarPoolOptions = {}) {
+  const concurrency = options.concurrency ?? DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
+  const maxQueue = options.maxQueue ?? 64;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS;
   const queue: Job[] = [];
   let active = 0;
   const idle: Worker[] = [];

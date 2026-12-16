@@ -20,9 +20,74 @@ const RESIZABLE_RASTER_CONTENT_TYPES = new Set([
   "image/jpg",
   "image/webp",
 ]);
-// Cap decoded raster inputs at 8 MP (e.g. 2880x1800 / 3024x1964 Retina screenshots, <=32 MiB RGBA per flight)
-// so maxInFlightComputes (4) bounds worst-case native sharp decode memory to <=128 MiB.
+// Cap single raster inputs at 8 MP (e.g. 2880x1800 / 3024x1964 Retina screenshots, <=32 MiB RGBA)
+// while bounding total process-wide concurrent native sharp RGBA decode memory to <=32 MiB.
 export const MAX_RESIZABLE_INPUT_PIXELS = 8_388_608;
+export const MAX_CONCURRENT_RESIZE_DECODE_BYTES = 32 * 1024 * 1024;
+
+let activeResizeDecodeBytes = 0;
+const resizeDecodeWaiters: Array<{
+  bytes: number;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  resolve: (release: () => void) => void;
+  reject: (err: Error) => void;
+}> = [];
+
+function drainResizeDecodeWaiters(): void {
+  while (resizeDecodeWaiters.length > 0) {
+    const next = resizeDecodeWaiters[0]!;
+    if (next.signal?.aborted) {
+      resizeDecodeWaiters.shift();
+      if (next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
+      next.reject(new AssetCacheClientAbortedError());
+      continue;
+    }
+    if (activeResizeDecodeBytes + next.bytes > MAX_CONCURRENT_RESIZE_DECODE_BYTES) {
+      break;
+    }
+    resizeDecodeWaiters.shift();
+    if (next.onAbort) next.signal?.removeEventListener("abort", next.onAbort);
+    activeResizeDecodeBytes += next.bytes;
+    next.resolve(makeResizeDecodeRelease(next.bytes));
+  }
+}
+
+function makeResizeDecodeRelease(bytes: number): () => void {
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeResizeDecodeBytes = Math.max(0, activeResizeDecodeBytes - bytes);
+    drainResizeDecodeWaiters();
+  };
+}
+
+function acquireResizeDecodeBudget(bytes: number, signal?: AbortSignal): Promise<() => void> {
+  if (signal?.aborted) {
+    return Promise.reject(new AssetCacheClientAbortedError());
+  }
+  const cost = Math.min(Math.max(1, bytes), MAX_CONCURRENT_RESIZE_DECODE_BYTES);
+  if (resizeDecodeWaiters.length === 0 && activeResizeDecodeBytes + cost <= MAX_CONCURRENT_RESIZE_DECODE_BYTES) {
+    activeResizeDecodeBytes += cost;
+    return Promise.resolve(makeResizeDecodeRelease(cost));
+  }
+  return new Promise<() => void>((resolve, reject) => {
+    const waiter: (typeof resizeDecodeWaiters)[number] = { bytes: cost, signal, resolve, reject };
+    if (signal) {
+      waiter.onAbort = () => {
+        const idx = resizeDecodeWaiters.indexOf(waiter);
+        if (idx !== -1) {
+          resizeDecodeWaiters.splice(idx, 1);
+          drainResizeDecodeWaiters();
+        }
+        reject(new AssetCacheClientAbortedError());
+      };
+      signal.addEventListener("abort", waiter.onAbort, { once: true });
+    }
+    resizeDecodeWaiters.push(waiter);
+  });
+}
 
 /**
  * Only server-owned company logo (`<companyId>/assets/companies/...`), agent
@@ -87,18 +152,30 @@ export async function tryResizeRasterAssetImage(
     ) {
       return { body: source, contentType: outputContentType };
     }
-    const pipeline = image
-      .rotate()
-      .resize(targetSize, targetSize, { fit: "inside", withoutEnlargement: true });
-    let body: Buffer;
-    if (outputContentType === "image/jpeg") {
-      body = await pipeline.jpeg({ quality: 85 }).toBuffer();
-    } else if (outputContentType === "image/webp") {
-      body = await pipeline.webp({ quality: 85 }).toBuffer();
-    } else {
-      body = await pipeline.png({ compressionLevel: 9 }).toBuffer();
+    const decodedRgbaBytes =
+      metadata.width && metadata.height
+        ? metadata.width * metadata.height * 4
+        : MAX_CONCURRENT_RESIZE_DECODE_BYTES;
+    const releaseDecodeBudget = await acquireResizeDecodeBudget(decodedRgbaBytes, signal);
+    try {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new AssetCacheClientAbortedError();
+      }
+      const pipeline = image
+        .rotate()
+        .resize(targetSize, targetSize, { fit: "inside", withoutEnlargement: true });
+      let body: Buffer;
+      if (outputContentType === "image/jpeg") {
+        body = await pipeline.jpeg({ quality: 85 }).toBuffer();
+      } else if (outputContentType === "image/webp") {
+        body = await pipeline.webp({ quality: 85 }).toBuffer();
+      } else {
+        body = await pipeline.png({ compressionLevel: 9 }).toBuffer();
+      }
+      return { body, contentType: outputContentType };
+    } finally {
+      releaseDecodeBudget();
     }
-    return { body, contentType: outputContentType };
   } catch (err) {
     if (err instanceof AssetCacheClientAbortedError || signal?.aborted) {
       throw err;

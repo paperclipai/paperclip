@@ -512,11 +512,14 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
     expect(cache.computeQueuedSize).toBe(0);
   });
 
-  it("resizes 2880x1800 (5.18 MP) Retina raster images cleanly instead of bypassing", async () => {
-    const { tryResizeRasterAssetImage, MAX_RESIZABLE_INPUT_PIXELS } = await import(
-      "../services/asset-content-cache.js"
-    );
+  it("resizes 2880x1800 (5.18 MP) Retina raster images cleanly within the 32 MiB concurrent decode budget", async () => {
+    const {
+      tryResizeRasterAssetImage,
+      MAX_RESIZABLE_INPUT_PIXELS,
+      MAX_CONCURRENT_RESIZE_DECODE_BYTES,
+    } = await import("../services/asset-content-cache.js");
     expect(MAX_RESIZABLE_INPUT_PIXELS).toBe(8_388_608);
+    expect(MAX_CONCURRENT_RESIZE_DECODE_BYTES).toBe(32 * 1024 * 1024);
 
     const retinaPng = await sharp({
       create: { width: 2880, height: 1800, channels: 4, background: { r: 30, g: 90, b: 180, alpha: 1 } },
@@ -524,11 +527,16 @@ describe("GET /api/assets/:assetId/content?size= thumbnail resizing and compute 
       .png({ compressionLevel: 1 })
       .toBuffer();
 
-    const resized = await tryResizeRasterAssetImage(retinaPng, "image/png", 128);
-    expect(resized).not.toBeNull();
-    expect(resized!.contentType).toBe("image/png");
-    const meta = await sharp(resized!.body).metadata();
-    expect(meta).toMatchObject({ format: "png", width: 128, height: 80 });
+    const results = await Promise.all([
+      tryResizeRasterAssetImage(retinaPng, "image/png", 128),
+      tryResizeRasterAssetImage(retinaPng, "image/png", 128),
+    ]);
+    for (const resized of results) {
+      expect(resized).not.toBeNull();
+      expect(resized!.contentType).toBe("image/png");
+      const meta = await sharp(resized!.body).metadata();
+      expect(meta).toMatchObject({ format: "png", width: 128, height: 80 });
+    }
   });
 
   it("cleans up aborted queued compute waiters without leaking slots and rejects overflow beyond maxQueuedComputes", async () => {

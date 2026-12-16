@@ -234,7 +234,7 @@ describe("on-demand agent avatars", () => {
   });
 
   it("renders a PNG in an isolated worker without DOM or WebGL", async () => {
-    const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
+    const pool = createAgentAvatarPool({ concurrency: 1 }); cleanups.push(() => pool.close());
     const png = await pool.render(request);
     expect(await sharp(png).metadata()).toMatchObject({ width: 48, height: 48, format: "png", hasAlpha: true });
   }, 20_000);
@@ -259,7 +259,7 @@ describe("on-demand agent avatars", () => {
   }, 20_000);
 
   it("preserves transparent background pixels in ordinary 512px avatars", async () => {
-    const pool = createAgentAvatarPool(1); cleanups.push(() => pool.close());
+    const pool = createAgentAvatarPool({ concurrency: 1 }); cleanups.push(() => pool.close());
     const png = await pool.render({ ...request, size: 512, scale: 1 });
     const { data, info } = await sharp(png).raw().toBuffer({ resolveWithObject: true });
     expect(info).toMatchObject({ width: 512, height: 512, channels: 4 });
@@ -433,7 +433,12 @@ describe("on-demand agent avatars", () => {
   });
 
   it("prewarms one unref'd idle worker on demand and cleans up deterministically on dispose", async () => {
-    const pool = createAgentAvatarPool(2, 64, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS, { prewarmOnCreate: true });
+    const pool = createAgentAvatarPool({
+      concurrency: 2,
+      maxQueue: 64,
+      idleTimeoutMs: DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS,
+      prewarmOnCreate: true,
+    });
     cleanups.push(() => pool.dispose());
     expect(pool.workerCount).toBe(1);
     expect(pool.idleCount).toBe(1);
@@ -464,7 +469,7 @@ describe("on-demand agent avatars", () => {
       probePath,
       [
         `import { createAgentAvatarPool, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS } from ${JSON.stringify(poolModuleUrl)};`,
-        "const pool = createAgentAvatarPool(1, 64, DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS, { prewarmOnCreate: true });",
+        "const pool = createAgentAvatarPool({ concurrency: 1, idleTimeoutMs: DEFAULT_AGENT_AVATAR_WORKER_IDLE_MS, prewarmOnCreate: true });",
         "process.stdout.write(JSON.stringify({ workerCount: pool.workerCount, idleCount: pool.idleCount }));",
       ].join("\n"),
     );
@@ -498,7 +503,7 @@ describe("on-demand agent avatars", () => {
         "if (shouldUseTsxWorkerBootstrap({ isTypeScriptSource: true })) {",
         '  throw new Error("Expected inherited tsx loader to disable tsImport eval bootstrap");',
         "}",
-        "const pool = createAgentAvatarPool(1);",
+        "const pool = createAgentAvatarPool({ concurrency: 1 });",
         'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
         'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
       ].join("\n"),
@@ -561,7 +566,7 @@ describe("on-demand agent avatars", () => {
       [
         'import { appearanceForPalette } from "@paperclipai/shared";',
         'import { createAgentAvatarPool } from "./services/agent-avatar-pool.js";',
-        "const pool = createAgentAvatarPool(1);",
+        "const pool = createAgentAvatarPool({ concurrency: 1 });",
         'const png = await pool.render({ appearance: appearanceForPalette("arctic-blue"), size: 24, scale: 2, pose: "rest", muted: false });',
         'process.stdout.write(JSON.stringify({ pngBase64: png.toString("base64") }));',
       ].join("\n"),
