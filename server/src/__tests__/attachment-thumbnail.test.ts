@@ -356,4 +356,61 @@ describe("GET /api/attachments/:attachmentId/content?size= thumbnail resizing an
     const otherCompanyApp = await createApp(storage, { companyIds: ["company-2"] });
     await request(otherCompanyApp).get("/api/attachments/att-corrupt/content?size=invalid").expect(404);
   });
+
+  it("queues >4 concurrent distinct thumbnail requests without falling back to raw bytes and supports HEAD", async () => {
+    const pngs = await Promise.all(
+      Array.from({ length: 6 }, async (_, idx) => {
+        const body = await sharp({
+          create: {
+            width: 600,
+            height: 400,
+            channels: 4,
+            background: { r: 20 + idx * 30, g: 80, b: 180, alpha: 1 },
+          },
+        })
+          .png({ compressionLevel: 1 })
+          .toBuffer();
+        const sha = sha256Hex(body);
+        const att = makeAttachment({
+          id: `att-grid-${idx}`,
+          objectKey: `company-1/issues/issue-1/grid-${idx}.png`,
+          contentType: "image/png",
+          byteSize: body.byteLength,
+          sha256: sha,
+          originalFilename: `grid-${idx}.png`,
+        });
+        return { att, body, sha };
+      }),
+    );
+
+    const byId = new Map(pngs.map((item) => [item.att.id, item.att]));
+    mockIssueService.getAttachmentById.mockImplementation(async (id: string) => byId.get(id) ?? null);
+
+    const storage = createStorage(
+      new Map(pngs.map((item) => [item.att.objectKey, { body: item.body, contentType: "image/png" }])),
+    );
+    const app = await createApp(storage);
+
+    const responses = await Promise.all(
+      pngs.map((item) => request(app).get(`/api/attachments/${item.att.id}/content?size=256`).expect(200)),
+    );
+
+    for (let i = 0; i < pngs.length; i += 1) {
+      const res = responses[i]!;
+      const item = pngs[i]!;
+      expect(res.headers["etag"]).toBe(`"${item.sha}-s256"`);
+      expect(res.headers["accept-ranges"]).toBe("none");
+      const meta = await sharp(Buffer.from(res.body)).metadata();
+      expect(meta.width).toBeLessThanOrEqual(256);
+      expect(meta.height).toBeLessThanOrEqual(256);
+    }
+
+    // HEAD on a sized thumbnail returns 200 with size-qualified ETag and thumbnail Content-Length.
+    const headRes = await request(app)
+      .head(`/api/attachments/${pngs[0]!.att.id}/content?size=256`)
+      .expect(200);
+    expect(headRes.headers["etag"]).toBe(`"${pngs[0]!.sha}-s256"`);
+    expect(headRes.headers["accept-ranges"]).toBe("none");
+    expect(Number(headRes.headers["content-length"])).toBe(Buffer.from(responses[0]!.body).byteLength);
+  });
 });

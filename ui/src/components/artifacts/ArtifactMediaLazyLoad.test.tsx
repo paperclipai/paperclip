@@ -7,6 +7,7 @@ import type { CompanyArtifact } from "@/api/artifacts";
 import { ArtifactCard } from "./ArtifactCard";
 import { ArtifactPrint } from "./v1/ArtifactPrint";
 import { ArtifactRow } from "./v1/ArtifactRow";
+import { subjectFromCompanyArtifact } from "./v1/kinds";
 import { testSubject } from "./v1/test-subject";
 
 vi.mock("@/lib/router", () => ({
@@ -180,6 +181,32 @@ describe("Artifact media lazy loading and video viewport gating", () => {
       const downloadLink = container.querySelector('a[title="Download file"]');
       expect(openLink?.getAttribute("href")).toBe("/api/attachments/img-3/content");
       expect(downloadLink?.getAttribute("href")).toBe("/api/attachments/img-3/content?download=1");
+    });
+
+    it("sizes company artifact subjects per surface: 96px in ArtifactRow and 512px in ArtifactPrint", () => {
+      const subject = subjectFromCompanyArtifact(
+        makeVideoCardArtifact({
+          id: "art-img-surface",
+          mediaKind: "image",
+          title: "dashboard.png",
+          contentType: "image/png",
+          contentPath: "/api/attachments/img-surface/content",
+        }),
+      );
+
+      act(() => {
+        root.render(<ArtifactRow subject={subject} onClick={() => {}} />);
+      });
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(
+        "/api/attachments/img-surface/content?size=96",
+      );
+
+      act(() => {
+        root.render(<ArtifactPrint subject={subject} />);
+      });
+      expect(container.querySelector("img")?.getAttribute("src")).toBe(
+        "/api/attachments/img-surface/content?size=512",
+      );
     });
   });
 

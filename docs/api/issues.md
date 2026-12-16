@@ -612,6 +612,11 @@ GET /api/issues/{issueId}/attachments
 GET /api/attachments/{attachmentId}/content
 ```
 
+Optional query parameters:
+
+- `download=1`: Forces `Content-Disposition: attachment` and always serves the raw original bytes (bypassing thumbnail resizing even if `size` is also supplied).
+- `size=<px>`: Positive integer pixel bound for raster image thumbnails (`image/png`, `image/jpeg`, `image/webp`). Values snap upward to the nearest bucket in `32, 48, 64, 96, 128, 256, 512` (clamped to `512`). Non-positive or non-integer values return `400` after company and issue authorization checks. Sized thumbnails return `Accept-Ranges: none` and a size-qualified `ETag` (`"<sha256>-s<bucket>"`) supporting `If-None-Match` (`304`); SVG, non-raster attachments, oversized sources, and unreadable rasters fall back to the raw bytes.
+
 ### Delete
 
 ```
