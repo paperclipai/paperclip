@@ -6,7 +6,9 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
+import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
+import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { routineHistoryQueryKey } from "@/pages/RoutineDetail";
 import { useAgentLifecycleStatus } from "@/components/AgentLifecycleStatus";
 
@@ -69,18 +71,14 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     });
 
     function AgentOverviewHarness() {
-      // Mirrors AgentDetail + AgentContextualSidebar sharing the exact same key
+      // Mirrors AgentDetail + AgentContextualSidebar sharing the exact same key and helper
       const detail = useQuery({
-        queryKey: [...queryKeys.agents.detail(agent.urlKey), companyId],
-        queryFn: async () => {
-          const data = await mockAgentsApi.get(agent.urlKey, companyId);
-          queryClient.setQueryData([...queryKeys.agents.detail(data.id), companyId], data);
-          return data;
-        },
+        queryKey: agentDetailQueryKey(agent.urlKey, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId),
       });
       const sidebar = useQuery({
-        queryKey: [...queryKeys.agents.detail(agent.urlKey), companyId],
-        queryFn: () => mockAgentsApi.get(agent.urlKey, companyId),
+        queryKey: agentDetailQueryKey(agent.urlKey, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId),
       });
       const lifecycle = useAgentLifecycleStatus(detail.data, {
         initialDataUpdatedAt: detail.dataUpdatedAt,
@@ -153,6 +151,154 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
         },
         { now: openAt, isRestoredSavedRead: false },
       ),
+    ).toBe(true);
+  });
+
+  it("seeds urlKey alias when sidebar mounts first by UUID so UUID-to-slug redirect reuses cache without refetching", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const agent = makeAgent({ companyId });
+    mockAgentsApi.get.mockResolvedValue(agent);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    function SidebarByUuid() {
+      const sidebar = useQuery({
+        queryKey: agentDetailQueryKey(agent.id, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.id, companyId),
+      });
+      return <div data-sidebar-name={sidebar.data?.name ?? ""} />;
+    }
+
+    function DetailAfterRedirectToSlug() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(agent.urlKey, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId),
+      });
+      return <div data-detail-name={detail.data?.name ?? ""} />;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    // 1. Sidebar mounts first on the UUID URL
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SidebarByUuid />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith(agent.id, companyId);
+
+    // 2. Route redirects to the canonical slug URL; Detail mounts and hits the seeded urlKey cache
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DetailAfterRedirectToSlug />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-detail-name]")?.getAttribute("data-detail-name")).toBe(agent.name);
+  });
+
+  it("invalidates routine history on updates to that routine's tasks while ignoring unrelated company issues", () => {
+    const companyId = "company-1";
+    const routineId = "routine-1";
+    const routineTaskId = "issue-routine-task-1";
+    const unrelatedTaskId = "issue-unrelated-99";
+    const historyKey = routineHistoryQueryKey(companyId, routineId);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+    queryClient.setQueryData(historyKey, {
+      pages: [[{ id: routineTaskId, title: "Nightly check", status: "in_progress" }]],
+      pageParams: [0],
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const pushToast = vi.fn(() => null);
+    const gate: Parameters<typeof __liveUpdatesTestUtils.handleLiveEvent>[5] = {
+      cooldownHits: new Map(),
+      suppressUntil: 0,
+      observedRunOutcomes: new Set(),
+    };
+    const currentActor = { userId: "user-1", agentId: null };
+
+    // 1. Unrelated issue.updated does NOT invalidate routine history
+    __liveUpdatesTestUtils.handleLiveEvent(
+      queryClient,
+      companyId,
+      `/ACME/routines/${routineId}`,
+      {
+        id: 1,
+        companyId,
+        type: "activity.logged",
+        createdAt: new Date().toISOString(),
+        payload: { entityType: "issue", entityId: unrelatedTaskId, action: "issue.updated", details: {} },
+      },
+      pushToast,
+      gate,
+      currentActor,
+    );
+    expect(
+      invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(historyKey)),
+    ).toBe(false);
+
+    // 2. issue.updated for a task already listed in this routine's cached history DOES invalidate it
+    invalidateSpy.mockClear();
+    __liveUpdatesTestUtils.handleLiveEvent(
+      queryClient,
+      companyId,
+      `/ACME/routines/${routineId}`,
+      {
+        id: 2,
+        companyId,
+        type: "activity.logged",
+        createdAt: new Date().toISOString(),
+        payload: { entityType: "issue", entityId: routineTaskId, action: "issue.updated", details: { title: "Updated" } },
+      },
+      pushToast,
+      gate,
+      currentActor,
+    );
+    expect(
+      invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(historyKey)),
+    ).toBe(true);
+
+    // 3. issue.created for a new task with originKind=routine_execution and matching originId DOES invalidate it
+    invalidateSpy.mockClear();
+    __liveUpdatesTestUtils.handleLiveEvent(
+      queryClient,
+      companyId,
+      `/ACME/routines/${routineId}`,
+      {
+        id: 3,
+        companyId,
+        type: "activity.logged",
+        createdAt: new Date().toISOString(),
+        payload: {
+          entityType: "issue",
+          entityId: "issue-routine-task-2",
+          action: "issue.created",
+          details: { originKind: "routine_execution", originId: routineId },
+        },
+      },
+      pushToast,
+      gate,
+      currentActor,
+    );
+    expect(
+      invalidateSpy.mock.calls.some(([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(historyKey)),
     ).toBe(true);
   });
 });

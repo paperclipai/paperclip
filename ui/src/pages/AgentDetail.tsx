@@ -39,6 +39,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -401,18 +402,8 @@ export function AgentDetail() {
     return confirmAgentConfigNavigation(configDirty);
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
-    queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: async () => {
-      const data = await agentsApi.get(routeAgentRef, lookupCompanyId);
-      const companyKey = lookupCompanyId ?? data.companyId ?? null;
-      if (data.id && data.id !== routeAgentRef) {
-        queryClient.setQueryData([...queryKeys.agents.detail(data.id), companyKey], data);
-      }
-      if (data.urlKey && data.urlKey !== routeAgentRef) {
-        queryClient.setQueryData([...queryKeys.agents.detail(data.urlKey), companyKey], data);
-      }
-      return data;
-    },
+    queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
   });
   const { data: agent, isLoading, error } = agentQuery;
