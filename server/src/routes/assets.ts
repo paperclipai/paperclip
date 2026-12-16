@@ -159,7 +159,21 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     const namespaceSuffix = parsedMeta.data.namespace ?? "general";
+    if (namespaceSuffix === "companies" || namespaceSuffix.startsWith("companies/")) {
+      res.status(400).json({ error: "Company logos must be uploaded via POST /api/companies/:companyId/logo" });
+      return;
+    }
+    const isProfileAvatarNamespace =
+      namespaceSuffix === "profiles" || namespaceSuffix.startsWith("profiles/");
+    if (isProfileAvatarNamespace && !/^profiles\/[^/]+$/.test(namespaceSuffix)) {
+      res.status(400).json({ error: "Invalid profile image namespace; expected 'profiles/<userId>'" });
+      return;
+    }
     const contentType = (file.mimetype || "").toLowerCase();
+    if (isProfileAvatarNamespace && !ALLOWED_COMPANY_LOGO_CONTENT_TYPES.has(contentType)) {
+      res.status(422).json({ error: `Unsupported image type: ${contentType || "unknown"}` });
+      return;
+    }
     if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
       res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
       return;

@@ -635,12 +635,50 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
     }
   });
 
-  it("keeps sensitive issue, draft, record, and runner-api namespaces private, no-store and out of 304 and server LRU", async () => {
+  it("allows caching for each allowed branding/avatar path and keeps sensitive or non-branding namespaces private, no-store", async () => {
+    const allowedBytes = Buffer.from("branding-avatar-bytes");
+    const allowedSha = sha256Hex(allowedBytes);
+    const allowedKeys = [
+      "company-1/assets/companies/2026/12/15/logo.png",
+      "company-1/agent-avatars/agent-1/2026/12/15/avatar.png",
+      "company-1/assets/profiles/user-1/2026/12/15/avatar.png",
+    ];
+
+    const allowedStorage = makeStorage();
+    vi.mocked(allowedStorage.getObject).mockImplementation(async () => ({
+      stream: Readable.from(allowedBytes),
+      contentType: "image/png",
+      contentLength: allowedBytes.byteLength,
+    }));
+    const allowedApp = await buildApp(allowedStorage);
+
+    for (const [idx, objectKey] of allowedKeys.entries()) {
+      getAssetByIdMock.mockResolvedValue(
+        makeAsset({
+          id: `allowed-${idx}`,
+          objectKey,
+          byteSize: allowedBytes.byteLength,
+          sha256: allowedSha,
+        }),
+      );
+      const warm = await request(allowedApp).get(`/api/assets/allowed-${idx}/content`).expect(200);
+      expect(warm.headers["cache-control"]).toBe("private, no-cache");
+      await request(allowedApp)
+        .get(`/api/assets/allowed-${idx}/content`)
+        .set("If-None-Match", `"${allowedSha}"`)
+        .expect(304);
+      // LRU hit without If-None-Match performs zero extra storage reads.
+      await request(allowedApp).get(`/api/assets/allowed-${idx}/content`).expect(200);
+    }
+    expect(allowedStorage.getObject).toHaveBeenCalledTimes(allowedKeys.length);
+
     const secretBytes = Buffer.from("private-task-attachment-bytes");
     const sha = sha256Hex(secretBytes);
     const sensitiveKeys = [
       "company-1/issues/11111111-1111-4111-8111-111111111111/secret.png",
       "company-1/assets/issues/drafts/draft.png",
+      "company-1/assets/agents/agent-1/prompt-image.png",
+      "company-1/assets/agent-avatars/forged-via-generic-upload.png",
       "company-1/assets/records/rec-1/attachment.png",
       "company-1/runner-api/capture.txt",
       "company-1/assets/general/imported-task-image.png",
@@ -678,6 +716,19 @@ describe("GET /api/assets/:assetId/content conditional ETag and LRU cache", () =
 
     // Every single read hit storage directly (2 reads per sensitive namespace, 0 cached in LRU).
     expect(storage.getObject).toHaveBeenCalledTimes(sensitiveKeys.length * 2);
+
+    // Generic POST /companies/:companyId/assets/images rejects reserved 'companies' namespace and non-image 'profiles/*' uploads.
+    await request(app)
+      .post("/api/companies/company-1/assets/images")
+      .field("namespace", "companies")
+      .attach("file", Buffer.from("png"), { filename: "forged-logo.png", contentType: "image/png" })
+      .expect(400);
+
+    await request(app)
+      .post("/api/companies/company-1/assets/images")
+      .field("namespace", "profiles/user-1")
+      .attach("file", Buffer.from("secret text"), { filename: "notes.txt", contentType: "text/plain" })
+      .expect(422);
   });
 
   it("streams an oversize >256 KiB body in a single storage read without double-fetching when persisted byteSize is stale", async () => {

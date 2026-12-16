@@ -10,18 +10,13 @@ export const DEFAULT_ASSET_CACHE_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 const SHA256_HEX_ETAG_PATTERN = /^[a-f0-9]{64}$/;
 
 /**
- * Only company-wide branding and avatar namespaces may use private browser
- * revalidation (`Cache-Control: private, no-cache` / `304`) or reside in the
- * process-wide LRU. Task, draft, record, project, and captured API assets stay
- * `private, no-store` and uncached.
+ * Only server-owned company logo (`<companyId>/assets/companies/...`), agent
+ * avatar (`<companyId>/agent-avatars/...`), and image-validated user profile
+ * avatar (`<companyId>/assets/profiles/<userId>/...`) object keys may use
+ * private browser revalidation (`Cache-Control: private, no-cache` / `304`) or
+ * reside in the process-wide LRU. Task, draft, agent-prompt (`assets/agents`),
+ * record, project, and captured API assets stay `private, no-store` and uncached.
  */
-const CACHEABLE_COMPANY_ASSET_NAMESPACES = new Set([
-  "companies",
-  "agent-avatars",
-  "profiles",
-  "agents",
-]);
-
 export function hasValidAssetSha256Etag(sha256: string | null | undefined): sha256 is string {
   return typeof sha256 === "string" && SHA256_HEX_ETAG_PATTERN.test(sha256);
 }
@@ -29,8 +24,17 @@ export function hasValidAssetSha256Etag(sha256: string | null | undefined): sha2
 export function isCacheableAssetObjectKey(objectKey: string | null | undefined): boolean {
   if (typeof objectKey !== "string" || !objectKey) return false;
   const parts = objectKey.split("/");
-  const namespace = parts[1] === "assets" ? parts[2] : parts[1];
-  return Boolean(namespace && CACHEABLE_COMPANY_ASSET_NAMESPACES.has(namespace));
+  if (!parts[0]) return false;
+  if (parts[1] === "agent-avatars" && Boolean(parts[2]) && parts.length >= 4) {
+    return true;
+  }
+  if (parts[1] === "assets" && parts[2] === "companies" && Boolean(parts[3])) {
+    return true;
+  }
+  if (parts[1] === "assets" && parts[2] === "profiles" && Boolean(parts[3]) && parts.length >= 5) {
+    return true;
+  }
+  return false;
 }
 
 /**
