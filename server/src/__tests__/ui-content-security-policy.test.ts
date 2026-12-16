@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applyUiContentSecurityPolicy,
   buildUiContentSecurityPolicy,
@@ -13,6 +13,8 @@ import {
 
 const SHELL = `<!doctype html><html><head><title>Paperclip</title><script>window.theme = "dark";</script></head>
 <body><div id="root"></div><script>console.log("guard")</script><script type="module" src="/assets/index.js"></script></body></html>`;
+const CLOUD_ENV = { PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token" };
+const HONEYCOMB_INGEST_KEY = "hcaik_" + "0".repeat(58);
 
 function sha(body: string) {
   return `'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`;
@@ -60,6 +62,118 @@ describe("board UI Content-Security-Policy", () => {
   it("adds the browser error-reporting origin without its key", () => {
     const policy = directives(buildUiContentSecurityPolicy(SHELL, { nonce: "n", sentryDsn: "https://public@o1.ingest.example.io/42" }));
     expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://registry.npmjs.org", "https://o1.ingest.example.io"]);
+  });
+
+  it("adds the browser performance-tracing origin without its OTLP path", () => {
+    const policy = directives(
+      buildUiContentSecurityPolicy(SHELL, {
+        nonce: "n",
+        sentryDsn: "https://public@o1.ingest.example.io/42",
+        browserTracesUrl: "https://api.honeycomb.io/v1/traces",
+      }),
+    );
+    expect(policy.get("connect-src")).toEqual([
+      "'self'",
+      "wss:",
+      "https://registry.npmjs.org",
+      "https://o1.ingest.example.io",
+      "https://api.honeycomb.io",
+    ]);
+  });
+
+  it.each([
+    [
+      "Honeycomb HTTPS on a cloud-managed instance",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
+        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
+      },
+      "https://api.honeycomb.io",
+    ],
+    [
+      "a custom HTTPS OTLP collector",
+      {
+        PAPERCLIP_MANAGED_CONFIG: "{}",
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://collector.example.com:4318/otlp",
+      },
+      "https://collector.example.com:4318",
+    ],
+    [
+      "a loopback HTTP OTLP collector",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "http://127.0.0.1:4318",
+      },
+      "http://127.0.0.1:4318",
+    ],
+  ])("admits %s in connect-src on shell responses", async (_label, env, expectedOrigin) => {
+    const response = await request(shellApp(env)).get("/");
+    const policy = directives(response.headers["content-security-policy"] as string);
+    expect(policy.get("connect-src")).toEqual([
+      "'self'",
+      "wss:",
+      "https://registry.npmjs.org",
+      expectedOrigin,
+    ]);
+  });
+
+  it.each([
+    [
+      "a self-hosted instance even with endpoint and ingest key set",
+      {
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
+        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
+      },
+    ],
+    [
+      "sampleRate=0",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
+        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: HONEYCOMB_INGEST_KEY,
+        PAPERCLIP_BROWSER_TRACES_SAMPLE_RATE: "0",
+      },
+    ],
+    [
+      "Honeycomb without an ingest key",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
+      },
+    ],
+    [
+      "a non-ingest Honeycomb configuration key",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "https://api.honeycomb.io",
+        PAPERCLIP_BROWSER_TRACES_INGEST_KEY: "51GYc2configkey00000000",
+      },
+    ],
+    [
+      "a non-loopback plain HTTP collector",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "http://collector.example.com:4318",
+      },
+    ],
+    [
+      "a malformed endpoint URL",
+      {
+        ...CLOUD_ENV,
+        PAPERCLIP_BROWSER_TRACES_ENDPOINT: "not a url",
+      },
+    ],
+  ])("does not widen connect-src or spam warnings for %s", async (_label, env) => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const response = await request(shellApp(env)).get("/");
+      const policy = directives(response.headers["content-security-policy"] as string);
+      expect(policy.get("connect-src")).toEqual(["'self'", "wss:", "https://registry.npmjs.org"]);
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("accepts operator sources for known directives only", () => {

@@ -122,6 +122,17 @@ instance default when it has none):
 reports the list on the `paperclip_runner` entry as `supportedAdapters`, and
 adapters outside it as having no supported runners.
 
+The same entry reports `warmAdapters`: the harnesses this environment can keep
+warm between runs, with the names that `supportedAdapters` uses. A new run of any
+other harness uses one turn at a time, whatever lifecycle the agent has saved.
+
+- `claude_local` and `codex_local` are in the list when the driver supports warm
+  tasks. The driver adds others with `warmAdapters` in its own declaration.
+- An empty list means that the driver supports no warm tasks, so every harness
+  uses one turn at a time.
+- The field is absent when the environment does not run Paperclip Runner tasks
+  through a plugin. The agent's saved lifecycle then applies as usual.
+
 ## Pause Agent
 
 ```
@@ -251,6 +262,33 @@ POST /api/agents/{agentId}/config-revisions/{revisionId}/rollback
 
 View and roll back agent configuration changes.
 
+### Read, preview, or download an instruction file
+
+```
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}&raw=true
+GET /api/agents/{id}/instructions-bundle/file?path={relativePath}&download=true
+```
+
+Returns JSON file metadata and UTF-8 content by default (or empty `content` with
+`binary: true` for binary files and files larger than 1 MiB).
+
+For **managed** bundles (`instructionsBundleMode: "managed"`):
+
+- `raw=true` streams raw file bytes inline (`Content-Disposition: inline`,
+  RFC 5987 encoded for non-ASCII filenames) with `X-Content-Type-Options: nosniff`
+  and `Cache-Control: private, no-store` by default (or `private, max-age=60`
+  when versioned with `v={contentHash}`) for supported media types:
+  `.png`, `.jpg`/`.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico`, `.svg`
+  (additionally served with `Content-Security-Policy: default-src 'none'; sandbox`),
+  `.mp4`, `.webm`, `.mp3`, `.wav`, `.ogg`, and `.pdf`.
+- Any other file extension requested with `raw=true` falls back to
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- `download=true` takes precedence over `raw=true` and always serves
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- For **external** bundles, `raw=true` and `download=true` are not streamed and
+  the endpoint returns the standard JSON file detail.
+
 ### Rename an instruction file
 
 Use `PUT /api/agents/{id}/instructions-bundle/file` with `path`, `renameTo`,
@@ -343,4 +381,33 @@ Common error responses:
 - `413`: File exceeds maximum upload size.
 - `422`: Agent does not have an active Paperclip Computer environment, checksum/size mismatch, or invalid gzip stream.
 - `429`: Per-company active upload session or byte quota exceeded.
+
+## Agent Skills Sync
+
+```
+POST /api/agents/{id}/skills/sync
+```
+
+Updates the desired skills pinned to an agent (`mode`: `"replace"` or `"add"`).
+
+For `paperclip_runner` agents, Paperclip validates the requested selection against verified provider hard limits **before** persisting any changes:
+
+| Provider | Hard limit |
+| --- | --- |
+| `aws_agentcore` | Max 49 pinned skills (50 total skill sources including instructions) |
+| `claude_managed` | Max 499 pinned skills and 32 MiB combined instructions + skills |
+| `cursor_cloud` | Max 1,024 files, 1 MiB combined instructions + skills, UTF-8 text files only |
+
+If a request exceeds the configured provider's hard limit, the endpoint rejects the save with HTTP `422` and leaves the agent's saved skill selection unchanged (skills are never silently dropped):
+
+```json
+{
+  "error": "Too many pinned skills for AWS AgentCore (50 selected; maximum is 49). Unpin skills you don't need always-on — agents can still discover library skills on demand.",
+  "code": "agent_skill_limit_exceeded",
+  "provider": "aws_agentcore",
+  "limit": 49,
+  "current": 50
+}
+```
+
 

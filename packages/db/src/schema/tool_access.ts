@@ -16,6 +16,7 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import type {
+  ConnectionCredentialDestinations,
   ToolCallProgress,
   ConnectionAgentInstructions,
   ConnectionTokenIssuanceOutcome,
@@ -139,6 +140,8 @@ export const toolConnections = pgTable(
     transportConfig: jsonb("transport_config").$type<Record<string, unknown>>().notNull().default({}),
     credentialRefs: jsonb("credential_refs").$type<McpConnectionCredentialRef[]>().notNull().default([]),
     credentialSecretRefs: jsonb("credential_secret_refs").$type<ToolCredentialSecretRef[]>().notNull().default([]),
+    /** Origins the saved credentials were issued for. Server-written; null until the first credential use. */
+    credentialDestinations: jsonb("credential_destinations").$type<ConnectionCredentialDestinations>(),
     healthStatus: text("health_status").$type<ToolConnectionHealthStatus>().notNull().default("unchecked"),
     healthMessage: text("health_message"),
     healthCheckedAt: timestamp("health_checked_at", { withTimezone: true }),
@@ -414,6 +417,10 @@ export const toolCatalogEntries = pgTable(
     index("tool_catalog_entries_application_idx").on(table.applicationId),
     index("tool_catalog_entries_connection_idx").on(table.connectionId),
     index("tool_catalog_entries_company_status_idx").on(table.companyId, table.status),
+    index("tool_catalog_entries_company_active_tool_name_idx")
+      .on(table.companyId, table.toolName, table.connectionId)
+      .where(sql`${table.status} = 'active'`)
+      .concurrently(),
     uniqueIndex("tool_catalog_entries_connection_name_uq").on(table.connectionId, table.name),
   ],
 );
@@ -1149,6 +1156,9 @@ export const toolCallEvents = pgTable(
     index("tool_call_events_gateway_idx").on(table.companyId, table.gatewayId),
     index("tool_call_events_gateway_token_idx").on(table.gatewayTokenId).where(sql`${table.gatewayTokenId} is not null`).concurrently(),
     index("tool_call_events_connection_error_idx").on(table.connectionId, table.createdAt).where(sql`${table.errorMessage} is not null`),
+    index("tool_call_events_company_connection_created_idx")
+      .on(table.companyId, table.connectionId, table.createdAt.desc().nullsFirst())
+      .concurrently(),
   ],
 );
 

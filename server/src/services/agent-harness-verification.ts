@@ -1,3 +1,5 @@
+import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
+import { managedSandboxRequired, permittedWorkingFolderConfig } from "./managed-sandbox-host-floor.js";
 import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
@@ -119,7 +121,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (binding || usesCloudTrial) config = { ...config, env: stripAiAuthBindings(config.env) };
     config = (await secrets.resolveAdapterConfigForRuntime(agent.companyId, config, context, { adapterType: agent.adapterType })).config;
     let runner: Record<string, unknown> | null = providerApi ? { kind: "provider_api" } : { kind: "local", version: serverVersion };
-    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
+    const environmentId = providerApi ? null : await tests.resolveAdapterTestEnvironmentId(agent.companyId, agent.defaultEnvironmentId, agent.adapterType, agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "copilot");
     if (environmentId) {
       await tests.assertAdapterTestEnvironmentForCompany(agent.companyId, environmentId, agent.adapterType);
       const environment = await environments.getById(environmentId);
@@ -129,7 +131,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         // name may be re-pointed without the allocation pinning it, so it never counts.
         const immutable = image && "image" in image;
         runner = immutable ? { kind: "sandbox", environmentId, ...image } : null;
-      } else if (environment && (await instanceSettingsService(db).getExperimental()).enableManagedSandboxOnly === true) {
+      } else if (environment && managedSandboxRequired(await instanceSettingsService(db).getExperimental())) {
         // The test runs in the managed sandbox instead, whose image is not named here.
         runner = null;
       }
@@ -229,7 +231,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     const probed: { account: { connectionId: string; grantId: string } | null } = { account: null };
     try {
       if (target.fallbackChecks.length) throw Object.assign(new Error("The test environment is unavailable"), { code: "test_environment_unavailable" });
-      const input = { companyId: agent.companyId, adapterType: agent.adapterType, config,
+      const input = { companyId: agent.companyId, adapterType: agent.adapterType,
+        config: await permittedWorkingFolderConfig(config, { companyId: agent.companyId, agentId: agent.id }),
         executionTarget: target.executionTarget, environmentName: target.environmentName };
       const result = binding ? await withManagedAiProbe(db, { ...input, agentId: agent.id, responsibleUserId, binding },
         managed => {
@@ -237,7 +240,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
           probed.account = { connectionId: managed.attribution.connectionId, grantId: managed.attribution.grantId };
           return tests.testManagedEnvironment(agent.adapterType, { ...input, config: managed.config }, binding!, managed, agent.id);
         })
-        : await requireServerAdapter(agent.adapterType).testEnvironment(input);
+        : await withRemoteCommandAdapter(agent.adapterType, () => requireServerAdapter(agent.adapterType).testEnvironment(input));
       assertHarnessTestPassed(result);
       status = "released";
       // A passing subscription probe can save the credential it refreshed, which

@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { effectiveProjectWorkspacePolicy } from "./project-workspace-provider.js";
 import {
   deriveProjectDefaultWorkspaceBinding,
@@ -5595,6 +5596,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const existing = toExecutionWorkspace(existingRow);
       if (!existing.sourceIssueId) {
         throw unprocessable("Execution workspace needs a source issue before Paperclip can audit branch reconciliation");
+      }
+
+      const reconcilePath = existing.providerRef ?? existing.cwd;
+      if (reconcilePath && (await permittedHostFolder(reconcilePath, { companyId: existing.companyId })) === null) {
+        throw unprocessable("This instance keeps workspace jobs inside the managed sandbox.", {
+          code: "managed_sandbox_host_command_unavailable",
+        });
       }
 
       const inspection = await inspectExecutionWorkspaceBranchForReconcile(existing);

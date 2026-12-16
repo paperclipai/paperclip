@@ -9,7 +9,8 @@ Use Paperclip's **built-in Record Database agent tools** to store, query, link, 
 
 - **Terminology:** A **Record Database** is a company-scoped structured business tracker organized at a slash-path like `aeo/queries` or `marketing/campaigns` — **not** Paperclip's underlying PostgreSQL database.
 - **Always available to agents:** All built-in Record Database tools work even when the experimental human Web UI toggle (`enableRecords`) is off.
-- **Designing a new workflow model with a human?** Load the sibling **`paperclip-model-records-interview`** skill first. Use *this* skill for technical execution and unattended jobs.
+- **Designing a new workflow model with a human?** Load the sibling **`paperclip-model-records-interview`** skill first.
+- **Coordinating requirements, reviews, gates, event-driven routines, or task frontiers across records?** Load the sibling **`paperclip-workflow-coordination`** skill (`upsert_requirement`, `set_record_requirements`, `inspect_work_frontier`, `create_coordinated_tasks`). Use *this* skill for Record Database CRUD, schema evolution, queries, and media attachments.
 
 ---
 
@@ -61,9 +62,10 @@ Humans edit record Markdown pages (like Campaign Messaging Briefs and Deliverabl
 - Upsert parent records before children (e.g. `campaigns` → `waves` & `assets` → `deliverables` → `publications`) so target keys/UUIDs exist when linking.
 - Adding a `relation` column on Database A automatically creates and syncs a paired reverse column on Database B. **Never create a manual SQL-style join database** for many-to-many links — use one `relation` column with `cardinality: "many"`.
 
-### 6. Keep active work in Tasks and link them (`work` | `origin` | `output` | `related`)
+### 6. Keep active work in Tasks, link them (`work` | `origin` | `output` | `related`), and link Records in Markdown
 - At the start of a task run, call **`query_records`** with `{}` to check if records are already linked to your active task.
 - Link tasks to the records they act on (`work`), came from (`origin`), produced (`output`), or reference (`related`) via `tasks: [{ "issueId": "ACME-142", "relationship": "work" }]` on **`upsert_record`** or **`update_record`**.
+- **Link records in comments and question cards:** `query_records`, `get_record`, `upsert_record`, `update_record`, and `attach_record_file` each return a canonical `href` (`/<PREFIX>/records/item/<recordId>`). Whenever you mention a record in a comment, `ask_user_questions` card, or `request_confirmation` card, render it as a Markdown link `[Record Title](/<PREFIX>/records/item/<recordId>)` (or `/<PREFIX>/records/<dbPath>?record=<recordId>`) so humans get an instant hover preview card and one-click in-app navigation. Never reference a record by name alone when asking for review or approval.
 
 ### 7. Attach real binary media via `attach_record_file`
 Pasting local file paths or PR URLs into text properties does **not** render image thumbnails or inline video players on Kanban cards or Record Pages.

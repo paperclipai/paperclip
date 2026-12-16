@@ -1,3 +1,4 @@
+import { hostCommandsRestricted, permittedHostFolder } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "../git-mount-boundary-message.js";
 import { localWorkspaceSourcePaths } from "../execution-workspace-source-roots.js";
@@ -102,7 +103,6 @@ import {
 const execFile = promisify(execFileCallback);
 
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
-
 
 export const WORKSPACE_VALIDATION_FAILURE_CODE = "workspace_validation_failed";
 
@@ -542,7 +542,8 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       throw new Error("Invalid project repository checkout path");
     }) : null;
     if (linked && !await isVerifiedNestedRepositoryBase(linked.base, baseCandidates!, repoUrl)) throw new Error("Invalid project repository checkout path");
-    const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL ? workspace.cwd : null;
+    const configuredLocalSource = workspace.cwd && workspace.cwd !== REPO_ONLY_CWD_SENTINEL
+      && !await hostCommandsRestricted() ? workspace.cwd : null;
     const localSource = configuredLocalSource
       && await fs.stat(configuredLocalSource).then((entry) => entry.isDirectory()).catch(() => false)
       ? configuredLocalSource : null;
@@ -595,8 +596,10 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   resolveGitAuth?: GitRemoteAuthProvider | null;
   prepareLocalSource?: PrepareManagedLocalSource;
 }): Promise<{ cwd: string; warning: string | null }> {
-  const configuredCwd = readNonEmptyString(input.cwd);
-  if (configuredCwd && configuredCwd !== REPO_ONLY_CWD_SENTINEL) {
+  const savedCwd = readNonEmptyString(input.cwd);
+  const configuredCwd = savedCwd === REPO_ONLY_CWD_SENTINEL ? null
+    : await permittedHostFolder(savedCwd, { companyId: input.companyId });
+  if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
     return { cwd: configuredCwd, warning: null };
   }
@@ -3682,7 +3685,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       );
     }
 
-    const sessionCwd = readNonEmptyString(previousSessionParams?.cwd);
+    const folderOwner = { companyId: agent.companyId, agentId: agent.id };
+    const sessionCwd = await permittedHostFolder(readNonEmptyString(previousSessionParams?.cwd), folderOwner);
     const sessionCwdLooksUnsafe = isUnsafeSessionWorkspaceCwd(sessionCwd);
     if (!forceTaskDirectory && sessionCwd && !sessionCwdLooksUnsafe) {
       const sessionCwdExists = await fs
@@ -3706,9 +3710,9 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       }
     }
 
-    const configuredCwd = forceTaskDirectory ? null
-      : opts?.configuredCwd !== undefined ? opts.configuredCwd
-      : readNonEmptyString(parseObject(agent.adapterConfig).cwd);
+    const configuredCwd = forceTaskDirectory ? null : await permittedHostFolder(
+      opts?.configuredCwd !== undefined ? opts.configuredCwd : readNonEmptyString(parseObject(agent.adapterConfig).cwd),
+      folderOwner);
     const cwd = configuredCwd ? path.resolve(configuredCwd)
       : issueId ? await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId })
       : resolveDefaultAgentWorkspaceDir(agent.id);

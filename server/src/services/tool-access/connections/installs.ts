@@ -106,13 +106,9 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function resolveInstalledConnectionsForAgent(
     companyId: string,
     agentId: string,
+    options?: { agentVerified?: boolean },
   ): Promise<ToolConnection[]> {
-    await assertOptionalAgent(
-      companyId,
-      agentId,
-      "Tool connection install agent",
-    );
-    const installRows = await db
+    const installRowsQuery = db
       .select()
       .from(toolConnectionInstalls)
       .where(
@@ -121,6 +117,21 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           sql`((${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId}) or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId}))`,
         ),
       );
+    let installRows: Array<typeof toolConnectionInstalls.$inferSelect>;
+    if (!options?.agentVerified) {
+      const installRowsPromise = installRowsQuery.then((rows) => rows);
+      installRowsPromise.catch(() => undefined);
+      [, installRows] = await Promise.all([
+        assertOptionalAgent(
+          companyId,
+          agentId,
+          "Tool connection install agent",
+        ),
+        installRowsPromise,
+      ]);
+    } else {
+      installRows = await installRowsQuery;
+    }
     if (installRows.length === 0) return [];
     const connectionIds = [
       ...new Set(installRows.map((install) => install.connectionId)),

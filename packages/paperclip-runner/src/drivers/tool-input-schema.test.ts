@@ -186,5 +186,20 @@ describe("tool input schema admission", () => {
       .toEqual({ ok: false, reason: "uncompilable" });
     expect(admitToolInputSchema({ $schema: "https://example.com/unknown", type: "object" }, { omitSchema: true }))
       .toEqual({ ok: false, reason: "unsupported_dialect" });
+
+    const withId = {
+      $id: "https://example.com/schemas/omit-with-id",
+      type: "object",
+      properties: { token: { type: "string" } },
+      required: ["token"],
+    };
+    const firstId = admitToolInputSchema(withId, { omitSchema: true });
+    const secondId = admitToolInputSchema(withId, { omitSchema: true });
+    if (!firstId.ok || !secondId.ok) throw new Error("expected $id schema to compile");
+    expect(firstId.cacheKey).toBeDefined();
+    expect(secondId.cacheKey).toBe(firstId.cacheKey);
+    expect(firstId.schema.$id).toBe("https://example.com/schemas/omit-with-id");
+    expect(secondId.schema).toBe(firstId.schema);
+    expect(Object.isFrozen(firstId.schema)).toBe(true);
   });
 });

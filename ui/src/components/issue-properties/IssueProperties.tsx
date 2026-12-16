@@ -343,16 +343,22 @@ export function IssueProperties({
     queryFn: () => issuesApi.listAttachments(issue.id),
     enabled: taskChatShellEnabled,
   });
-  const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(issue.id);
+  const { data: paneTabWorkProducts, isError: workProductsError, refetch: refetchWorkProducts } = useIssueWorkProducts(
+    issue.id,
+    { enableProviderRefresh: false },
+  );
   const pullRequests = useMemo(() => getIssuePullRequests(paneTabWorkProducts), [paneTabWorkProducts]);
   const remainingExternalObjects = useMemo(() => {
     const identities = new Set(pullRequests.map((product) => pullRequestIdentity(pullRequestHref(product))).filter(Boolean));
     return externalObjects?.filter((entry) => !identities.has(pullRequestIdentity(entry.pill.url)));
   }, [externalObjects, pullRequests]);
-  const { data: paneTabDocuments } = useIssueDocuments(taskChatShellEnabled ? issue.id : null);
+  const { data: paneTabDocuments } = useIssueDocuments(
+    taskChatShellEnabled ? issue.id : null,
+    { enabled: taskChatShellEnabled && issue.documentSummaries === undefined },
+  );
   // Proxy `artifact-review-*` documents surface only through their Work
   // product row, so they must not summon the Plan or Documents surfaces.
-  const paneTabStandaloneDocuments = (paneTabDocuments ?? []).filter(
+  const paneTabStandaloneDocuments = (paneTabDocuments ?? issue.documentSummaries ?? []).filter(
     (doc) => !isArtifactReviewDocumentKey(doc.key),
   );
   const hasPlanTab =

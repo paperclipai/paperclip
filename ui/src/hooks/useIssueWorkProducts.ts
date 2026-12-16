@@ -29,12 +29,26 @@ export function useIssueWorkProducts(
     staleTime: WORK_PRODUCTS_STALE_TIME_MS,
     placeholderData: keepPreviousDataForSameQueryTail<IssueWorkProduct[]>(issueId ?? "__none__"),
   });
-  const pullRequests = stored.data?.filter((product) => product.type === "pull_request") ?? [];
+  const pullRequests = useMemo(
+    () => stored.data?.filter((product) => product.type === "pull_request") ?? [],
+    [stored.data],
+  );
+  const pullRequestVersions = useMemo(
+    () =>
+      pullRequests.map((product) => {
+        const updatedAt =
+          product.updatedAt instanceof Date
+            ? product.updatedAt.toISOString()
+            : String(product.updatedAt ?? "");
+        return `${product.id}:${updatedAt}`;
+      }),
+    [pullRequests],
+  );
   const hasPullRequests = Boolean(issueId) && pullRequests.length > 0;
   const providerEnabled = hasPullRequests && options?.enableProviderRefresh !== false;
   const provider = useQuery({
     // A saved PR change gets its own refresh; adding an artifact does not restart GitHub.
-    queryKey: [...queryKeys.issues.workProductPullRequestRefresh(issueId ?? "__none__"), pullRequests],
+    queryKey: [...queryKeys.issues.workProductPullRequestRefresh(issueId ?? "__none__"), pullRequestVersions],
     queryFn: ({ signal }) => issuesApi.listWorkProducts(issueId!, { refreshPullRequests: true, signal, fresh: true }),
     enabled: providerEnabled,
     staleTime: WORK_PRODUCTS_STALE_TIME_MS,
@@ -56,7 +70,7 @@ export function useIssueWorkProducts(
     isError: stored.isError || provider.isError,
     error: stored.error ?? provider.error,
     refetch: async () => {
-      await Promise.all([stored.refetch(), ...(hasPullRequests ? [provider.refetch()] : [])]);
+      await Promise.all([stored.refetch(), ...(providerEnabled ? [provider.refetch()] : [])]);
     },
   };
 }

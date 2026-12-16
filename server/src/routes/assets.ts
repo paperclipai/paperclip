@@ -1,4 +1,13 @@
 import { canActorReadAssetContent } from "../services/asset-content-access.js";
+import {
+  AssetCacheBypassError,
+  AssetCacheClientAbortedError,
+  getAssetContentCache,
+  hasValidAssetSha256Etag,
+  isCacheableAssetObjectKey,
+  matchesIfNoneMatch,
+  MAX_CACHEABLE_ASSET_BYTES,
+} from "../services/asset-content-cache.js";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import createDOMPurify from "dompurify";
@@ -91,6 +100,7 @@ export function sanitizeSvgBuffer(input: Buffer): Buffer | null {
 export function assetRoutes(db: Db, storage: StorageService) {
   const router = Router();
   const svc = assetService(db);
+  const contentCache = getAssetContentCache(storage);
   const assetUpload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: MAX_ATTACHMENT_BYTES, files: 1 },
@@ -149,9 +159,23 @@ export function assetRoutes(db: Db, storage: StorageService) {
     }
 
     const namespaceSuffix = parsedMeta.data.namespace ?? "general";
+    if (namespaceSuffix === "companies" || namespaceSuffix.startsWith("companies/")) {
+      res.status(400).json({ error: "Company logos must be uploaded via POST /api/companies/:companyId/logo" });
+      return;
+    }
+    const isProfileAvatarNamespace =
+      namespaceSuffix === "profiles" || namespaceSuffix.startsWith("profiles/");
+    if (isProfileAvatarNamespace && !/^profiles\/[^/]+$/.test(namespaceSuffix)) {
+      res.status(400).json({ error: "Invalid profile image namespace; expected 'profiles/<userId>'" });
+      return;
+    }
     const contentType = (file.mimetype || "").toLowerCase();
     if (contentType !== SVG_CONTENT_TYPE && !isAllowedContentType(contentType)) {
       res.status(422).json({ error: `Unsupported file type: ${contentType || "unknown"}` });
+      return;
+    }
+    if (isProfileAvatarNamespace && !contentType.startsWith("image/")) {
+      res.status(422).json({ error: `Unsupported image type: ${contentType || "unknown"}` });
       return;
     }
     let fileBody = file.buffer;
@@ -324,6 +348,47 @@ export function assetRoutes(db: Db, storage: StorageService) {
     });
   });
 
+  function isInlineSafeContentType(responseContentType: string): boolean {
+    const mediaType = responseContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    return mediaType !== SVG_CONTENT_TYPE && isInlineAttachmentContentType(mediaType);
+  }
+
+  function applyAssetContentHeaders(
+    res: Response,
+    asset: { originalFilename: string | null; byteSize: number },
+    options: {
+      responseContentType: string;
+      contentLength?: number;
+      range?: { start: number; end: number };
+      allowPrivateRevalidation: boolean;
+    },
+  ) {
+    const inlineSafe = isInlineSafeContentType(options.responseContentType);
+    res.attachment(asset.originalFilename || "asset");
+    if (inlineSafe) {
+      res.setHeader(
+        "Content-Disposition",
+        String(res.getHeader("Content-Disposition")).replace(/^attachment;/, "inline;"),
+      );
+    }
+    res.setHeader("Content-Type", options.responseContentType);
+    if (options.contentLength !== undefined) {
+      res.setHeader("Content-Length", String(options.contentLength));
+    }
+    if (options.range) {
+      res.status(206);
+      res.setHeader("Content-Range", `bytes ${options.range.start}-${options.range.end}/${asset.byteSize}`);
+    }
+    res.setHeader(
+      "Cache-Control",
+      options.allowPrivateRevalidation ? "private, no-cache" : "private, no-store",
+    );
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (!inlineSafe) {
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+    }
+  }
+
   router.get("/assets/:assetId/content", async (req, res, next) => {
     const assetId = req.params.assetId as string;
     const asset = await getAccessibleResource(req, res, svc.getById(assetId), "Asset not found");
@@ -338,8 +403,11 @@ export function assetRoutes(db: Db, storage: StorageService) {
     const rangeSyntax = rawRange && /^bytes=(\d*)-(\d*)$/i.exec(rawRange);
     const emptyRead = asset.byteSize === 0 && rangeSyntax?.[1] === "0";
     const ranges = rawRange && !emptyRead ? req.range(asset.byteSize) : undefined;
+    const validSha256Etag = hasValidAssetSha256Etag(asset.sha256);
+    const cacheableBrandingOrAvatarAsset =
+      validSha256Etag && isCacheableAssetObjectKey(asset.objectKey);
     res.setHeader("Accept-Ranges", "bytes");
-    if (/^[a-f0-9]{64}$/.test(asset.sha256)) res.setHeader("ETag", `"${asset.sha256}"`);
+    if (validSha256Etag) res.setHeader("ETag", `"${asset.sha256}"`);
     if (rawRange && (!rangeSyntax || (!rangeSyntax[1] && !rangeSyntax[2])
       || (!emptyRead && (!Array.isArray(ranges) || ranges.length !== 1)))) {
       res.setHeader("Content-Range", `bytes */${asset.byteSize}`);
@@ -347,31 +415,106 @@ export function assetRoutes(db: Db, storage: StorageService) {
       return;
     }
     const range = Array.isArray(ranges) ? ranges[0] : undefined;
-    const object = await storage.getObject(asset.companyId, asset.objectKey, range ? { range } : undefined);
-    const responseContentType = asset.contentType || object.contentType || "application/octet-stream";
-    const mediaType = responseContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-    const inlineSafe = mediaType !== SVG_CONTENT_TYPE
-      && isInlineAttachmentContentType(mediaType);
-    res.attachment(asset.originalFilename || "asset");
-    if (inlineSafe) {
-      res.setHeader("Content-Disposition", String(res.getHeader("Content-Disposition")).replace(/^attachment;/, "inline;"));
+
+    if (
+      !rawRange
+      && cacheableBrandingOrAvatarAsset
+      && matchesIfNoneMatch(req.headers["if-none-match"], asset.sha256)
+    ) {
+      const inlineSafe = isInlineSafeContentType(asset.contentType || "application/octet-stream");
+      res.setHeader("Cache-Control", "private, no-cache");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (!inlineSafe) {
+        res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
+      }
+      res.status(304).end();
+      return;
     }
-    res.setHeader("Content-Type", responseContentType);
-    res.setHeader("Content-Length", String(range ? range.end - range.start + 1 : asset.byteSize || object.contentLength || 0));
-    if (range) {
-      res.status(206);
-      res.setHeader("Content-Range", `bytes ${range.start}-${range.end}/${asset.byteSize}`);
+
+    if (
+      !rawRange
+      && !range
+      && cacheableBrandingOrAvatarAsset
+      && asset.byteSize > 0
+      && asset.byteSize <= MAX_CACHEABLE_ASSET_BYTES
+    ) {
+      const cacheKey = `${asset.companyId}:${asset.id}:${asset.sha256}`;
+      const requestAbort = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          requestAbort.abort();
+        }
+      };
+      res.on("close", onClose);
+      try {
+        const loaded = await contentCache.getOrLoad(
+          cacheKey,
+          asset.byteSize,
+          (signal) => storage.getObject(asset.companyId, asset.objectKey, { signal }),
+          { signal: requestAbort.signal },
+        );
+        if (res.writableEnded || res.destroyed) {
+          if (loaded.kind === "stream" && !loaded.stream.destroyed) {
+            loaded.stream.destroy();
+          }
+          return;
+        }
+        const responseContentType = asset.contentType || loaded.contentType || "application/octet-stream";
+        if (loaded.kind === "stream") {
+          res.off("close", onClose);
+          applyAssetContentHeaders(res, asset, {
+            responseContentType,
+            contentLength: loaded.contentLength,
+            allowPrivateRevalidation: false,
+          });
+          loaded.stream.on("error", (err) => {
+            next(err);
+          });
+          res.on("close", () => loaded.stream.destroy());
+          loaded.stream.pipe(res);
+          return;
+        }
+        applyAssetContentHeaders(res, asset, {
+          responseContentType,
+          contentLength: loaded.body.byteLength,
+          allowPrivateRevalidation: loaded.cached,
+        });
+        if (req.method === "HEAD") {
+          res.end();
+        } else {
+          res.end(loaded.body);
+        }
+        return;
+      } catch (err) {
+        if (err instanceof AssetCacheClientAbortedError || res.writableEnded || res.destroyed) {
+          return;
+        }
+        if (!(err instanceof AssetCacheBypassError)) {
+          next(err);
+          return;
+        }
+      } finally {
+        res.off("close", onClose);
+      }
     }
-    res.setHeader("Cache-Control", "private, no-store");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    if (!inlineSafe) {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
-    }
-    object.stream.on("error", (err) => {
+
+    try {
+      const object = await storage.getObject(asset.companyId, asset.objectKey, range ? { range } : undefined);
+      const responseContentType = asset.contentType || object.contentType || "application/octet-stream";
+      applyAssetContentHeaders(res, asset, {
+        responseContentType,
+        contentLength: range ? range.end - range.start + 1 : asset.byteSize || object.contentLength || 0,
+        range,
+        allowPrivateRevalidation: !range && cacheableBrandingOrAvatarAsset,
+      });
+      object.stream.on("error", (err) => {
+        next(err);
+      });
+      res.on("close", () => object.stream.destroy());
+      object.stream.pipe(res);
+    } catch (err) {
       next(err);
-    });
-    res.on("close", () => object.stream.destroy());
-    object.stream.pipe(res);
+    }
   });
 
   return router;

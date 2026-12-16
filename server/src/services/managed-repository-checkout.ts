@@ -1,3 +1,4 @@
+import { assertRepositorySourceAllowed } from "./managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
 import { isGitMountBoundaryMessage } from "./git-mount-boundary-message.js";
 import fs from "node:fs/promises";
@@ -47,7 +48,7 @@ async function copyManagedGitObjects(cwd: string, repoUrl: string, source: { cwd
   const present = (directory: string, commit: string) => git(directory, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
   if (source.commits.some(commit => !/^[a-f0-9]{40}$/.test(commit))) throw new Error("Invalid managed Git object source");
   await git(cwd, ["init", "--quiet"]);
-  await git(cwd, ["remote", "add", "origin", repoUrl]);
+  await git(cwd, ["remote", "add", "--", "origin", repoUrl]);
   for (const commit of new Set(source.commits)) {
     if (await present(cwd, commit) || !await present(source.cwd, commit)) continue;
     await git(cwd, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", source.cwd, commit]);
@@ -92,6 +93,8 @@ export async function materializeManagedProjectWorkspace(
     objectCacheCompanyDirectory?: string;
   },
 ): Promise<{ cwd: string; warning: string | null }> {
+  if (input.repoRef?.trim().startsWith("-")) throw new Error("Repository ref must not start with \"-\"");
+  if (input.repoUrl) await assertRepositorySourceAllowed(input.repoUrl);
   await retainCurrentWorkspaceSource(cwd);
   if (input.localSource) await retainCurrentWorkspaceSource(input.localSource);
   if (input.gitObjectSource) await retainCurrentWorkspaceSource(input.gitObjectSource.cwd);
@@ -190,7 +193,7 @@ export async function materializeManagedProjectWorkspace(
         if (baseline) await disposeDirectorySnapshot(baseline);
         await disposeGitWorkspaceSnapshot(snapshot);
       }
-      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "origin", input.repoUrl], { timeout: 10_000 });
+      await execFile("git", ["-C", cloneTmpDir, "remote", "set-url", "--", "origin", input.repoUrl], { timeout: 10_000 });
     } else if (input.repoRef) {
       const repoRef = input.repoRef;
       try {
@@ -247,7 +250,6 @@ export async function materializeManagedProjectWorkspace(
   }
   return { cwd, warning: null };
 }
-
 
 export async function ensureManagedRepositoriesIgnored(cwd: string, options: { plainTaskDirectory?: boolean } = {}): Promise<void> {
   const gitEntry = await fs.lstat(path.join(cwd, ".git")).catch(() => null);

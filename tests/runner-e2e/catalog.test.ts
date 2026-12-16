@@ -39,7 +39,7 @@ describe("runner E2E catalog", () => {
     const warm = runnerMatrix.filter(cell => warmSuites.includes(cell.suite.id));
     for (const id of warmSuites) expect(warm.some(cell => cell.suite.id === id && cell.profile.id === "runner-codex"), id).toBe(true);
     const perTurn = runnerMatrix.filter(cell => cell.suite.id === "rolling-web-deployment");
-    expect(warm.some(cell => ["runner-opencode", "runner-acpx-claude", "runner-acpx-grok"].includes(cell.profile.id))).toBe(false);
+    expect(warm.some(cell => ["runner-opencode", "runner-acpx-claude", "runner-acpx-grok", "runner-acpx-antigravity"].includes(cell.profile.id))).toBe(false);
     expect(perTurn.length).toBeGreaterThan(runnerMatrix.filter(cell => cell.suite.id === "rolling-web-deployment-warm").length);
     for (const cell of [...warm, ...perTurn]) {
       const secretRefs = Object.fromEntries([cell.profile.credential, "DAYTONA_API_KEY"].map(key => [key,
@@ -305,9 +305,9 @@ describe("runner E2E catalog", () => {
     expect(localIntegrityTasks).toHaveLength(2);
     expect(openRouterBreadthTasks).toHaveLength(3);
     expect(runnerSuites.map((suite) => suite.expectedMatrixSize)).toEqual([
-      1, 10, 3, 10, 3, 4, 1, 1, 3, 2, 2, 4, 4, 4, 4, 4, 4, 8, 10, 6, 63, 12, 6, 4, 2, 4, 2, 30, 3, 16, 16, 20, 24, 11, 14, 2, 2, 1, 6, 8, 46, 2, 23, 15, 68, 6, 8, 20, 26, 2, 56, 1, 475, 28, 18, 2, 6, 6, 13, 10, 4, 48, 16, 10, 2, 1, 1, 116, 2, 1, 5, 2,
+      1, 10, 2, 10, 2, 4, 1, 1, 3, 2, 2, 4, 4, 4, 4, 4, 4, 8, 10, 6, 63, 12, 6, 4, 2, 4, 2, 30, 3, 16, 16, 20, 24, 11, 14, 2, 2, 1, 6, 8, 46, 2, 23, 15, 68, 6, 8, 20, 26, 2, 56, 1, 475, 28, 18, 2, 6, 6, 13, 10, 4, 48, 16, 10, 2, 1, 1, 116, 2, 1, 5, 2,
     ]);
-    expect(validateRunnerCatalog()).toHaveLength(1373);
+    expect(validateRunnerCatalog()).toHaveLength(1371);
     const frozenDirectory = new URL("./chat-scenarios/", import.meta.url);
     const frozenIds = readdirSync(frozenDirectory).filter(name => name.endsWith(".yaml") && name !== "defaults.yaml")
       .flatMap(name => parseDocument(readFileSync(new URL(name, frozenDirectory), "utf8")).toJS().scenarios.map((scenario: { id: string }) => scenario.id));
@@ -318,7 +318,7 @@ describe("runner E2E catalog", () => {
     expect(chat.map(cell => legacyScenarioIds[cell.task.id] ?? cell.task.id).sort()).toEqual(frozenIds.sort());
     for (const cell of chat) expect(selectRunnerExecutions(parseRunnerSelectors(["--id", cell.id]))).toEqual([cell]);
     expect(selectRunnerExecutions(parseRunnerSelectors(["--all"])).some(cell => ["chat-features", "chat-setup-health"].includes(cell.suite.id))).toBe(false);
-    expect(new Set(runnerMatrix.map((entry) => entry.id)).size).toBe(1373);
+    expect(new Set(runnerMatrix.map((entry) => entry.id)).size).toBe(1371);
     expect(
       runnerMatrix.filter((entry) => entry.suite.id === "core-compatibility"),
     ).toHaveLength(48);

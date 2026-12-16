@@ -1,6 +1,7 @@
 import type {
   ActivityEvent,
   Routine,
+  RoutineAutocompleteItem,
   RoutineDetail,
   RoutineListItem,
   RoutineRevision,
@@ -41,6 +42,8 @@ export const routinesApi = {
     const query = params.toString();
     return api.get<RoutineListItem[]>(`/companies/${companyId}/routines${query ? `?${query}` : ""}`);
   },
+  listAutocomplete: (companyId: string) =>
+    api.get<RoutineAutocompleteItem[]>(`/companies/${companyId}/routines?view=autocomplete`),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Routine>(`/companies/${companyId}/routines`, data),
   get: (id: string) => api.get<RoutineDetail>(`/routines/${id}`),

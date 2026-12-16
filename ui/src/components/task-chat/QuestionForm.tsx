@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Check,
   ChevronLeft,
@@ -14,6 +14,8 @@ import type { MentionOption } from "@/components/MarkdownEditor";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
+import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
@@ -127,6 +129,14 @@ function answerError(
   return null;
 }
 
+function isInteractiveOptionChild(target: EventTarget | null, container: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(
+    "a, button, [data-markdown-image], input, textarea, [contenteditable='true']",
+  );
+  return Boolean(interactive && interactive !== container && container.contains(interactive));
+}
+
 function SelectOption({
   id,
   label,
@@ -136,6 +146,7 @@ function SelectOption({
   multiple,
   disabled,
   onClick,
+  onImageClick,
 }: {
   id: string;
   label: string;
@@ -145,16 +156,17 @@ function SelectOption({
   multiple: boolean;
   disabled: boolean;
   onClick: () => void;
+  onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
   return (
-    <button
-      type="button"
+    <div
       id={id}
       role={multiple ? "checkbox" : "radio"}
       aria-checked={selected}
-      disabled={disabled}
+      aria-disabled={disabled ? "true" : undefined}
+      tabIndex={disabled ? -1 : 0}
       className={cn(
-        "tc-question-option flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
           ? "bg-foreground/5"
           : recommended
@@ -163,7 +175,18 @@ function SelectOption({
       )}
       data-selected={selected ? "true" : "false"}
       data-recommended={recommended ? "true" : "false"}
-      onClick={onClick}
+      onClick={(event) => {
+        if (disabled) return;
+        if (isInteractiveOptionChild(event.target, event.currentTarget)) return;
+        onClick();
+      }}
+      onKeyDown={(event) => {
+        if (disabled) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (isInteractiveOptionChild(event.target, event.currentTarget)) return;
+        event.preventDefault();
+        onClick();
+      }}
     >
       <span
         aria-hidden
@@ -185,7 +208,14 @@ function SelectOption({
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
-          <span>{label}</span>
+          <MarkdownBody
+            mediaMode="render"
+            linkIssueReferences={true}
+            onImageClick={onImageClick}
+            className="tc-question-markdown-inline"
+          >
+            {label}
+          </MarkdownBody>
           {recommended ? (
             <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
               Recommended
@@ -193,12 +223,19 @@ function SelectOption({
           ) : null}
         </span>
         {description ? (
-          <span className="block text-xs leading-4 text-muted-foreground">
-            {description}
-          </span>
+          <div className="mt-0.5 text-xs leading-4 text-muted-foreground">
+            <MarkdownBody
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={onImageClick}
+              className="tc-question-markdown"
+            >
+              {description}
+            </MarkdownBody>
+          </div>
         ) : null}
       </span>
-    </button>
+    </div>
   );
 }
 
@@ -272,6 +309,22 @@ function QuestionFormForRequest({
   const [inputUploading, setInputUploading] = useState(false);
   const [error, setError] = useState<FormError | null>(null);
   const [attemptedQuestions, setAttemptedQuestions] = useState<Record<string, boolean>>({});
+  const openGallery = useContext(IssueGalleryContext);
+  const [lightboxImage, setLightboxImage] = useState<GalleryMediaItem | null>(null);
+  const lightboxTriggerRef = useRef<HTMLImageElement | null>(null);
+  const handleImageClick = useCallback(
+    (src: string, element: HTMLImageElement) => {
+      if (openGallery?.(src)) return;
+      lightboxTriggerRef.current = element;
+      setLightboxImage({
+        id: src,
+        contentPath: src,
+        contentType: "image/*",
+        originalFilename: element.alt || "Image",
+      });
+    },
+    [openGallery],
+  );
   const promptRef = useRef<HTMLDivElement>(null);
   const previousPage = useRef(page);
 
@@ -514,7 +567,14 @@ function QuestionFormForRequest({
           tabIndex={0}
           className={cn("max-h-96 overflow-auto text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
         >
-          <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{questionSet.description}</MarkdownBody>
+          <MarkdownBody
+            mediaMode="render"
+            linkIssueReferences={true}
+            onImageClick={handleImageClick}
+            className="tc-question-markdown"
+          >
+            {questionSet.description}
+          </MarkdownBody>
         </div>
       ) : null}
       {question.answerMode === "text" && !decision ? (
@@ -542,14 +602,28 @@ function QuestionFormForRequest({
         <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
           <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
             {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody mediaMode="reference" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
+            <MarkdownBody
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={handleImageClick}
+              className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
+            >
+              {question.prompt}
+            </MarkdownBody>
           </div>
           {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
         </div>
         {question.helpText ? (
-          <p className="mt-1 text-xs leading-4 text-muted-foreground">
-            {question.helpText}
-          </p>
+          <div className="mt-1 text-xs leading-4 text-muted-foreground">
+            <MarkdownBody
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={handleImageClick}
+              className="tc-question-markdown"
+            >
+              {question.helpText}
+            </MarkdownBody>
+          </div>
         ) : null}
       </div>
       {question.answerMode === "text" ? (
@@ -611,6 +685,7 @@ function QuestionFormForRequest({
               multiple={multiple}
               disabled={disabled || working != null}
               onClick={() => toggleOption(option.id)}
+              onImageClick={handleImageClick}
             />
           ))}
           {inlineField ? (
@@ -748,6 +823,17 @@ function QuestionFormForRequest({
           </Button>
         </div>
       </DecisionCardFooter>
+      {lightboxImage ? (
+        <ImageGalleryModal
+          items={[lightboxImage]}
+          initialIndex={0}
+          open
+          returnFocusRef={lightboxTriggerRef}
+          onOpenChange={(open) => {
+            if (!open) setLightboxImage(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

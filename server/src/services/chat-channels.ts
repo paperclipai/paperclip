@@ -1,4 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
+import { preparedStatement } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -537,6 +538,35 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+const endpointRecordStatement = preparedStatement((db) =>
+  db
+    .select({
+      endpoint: chatEndpoints,
+      assignedAgentName: agents.name,
+      connectionName: toolConnections.name,
+      connectionHealthStatus: toolConnections.healthStatus,
+      applicationId: toolConnections.applicationId,
+      credentialSecretRefs: toolConnections.credentialSecretRefs,
+    })
+    .from(chatEndpoints)
+    .innerJoin(
+      agents,
+      and(
+        eq(agents.id, chatEndpoints.assignedAgentId),
+        eq(agents.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .innerJoin(
+      toolConnections,
+      and(
+        eq(toolConnections.id, chatEndpoints.connectionId),
+        eq(toolConnections.companyId, chatEndpoints.companyId),
+      ),
+    )
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .prepare("chat_endpoint_record_by_id"),
+);
+
 export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const runtime = options.runtime ?? createChatRuntime();
   const githubManualMessages = new WeakMap<object, { policy: GitHubReviewPolicy; revision: number; event: "mention" | "comment" }>();
@@ -729,31 +759,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   async function endpointRecord(endpointId: string) {
-    return db
-      .select({
-        endpoint: chatEndpoints,
-        assignedAgentName: agents.name,
-        connectionName: toolConnections.name,
-        connectionHealthStatus: toolConnections.healthStatus,
-        applicationId: toolConnections.applicationId,
-        credentialSecretRefs: toolConnections.credentialSecretRefs,
-      })
-      .from(chatEndpoints)
-      .innerJoin(
-        agents,
-        and(
-          eq(agents.id, chatEndpoints.assignedAgentId),
-          eq(agents.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .innerJoin(
-        toolConnections,
-        and(
-          eq(toolConnections.id, chatEndpoints.connectionId),
-          eq(toolConnections.companyId, chatEndpoints.companyId),
-        ),
-      )
-      .where(eq(chatEndpoints.id, endpointId))
+    return endpointRecordStatement(db)
+      .execute({ endpointId })
       .then((rows) => rows[0] ?? null);
   }
 
@@ -2608,15 +2615,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })
           .where(eq(chatConversations.id, conversation!.id));
         await notifyChatConnectionHealth(taskTx, taskEndpoint);
+        const [currentConnection] = await taskTx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, taskEndpoint.connectionId))
+          .limit(1);
+        const connectionHealthNow = new Date();
         await taskTx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
-            lastHealthAt: new Date(),
-            updatedAt: new Date(),
+            lastHealthAt: connectionHealthNow,
+            updatedAt: connectionHealthNow,
           })
           .where(eq(toolConnections.id, taskEndpoint.connectionId));
         if (endpoint.provider === "github") {

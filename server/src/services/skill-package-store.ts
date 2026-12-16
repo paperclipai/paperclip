@@ -15,7 +15,7 @@ import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
 import { assertSkillSnapshotPath, skillFileBytes } from "./skill-snapshot.js";
 import { deferAfterSkillVersionCacheLock, ensureSkillCacheDirectory, hasSkillVersionCacheLock, publishSkillDirectoryAtomically, SkillCacheBusy, withSkillVersionCacheLock } from "./skill-version-cache.js";
-import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, packageSha256,
+import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
   skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, writeSkillPackageArchive,
   type SkillPackageManifest } from "./skill-package-files.js";
 
@@ -142,39 +142,78 @@ function sharedFlight<T>(db: Db, key: string, cancellation: AbortSignal | undefi
 }
 export const SKILL_PACKAGE_STORAGE_IO_CONCURRENCY = 8;
 export const SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY = 8;
-type PackageIoQueue = { active: number; maxConcurrency: number; waiting: Array<() => void> };
-const storageIo: PackageIoQueue = { active: 0, maxConcurrency: SKILL_PACKAGE_STORAGE_IO_CONCURRENCY, waiting: [] };
+export const SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY = 8;
+export const SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES = 2 * MAX_SKILL_PACKAGE_BYTES;
+type PackageIoWaiter = { wake: () => void; bytes: number };
+export type PackageIoQueue = {
+  active: number;
+  maxConcurrency: number;
+  activeBytes: number;
+  maxBytes: number | null;
+  waiting: PackageIoWaiter[];
+};
+export function createPackageIoQueue(maxConcurrency: number, maxBytes: number | null = null): PackageIoQueue {
+  return { active: 0, maxConcurrency, activeBytes: 0, maxBytes, waiting: [] };
+}
+const storageIo = createPackageIoQueue(SKILL_PACKAGE_STORAGE_IO_CONCURRENCY);
 // A decoded cold response remains owned until its post-fill cleanup finishes.
-const coldResponses: PackageIoQueue = { active: 0, maxConcurrency: 2, waiting: [] };
+const coldResponses = createPackageIoQueue(SKILL_PACKAGE_COLD_RESPONSE_CONCURRENCY, SKILL_PACKAGE_COLD_RESPONSE_MAX_BYTES);
 // Bound local response buffers independently so stalled storage does not prevent
 // verified cached reads, including reads inside an existing DB transaction.
-const inventoryIo: PackageIoQueue = { active: 0, maxConcurrency: SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY, waiting: [] };
+const inventoryIo = createPackageIoQueue(SKILL_PACKAGE_INVENTORY_IO_CONCURRENCY);
 export function skillPackageStorageIoDepth() {
   return { active: storageIo.active, waiting: storageIo.waiting.length };
 }
 const PACKAGE_IO_DEADLINE_MS = 180_000;
-async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<T>, cancellation: AbortSignal | undefined,
-  queue = storageIo, deadlineMs: number | null = null): Promise<T> {
+function canAdmitPackageIo(queue: PackageIoQueue, bytes: number): boolean {
+  if (queue.active >= queue.maxConcurrency) return false;
+  if (queue.maxBytes === null) return true;
+  return queue.active === 0 || queue.activeBytes + bytes <= queue.maxBytes;
+}
+function drainPackageIoWaiters(queue: PackageIoQueue) {
+  while (queue.waiting.length > 0 && canAdmitPackageIo(queue, queue.waiting[0]!.bytes)) {
+    const next = queue.waiting.shift()!;
+    queue.active++;
+    queue.activeBytes += next.bytes;
+    next.wake();
+  }
+}
+export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<T>, cancellation: AbortSignal | undefined,
+  queue = storageIo, deadlineMs: number | null = null, reservedBytes = 0): Promise<T> {
   cancellation?.throwIfAborted();
-  if (queue.active >= queue.maxConcurrency) {
+  const bytes = queue.maxBytes === null
+    ? 0
+    : Math.min(Math.max(0, Number.isFinite(reservedBytes) ? reservedBytes : 0), queue.maxBytes);
+  if (queue.waiting.length === 0 && canAdmitPackageIo(queue, bytes)) {
+    queue.active++;
+    queue.activeBytes += bytes;
+  } else {
     if (queue.waiting.length >= 32) throw conflict("Skill package storage is busy; retry shortly.");
     await new Promise<void>((resolve, reject) => {
       const ready = () => { cancellation?.removeEventListener("abort", aborted); resolve(); };
+      const waiter: PackageIoWaiter = { wake: ready, bytes };
       const aborted = () => {
-        const index = queue.waiting.indexOf(ready);
-        if (index >= 0) queue.waiting.splice(index, 1);
+        const index = queue.waiting.indexOf(waiter);
+        if (index >= 0) {
+          queue.waiting.splice(index, 1);
+          drainPackageIoWaiters(queue);
+        }
         reject(cancellation!.reason);
       };
-      queue.waiting.push(ready);
+      queue.waiting.push(waiter);
       cancellation?.addEventListener("abort", aborted, { once: true });
     });
-  } else queue.active++;
+  }
   try {
     cancellation?.throwIfAborted();
     const deadline = deadlineMs === null ? null : AbortSignal.timeout(deadlineMs);
     const signal = deadline && cancellation ? AbortSignal.any([cancellation, deadline]) : deadline ?? cancellation ?? new AbortController().signal;
     return await action(signal);
-  } finally { const next = queue.waiting.shift(); if (next) next(); else queue.active--; }
+  } finally {
+    queue.active--;
+    queue.activeBytes -= bytes;
+    drainPackageIoWaiters(queue);
+  }
 }
 const manifests = new Map<string, { manifest: SkillPackageManifest; bytes: number }>();
 let manifestBytes = 0;
@@ -409,7 +448,7 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const row = await descriptor(companyId, id);
     const manifest = await manifestFor(row, cancellation);
     const read = () => readIsolatedPackage(row, manifest, consume, allowRecovery, cancellation, cacheRead);
-    return cacheRead ? withPackageIo(read, cancellation, coldResponses) : read();
+    return cacheRead ? withPackageIo(read, cancellation, coldResponses, null, manifest.totalBytes) : read();
   }
   async function readIsolatedPackage<T>(row: Descriptor, manifest: SkillPackageManifest,
     consume: (root: string, manifest: SkillPackageManifest, signal: AbortSignal) => Promise<T>, allowRecovery: boolean,
@@ -787,6 +826,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         ),
         controller.signal,
         coldResponses,
+        null,
+        manifest.totalBytes,
       )
         .then(() => {
           created.published = true;
@@ -886,6 +927,8 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
           ),
           cancellation,
           coldResponses,
+          null,
+          manifest.totalBytes,
         );
       }
       try {

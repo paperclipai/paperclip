@@ -3,6 +3,7 @@ import { preservedAccountRuntimeState } from "../agent-provider-rate-limits.js";
 import { readRuntimeAccountingTotals } from "../runtime-accounting-totals.js";
 import { conversationEventCondition, conversationEventColumns } from "./conversation-events.js";
 import { deriveTaskKey } from "./run-preparation.js";
+import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
 import fs from "node:fs/promises";
@@ -64,6 +65,12 @@ import type { PreloadedRunRedactionRow } from "../run-secret-redaction.js";
 
 const preloadedRunRedactionsByRow = new WeakMap<object, PreloadedRunRedactionRow>();
 
+function supportsMaterializedDerivedPaging(db: Db): boolean {
+  // Lightweight unit-test select stubs omit `$with`/`with` and assert direct
+  // `.from(heartbeatRuns).limit(...)` chaining; full Drizzle databases expose both.
+  return typeof db.$with === "function" && typeof db.with === "function";
+}
+
 export function readPreloadedHeartbeatRunRedactions(
   runs: ReadonlyArray<{ id: string }>,
 ): ReadonlyMap<string, PreloadedRunRedactionRow> | undefined {
@@ -87,6 +94,32 @@ const PLUGIN_SESSION_TASK_KEY = /^plugin:.+:session:/;
 const heartbeatRunProcessGroupIdColumn =
   heartbeatRuns.processGroupId ?? sql<number | null>`NULL`.as("processGroupId");
 
+function jsonbObjectTextField(
+  column: typeof heartbeatRuns.contextSnapshot | typeof heartbeatRuns.usageJson | typeof heartbeatRuns.resultJson,
+  key: string,
+) {
+  const escapedKey = sql.raw(`'${key.replaceAll("'", "''")}'`);
+  return sql<string | null>`case when ${column} is not null and jsonb_typeof(${column}) = 'object' then ${column} ->> ${escapedKey} else null end`;
+}
+
+function jsonbObjectNumericField(
+  column: typeof heartbeatRuns.usageJson | typeof heartbeatRuns.resultJson,
+  key: string,
+) {
+  const escapedKey = sql.raw(`'${key.replaceAll("'", "''")}'`);
+  return sql<number | null>`case when ${column} is not null and jsonb_typeof(${column}) = 'object' then (${column} ->> ${escapedKey})::numeric else null end`;
+}
+
+function jsonbObjectBoundedTextField(
+  column: typeof heartbeatRuns.resultJson,
+  key: string,
+  maxChars: number,
+) {
+  const escapedKey = sql.raw(`'${key.replaceAll("'", "''")}'`);
+  const maxCharsSql = sqlPositiveIntLiteral(maxChars);
+  return sql<string | null>`case when ${column} is not null and jsonb_typeof(${column}) = 'object' then left(${column} ->> ${escapedKey}, ${maxCharsSql}) else null end`;
+}
+
 const heartbeatRunListColumns = {
   id: heartbeatRuns.id,
   responsibleUserId: heartbeatRuns.responsibleUserId,
@@ -97,15 +130,18 @@ const heartbeatRunListColumns = {
   invocationSource: heartbeatRuns.invocationSource,
   triggerDetail: heartbeatRuns.triggerDetail,
   status: heartbeatRuns.status,
-  inputTokens: sql<number | null>`(run_usage."inputTokens")::numeric`.as("inputTokens"),
-  cachedInputTokens: sql<number | null>`(run_usage."cachedInputTokens")::numeric`.as("cachedInputTokens"),
-  outputTokens: sql<number | null>`(run_usage."outputTokens")::numeric`.as("outputTokens"),
-  totalTokens: sql<number | null>`(run_usage."totalTokens")::numeric`.as("totalTokens"),
-  costUsd: sql<number | null>`coalesce(
-    (run_result."costUsd")::numeric,
-    (run_result."cost_usd")::numeric,
-    (run_result."total_cost_usd")::numeric
-  )`.as("costUsd"),
+  inputTokens: jsonbObjectNumericField(heartbeatRuns.usageJson, "inputTokens").as("inputTokens"),
+  cachedInputTokens: jsonbObjectNumericField(heartbeatRuns.usageJson, "cachedInputTokens").as("cachedInputTokens"),
+  outputTokens: jsonbObjectNumericField(heartbeatRuns.usageJson, "outputTokens").as("outputTokens"),
+  totalTokens: jsonbObjectNumericField(heartbeatRuns.usageJson, "totalTokens").as("totalTokens"),
+  costUsd: sql<number | null>`case
+    when ${heartbeatRuns.resultJson} is not null and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then coalesce(
+      (${heartbeatRuns.resultJson} ->> 'costUsd')::numeric,
+      (${heartbeatRuns.resultJson} ->> 'cost_usd')::numeric,
+      (${heartbeatRuns.resultJson} ->> 'total_cost_usd')::numeric
+    )
+    else null
+  end`.as("costUsd"),
   startedAt: heartbeatRuns.startedAt,
   finishedAt: heartbeatRuns.finishedAt,
   error: heartbeatRuns.error,
@@ -159,74 +195,59 @@ const heartbeatRunSummaryListColumns = {
   resultJson: sql<Record<string, unknown> | null>`NULL`.as("resultJson"),
 } as const;
 
-const heartbeatRunListContextRecord = sql`lateral jsonb_to_record(
-  jsonb_path_query_first(${heartbeatRuns.contextSnapshot}, '$ ? (@.type() == "object")')
-) as run_context("issueId" text, "taskId" text, "taskKey" text, "source" text,
-  "commentId" text, "wakeCommentId" text, "wakeReason" text,
-  "wakeSource" text, "wakeTriggerDetail" text, "paperclipSecretRedactions" jsonb)`;
-
-const heartbeatRunListUsageRecord = sql`lateral jsonb_to_record(
-  jsonb_path_query_first(${heartbeatRuns.usageJson}, '$ ? (@.type() == "object")')
-) as run_usage("inputTokens" text, "cachedInputTokens" text, "outputTokens" text, "totalTokens" text)`;
-
-const heartbeatRunListCostRecord = sql`lateral jsonb_to_record(
-  jsonb_path_query_first(${heartbeatRuns.resultJson}, '$ ? (@.type() == "object")')
-) as run_result("costUsd" text, "cost_usd" text, "total_cost_usd" text)`;
-
-const heartbeatRunListResultRecord = sql`lateral jsonb_to_record(
-  jsonb_path_query_first(${heartbeatRuns.resultJson}, '$ ? (@.type() == "object")')
-) as run_result("costUsd" text, "cost_usd" text, "total_cost_usd" text,
-  "summary" text, "result" text, "message" text, "error" text)`;
-
 const heartbeatRunListRedactionColumn = {
-  contextSecretRedactions: sql<unknown>`run_context."paperclipSecretRedactions"`.as("contextSecretRedactions"),
+  contextSecretRedactions: sql<unknown>`case
+    when ${heartbeatRuns.contextSnapshot} is not null
+      and jsonb_typeof(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') = 'array'
+      and jsonb_array_length(${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions') > 0
+      then ${heartbeatRuns.contextSnapshot} -> 'paperclipSecretRedactions'
+    else null
+  end`.as("contextSecretRedactions"),
 } as const;
 
 const heartbeatRunListContextColumns = {
   contextIssueId: sql<string | null>`coalesce(
     ${heartbeatRuns.issueId}::text,
-    run_context."issueId"
+    ${jsonbObjectTextField(heartbeatRuns.contextSnapshot, "issueId")}
   )`.as("contextIssueId"),
-  contextTaskId: sql<string | null>`run_context."taskId"`.as("contextTaskId"),
-  contextTaskKey: sql<string | null>`run_context."taskKey"`.as("contextTaskKey"),
-  contextCommentId: sql<string | null>`run_context."commentId"`.as("contextCommentId"),
-  contextWakeCommentId: sql<string | null>`run_context."wakeCommentId"`.as("contextWakeCommentId"),
-  contextWakeReason: sql<string | null>`run_context."wakeReason"`.as("contextWakeReason"),
-  contextWakeSource: sql<string | null>`run_context."wakeSource"`.as("contextWakeSource"),
-  contextWakeTriggerDetail: sql<string | null>`run_context."wakeTriggerDetail"`.as("contextWakeTriggerDetail"),
-  contextTriggeredByRoutine: sql<boolean | null>`run_context."source" = 'routine.dispatch'`.as("contextTriggeredByRoutine"),
+  contextTaskId: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "taskId").as("contextTaskId"),
+  contextTaskKey: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "taskKey").as("contextTaskKey"),
+  contextCommentId: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "commentId").as("contextCommentId"),
+  contextWakeCommentId: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "wakeCommentId").as("contextWakeCommentId"),
+  contextWakeReason: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "wakeReason").as("contextWakeReason"),
+  contextWakeSource: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "wakeSource").as("contextWakeSource"),
+  contextWakeTriggerDetail: jsonbObjectTextField(heartbeatRuns.contextSnapshot, "wakeTriggerDetail").as("contextWakeTriggerDetail"),
+  contextTriggeredByRoutine: sql<boolean | null>`case
+    when ${heartbeatRuns.contextSnapshot} is not null and jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
+      then (${heartbeatRuns.contextSnapshot} ->> 'source') = 'routine.dispatch'
+    else null
+  end`.as("contextTriggeredByRoutine"),
 } as const;
 
 const heartbeatRunListResultColumns = {
-  resultSummary: sql<
-    string | null
-  >`left(run_result."summary", ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS})`.as(
-    "resultSummary",
-  ),
-  resultResult: sql<
-    string | null
-  >`left(run_result."result", ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS})`.as(
-    "resultResult",
-  ),
-  resultMessage: sql<
-    string | null
-  >`left(run_result."message", ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS})`.as(
-    "resultMessage",
-  ),
-  resultError: sql<
-    string | null
-  >`left(run_result."error", ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS})`.as(
-    "resultError",
-  ),
-  resultTotalCostUsd: sql<
-    string | null
-  >`run_result."total_cost_usd"`.as("resultTotalCostUsd"),
-  resultCostUsd: sql<
-    string | null
-  >`run_result."cost_usd"`.as("resultCostUsd"),
-  resultCostUsdCamel: sql<
-    string | null
-  >`run_result."costUsd"`.as("resultCostUsdCamel"),
+  resultSummary: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "summary",
+    HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS,
+  ).as("resultSummary"),
+  resultResult: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "result",
+    HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS,
+  ).as("resultResult"),
+  resultMessage: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "message",
+    HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS,
+  ).as("resultMessage"),
+  resultError: jsonbObjectBoundedTextField(
+    heartbeatRuns.resultJson,
+    "error",
+    HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS,
+  ).as("resultError"),
+  resultTotalCostUsd: jsonbObjectTextField(heartbeatRuns.resultJson, "total_cost_usd").as("resultTotalCostUsd"),
+  resultCostUsd: jsonbObjectTextField(heartbeatRuns.resultJson, "cost_usd").as("resultCostUsd"),
+  resultCostUsdCamel: jsonbObjectTextField(heartbeatRuns.resultJson, "costUsd").as("resultCostUsdCamel"),
 } as const;
 
 // Reserve at most 9 KiB for diagnostics in the reduced result. An oversized
@@ -1441,7 +1462,6 @@ export function createHeartbeatRunState(db: Db) {
         ...heartbeatRunListResultColumns,
       })
       .from(heartbeatRuns)
-      .leftJoin(heartbeatRunListResultRecord, sql`true`)
       .where(
         and(
           eq(heartbeatRuns.agentId, agent.id),
@@ -1884,101 +1904,79 @@ export function createHeartbeatRunState(db: Db) {
               ...heartbeatRunListResultColumns,
               ...heartbeatRunListRedactionColumn,
             };
-      const resultRecord =
-        summary || safeForLegacyEncoding
-          ? heartbeatRunListCostRecord
-          : heartbeatRunListResultRecord;
+      const limitLiteral = sqlPositiveIntLiteral(boundedLimit);
+      const offsetClause = offset > 0 ? sql` offset ${sqlPositiveIntLiteral(offset)}` : sql``;
       const rows = await retryIdempotentDatabaseOperation(async () => {
         if (latestFailuresOnly) {
           // Window the latest `boundedLimit` runs using a deterministic total order
-          // (`created_at DESC, id DESC`) over narrow scalar columns so TOASTed JSONB
-          // blobs are detoasted only for the winning failed/timed-out runs.
-          const boundedQuery = db
-            .select({
-              id: heartbeatRuns.id,
-              agentId: heartbeatRuns.agentId,
-              status: heartbeatRuns.status,
-              createdAt: heartbeatRuns.createdAt,
-            })
-            .from(heartbeatRuns)
-            .where(scopeWhere)
-            .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-            .limit(boundedLimit);
-          const bounded = (offset ? boundedQuery.offset(offset) : boundedQuery).as("bounded_runs");
-          const rankedRuns = db
-            .select({
-              id: bounded.id,
-              status: bounded.status,
-              agentRank: sql<number>`row_number() over (partition by ${bounded.agentId} order by ${bounded.createdAt} desc, ${bounded.id} desc)`.as("agent_rank"),
-            })
-            .from(bounded)
-            .as("ranked_runs");
-          const latestFailures = db.$with("latest_failures").as(
-            db
-              .select({
-                id: rankedRuns.id,
-              })
-              .from(rankedRuns)
-              .where(
-                and(
-                  sql`${rankedRuns.agentRank} = 1`,
-                  sql`${rankedRuns.status} in ('failed', 'timed_out')`,
-                ),
-              ),
-          );
+          // (`created_at DESC, id DESC`) over narrow scalar columns in a materialized
+          // CTE with an inline literal LIMIT so TOASTed JSONB blobs are detoasted
+          // only for the winning failed/timed-out runs.
+          const latestFailuresSubquery = sql`(
+            with "bounded_runs" as materialized (
+              select
+                ${heartbeatRuns.id} as "id",
+                ${heartbeatRuns.agentId} as "agent_id",
+                ${heartbeatRuns.status} as "status",
+                ${heartbeatRuns.createdAt} as "created_at"
+              from ${heartbeatRuns}
+              where ${scopeWhere}
+              order by ${heartbeatRuns.createdAt} desc, ${heartbeatRuns.id} desc
+              limit ${limitLiteral}${offsetClause}
+            ),
+            "ranked_runs" as (
+              select
+                "id",
+                "status",
+                row_number() over (partition by "agent_id" order by "created_at" desc, "id" desc) as "agent_rank"
+              from "bounded_runs"
+            )
+            select "id"
+            from "ranked_runs"
+            where "agent_rank" = 1 and "status" in ('failed', 'timed_out')
+          ) as "latest_failures"`;
           return await db
-            .with(latestFailures)
             .select(selectColumns)
-            .from(latestFailures)
+            .from(heartbeatRuns)
             .innerJoin(
-              heartbeatRuns,
+              latestFailuresSubquery,
               and(
                 eq(heartbeatRuns.companyId, companyId),
-                eq(heartbeatRuns.id, latestFailures.id),
+                sql`${heartbeatRuns.id} = "latest_failures"."id"`,
               ),
             )
-            .leftJoin(heartbeatRunListContextRecord, sql`true`)
-            .leftJoin(heartbeatRunListUsageRecord, sql`true`)
-            .leftJoin(resultRecord, sql`true`)
             .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         }
 
-        if (typeof db.$with === "function" && typeof db.with === "function") {
-          const pagedQuery = db
-            .select({
-              id: heartbeatRuns.id,
-              createdAt: heartbeatRuns.createdAt,
-            })
-            .from(heartbeatRuns)
-            .where(scopeWhere)
-            .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-            .limit(boundedLimit);
-          const pagedRuns = db.$with("paged_runs").as(
-            offset ? pagedQuery.offset(offset) : pagedQuery,
-          );
+        if (supportsMaterializedDerivedPaging(db)) {
+          const materializedPagedRuns = sql`(
+            with "paged_runs_cte" as materialized (
+              select
+                ${heartbeatRuns.id} as "id",
+                ${heartbeatRuns.createdAt} as "created_at"
+              from ${heartbeatRuns}
+              where ${scopeWhere}
+              order by ${heartbeatRuns.createdAt} desc, ${heartbeatRuns.id} desc
+              limit ${limitLiteral}${offsetClause}
+            )
+            select "id", "created_at" from "paged_runs_cte"
+          ) as "paged_runs"`;
           return await db
-            .with(pagedRuns)
             .select(selectColumns)
-            .from(pagedRuns)
+            .from(heartbeatRuns)
             .innerJoin(
-              heartbeatRuns,
+              materializedPagedRuns,
               and(
                 eq(heartbeatRuns.companyId, companyId),
-                eq(heartbeatRuns.id, pagedRuns.id),
+                sql`${heartbeatRuns.id} = "paged_runs"."id"`,
               ),
             )
-            .leftJoin(heartbeatRunListContextRecord, sql`true`)
-            .leftJoin(heartbeatRunListUsageRecord, sql`true`)
-            .leftJoin(resultRecord, sql`true`)
-            .orderBy(desc(pagedRuns.createdAt), desc(pagedRuns.id));
+            .orderBy(sql`"paged_runs"."created_at" desc`, sql`"paged_runs"."id" desc`);
         }
 
         const query = db
           .select(selectColumns)
           .from(heartbeatRuns)
-          .leftJoin(heartbeatRunListContextRecord, sql`true`)
-          .leftJoin(heartbeatRunListUsageRecord, sql`true`)
-          .leftJoin(resultRecord, sql`true`)
           .where(scopeWhere)
           .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
         const limited = query.limit(boundedLimit);

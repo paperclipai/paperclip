@@ -274,3 +274,4 @@ export const CursorCloudClient = runner.CursorCloudClient;
 export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
+export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;

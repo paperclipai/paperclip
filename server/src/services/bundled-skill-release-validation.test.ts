@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { companies, companySkills, companySkillVersions, createDb } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { verifyExistingBundledSkillRelease, verifyExistingBundledSkillReleases } from "./bundled-skill-release-validation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -141,5 +142,33 @@ const hashInventory = (files: Array<{ path: string; content: string }>) => creat
     expect([...secondBatch].sort()).toEqual(["release-1", "release-2"]);
     expect(f.input.validateInventory).toHaveBeenCalledTimes(1);
     expect(validateSecond).toHaveBeenCalledTimes(1);
+  });
+
+  it("avoids hashing file_inventory on warm reads and retains proofs across >64 companies", async () => {
+    const statements = meterDatabaseStatements(db, temporary.connectionString);
+    try {
+      const first = await seed("large release payload ".repeat(512));
+      expect(await verifyExistingBundledSkillRelease(first.input)).toBe(true);
+
+      statements.startLog();
+      expect(await verifyExistingBundledSkillRelease(first.input)).toBe(true);
+      const warmSql = statements.stopLog().map((entry) => entry.sql);
+      expect(warmSql.length).toBe(1);
+      expect(warmSql[0]).not.toMatch(/file_inventory/i);
+
+      for (let index = 0; index < 70; index++) {
+        const tenant = await seed(`tenant-${index}`);
+        expect(await verifyExistingBundledSkillRelease(tenant.input)).toBe(true);
+      }
+
+      statements.startLog();
+      expect(await verifyExistingBundledSkillRelease(first.input)).toBe(true);
+      const retainedSql = statements.stopLog().map((entry) => entry.sql);
+      expect(retainedSql.length).toBe(1);
+      expect(retainedSql[0]).not.toMatch(/file_inventory/i);
+      expect(first.input.validateInventory).toHaveBeenCalledTimes(1);
+    } finally {
+      statements.uninstall();
+    }
   });
 });

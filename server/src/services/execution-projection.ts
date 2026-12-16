@@ -1,5 +1,5 @@
-import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { inUuidArray } from "../database-id-filter.js";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
   heartbeatRuns,
@@ -37,7 +37,33 @@ const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 export type ExecutionProjectionPhase = "finalizations" | "queue_lines" | "predecessor_cleanup";
 type Run = ExecutionProjectionRunInput;
-type Coordinator = typeof nativeRunFinalizations.$inferSelect;
+type Coordinator = Pick<
+  typeof nativeRunFinalizations.$inferSelect,
+  | "runId"
+  | "issueId"
+  | "phase"
+  | "attempt"
+  | "leaseExpiresAt"
+  | "resultId"
+  | "decisionId"
+  | "failureCode"
+  | "failureDetail"
+  | "controlDeadlineAt"
+  | "nextAttemptAt"
+>;
+const coordinatorColumns = {
+  runId: nativeRunFinalizations.runId,
+  issueId: nativeRunFinalizations.issueId,
+  phase: nativeRunFinalizations.phase,
+  attempt: nativeRunFinalizations.attempt,
+  leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+  resultId: nativeRunFinalizations.resultId,
+  decisionId: nativeRunFinalizations.decisionId,
+  failureCode: nativeRunFinalizations.failureCode,
+  failureDetail: nativeRunFinalizations.failureDetail,
+  controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
+  nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+};
 type WaitingExternalProvider = "muse" | "openai_dot";
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -110,18 +136,31 @@ export async function executionProjectionsForRuns(
   const externalRunIds = (driverKind: string) => runs
     .filter((run) => run.status === "running" && run.runtimeMode === "native" && run.driverKind === driverKind)
     .map((run) => run.id);
+  const nativeRunIds = [...new Set(runs.filter((run) => run.runtimeMode === "native").map((run) => run.id))];
+  const coordinatorTargetRunIds = options.preloadedRuns
+    ? nativeRunIds
+    : (nativeRunIds.length ? nativeRunIds : uniqueRunIds);
   const museRunIds = externalRunIds("muse_external");
   const dotRunIds = externalRunIds("openai_dot_mcp");
   const queuedRuns = runs.filter((run) => run.status === "queued");
   const unstartedQueuedRuns = queuedRuns.filter((run) => !run.startedAt);
   const unstartedAgentIds = [...new Set(unstartedQueuedRuns.map((run) => run.agentId))];
-  const unstartedIssueIds = [...new Set(unstartedQueuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
-  const queuedIssueIds = [...new Set(queuedRuns.map(issueIdOf).filter((id): id is string => !!id))];
-  const queuedAgentIds = [...new Set(queuedRuns.map((run) => run.agentId))];
+  const unstartedIssueIds = [...new Set(unstartedQueuedRuns.map(issueIdOf).filter((id): id is string => !!id && STRICT_UUID_PATTERN.test(id)))];
+  const queuedPairMap = new Map<string, { agentId: string; issueId: string }>();
+  for (const run of queuedRuns) {
+    const issueId = issueIdOf(run);
+    if (!issueId) continue;
+    const key = `${run.agentId}:${issueId}`;
+    if (!queuedPairMap.has(key)) queuedPairMap.set(key, { agentId: run.agentId, issueId });
+  }
+  const queuedPairs = [...queuedPairMap.values()];
+  const queuedIssueIds = [...new Set(queuedPairs.map((pair) => pair.issueId))];
   const uuidQueuedIssueIds = queuedIssueIds.filter((id) => STRICT_UUID_PATTERN.test(id));
   const responseWaitRuns = runs.filter((run) => run.status === "succeeded"
     && run.resultJson?.finalizationReasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && issueIdOf(run));
-  const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!))];
+  const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!).filter((id) => STRICT_UUID_PATTERN.test(id)))];
+  const combinedLookupIssueIds = [...new Set([...uuidQueuedIssueIds, ...responseWaitIssueIds])];
+  const runIdsText = runs.map((run) => run.id);
 
   // Wave 1: run every independent projection lookup in parallel instead of
   // serializing 7+ sequential database round-trips.
@@ -134,19 +173,20 @@ export async function executionProjectionsForRuns(
     unstartedAgentRows,
     runningAgentRows,
     routineHolders,
-    owners,
+    lookedUpIssues,
     latestSettled,
-    responseWaitIssues,
   ] = await timePhase("finalizations", () => Promise.all([
-    read(async () => db
-      .select()
-      .from(nativeRunFinalizations)
-      .where(
-        and(
-          eq(nativeRunFinalizations.companyId, companyId),
-          inUuidArray(nativeRunFinalizations.runId, uniqueRunIds),
-        ),
-      )),
+    coordinatorTargetRunIds.length
+      ? read(async () => db
+        .select(coordinatorColumns)
+        .from(nativeRunFinalizations)
+        .where(
+          and(
+            eq(nativeRunFinalizations.companyId, companyId),
+            inUuidArray(nativeRunFinalizations.runId, coordinatorTargetRunIds),
+          ),
+        ))
+      : Promise.resolve([]),
     succeededIssueIds.length
       ? read(async () => db
         .select({
@@ -176,11 +216,9 @@ export async function executionProjectionsForRuns(
           and(
             eq(issueRecoveryActions.companyId, companyId),
             inUuidArray(issueRecoveryActions.sourceIssueId, issueIds),
-            inArray(issueRecoveryActions.status, [
-              "active",
-              "escalated",
-              "resolved",
-            ]),
+            sql`${issueRecoveryActions.status} in ('active', 'escalated', 'resolved')`,
+            sql`(${issueRecoveryActions.evidence}->>'runId' = any(${sql.param(runIdsText)}::text[])
+              or ${issueRecoveryActions.evidence}->>'sourceRunId' = any(${sql.param(runIdsText)}::text[]))`,
           ),
         )
         .orderBy(desc(issueRecoveryActions.updatedAt)))
@@ -201,7 +239,7 @@ export async function executionProjectionsForRuns(
         .where(and(
           eq(museRunnerAssignments.companyId, companyId),
           inUuidArray(museRunnerAssignments.runId, museRunIds),
-          inArray(museRunnerAssignments.status, ["offered", "claimed"]),
+          sql`${museRunnerAssignments.status} in ('offered', 'claimed')`,
           isNull(museRunnerAssignments.nativeAcceptedAt),
         )))
       : Promise.resolve([]),
@@ -219,7 +257,7 @@ export async function executionProjectionsForRuns(
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
           inUuidArray(dotRunnerAssignments.runId, dotRunIds),
-          eq(dotRunnerAssignments.status, "offered"),
+          sql`${dotRunnerAssignments.status} = 'offered'`,
           isNull(dotRunnerAssignments.acceptedAt),
         )))
       : Promise.resolve([]),
@@ -261,54 +299,77 @@ export async function executionProjectionsForRuns(
           and waiting.origin_id is not null
           and ${inUuidArray(sql`waiting.id`, unstartedIssueIds)}`))
       : Promise.resolve([]),
-    queuedIssueIds.length
+    combinedLookupIssueIds.length
       ? read(async () => db
-        .select({ id: issues.id, executionRunId: issues.executionRunId })
+        .select({
+          id: issues.id,
+          executionRunId: issues.executionRunId,
+          status: issues.status,
+          lastStatusDecisionId: issues.lastStatusDecisionId,
+        })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, queuedIssueIds))))
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, combinedLookupIssueIds))))
       : Promise.resolve([]),
-    // Split coalesce(native_issue_id::text, context_snapshot->>'issueId') into
-    // two disjoint index-backed branches (heartbeat_runs_company_native_issue_id_uq
-    // and heartbeat_runs_company_ctx_issue_created_idx) so queued-run projections
-    // never scan the agent's full historical run table.
-    queuedIssueIds.length
+    // Probe the newest settled run per distinct queued (agentId, issueId) pair via
+    // LATERAL ... LIMIT 1 against heartbeat_runs_company_native_issue_created_idx
+    // and heartbeat_runs_company_ctx_issue_created_idx instead of scanning full
+    // historical run logs on long-lived chat/routine issues.
+    queuedPairs.length
       ? read(async () => {
-        const nativeBranch = uuidQueuedIssueIds.length
-          ? sql`
-            select ${heartbeatRuns.id} as id, ${heartbeatRuns.agentId} as "agentId",
-              ${heartbeatRuns.nativeIssueId}::text as "issueId", ${heartbeatRuns.createdAt} as "createdAt"
-            from ${heartbeatRuns}
-            where ${heartbeatRuns.companyId} = ${companyId}
-              and ${inUuidArray(heartbeatRuns.nativeIssueId, uuidQueuedIssueIds)}
-              and ${inUuidArray(heartbeatRuns.agentId, queuedAgentIds)}
-              and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')
-          `
-          : null;
-        const contextBranch = sql`
-          select ${heartbeatRuns.id} as id, ${heartbeatRuns.agentId} as "agentId",
-            ${heartbeatRuns.contextSnapshot}->>'issueId' as "issueId", ${heartbeatRuns.createdAt} as "createdAt"
-          from ${heartbeatRuns}
-          where ${heartbeatRuns.companyId} = ${companyId}
-            and ${heartbeatRuns.nativeIssueId} is null
-            and (${heartbeatRuns.contextSnapshot}->>'issueId') = any(${sql.param(queuedIssueIds)}::text[])
-            and ${inUuidArray(heartbeatRuns.agentId, queuedAgentIds)}
-            and ${heartbeatRuns.status} in ('succeeded', 'failed', 'cancelled', 'timed_out')
-        `;
-        const combined = nativeBranch ? sql`${nativeBranch} union all ${contextBranch}` : contextBranch;
+        const pairAgentIds = queuedPairs.map((pair) => pair.agentId);
+        const pairIssueIds = queuedPairs.map((pair) => pair.issueId);
         const rows = await db.execute<{ id: string; agentId: string; issueId: string }>(sql`
-          select distinct on (settled."agentId", settled."issueId")
-            settled.id, settled."agentId", settled."issueId"
-          from (${combined}) settled
-          order by settled."agentId", settled."issueId", settled."createdAt" desc
+          select
+            case
+              when native_hit.id is null then ctx_hit.id
+              when ctx_hit.id is null then native_hit.id
+              when native_hit.created_at > ctx_hit.created_at then native_hit.id
+              when ctx_hit.created_at > native_hit.created_at then ctx_hit.id
+              when native_hit.id >= ctx_hit.id then native_hit.id
+              else ctx_hit.id
+            end as id,
+            t.agent_id as "agentId",
+            t.issue_id as "issueId"
+          from unnest(
+            ${sql.param(pairAgentIds)}::uuid[],
+            ${sql.param(pairIssueIds)}::text[]
+          ) as t(agent_id, issue_id)
+          cross join lateral (
+            select ${textAsUuid(sql`lower(t.issue_id)`)} as native_issue_uuid
+          ) parsed
+          left join lateral (
+            select hr.id, hr.created_at
+            from ${heartbeatRuns} hr
+            where parsed.native_issue_uuid is not null
+              and hr.company_id = ${companyId}::uuid
+              and hr.native_issue_id = parsed.native_issue_uuid
+              and hr.native_issue_id is not null
+              -- Intentional planner fence: keep agent_id non-sargable so PostgreSQL probes
+              -- heartbeat_runs_company_native_issue_created_idx per issue rather than scanning
+              -- an entire busy agent's run history via heartbeat_runs_company_agent_created_id_idx.
+              and coalesce(hr.agent_id, hr.agent_id) = t.agent_id
+              and hr.status in ('succeeded', 'failed', 'cancelled', 'timed_out')
+            order by hr.created_at desc, hr.id desc
+            limit 1
+          ) native_hit on true
+          left join lateral (
+            select hr.id, hr.created_at
+            from ${heartbeatRuns} hr
+            where hr.company_id = ${companyId}::uuid
+              and hr.native_issue_id is null
+              and (hr.context_snapshot ->> 'issueId') = t.issue_id
+              -- Intentional planner fence: keep agent_id non-sargable so PostgreSQL probes
+              -- heartbeat_runs_company_ctx_issue_created_idx per issue rather than scanning
+              -- an entire busy agent's run history via heartbeat_runs_company_agent_created_id_idx.
+              and coalesce(hr.agent_id, hr.agent_id) = t.agent_id
+              and hr.status in ('succeeded', 'failed', 'cancelled', 'timed_out')
+            order by hr.created_at desc, hr.id desc
+            limit 1
+          ) ctx_hit on true
+          where coalesce(native_hit.id, ctx_hit.id) is not null
         `);
         return [...rows];
       })
-      : Promise.resolve([]),
-    responseWaitIssueIds.length
-      ? read(async () => db
-        .select({ id: issues.id, status: issues.status, lastStatusDecisionId: issues.lastStatusDecisionId })
-        .from(issues)
-        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, responseWaitIssueIds))))
       : Promise.resolve([]),
   ]));
 
@@ -333,7 +394,7 @@ export async function executionProjectionsForRuns(
   // A queued turn cannot start while its predecessor's cleanup is pending
   // (for example a stopped run whose runner has not released yet). Name that
   // wait instead of an unexplained "Queued".
-  const ownerByIssue = new Map(owners.map((row) => [row.id, row.executionRunId]));
+  const ownerByIssue = new Map(lookedUpIssues.map((row) => [row.id, row.executionRunId]));
   const latestByAgentIssue = new Map(latestSettled.map((row) => [`${row.agentId}:${row.issueId}`, row.id]));
   const candidatesByRun = new Map<string, string[]>();
   for (const run of queuedRuns) {
@@ -379,7 +440,7 @@ export async function executionProjectionsForRuns(
   }
 
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
-  const responseWaitIssueById = new Map(responseWaitIssues.map((row) => [row.id, row]));
+  const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
     const decisionId = coordinatorByRun.get(run.id)?.decisionId;

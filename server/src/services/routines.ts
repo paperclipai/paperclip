@@ -1,3 +1,4 @@
+import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -34,7 +35,9 @@ import {
   routineRevisions,
   routineRuns,
   routineDocuments,
+  routineEventTriggers,
   routines,
+  routineTriggerEventBuffer,
   routineTriggers,
   routineWebhookTestReceipts,
   userWorkspacePreferences,
@@ -43,6 +46,7 @@ import type {
   CreateRoutine,
   CreateRoutineTrigger,
   Routine,
+  RoutineAutocompleteItem,
   RoutineDetail,
   RoutineDescriptionDocument,
   RoutineListItem,
@@ -169,6 +173,11 @@ type Actor = {
   userId?: string | null;
   actorResponsibleUserId?: string | null;
   runId?: string | null;
+};
+/** For calls that can create a webhook secret, which a support session doesn't get. */
+export type RoutineActor = Actor & {
+  /** Who made the request. `null` when the server itself asks, such as a plugin or an import. */
+  requester: SupportSessionActor | null;
 };
 
 export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
@@ -1136,6 +1145,46 @@ export function routineService(
     return value instanceof Date ? value : new Date(value);
   }
 
+  async function wakePendingEventTriggersOnRoutineResume(
+    executor: Db,
+    companyId: string,
+    routineId: string,
+  ) {
+    const enabledTriggers = await executor
+      .select({
+        id: routineEventTriggers.id,
+        nextFlushAt: routineEventTriggers.nextFlushAt,
+        hasBufferedEvents: sql<boolean>`EXISTS (
+          SELECT 1 FROM ${routineTriggerEventBuffer}
+          WHERE ${routineTriggerEventBuffer.triggerId} = ${routineEventTriggers.id}
+        )`,
+      })
+      .from(routineEventTriggers)
+      .where(
+        and(
+          eq(routineEventTriggers.companyId, companyId),
+          eq(routineEventTriggers.routineId, routineId),
+          eq(routineEventTriggers.enabled, true),
+        ),
+      );
+    let hasPendingWork = false;
+    const now = new Date();
+    for (const trig of enabledTriggers) {
+      if (trig.nextFlushAt !== null) {
+        hasPendingWork = true;
+      } else if (trig.hasBufferedEvents) {
+        await executor
+          .update(routineEventTriggers)
+          .set({ nextFlushAt: now, updatedAt: now })
+          .where(eq(routineEventTriggers.id, trig.id));
+        hasPendingWork = true;
+      }
+    }
+    if (hasPendingWork) {
+      await notifyDeliveryWork(executor, DELIVERY_QUEUES.coordinationDeadlines, companyId);
+    }
+  }
+
   async function updateRoutineTouchedState(input: {
     routineId: string;
     triggerId?: string | null;
@@ -1496,9 +1545,10 @@ export function routineService(
   async function createWebhookSecret(
     companyId: string,
     routineId: string,
-    actor: Actor,
+    actor: RoutineActor,
     executor?: Db,
   ) {
+    assertSupportSessionMayMintCredentials(actor.requester);
     const secretValue = crypto.randomBytes(24).toString("hex");
     const providerId = getConfiguredSecretProvider();
     const input = {
@@ -1970,40 +2020,63 @@ export function routineService(
   }
 
 
+  type RoutineListFilters = {
+    projectId?: string | null;
+    query?: string;
+    status?: string;
+    assigneeAgentId?: string;
+    responsibleUserId?: string;
+    responsibilityId?: string;
+    ownerUserId?: string;
+    unfiled?: boolean;
+  };
+
+  function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
+    const conditions: SQL[] = [eq(routines.companyId, companyId)];
+    if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.query) {
+      const pattern = `%${filters.query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
+      conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
+    }
+    if (filters?.status) conditions.push(eq(routines.status, filters.status));
+    if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
+    if (filters?.responsibleUserId) conditions.push(eq(routines.responsibleUserId, filters.responsibleUserId));
+    const filedUnder = (responsibility: SQL) => sql`exists (
+      select 1 from ${responsibilityLinks} fl
+      join ${responsibilities} fr on fr.id = fl.responsibility_id
+      where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
+        and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
+    if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
+    if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+    return conditions;
+  }
+
   return {
     evaluateActivityGate,
     get: getRoutineById,
     getTrigger: getTriggerById,
 
+    listAutocomplete: async (
+      companyId: string,
+      filters?: RoutineListFilters,
+    ): Promise<RoutineAutocompleteItem[]> => {
+      const conditions = buildRoutineListConditions(companyId, filters);
+      return db
+        .select({
+          id: routines.id,
+          title: routines.title,
+          status: routines.status,
+        })
+        .from(routines)
+        .where(and(...conditions))
+        .orderBy(desc(routines.updatedAt), asc(routines.title));
+    },
+
     list: async (
       companyId: string,
-      filters?: {
-        projectId?: string | null;
-        query?: string;
-        status?: string;
-        assigneeAgentId?: string;
-        responsibleUserId?: string;
-        responsibilityId?: string;
-        ownerUserId?: string;
-        unfiled?: boolean;
-      },
+      filters?: RoutineListFilters,
     ): Promise<RoutineListItem[]> => {
-      const conditions = [eq(routines.companyId, companyId)];
-      if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
-      if (filters?.query) {
-        const pattern = `%${filters.query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-        conditions.push(or(sql`${routines.title} ilike ${pattern}`, sql`coalesce(${routines.description}, '') ilike ${pattern}`)!);
-      }
-      if (filters?.status) conditions.push(eq(routines.status, filters.status));
-      if (filters?.assigneeAgentId) conditions.push(eq(routines.assigneeAgentId, filters.assigneeAgentId));
-      if (filters?.responsibleUserId) conditions.push(eq(routines.responsibleUserId, filters.responsibleUserId));
-      const filedUnder = (responsibility: SQL) => sql`exists (
-        select 1 from ${responsibilityLinks} fl
-        join ${responsibilities} fr on fr.id = fl.responsibility_id
-        where ${responsibility} and fr.company_id = ${companyId} and fr.owner_user_id = ${filters?.ownerUserId ?? null}
-          and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
-      if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
-      if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+      const conditions = buildRoutineListConditions(companyId, filters);
 
       type RawTriggerJson = {
         id: string;
@@ -2962,6 +3035,9 @@ export function routineService(
           .where(eq(routines.id, id))
           .returning();
         if (!updated) return null;
+        if (locked.status !== "active" && updated.status === "active") {
+          await wakePendingEventTriggersOnRoutineResume(txDb, updated.companyId, updated.id);
+        }
         const { routine } = await appendRoutineRevision(txDb, updated, actor, {
           changeSummary: !scheduleChanged ? "Updated routine" : fieldsMatch ? "Updated schedule" : "Updated routine and schedule",
         });
@@ -2981,7 +3057,7 @@ export function routineService(
     createTrigger: async (
       routineId: string,
       input: CreateRoutineTrigger,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial | null; revision: RoutineRevision }> => {
       const routine = await getRoutineById(routineId);
       if (!routine) throw notFound("Routine not found");
@@ -3190,7 +3266,7 @@ export function routineService(
 
     rotateTriggerSecret: async (
       id: string,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial; revision: RoutineRevision }> => {
       const existing = await getTriggerById(id);
       if (!existing) throw notFound("Routine trigger not found");
@@ -3198,6 +3274,7 @@ export function routineService(
         throw unprocessable("Only webhook triggers can rotate secrets");
       }
 
+      assertSupportSessionMayMintCredentials(actor.requester);
       const secretValue = crypto.randomBytes(24).toString("hex");
       await secretsSvc.rotate(existing.secretId, { value: secretValue }, actor);
       const { trigger, revision } = await db.transaction(async (tx) => {
@@ -3251,7 +3328,7 @@ export function routineService(
     restoreRevision: async (
       routineId: string,
       revisionId: string,
-      actor: Actor,
+      actor: RoutineActor,
     ): Promise<{
       routine: Routine;
       revision: RoutineRevision;
@@ -3345,6 +3422,9 @@ export function routineService(
           })
           .where(eq(routines.id, locked.id))
           .returning();
+        if (locked.status !== "active" && restoredRoutine?.status === "active") {
+          await wakePendingEventTriggersOnRoutineResume(txDb, locked.companyId, locked.id);
+        }
 
         const snapshotTriggerIds = new Set(snapshot.triggers.map((trigger) => trigger.id));
         if (snapshotTriggerIds.size === 0) {

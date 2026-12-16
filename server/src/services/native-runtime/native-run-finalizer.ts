@@ -1577,6 +1577,11 @@ export async function recoverCommittedNativeReviewResponse(db: Db, input: {
   return materialized !== null;
 }
 
+function unwrapSettled<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
+
 export async function finalizeNativeRun(input: {
   db: Db;
   runId: string;
@@ -1643,45 +1648,53 @@ export async function finalizeNativeRun(input: {
     }
     if (input.projectRunStatus && !input.skipCommittedRunProjection)
       await projectCommittedRun({ db: input.db, run: admittedRun, coordinator });
-    if (input.projectRunStatus && !presentationAlreadyMaterialized)
-      await materializeCommittedReviewResponse(input.db, input.runId);
-    if (input.projectRunStatus && !input.skipNativeResponsePresentation)
-      await repairCommittedNativeChatResponse(input.db, {
-        companyId: admittedRun.companyId,
-        issueId: coordinator.issueId,
-        runId: admittedRun.id,
-      });
-    if (input.projectRunStatus && !input.skipExternalConversationSettlement) {
-      await settleExternalConversation(input.db, admittedRun.companyId, coordinator.issueId).catch((err) => {
-        logger.warn({ err, runId: admittedRun.id }, "Slack conversation settlement deferred to reconciliation");
-      });
-    }
-    if (!input.skipNativeRecoveryNotices) await resolveCommittedNativeRecoveryNotices(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId });
-    if (input.projectRunStatus && !input.skipExternalAgentSettlement) {
-      const [projectedRun] = await input.db.select({
-        id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-        runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
-        runnerProfileJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.runnerProfileJson} is null then null
-          else jsonb_build_object('nativeExecutionInput', jsonb_build_object(
-            'schema', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,schema}',
-            'provider', jsonb_build_object(
-              'kind', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,kind}',
-              'binding', jsonb_build_object(
-                'companyId', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,binding,companyId}',
-                'agentId', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,binding,agentId}',
-                'bindingId', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,binding,bindingId}'
-              )
-            )
-          )) end`,
-      }).from(heartbeatRuns).where(eq(heartbeatRuns.id, admittedRun.id));
-      if (projectedRun) await reconcileMuseNativeTerminalRun(input.db, projectedRun);
-    }
+    const replayPostCommit = await Promise.allSettled([
+      (async () => {
+        if (input.projectRunStatus && !presentationAlreadyMaterialized)
+          await materializeCommittedReviewResponse(input.db, input.runId);
+        if (input.projectRunStatus && !input.skipNativeResponsePresentation)
+          await repairCommittedNativeChatResponse(input.db, {
+            companyId: admittedRun.companyId,
+            issueId: coordinator.issueId,
+            runId: admittedRun.id,
+          });
+        if (input.projectRunStatus && !input.skipExternalConversationSettlement) {
+          await settleExternalConversation(input.db, admittedRun.companyId, coordinator.issueId).catch((err) => {
+            logger.warn({ err, runId: admittedRun.id }, "Slack conversation settlement deferred to reconciliation");
+          });
+        }
+      })(),
+      !input.skipNativeRecoveryNotices
+        ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId })
+        : Promise.resolve(),
+      input.projectRunStatus && !input.skipExternalAgentSettlement
+        ? input.db.select({
+            id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+            runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
+            runnerProfileJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.runnerProfileJson} is null then null
+              else jsonb_build_object('nativeExecutionInput', jsonb_build_object(
+                'schema', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,schema}',
+                'provider', jsonb_build_object(
+                  'kind', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,kind}',
+                  'binding', jsonb_build_object(
+                    'companyId', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,binding,companyId}',
+                    'agentId', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,binding,agentId}',
+                    'bindingId', ${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,provider,binding,bindingId}'
+                  )
+                )
+              )) end`,
+          }).from(heartbeatRuns).where(eq(heartbeatRuns.id, admittedRun.id)).then(([projectedRun]) =>
+            projectedRun ? reconcileMuseNativeTerminalRun(input.db, projectedRun) : undefined,
+          )
+        : Promise.resolve(),
+    ]);
+    for (const settled of replayPostCommit) unwrapSettled(settled);
     return coordinator;
   }
   const run = await input.db.select().from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, input.runId)).limit(1).then(rows => rows[0] ?? null);
   if (!run || run.runtimeMode !== "native") throw new Error("native_finalization_run_missing");
-  const [resultRow, contractRow] = await Promise.all([
+  const [resultRow, contractRow, sourceWake] = await Promise.all([
     input.db
       .select()
       .from(nativeRunResults)
@@ -1705,6 +1718,12 @@ export async function finalizeNativeRun(input: {
       )
       .limit(1)
       .then((rows) => rows[0] ?? null),
+    run.wakeupRequestId
+      ? input.db.select({ payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId)))
+        .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
   ]);
   if (!resultRow) throw new Error("native_result_missing");
   if (!contractRow) throw new Error("native_completion_contract_missing");
@@ -1730,44 +1749,43 @@ export async function finalizeNativeRun(input: {
     envelope.normalizationDiagnostics,
   ).ignoredAttentionRequests;
 
-  const sourceWake = run.wakeupRequestId ? await input.db.select({ payload: agentWakeupRequests.payload })
-    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId),
-      eq(agentWakeupRequests.companyId, run.companyId))).then((rows) => rows[0]) : null;
   // One follow-up may repair an incomplete report. Repeated incomplete results
   // require a visible recovery action instead of an unbounded wake loop.
   const allowIncompleteContinuation = record(sourceWake?.payload).continuationIdempotencyKey !== "native-completion-incomplete";
   let supersedesAssessmentId: string | null = coordinator.assessmentId;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const savedStop = attempt === 0 ? run.resultJson : await input.db.select({ resultJson: heartbeatRuns.resultJson })
-      .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
-      .then(rows => rows[0]?.resultJson ?? run.resultJson);
+    const [savedStopSettled, authoritativeIssueSettled, classifiedAssessmentSettled] = await Promise.allSettled([
+      attempt === 0
+        ? Promise.resolve(run.resultJson)
+        : input.db.select({ resultJson: heartbeatRuns.resultJson })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+          .then(rows => rows[0]?.resultJson ?? run.resultJson),
+      input.db
+        .select()
+        .from(issues)
+        .where(
+          and(
+            eq(issues.id, coordinator.issueId),
+            eq(issues.companyId, run.companyId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+      classifyNativeEvidence({
+        db: input.db,
+        companyId: run.companyId,
+        issueId: coordinator.issueId,
+        runId: run.id,
+        contract: record(contractRow.contractJson),
+        result,
+      }),
+    ]);
+    const savedStop = unwrapSettled(savedStopSettled);
     const stopRequested = nativeRunHasStopRequest(savedStop);
-    const authoritativeIssue = await input.db
-      .select()
-      .from(issues)
-      .where(
-        and(
-          eq(issues.id, coordinator.issueId),
-          eq(issues.companyId, run.companyId),
-        ),
-      )
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
+    const authoritativeIssue = unwrapSettled(authoritativeIssueSettled);
     if (!authoritativeIssue)
       throw new Error("native_finalization_issue_missing");
-    // A status retry must rebuild ownership and evidence too. Reusing the
-    // earlier assessment can overwrite an API-bound owner or exhaust every
-    // retry after a membership change, despite reading a fresh issue version.
-    const classifiedAssessment = await classifyNativeEvidence({
-      db: input.db,
-      companyId: run.companyId,
-      issueId: coordinator.issueId,
-      runId: run.id,
-      contract: record(contractRow.contractJson),
-      result,
-    });
-    // A malformed result must not withdraw a pending review. Keep cleanup
-    // after validation while rebuilding the assessment on every status retry.
+    const classifiedAssessment = unwrapSettled(classifiedAssessmentSettled);
     if (attempt === 0) await dismissAutomaticCompletionReviews(input.db, coordinator.issueId);
     const assessment = {
       ...classifiedAssessment,
@@ -1778,92 +1796,77 @@ export async function finalizeNativeRun(input: {
         ...classifiedAssessment.ignoredAttentionRequests,
       ],
     };
-    const preservedResultFinalization = run.status !== "running"
-      ? await readPreservedNativeResultFinalization(input.db, {
-          companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-        }) : null;
-    const publishedReviewContinuation = assessment.reportedDisposition === "yielded" &&
-      isPublishedGitHubReviewCompletionContinuation(assessment.continuation)
-      ? await readPublishedGitHubReviewCompletionContinuation({ db: input.db,
-          binding: { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId } })
-      : null;
-    const externalChatResponseWaitAuthorization =
-      assessment.reportedDisposition === "yielded" &&
-      assessment.continuation?.kind === "response_wake"
-        ? isPublishedGitHubReviewCompletionContinuation(assessment.continuation)
-          ? publishedReviewContinuation?.idempotencyKey === assessment.continuation.idempotencyKey ? "authorized" : "revoked"
-          : await resolveExternalChatResponseWaitAuthorization({
-            db: input.db,
-            binding: {
-              companyId: run.companyId,
-              issueId: authoritativeIssue.id,
-              runId: run.id,
-              agentId: run.agentId,
-            },
-          })
-        : "not_applicable";
     const monitorWaitAt = scheduledIssueMonitorWait(authoritativeIssue, run.agentId);
-    const preservedMonitorWait = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-      assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
-      ? await readNativePreservedMonitorWait(input.db, {
-        companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-      }, authoritativeIssue) : null;
-    if (preservedMonitorWait && preservedMonitorWait.resultId !== resultRow.id) throw new NativeStatusRaceError();
-    const supersededReviews = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-      assessment.attentionRequests.length === 0 && (assessment.reportedDisposition === "done" ||
-        (assessment.reportedDisposition === "yielded" && (externalChatResponseWaitAuthorization === "authorized" ||
-          (assessment.continuation?.kind === "monitor" && monitorWaitAt !== null && !preservedMonitorWait))))
-      ? await findSupersededExternalReviewRequests(input.db, {
-        companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-      }) : [];
-    // A Plan-mode run that settles with a plan revision nobody was asked to
-    // review gets its review card here, whichever harness ran it and whether
-    // or not the agent remembered to open it. The card is the review gate below.
-    const planReview = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-      authoritativeIssue.workMode === "planning" && result.reportedWorkDisposition !== "done" &&
-      !isNativePlanWaitResult(result) &&
-      !readNativeReviewAssignmentContext(run.contextSnapshot)
-      ? await ensureNativePlanReviewCard(input.db, {
-          companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-        }).catch((error: unknown) => {
-          // The run already succeeded; a card that could not be opened must
-          // not fail its settlement. The task settles in its response wait and
-          // the stranded-task pass opens the card (idempotently) later.
-          logger.warn({ runId: run.id, issueId: authoritativeIssue.id, error }, "Plan review card could not be opened at settle; recovery will retry");
-          return null;
-        })
-      : null;
-    const governanceGate = await pendingNativeGovernance({
-      db: input.db,
-      companyId: run.companyId,
-      issueId: authoritativeIssue.id,
-      runId: run.id,
-      executionState: record(authoritativeIssue.executionState),
-      ignoredInteractionIds: supersededReviews.map(({ interaction }) => interaction.id),
-    });
-    const boardResponseWaitOrigin =
-      externalChatResponseWaitAuthorization === "not_applicable" &&
-      assessment.reportedDisposition === "yielded" &&
-      assessment.continuation?.kind === "response_wake" &&
-      !governanceGate
-        ? await readNativeBoardResponseWaitOrigin(input.db, {
-            companyId: run.companyId,
-            issueId: authoritativeIssue.id,
-            runId: run.id,
-            agentId: run.agentId,
+    const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
+    const childCompletionRecipient = {
+      companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId, runId: run.id,
+      sourceIntentId: typeof record(run.contextSnapshot).nativeStatusWakeIntentId === "string"
+        ? record(run.contextSnapshot).nativeStatusWakeIntentId as string : null,
+    };
+    const [
+      preservedResultSettled,
+      externalChatAuthSettled,
+      preservedMonitorWaitSettled,
+      planReviewSettled,
+      dependencyReadinessSettled,
+      resolvedInteractionSettled,
+      pauseHoldSettled,
+      nativeReviewSettled,
+      planWaitSettled,
+      failureEvidenceSettled,
+      hasPendingChildCompletionSettled,
+      monitorDeliverySettled,
+      supersededMonitorWaitSettled,
+      qualityReviewSettled,
+      executionStageApprovedSettled,
+      hasQueuedChatRequestSettled,
+    ] = await Promise.allSettled([
+      run.status !== "running"
+        ? readPreservedNativeResultFinalization(input.db, {
+            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
           })
-        : null;
-    const boardResponseWait = boardResponseWaitOrigin
-      ? await readNativeBoardResponseWaitSource(
-          input.db,
-          boardResponseWaitOrigin,
-        )
-      : null;
-    const [dependencyReadiness, resolvedInteraction, pauseHold] = await Promise.all([
-      issueService(input.db).getDependencyReadiness(
-        authoritativeIssue.id,
-        input.db,
-      ),
+        : Promise.resolve(null),
+      (async () => {
+        const publishedReviewContinuation = assessment.reportedDisposition === "yielded" &&
+          isPublishedGitHubReviewCompletionContinuation(assessment.continuation)
+          ? await readPublishedGitHubReviewCompletionContinuation({ db: input.db,
+              binding: { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId } })
+          : null;
+        const externalChatResponseWaitAuthorization: "authorized" | "revoked" | "not_applicable" =
+          assessment.reportedDisposition === "yielded" &&
+          assessment.continuation?.kind === "response_wake"
+            ? isPublishedGitHubReviewCompletionContinuation(assessment.continuation)
+              ? publishedReviewContinuation?.idempotencyKey === assessment.continuation.idempotencyKey ? "authorized" : "revoked"
+              : await resolveExternalChatResponseWaitAuthorization({
+                db: input.db,
+                binding: {
+                  companyId: run.companyId,
+                  issueId: authoritativeIssue.id,
+                  runId: run.id,
+                  agentId: run.agentId,
+                },
+              })
+            : "not_applicable";
+        return { publishedReviewContinuation, externalChatResponseWaitAuthorization };
+      })(),
+      terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+        assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
+        ? readNativePreservedMonitorWait(input.db, {
+          companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+        }, authoritativeIssue)
+        : Promise.resolve(null),
+      terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+        authoritativeIssue.workMode === "planning" && result.reportedWorkDisposition !== "done" &&
+        !isNativePlanWaitResult(result) &&
+        !reviewContext
+        ? ensureNativePlanReviewCard(input.db, {
+            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+          }).catch((error: unknown) => {
+            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, error }, "Plan review card could not be opened at settle; recovery will retry");
+            return null;
+          })
+        : Promise.resolve(null),
+      issueService(input.db).getDependencyReadiness(authoritativeIssue.id, input.db),
       acceptedInteractionFromRun({
         db: input.db,
         companyId: run.companyId,
@@ -1874,59 +1877,131 @@ export async function finalizeNativeRun(input: {
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
       assessment.hasBlockingRemainingWork))
-        ? issueTreeControlService(input.db).getActivePauseHoldGate(
-            run.companyId, authoritativeIssue.id,
-          )
+        ? issueTreeControlService(input.db).getActivePauseHoldGate(run.companyId, authoritativeIssue.id)
         : Promise.resolve(null),
+      reviewContext
+        ? getNativeReviewAssignment(input.db, {
+            companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
+            contextSnapshot: reviewContext, allowResolvedByRunId: run.id,
+          })
+        : Promise.resolve(null),
+      isNativePlanWaitResult(result)
+        ? readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
+        : Promise.resolve(null),
+      acceptedOutcome
+        ? Promise.resolve({ providerFailure: null, turnFailure: null, providerExplanation: null })
+        : readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState),
+      !reviewContext
+        ? hasPendingNativeChildCompletion(input.db, childCompletionRecipient)
+        : Promise.resolve(false),
+      assessment.reportedDisposition === "yielded" &&
+        assessment.continuation?.kind === "monitor" &&
+        authoritativeIssue.executionRunId !== run.id && authoritativeIssue.checkoutRunId !== run.id
+        ? readNativeMonitorDelivery(input.db, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id })
+        : Promise.resolve(null),
+      terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+        assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
+        ? readNativeSupersededMonitorWait(input.db, {
+          companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+        }, authoritativeIssue)
+        : Promise.resolve(null),
+      readRequiredQualityReview(input.db, authoritativeIssue),
+      executionStageApprovedByRun(input.db, run, authoritativeIssue),
+      terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
+        ? hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId })
+        : Promise.resolve(false),
     ]);
-    const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
-    const nativeReview = reviewContext ? await getNativeReviewAssignment(input.db, {
-      companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
-      contextSnapshot: reviewContext, allowResolvedByRunId: run.id,
-    }) : null;
-    const planWait = isNativePlanWaitResult(result)
-      ? await readNativePlanWait(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId })
-      : null;
-    // Loss of the authority behind this server-issued wait must never fall
-    // through to the generic response_wake auto-continuation branch.
+    const preservedResultFinalization = unwrapSettled(preservedResultSettled);
+    const { publishedReviewContinuation, externalChatResponseWaitAuthorization } = unwrapSettled(externalChatAuthSettled);
+    const preservedMonitorWait = unwrapSettled(preservedMonitorWaitSettled);
+    if (preservedMonitorWait && preservedMonitorWait.resultId !== resultRow.id) throw new NativeStatusRaceError();
+    const planReview = unwrapSettled(planReviewSettled);
+    const dependencyReadiness = unwrapSettled(dependencyReadinessSettled);
+    const resolvedInteraction = unwrapSettled(resolvedInteractionSettled);
+    const pauseHold = unwrapSettled(pauseHoldSettled);
+    const nativeReview = unwrapSettled(nativeReviewSettled);
+    const planWait = unwrapSettled(planWaitSettled);
     if (isNativePlanWaitResult(result) &&
         (!planWait || nativeSha256(planWait.result) !== nativeSha256(result))) {
       throw new Error("native_plan_wait_authority_lost");
     }
-    const { providerFailure, turnFailure, providerExplanation } = acceptedOutcome
-      ? { providerFailure: null, turnFailure: null, providerExplanation: null }
-      : await readPersistedNativeFailureEvidence(input.db, run, resultRow.turnId, envelope.terminal as PrpTerminalState);
+    const { providerFailure, turnFailure, providerExplanation } = unwrapSettled(failureEvidenceSettled);
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
         : authoritativeIssue.assigneeAgentId === run.agentId && !authoritativeIssue.assigneeUserId);
-    const childCompletionRecipient = {
-      companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId, runId: run.id,
-      sourceIntentId: typeof record(run.contextSnapshot).nativeStatusWakeIntentId === "string"
-        ? record(run.contextSnapshot).nativeStatusWakeIntentId as string : null,
-    };
-    const hasPendingChildCompletion = !reviewContext &&
-      await hasPendingNativeChildCompletion(input.db, childCompletionRecipient);
-    const monitorDelivery = assessment.reportedDisposition === "yielded" &&
-      assessment.continuation?.kind === "monitor" &&
-      authoritativeIssue.executionRunId !== run.id && authoritativeIssue.checkoutRunId !== run.id
-      ? await readNativeMonitorDelivery(input.db, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id })
-      : null;
-    const supersededMonitorWait = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-      assessment.reportedDisposition === "yielded" && assessment.continuation?.kind === "monitor"
-      ? await readNativeSupersededMonitorWait(input.db, {
-        companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
-      }, authoritativeIssue) : null;
+    const hasPendingChildCompletion = unwrapSettled(hasPendingChildCompletionSettled);
+    const monitorDelivery = unwrapSettled(monitorDeliverySettled);
+    const supersededMonitorWait = unwrapSettled(supersededMonitorWaitSettled);
     if (supersededMonitorWait && supersededMonitorWait.resultId !== resultRow.id) throw new NativeStatusRaceError();
-    const qualityReview = await readRequiredQualityReview(input.db, authoritativeIssue);
-    // The configured review stage a completion would start, decided as the
-    // issue route decides `status: "done"`. Review runs keep their own path.
+    const qualityReview = unwrapSettled(qualityReviewSettled);
+    const executionStageApproved = unwrapSettled(executionStageApprovedSettled);
+    const queuedChatRequest = unwrapSettled(hasQueuedChatRequestSettled);
     const reviewStage = isConversation(authoritativeIssue) || reviewContext
       ? { kind: "none" as const } : completionReviewStageEntry(authoritativeIssue, run.agentId);
-    await cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id));
+
+    const [
+      governanceChainSettled,
+      cancelContinuationSettled,
+      toolReceiptLimitStoppedSettled,
+      failedTurnContinuationUsedSettled,
+      publishedExternalReviewSettled,
+    ] = await Promise.allSettled([
+      (async () => {
+        const supersededReviews = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+          assessment.attentionRequests.length === 0 && (assessment.reportedDisposition === "done" ||
+            (assessment.reportedDisposition === "yielded" && (externalChatResponseWaitAuthorization === "authorized" ||
+              (assessment.continuation?.kind === "monitor" && monitorWaitAt !== null && !preservedMonitorWait))))
+          ? await findSupersededExternalReviewRequests(input.db, {
+            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
+          }) : [];
+        const governanceGate = await pendingNativeGovernance({
+          db: input.db,
+          companyId: run.companyId,
+          issueId: authoritativeIssue.id,
+          runId: run.id,
+          executionState: record(authoritativeIssue.executionState),
+          ignoredInteractionIds: supersededReviews.map(({ interaction }) => interaction.id),
+        });
+        const boardResponseWaitOrigin =
+          externalChatResponseWaitAuthorization === "not_applicable" &&
+          assessment.reportedDisposition === "yielded" &&
+          assessment.continuation?.kind === "response_wake" &&
+          !governanceGate
+            ? await readNativeBoardResponseWaitOrigin(input.db, {
+                companyId: run.companyId,
+                issueId: authoritativeIssue.id,
+                runId: run.id,
+                agentId: run.agentId,
+              })
+            : null;
+        const boardResponseWait = boardResponseWaitOrigin
+          ? await readNativeBoardResponseWaitSource(input.db, boardResponseWaitOrigin)
+          : null;
+        return { supersededReviews, governanceGate, boardResponseWaitOrigin, boardResponseWait };
+      })(),
+      cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id)),
+      terminalState !== "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
+        ? readPersistedNativeToolReceiptLimitStop(input.db, run, resultRow.turnId)
+        : Promise.resolve(false),
+      terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
+        ? isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id)
+        : Promise.resolve(false),
+      assessment.reportedDisposition === "yielded" &&
+        (externalChatResponseWaitAuthorization === "authorized" || monitorWaitAt !== null)
+        ? hasPublishedGitHubReview(input.db, {
+            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id,
+          }).then(async (published) => published || (await readInheritedGitHubReviewWait(input.db, run))?.kind === "published")
+        : Promise.resolve(false),
+    ]);
+    const { supersededReviews, governanceGate, boardResponseWaitOrigin, boardResponseWait } = unwrapSettled(governanceChainSettled);
+    unwrapSettled(cancelContinuationSettled);
+    const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
+    const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
+    const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
-      executionStageApprovedByRun: await executionStageApprovedByRun(input.db, run, authoritativeIssue),
+      executionStageApprovedByRun: executionStageApproved,
       executionReviewStageStarts: reviewStage.kind === "starts",
       retiredCaseHandoffContinuation: hasRetiredCaseHandoffContinuation(result) && ownsProviderFailureDecision,
       retiredCaseHandoffSuperseded: hasRetiredCaseHandoffContinuation(result) && !ownsProviderFailureDecision,
@@ -1940,19 +2015,14 @@ export async function finalizeNativeRun(input: {
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
-      toolReceiptLimitStopped: terminalState !== "succeeded" && ownsProviderFailureDecision && !reviewContext
-        && !stopRequested && await readPersistedNativeToolReceiptLimitStop(input.db, run, resultRow.turnId),
+      toolReceiptLimitStopped,
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && result.reportedWorkDisposition === "blocked",
-      hasQueuedChatRequest: terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
-        && await hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }),
+      hasQueuedChatRequest: queuedChatRequest,
       failureRetryCount: executionFailureRetryCount(run),
-      // Only the task's current owner may turn its own failed continuation
-      // into a blocker; the committer rechecks that under the issue lock.
-      failedTurnContinuationUsed: terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
-        && await isFailedTurnContinuationRun(input.db, run, authoritativeIssue.id),
+      failedTurnContinuationUsed,
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
         && assessment.continuation?.idempotencyKey === toolCallLoopContinuationKey(run.id)
         && !stopRequested,
@@ -1972,11 +2042,7 @@ export async function finalizeNativeRun(input: {
       governanceResolvedForRun: resolvedInteraction !== null,
       externalChatResponseWaitAuthorization,
       hasUnprovenPreservedResultStatus: preservedResultFinalization?.statusRestoration === "unproven",
-      publishedExternalReview: assessment.reportedDisposition === "yielded" &&
-        (externalChatResponseWaitAuthorization === "authorized" || monitorWaitAt !== null)
-        ? await hasPublishedGitHubReview(input.db, {
-            companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id,
-          }) || (await readInheritedGitHubReviewWait(input.db, run))?.kind === "published" : false,
+      publishedExternalReview,
       boardResponseWaitAuthorized: boardResponseWait !== null,
       boardResponseWaitOrigin: boardResponseWaitOrigin !== null,
       isConversation: isConversation(authoritativeIssue),
@@ -2306,33 +2372,44 @@ export async function finalizeNativeRun(input: {
         return after ? { before, after } : null;
       });
       const updatedRun = projection?.after;
-      if (
-        input.projectRunStatus &&
-        !alreadyEmittedByCommittedDecision &&
-        projection && projection.after.status !== projection.before.status
-      ) {
-        await emitAgentTaskRun(input.db, projection.after);
-        void reportRunFailure(input.db, projection.after);
-      } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
-        && isNewTerminalRunFailure(projection.before, projection.after)) {
-        void emitAgentTaskRun(input.db, projection.after);
-        void reportRunFailure(input.db, projection.after);
-      }
-      if (input.projectRunStatus)
-        await materializeCommittedReviewResponse(input.db, input.runId);
-      if (input.projectRunStatus && finalizationPhase === "committed" && !input.skipNativeResponsePresentation)
-        await repairCommittedNativeChatResponse(input.db, {
-          companyId: run.companyId,
-          issueId: coordinator.issueId,
-          runId: run.id,
-        });
-      if (input.projectRunStatus && finalizationPhase === "committed" && !input.skipExternalConversationSettlement) {
-        await settleExternalConversation(input.db, run.companyId, coordinator.issueId).catch((err) => {
-          logger.warn({ err, runId: run.id }, "Slack conversation settlement deferred to reconciliation");
-        });
-      }
-      if (finalizationPhase === "committed" && !input.skipNativeRecoveryNotices) await resolveCommittedNativeRecoveryNotices(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId });
-      if (input.projectRunStatus && updatedRun && !input.skipExternalAgentSettlement) await reconcileMuseNativeTerminalRun(input.db, updatedRun);
+      const postCommitSettled = await Promise.allSettled([
+        (async () => {
+          if (
+            input.projectRunStatus &&
+            !alreadyEmittedByCommittedDecision &&
+            projection && projection.after.status !== projection.before.status
+          ) {
+            await emitAgentTaskRun(input.db, projection.after);
+            void reportRunFailure(input.db, projection.after);
+          } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
+            && isNewTerminalRunFailure(projection.before, projection.after)) {
+            void emitAgentTaskRun(input.db, projection.after);
+            void reportRunFailure(input.db, projection.after);
+          }
+        })(),
+        (async () => {
+          if (input.projectRunStatus)
+            await materializeCommittedReviewResponse(input.db, input.runId);
+          if (input.projectRunStatus && finalizationPhase === "committed" && !input.skipNativeResponsePresentation)
+            await repairCommittedNativeChatResponse(input.db, {
+              companyId: run.companyId,
+              issueId: coordinator.issueId,
+              runId: run.id,
+            });
+          if (input.projectRunStatus && finalizationPhase === "committed" && !input.skipExternalConversationSettlement) {
+            await settleExternalConversation(input.db, run.companyId, coordinator.issueId).catch((err) => {
+              logger.warn({ err, runId: run.id }, "Slack conversation settlement deferred to reconciliation");
+            });
+          }
+        })(),
+        finalizationPhase === "committed" && !input.skipNativeRecoveryNotices
+          ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId })
+          : Promise.resolve(),
+        input.projectRunStatus && updatedRun && !input.skipExternalAgentSettlement
+          ? reconcileMuseNativeTerminalRun(input.db, updatedRun)
+          : Promise.resolve(),
+      ]);
+      for (const settled of postCommitSettled) unwrapSettled(settled);
       return {
         ...coordinator,
         phase: finalizationPhase,
