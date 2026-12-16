@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  isOutsideFolderError, readFileWithinFolder, removeWithinFolder, resolveWithinFolder, withParentFolder, writeFileWithinFolder,
+  createFolderWithinFolder, createLinkWithinFolder, findWithinFolder, isOutsideFolderError, listWithinFolder, readFileWithinFolder,
+  readLinkWithinFolder, removeWithinFolder, writeFileWithinFolder,
 } from "./folder-files.js";
 
 describe("folder files", () => {
@@ -49,6 +50,8 @@ describe("folder files", () => {
     await fs.symlink("b", path.join(root, "a/chain"));
     await fs.symlink(outside, path.join(root, "outside"));
     expect((await readFileWithinFolder(root, "inside/chain/file", "inside")).bytes.toString()).toBe("root");
+    expect(await findWithinFolder(root, "inside/chain", "inside")).toEqual({ relative: "a/b", kind: "folder" });
+    expect(await listWithinFolder(root, "a")).toEqual(expect.arrayContaining([{ name: "b", kind: "folder" }, { name: "chain", kind: "link" }]));
     await expect(readFileWithinFolder(root, "inside/chain/file")).rejects.toMatchObject({ leadsOutside: false });
     for (const links of ["inside", "none"] as const) {
       await expect(readFileWithinFolder(root, "outside/a/b/file", links)).rejects.toMatchObject({ leadsOutside: true });
@@ -65,31 +68,70 @@ describe("folder files", () => {
     expect(await fs.readFile(path.join(root, "a/b/file"), "utf8")).toBe("root");
   });
 
-  it("refuses a file when its folder becomes a link between the check and the opening", async () => {
-    const open = fs.open.bind(fs);
-    vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
-      if (file === path.join(root, "a/b/file")) {
-        await fs.rename(path.join(root, "a"), path.join(root, "old"));
-        await fs.symlink(path.join(outside, "a"), path.join(root, "a"));
-      }
-      return open(file, flags, mode);
-    });
-    await refused(readFileWithinFolder(root, "a/b/file"));
-  });
+  const snapshot = async (folder: string): Promise<string[]> => {
+    const entries = await fs.readdir(folder, { recursive: true, withFileTypes: true });
+    return Promise.all(entries.map(async (entry) => {
+      const target = path.join(entry.parentPath, entry.name);
+      const stat = await fs.lstat(target, { bigint: true });
+      return `${target} ${stat.ino} ${stat.mode} ${stat.mtimeNs} ${entry.isFile() ? await fs.readFile(target, "utf8") : ""}`;
+    })).then((lines) => lines.sort());
+  };
+  const STEPS = ["realpath", "lstat", "open", "readdir", "mkdir", "unlink", "rmdir", "readlink", "symlink"] as const;
 
-  it.skipIf(process.platform !== "linux")("changes the checked folder when its path becomes a link during the change", async () => {
-    await withParentFolder(root, "a/b/file", {}, async (target) => {
-      await fs.rename(path.join(root, "a"), path.join(root, "old"));
-      await fs.symlink(path.join(outside, "a"), path.join(root, "a"));
-      await fs.rm(target);
+  const operations: Array<[string, "any" | "linux", () => Promise<unknown>]> = [
+    ["find", "any", () => findWithinFolder(root, "a/b/file")],
+    ["read", "any", () => readFileWithinFolder(root, "a/b/file").then(({ bytes }) => bytes.toString())],
+    ["read through a link inside", "any", () => readFileWithinFolder(root, "inside/b/file", "inside").then(({ bytes }) => bytes.toString())],
+    ["list", "any", () => listWithinFolder(root, "a/b")],
+    ["list through a link inside", "any", () => listWithinFolder(root, "inside/b", "inside")],
+    ["read a link", "linux", () => readLinkWithinFolder(root, "a/b/link")],
+    ["write", "linux", () => writeFileWithinFolder(root, "a/b/file", Buffer.from("changed"), 0o600)],
+    ["write a new file", "linux", () => writeFileWithinFolder(root, "a/b/c/new", Buffer.from("changed"), 0o600)],
+    ["create a folder", "linux", () => createFolderWithinFolder(root, "a/b/c/d")],
+    ["create a link", "linux", () => createLinkWithinFolder(root, "a/b/new-link", "file")],
+    ["remove a file", "linux", () => removeWithinFolder(root, "a/b/file")],
+    ["remove a folder", "linux", () => removeWithinFolder(root, "a", { recursive: true })],
+  ];
+
+  it.each(operations.filter(([, platform]) => platform === "any" || process.platform === "linux").flatMap(([name, , run]) =>
+    ["a", "a/b"].map((swapped) => [name, swapped, run] as const)))(
+    "does not %s outside when %s becomes a link at any step", async (_name, swapped, run) => {
+      let total = 0;
+      for (let step = 0; ; step += 1) {
+        await fs.rm(root, { recursive: true, force: true });
+        await fs.mkdir(path.join(root, "a/b"), { recursive: true });
+        await fs.writeFile(path.join(root, "a/b/file"), "root");
+        await fs.symlink("file", path.join(root, "a/b/link"));
+        await fs.symlink("a", path.join(root, "inside"));
+        await fs.rm(path.join(outside, "a/b/link"), { force: true });
+        await fs.symlink("OUTSIDE", path.join(outside, "a/b/link"));
+        await fs.writeFile(path.join(outside, "a/b/OUTSIDE"), "outside");
+        const before = await snapshot(outside);
+        const [rename, symlink] = [fs.rename.bind(fs), fs.symlink.bind(fs)];
+        let count = 0;
+        for (const method of STEPS) {
+          const original = (fs[method] as (...args: unknown[]) => Promise<unknown>).bind(fs);
+          vi.spyOn(fs, method).mockImplementation((async (...args: unknown[]) => {
+            if (count++ === step) {
+              await rename(path.join(root, swapped), path.join(root, "old")).catch(() => {});
+              await symlink(path.join(outside, swapped), path.join(root, swapped)).catch(() => {});
+            }
+            return original(...args);
+          }) as never);
+        }
+        const result = await run().catch((error: Error) => error.message);
+        vi.restoreAllMocks();
+        expect(await snapshot(outside), `step ${step}`).toEqual(before);
+        expect(JSON.stringify(result) ?? "", `step ${step}`).not.toMatch(/OUTSIDE|"outside"/);
+        if (count <= step) break;
+        total += 1;
+      }
+      expect(total).toBeGreaterThan(3);
     });
-    expect(await fs.readFile(path.join(outside, "a/b/file"), "utf8")).toBe("outside");
-    expect(await fs.readdir(path.join(root, "old/b"))).toEqual([]);
-  });
 
   it("accepts a root that is a link, and does not wait for a named pipe", async () => {
     await fs.symlink(root, path.join(base, "alias"));
-    expect(await resolveWithinFolder(path.join(base, "alias"), "a/b/file")).toBe(path.join(root, "a/b/file"));
+    expect(await findWithinFolder(path.join(base, "alias"), "a/b/file")).toEqual({ relative: "a/b/file", kind: "file" });
     execFileSync("mkfifo", [path.join(root, "pipe")]);
     await expect(readFileWithinFolder(root, "pipe")).rejects.toMatchObject({ code: "EINVAL" });
   });

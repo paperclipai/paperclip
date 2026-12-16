@@ -15,15 +15,15 @@ import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-
 import { isOutsideFolderError } from "@paperclipai/adapter-utils/folder-files";
 import {
   assertSkillFileChangeable, assertSkillPathInside, copySkillFolderEntry, describeLeftOutSkillFiles, describeLeftOutSkillFolder,
-  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, listSkillFolder, readSkillFolderFile, removeFromSkillFolder, resolveSkillDirectory,
-  skillFileLinkError, writeSkillFolderFile,
+  findProjectFolder, isSkillPathOutside, isUsableSkillFolder, listSkillFolder, listSkillFolderEntries, readSkillFolderFile, removeFromSkillFolder,
+  skillFolderInProject, skillLinksError, walkSkillFolder, skillFileLinkError, writeSkillFolderFile,
   type LeftOutSkillFile, type SkillFolder,
 } from "./project-skill-files.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { logger } from "../middleware/logger.js";
 import { isStorageUnavailableError } from "../storage/storage-unavailable.js";
-import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec } from "./runtime-skill-cache.js";
+import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec, runtimeSkillFilesCacheSpec } from "./runtime-skill-cache.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -1367,20 +1367,6 @@ function readInlineSkillImports(companyId: string, files: Record<string, string>
   return imports;
 }
 
-async function walkLocalFiles(root: string, current: string, out: string[]) {
-  const entries = await fs.readdir(current, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") continue;
-    const absolutePath = path.join(current, entry.name);
-    if (entry.isDirectory()) {
-      await walkLocalFiles(root, absolutePath, out);
-      continue;
-    }
-    if (!entry.isFile()) continue;
-    out.push(normalizePortablePath(path.relative(root, absolutePath)));
-  }
-}
-
 async function statPath(targetPath: string) {
   return fs.stat(targetPath).catch(() => null);
 }
@@ -1484,6 +1470,10 @@ function projectSkillImportFailureReason(error: unknown) {
   if (message.includes("outside workspace root")) return "Project skill candidate resolves outside the workspace.";
   if (message.includes("No SKILL.md file")) return "Project skill candidate does not contain a readable SKILL.md file.";
   return "Project skill candidate could not be read.";
+}
+
+function isProjectRootSkillPath(relativePath: string): boolean {
+  return relativePath === "SKILL.md" || PROJECT_ROOT_SKILL_SUBDIRECTORIES.some((name) => relativePath === name || relativePath.startsWith(`${name}/`));
 }
 
 async function collectLocalSkillInventory(
@@ -1641,6 +1631,7 @@ export async function readLocalSkillImportFromDirectory(
     inventoryMode?: LocalSkillInventoryMode;
     metadata?: Record<string, unknown> | null;
     workspaceRoot?: string;
+    folder?: SkillFolder;
   },
 ): Promise<ImportedSkill> {
   const resolvedSkillDir = path.resolve(skillDir);
@@ -1648,7 +1639,7 @@ export async function readLocalSkillImportFromDirectory(
   if (options?.workspaceRoot) {
     await validateProjectSkillImportPath(resolvedSkillDir, options.workspaceRoot, inventoryMode);
   }
-  const folder: SkillFolder = { directory: resolvedSkillDir,
+  const folder: SkillFolder = options?.folder ?? { directory: resolvedSkillDir,
     project: options?.workspaceRoot ? await findProjectFolder(resolvedSkillDir, [options.workspaceRoot], "none") : null };
   const markdown = (await readSkillFolderFile(folder, "SKILL.md")).bytes.toString("utf8");
   const parsed = parseFrontmatterMarkdown(markdown);
@@ -1795,7 +1786,9 @@ async function readLocalSkillImports(
       ...(parsedMetadata ?? {}),
       sourceKind: "local_path",
     };
-    const inventory = await collectLocalSkillInventory(folder, "project_root");
+    const links: LeftOutSkillFile[] = [];
+    const inventory = await collectLocalSkillInventory(folder, "project_root", links);
+    if (links.length > 0) throw skillLinksError(sourceDir, links);
     return [{
       key: deriveCanonicalSkillKey(companyId, {
         slug,
@@ -1819,8 +1812,10 @@ async function readLocalSkillImports(
   }
 
   const root = resolvedPath;
+  const rootFolder = await folderAt(root);
   const allFiles: string[] = [];
-  await walkLocalFiles(root, root, allFiles);
+  const links: string[] = [];
+  await walkSkillFolder(rootFolder, "", allFiles, links).catch((error) => { throw skillFileLinkError(error); });
   const skillPaths = allFiles.filter((entry) => path.posix.basename(entry).toLowerCase() === "skill.md");
   if (skillPaths.length === 0) {
     throw unprocessable("No SKILL.md files were found in the provided path.");
@@ -1829,6 +1824,8 @@ async function readLocalSkillImports(
   const imports: ImportedSkill[] = [];
   for (const skillPath of skillPaths) {
     const skillDir = path.posix.dirname(skillPath);
+    const skillLinks = links.filter((entry) => skillDir === "." ? isProjectRootSkillPath(entry) : entry.startsWith(`${skillDir}/`));
+    if (rootFolder.project && skillLinks.length > 0) throw skillLinksError(path.join(root, skillDir), skillLinks.map((entry) => ({ path: entry, isOutside: false })));
     const inventory = allFiles
       .filter((entry) => entry === skillPath || entry.startsWith(`${skillDir}/`))
       .map((entry) => {
@@ -1839,7 +1836,10 @@ async function readLocalSkillImports(
         };
       })
       .sort((left, right) => left.path.localeCompare(right.path));
-    const imported = await readLocalSkillImportFromDirectory(companyId, path.join(root, skillDir));
+    const imported = await readLocalSkillImportFromDirectory(companyId, path.join(root, skillDir), {
+      folder: { directory: path.join(root, skillDir), project: rootFolder.project && {
+        ...rootFolder.project, relative: path.posix.join(rootFolder.project.relative, skillDir) } },
+    });
     imported.fileInventory = inventory;
     imported.trustLevel = deriveTrustLevel(inventory);
     imports.push(imported);
@@ -2683,32 +2683,16 @@ async function collectSkillFileBytes(folder: SkillFolder): Promise<{
 }> {
   const files: Array<{ path: string; bytes: Buffer; sizeBytes: number; kind: CompanySkillFileInventoryEntry["kind"] }> = [];
   const findings: CompanySkillAuditFinding[] = [];
-  const directory = await resolveSkillDirectory(folder);
-  if (!directory) {
+  if (await isSkillPathOutside(folder)) {
     findings.push({ code: "symlink", severity: "error", message: "The skill folder points outside the project.", path: null });
     return { files, findings };
   }
 
-  const root = path.resolve(directory);
-
   async function visit(current: string) {
-    const entries = await fs.readdir(current, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-      const absolutePath = path.resolve(current, entry.name);
-      const relativePath = normalizePortablePath(path.relative(root, absolutePath));
-      if (!relativePath || relativePath.split("/").includes("..") || path.isAbsolute(relativePath)) {
-        findings.push({
-          code: "path_out_of_tree",
-          severity: "error",
-          message: "Resolved file path is outside the skill directory.",
-          path: relativePath || null,
-        });
-        continue;
-      }
-
-      const lstat = await fs.lstat(absolutePath).catch(() => null);
-      if (!lstat) continue;
-      if (lstat.isSymbolicLink()) {
+    const entries = await listSkillFolderEntries(folder, current).catch(() => []);
+    for (const { name, kind } of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+      const relativePath = current ? `${current}/${name}` : name;
+      if (kind === "link") {
         findings.push({
           code: "symlink",
           severity: "error",
@@ -2717,22 +2701,22 @@ async function collectSkillFileBytes(folder: SkillFolder): Promise<{
         });
         continue;
       }
-      if (lstat.isDirectory()) {
-        await visit(absolutePath);
+      if (kind === "folder") {
+        await visit(relativePath);
         continue;
       }
-      if (!lstat.isFile()) continue;
+      if (kind !== "file") continue;
       const { bytes } = await readSkillFolderFile(folder, relativePath);
       files.push({
         path: relativePath,
         bytes,
-        sizeBytes: lstat.size,
+        sizeBytes: bytes.length,
         kind: classifyInventoryKind(relativePath),
       });
     }
   }
 
-  await visit(root);
+  await visit("");
   files.sort((left, right) => {
     if (left.path === "SKILL.md") return -1;
     if (right.path === "SKILL.md") return 1;
@@ -3208,27 +3192,51 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   const agents = agentService(db);
   const projects = projectService(db);
 
-  async function listProjectRoots(companyId: string): Promise<string[]> {
-    const rows = await db.select({ cwd: projectWorkspaces.cwd }).from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId));
+  async function listProjectRoots(companyId: string, database: DbOrTransaction): Promise<string[]> {
+    const rows = await database.select({ cwd: projectWorkspaces.cwd }).from(projectWorkspaces).where(eq(projectWorkspaces.companyId, companyId));
     return rows.flatMap(({ cwd }) => cwd?.trim() ? [cwd] : []);
+  }
+
+  function projectRootsOnce(companyId: string, database: DbOrTransaction): () => Promise<string[]> {
+    let roots: Promise<string[]> | undefined;
+    return () => roots ??= listProjectRoots(companyId, database);
+  }
+
+  async function localSkillFolder(companyId: string, directory: string, roots: () => Promise<string[]>, mustBeKnown = false): Promise<SkillFolder> {
+    if (await isInManagedSkills(companyId, directory)) return { directory, project: null };
+    return skillFolderInProject(directory, await projectRootsFor(companyId, directory, roots), { links: "inside", mustBeKnown });
+  }
+
+  async function isInManagedSkills(companyId: string, directory: string): Promise<boolean> {
+    const managedRoot = resolveManagedSkillsRoot(companyId);
+    const real = await fs.realpath(directory).catch(() => null);
+    return real ? pathIsContained(await fs.realpath(managedRoot).catch(() => managedRoot), real) : pathIsContained(managedRoot, directory);
+  }
+
+  async function projectRootsFor(companyId: string, directory: string, roots: () => Promise<string[]>): Promise<string[]> {
+    const real = await fs.realpath(directory).catch(() => directory);
+    return [...await roots(), ...managedProjectRoots(companyId, directory), ...managedProjectRoots(companyId, real)];
+  }
+
+  async function localImportPath(companyId: string, source: string): Promise<string> {
+    const written = path.resolve(source);
+    const isKnown = pathIsContained(resolveManagedSkillsRoot(companyId), written) && await isInManagedSkills(companyId, written)
+      || await findProjectFolder(written, await projectRootsFor(companyId, written, projectRootsOnce(companyId, db)), "inside");
+    return isKnown ? written : fs.realpath(written);
   }
 
   async function skillFolder(
     skill: Pick<CompanySkill, "companyId" | "key" | "sourceType" | "sourceLocator" | "metadata">,
+    roots: () => Promise<string[]>,
   ): Promise<SkillFolder | null> {
     const directory = normalizeSkillDirectory(skill as SkillSourceInfoTarget);
     if (!directory) return null;
     const sourceKind = asString(skill.metadata?.sourceKind);
-    if (skill.sourceType !== "local_path" || sourceKind === "managed_local" || sourceKind === "paperclip_bundled"
-      || directory.startsWith(`${resolveManagedSkillsRoot(skill.companyId)}${path.sep}`)) return { directory, project: null };
-    if (sourceKind === "project_scan") {
-      const workspaceCwd = asString(skill.metadata?.workspaceCwd);
-      const project = workspaceCwd ? await findProjectFolder(directory, [workspaceCwd], "none") : null;
-      return { directory, project: project ?? { root: directory, relative: "", links: "none" } };
-    }
-    return { directory, project: await findProjectFolder(directory, [
-      ...await listProjectRoots(skill.companyId), ...managedProjectRoots(skill.companyId, directory),
-    ], "inside") };
+    if (skill.sourceType !== "local_path" || sourceKind === "managed_local" || sourceKind === "paperclip_bundled") return { directory, project: null };
+    const workspaceCwd = sourceKind === "project_scan" ? asString(skill.metadata?.workspaceCwd) : null;
+    if (sourceKind === "project_scan") return skillFolderInProject(directory, [...await roots(), ...(workspaceCwd ? [workspaceCwd] : [])],
+      { links: "none", mustBeKnown: true });
+    return localSkillFolder(skill.companyId, directory, roots);
   }
 
   async function assertLocalImportSourceAllowed(companyId: string, source: string) {
@@ -3645,9 +3653,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (externalSkills.length === 0) return false;
 
     const missingIds = new Set(await findMissingLocalSkillIds(externalSkills));
+    const roots = projectRootsOnce(companyId, db);
     for (const skill of externalSkills.filter(({ id }) => missingIds.has(id))) {
-      const folder = await skillFolder({ ...skill, companyId });
-      if (folder && await isSkillPathOutside(folder, "SKILL.md")) missingIds.delete(skill.id);
+      const folder = await skillFolder({ ...skill, companyId }, roots);
+      const isThere = folder && await fs.lstat(path.join(folder.directory, "SKILL.md")).then(() => true, () => false);
+      if (isThere && await isSkillPathOutside(folder, "SKILL.md")) missingIds.delete(skill.id);
     }
     const usedSkillKeys = missingIds.size > 0
       ? (preloaded?.usedSkillKeys ?? await loadUsedSkillKeysForReconcile(companyId))
@@ -3658,7 +3668,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const metadata = getMissingSourceMarker(skill.metadata)
           ? withoutMissingSourceMarker(skill.metadata)
           : skill.metadata;
-        const folder = await skillFolder({ ...skill, companyId });
+        const folder = await skillFolder({ ...skill, companyId }, roots);
         const nextInventory = folder
           ? await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill)).catch(() => null)
           : null;
@@ -4197,7 +4207,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     if (skill.sourceType !== "catalog" && skill.sourceType !== "local_path") {
       throw unprocessable("Only local-path and catalog-managed company skills support audit.");
     }
-    return auditInstalledSkillBytes(skill, true, await skillFolder(skill));
+    return auditInstalledSkillBytes(skill, true, await skillFolder(skill, projectRootsOnce(companyId, db)));
   }
 
   async function auditSkill(companyId: string, skillId: string): Promise<CompanySkillAuditResult | null> {
@@ -4315,13 +4325,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       if (!version) throw notFound("Skill version not found");
       return runtimeVersionInventory(companyId, version);
     }
+    const roots = projectRootsOnce(companyId, db);
     if (skill.sourceType === "local_path" && skill.sourceLocator) {
-      const folder = (await skillFolder(skill))!;
+      const folder = (await skillFolder(skill, roots))!;
       return readSkillInventory(folder, await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill)), skill.markdown);
     }
     const out: CompanySkillVersionFileInventoryEntry[] = [];
     for (const entry of skill.fileInventory) {
-      const detail = await readLoadedSkillFile(skill, entry.path);
+      const detail = await readLoadedSkillFile(skill, entry.path, roots);
       if (!detail) continue;
       out.push({
         path: detail.path,
@@ -4970,7 +4981,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const skill = await getById(companyId, skillId);
     if (!skill) return null;
     const audit = skill.sourceType === "catalog" || skill.sourceType === "local_path"
-      ? (skill.currentVersionId && skill.sourceType === "catalog" ? await auditSkill(companyId, skill.id) : await auditInstalledSkillBytes(skill, true, await skillFolder(skill)))
+      ? (skill.currentVersionId && skill.sourceType === "catalog" ? await auditSkill(companyId, skill.id) : await auditInstalledSkillBytes(skill, true, await skillFolder(skill, projectRootsOnce(companyId, db))))
       : null;
     const metadata = getSkillMeta(skill);
     const statusMeta = {
@@ -5077,10 +5088,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     if (!skill) return null;
 
-    return readLoadedSkillFile(skill, relativePath);
+    return readLoadedSkillFile(skill, relativePath, projectRootsOnce(companyId, db));
   }
 
-  async function readLoadedSkillFile(skill: CompanySkill, relativePath: string): Promise<CompanySkillFileDetail> {
+  async function readLoadedSkillFile(skill: CompanySkill, relativePath: string, roots: () => Promise<string[]>): Promise<CompanySkillFileDetail> {
     const normalizedPath = normalizePortablePath(relativePath || "SKILL.md");
     if (skill.currentVersionId && (skill.sourceType !== "local_path" || skill.metadata?.skillSourceId || skill.metadata?.sourceKind === "paperclip_bundled")) {
       const version = await readVersionMetadata(skill.companyId, skill.id, skill.currentVersionId);
@@ -5098,7 +5109,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         editable: deriveSkillSourceInfo(skill).editable && file.encoding !== "base64" };
     }
     if (skill.sourceType === "managed") throw unprocessable("Managed skill has no committed version.");
-    const folder = await skillFolder(skill);
+    const folder = await skillFolder(skill, roots);
     if (folder) await assertSkillPathInside(folder, normalizedPath);
     const fileEntry = skill.fileInventory.find((entry) => entry.path === normalizedPath);
     if (!fileEntry) throw notFound("Skill file not found");
@@ -5320,7 +5331,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function refreshEditedSkillInventory(skill: CompanySkill, tx: DbOrTransaction) {
-    const folder = (await skillFolder(skill))!;
+    const folder = (await skillFolder(skill, projectRootsOnce(skill.companyId, tx)))!;
     const inventory = await readSkillInventory(folder,
       await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill)), skill.markdown);
     await tx.update(companySkills).set({
@@ -5396,7 +5407,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
 
       const normalizedPath = normalizePortablePath(relativePath);
-      const folder = await skillFolder(skill);
+      const folder = await skillFolder(skill, projectRootsOnce(companyId, tx));
       if (!folder) throw notFound("Skill file not found");
       await assertSkillFileChangeable(folder, normalizedPath);
 
@@ -5444,7 +5455,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         }
 
         const updated = await getById(companyId, skillId, tx);
-        const detail = updated ? await readLoadedSkillFile(updated, normalizedPath) : null;
+        const detail = updated ? await readLoadedSkillFile(updated, normalizedPath, projectRootsOnce(companyId, tx)) : null;
         if (!detail) throw notFound("Skill file not found");
         await format.afterUpdate?.(updated?.currentVersionId ?? null);
         return detail;
@@ -5526,7 +5537,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           throw unprocessable("SKILL.md cannot be deleted.");
         }
 
-        const folder = await skillFolder(skill);
+        const folder = await skillFolder(skill, projectRootsOnce(companyId, tx));
         if (!folder) throw notFound("Skill file not found");
 
         // Keep the entire subtree, including unlisted files and empty folders.
@@ -5615,7 +5626,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       throw unprocessable(status?.reason ?? "This skill does not support updates.");
     }
     if (skill.sourceType === "catalog" || skill.sourceType === "local_path") {
-      const audit = skill.sourceType === "catalog" && skill.currentVersionId ? (await auditSkill(companyId, skill.id))! : await auditInstalledSkillBytes(skill, true, await skillFolder(skill));
+      const audit = skill.sourceType === "catalog" && skill.currentVersionId ? (await auditSkill(companyId, skill.id))! : await auditInstalledSkillBytes(skill, true, await skillFolder(skill, projectRootsOnce(companyId, db)));
       await persistAuditMetadata(skill, audit);
       if (audit.verdict === "fail") {
         throw unprocessable("Skill update is blocked by hard-stop audit findings.", {
@@ -6559,13 +6570,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       warnings: candidateAudit.findings.map(finding => finding.message) };
   }
 
-  async function writeRuntimeSkillFiles(companyId: string, skill: CompanySkill, files: CompanySkillVersionFileInventoryEntry[]) {
-    const skillDir = resolveRuntimeSkillMaterializedPath(companyId, skill);
-    await fs.rm(skillDir, { recursive: true, force: true });
-    for (const file of files) {
-      await writeSkillFolderFile({ directory: skillDir, project: null }, file.path, skillFileBytes(file), file.executable ? 0o755 : 0o644);
-    }
-    return skillDir;
+  async function cacheProjectSkillFiles(companyId: string, skill: CompanySkill, files: CompanySkillVersionFileInventoryEntry[]) {
+    const contents = new Map(files.map((file) => [file.path, skillFileBytes(file)]));
+    return (await resolveRuntimeSkillCache(runtimeSkillFilesCacheSpec(resolveManagedSkillsRoot(companyId), skill.id, files),
+      async (relativePath) => contents.get(relativePath)!, true,
+      async () => (await getById(companyId, skill.id))?.key === skill.key))!;
   }
 
   async function materializeRuntimeSkillFiles(companyId: string, skill: CompanySkill) {
@@ -6575,9 +6584,10 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     await fs.mkdir(skillDir, { recursive: true });
 
     let wroteSkillFile = false;
+    const roots = projectRootsOnce(companyId, db);
     for (const entry of skill.fileInventory) {
       const normalizedPath = normalizePortablePath(entry.path);
-      const detail = await readLoadedSkillFile(skill, normalizedPath);
+      const detail = await readLoadedSkillFile(skill, normalizedPath, roots);
       const content = detail?.content ?? (normalizedPath === "SKILL.md" ? skill.markdown : null);
       if (content === null) throw unprocessable("Declared skill file is unavailable");
       const resolved = resolveVersionSnapshotPath(skillDir, entry.path);
@@ -6628,6 +6638,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     companyId: string,
     skill: CompanySkill,
     options: RuntimeSkillEntryOptions,
+    roots: () => Promise<string[]>,
   ): Promise<RuntimeSkillSourceResolution | null> {
     if (remoteSourceUnavailable(skill) && !options.versionSelections?.get(skill.key)) {
       return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill), detail: buildMissingRuntimeSourceDetail(skill) };
@@ -6680,22 +6691,26 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
         detail: "This installation has no committed version. Complete legacy conversion before execution." };
     }
-    const folder = await skillFolder(skill);
+    const folder = await skillFolder(skill, roots);
     if (folder && await isUsableSkillFolder(folder)) {
-      const source = folder.directory;
+      if (!folder.project) return { status: "available", source: folder.directory };
       const leftOut: LeftOutSkillFile[] = [];
-      const inventory = folder.project ? await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill), leftOut) : [];
-      if (leftOut.length === 0) return { status: "available", source };
-      const files = await readSkillInventory(folder, inventory, skill.markdown, leftOut);
-      await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, leftOut));
-      return { status: "available", source: await writeRuntimeSkillFiles(companyId, skill, files) };
+      const files = await readSkillInventory(folder,
+        await collectLocalSkillInventory(folder, inferLocalSkillInventoryMode(skill), leftOut), skill.markdown, leftOut);
+      if (leftOut.length > 0) await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, leftOut));
+      try {
+        return { status: "available", source: await cacheProjectSkillFiles(companyId, skill, files) };
+      } catch (error) {
+        return { status: "missing", source: resolveRuntimeSkillMaterializedPath(companyId, skill),
+          detail: `Failed to materialize skill files: ${error instanceof Error ? error.message : String(error)}` };
+      }
     }
 
     try {
       const cache = runtimeSkillCacheSpec(resolveManagedSkillsRoot(companyId), skill);
       if (cache) {
         const cachedSource = await resolveRuntimeSkillCache(cache,
-          async (relativePath) => (await readLoadedSkillFile(skill, relativePath)).content,
+          async (relativePath) => (await readLoadedSkillFile(skill, relativePath, roots)).content,
           options.materializeMissing !== false,
           async () => (await getById(companyId, skill.id))?.key === skill.key);
         return cachedSource
@@ -6819,6 +6834,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       return id ? [id] : [];
     }));
 
+    const roots = projectRootsOnce(companyId, db);
     const selected: Array<{ skill: CompanySkill; selection: RuntimeSkillVersionSelection; installedResolution: RuntimeSkillSourceResolution | null }> = [];
     for (let skill of skills) {
       if (selectedKeys && !selectedKeys.has(skill.key)) continue;
@@ -6826,7 +6842,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const unpinned = !options.versionSelections?.get(skill.key);
       const installedFolder = options.snapshotLatest && unpinned && skill.sourceType === "local_path"
         && skill.metadata?.sourceKind !== "paperclip_bundled"
-        ? await skillFolder(skill) : null;
+        ? await skillFolder(skill, roots) : null;
       const installedDirectory = installedFolder && await isUsableSkillFolder(installedFolder) ? installedFolder.directory : null;
       const isFolderOutside = installedFolder !== null && !installedDirectory && await isSkillPathOutside(installedFolder);
       if (isFolderOutside) await options.onFilesLeftOut?.(describeLeftOutSkillFolder(skill.name));
@@ -6843,14 +6859,15 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         // Capture installed bytes only. Older remote imports can have no
         // version yet; execution must not fetch their missing files upstream.
         const installed: RuntimeSkillSourceResolution | null = installedDirectory ? { status: "available", source: installedDirectory }
-          : await resolveRuntimeSkillSource(companyId, skill, { ...options, snapshotLatest: false, materializeMissing: false });
+          : await resolveRuntimeSkillSource(companyId, skill, { ...options, snapshotLatest: false, materializeMissing: false }, roots);
         const leftOut: LeftOutSkillFile[] = [];
         const inventory = installed?.status === "available"
           ? await collectVersionFileInventoryFromDirectory(
             installedDirectory ? installedFolder! : { directory: installed.source, project: null }, skill.markdown, leftOut)
           : (isFolderOutside || skill.fileInventory.length === 1 && skill.fileInventory[0]?.path === "SKILL.md") && skill.markdown
             ? [{ path: "SKILL.md", kind: "skill" as const, content: skill.markdown }] : null;
-        if (leftOut.length > 0) await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, leftOut));
+        const expected = inferLocalSkillInventoryMode(skill) === "project_root" ? leftOut.filter((file) => isProjectRootSkillPath(file.path)) : leftOut;
+        if (expected.length > 0) await options.onFilesLeftOut?.(describeLeftOutSkillFiles(skill.name, expected));
         if (inventory) {
           const previous = installedVersion ?? (skill.currentVersionId ? await readVersionMetadata(companyId, skill.id, skill.currentVersionId) : null);
           const previousHash = previous?.packageSnapshotId && skillVersionUsesWholePackage(previous,
@@ -6879,7 +6896,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         const sourceResolution = installedResolution ?? await resolveRuntimeSkillSource(companyId, skill, {
           ...options, ...(options.snapshotLatest ? { materializeMissing: false } : {}),
           versionSelections: new Map([[selection.key, selection.versionId]]),
-        });
+        }, roots);
         if (!sourceResolution) return null;
         return {
           key: selection.key,
@@ -7229,8 +7246,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     }
     const { skills, warnings } = local
       ? {
-        skills: (await readLocalSkillImports(companyId, parsed.resolvedSource,
-          async (directory) => ({ directory, project: await findProjectFolder(directory, await listProjectRoots(companyId), "inside") })))
+        skills: (await readLocalSkillImports(companyId, await localImportPath(companyId, parsed.resolvedSource),
+          (directory) => localSkillFolder(companyId, directory, projectRootsOnce(companyId, db), true)))
           .filter((skill) => !parsed.requestedSkillSlug || skill.slug === parsed.requestedSkillSlug),
         warnings: parsed.warnings,
       }

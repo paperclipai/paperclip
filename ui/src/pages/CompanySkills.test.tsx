@@ -30,16 +30,24 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 afterEach(() => { document.body.innerHTML = ""; });
 
 it.each<[string, ComponentType]>([["current", CompanySkills], ["production", ProductionCompanySkills]])(
-  "shows why a file cannot be opened instead of the previous file on the %s page", async (_name, Page) => {
+  "shows why a link is not used, and keeps the loaded file after any other error, on the %s page", async (_name, Page) => {
+    let refused = false;
+    let failing = false;
+    let failures = 0;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
     vi.stubGlobal("fetch", async (input: string) => {
       const url = new URL(input, "http://localhost");
       const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
       if (url.pathname.endsWith("/files")) {
-        return url.searchParams.get("path") === "SKILL.md"
+        if (failing) {
+          failures += 1;
+          return reply({ error: "The file is not available." }, 500);
+        }
+        return url.searchParams.get("path") === "SKILL.md" && !refused
           ? reply({ skillId: skill.id, path: "SKILL.md", kind: "skill", content: "previous file", language: "markdown", markdown: true, editable: true })
-          : reply({ error: ERROR }, 422);
+          : reply({ error: ERROR, code: "skill_file_outside_project" }, 422);
       }
       if (url.pathname.endsWith("/skills/skill-1")) return reply(skill);
       if (url.pathname.endsWith("/folders")) return reply({ folders: [], unfiledCount: 0, allCount: 1 });
@@ -50,7 +58,7 @@ it.each<[string, ComponentType]>([["current", CompanySkills], ["production", Pro
     const host = document.body.appendChild(document.createElement("div"));
     const root = createRoot(host);
     await act(async () => root.render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={["/skills/example/files/SKILL.md?tab=files"]}>
           <Navigate />
           <TooltipProvider>
@@ -61,6 +69,18 @@ it.each<[string, ComponentType]>([["current", CompanySkills], ["production", Pro
     ));
     await vi.waitFor(async () => { await act(async () => {}); expect(host.textContent).toContain("previous file"); }, { timeout: 5000 });
     await act(async () => go("/skills/example/files/references/note.md?tab=files"));
+    await vi.waitFor(async () => { await act(async () => {}); expect(host.textContent).toContain(ERROR); }, { timeout: 5000 });
+    expect(host.textContent).not.toContain("previous file");
+    await act(async () => go("/skills/example/files/SKILL.md?tab=files"));
+    await vi.waitFor(async () => { await act(async () => {}); expect(host.textContent).toContain("previous file"); }, { timeout: 5000 });
+    failing = true;
+    await act(async () => { await client.invalidateQueries(); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(failures).toBeGreaterThan(0);
+    expect(host.textContent).toContain("previous file");
+    failing = false;
+    refused = true;
+    await act(async () => { await client.invalidateQueries(); });
     await vi.waitFor(async () => { await act(async () => {}); expect(host.textContent).toContain(ERROR); }, { timeout: 5000 });
     expect(host.textContent).not.toContain("previous file");
     await act(async () => root.unmount());

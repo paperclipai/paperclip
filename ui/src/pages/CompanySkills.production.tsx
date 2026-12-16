@@ -25,7 +25,7 @@ import type {
   CompanySkillUpdateStatus,
   CompanySkillVersionSummary,
 } from "@paperclipai/shared";
-import { companySkillsApi } from "../api/companySkills";
+import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
 import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
@@ -4349,7 +4349,8 @@ export function CompanySkills() {
             : []),
     ]);
   }, [activeDetail, isStudioNew, routeSkillToken, setBreadcrumbs, skillFoldersQuery.data, studioForkFromId]);
-  const activeFile = fileQuery.data ?? (fileQuery.isError ? null : displayedFile);
+  const isFileRefused = isSkillFileLinkError(fileQuery.error);
+  const activeFile = isFileRefused ? null : fileQuery.data ?? (fileQuery.error ? null : displayedFile);
 
   function routeForSkill(skill: CompanySkillRouteSubject, path?: string | null) {
     return skillRoute(skill, withRouteSkill(installedSkills, skill), path);
@@ -5549,7 +5550,7 @@ export function CompanySkills() {
           selectedPath={selectedPath}
           file={activeFile}
           fileLoading={fileQuery.isLoading && !activeFile}
-          fileError={fileQuery.error?.message ?? null}
+          fileError={fileQuery.error ? describeError(fileQuery.error).body : null}
           viewMode={viewMode}
           editMode={editMode}
           draft={draft}

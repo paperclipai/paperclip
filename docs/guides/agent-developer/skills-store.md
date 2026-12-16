@@ -316,6 +316,7 @@ import them into the company library, reporting any conflicts or skips.
 Project skills only use files from their own project. If a symbolic link replaces a
 file or folder of an imported skill, Paperclip leaves the file out, and the run log
 names it. Replace the link with a real file to use it again.
+An import stops if the skill already contains a symbolic link, and names the link.
 
 ## Living with installed skills
 
