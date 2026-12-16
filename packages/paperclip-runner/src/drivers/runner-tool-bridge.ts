@@ -66,6 +66,7 @@ export interface RunnerToolBridgeOptions {
   /** Claude-only: avoid tool search for task naming and terminal disposition. */
   preloadClaudeTaskTools?: boolean;
   preserveToolNames?: boolean;
+  advertisedToolName?: (name: string) => string;
   providerToolUseIdMetaKey?: string;
   /** Runner-owned operations that are callable but never model-visible. */
   privateTools?: readonly Readonly<Record<string, unknown>>[];
@@ -275,7 +276,7 @@ export async function startRunnerToolBridge(
       }
     }
   }
-  const admittedTools = [...visibleTools, ...privateTools];
+  const admittedNames = new Map([...visibleTools, ...privateTools].map(({ name }) => [name, name]));
   const compactSchemas = options.compactToolSchemas === true;
   const servedTools = applyToolListBudget(
     visibleTools.map((tool) => {
@@ -286,9 +287,14 @@ export async function startRunnerToolBridge(
         compactSchemas,
       );
       const description = compactSchemas ? compactToolDescription(tool.description) : tool.description;
-      return inputSchema === tool.inputSchema && description === tool.description
+      const name = options.advertisedToolName?.(tool.name) ?? tool.name;
+      if (name !== tool.name) {
+        if (admittedNames.has(name)) throw new Error(`Runner tool alias ${name} collides with another tool`);
+        admittedNames.set(name, tool.name);
+      }
+      return name === tool.name && inputSchema === tool.inputSchema && description === tool.description
         ? tool
-        : { ...tool, ...(description === undefined ? {} : { description }), inputSchema };
+        : { ...tool, name, ...(description === undefined ? {} : { description }), inputSchema };
     }),
     options.toolListBudget,
     canonicalRunnerToolName,
@@ -301,7 +307,7 @@ export async function startRunnerToolBridge(
     preserveToolNames: options.preserveToolNames === true,
     visibleTools: servedTools,
     visibleToolsJson: null as string | null,
-    admittedTools: new Map(admittedTools.map((tool) => [tool.name, tool])),
+    admittedNames,
     validators,
     rejections: new RepeatedToolInputRejectionGuard(),
     diagnoseInputCoercion: inputCoercionDiagnostics(options.onDiagnostic),
@@ -374,7 +380,7 @@ export async function startRunnerToolBridge(
   return Object.freeze({
     url: typeof address === "string" ? "http://localhost/mcp" : `http://127.0.0.1:${address.port}/mcp`,
     secret,
-    admittedToolNames: Object.freeze(admittedTools.map((tool) => tool.name)),
+    admittedToolNames: Object.freeze([...admittedNames.keys()]),
     async close() {
       if (closed) return;
       closed = true;
@@ -396,7 +402,7 @@ async function handleRequest(
     preserveToolNames: boolean;
     visibleTools: RunnerToolDefinition[];
     visibleToolsJson: string | null;
-    admittedTools: Map<string, RunnerToolDefinition>;
+    admittedNames: Map<string, string>;
     validators: Map<string, ValidateFunction>;
     rejections: RepeatedToolInputRejectionGuard;
     diagnoseInputCoercion: (tool: string, callId: string, paths: string[]) => void;
@@ -519,8 +525,8 @@ async function handleRequest(
 
   const params = isRecord(message.params) ? message.params : {};
   const rawName = typeof params.name === "string" ? params.name : "";
-  const tool = context.preserveToolNames ? rawName : canonicalRunnerToolName(rawName);
-  if (!context.admittedTools.has(tool)) {
+  const tool = context.admittedNames.get(context.preserveToolNames ? rawName : canonicalRunnerToolName(rawName));
+  if (tool === undefined) {
     writeToolError(response, id, "Unsupported tool.");
     return;
   }
