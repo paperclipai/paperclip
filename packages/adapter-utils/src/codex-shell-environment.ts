@@ -10,9 +10,6 @@ const IDENTITY_KEYS = ["PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "
 // Paperclip's gh and git launchers in the shell fetch the run's GitHub credential with this capability.
 const GITHUB_LAUNCHER_KEYS = ["PAPERCLIP_GITHUB_BROKER_TOKEN", "PAPERCLIP_GITHUB_BRIDGE_TOKEN"];
 
-/** Retain the host's Windows platform paths for local Codex sandbox launches.
- * Do not project arbitrary host variables or forward host paths to remote runners.
- */
 export function codexWindowsPlatformEnvironment(
   environment: Record<string, string>,
   inherited: NodeJS.ProcessEnv,
