@@ -15,6 +15,9 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { once } from "node:events";
 import type { SkillSourceDiscoveryEvent, SkillSourceUpdateDiff } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
@@ -119,6 +122,69 @@ type SkillPolicyResourceInput =
   | SkillPolicyEvaluationResource
   | Promise<SkillPolicyEvaluationResource>
   | (() => SkillPolicyEvaluationResource | Promise<SkillPolicyEvaluationResource>);
+
+const bundledAutocompleteSkillKeysCache = new Map<string, string[]>();
+const bundledAutocompleteSkillKeysInFlight = new Map<string, Promise<string[]>>();
+
+async function readExpectedBundledSkillKeys(): Promise<string[]> {
+  const cacheKey = process.cwd();
+  const cached = bundledAutocompleteSkillKeysCache.get(cacheKey);
+  if (cached) return cached;
+  const inFlight = bundledAutocompleteSkillKeysInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const promise = (async () => {
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const roots = [
+      path.resolve(moduleDir, "../../skills"),
+      path.resolve(process.cwd(), "skills"),
+      path.resolve(moduleDir, "../../../skills"),
+    ];
+    let hadTransientError = false;
+    for (const root of roots) {
+      let entries;
+      try {
+        entries = await fs.readdir(root, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
+        continue;
+      }
+      const keys: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        try {
+          await fs.access(path.join(root, entry.name, "SKILL.md"));
+          keys.push(`paperclipai/paperclip/${entry.name.toLowerCase()}`);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") hadTransientError = true;
+        }
+      }
+      if (keys.length > 0) {
+        keys.push("paperclipai/paperclip/first-task");
+        if (!hadTransientError) {
+          bundledAutocompleteSkillKeysCache.set(cacheKey, keys);
+        }
+        return keys;
+      }
+    }
+    const fallback = ["paperclipai/paperclip/first-task"];
+    if (!hadTransientError) {
+      bundledAutocompleteSkillKeysCache.set(cacheKey, fallback);
+    }
+    return fallback;
+  })();
+
+  bundledAutocompleteSkillKeysInFlight.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    if (bundledAutocompleteSkillKeysInFlight.get(cacheKey) === promise) {
+      bundledAutocompleteSkillKeysInFlight.delete(cacheKey);
+    }
+  }
+}
 
 export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: PluginWorkerManager } = {}) {
   const router = Router();
@@ -602,30 +668,41 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
               name: companySkills.name,
               slug: companySkills.slug,
               description: companySkills.description,
+              currentVersionId: companySkills.currentVersionId,
             })
             .from(companySkills)
             .where(and(eq(companySkills.companyId, companyId), visibilityCondition))
             .orderBy(asc(companySkills.name), asc(companySkills.key));
-        let rows = await loadAutocompleteSkills();
+        let [rows, expectedBundledKeys] = await Promise.all([
+          loadAutocompleteSkills(),
+          readExpectedBundledSkillKeys(),
+        ]);
         let refreshDurationMs = 0;
-        if (rows.length === 0) {
-          const [existing] = await db
-            .select({ id: companySkills.id })
-            .from(companySkills)
-            .where(eq(companySkills.companyId, companyId))
-            .limit(1);
-          if (!existing) {
-            const refreshStart = performance.now();
-            await svc.refreshInventory(companyId);
-            refreshDurationMs = performance.now() - refreshStart;
-            rows = await loadAutocompleteSkills();
-          }
+        const existingBundledWithVersion = new Set(
+          rows.filter((row) => Boolean(row.currentVersionId)).map((row) => row.key),
+        );
+        const needsBundledRefresh =
+          rows.length === 0
+          || expectedBundledKeys.some((key) => !existingBundledWithVersion.has(key));
+        if (needsBundledRefresh) {
+          const refreshStart = performance.now();
+          await svc.refreshInventory(companyId);
+          refreshDurationMs = performance.now() - refreshStart;
+          rows = await loadAutocompleteSkills();
         }
         res.setHeader(
           "Server-Timing",
           `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
         );
-        res.json(rows);
+        res.json(
+          rows.map(({ id, key, name, slug, description }) => ({
+            id,
+            key,
+            name,
+            slug,
+            description,
+          })),
+        );
         return;
       }
       const parsedQuery = companySkillListQuerySchema.parse({

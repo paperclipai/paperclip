@@ -311,4 +311,46 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
     const afterDeleteIds = (afterDeleteRes.body as Array<{ id: string }>).map((item) => item.id);
     expect(afterDeleteIds).not.toContain(secretSkillId);
   }, 60_000);
+
+  it("repairs missing bundled skills for an existing company on view=autocomplete", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Bundled Repair");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    // Seed an existing company with a custom skill (non-empty company_skills table)
+    // and without bundled skills, simulating an upgrade that introduces a bundled skill
+    const customSkillId = randomUUID();
+    await ctx.db.insert(companySkills).values({
+      id: customSkillId,
+      companyId: company.companyId,
+      key: `company/${company.companyId}/existing-custom-skill`,
+      slug: "existing-custom-skill",
+      name: "Existing Custom Skill",
+      description: "Already present before upgrade",
+      markdown: "# Existing",
+      sourceType: "local_path",
+      trustLevel: "markdown_only",
+      compatibility: "compatible",
+      metadata: { sourceKind: "managed_local" },
+    });
+
+    const res = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+
+    const keys = (res.body as Array<{ key: string }>).map((item) => item.key);
+    expect(keys).toContain(`company/${company.companyId}/existing-custom-skill`);
+    expect(keys).toContain("paperclipai/paperclip/paperclip");
+    expect(keys).toContain("paperclipai/paperclip/first-task");
+
+    // Also repairs when a single bundled skill is missing from an already-seeded company
+    await ctx.db
+      .delete(companySkills)
+      .where(eq(companySkills.key, "paperclipai/paperclip/first-task"));
+
+    const repairedRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const repairedKeys = (repairedRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(repairedKeys).toContain("paperclipai/paperclip/first-task");
+  }, 60_000);
 });
