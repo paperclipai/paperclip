@@ -1,5 +1,5 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
-import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import {
@@ -20,6 +20,7 @@ export async function listIssueSummaries(
 ) {
   if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
   if (ids.length === 0) return [];
+  const uniqueIds = [...new Set(ids)];
   const rows = await db.select({
     id: issues.id,
     companyId: issues.companyId,
@@ -36,12 +37,12 @@ export async function listIssueSummaries(
     assigneeUserId: issues.assigneeUserId,
   }).from(issues).where(and(
     eq(issues.companyId, companyId),
-    inArray(issues.id, [...ids]),
+    sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
     isNull(issues.hiddenAt),
     readCondition,
   ));
   const byId = new Map(rows.map((row) => [row.id, row]));
-  return [...new Set(ids)].flatMap((id) => {
+  return uniqueIds.flatMap((id) => {
     const row = byId.get(id);
     return row ? [row] : [];
   });
@@ -67,7 +68,7 @@ export async function listIssueReadAuthzRows(
     assigneeUserId: issues.assigneeUserId,
   }).from(issues).where(and(
     eq(issues.companyId, companyId),
-    inArray(issues.id, uniqueIds),
+    sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
     isNull(issues.hiddenAt),
     readCondition,
   ));
@@ -85,9 +86,7 @@ export async function listIssueNavigationState(
   if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
   const uniqueIds = [...new Set(ids)];
   if (!uniqueIds.length) return new Map();
-  const requested = sql.join(uniqueIds.map(id => sql`${id}::uuid`), sql`, `);
-  // `navigation_facts` is already strictly filtered by `navigation_participants`,
-  // so `unreadForUserCondition` does not need to re-evaluate `touchedByUserCondition`.
+  const requested = sql`${sql.param(uniqueIds)}::uuid[]`;
   const unread = unreadForUserCondition(
     companyId,
     userId,
@@ -98,9 +97,6 @@ export async function listIssueNavigationState(
     },
     { alreadyTouched: true },
   );
-  // Explicit SQL preserves qualification inside the shared correlated rules.
-  // MATERIALIZED prevents PostgreSQL from repeating privacy and viewer facts
-  // across the task-state and child-count branches of the final union.
   const rows = await db.execute<{
     kind: string; id: string; unread: boolean; participant: boolean; recent_activity: boolean; archived: boolean; total: number; unread_count: number;
   }>(sql`
@@ -108,11 +104,11 @@ export async function listIssueNavigationState(
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
         ${issues.assigneeUserId}, ${issues.createdAt}, ${issues.originKind}, ${issues.originRunId},
-        case when ${issues.id} in (${requested}) then not (${inboxVisibleForUserCondition(companyId, userId)}) else false end as archived
+        case when ${issues.id} = any(${requested}) then not (${inboxVisibleForUserCondition(companyId, userId)}) else false end as archived
       from ${issues}
       where ${issues.companyId} = ${companyId} and ${issues.hiddenAt} is null
-        and (${issues.id} in (${requested}) or
-          (${issues.parentId} in (${requested}) and ${issues.conversationAgentId} is null))
+        and (${issues.id} = any(${requested}) or
+          (${issues.parentId} = any(${requested}) and ${issues.conversationAgentId} is null))
         and ${readCondition}
     ), direct_participants as materialized (
       select issues.id
@@ -213,6 +209,7 @@ export async function listIssueNavigationState(
           max(${activityLog.createdAt}) as max_created_at
         from ${activityLog}
         where ${activityLog.companyId} = ${companyId}
+          and (${activityLog.details} ->> 'handledForUserId') is not null
           and (${activityLog.details}->>'handledForUserId') = ${userId}
           and ${activityLog.details}->'receipt'->>'outcome' = 'withdrawn'
           and ${activityLog.details}->'receipt'->>'issueId' is not null
@@ -265,11 +262,11 @@ export async function listIssueNavigationState(
       )) as recent_activity,
       c.archived, 0 as total, 0 as unread_count
       from navigation_candidates c left join navigation_state s on s.id = c.id
-      left join navigation_participants p on p.id = c.id where c.id in (${requested})
+      left join navigation_participants p on p.id = c.id where c.id = any(${requested})
     union all
     select 'children', c.parent_id, false, false, false, false, count(*)::int, count(*) filter (where s.unread)::int
       from navigation_candidates c left join navigation_state s on s.id = c.id
-      where c.parent_id in (${requested}) and c.conversation_agent_id is null group by c.parent_id
+      where c.parent_id = any(${requested}) and c.conversation_agent_id is null group by c.parent_id
   `);
   const tasks = new Map(rows.filter(row => row.kind === "task").map(row => [row.id, row]));
   const children = new Map(rows.filter(row => row.kind === "children").map(row => [row.id, row]));

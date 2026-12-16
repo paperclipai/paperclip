@@ -1259,7 +1259,7 @@ describe("agent skill routes", () => {
     const native = expectedType === "paperclip_runner";
     if (native) expect(input.adapterConfig).toMatchObject(adapterType === "claude_local" ? { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" } : { provider: "codex" });
     const canonicalKey = skill === "paperclip" ? "paperclipai/paperclip/paperclip" : skill;
-    const expected = ["paperclip", "paperclip-board", "paperclip-converting-plans-to-tasks", "paperclip-create-agent", "para-memory-files", "first-task"]
+    const expected = ["paperclip", "paperclip-board", "paperclip-converting-plans-to-tasks", "paperclip-create-agent", "paperclip-proactive-automation", "para-memory-files", "first-task"]
       .filter((name) => !native || name !== "paperclip")
       .map((name) => ({ key: `paperclipai/paperclip/${name}`, versionId: `paperclipai/paperclip/${name}` === canonicalKey ? versionId : null }));
     const desiredSkills = input.adapterConfig.paperclipSkillSync.desiredSkills.map((entry: string | { key: string; versionId: string | null }) =>
@@ -1288,7 +1288,7 @@ describe("agent skill routes", () => {
     const native = expectedType === "paperclip_runner";
     if (native) expect(input.adapterConfig).toMatchObject(adapterType === "claude_local" ? { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" } : { provider: "codex" });
     const desiredSkills = input.adapterConfig.paperclipSkillSync.desiredSkills;
-    const expected = ["paperclip", "paperclip-board", "paperclip-converting-plans-to-tasks", "paperclip-create-agent", "para-memory-files"]
+    const expected = ["paperclip", "paperclip-board", "paperclip-converting-plans-to-tasks", "paperclip-create-agent", "paperclip-proactive-automation", "para-memory-files"]
       .filter((name) => !native || name !== "paperclip")
       .map((name) => `paperclipai/paperclip/${name}`);
     expect(desiredSkills).toEqual(expect.arrayContaining(expected));
@@ -1353,6 +1353,7 @@ describe("agent skill routes", () => {
               "paperclipai/paperclip/paperclip-board",
               "paperclipai/paperclip/paperclip-converting-plans-to-tasks",
               "paperclipai/paperclip/paperclip-create-agent",
+              "paperclipai/paperclip/paperclip-proactive-automation",
               "paperclipai/paperclip/para-memory-files",
             ]),
           }),
@@ -1407,7 +1408,7 @@ describe("agent skill routes", () => {
     };
     const desired = createInput.adapterConfig.paperclipSkillSync.desiredSkills;
     // "paperclip" resolves to its canonical key and dedupes with the default.
-    expect(desired).toHaveLength(5);
+    expect(desired).toHaveLength(6);
     expect(desired).toContain("paperclipai/paperclip/paperclip");
   });
 
@@ -1567,6 +1568,71 @@ describe("agent skill routes", () => {
     expect(res.body.error).toContain("New agents must use instructionsBundle/AGENTS.md");
     expect(mockAgentService.create).not.toHaveBeenCalled();
     expect(mockAgentInstructionsService.materializeManagedBundle).not.toHaveBeenCalled();
+  });
+
+  it("returns 422 agent_skill_limit_exceeded when aws_agentcore exceeds 49 skills without saving", async () => {
+    const keys50 = Array.from({ length: 50 }, (_, index) => `company-1/skill-${index + 1}`);
+    mockAgentService.getById.mockResolvedValue({
+      ...makeAgent("paperclip_runner"),
+      adapterConfig: { provider: "aws_agentcore" },
+    });
+    mockCompanySkillService.resolveRequestedSkillEntries.mockImplementation(
+      async (_companyId: string, requested: Array<{ key: string; versionId: string | null }>) => ({
+        resolved: requested,
+        unresolved: [],
+      }),
+    );
+    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
+
+    const res = await requestApp(await createApp(), (baseUrl) =>
+      request(baseUrl)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+        .send({ desiredSkills: keys50, mode: "replace" }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body).toMatchObject({
+      code: "agent_skill_limit_exceeded",
+      provider: "aws_agentcore",
+      limit: 49,
+      current: 50,
+    });
+    expect(typeof res.body.error).toBe("string");
+    expect(mockAgentService.update).not.toHaveBeenCalled();
+  });
+
+  it("allows aws_agentcore skill sync at the 49-skill cap", async () => {
+    const keys49 = Array.from({ length: 49 }, (_, index) => `company-1/skill-${index + 1}`);
+    const agent = {
+      ...makeAgent("paperclip_runner"),
+      adapterConfig: { provider: "aws_agentcore" },
+    };
+    mockAgentService.getById.mockResolvedValue(agent);
+    mockAgentService.update.mockImplementation(async (_id: string, patch: { adapterConfig: Record<string, unknown> }) => ({
+      ...agent,
+      adapterConfig: patch.adapterConfig,
+    }));
+    mockCompanySkillService.resolveRequestedSkillEntries.mockImplementation(
+      async (_companyId: string, requested: Array<{ key: string; versionId: string | null }>) => ({
+        resolved: requested,
+        unresolved: [],
+      }),
+    );
+    mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
+    mockAdapter.syncSkills.mockResolvedValue({
+      ...skillSnapshot(),
+      desiredSkills: keys49,
+      desiredSkillEntries: keys49.map((key) => ({ key, versionId: null })),
+    });
+
+    const res = await requestApp(await createApp(), (baseUrl) =>
+      request(baseUrl)
+        .post("/api/agents/11111111-1111-4111-8111-111111111111/skills/sync?companyId=company-1")
+        .send({ desiredSkills: keys49, mode: "replace" }),
+    );
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockAgentService.update).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -2,7 +2,11 @@ import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
-import { deliverSteeredMessage, steeringDeliveryIsUncertain } from "../../../services/queued-comment-steering.js";
+import {
+  deliverSteeredMessage,
+  getSteerableSessionDisposition,
+  steeringDeliveryIsUncertain,
+} from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, type RunIdentityContext } from "../../../services/run-identity.js";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -17,7 +21,6 @@ import {
   firstTurnWakeContextFields,
   firstTurnWakePayloadFields,
 } from "../../../services/native-runtime/first-turn-queued-input.js";
-import { getNativeSessionSteeringState } from "../../../services/native-runtime/native-session-executor.js";
 import { queuedInteractionEntry, queuedInteractionId, readQueuedInteractionResponse, type QueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import type { QueuedCommentActor, QueuedCommentSteeringPort, SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -217,9 +220,11 @@ export async function readBoardQueuedComments(input: {
     input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
       ? steering.kind
       : input.steeringDisposition
-        ?? (await getNativeSessionSteeringState(steering.steeringRunId)
-          .then((state) => state.disposition)
-          .catch(() => "temporarily_unavailable" as const));
+        ?? (await getSteerableSessionDisposition(input.executor as Db, {
+          executor: input.executor,
+          companyId: input.issue.companyId,
+          runId: steering.steeringRunId,
+        }).catch(() => "temporarily_unavailable" as const));
   const wait = queueState?.state === "deferred" ? parseObject(parseObject(wake?.payload).executionWait) : {};
   // The user's Interrupt click is delivering these messages. Its stopped run
   // settling is not something to read about under the composer; the task

@@ -19,21 +19,54 @@ on:
 # packages:write).
 permissions: {}
 
-# Serialise builds per ref without killing an in-flight one: a newer push
-# supersedes only the pending slot, so the image build that is already
-# running always finishes and publishes. Canary TAG refs each get their
-# own group on purpose: their builds run in parallel so every published
-# canary gets its sha images regardless of merge cadence. The mutable
-# `:canary` channel tags are NOT written by the build matrix (which
-# would race across parallel runs) — each canary-tag run retags the
-# channel afterwards, only if it still matches the npm `canary`
-# dist-tag, so the channel moves monotonically and always mirrors npm.
+# On master pushes, allow up to 2 staggered builds in flight without cancelling
+# an active build: each master SHA gets its own workflow concurrency group, and
+# the lightweight `admit` job shares `docker-master-admit` (cancel-in-progress)
+# so waiting commits coalesce to the newest master commit while admitted builds
+# finish uninterrupted. Tags, workflow_dispatch, and non-master refs keep the
+# existing per-ref `docker-<ref>` group. Canary TAG refs each get their own
+# group so every published canary gets its sha images regardless of merge
+# cadence; mutable `:canary` channel tags are retagged afterwards only if they
+# still match the npm `canary` dist-tag.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
+  admit:
+    name: Admit master image build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064'
+    concurrency:
+      group: docker-master-admit
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Wait for staggered master build slot
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DOCKER_MASTER_MAX_IN_FLIGHT: ${{ vars.DOCKER_MASTER_MAX_IN_FLIGHT || '2' }}
+          DOCKER_MASTER_STAGGER_SECONDS: ${{ vars.DOCKER_MASTER_STAGGER_SECONDS || '270' }}
+        run: node scripts/docker-master-admission.mjs
+
   macos_runner_runtime:
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') }}
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -41,7 +74,8 @@ jobs:
 
   runner_image:
     name: Resolve the Runner image of this commit
-    if: vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064'
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && vars.RUNNER_IMAGE_CONSUME_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -84,12 +118,38 @@ jobs:
         timeout-minutes: 5
         run: node scripts/runner-image-resolve.mjs inputs --dir "$RUNNER_TEMP/runner-image-resolve"
 
+      - name: Check release CI reader app credentials
+        id: release_reader_config
+        if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          APP_ID: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create read-only GitHub App token for Runner image wait
+        id: release_reader_token
+        if: steps.release_reader_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_CI_READER_APP_ID }}
+          private-key: ${{ secrets.RELEASE_CI_READER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: read
+          permission-metadata: read
+
       - name: Find the published Runner image of these inputs
         id: resolve
         timeout-minutes: 55
         env:
           WAIT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '' }}
+          GITHUB_READ_TOKEN: ${{ steps.release_reader_token.outputs.token || (github.event_name == 'push' && github.ref == 'refs/heads/master' && github.token || '') }}
+          GITHUB_TOKEN_SOURCE: ${{ steps.release_reader_token.outputs.token != '' && 'release-ci-reader' || 'github.token' }}
         run: |
           set -euo pipefail
           if [ "$WAIT" = true ]; then
@@ -131,7 +191,8 @@ jobs:
 
   source_verification:
     name: Watch exact-source verification
-    if: github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master'
+    needs: [admit]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' }}
     runs-on: ${{ vars.AWS_POST_MERGE_CI_ENABLED == 'true' && github.run_attempt >= 1 && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'runs-on/fleet=paperclip-post-merge-x64/env=public-ci' || 'ubuntu-latest' }}
     timeout-minutes: 44
     permissions:
@@ -230,8 +291,8 @@ jobs:
   # digest; `merge` assembles the manifest list. Both architectures remain
   # available to self-hosted installations and downstream image composers.
   build-and-push:
-    needs: [reuse_canary_image, runner_image, macos_runner_runtime]
-    if: ${{ !cancelled() && needs.macos_runner_runtime.result == 'success' && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
+    needs: [admit, reuse_canary_image, runner_image, macos_runner_runtime]
+    if: ${{ !cancelled() && (needs.admit.result == 'success' || needs.admit.result == 'skipped') && needs.macos_runner_runtime.result == 'success' && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     strategy:
       # Independent legs: one architecture failing should still publish
       # nothing, but it must not also hide the other's logs behind a

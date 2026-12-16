@@ -67,6 +67,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const selectedRecordId = searchParams.get("record");
   const urlViewParam = searchParams.get("view");
   const lastAppliedViewRef = useRef<{ databaseId: string; viewToken: string } | null>(null);
+  const [appliedViewDatabaseId, setAppliedViewDatabaseId] = useState<string | null>(null);
 
   const [activeViewId, setActiveViewId] = useState<string>("__default__");
   const [fallbackLayout, setFallbackLayout] = useState<RecordViewLayout>("table");
@@ -99,7 +100,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
   const allDatabasesQuery = useQuery({
     queryKey: queryKeys.records.databases(selectedCompanyId ?? ""),
     queryFn: () => recordsApi.listDatabases(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
+    enabled: Boolean(selectedCompanyId && editDatabaseOpen),
   });
 
   const agentsQuery = useQuery({
@@ -179,6 +180,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
       options?: { replaceUrl?: boolean; skipUrlSync?: boolean },
     ) => {
       lastAppliedViewRef.current = { databaseId, viewToken: resolved.token };
+      setAppliedViewDatabaseId(databaseId);
       if (resolved.kind === "saved") {
         const { view } = resolved;
         setActiveViewId(view.id);
@@ -298,6 +300,8 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
     [filters, includeBodyForPreview, search, sorts],
   );
 
+  const isViewReady = Boolean(database && appliedViewDatabaseId === database.id);
+
   const recordsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.query(
       selectedCompanyId ?? "",
@@ -311,7 +315,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         cursor: pageParam,
       }),
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: Boolean(selectedCompanyId && database),
+    enabled: Boolean(selectedCompanyId && isViewReady),
   });
   const recordsQueryView = useQueryView(recordsQuery);
 
@@ -929,7 +933,7 @@ export function RecordDatabaseDetail({ databasePath }: RecordDatabaseDetailProps
         onFiltersChange={handleFiltersChange}
       />
 
-      {recordsQuery.isLoading ? (
+      {!isViewReady || recordsQuery.isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : recordsQueryView.kind === "error" ? (
         <QueryErrorState

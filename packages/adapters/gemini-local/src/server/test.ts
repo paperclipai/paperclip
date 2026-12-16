@@ -4,6 +4,7 @@ import type {
   AdapterEnvironmentTestContext,
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import {
   asBoolean,
   asNumber,
@@ -14,6 +15,7 @@ import {
   buildAgentProcessEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   maybeRunSandboxInstallCommand,
   ensureAdapterExecutionTargetDirectory,
@@ -124,7 +126,8 @@ export async function testEnvironment(
   if (targetIsRemote && typeof env.GEMINI_CLI_TRUST_WORKSPACE !== "string") {
     env.GEMINI_CLI_TRUST_WORKSPACE = "true";
   }
-  const runtimeEnv = ensurePathInEnv(buildAgentProcessEnv(env));
+  const runtimeEnv = ensurePathInEnv(buildAgentProcessEnv(env, withoutServerEnvironmentMarker(process.env)));
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,
     target,
@@ -135,7 +138,7 @@ export async function testEnvironment(
   });
   if (installCheck) checks.push(installCheck);
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "gemini_command_resolvable",
       level: "info",

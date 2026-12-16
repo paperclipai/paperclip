@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
@@ -34,6 +35,7 @@ import {
   type MachineSignInStatus,
   configureRailwaySshSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   replaceDedicatedAccountAgentsSchema,
   createToolStdioCommandTemplateSchema,
   createToolApplicationSchema,
@@ -811,45 +813,46 @@ function connectorEnrollmentPrincipal(req: Request): string {
     req: Request,
     connection: { id: string; companyId: string; createdByUserId?: string | null },
   ) {
-    const membership = toolMembershipRole(req, connection.companyId);
-    const isManager = await isToolConnectionManagerQuiet(req, connection.companyId);
-    const mutationCapable = membership.unrestricted || (membership.isActive && !membership.isViewer);
-    const isCreator = Boolean(connectionRequestUserId(req) && connection.createdByUserId === connectionRequestUserId(req));
-    const management = connectionManagementService(db);
-    const resource = { ...connectionRequestContext(req)?.resource, type: "connection_management" as const,
-      companyId: connection.companyId, connectionId: connection.id, operation: "configure",
-      readOnly: false, selfServiceUserId: connection.createdByUserId };
-    const manage = await management.capability(req.actor, "connections:configure", resource, { readContext: connectionRequestContext(req) });
-    const use = await management.capability(req.actor, "connections:test", { ...resource, operation: "use" }, { mutation: false, readContext: connectionRequestContext(req) });
-    const toolAccess = req.actor.type === "agent" && req.actor.agentId && options.toolGateway
-      ? await options.toolGateway.summarizeConnectionAccessForAgent({ companyId: connection.companyId, connectionId: connection.id,
-        agentId: req.actor.agentId, heartbeatRunId: req.actor.runId, issueId: resource.issueId, projectId: resource.projectId }) : null;
-    const usage = toolAccess ? { ...use, allowed: use.allowed && toolAccess.allowedCount > 0,
-      reason: !use.allowed ? use.reason : toolAccess.allowedCount > 0 ? "Configured actions are allowed; each call reauthorizes."
-        : toolAccess.askFirstCount > 0 ? "Configured actions require approval." : "No configured actions are available.",
-      requiresApproval: toolAccess.askFirstCount > 0, allowedCount: toolAccess.allowedCount, askFirstCount: toolAccess.askFirstCount } : use;
-    const canConfigure = manage.allowed;
-    const editableAgentIds: string[] = [];
-    if (mutationCapable) {
-      const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, connection.companyId));
-      const capabilities = await management.describeAgentInstallCapabilities(req.actor, resource, companyAgents.map(agent => agent.id), { readContext: connectionRequestContext(req) });
-      for (let i = 0; i < companyAgents.length; i++) {
-        if (capabilities[i].allowed) editableAgentIds.push(companyAgents[i].id);
+    return withFreshAuthorizationReads(async () => {
+      const membership = toolMembershipRole(req, connection.companyId);
+      const isManager = await isToolConnectionManagerQuiet(req, connection.companyId);
+      const mutationCapable = membership.unrestricted || (membership.isActive && !membership.isViewer);
+      const management = connectionManagementService(db);
+      const resource = { ...connectionRequestContext(req)?.resource, type: "connection_management" as const,
+        companyId: connection.companyId, connectionId: connection.id, operation: "configure",
+        readOnly: false, selfServiceUserId: connection.createdByUserId };
+      const manage = await management.capability(req.actor, "connections:configure", resource, { readContext: connectionRequestContext(req) });
+      const use = await management.capability(req.actor, "connections:test", { ...resource, operation: "use" }, { mutation: false, readContext: connectionRequestContext(req) });
+      const toolAccess = req.actor.type === "agent" && req.actor.agentId && options.toolGateway
+        ? await options.toolGateway.summarizeConnectionAccessForAgent({ companyId: connection.companyId, connectionId: connection.id,
+          agentId: req.actor.agentId, heartbeatRunId: req.actor.runId, issueId: resource.issueId, projectId: resource.projectId }) : null;
+      const usage = toolAccess ? { ...use, allowed: use.allowed && toolAccess.allowedCount > 0,
+        reason: !use.allowed ? use.reason : toolAccess.allowedCount > 0 ? "Configured actions are allowed; each call reauthorizes."
+          : toolAccess.askFirstCount > 0 ? "Configured actions require approval." : "No configured actions are available.",
+        requiresApproval: toolAccess.askFirstCount > 0, allowedCount: toolAccess.allowedCount, askFirstCount: toolAccess.askFirstCount } : use;
+      const canConfigure = manage.allowed;
+      const editableAgentIds: string[] = [];
+      if (mutationCapable) {
+        const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, connection.companyId));
+        const capabilities = await management.describeAgentInstallCapabilities(req.actor, resource, companyAgents.map(agent => agent.id), { readContext: connectionRequestContext(req) });
+        for (let i = 0; i < companyAgents.length; i++) {
+          if (capabilities[i].allowed) editableAgentIds.push(companyAgents[i].id);
+        }
       }
-    }
-    return {
-      canConfigure,
-      management: manage,
-      usage,
-      canCreateOrganizationGrant: canConfigure,
-      canSetCompanyInstall: canConfigure,
-      // Personal consent belongs to the person: it needs a named board user, and
-      // it is never available to a viewer or to an unauthenticated principal.
-      canConnectAsCurrentUser: Boolean(connectionRequestUserId(req)) && mutationCapable,
-      canManageAgentInstalls: mutationCapable && editableAgentIds.length > 0,
-      canViewOtherPersonalIdentities: req.actor.type === "board" && isManager,
-      editableAgentIds,
-    };
+      return {
+        canConfigure,
+        management: manage,
+        usage,
+        canCreateOrganizationGrant: canConfigure,
+        canSetCompanyInstall: canConfigure,
+        // Personal consent belongs to the person: it needs a named board user, and
+        // it is never available to a viewer or to an unauthenticated principal.
+        canConnectAsCurrentUser: Boolean(connectionRequestUserId(req)) && mutationCapable,
+        canManageAgentInstalls: mutationCapable && editableAgentIds.length > 0,
+        canViewOtherPersonalIdentities: req.actor.type === "board" && isManager,
+        editableAgentIds,
+      };
+    });
   }
 
   /**
@@ -1480,6 +1483,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Invalid or expired OAuth state");
     }
     const pendingConnection = await svc.getConnection(pendingState.connectionId, pendingState.companyId);
+    await assertSupportSessionMayUseConnections(db, req.actor, pendingConnection.companyId, [{ connectionId: pendingConnection.id }]);
     const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
     if (pendingState.subjectUserId && pendingState.subjectUserId === req.actor.userId) {
       await assertToolConnectionAccess(req, pendingConnection);
@@ -1634,6 +1638,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Invalid or expired Vercel Connect state");
     }
     const pendingConnection = await svc.getConnection(pendingState.connectionId, pendingState.companyId);
+    await assertSupportSessionMayUseConnections(db, req.actor, pendingConnection.companyId, [{ connectionId: pendingConnection.id }]);
     const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
     if (pendingState.subjectUserId && pendingState.subjectUserId === req.actor.userId) {
       await assertToolConnectionAccess(req, pendingConnection);
@@ -1743,6 +1748,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Invalid or expired OAuth state");
     }
     const pendingConnection = await svc.getConnection(pendingState.connectionId, pendingState.companyId);
+    await assertSupportSessionMayUseConnections(db, req.actor, pendingConnection.companyId, [{ connectionId: pendingConnection.id }]);
     const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
     if (!pendingState.subjectUserId) {
       if (!await isToolConnectionManagerQuiet(req, pendingConnection.companyId)) {
@@ -2203,8 +2209,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const connections = await svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined);
-    const canManageConnections = await isToolConnectionManagerQuiet(req, companyId);
+    const [{ connections, total }, canManageConnections] = await Promise.all([
+      svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
+      isToolConnectionManagerQuiet(req, companyId),
+    ]);
     let visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
     if (req.actor.type === "agent") {
       const management = connectionManagementService(db);
@@ -2228,7 +2236,6 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // person's draft, or a connector whose plugin is unavailable. A board
     // reader that must know every source (the session replay privacy check)
     // treats any hidden row as unknown.
-    const total = await svc.countConnections(companyId);
     res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
   });
 
@@ -2352,21 +2359,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
     },
   );
 
-  router.post("/tool-connections/:connectionId/grants/installations", managementGuard("connections:profiles", "POST /tool-connections/:connectionId/grants/installations", { personal: true }), async (req, res) => {
+  router.post("/tool-connections/:connectionId/grants/installations", managementGuard("connections:profiles", "POST /tool-connections/:connectionId/grants/installations", { personal: true }), validate(createConnectionInstallationSchema), async (req, res) => {
     assertBoardOrAgent(req);
     const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return;
     await assertToolConnectionConfigureAccess(req, connection);
-    const body = req.body && typeof req.body === "object" ? req.body as Record<string, unknown> : {};
-    const credentialSecretRefs = Array.isArray(body.credentialSecretRefs) ? body.credentialSecretRefs : [];
-    const providerTenant = body.providerTenant && typeof body.providerTenant === "object"
-      ? body.providerTenant as { name?: string; externalId?: string }
-      : undefined;
-    const grant = await svc.addConnectionInstallation(connection.id, {
-      providerTenant,
-      credentialSecretRefs,
-      isDefault: body.isDefault === true,
-    }, connectionRequestActor(req));
+    const grant = await svc.addConnectionInstallation(connection.id, req.body, connectionRequestActor(req));
     await logActivity(db, {
       companyId: connection.companyId,
       ...connectionRequestActor(req),
@@ -2619,7 +2617,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   async function composioAppManager(req: Request, res: Response) {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
+    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
     if (!connection) return null;
     if (!await isToolConnectionManager(req, connection.companyId)) throw forbidden("Only a connection manager can configure apps and grant agent access");
     return connection;
@@ -2629,7 +2627,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const connection = await composioAppManager(req, res);
     if (!connection) return;
     res.set("Cache-Control", "private, no-store");
-    res.json(await svc.listAggregatorApps(connection.id, { ...connectionRequestActor(req), }));
+    res.json(await svc.listAggregatorApps(connection, { ...connectionRequestActor(req) }, { alreadyAuthorized: true }));
   });
   router.post("/tool-connections/:connectionId/aggregator/apps/sync", managementGuard("connections:configure", "POST /tool-connections/:connectionId/aggregator/apps/sync", { personal: true }), validate(aggregatorAppsSyncSchema), async (req, res) => {
     const connection = await composioAppManager(req, res);
@@ -2650,7 +2648,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
   router.get("/tool-connections/:connectionId/composio/apps", managementGuard("connections:read", "GET /tool-connections/:connectionId/composio/apps", { personal: true }), async (req, res) => {
     const connection = await composioAppManager(req, res);
     if (!connection) return;
-    res.json(await svc.listComposioApps(connection.id, { ...connectionRequestActor(req), }));
+    res.json(await svc.listComposioApps(connection, { ...connectionRequestActor(req) }, { alreadyAuthorized: true }));
   });
 
   router.post("/tool-connections/:connectionId/composio/apps/sync", managementGuard("connections:configure", "POST /tool-connections/:connectionId/composio/apps/sync", { personal: true }), validate(composioAppsSyncSchema), async (req, res) => {
@@ -3008,11 +3006,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const connections = await svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined);
-    const canManageConnections = await isToolConnectionManagerQuiet(req, companyId);
-    const visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
+    const [connections, canManageConnections] = await Promise.all([
+      svc.listConnectionsForVisibility(companyId),
+      isToolConnectionManagerQuiet(req, companyId),
+    ]);
+    const visibleIds = filterVisibleToolConnections(connections, {
+      userId: connectionRequestUserId(req),
+      canManageConnections,
+    })
+      .filter((connection) =>
+        connection.status !== "archived"
+        && connection.transport !== "runtime_auth")
+      .map((connection) => connection.id);
     res.setHeader("Cache-Control", "private, max-age=300");
-    res.json({ icons: await listCompanyProviderToolIcons(db, companyId, visible.map(connection => connection.id)) });
+    res.json({
+      icons: visibleIds.length > 0
+        ? await listCompanyProviderToolIcons(db, companyId, visibleIds)
+        : [],
+    });
   });
 
   router.get("/tool-connections/:connectionId/activity", managementGuard("connections:audit", "GET /tool-connections/:connectionId/activity", { personal: true }), async (req, res) => {
@@ -3078,11 +3089,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string);
-    const profiles = await filterConnectionManagementRows(db, req, "connections:profiles", effective.profiles, profile => ({ profileId: profile.id }));
-    const connectionIds = [...new Set([...effective.allowedTools.map(tool => tool.connectionId), ...effective.installedConnections.map(connection => connection.id)])];
-    const connections = await filterConnectionManagementRows(db, req, "connections:profiles", connectionIds, connectionId => ({ connectionId }));
-    if (profiles.length !== effective.profiles.length || connections.length !== connectionIds.length) throw forbidden("Effective profile resources are unavailable to this delegated principal");
+    const view = req.query.view === "connections" ? "connections" : req.query.view === "summary" ? "summary" : "full";
+    const effective = await svc.getEffectiveProfilesForAgent(companyId, req.params.agentId as string, { view });
+    const profileIds = "profileIds" in effective ? effective.profileIds : effective.profiles.map(profile => profile.id);
+    const allowedConnectionIds = "allowedConnectionIds" in effective ? effective.allowedConnectionIds : effective.allowedTools.map(tool => tool.connectionId);
+    const connectionIds = [...new Set([...allowedConnectionIds, ...effective.installedConnections.map(connection => connection.id)])];
+    const [profiles, connections] = await Promise.all([
+      profileIds.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", profileIds, profileId => ({ profileId })),
+      connectionIds.length === 0 ? [] : filterConnectionManagementRows(db, req, "connections:profiles", connectionIds, connectionId => ({ connectionId })),
+    ]);
+    if (profiles.length !== profileIds.length || connections.length !== connectionIds.length) throw forbidden("Effective profile resources are unavailable to this delegated principal");
     res.json(effective);
   });
 

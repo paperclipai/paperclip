@@ -1,3 +1,4 @@
+import { SERVER_ENVIRONMENT_MARKER_KEY } from "@paperclipai/adapter-utils/remote-command-environment";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -27,7 +28,7 @@ function createClaudeQuotaEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (typeof value !== "string") continue;
-    if (key.startsWith("ANTHROPIC_")) continue;
+    if (key.startsWith("ANTHROPIC_") || key === SERVER_ENVIRONMENT_MARKER_KEY) continue;
     env[key] = value;
   }
   return env;

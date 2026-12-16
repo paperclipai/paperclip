@@ -1086,6 +1086,7 @@ export function fastResponseService(
   ): Promise<FastResponseTestResult> {
     let selected: Awaited<ReturnType<typeof resolve>>,
       credential: string,
+      context: FastResponsePromptInput,
       prompt: string,
       metadata: AiConnectionMetadata;
     let cloudTrial: PreparedCloudTrialFastResponse | null = null;
@@ -1107,10 +1108,9 @@ export function fastResponseService(
         : [];
       if (request.endpointId) {
         if (!options.authorizeExternal) throw forbidden();
-        const context = await db.transaction((tx) =>
+        context = await db.transaction((tx) =>
           options.authorizeExternal!(tx as unknown as Db, request),
         );
-        prompt = fastResponsePrompt(context);
       } else if (request.issueId) {
         const [source] = request.sourceCommentId
           ? await db
@@ -1162,23 +1162,20 @@ export function fastResponseService(
               )
               .limit(5)
           : [];
-        prompt = fastResponsePrompt({
+        const message = (source ? sanitizeQuarantinedCommentForHigherTrust(source).body : undefined) ??
+          selected.issue?.description ?? selected.issue?.title ?? "";
+        context = {
           attachments: attachments.map((a) => `${a.name} (${a.type})`),
           agentName: agent?.name ?? "Conference Room assistant",
-          message:
-            (source ? sanitizeQuarantinedCommentForHigherTrust(source).body : undefined) ??
-            selected.issue?.description ??
-            selected.issue?.title ??
-            "",
+          message,
           title: selected.issue?.title,
           recent: recent.reverse().map((c) => sanitizeQuarantinedCommentForHigherTrust(c).body),
           queued: await fastResponseTurnQueued(db, request),
-        });
-      } else
-        prompt = fastResponsePrompt({
-          agentName: "Assistant",
-          message: "Fix the border around the settings panel.",
-        });
+        };
+      } else {
+        context = { agentName: "Assistant", message: "Fix the border around the settings panel." };
+      }
+      prompt = fastResponsePrompt(context);
       if (selected.mode === "cloud_sponsored") {
         cloudSponsored = await cloudFastResponseKeyStore.prepareFastResponse();
         if (!cloudSponsored) {
@@ -1394,6 +1391,7 @@ export function fastResponseService(
       metadata,
       credential,
       model: admitted.model!,
+      context,
       prompt,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     };
@@ -1413,6 +1411,14 @@ export function fastResponseService(
         await cloudTrial.cleanup().catch(() => undefined);
       }
     }
+    const generatedText = outcome.text?.trim();
+    // A receipt that consists entirely of a quoted literal can look like the agent's answer.
+    if (generatedText && [
+      `"${generatedText}"`, `“${generatedText}”`, `'${generatedText}'`, `‘${generatedText}’`, `\`${generatedText}\``,
+    ].some(literal => context.message.includes(literal))) {
+      outcome = { errorCode: "invalid_output", receipt: outcome.receipt };
+    }
+
     // Commit the visible receipt first: accounting settlement must not spend its display deadline.
     if (outcome.text && request.issueId) {
       const text = outcome.text;

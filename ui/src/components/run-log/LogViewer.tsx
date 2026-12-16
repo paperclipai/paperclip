@@ -11,6 +11,7 @@ import { usePageVisibility } from "../../lib/page-visibility";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../../api/heartbeats";
+import { accessApi, evaluateBoardAccessPermission } from "../../api/access";
 import { instanceSettingsApi } from "../../api/instanceSettings";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
@@ -436,11 +437,42 @@ export function LogViewer({ run, adapterType }: { run: HeartbeatRun; adapterType
     () => buildTranscript(logLines, adapter, { censorUsernameInLogs }),
     [adapter, censorUsernameInLogs, logLines, parserTick],
   );
+  const boardAccess = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: Boolean(run.companyId && run.id),
+    staleTime: 60_000,
+  });
+  const decisionPermission = evaluateBoardAccessPermission(boardAccess.data, run.companyId, "tools:view_audit");
+  const canReadToolDecisions = useMemo(() => {
+    if (!run.companyId || !run.id) return false;
+    if (boardAccess.isLoading) return false;
+    if (decisionPermission === "granted") return true;
+    if (decisionPermission === "denied") return false;
+    if (boardAccess.isError || !boardAccess.data || !Array.isArray(boardAccess.data.memberships)) return true;
+    const membership =
+      boardAccess.data.memberships.find((m) => m.companyId === run.companyId && m.status === "active") ?? null;
+    return Boolean(membership && membership.membershipRole !== "viewer");
+  }, [boardAccess.data, boardAccess.isError, boardAccess.isLoading, decisionPermission, run.companyId, run.id]);
+
   const toolDecisionLookup = useQuery({
     queryKey: queryKeys.tools.runDecisions(run.companyId, run.id),
     queryFn: () => toolsApi.getRunDecisionLookup(run.companyId, run.id),
-    enabled: Boolean(run.companyId && run.id),
-    refetchInterval: isLive ? 3000 : false,
+    enabled: canReadToolDecisions,
+    retry: (failureCount, error) => {
+      if (error instanceof ApiError && (error.status === 403 || error.status === 401)) {
+        return false;
+      }
+      return failureCount < 2;
+    },
+    refetchInterval: (query) =>
+      isLive &&
+      !(
+        query.state.error instanceof ApiError &&
+        (query.state.error.status === 403 || query.state.error.status === 401)
+      )
+        ? 3000
+        : false,
     staleTime: isLive ? 1000 : 30_000,
   });
 

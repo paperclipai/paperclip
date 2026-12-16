@@ -3,6 +3,7 @@ import type {
   AdapterEnvironmentTestContext,
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import {
   asNumber,
   asString,
@@ -14,6 +15,7 @@ import {
 import {
   describeAdapterExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetDirectory,
   isAdapterExecutionTargetUnavailableError,
@@ -202,10 +204,11 @@ export async function testEnvironment(
         });
       }
     }
-  const runtimeEnv = ensurePathInEnv(buildAgentProcessEnv(env));
+  const runtimeEnv = ensurePathInEnv(buildAgentProcessEnv(env, withoutServerEnvironmentMarker(process.env)));
+  const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
 
   try {
-    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, runtimeEnv);
+    await ensureAdapterExecutionTargetCommandResolvable(command, target, cwd, setupEnv);
     checks.push({
       code: "grok_command_resolvable",
       level: "info",

@@ -43,6 +43,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { detailTitleClassName } from "@/lib/detailTypography";
 import { NativeSelect } from "@/components/ui/select";
 import {
   Sheet,
@@ -56,6 +57,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
@@ -101,7 +103,7 @@ export function RecordLinkedTasksSection({
   };
 
   return (
-    <div className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
+    <div className="-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
       <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
         <ListTodo className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">Tasks</span>
@@ -398,7 +400,7 @@ export function RecordDetailContent({
   ) : null;
 
   return (
-    <div className="space-y-5">
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -422,43 +424,48 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <div className="space-y-2">
+      <div className="record-page-column space-y-2">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             {!canUpdate ? (
               mode === "page" ? (
-                <h1 className="px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground">
+                <h1 className={cn("py-0.5", detailTitleClassName("page"))}>
                   {record.title}
                 </h1>
               ) : (
-                <h2 className="px-1.5 py-0.5 text-xl font-semibold tracking-tight text-foreground">
+                <h2 className={cn("py-0.5", detailTitleClassName("drawer"))}>
                   {record.title}
                 </h2>
               )
             ) : editingTitle ? (
-              <Input
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={commitTitle}
-                onKeyDown={handleTitleKeyDown}
-                aria-label="Edit record title"
-                autoFocus
-                className={cn(
-                  "font-semibold tracking-tight",
-                  mode === "page" ? "h-10 text-2xl" : "h-9 text-xl",
-                )}
-              />
+              <div className="-mx-1.5">
+                <Input
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={commitTitle}
+                  onKeyDown={handleTitleKeyDown}
+                  aria-label="Edit record title"
+                  autoFocus
+                  className={cn(
+                    "px-1.5",
+                    mode === "page" ? "h-10" : "h-9",
+                    detailTitleClassName(mode, { input: true }),
+                  )}
+                />
+              </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setEditingTitle(true)}
-                className={cn(
-                  "w-full rounded-md px-1.5 py-0.5 text-left font-semibold tracking-tight text-foreground transition-colors hover:bg-muted/40",
-                  mode === "page" ? "text-2xl" : "text-xl",
-                )}
-              >
-                {record.title}
-              </button>
+              <div className="-mx-1.5">
+                <button
+                  type="button"
+                  onClick={() => setEditingTitle(true)}
+                  className={cn(
+                    "block w-full rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    detailTitleClassName(mode),
+                  )}
+                >
+                  {record.title}
+                </button>
+              </div>
             )}
           </div>
 
@@ -468,7 +475,7 @@ export function RecordDetailContent({
         </div>
 
         {isPrivateDatabase || isArchived || record.externalRef ? (
-          <div className="flex flex-wrap items-center gap-2 px-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             {isPrivateDatabase ? (
               <span className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-muted-foreground">
                 <Lock className="size-3" aria-hidden="true" />
@@ -506,7 +513,7 @@ export function RecordDetailContent({
       </div>
 
       {error ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        <div className="record-page-column flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
           <span>{error}</span>
           {conflictError && onReloadConflict ? (
             <Button type="button" variant="outline" size="xs" onClick={onReloadConflict}>
@@ -516,11 +523,11 @@ export function RecordDetailContent({
         </div>
       ) : null}
 
-      <section aria-label="Record properties" className="space-y-0.5">
+      <section aria-label="Record properties" className="record-page-column space-y-0.5">
         {scalarColumns.map((col) => (
           <div
             key={col.id}
-            className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3"
+            className="-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3"
           >
             <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
               <RecordColumnIcon kind={col.kind} />
@@ -560,28 +567,38 @@ export function RecordDetailContent({
         />
       </section>
 
+      <RecordRequirementsSection
+        companyId={companyId}
+        recordId={record.id}
+        recordGeneration={record.generation}
+        documentRevision={record.document?.latestRevisionNumber ?? null}
+        readOnly={!canUpdate}
+        className="record-page-column"
+      />
+
       {relationColumns.length > 0 ? (
-        <section
-          aria-label="Related records"
-          className="space-y-5 border-t border-border/60 pt-4"
-        >
-          {relationColumns.map((col) => (
-            <RecordRelationTableSection
-              key={col.id}
-              companyId={companyId}
-              record={record}
-              column={col}
-              items={getRecordRelationItems(record, col)}
-              userLabels={userLabels}
-              agentLabels={agentLabels}
-              disabled={pending || !canUpdate}
-              onLink={onLinkRelation}
-            />
-          ))}
+        <section aria-label="Related records">
+          <div aria-hidden="true" className="record-page-column border-t border-border/60" />
+          <div className="space-y-5 pt-4">
+            {relationColumns.map((col) => (
+              <RecordRelationTableSection
+                key={col.id}
+                companyId={companyId}
+                record={record}
+                column={col}
+                items={getRecordRelationItems(record, col)}
+                userLabels={userLabels}
+                agentLabels={agentLabels}
+                disabled={pending || !canUpdate}
+                fullBleed={mode === "page"}
+                onLink={onLinkRelation}
+              />
+            ))}
+          </div>
         </section>
       ) : null}
 
-      <div className="border-t border-border/60 pt-4">
+      <div className="record-page-column border-t border-border/60 pt-4">
         <RecordDocumentSection
           recordId={record.id}
           body={record.body}

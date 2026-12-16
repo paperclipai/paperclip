@@ -12,6 +12,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { useCloudInstance } from "../hooks/useCloudInstance";
+import { useCompanyLifecycleAccess } from "../hooks/useCompanyLifecycleAccess";
 import { resolveCompanyArchiveDeparture } from "../lib/company-selection";
 import { cloudPortfolioManageUrl } from "../lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
@@ -51,6 +52,8 @@ export function CompanySettings() {
   const navigate = useNavigate();
   const toastActions = useOptionalToastActions();
   const cloud = useCloudInstance();
+  const lifecycleAccess = useCompanyLifecycleAccess();
+  const canArchive = lifecycleAccess.accessFor(selectedCompanyId).canArchive;
   // Managed instances derive the task ID prefix from the company name, so a
   // rename here also renumbers the existing task IDs.
   const isCloudManaged = Boolean(cloud);
@@ -117,13 +120,15 @@ export function CompanySettings() {
     queryKey: ["companies", selectedCompanyId, "stop-status"],
     queryFn: () => companiesApi.stopStatus(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: (query) =>
+      query.state.data?.emergencyStopped && !query.state.data.verifiedStopped ? 0 : 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const emergencyStopMutation = useMutation({
     mutationFn: (reason: string | null) => companiesApi.emergencyStop(selectedCompanyId!, reason),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
     },
   });
 
@@ -131,7 +136,6 @@ export function CompanySettings() {
     mutationFn: () => companiesApi.emergencyResume(selectedCompanyId!),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
-      queryClient.invalidateQueries({ queryKey: ["companies", selectedCompanyId, "stop-status"] });
     },
   });
 
@@ -144,6 +148,8 @@ export function CompanySettings() {
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
     enabled: !!selectedCompanyId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   // Each owner saves on change with only its own field, so neither belongs to
@@ -526,11 +532,17 @@ export function CompanySettings() {
             Archive this organization to hide it from the sidebar. This persists in
             the database.
           </p>
+          {lifecycleAccess.isKnown && !canArchive && (
+            <p className="text-sm text-muted-foreground">
+              Only an organization owner or admin can archive this organization.
+            </p>
+          )}
           <div className="flex items-center gap-2">
             <Button
               size="sm"
               variant="destructive"
               disabled={
+                !canArchive ||
                 archiveMutation.isPending ||
                 selectedCompany.status === "archived"
               }

@@ -23,7 +23,6 @@ import {
   type AgentPermissionUpdate,
 } from "../api/agents";
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
-import { companySkillsApi } from "../api/companySkills";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
@@ -39,6 +38,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -46,7 +46,13 @@ import { agentDisplayAdapterType, getAdapterDisplay } from "../adapters/adapter-
 import { adapterLabels, roleLabels, help } from "../components/agent-config-primitives";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useAdapterCapabilities } from "@/adapters/use-adapter-capabilities";
-import { MarkdownEditor } from "../components/MarkdownEditor";
+import {
+  AgentInstructionFileView,
+  classifyInstructionFile,
+  isSvgInstructionFile,
+  preloadMarkdownEditor,
+  type InstructionViewMode,
+} from "./agent-detail/AgentInstructionFileView";
 import { assetsApi } from "../api/assets";
 import { StatusBadge } from "../components/StatusBadge";
 import { AgentPausePill, AgentLifecycleStatus, useAgentLifecycleStatus } from "../components/AgentLifecycleStatus";
@@ -72,6 +78,8 @@ import { ScrollToBottom } from "../components/ScrollToBottom";
 import { SourceResolvedFoldCallout } from "../components/SourceResolvedFoldCallout";
 import { SourceResolvedFoldBadge } from "../components/SourceResolvedFoldBadge";
 import { readSourceResolvedWatchdogFold } from "../lib/source-resolved-watchdog-fold";
+import { indexRecoveredRetryRuns } from "../lib/recovered-retry-runs";
+import { RecoveredAttemptNotice, RecoveredRetryDisclosure } from "../components/RecoveredRetryDisclosure";
 import { formatCents, formatDate, relativeTime, formatTokens, visibleRunCostUsd, visibleRunTokenTotal, hasUnavailableProviderAccounting, supportsRawProviderTrace } from "../lib/utils";
 import { cn } from "../lib/utils";
 import { getRunSnapshotIssueId, invocationSourceLabel, runInvocationSource } from "../lib/heartbeat-runs";
@@ -95,6 +103,7 @@ import {
   Eye,
   EyeOff,
   Copy,
+  CodeXml,
   ChevronRight,
   ChevronDown,
   ArrowLeft,
@@ -142,11 +151,21 @@ import { AgentAllowedConnectors } from "./agent-detail/AgentAllowedConnectors";
 import { AgentAuditTab } from "./AgentAuditTab";
 import { AgentDirectReports } from "./agent-detail/AgentDirectReports";
 import { instructionFileDateLabel } from "./agent-detail/instruction-file-date";
+import { indexInstructionFiles } from "./agent-detail/instruction-file-index";
 import { AgentConfigSaveBar } from "./agent-detail/AgentConfigSaveBar";
 import { markdownFileName } from "./agent-detail/markdown-file-name";
 import { AgentReportingManager } from "./agent-detail/AgentReportingManager";
 import { AgentChip, AgentMetricTile, AgentPanel, AgentSectionHeading } from "../components/agent-detail/AgentPanels";
 import { AgentHistoryDialog } from "./agent-detail/AgentHistoryDialog";
+import {
+  OVERVIEW_RECENT_TASKS_LIMIT,
+  agentDetailHeartbeatsQueryOptions,
+  agentOverviewCompanySkillsCacheQueryOptions,
+  agentOverviewRecentIssuesQueryOptions,
+  agentOverviewSkillsSnapshotQueryOptions,
+  selectAgentOverviewRecentIssues,
+  selectAgentOverviewSkillNames,
+} from "./agent-detail/overview-queries";
 import { countSince, formatWindowCount } from "./agent-detail/overview-counts";
 import { InlineEditor } from "../components/InlineEditor";
 import {
@@ -207,21 +226,6 @@ function formatOrgChainHealthPath(agent: AgentDetailRecord) {
   return agent.orgChainHealth?.fullChain
     .map((entry) => `${entry.name}${entry.status !== "active" && entry.status !== "idle" ? ` (${entry.status})` : ""}`)
     .join(" -> ") ?? agent.name;
-}
-
-function isMarkdown(pathValue: string) {
-  return pathValue.toLowerCase().endsWith(".md");
-}
-
-function shouldUseMarkdownInstructionsEditor(input: {
-  selectedFileExists: boolean;
-  selectedPath: string;
-  detail?: { markdown?: boolean } | null;
-  summary?: { markdown?: boolean } | null;
-}) {
-  const metadataMarkdown = input.detail?.markdown ?? input.summary?.markdown;
-  if (typeof metadataMarkdown === "boolean") return metadataMarkdown;
-  return isMarkdown(input.selectedPath);
 }
 
 export const DISCARD_AGENT_CONFIG_CHANGES_MESSAGE = "Discard unsaved agent configuration changes?";
@@ -400,13 +404,13 @@ export function AgentDetail() {
     return confirmAgentConfigNavigation(configDirty);
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
-    queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: () => agentsApi.get(routeAgentRef, lookupCompanyId),
+    queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent);
+  const lifecycle = useAgentLifecycleStatus(agent, { initialDataUpdatedAt: agentQuery.dataUpdatedAt });
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {
@@ -508,38 +512,45 @@ export function AgentDetail() {
     enabled: Boolean(resolvedAgentId) && needsOverviewData,
   });
 
-  const { data: heartbeats } = useQuery({
-    queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),
-    queryFn: () => heartbeatsApi.list(resolvedCompanyId!, agent?.id ?? undefined),
-    enabled: !!resolvedCompanyId && !!agent?.id && shouldLoadHeartbeats,
-  });
+  const { data: heartbeats } = useQuery(
+    agentDetailHeartbeatsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: agent?.id,
+      needsRunData,
+      enabled: shouldLoadHeartbeats,
+    }),
+  );
 
-  const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
-    enabled: !!resolvedCompanyId && !!resolvedAgentId && needsOverviewData,
-  });
+  const { data: allIssues } = useQuery(
+    agentOverviewRecentIssuesQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
   const { data: allAgents } = useQuery({
     queryKey: queryKeys.agents.list(resolvedCompanyId!),
     queryFn: () => agentsApi.list(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId,
+    enabled: !!resolvedCompanyId && needsOverviewData,
   });
 
-  const { data: skillSnapshot } = useQuery({
-    queryKey: queryKeys.agents.skills(resolvedAgentId ?? "__none__"),
-    queryFn: () => agentsApi.skills(resolvedAgentId!, resolvedCompanyId ?? undefined),
-    enabled: Boolean(resolvedCompanyId && resolvedAgentId && needsOverviewData),
-  });
+  const { data: skillSnapshot } = useQuery(
+    agentOverviewSkillsSnapshotQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
-  const { data: overviewCompanySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(resolvedCompanyId ?? "__none__"),
-    queryFn: () => companySkillsApi.list(resolvedCompanyId!),
-    enabled: Boolean(resolvedCompanyId && needsOverviewData),
-  });
+  const { data: overviewCompanySkills } = useQuery(
+    agentOverviewCompanySkillsCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
 
   const assignedIssues = useMemo(
-    () => [...(allIssues ?? [])].sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    () => selectAgentOverviewRecentIssues(allIssues),
     [allIssues],
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
@@ -570,10 +581,10 @@ export function AgentDetail() {
     }
   };
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
-  const overviewSkillNames = useMemo(() => {
-    const namesByKey = new Map((overviewCompanySkills ?? []).map((skill) => [skill.key, skill.name]));
-    return (skillSnapshot?.desiredSkills ?? []).map((key) => namesByKey.get(key) ?? key);
-  }, [overviewCompanySkills, skillSnapshot?.desiredSkills]);
+  const overviewSkillNames = useMemo(
+    () => selectAgentOverviewSkillNames(skillSnapshot, overviewCompanySkills),
+    [overviewCompanySkills, skillSnapshot],
+  );
   const mobileLiveRun = useMemo(
     () => (heartbeats ?? []).find((r) => r.status === "running" || r.status === "queued") ?? null,
     [heartbeats],
@@ -1606,7 +1617,7 @@ export function AgentOverview({
           </div>
         ) : (
           <div className="overflow-hidden rounded-lg border border-border bg-(--agent-detail-tile)">
-            <TaskSummaryList issues={assignedIssues.slice(0, 5)} />
+            <TaskSummaryList issues={assignedIssues.slice(0, OVERVIEW_RECENT_TASKS_LIMIT)} />
           </div>
         )}
       </section>
@@ -1925,6 +1936,30 @@ export function ConfigurationTab({
 
 /* ---- Prompts Tab ---- */
 
+function readAgentFileConflict(error: unknown): { path: string; currentHash: string | null } | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  const body = error.body && typeof error.body === "object"
+    ? (error.body as { code?: unknown; details?: unknown })
+    : null;
+  const details = body?.details && typeof body.details === "object"
+    ? (body.details as { code?: unknown; path?: unknown; currentHash?: unknown })
+    : null;
+  const code = typeof details?.code === "string"
+    ? details.code
+    : typeof body?.code === "string"
+      ? body.code
+      : null;
+  if (code !== "AGENT_FILE_CONFLICT") return null;
+  const path = typeof details?.path === "string" ? details.path : null;
+  const currentHash = typeof details?.currentHash === "string"
+    ? details.currentHash
+    : details?.currentHash === null
+      ? null
+      : undefined;
+  if (!path || currentHash === undefined) return null;
+  return { path, currentHash };
+}
+
 export function PromptsTab({
   agent,
   companyId,
@@ -1947,10 +1982,14 @@ export function PromptsTab({
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
   const { isMobile } = useSidebar();
-  const [selectedFile, setSelectedFileState] = useState<string>("AGENTS.md");
-  const [instructionMode, setInstructionMode] = useState<"edit" | "raw">("raw");
+  const initialEntryFile = useMemo(() => {
+    const configured = (agent.adapterConfig as Record<string, unknown> | undefined)?.instructionsEntryFile;
+    return typeof configured === "string" && configured.trim().length > 0 ? configured.trim() : "AGENTS.md";
+  }, [agent.adapterConfig]);
+  const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
+  const [instructionMode, setInstructionMode] = useState<InstructionViewMode>("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
   const draftBaseRevisionRef = useRef<string | null | undefined>(undefined);
   const draftBaseHashRef = useRef<string | null | undefined>(undefined);
   const [candidateRunId, setCandidateRunId] = useState<string | null>(null);
@@ -1992,18 +2031,23 @@ export function PromptsTab({
   const markEditorInteracted = useCallback(() => {
     editorInteractedRef.current = true;
   }, []);
-  const setSelectedFile = useCallback((filePath: string) => {
+  const changeInstructionMode = useCallback((mode: InstructionViewMode) => {
     editorInteractedRef.current = false;
+    setInstructionMode(mode);
+  }, []);
+  const setSelectedFile = useCallback((filePath: string, mode: InstructionViewMode = "raw") => {
+    changeInstructionMode(mode);
     draftBaseRevisionRef.current = undefined;
     draftBaseHashRef.current = undefined;
     setCandidateRunId(null);
     setSelectedFileState(filePath);
-  }, []);
+  }, [changeInstructionMode]);
+
+  const initialEntryFileRef = useRef(initialEntryFile);
+  initialEntryFileRef.current = initialEntryFile;
 
   useEffect(() => {
-    editorInteractedRef.current = false;
-    setSelectedFile("AGENTS.md");
-    setInstructionMode("raw");
+    setSelectedFile(initialEntryFileRef.current);
     setShowFilePanel(false);
     setDraft(null);
     setReadOnlyCandidateRunId(null);
@@ -2016,16 +2060,16 @@ export function PromptsTab({
     setAwaitingRefresh(false);
     lastFileVersionRef.current = null;
     externalBundleRef.current = null;
-  }, [agent.id]);
+  }, [agent.id, setSelectedFile]);
 
   const getCapabilities = useAdapterCapabilities();
   const isLocal = getCapabilities(agent.adapterType).supportsInstructionsBundle;
 
-  const { data: bundle, isLoading: bundleLoading } = useQuery({
+  const { data: bundle, isLoading: bundleLoading, error: bundleError, refetch: refetchBundle, isFetching: bundleFetching } = useQuery({
     queryKey: queryKeys.agents.instructionsBundle(agent.id),
     queryFn: () => agentsApi.instructionsBundle(agent.id, companyId),
     enabled: Boolean(companyId && isLocal),
-    refetchInterval: draft === null ? 5000 : false,
+    refetchInterval: draft === null ? 30_000 : false,
   });
 
   const persistedMode = bundle?.mode ?? "managed";
@@ -2035,9 +2079,9 @@ export function PromptsTab({
   const currentMode = bundleDraft?.mode ?? persistedMode;
   const currentEntryFile = bundleDraft?.entryFile ?? bundle?.entryFile ?? "AGENTS.md";
   const currentRootPath = bundleDraft?.rootPath ?? persistedRootPath;
-  const fileOptions = useMemo(
-    () => bundle?.files.map((file) => file.path) ?? [],
-    [bundle],
+  const { paths: fileOptions, filesByPath } = useMemo(
+    () => indexInstructionFiles(bundle?.files),
+    [bundle?.files],
   );
   const bundleMatchesDraft = Boolean(
     bundle &&
@@ -2047,9 +2091,9 @@ export function PromptsTab({
   );
   const visibleFilePaths = useMemo(
     () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles])]
-      : [currentEntryFile, ...pendingFiles],
-    [bundleMatchesDraft, currentEntryFile, fileOptions, pendingFiles],
+      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draft ? [draft.path] : [])])]
+      : [...new Set([currentEntryFile, ...pendingFiles, ...(draft ? [draft.path] : [])])],
+    [bundleMatchesDraft, currentEntryFile, draft, fileOptions, pendingFiles],
   );
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
@@ -2064,14 +2108,40 @@ export function PromptsTab({
   useEffect(() => {
     if (editingFileName) fileNameInputRef.current?.focus();
   }, [editingFileName]);
+  const supportsInlineMediaPreview = persistedMode === "managed";
   const selectedFileExists = bundleMatchesDraft && fileOptions.includes(selectedOrEntryFile);
-  const selectedFileSummary = bundle?.files.find((file) => file.path === selectedOrEntryFile) ?? null;
+  const selectedFileSummary = filesByPath.get(selectedOrEntryFile) ?? null;
+  const preliminaryFileKind = classifyInstructionFile({
+    path: selectedOrEntryFile,
+    binary: selectedFileSummary?.binary,
+    markdown: selectedFileSummary?.markdown,
+    allowMediaPreview: supportsInlineMediaPreview,
+  });
+  const isDirectMediaFile =
+    supportsInlineMediaPreview &&
+    ((preliminaryFileKind === "image" && !isSvgInstructionFile(selectedOrEntryFile)) ||
+      preliminaryFileKind === "video" ||
+      preliminaryFileKind === "audio" ||
+      preliminaryFileKind === "pdf");
+  const optimisticInitialEntryFetch =
+    !bundle &&
+    selectedOrEntryFile === initialEntryFile &&
+    !pendingFiles.includes(selectedOrEntryFile);
 
   const { data: selectedFileDetail, isLoading: fileLoading, error: fileError } = useQuery({
     queryKey: queryKeys.agents.instructionsFile(agent.id, selectedOrEntryFile),
     queryFn: () => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId),
-    enabled: Boolean(companyId && isLocal && selectedFileExists),
-    refetchInterval: draft === null ? 5000 : false,
+    enabled: Boolean(
+      companyId &&
+      isLocal &&
+      !isDirectMediaFile &&
+      (selectedFileExists || optimisticInitialEntryFetch),
+    ),
+    refetchInterval: draft === null ? 30_000 : false,
+    retry: (failureCount, err) => {
+      if (err instanceof ApiError && err.status === 404) return false;
+      return failureCount < 2;
+    },
   });
 
   const candidates = useQuery({
@@ -2093,12 +2163,11 @@ export function PromptsTab({
     },
     onSuccess: ({ candidate, file, agentId: requestedAgentId }) => {
       if (candidateAgentRef.current !== requestedAgentId) return;
-      setSelectedFile(candidate.entryFile);
+      setSelectedFile(candidate.entryFile, "edit");
       if (file) queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, candidate.entryFile), file);
       draftBaseRevisionRef.current = file?.revision?.id ?? null;
       setCandidateRunId(candidate.runId);
-      setDraft(candidate.content);
-      setInstructionMode("edit");
+      setDraft(candidate.content === null ? null : { path: candidate.entryFile, content: candidate.content });
     },
   });
   const resolveCandidate = useMutation({
@@ -2158,6 +2227,7 @@ export function PromptsTab({
     },
     onSuccess: (file, variables) => {
       setDraft(null);
+      setFileNameError(null);
       draftBaseRevisionRef.current = undefined;
       draftBaseHashRef.current = undefined;
       queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, variables.path), file);
@@ -2177,11 +2247,16 @@ export function PromptsTab({
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
       queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.urlKey) });
     },
-    onError: () => setAwaitingRefresh(false),
+    onError: (error) => {
+      setAwaitingRefresh(false);
+      if (readAgentFileConflict(error)) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+      }
+    },
   });
 
   const deleteFile = useMutation({
-    mutationFn: (relativePath: string) => agentsApi.deleteInstructionsFile(agent.id, relativePath, companyId, bundle?.files.find(file => file.path === relativePath)?.contentHash),
+    mutationFn: (relativePath: string) => agentsApi.deleteInstructionsFile(agent.id, relativePath, companyId, filesByPath.get(relativePath)?.contentHash),
     onMutate: () => {
       editorInteractedRef.current = false;
       setAwaitingRefresh(true);
@@ -2204,6 +2279,7 @@ export function PromptsTab({
 
   useEffect(() => {
     if (!bundle) return;
+    if (draft && draft.path === selectedFile) return;
     if (!bundleMatchesDraft) {
       if (selectedFile !== currentEntryFile) setSelectedFile(currentEntryFile);
       return;
@@ -2217,7 +2293,7 @@ export function PromptsTab({
     if (!availablePaths.includes(selectedFile) && selectedFile !== currentEntryFile && !pendingFiles.includes(selectedFile)) {
       setSelectedFile(availablePaths.includes(bundle.entryFile) ? bundle.entryFile : availablePaths[0]!);
     }
-  }, [bundle, bundleMatchesDraft, currentEntryFile, pendingFiles, selectedFile]);
+  }, [bundle, bundleMatchesDraft, currentEntryFile, draft, pendingFiles, selectedFile, setSelectedFile]);
 
   useEffect(() => {
     const nextExpanded = new Set<string>();
@@ -2270,18 +2346,6 @@ export function PromptsTab({
   }, [awaitingRefresh, currentMode, currentRootPath, selectedFileDetail, selectedFileExists, selectedOrEntryFile]);
 
   useEffect(() => {
-    if (!bundle) return;
-    setBundleDraft((current) => {
-      if (current) return current;
-      return {
-        mode: persistedMode,
-        rootPath: persistedRootPath,
-        entryFile: bundle.entryFile,
-      };
-    });
-  }, [bundle, persistedMode, persistedRootPath]);
-
-  useEffect(() => {
     if (!bundle || currentMode !== "external") return;
     externalBundleRef.current = {
       rootPath: currentRootPath,
@@ -2291,13 +2355,54 @@ export function PromptsTab({
   }, [bundle, currentEntryFile, currentMode, currentRootPath, selectedOrEntryFile]);
 
   const currentContent = selectedFileExists ? (selectedFileDetail?.content ?? "") : "";
-  const displayValue = draft ?? currentContent;
-  const useMarkdownEditor = shouldUseMarkdownInstructionsEditor({
-    selectedFileExists,
-    selectedPath: selectedOrEntryFile,
-    detail: selectedFileDetail,
-    summary: selectedFileSummary,
+  const activeDraft = draft && draft.path === selectedOrEntryFile ? draft.content : null;
+  const displayValue = activeDraft ?? currentContent;
+  const saveFileConflict = readAgentFileConflict(saveFile.error);
+  const deletedFileSaveConflict = Boolean(
+    saveFileConflict &&
+    saveFileConflict.path === selectedOrEntryFile &&
+    saveFileConflict.currentHash === null &&
+    activeDraft !== null,
+  );
+  const fileRecreatedOnServer = Boolean(
+    saveFileConflict &&
+    saveFileConflict.path === selectedOrEntryFile &&
+    saveFileConflict.currentHash !== null,
+  );
+  const draftFileDeletedInBundle = Boolean(
+    bundle &&
+    bundleMatchesDraft &&
+    activeDraft !== null &&
+    !pendingFiles.includes(selectedOrEntryFile) &&
+    !selectedFileExists &&
+    Boolean(draftBaseHashRef.current),
+  );
+  const deletedFileConflict = deletedFileSaveConflict || (draftFileDeletedInBundle && !fileRecreatedOnServer);
+  const selectedFileBinary = selectedFileDetail?.binary ?? selectedFileSummary?.binary ?? false;
+  const selectedFileKind = classifyInstructionFile({
+    path: selectedOrEntryFile,
+    binary: selectedFileBinary,
+    markdown: selectedFileDetail?.markdown ?? selectedFileSummary?.markdown,
+    allowMediaPreview: supportsInlineMediaPreview,
   });
+  const canEditSelectedFile =
+    selectedFileKind === "markdown" ||
+    selectedFileKind === "text" ||
+    (selectedFileKind === "image" &&
+      isSvgInstructionFile(selectedOrEntryFile) &&
+      !selectedFileBinary &&
+      (selectedFileDetail !== undefined || !selectedFileExists));
+  const selectedFileContentHash =
+    selectedFileSummary?.contentHash ?? selectedFileDetail?.contentHash;
+  const resolveRelativeAssetUrl = useCallback(
+    (relativePath: string) => agentsApi.rawInstructionsFile(
+      agent.id,
+      relativePath,
+      companyId,
+      filesByPath.get(relativePath)?.contentHash,
+    ),
+    [agent.id, companyId, filesByPath],
+  );
   const bundleDirty = Boolean(
     bundleDraft &&
       (
@@ -2306,7 +2411,7 @@ export function PromptsTab({
         bundleDraft.entryFile !== (bundle?.entryFile ?? "AGENTS.md")
       ),
   );
-  const fileDirty = (fileNameDraft !== null && fileNameDraft !== selectedOrEntryFile) || (draft !== null && draft !== currentContent) || pendingFiles.includes(selectedOrEntryFile);
+  const fileDirty = (fileNameDraft !== null && fileNameDraft !== selectedOrEntryFile) || (activeDraft !== null && activeDraft !== currentContent) || pendingFiles.includes(selectedOrEntryFile);
   const isDirty = bundleDirty || fileDirty || candidateRunId !== null;
   const isSaving = fileSaveInProgress || updateBundle.isPending || saveFile.isPending || resolveCandidate.isPending || loadCandidate.isPending || refreshCandidateBase.isPending || deleteFile.isPending || awaitingRefresh;
 
@@ -2345,27 +2450,32 @@ export function PromptsTab({
         } else if (fileDirty && renamedFilePath && renamedFilePath !== selectedOrEntryFile) {
           fileSaveLock.current = true;
           setFileSaveInProgress(true);
-          const latest = await agentsApi.instructionsBundle(agent.id, companyId);
-          const sourceHash = draftBaseHashRef.current ?? selectedFileDetail?.contentHash;
-          if (selectedFileExists && !sourceHash) throw new Error("Reload this file before renaming; your draft is retained.");
-          const copied = selectedFileExists || selectedOrEntryFile === currentEntryFile
-            ? await agentsApi.renameInstructionsFile(agent.id, {
-                path: selectedOrEntryFile, renameTo: renamedFilePath, content: displayValue, baseHash: selectedFileExists ? sourceHash! : null,
-              }, companyId)
-            : await agentsApi.saveInstructionsFile(agent.id, { path: renamedFilePath, content: displayValue, baseHash: null }, companyId);
-          queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, renamedFilePath), copied);
-          queryClient.setQueryData<AgentInstructionsBundle>(queryKeys.agents.instructionsBundle(agent.id), {
-            ...latest,
-            entryFile: selectedOrEntryFile === currentEntryFile ? renamedFilePath : latest.entryFile,
-            files: [...latest.files.filter(file => file.path !== selectedOrEntryFile), copied],
-          });
-          setBundleDraft(null);
-          setPendingFiles([]);
-          setDraft(null);
-          setFileNameDraft(null);
-          setSelectedFile(renamedFilePath);
-          queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
-          queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+          try {
+            const latest = await agentsApi.instructionsBundle(agent.id, companyId);
+            const sourceHash = draftBaseHashRef.current ?? selectedFileDetail?.contentHash;
+            if (selectedFileExists && !sourceHash) throw new Error("Reload this file before renaming; your draft is retained.");
+            const copied = selectedFileExists || selectedOrEntryFile === currentEntryFile
+              ? await agentsApi.renameInstructionsFile(agent.id, {
+                  path: selectedOrEntryFile, renameTo: renamedFilePath, content: displayValue, baseHash: selectedFileExists ? sourceHash! : null,
+                }, companyId)
+              : await agentsApi.saveInstructionsFile(agent.id, { path: renamedFilePath, content: displayValue, baseHash: null }, companyId);
+            queryClient.setQueryData(queryKeys.agents.instructionsFile(agent.id, renamedFilePath), copied);
+            queryClient.setQueryData<AgentInstructionsBundle>(queryKeys.agents.instructionsBundle(agent.id), {
+              ...latest,
+              entryFile: selectedOrEntryFile === currentEntryFile ? renamedFilePath : latest.entryFile,
+              files: [...latest.files.filter(file => file.path !== selectedOrEntryFile), copied],
+            });
+            setBundleDraft(null);
+            setPendingFiles([]);
+            setDraft(null);
+            setFileNameDraft(null);
+            setSelectedFile(renamedFilePath);
+            queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+            queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agent.id) });
+          } catch (error) {
+            setFileNameError(error instanceof Error ? error.message : "Could not save the file. Your unsaved edits are retained.");
+            return;
+          }
         } else if (fileDirty) {
           await saveFile.mutateAsync({
             path: selectedOrEntryFile,
@@ -2377,7 +2487,9 @@ export function PromptsTab({
         }
         onSaved?.();
       };
-      void save().catch((error) => setFileNameError(error instanceof Error ? error.message : "Could not save the file. Your unsaved edits are retained.")).finally(() => { fileSaveLock.current = false; setFileSaveInProgress(false); });
+      void save().catch(() => {
+        // Mutation errors (updateBundle, resolveCandidate, saveFile) are surfaced in their dedicated alerts.
+      }).finally(() => { fileSaveLock.current = false; setFileSaveInProgress(false); });
     } : null);
   }, [
     bundle,
@@ -2413,21 +2525,71 @@ export function PromptsTab({
       draftBaseHashRef.current = undefined;
       setCandidateRunId(null);
       resolveCandidate.reset();
+      saveFile.reset();
       setDraft(null);
       setPendingFiles([]);
       setFileNameDraft(null);
       setEditingFileName(false);
       setFileNameError(null);
-      if (pendingFiles.includes(selectedOrEntryFile)) setSelectedFile(currentEntryFile);
-      if (bundle) {
-        setBundleDraft({
-          mode: persistedMode,
-          rootPath: persistedRootPath,
-          entryFile: bundle.entryFile,
-        });
-      }
+      if (pendingFiles.includes(selectedOrEntryFile) || deletedFileConflict) setSelectedFile(currentEntryFile);
+      setBundleDraft(null);
     } : null);
-  }, [bundle, isDirty, onCancelActionChange, persistedMode, persistedRootPath, resolveCandidate, pendingFiles, selectedOrEntryFile, currentEntryFile, setSelectedFile]);
+  }, [isDirty, onCancelActionChange, resolveCandidate, saveFile, pendingFiles, selectedOrEntryFile, deletedFileConflict, currentEntryFile, setSelectedFile]);
+
+  const handleRecreateDeletedFile = useCallback(() => {
+    if (fileSaveLock.current || !deletedFileConflict || activeDraft === null) return;
+    fileSaveLock.current = true;
+    setFileSaveInProgress(true);
+    setFileNameError(null);
+    const shouldClearLegacy =
+      Boolean(bundle?.legacyPromptTemplateActive) || Boolean(bundle?.legacyBootstrapPromptTemplateActive);
+    void saveFile
+      .mutateAsync({
+        path: selectedOrEntryFile,
+        content: displayValue,
+        ...(bundle?.persistence === "agent_files" ? { baseHash: null } : {}),
+        ...(selectedOrEntryFile === currentEntryFile && currentMode === "managed" ? { baseRevisionId: null } : {}),
+        clearLegacyPromptTemplate: shouldClearLegacy,
+      })
+      .then(() => {
+        onSaved?.();
+      })
+      .catch(() => {
+        // saveFile.error surfaces the failure in the editor alert.
+      })
+      .finally(() => {
+        fileSaveLock.current = false;
+        setFileSaveInProgress(false);
+      });
+  }, [
+    activeDraft,
+    bundle?.legacyBootstrapPromptTemplateActive,
+    bundle?.legacyPromptTemplateActive,
+    bundle?.persistence,
+    currentEntryFile,
+    currentMode,
+    deletedFileConflict,
+    displayValue,
+    onSaved,
+    saveFile,
+    selectedOrEntryFile,
+  ]);
+
+  const handleDiscardDeletedFileDraft = useCallback(() => {
+    draftBaseRevisionRef.current = undefined;
+    draftBaseHashRef.current = undefined;
+    setCandidateRunId(null);
+    resolveCandidate.reset();
+    saveFile.reset();
+    setDraft(null);
+    setPendingFiles([]);
+    setFileNameDraft(null);
+    setEditingFileName(false);
+    setFileNameError(null);
+    setBundleDraft(null);
+    setSelectedFile(currentEntryFile);
+    queryClient.invalidateQueries({ queryKey: queryKeys.agents.instructionsBundle(agent.id) });
+  }, [agent.id, currentEntryFile, queryClient, resolveCandidate, saveFile, setSelectedFile]);
 
   const handleSeparatorDrag = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -2465,6 +2627,22 @@ export function PromptsTab({
 
   if (bundleLoading && !bundle) {
     return <PromptsTabSkeleton />;
+  }
+
+  // Without the bundle the selected file cannot be matched to its saved
+  // version, so an editor here would start blank and could save over it.
+  if (!bundle && bundleError) {
+    const loadError = describeError(bundleError, { action: "load instruction files" });
+    return (
+      <div className="space-y-3">
+        <p role="alert" className="text-sm text-destructive">
+          {loadError.title}. {loadError.body} Editing is unavailable until they load.
+        </p>
+        <Button type="button" variant="outline" size="sm" disabled={bundleFetching} onClick={() => void refetchBundle()}>
+          Retry
+        </Button>
+      </div>
+    );
   }
 
   return (
@@ -2519,18 +2697,18 @@ export function PromptsTab({
                   disabled={isSaving}
                   onClick={() => {
                     if (isDirty && !window.confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE)) return;
+                    saveFile.reset();
                     let candidate = "Untitled.md";
                     let suffix = 2;
                     while (fileOptions.some(path => path.toLowerCase() === candidate.toLowerCase())) candidate = `Untitled-${suffix++}.md`;
                     setPendingFiles([candidate]);
-                    setSelectedFile(candidate);
+                    setSelectedFile(candidate, "edit");
                     draftBaseRevisionRef.current = null;
                     draftBaseHashRef.current = null;
-                    setDraft("");
+                    setDraft({ path: candidate, content: "" });
                     setFileNameDraft(null);
                     setFileNameError(null);
                     setEditingFileName(true);
-                    setInstructionMode("edit");
                     setShowFilePanel(false);
                   }}
                 >
@@ -2566,14 +2744,14 @@ export function PromptsTab({
             onSelectFile={(filePath) => {
               if (filePath === selectedOrEntryFile) return;
               if (isDirty && !window.confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE)) return;
+              saveFile.reset();
               setDraft(null);
               setPendingFiles([]);
               setFileNameDraft(null);
               setEditingFileName(false);
               setFileNameError(null);
               setSelectedFile(filePath);
-              setInstructionMode("raw");
-              if (!fileOptions.includes(filePath)) setDraft("");
+              if (!fileOptions.includes(filePath)) setDraft({ path: filePath, content: "" });
               if (isMobile) setShowFilePanel(false);
             }}
             onToggleCheck={() => {}}
@@ -2581,7 +2759,7 @@ export function PromptsTab({
             wrapLabels={false}
             fileRowClassName={(node) => cn("agent-instruction-file-row font-mono", pendingFiles.includes(node.path) && "agent-instruction-file-pending italic text-muted-foreground/60")}
             renderFileExtra={(node) => {
-              const file = bundle?.files.find((entry) => entry.path === node.path);
+              const file = filesByPath.get(node.path);
               if (!file) return null;
               if (file.deprecated) {
                 return (
@@ -2661,7 +2839,9 @@ export function PromptsTab({
                     ? selectedFileSummary?.deprecated
                       ? "Deprecated virtual file"
                       : instructionFileDateLabel(selectedFileDetail ?? selectedFileSummary)
-                    : "New file in this bundle"}
+                    : deletedFileConflict
+                      ? "Removed from this bundle"
+                      : "New file in this bundle"}
                 </p>
               </div>
             </div>
@@ -2678,12 +2858,28 @@ export function PromptsTab({
                 aria-pressed={instructionMode === "edit"}
                 aria-label={instructionMode === "edit" ? `Stop editing ${selectedOrEntryFile}` : `Edit ${selectedOrEntryFile}`}
                 title={instructionMode === "edit" ? "Stop editing" : "Edit"}
-                disabled={Boolean(selectedFileDetail?.binary)}
-                onClick={() => setInstructionMode(instructionMode === "edit" ? "raw" : "edit")}
+                disabled={!canEditSelectedFile}
+                onMouseEnter={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
+                onFocus={() => { if (selectedFileKind === "markdown") preloadMarkdownEditor(); }}
+                onClick={() => changeInstructionMode(instructionMode === "edit" ? "raw" : "edit")}
               >
                 <Pencil className="size-4" />
               </Button>
-              {!fileLoading && (
+              {selectedFileKind === "markdown" && !fileLoading && !fileError && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className={cn("size-8", instructionMode === "source" && "bg-(--agent-detail-tile-chip) text-foreground")}
+                  aria-pressed={instructionMode === "source"}
+                  aria-label={`Edit source for ${selectedOrEntryFile}`}
+                  title="Edit Markdown source"
+                  onClick={() => changeInstructionMode(instructionMode === "source" ? "raw" : "source")}
+                >
+                  <CodeXml className="size-4" />
+                </Button>
+              )}
+              {!fileLoading && canEditSelectedFile && (
                 <Button type="button" variant="ghost" size="icon-xs" className="size-8"
                   aria-label="Copy instructions file as markdown" title="Copy as markdown"
                   onClick={async () => {
@@ -2778,7 +2974,36 @@ export function PromptsTab({
           </div>}
           {(candidates.error || loadCandidate.error || resolveCandidate.error || refreshCandidateBase.error) && <p role="alert" className="text-sm text-destructive">{(candidates.error ?? loadCandidate.error ?? resolveCandidate.error ?? refreshCandidateBase.error)?.message} Your preserved edits remain available.</p>}
           {(fileNameError || (editingFileName && fileNameInvalid)) && <p role="alert" className="text-sm text-destructive">{fileNameError ?? (nameConflict ? "A file with this name already exists." : "Use letters, numbers, hyphens or underscores.")}</p>}
-          {(saveFile.error || fileError || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? fileError ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
+          {deletedFileConflict && (
+            <div role="alert" className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
+              <p className="text-sm text-destructive">
+                {saveFile.error
+                  ? `${describeError(saveFile.error, { action: "save this file" }).body} ${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`
+                  : `${selectedOrEntryFile} was deleted outside this editor. Your unsaved edits are retained.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleRecreateDeletedFile}
+                >
+                  Recreate file
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={isSaving}
+                  onClick={handleDiscardDeletedFileDraft}
+                >
+                  Discard draft
+                </Button>
+              </div>
+            </div>
+          )}
+          {!deletedFileConflict && (saveFile.error || (selectedFileExists ? fileError : null) || updateBundle.error) && <p role="alert" className="text-sm text-destructive">{(saveFile.error ?? (selectedFileExists ? fileError : null) ?? updateBundle.error)?.message} Your unsaved edits are retained.</p>}
           {selectedFileDetail?.receipt?.materialization === "pending" && <p role="status" className="text-sm text-muted-foreground">Revision saved. The instruction file still needs to be rebuilt from the saved revision.</p>}
           {selectedFileDetail?.revision && currentMode === "managed" && bundle?.persistence !== "agent_files" && <InstructionHistory
             key={selectedOrEntryFile} agentId={agent.id} companyId={companyId} path={selectedOrEntryFile}
@@ -2792,41 +3017,51 @@ export function PromptsTab({
             }}
           />}
           </div>
-          {selectedFileDetail?.binary ? (
-            <div className="space-y-3 px-(--agent-identity-panel-gap) py-5">
-              <p className="text-sm text-muted-foreground">This file is preserved with the agent directory. Download it to view its contents.</p>
-              <a className="text-sm text-primary underline" href={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)} download>Download {selectedOrEntryFile}</a>
-            </div>
-          ) : selectedFileExists && fileLoading && !selectedFileDetail ? (
+          {!isDirectMediaFile && selectedFileExists && fileLoading && !selectedFileDetail ? (
             <div className="px-(--agent-identity-panel-gap) py-5">
               <PromptEditorSkeleton />
             </div>
-          ) : instructionMode === "edit" ? (
-            <textarea
-              aria-label="Instruction file editor"
-              autoFocus={!editingFileName}
+          ) : (
+            <AgentInstructionFileView
+              filePath={selectedOrEntryFile}
+              kind={selectedFileKind}
+              mode={canEditSelectedFile ? instructionMode : "raw"}
               value={displayValue}
-              spellCheck={false}
-              onChange={(event) => {
+              size={selectedFileDetail?.size ?? selectedFileSummary?.size}
+              rawUrl={agentsApi.rawInstructionsFile(agent.id, selectedOrEntryFile, companyId, selectedFileContentHash)}
+              downloadUrl={agentsApi.downloadInstructionsFile(agent.id, selectedOrEntryFile, companyId)}
+              autoFocus={!editingFileName}
+              editorSkeleton={<PromptEditorSkeleton />}
+              onEnterEdit={() => changeInstructionMode("edit")}
+              onEditorInteract={() => {
+                editorInteractedRef.current = true;
+              }}
+              onMarkdownChange={(next) => {
+                if (!editorInteractedRef.current) return;
                 if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
                 if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
-                setDraft(event.target.value);
+                setDraft({ path: selectedOrEntryFile, content: next });
               }}
-              className="block min-h-(--sz-420px) w-full field-sizing-content resize-none bg-transparent p-(--agent-identity-panel-gap) font-mono text-xs leading-5 whitespace-pre-wrap text-foreground outline-none"
-              placeholder="File contents"
+              onTextChange={(next) => {
+                if (draftBaseRevisionRef.current === undefined) draftBaseRevisionRef.current = selectedFileDetail?.revision?.id ?? null;
+                if (draftBaseHashRef.current === undefined) draftBaseHashRef.current = selectedFileDetail?.contentHash ?? null;
+                const lineEnding = currentContent.match(/\r\n|\r|\n/)?.[0];
+                const content = instructionMode === "source" && lineEnding === "\r\n"
+                  ? next.replaceAll("\n", "\r\n")
+                  : next;
+                setDraft({ path: selectedOrEntryFile, content });
+              }}
+              onUploadImage={async (file) => {
+                // A drop can upload before the first click or keystroke. Mark
+                // the editor dirty before the async insert, or Save stays off
+                // and the new image reference is discarded.
+                editorInteractedRef.current = true;
+                const namespace = `agents/${agent.id}/instructions/${selectedOrEntryFile.replaceAll("/", "-")}`;
+                const asset = await uploadMarkdownImage.mutateAsync({ file, namespace });
+                return asset.contentPath;
+              }}
+              resolveRelativeAssetUrl={supportsInlineMediaPreview ? resolveRelativeAssetUrl : undefined}
             />
-          ) : (
-            <div role="button" tabIndex={0} aria-label={`Edit ${selectedOrEntryFile} contents`}
-              className="cursor-text outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={() => setInstructionMode("edit")}
-              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setInstructionMode("edit"); } }}>
-            {displayValue.trim() ? <pre
-              data-testid="instructions-raw-source"
-              className={cn("block min-h-(--sz-420px) w-full overflow-x-auto p-(--agent-identity-panel-gap) font-mono text-xs leading-5 whitespace-pre-wrap break-words text-muted-foreground", ANALYTICS_MASK_CLASS)}
-            >
-              {displayValue}
-            </pre> : <p className="min-h-(--sz-420px) p-(--agent-identity-panel-gap) text-sm text-muted-foreground">This instruction file is empty.</p>}
-            </div>
           )}
         </div>
       </div>
@@ -2891,9 +3126,21 @@ function PromptEditorSkeleton() {
 
 /* ---- Runs Tab ---- */
 
-function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelected: boolean; agentId: string }) {
+function RunListItem({
+  run,
+  isSelected,
+  agentId,
+  isRecoveredAttempt = false,
+}: {
+  run: HeartbeatRun;
+  isSelected: boolean;
+  agentId: string;
+  isRecoveredAttempt?: boolean;
+}) {
   const source = runInvocationSource(run);
-  const statusInfo = runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" };
+  const statusInfo = isRecoveredAttempt
+    ? { icon: RotateCcw, color: "text-muted-foreground" }
+    : (runStatusIcons[run.status] ?? { icon: Clock, color: "text-neutral-400" });
   const StatusIcon = statusInfo.icon;
   const metrics = runMetrics(run);
   const summary = run.resultJson
@@ -2905,7 +3152,8 @@ function RunListItem({ run, isSelected, agentId }: { run: HeartbeatRun; isSelect
     <Link
       to={isSelected ? `/agents/${agentId}/runs` : `/agents/${agentId}/runs/${run.id}`}
       className={cn(
-        "flex flex-col gap-1 w-full px-3 py-2.5 text-left border-b border-border last:border-b-0 transition-colors no-underline text-inherit",
+        "flex flex-col gap-1 w-full py-2.5 text-left border-b border-border last:border-b-0 transition-colors no-underline text-inherit",
+        isRecoveredAttempt ? "pl-6 pr-3 bg-muted/15" : "px-3",
         isSelected ? "bg-accent/40" : "hover:bg-accent/20",
       )}
     >
@@ -2962,16 +3210,35 @@ export function RunsTab({
   adapterConfig: Record<string, unknown>;
 }) {
   const { isMobile } = useSidebar();
+  const [expandedWinnerIds, setExpandedWinnerIds] = useState<Record<string, boolean>>({});
 
   // Sort by created descending
-  const sorted = [...runs].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+  const sorted = useMemo(
+    () => [...runs].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    [runs],
+  );
+  const recoveryIndex = useMemo(() => indexRecoveredRetryRuns(sorted, (run) => run.id), [sorted]);
+  const topLevelRuns = useMemo(
+    () => sorted.filter((run) => !recoveryIndex.recoveredByRunId.has(run.id)),
+    [recoveryIndex.recoveredByRunId, sorted],
   );
 
-  // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest
-  const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? sorted[0]?.id ?? null);
+  // On mobile, don't auto-select so the list shows first; on desktop, auto-select latest top-level run
+  const effectiveRunId = isMobile ? selectedRunId : (selectedRunId ?? topLevelRuns[0]?.id ?? sorted[0]?.id ?? null);
+  const selectedWinnerId = effectiveRunId ? recoveryIndex.recoveredByRunId.get(effectiveRunId) : undefined;
+  useEffect(() => {
+    if (!selectedWinnerId) return;
+    setExpandedWinnerIds((prev) => ({ ...prev, [selectedWinnerId]: true }));
+  }, [selectedWinnerId]);
+  const isWinnerExpanded = (winnerId: string) =>
+    expandedWinnerIds[winnerId] !== undefined
+      ? Boolean(expandedWinnerIds[winnerId])
+      : selectedWinnerId === winnerId;
+  const toggleWinner = (winnerId: string) =>
+    setExpandedWinnerIds((prev) => ({ ...prev, [winnerId]: !isWinnerExpanded(winnerId) }));
   const selection = useSelectedHeartbeatRun(sorted, effectiveRunId, companyId, agentId);
   const selectedRun = selection.run;
+  const selectedRecoveredByRunId = selectedRun ? (recoveryIndex.recoveredByRunId.get(selectedRun.id) ?? null) : null;
   if (selectedRunId && !selectedRun) {
     if (selection.loading) return <p className="text-sm text-muted-foreground">Loading run…</p>;
     return <div role="alert">
@@ -2980,6 +3247,34 @@ export function RunsTab({
     </div>;
   }
   if (runs.length === 0 && !selectedRun) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
+
+  const renderRunRows = (highlightSelection: boolean) =>
+    topLevelRuns.map((run) => {
+      const healedAttempts = recoveryIndex.healedAttemptsByWinnerId.get(run.id) ?? [];
+      return (
+        <div key={run.id} className="border-b border-border last:border-b-0">
+          <RunListItem run={run} isSelected={highlightSelection && run.id === effectiveRunId} agentId={agentRouteId} />
+          {healedAttempts.length > 0 ? (
+            <RecoveredRetryDisclosure
+              compact
+              count={healedAttempts.length}
+              expanded={isWinnerExpanded(run.id)}
+              onToggle={() => toggleWinner(run.id)}
+            >
+              {healedAttempts.map((attempt) => (
+                <RunListItem
+                  key={attempt.id}
+                  run={attempt}
+                  isSelected={highlightSelection && attempt.id === effectiveRunId}
+                  agentId={agentRouteId}
+                  isRecoveredAttempt
+                />
+              ))}
+            </RecoveredRetryDisclosure>
+          ) : null}
+        </div>
+      );
+    });
 
   // Mobile: show either run list OR run detail with back button
   if (isMobile) {
@@ -2993,15 +3288,13 @@ export function RunsTab({
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to runs
           </Link>
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
         </div>
       );
     }
     return (
       <div className="border border-border rounded-lg overflow-x-hidden">
-        {sorted.map((run) => (
-          <RunListItem key={run.id} run={run} isSelected={false} agentId={agentRouteId} />
-        ))}
+        {renderRunRows(false)}
       </div>
     );
   }
@@ -3015,16 +3308,14 @@ export function RunsTab({
         selectedRun ? "w-72" : "w-full",
       )}>
         <div className="sticky top-4 overflow-y-auto" style={{ maxHeight: "calc(100vh - 2rem)" }}>
-        {sorted.map((run) => (
-          <RunListItem key={run.id} run={run} isSelected={run.id === effectiveRunId} agentId={agentRouteId} />
-        ))}
+        {renderRunRows(true)}
         </div>
       </div>
 
       {/* Right: run detail — natural height, page scrolls */}
       {selectedRun && (
         <div className="flex-1 min-w-0 pl-4">
-          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} />
+          <RunDetail key={selectedRun.id} run={selectedRun} agentRouteId={agentRouteId} adapterType={adapterType} adapterConfig={adapterConfig} recoveredByRunId={selectedRecoveredByRunId} />
         </div>
       )}
     </div>
@@ -3068,7 +3359,7 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
   );
 }
 
-function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown> }) {
+function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
@@ -3173,6 +3464,7 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
   });
 
   const canRetryRun = (run.status === "failed" || run.status === "timed_out")
+    && !recoveredByRunId
     && run.execution?.phase !== "recovery_needed" && !run.execution?.successorRunId;
   const retryPayload = useMemo(() => {
     const payload: Record<string, unknown> = {};
@@ -3278,6 +3570,9 @@ function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig }
 
   return (
     <div className="space-y-4 min-w-0">
+      {recoveredByRunId ? (
+        <RecoveredAttemptNotice winnerRunId={recoveredByRunId} agentRouteId={agentRouteId} />
+      ) : null}
       {/* Workspace-validation recovery: surfaces the recovery card when this run was declined over a
           git workspace it could not validate, wired to the same reconcile / repair / re-issue /
           break-glass handlers as the task detail page. */}

@@ -1,5 +1,5 @@
 import { Play } from "lucide-react";
-import { useCallback, useState, type CSSProperties, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type RefObject, type SyntheticEvent } from "react";
 import { DEFAULT_ASPECT, MIN_PRINT_ASPECT, PRINT_PLAY, SINGLE_BOX, type FitBox } from "./geometry";
 import type { ArtifactSubject } from "./kinds";
 
@@ -50,6 +50,37 @@ export function usePreviewFailure(source: string | null): [boolean, () => void] 
   return [source !== null && failedSource === source, onError];
 }
 
+const VIDEO_VIEWPORT_MARGIN = "200px";
+
+export function useNearViewport<T extends Element>(enabled = true): [RefObject<T | null>, boolean] {
+  const ref = useRef<T | null>(null);
+  const [near, setNear] = useState(() => typeof IntersectionObserver !== "function");
+
+  useEffect(() => {
+    if (!enabled || near) return;
+    if (typeof IntersectionObserver !== "function") {
+      setNear(true);
+      return;
+    }
+    const element = ref.current;
+    if (!element) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setNear(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: VIDEO_VIEWPORT_MARGIN },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [enabled, near]);
+
+  return [ref, !enabled || near];
+}
+
 export function ArtifactPrint({
   subject,
   size,
@@ -67,20 +98,22 @@ export function ArtifactPrint({
 }) {
   const [ownAspect, onOwnLoad] = useImageAspect(subject.aspect);
   const print = size ?? fitPrint(ownAspect, SINGLE_BOX);
+  const needsVideoPreview = subject.kind === "video" && !subject.thumbnailUrl;
+  const [printRef, videoNear] = useNearViewport<HTMLDivElement>(needsVideoPreview);
   return (
     <div
+      ref={printRef}
       data-artifact-print
       className="artifact-print relative shrink-0 overflow-hidden"
       style={{ width: print.width, height: print.height, borderWidth: print.border, ...style }}
     >
-      {subject.kind === "video" && !subject.thumbnailUrl ? (
-        // No poster: the print shows the video's own first frame, as the shipped video card does.
+      {needsVideoPreview ? (
         <video
-          src={subject.videoUrl ?? undefined}
+          src={videoNear ? (subject.videoUrl ?? undefined) : undefined}
           className="absolute inset-0 h-full w-full object-cover object-top"
           muted
           playsInline
-          preload="metadata"
+          preload={videoNear ? "metadata" : "none"}
           onLoadedMetadata={(event) => {
             onOwnLoad(event);
             onMediaLoad?.(event);
@@ -91,6 +124,8 @@ export function ArtifactPrint({
         <img
           src={subject.thumbnailUrl ?? undefined}
           alt=""
+          loading="lazy"
+          decoding="async"
           draggable={false}
           className="absolute inset-0 h-full w-full object-cover object-top"
           onLoad={(event) => {

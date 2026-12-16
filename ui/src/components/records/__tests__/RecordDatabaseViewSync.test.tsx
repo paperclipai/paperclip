@@ -317,4 +317,30 @@ describe("RecordDatabaseDetail URL sync and last-view persistence", () => {
     expect(params.get("record")).toBe("rec-42");
     expect(readLastRecordDatabaseView(SAMPLE_DATABASE.id)).toBe(BOARD_VIEW.id);
   });
+
+  it("fires queryRecords once with resolved view params and defers listDatabases on cold open", async () => {
+    const customDefaultView: RecordView = {
+      ...TABLE_VIEW,
+      id: "view-custom-sort",
+      sorts: [{ field: "createdAt", direction: "desc" }],
+    };
+    mockRecordsApi.getDatabase.mockResolvedValue({
+      ...SAMPLE_DATABASE,
+      views: [customDefaultView, BOARD_VIEW],
+    });
+    mockRecordsApi.queryRecords.mockClear();
+    mockRecordsApi.listDatabases.mockClear();
+
+    await renderDatabasePage("/records/connectors");
+
+    expect(mockRecordsApi.listDatabases).not.toHaveBeenCalled();
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.queryRecords).toHaveBeenCalledWith(
+      "company-1",
+      "connectors",
+      expect.objectContaining({
+        sorts: [{ field: "createdAt", direction: "desc" }],
+      }),
+    );
+  });
 });

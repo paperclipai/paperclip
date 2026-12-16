@@ -192,7 +192,7 @@ export async function applyConnectorSkills(
   const skills = entries.filter(
     (entry) => !reserved.has(entry.key) && !reserved.has(entry.runtimeName),
   );
-  for (const assignment of assignments) {
+  const materialized = await Promise.all(assignments.map(async (assignment) => {
     const connector = connectors.find((entry) => entry.key === assignment.key)!;
     let markdown = connector.skillMarkdown;
     if (markdown === undefined) {
@@ -219,13 +219,19 @@ export async function applyConnectorSkills(
       },
       ...(assignment.key === "slack" ? [{ path: "TOOLS.json", content: Buffer.from(JSON.stringify(assignment.tools, null, 2)), mode: 0o444 }] : []),
     ]);
-    skills.push({
-      key: assignment.skillKey,
-      runtimeName: connector.skillName,
-      source: bundle.rootPath,
-      sourceStatus: "available",
-    });
-    desired.push({ key: assignment.skillKey, versionId: null });
+    return {
+      skill: {
+        key: assignment.skillKey,
+        runtimeName: connector.skillName,
+        source: bundle.rootPath,
+        sourceStatus: "available" as const,
+      },
+      desired: { key: assignment.skillKey, versionId: null },
+    };
+  }));
+  for (const item of materialized) {
+    skills.push(item.skill);
+    desired.push(item.desired);
   }
   const connectorSkillDigest = assignments.length
     ? createHash("sha256")

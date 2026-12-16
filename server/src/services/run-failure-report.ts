@@ -30,6 +30,7 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavai
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { readProviderFailure } from "@paperclipai/shared";
+import { isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import {
   emitAgentTaskRun,
   isNewTerminalRunFailure,
@@ -442,6 +443,21 @@ function isAcpProviderAccessFailure(run: HeartbeatRun, options: RunFailureReport
 }
 
 /**
+ * The AI provider refused to start a native session because the account is not
+ * signed in. That refusal is typed `requires_action` and ends the run at once
+ * as `native_provider_startup_rejected`. The task then waits on the user's
+ * reconnect request, the same path as an ACP `auth_required` failure above, so
+ * Sentry adds no signal. A sandbox, permission or untyped refusal stays reportable.
+ */
+function isNativeStartupAuthenticationFailure(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  if (run.status !== "failed" || run.runtimeMode !== "native" || run.errorCode !== "native_provider_startup_rejected" ||
+      options.phase === "setup" || run.signal != null) return false;
+  const failure = readProviderFailure(asRecord(run.resultJson)?.providerFailure);
+  return failure?.phase === "startup" && failure.category === "authentication" &&
+    failure.retryability === "requires_action" && isAiAuthenticationRepairable(run);
+}
+
+/**
  * The Grok endpoint refused every work wake with an HTTP 4xx, so the offer
  * expired unaccepted. Durable delivery receipts prove the external cause. A
  * local rejection (no HTTP status), any delivered wake, or accepted work stays
@@ -499,6 +515,7 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isNativeProviderUsageLimitFailure(run, options) ||
     isCodexAcpModelCapacityFailure(run, options) ||
     isAcpProviderAccessFailure(run, options) ||
+    isNativeStartupAuthenticationFailure(run, options) ||
     isScheduledReviewedChatRetry(run, options) ||
     isScheduledSandboxResumeRetry(run, options) ||
     isScheduledWorkspaceStorageRetry(run, options) ||

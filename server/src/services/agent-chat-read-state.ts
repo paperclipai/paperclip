@@ -6,6 +6,7 @@ export type ConversationReadStateFields = {
   isUnreadForMe: boolean;
   unreadMessageCount: number;
   lastExternalCommentAt: Date | null;
+  myLastTouchAt: Date | null;
 };
 
 type IssueRow = typeof issues.$inferSelect;
@@ -67,6 +68,7 @@ function attachReadState<T extends object>(
   item: T,
   latest: unknown,
   unreadCount: unknown,
+  lastReadAt: unknown = null,
 ): T & ConversationReadStateFields {
   const normalizedCount = Number(unreadCount ?? 0);
   return {
@@ -74,6 +76,7 @@ function attachReadState<T extends object>(
     isUnreadForMe: normalizedCount > 0,
     unreadMessageCount: normalizedCount,
     lastExternalCommentAt: toDateOrNull(latest),
+    myLastTouchAt: toDateOrNull(lastReadAt),
   };
 }
 
@@ -99,6 +102,7 @@ export async function withConversationReadState<T extends { id: string }>(
       issueId: issues.id,
       latest: latestExternalComment.createdAt,
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+      lastReadAt: issueReadStates.lastReadAt,
     })
     .from(issues)
     .leftJoin(
@@ -115,7 +119,7 @@ export async function withConversationReadState<T extends { id: string }>(
   const byId = new Map(rows.map((row) => [row.issueId, row]));
   return conversations.map((chat) => {
     const state = byId.get(chat.id);
-    return attachReadState(chat, state?.latest ?? null, state?.unreadMessageCount ?? 0);
+    return attachReadState(chat, state?.latest ?? null, state?.unreadMessageCount ?? 0, state?.lastReadAt ?? null);
   });
 }
 
@@ -138,6 +142,7 @@ export async function listConversationsWithReadState(
       issue: getTableColumns(issues),
       latest: latestExternalComment.createdAt,
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+      lastReadAt: issueReadStates.lastReadAt,
     })
     .from(issues)
     .leftJoin(
@@ -160,7 +165,7 @@ export async function listConversationsWithReadState(
     )
     .orderBy(desc(issues.updatedAt), asc(issues.id));
 
-  return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount));
+  return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt));
 }
 
 export type ResolvedConversationByAgentRef =
@@ -234,6 +239,7 @@ export async function getConversationByAgentRefWithReadState(
       readable: sql<boolean>`case when ${issues.id} is null then false else coalesce(${readCondition}, false) end`,
       latest: latestExternalComment.createdAt,
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
+      lastReadAt: issueReadStates.lastReadAt,
     })
     .from(matchedAgents)
     .leftJoin(
@@ -269,6 +275,6 @@ export async function getConversationByAgentRefWithReadState(
     status: "found",
     agent,
     readable: Boolean(row.readable),
-    conversation: attachReadState(row.issue, row.latest, row.unreadMessageCount),
+    conversation: attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt),
   };
 }

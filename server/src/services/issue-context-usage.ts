@@ -55,9 +55,16 @@ export async function issueContextUsage(
     inArray(heartbeatRunEvents.runId, runIds),
     usageItem,
   );
-  // The newest usage report names the current session.
+  // The newest usage report names the current session and usually already carries
+  // the latest context reading, avoiding a second usage-event lookup on the hot path.
   const [current] = await db
-    .select({ sessionId: sessionIdSql })
+    .select({
+      sessionId: sessionIdSql,
+      runId: heartbeatRunEvents.runId,
+      agentId: heartbeatRunEvents.agentId,
+      createdAt: heartbeatRunEvents.createdAt,
+      usage: sql<unknown>`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' -> 'usage'`,
+    })
     .from(heartbeatRunEvents)
     .where(recentUsage)
     .orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id))
@@ -65,40 +72,66 @@ export async function issueContextUsage(
   const sessionId = current?.sessionId ?? null;
   if (!sessionId) return null;
 
-  const [latest] = await db
-    .select({
-      runId: heartbeatRunEvents.runId,
-      agentId: heartbeatRunEvents.agentId,
-      createdAt: heartbeatRunEvents.createdAt,
-      usage: sql<unknown>`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' -> 'usage'`,
-    })
-    .from(heartbeatRunEvents)
-    .where(and(
-      recentUsage,
-      sql`${sessionIdSql} = ${sessionId}`,
-      sql`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' -> 'usage' ? 'context'`,
-    ))
-    .orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id))
-    .limit(1);
+  const compactionsQuery = () =>
+    // Every compaction of the session, across all of its runs. A provider can
+    // report one compaction through more than one notification; count each id once.
+    db
+      .select({
+        count: sql<number>`count(distinct coalesce(${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'compactionId', ${heartbeatRunEvents.id}::text))::int`,
+      })
+      .from(heartbeatRunEvents)
+      .where(and(
+        eq(heartbeatRunEvents.companyId, companyId),
+        eq(heartbeatRunEvents.eventType, "context.compacted"),
+        sql`${sessionIdSql} = ${sessionId}`,
+      ))
+      .then((rows) => rows[0]);
+
+  const currentUsage = record(current.usage);
+  let latest: {
+    runId: string;
+    agentId: string;
+    createdAt: Date;
+    usage: unknown;
+  } | undefined;
+  let compactions: { count: number } | undefined;
+
+  if (currentUsage !== null && Object.prototype.hasOwnProperty.call(currentUsage, "context")) {
+    const context = record(currentUsage.context);
+    const usedTokens = count(context?.usedTokens);
+    const windowTokens = count(context?.windowTokens);
+    if (usedTokens === null || windowTokens === null || windowTokens < 1) return null;
+    latest = current;
+    compactions = await compactionsQuery();
+  } else {
+    const [latestRows, compactionRow] = await Promise.all([
+      db
+        .select({
+          runId: heartbeatRunEvents.runId,
+          agentId: heartbeatRunEvents.agentId,
+          createdAt: heartbeatRunEvents.createdAt,
+          usage: sql<unknown>`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' -> 'usage'`,
+        })
+        .from(heartbeatRunEvents)
+        .where(and(
+          recentUsage,
+          sql`${sessionIdSql} = ${sessionId}`,
+          sql`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' -> 'usage' ? 'context'`,
+        ))
+        .orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.id))
+        .limit(1),
+      compactionsQuery(),
+    ]);
+    latest = latestRows[0];
+    compactions = compactionRow;
+  }
+
   if (!latest) return null;
   const usage = record(latest.usage);
   const context = record(usage?.context);
   const usedTokens = count(context?.usedTokens);
   const windowTokens = count(context?.windowTokens);
   if (usedTokens === null || windowTokens === null || windowTokens < 1) return null;
-
-  // Every compaction of the session, across all of its runs. A provider can
-  // report one compaction through more than one notification; count each id once.
-  const [compactions] = await db
-    .select({
-      count: sql<number>`count(distinct coalesce(${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'compactionId', ${heartbeatRunEvents.id}::text))::int`,
-    })
-    .from(heartbeatRunEvents)
-    .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      eq(heartbeatRunEvents.eventType, "context.compacted"),
-      sql`${sessionIdSql} = ${sessionId}`,
-    ));
 
   const total = record(usage?.total);
   const inputTokens = count(total?.inputTokens) ?? 0;

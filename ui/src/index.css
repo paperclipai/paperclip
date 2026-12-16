@@ -557,6 +557,10 @@
   --artifact-hover-ease: 300ms cubic-bezier(0.3, 0, 0.1, 1);
   --tc-interaction-card-max-h: 50dvh;
   --tc-mobile-interaction-card-max-h: var(--tc-interaction-card-max-h);
+  --tc-takeover-pad-expanded: var(--sz-18px);
+  --tc-takeover-pad-y-compact: calc(var(--spacing) * 2.5);
+  --tc-takeover-pad-x-compact: calc(var(--spacing) * 3.5);
+  --tc-takeover-header-mb-expanded: calc(var(--spacing) * 3);
   /* About 3.5 queued rows, and less on short windows so the conversation stays visible. */
   --tc-queued-list-max-h: min(calc(var(--spacing) * 40), 28dvh);
   --shadow-task-composer: 0 2px 8px -2px color-mix(in oklab, var(--foreground) 7%, transparent),
@@ -604,9 +608,13 @@
      this is what keeps the composer pinned near the viewport bottom. */
   --tc-thread-max-h: calc(100dvh - 8rem);
 
+  /* Shared page-shell column cap: keeps primary detail surfaces (task-chat
+     shell and record detail pages) aligned to the same centered column. */
+  --page-shell-max-w: 60rem;
+
   /* Redesigned chat-shell column cap (phase 2c): one token caps the page
      wrapper, thread body, and pinned composer so they widen in lockstep. */
-  --tc-shell-max-w: 60rem;
+  --tc-shell-max-w: var(--page-shell-max-w);
   --sz-66px: 66px;
 
   /* Active-turn status island and its docked plan checklist. */
@@ -1097,6 +1105,47 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   bottom: calc(var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
+/* Scroll-scrubbed takeover dock overlays the bottom of the full-height scroller
+   over an invariant resting-height spacer so shrinking the card never resizes
+   the scroller or triggers scroll-bounce feedback loops on desktop or mobile. */
+[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] {
+  position: relative;
+}
+
+[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  z-index: 20;
+  pointer-events: none;
+}
+
+[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
+  pointer-events: auto;
+}
+
+[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--spacing) * 4);
+}
+
+[data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]):has([data-takeover-scroll-scrub="true"]) #main-content[data-mobile-nav="hidden"] {
+  padding-bottom: var(--tc-composer-visible-nav-offset);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
+  margin-bottom: 0;
+  visibility: visible;
+  pointer-events: none;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
+  pointer-events: auto;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-mobile-nav-enter: 0ms;
@@ -1243,6 +1292,37 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .scrollbar-while-scrolling[data-scroll-active="true"]::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
+}
+
+#main-content {
+  --main-content-gutter: calc(var(--spacing) * 4);
+  @variant md {
+    --main-content-gutter: calc(var(--spacing) * 6);
+  }
+}
+
+.record-page-layout {
+  --record-page-max-w: var(--page-shell-max-w);
+}
+
+.record-page-layout .record-page-column {
+  width: 100%;
+  max-width: var(--record-page-max-w);
+  margin-inline: auto;
+}
+
+.record-page-layout .record-page-bleed {
+  margin-inline: calc(var(--main-content-gutter, calc(var(--spacing) * 4)) * -1);
+}
+
+.record-page-layout .record-page-bleed-track {
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  padding-inline: max(
+    var(--main-content-gutter, calc(var(--spacing) * 4)),
+    calc((100% - var(--record-page-max-w)) / 2)
+  );
 }
 
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
@@ -1471,6 +1551,47 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
 }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
+.tc-question-markdown {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown > :first-child { margin-top: 0; }
+.tc-question-markdown > :last-child { margin-bottom: 0; }
+.tc-question-markdown img {
+  max-height: var(--question-markdown-image-max-h);
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  margin-block: var(--question-markdown-image-margin-y);
+}
+.tc-question-markdown-inline {
+  display: inline;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown-inline p {
+  display: inline;
+  margin: 0;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+.tc-question-markdown-inline img {
+  display: inline-block;
+  max-height: var(--question-markdown-inline-image-max-h);
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+  vertical-align: middle;
+  margin-block: var(--question-markdown-inline-image-margin-y);
+}
 
 @keyframes tc-cursor-blink {
   0%, 45% { opacity: 1; }
@@ -2385,7 +2506,8 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   top: auto;
 }
 
-.paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="skill"]::before {
+.paperclip-mdxeditor-content a.paperclip-mention-chip[data-mention-kind="skill"]::before,
+a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   display: inline-block;
   width: 1em;
   height: 1em;
@@ -2394,6 +2516,17 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   background-color: currentColor;
   -webkit-mask: var(--skill-mention-icon) center / contain no-repeat;
   mask: var(--skill-mention-icon) center / contain no-repeat;
+}
+
+.paperclip-markdown a.paperclip-mention-chip[data-mention-kind="skill"] {
+  color: var(--skill-mention-foreground);
+  border-color: color-mix(in oklab, var(--skill-mention-foreground) 25%, var(--border) 75%);
+  background: color-mix(in oklab, var(--skill-mention-foreground) 8%, transparent);
+}
+
+.paperclip-markdown a.paperclip-mention-chip[data-mention-kind="skill"]::before {
+  margin-inline-end: 0;
+  vertical-align: middle;
 }
 
 .paperclip-mdxeditor-content ul,
@@ -2865,6 +2998,10 @@ a.paperclip-mention-chip[data-mention-kind="agent"]::before {
   --link-preview-width: 22rem;
   --link-preview-viewport-inset: 1rem;
   --link-preview-offset: 0.5rem;
+  --question-markdown-image-max-h: calc(var(--spacing) * 44);
+  --question-markdown-image-margin-y: calc(var(--spacing) * 1.5);
+  --question-markdown-inline-image-max-h: calc(var(--spacing) * 16);
+  --question-markdown-inline-image-margin-y: calc(var(--spacing) * 0.5);
 }
 .dark { --link-preview-conflicts: var(--color-orange-400); }
 .link-preview-status[data-state="open"] { color: var(--link-preview-open); }
@@ -5159,6 +5296,7 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
 .task-filter-option [data-slot="checkbox"][data-state="checked"] { background: var(--flyout-highlight); }
 .task-filter-icon { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
 .task-filter-icon > svg { width: var(--task-filter-icon-size); height: var(--task-filter-icon-size); }
+.task-filter-icon:has([data-slot="avatar"]) { width: calc(var(--spacing) * 5); height: calc(var(--spacing) * 5); }
 .task-filter-label-dot { flex-shrink: 0; width: var(--task-filter-label-dot-size); height: var(--task-filter-label-dot-size); border-radius: calc(var(--task-filter-label-dot-size) / 2); background: var(--task-filter-label-color); }
 .task-filter-search { position: relative; }
 .task-filter-search > svg { position: absolute; left: var(--task-filter-row-padding-inline); top: 50%; transform: translateY(-50%); width: var(--task-filter-search-icon-size); height: var(--task-filter-search-icon-size); color: var(--flyout-item-foreground); pointer-events: none; }
@@ -5421,7 +5559,8 @@ html:has(.design-proposal-theme) .design-navigation-group-label {
   --streamlined-task-detail-bg: var(--background);
   --side-panel-bg: var(--card);
   --side-panel-streamlined-tab-active-bg: var(--sidebar-accent);
-  --tc-shell-max-w: 58rem;
+  --page-shell-max-w: 58rem;
+  --tc-shell-max-w: var(--page-shell-max-w);
   font-family: var(--font-sans);
 }
 .dark .coordinator-workspace {
@@ -5914,6 +6053,13 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
 }
 
 .agent-identity-preview-title { font-weight: var(--agent-identity-preview-title-weight); }
+.agent-instruction-markdown-editor .mdxeditor-toolbar {
+  padding-inline: 0;
+  margin-bottom: calc(var(--spacing) * 3);
+}
+.agent-instruction-markdown-editor .mdxeditor-toolbar > :first-child {
+  margin-inline-start: 0;
+}
 
 .agent-pause-status {
   --pause-travel-duration: calc(var(--motion-duration-instant) * 3);
@@ -6193,7 +6339,7 @@ html:has(.design-proposal-theme) .agent-markdown-name-field [data-slot="input"],
   --routine-actions-width: calc(var(--spacing) * 20);
   --routine-select-width: calc(var(--spacing) * 6);
 }
-.routine-table { min-width: max-content; }
+.routine-table { width: 100%; min-width: max-content; }
 .routine-table-grid { display: grid; align-items: center; gap: calc(var(--spacing) * 3); }
 
 /* Animated connecting card for managed Slack setup. */

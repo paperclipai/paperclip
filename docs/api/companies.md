@@ -54,6 +54,10 @@ PATCH /api/companies/{companyId}
 }
 ```
 
+A `status` change to or from `archived` requires the company `owner` or `admin`
+role, like [Archive Company](#archive-company). The request returns `403` without
+that role. It returns `409` if someone archives the company during the request.
+
 ## Upload Company Logo
 
 Upload an image for a company icon and store it as that company’s logo.
@@ -76,6 +80,39 @@ Company logo uploads use the normal Paperclip attachment size limit.
 
 Then set the company logo by PATCHing the returned `assetId` into `logoAssetId`.
 
+## Read Asset Content
+
+```
+GET /api/assets/{assetId}/content
+```
+
+Streams or revalidates a company-scoped asset (such as a company logo, avatar, inline draft image, or record attachment). Requires an authenticated board user or agent with company access and read permission on any linked task, draft, or record database; missing or unauthorized assets return `404`.
+
+- **Conditional revalidation**: For company logo and avatar paths (`assets/companies/...`, `agent-avatars/...`, `assets/profiles/<userId>/...`) with a 64-character hex `sha256` digest and no `Range` header, full responses emit `ETag: "<sha256>"` and `Cache-Control: private, no-cache`. Subsequent requests carrying a matching `If-None-Match` header (`*`, `"<sha256>"`, `W/"<sha256>"`, or a comma-separated tag list) return `304 Not Modified` after authorization succeeds. Sensitive and non-branding paths (`issues`, `assets/agents`, `records`, `runner-api`, `projects`, `general`, and other attachment namespaces) always emit `Cache-Control: private, no-store` and bypass `304` and server-memory caching.
+- **Byte ranges**: Single-range requests (`Range: bytes=<start>-<end>`) return `206 Partial Content` with `Cache-Control: private, no-store` (`416` for malformed or unsatisfiable ranges).
+
+## Get Sidebar Badges
+
+```
+GET /api/companies/{companyId}/sidebar-badges
+```
+
+Requires an authenticated board user or agent with company access. Returns actionable badge counts for workspace and settings navigation.
+
+Optional query parameter:
+
+- `scope` — `all` (default) or `joins`. Any other value returns `400`.
+  - `all`: computes `inbox`, `approvals`, `failedRuns`, `joinRequests`, and `unreadIssueIds` for the caller, honoring inbox dismissals, snoozes, and task privacy grants.
+  - `joins`: computes only pending join-request counts (`joinRequests`, with `inbox` equal to `joinRequests` and `approvals: 0`, `failedRuns: 0`, `unreadIssueIds: []`), skipping unread task, approval, and heartbeat-run queries. Callers without `joins:approve` permission receive all zeroes.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `inbox` | number | Total actionable badge count for the requested scope |
+| `approvals` | number | Actionable pending or revision-requested approvals (`0` when `scope=joins`) |
+| `failedRuns` | number | Visible latest failed or timed-out runs (`0` when `scope=joins`) |
+| `joinRequests` | number | Visible pending join requests when the caller holds `joins:approve`, otherwise `0` |
+| `unreadIssueIds` | string[] | Visible unread Mine task IDs (`[]` when `scope=joins`) |
+
 ## Archive Company
 
 ```
@@ -83,6 +120,24 @@ POST /api/companies/{companyId}/archive
 ```
 
 Archives a company. Archived companies are hidden from default listings.
+
+Requires the company `owner` or `admin` role (`403` for other roles). The local
+board and instance administrators can also archive a company they can access. A
+board API key has the role of its user. Agents cannot archive a company. To
+restore a company, `PATCH` its `status` to `active`. The same roles apply.
+
+## Delete Company
+
+```
+DELETE /api/companies/{companyId}
+```
+
+Permanently deletes a company and its data. This cannot be undone.
+
+Requires the company `owner` role (`403` for other roles). The local board and
+instance administrators can also delete a company they can access. Agents cannot
+delete a company. If the server sets `PAPERCLIP_ENABLE_COMPANY_DELETION=false`,
+the request returns `403` with the code `company_deletion_disabled`.
 
 ## Company Emergency STOP
 
@@ -93,7 +148,7 @@ POST /api/companies/{companyId}/emergency-stop
 }
 ```
 
-Requires a non-viewer board user with company access (`403` for viewers). Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
+Requires a non-viewer board user with company access (`403` for viewers). For an archived company it requires the `owner` or `admin` role, because the stop changes the status to `paused`. It returns `409` if someone archives the company during the request. Atomically pauses the company with `pauseReason: "emergency_stop"`, persists `stopReason` and `stoppedAt` across restarts, blocks all new starts and retries, cancels queued/retry/running heartbeat runs and pending wakeups, requests browser-session shutdown via the browser worker, and initiates termination of active and retained provider environment leases. Returns the live `CompanyStopStatus` payload.
 
 ## Company Emergency Resume
 
@@ -130,7 +185,8 @@ Requires a board user with company access. Returns live database, controller lea
 | `activeControllerLeases` | number | Count of unexpired non-terminal native runner controller leases |
 | `liveProviderSandboxes` | number | Count of active, retained, pending-cleanup, or failed-cleanup environment leases |
 | `terminationReceipts` | number | Count of released/destroyed environment leases with termination receipts |
-| `unconfirmedLeases` | array | Details for leases still awaiting confirmed teardown or with failed cleanup |
+| `unconfirmedLeaseCount` | number | Exact total count of company-scoped environment leases still awaiting confirmed teardown or with failed cleanup |
+| `unconfirmedLeases` | array | Bounded details for up to the 25 most recently updated unconfirmed leases (`updated_at DESC, id DESC`); use `unconfirmedLeaseCount` for the exact total |
 | `verifiedStopped` | boolean | `true` only when admission is blocked and every active run, retry, browser session, controller lease, and unconfirmed sandbox count is zero |
 | `checkedAt` | string | ISO timestamp when the proof snapshot was read |
 

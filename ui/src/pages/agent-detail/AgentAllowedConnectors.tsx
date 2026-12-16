@@ -12,8 +12,10 @@ const SHOWN_LOGOS = 3;
 
 export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string; companyId: string }) {
   const effective = useQuery({
-    queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agentId),
-    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agentId),
+    queryKey: [...queryKeys.tools.effectiveProfilesForAgent(companyId, agentId), "connections"],
+    queryFn: () => toolsApi.getEffectiveProfileConnectionsForAgent(companyId, agentId),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const connections = useQuery({
     queryKey: queryKeys.tools.connections(companyId),
@@ -28,14 +30,14 @@ export function AgentAllowedConnectors({ agentId, companyId }: { agentId: string
     const connectionApp = new Map((connections.data?.connections ?? []).map((connection) => [connection.id, connection.applicationId]));
     const appById = new Map((applications.data?.applications ?? []).map((application) => [application.id, application]));
     const seen = new Map<string, { id: string; name: string; key?: string }>();
-    for (const tool of effective.data?.allowedTools ?? []) {
-      const applicationId = connectionApp.get(tool.connectionId);
+    for (const connectionId of effective.data?.allowedConnectionIds ?? []) {
+      const applicationId = connectionApp.get(connectionId);
       const application = applicationId ? appById.get(applicationId) : undefined;
       if (!application || seen.has(application.id)) continue;
       seen.set(application.id, { id: application.id, name: application.name, key: application.applicationKey });
     }
     return [...seen.values()];
-  }, [applications.data?.applications, connections.data?.connections, effective.data?.allowedTools]);
+  }, [applications.data?.applications, connections.data?.connections, effective.data?.allowedConnectionIds]);
 
   const loading = effective.isLoading || connections.isLoading || applications.isLoading;
   const failed = effective.error || connections.error || applications.error;

@@ -25,7 +25,11 @@ import {
   useEmbeddedPostgres,
 } from "./helpers/route-test-harness.js";
 
-function countExecutedQueries(db: Db, queries: string[]): () => void {
+function countExecutedQueries(
+  db: Db,
+  queries: string[],
+  concurrency?: { active: number; max: number },
+): () => void {
   const session = (db as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
   const originalPrepare = session.prepareQuery.bind(session);
   session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
@@ -34,7 +38,14 @@ function countExecutedQueries(db: Db, queries: string[]): () => void {
     prepared.execute = async (...args: unknown[]) => {
       const sqlText = (query as { sql?: string })?.sql;
       if (typeof sqlText === "string") queries.push(sqlText);
-      return originalExecute(...args);
+      if (!concurrency) return originalExecute(...args);
+      concurrency.active += 1;
+      if (concurrency.active > concurrency.max) concurrency.max = concurrency.active;
+      try {
+        return await originalExecute(...args);
+      } finally {
+        concurrency.active -= 1;
+      }
     };
     return prepared;
   };
@@ -135,19 +146,44 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     });
 
     const queries: string[] = [];
-    const restore = countExecutedQueries(ctx.db, queries);
+    const concurrency = { active: 0, max: 0 };
+    const restore = countExecutedQueries(ctx.db, queries, concurrency);
     try {
       const res = await request(app).get(url).expect(200);
       expect(res.body).toEqual(warmup.body);
     } finally {
       restore();
     }
+    expect(concurrency.max).toBeLessThanOrEqual(3);
+    const heartbeatRunQueries = queries.filter((q) => q.includes('"heartbeat_runs"'));
+    expect(heartbeatRunQueries).toHaveLength(1);
+    expect(heartbeatRunQueries[0]).toMatch(/limit 200\b/i);
     const issueReadDecisionQueries = queries.filter(
-      (q) => q.startsWith('select "id" from "issues" where ("issues"."company_id" = $1 and "issues"."id" in ('),
+      (q) => q.startsWith('select "id" from "issues" where ("issues"."company_id" = $1 and "issues"."id" = ANY('),
     );
     expect(issueReadDecisionQueries).toHaveLength(1);
     const unreadQueries = queries.filter((q) => q.includes('"top_mine"'));
     expect(unreadQueries).toHaveLength(1);
+
+    // scope=joins skips unreadInboxIssueIds, approvals, and heartbeatRuns while preserving join dismissal filtering.
+    const joinScopeQueries: string[] = [];
+    const restoreJoinScope = countExecutedQueries(ctx.db, joinScopeQueries);
+    try {
+      const joinScopeRes = await request(app).get(`${url}?scope=joins`).expect(200);
+      expect(joinScopeRes.body).toEqual({
+        inbox: 1,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 1,
+        unreadIssueIds: [],
+      });
+    } finally {
+      restoreJoinScope();
+    }
+    expect(joinScopeQueries.some((q) => q.includes('"join_requests"'))).toBe(true);
+    expect(joinScopeQueries.filter((q) => q.includes('"top_mine"') || q.includes('"issues"'))).toHaveLength(0);
+    expect(joinScopeQueries.filter((q) => q.includes('"approvals"'))).toHaveLength(0);
+    expect(joinScopeQueries.filter((q) => q.includes('"heartbeat_runs"'))).toHaveLength(0);
 
     const [grant] = await ctx.db.insert(issueAccessGrants).values({
       issueId: privateIssueId,
@@ -242,5 +278,88 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       restoreUnread();
     }
     expect(unreadQueries).toHaveLength(1);
+  });
+
+  it("short-circuits scope=joins for actors without joins:approve and skips dismissals when zero pending joins exist", async () => {
+    const { companyId, actor: adminActor } = await seedCompanyWithBoardAccess(ctx.db, "Sidebar joins scope");
+    const viewerId = `viewer-${randomUUID()}`;
+    await ctx.db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: viewerId,
+      status: "active",
+      membershipRole: "viewer",
+      updatedAt: new Date(),
+    });
+
+    // Empty pending join requests for an admin: only 1 join_requests query, 0 inbox_dismissals / issues / approvals / runs queries.
+    const adminApp = routeApp(ctx.db, adminActor, sidebarBadgeRoutes);
+    const emptyJoinQueries: string[] = [];
+    const restoreAdmin = countExecutedQueries(ctx.db, emptyJoinQueries);
+    try {
+      const res = await request(adminApp)
+        .get(`/api/companies/${companyId}/sidebar-badges?scope=joins`)
+        .expect(200);
+      expect(res.body).toEqual({
+        inbox: 0,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 0,
+        unreadIssueIds: [],
+      });
+    } finally {
+      restoreAdmin();
+    }
+    expect(emptyJoinQueries.filter((q) => q.includes('"join_requests"'))).toHaveLength(1);
+    expect(emptyJoinQueries.filter((q) => q.includes('"inbox_dismissals"'))).toHaveLength(0);
+    expect(emptyJoinQueries.filter((q) => q.includes('"issues"') || q.includes('"approvals"') || q.includes('"heartbeat_runs"'))).toHaveLength(0);
+
+    // Seed a pending join request and verify a viewer without joins:approve runs 0 join_requests/dismissals/inbox queries.
+    const inviteId = randomUUID();
+    await ctx.db.insert(invites).values({
+      id: inviteId,
+      companyId,
+      inviteType: "company_join",
+      tokenHash: `tok-joins-scope-${inviteId}`,
+      allowedJoinTypes: "both",
+      expiresAt: new Date("2099-01-01T00:00:00.000Z"),
+    });
+    await ctx.db.insert(joinRequests).values({
+      inviteId,
+      companyId,
+      requestType: "human",
+      status: "pending_approval",
+      requestIp: "127.0.0.1",
+      requestingUserId: "candidate-user",
+    });
+
+    const viewerActor = {
+      type: "board" as const,
+      source: "session" as const,
+      userId: viewerId,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "viewer", status: "active" }],
+      isInstanceAdmin: false,
+    };
+    const viewerApp = routeApp(ctx.db, viewerActor, sidebarBadgeRoutes);
+    const viewerQueries: string[] = [];
+    const restoreViewer = countExecutedQueries(ctx.db, viewerQueries);
+    try {
+      const res = await request(viewerApp)
+        .get(`/api/companies/${companyId}/sidebar-badges?scope=joins`)
+        .expect(200);
+      expect(res.body).toEqual({
+        inbox: 0,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 0,
+        unreadIssueIds: [],
+      });
+    } finally {
+      restoreViewer();
+    }
+    expect(viewerQueries.filter((q) => q.includes('"join_requests"'))).toHaveLength(0);
+    expect(viewerQueries.filter((q) => q.includes('"inbox_dismissals"'))).toHaveLength(0);
+    expect(viewerQueries.filter((q) => q.includes('"issues"') || q.includes('"approvals"') || q.includes('"heartbeat_runs"'))).toHaveLength(0);
   });
 });

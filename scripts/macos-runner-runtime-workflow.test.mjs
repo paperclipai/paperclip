@@ -12,6 +12,8 @@ test("the macOS producer builds the pinned executable on its native target and t
   assert.deepEqual(workflow.permissions, { contents: "read", actions: "read" });
   const steps = workflow.jobs.build.steps;
   assert.equal(steps.find(step => step.uses?.startsWith("actions/setup-node@")).with["node-version"], "24.21.0");
+  assert.equal(workflow.jobs.build.outputs.reused, "${{ steps.cached.outputs.run_id != '' }}");
+  assert.equal(workflow.jobs.verify_linux_controller.if, "needs.build.outputs.reused != 'true'");
   assert.equal(workflow.jobs.verify_linux_controller.steps.find(step => step.uses?.startsWith("actions/setup-node@")).with["node-version-file"], ".nvmrc");
   const resolveLock = steps.findIndex(step => step.run === "pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile");
   const hashInputs = steps.findIndex(step => step.id === "cached");

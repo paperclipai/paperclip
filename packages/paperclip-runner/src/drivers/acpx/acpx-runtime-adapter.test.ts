@@ -136,6 +136,109 @@ describe("Codex ACPX runtime adapter", () => {
     expect(runtime.startTurn).not.toHaveBeenCalled();
     await port.close({ reason: "test complete" });
   });
+  it.each([false, true])("skips redundant Claude effort and plan-mode setConfigOption RPCs when ensureSession confirms them and emits bootstrap spans (restoring=%s)", async restoring => {
+    const runtime = fakeRuntime();
+    const child = fakeChild();
+    const spans: Array<{ name: string; startOffsetMs: number; durationMs: number }> = [];
+    const options = openOptions({ spawn: () => child, close: async () => undefined });
+    options.profile = { ...options.profile, agent: "claude" };
+    options.claudeEffort = "high";
+    options.readOnly = true;
+    options.resumeIdentity = restoring ? { acpxRecordId: options.providerSessionKey, backendSessionId: "backend-1", agentSessionId: "agent-1" } : undefined;
+    options.onBootstrapSpan = span => { spans.push(span); };
+    let created!: AcpRuntimeOptions;
+    let activeGuard!: (direction: "inbound" | "outbound", message: unknown) => void;
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      created.spawnAgent!({ command: "ignored", args: [], options: {} });
+      activeGuard = created.protocolGuardFactory!();
+      const sendBoth = (direction: "inbound" | "outbound", message: Parameters<NonNullable<AcpRuntimeOptions["onAcpMessage"]>>[1]) => {
+        created.onAcpMessage?.(direction, message);
+        activeGuard(direction, message);
+      };
+      sendBoth("outbound", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+      sendBoth("inbound", { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+      const method = restoring ? "session/resume" : "session/new";
+      sendBoth("outbound", { jsonrpc: "2.0", id: 2, method, params: restoring ? { sessionId: "backend-1" } : {} });
+      sendBoth("inbound", {
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          ...(restoring ? {} : { sessionId: "backend-1" }),
+          modes: { currentModeId: "plan" },
+          configOptions: [
+            { id: "effort", currentValue: "high" },
+            { id: "mode", currentValue: "plan" },
+          ],
+        },
+      });
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    expect(runtime.setConfigOption).not.toHaveBeenCalled();
+    expect(await port.identity()).toMatchObject({ claudeEffort: "high" });
+    expect(spans.map(span => span.name)).toEqual([
+      "acpx.initialize",
+      "acpx.session_open",
+      "acpx.ensure_session",
+      "acpx.lifetime_ownership",
+    ]);
+    for (const span of spans) {
+      expect(Number.isFinite(span.startOffsetMs) && span.startOffsetMs >= 0).toBe(true);
+      expect(Number.isFinite(span.durationMs) && span.durationMs >= 0).toBe(true);
+    }
+    expect(() => activeGuard("inbound", {
+      method: "session/update",
+      params: { sessionId: "backend-1", update: { sessionUpdate: "config_option_update", configOptions: [{ id: "effort", currentValue: "default" }] } },
+    })).toThrow("drifted");
+    await port.close({ reason: "test complete" });
+  });
+  it.each([
+    { label: "modes disagrees with configOptions", configMode: "plan", reportedMode: "default", drift: false },
+    { label: "configOptions disagrees with modes", configMode: "default", reportedMode: "plan", drift: false },
+    { label: "current_mode_update drifts before ensureSession returns", configMode: "plan", reportedMode: "plan", drift: true },
+  ])("still sends Claude plan-mode setConfigOption when $label", async ({ configMode, reportedMode, drift }) => {
+    const runtime = fakeRuntime();
+    const child = fakeChild();
+    const spans: Array<{ name: string; startOffsetMs: number; durationMs: number }> = [];
+    const options = openOptions({ spawn: () => child, close: async () => undefined });
+    options.profile = { ...options.profile, agent: "claude" };
+    options.readOnly = true;
+    options.onBootstrapSpan = span => { spans.push(span); };
+    let created!: AcpRuntimeOptions;
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      created.spawnAgent!({ command: "ignored", args: [], options: {} });
+      created.onAcpMessage?.("outbound", { jsonrpc: "2.0", id: 1, method: "session/new", params: {} });
+      created.onAcpMessage?.("inbound", {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          sessionId: "backend-1",
+          modes: { currentModeId: reportedMode },
+          configOptions: [{ id: "mode", currentValue: configMode }],
+        },
+      });
+      if (drift) {
+        created.onAcpMessage?.("inbound", {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "backend-1", update: { sessionUpdate: "current_mode_update", currentModeId: "default" } },
+        });
+      }
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(), createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    expect(runtime.setConfigOption).toHaveBeenCalledExactlyOnceWith({ handle: HANDLE, key: "mode", value: "plan" });
+    expect(spans.map(span => span.name)).toContain("acpx.plan_mode");
+    await port.close({ reason: "test complete" });
+  });
   it.each([false, true])("acknowledges configured Grok effort before admission (restoring=%s)", async restoring => {
     const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async () => ({})) });
     const child = fakeChild();

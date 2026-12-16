@@ -21,8 +21,9 @@ If you do not have this permission, keep the current task assigned to yourself
 and identify the missing hiring authority. A CEO or manager title does not grant
 hiring permission. Do not reassign the task or create an escalation task to bypass
 the denial. Use the applicable approval flow when available; otherwise save a
-human-input interaction on the current task with `resolverPolicy: "human_only"`
-and `continuationPolicy: "wake_assignee"`, then leave it `in_review`. Use the
+human-input interaction on the current task with `continuationPolicy: "wake_assignee"`
+(omit `resolverPolicy` for `ask_user_questions`; use `resolverPolicy: "human_only"`
+only for confirmations/reviews), then leave it `in_review`. Use the
 complete human-input payload in the `paperclip` skill; when the requesting user
 owns the decision, address it with their actual `addresseeUserId`. A human answer
 does not itself grant permission: recheck authorization before any hire.
@@ -133,7 +134,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/agent-h
     "capabilities": "Owns technical roadmap, architecture, staffing, execution",
     "desiredSkills": ["vercel-labs/agent-browser/agent-browser"],
     "adapterType": "codex_local",
-    "adapterConfig": {"cwd": "/abs/path/to/repo", "model": "o4-mini"},
+    "adapterConfig": {"model": "o4-mini"},
     "instructionsBundle": {"files": {"AGENTS.md": "You are the CTO..."}},
     "runtimeConfig": {"heartbeat": {"enabled": false, "wakeOnDemand": true}},
     "sourceIssueId": "<issue-id>"

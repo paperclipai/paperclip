@@ -1277,6 +1277,59 @@ it.each([
   await nextRegistration.release(); await nextRegistration.checkpoint("settled"); await handle.completion;
 });
 
+it("prefetchEndpoint overlaps connection RPC with physical proof and falls back cleanly on transient failure", async () => {
+  const {task} = provider();
+  ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
+  const input = {taskId:"task",task,projectIds:[],harness:"codex",projectAuthCheckVersion:1 as const,warmTaskVersion:1 as const,
+    accountIdentity:"account",credentialIdentity:"revision",pollMs:1};
+  const owner = createPluginRunnerTaskOwner(input);
+  await prepare(owner, launchRequirements("codex"));
+  const registration = await owner.registration({} as never,"run");
+  const spec = launchSpec(); spec.nativeRunner!.lifecyclePolicy = {mode:"warm",idleTimeoutMs:300000};
+  const handle = owner.launcher(spec); registration.activate(); await registration.ready();
+
+  // Warm attach with prefetchEndpoint: connection is fetched once before activate() and reused.
+  let connectionCalls = 0;
+  const originalTask = task.getMockImplementation()!;
+  const countedTask = vi.fn(async op => {
+    if (op.kind === "connection") connectionCalls += 1;
+    return originalTask(op);
+  });
+  owner.rebind({...input, task: countedTask});
+  const nextRegistration = await owner.registration({} as never, "next-run");
+  nextRegistration.prefetchEndpoint?.();
+  await vi.waitFor(() => expect(connectionCalls).toBe(1));
+  await registration.release();
+  nextRegistration.activate();
+  await nextRegistration.ready();
+  expect(connectionCalls).toBe(1);
+  await nextRegistration.release();
+
+  // Transient prefetch failure falls back to a fresh connection call in activate().
+  let failOnce = true;
+  let retryConnectionCalls = 0;
+  const flakyTask = vi.fn(async op => {
+    if (op.kind === "connection") {
+      retryConnectionCalls += 1;
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient_launcher_connection_error");
+      }
+    }
+    return originalTask(op);
+  });
+  owner.rebind({...input, task: flakyTask});
+  const thirdRegistration = await owner.registration({} as never, "third-run");
+  thirdRegistration.prefetchEndpoint?.();
+  await vi.waitFor(() => expect(retryConnectionCalls).toBe(1));
+  thirdRegistration.activate();
+  await thirdRegistration.ready();
+  expect(retryConnectionCalls).toBe(2);
+  await thirdRegistration.release();
+  await thirdRegistration.checkpoint("settled");
+  await handle.completion;
+});
+
 it.each(["codex", "claude"])("adopts a verified retained %s task without submitting a replacement", async harness => {
   const {task}=provider();
   ingress.connect.mockReturnValue({ready:Promise.resolve(),close:async()=>{}});
@@ -1306,7 +1359,7 @@ it.each(["codex", "claude"])("denies retained %s process adoption when current p
   expect(task.mock.calls.map(([op])=>op.kind)).toEqual(["check_project_auth"]);
 });
 
-it.each(["codex", "claude"])("refuses warm %s account, harness, project, or credential generation changes", async harness=>{
+it.each(["codex", "claude", "antigravity"])("refuses warm %s account, harness, project, or credential generation changes", async harness=>{
   const {task}=provider();
   const input={taskId:"task",task,projectIds:[],harness,projectAuthCheckVersion:1 as const,warmTaskVersion:1 as const,
     accountIdentity:"account",credentialIdentity:"revision",pollMs:1};
