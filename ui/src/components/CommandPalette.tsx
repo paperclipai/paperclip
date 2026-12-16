@@ -184,7 +184,7 @@ export function CommandPalette() {
   }, [open, quickSearchQuery]);
 
   const { data: issues = [] } = useQuery({
-    queryKey: [...queryKeys.issues.listIndex(selectedCompanyId!), "command-palette", TASK_LIMIT],
+    queryKey: [...queryKeys.issues.list(selectedCompanyId!), "command-palette", TASK_LIMIT],
     queryFn: ({ signal }) =>
       issuesApi.listCompact(
         selectedCompanyId!,
@@ -227,7 +227,7 @@ export function CommandPalette() {
   };
 
   const visibleIssues = useMemo(
-    () => (quickSearchQuery.length > 0 ? (debouncedQuickSearchQuery.length > 0 ? searchedIssues : []) : issues),
+    () => (quickSearchQuery.length > 0 ? (debouncedQuickSearchQuery === quickSearchQuery ? searchedIssues : []) : issues),
     [issues, searchedIssues, quickSearchQuery, debouncedQuickSearchQuery],
   );
 

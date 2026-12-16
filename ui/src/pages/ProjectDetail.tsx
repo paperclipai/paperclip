@@ -227,21 +227,13 @@ function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean 
   );
 }
 
-function hasActiveNonDefaultExecutionWorkspace(
-  project: Project | null | undefined,
-  executionWorkspaces: readonly ExecutionWorkspace[],
-): boolean {
-  const primaryId =
-    project?.primaryWorkspace?.id
-    ?? project?.workspaces?.find((w) => w.isPrimary)?.id
-    ?? project?.workspaces?.[0]?.id
-    ?? null;
-  return executionWorkspaces.some((ws) => {
-    if (ws.status === "archived") return false;
-    const linkedProjectWorkspaceId = ws.projectWorkspaceId ?? null;
-    if (ws.mode === "shared_workspace" && linkedProjectWorkspaceId === primaryId) return false;
-    return Boolean(ws.sourceIssueId) || ws.mode !== "shared_workspace";
-  });
+function hasActiveNonDefaultExecutionWorkspace(project: Project | null | undefined, executionWorkspaces: readonly ExecutionWorkspace[]): boolean {
+  const primaryId = project?.primaryWorkspace?.id ?? project?.workspaces?.find((w) => w.isPrimary)?.id ?? project?.workspaces?.[0]?.id ?? null;
+  return executionWorkspaces.some((ws) =>
+    ws.status !== "archived"
+    && !(ws.mode === "shared_workspace" && (ws.projectWorkspaceId ?? null) === primaryId)
+    && (Boolean(ws.sourceIssueId) || ws.mode !== "shared_workspace"),
+  );
 }
 
 /* ── List (issues) tab content ── */
@@ -393,20 +385,8 @@ export function ProjectDetail() {
   const isolatedWorkspacesEnabled = experimentalSettingsQuery.data?.enableIsolatedWorkspaces === true;
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
   const projectIssuesQuery = useQuery({
-    queryKey: [
-      ...queryKeys.issues.listByProject(resolvedCompanyId ?? "__none__", resolvedProjectId ?? "__none__"),
-      showAgentCreatedTasks,
-    ],
-    queryFn: ({ signal }) =>
-      issuesApi.listAll(
-        resolvedCompanyId!,
-        {
-          projectId: resolvedProjectId!,
-          includeRoutineExecutions: true,
-          includeAgentCreatedTasks: showAgentCreatedTasks,
-        },
-        { signal },
-      ),
+    queryKey: [...queryKeys.issues.listByProject(resolvedCompanyId ?? "__none__", resolvedProjectId ?? "__none__"), showAgentCreatedTasks],
+    queryFn: ({ signal }) => issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal }),
     enabled: Boolean(activeTab === "list" && resolvedCompanyId && resolvedProjectId),
     staleTime: 15_000,
   });
@@ -468,9 +448,10 @@ export function ProjectDetail() {
     () => hasActiveNonDefaultExecutionWorkspace(project, workspaceTabExecutionWorkspaces),
     [project, workspaceTabExecutionWorkspaces],
   );
+  // Keep the same visibility rule before and after opening Workspaces so an active isolated
+  // workspace with no remaining linked tasks never bounces the user back to Tasks.
   const showWorkspacesTab =
-    isolatedWorkspacesEnabled &&
-    (intrinsicWorkspaceTab || workspaceSummaries.length > 0 || (!needsFullWorkspaceSummaries && hasFallbackExecutionWorkspace));
+    isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0 || hasFallbackExecutionWorkspace);
   const workspaceTabReconnecting =
     workspaceTabIssuesView.kind === "reconnecting" || workspaceTabExecutionWorkspacesView.kind === "reconnecting";
   const fallbackIssuesLoading =

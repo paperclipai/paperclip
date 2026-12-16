@@ -4,6 +4,8 @@ import { act, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { queryKeys } from "@/lib/queryKeys";
+import { issueListBroadcastExclusions } from "@/lib/live-invalidation-policy";
 import { CommandPalette } from "./CommandPalette";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -265,6 +267,52 @@ describe("CommandPalette query bounds and search debouncing", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(container.textContent).toContain("Searchable task result");
+
+    // Replacing the query immediately hides previous matches during the debounce window
+    // so stale tasks cannot be selected as matches for the new input.
+    await setPaletteQuery("next");
+    expect(container.textContent).not.toContain("Searchable task result");
+  });
+
+  it("invalidates cached recent tasks on routine issue list broadcasts", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Tighten command palette query");
+    });
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      commandHarness.onOpenChange?.(false);
+    });
+
+    api.listCompactIssues.mockResolvedValue([
+      makeCompactTask("issue-fresh", "ACME-9", "Newly created live task"),
+    ]);
+
+    const exclusions = issueListBroadcastExclusions(COMPANY_ID);
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: queryKeys.issues.list(COMPANY_ID),
+        predicate: (query) =>
+          !exclusions.some((prefix) =>
+            prefix.every((part, idx) => query.queryKey[idx] === part),
+          ),
+      });
+    });
+
+    await openPaletteWithShortcut();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Newly created live task");
+    });
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(2);
   });
 
   it("defers label fetching until the query includes a label: operator", async () => {
