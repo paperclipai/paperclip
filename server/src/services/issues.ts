@@ -12357,7 +12357,7 @@ export function issueService(db: Db) {
             projectRow?.executionWorkspacePolicy,
           );
           const defaultProjectWorkspaceId = await resolveConfiguredProjectDefaultWorkspaceId(tx, {
-            companyId, projectId, policy,
+            companyId, projectId,
           });
           const defaultExecutionWorkspaceSettings =
             defaultIssueExecutionWorkspaceSettingsForProject(
