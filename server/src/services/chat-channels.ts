@@ -2615,15 +2615,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })
           .where(eq(chatConversations.id, conversation!.id));
         await notifyChatConnectionHealth(taskTx, taskEndpoint);
+        const [currentConnection] = await taskTx
+          .select({
+            status: toolConnections.status,
+            enabled: toolConnections.enabled,
+            healthStatus: toolConnections.healthStatus,
+          })
+          .from(toolConnections)
+          .where(eq(toolConnections.id, taskEndpoint.connectionId))
+          .limit(1);
+        const connectionHealthNow = new Date();
         await taskTx
           .update(toolConnections)
           .set({
-            status: "active",
-            enabled: true,
-            healthStatus: "healthy",
+            ...(!currentConnection || currentConnection.status !== "active" ? { status: "active" } : {}),
+            ...(!currentConnection || currentConnection.enabled !== true ? { enabled: true } : {}),
+            ...(!currentConnection || currentConnection.healthStatus !== "healthy" ? { healthStatus: "healthy" } : {}),
             healthMessage: "Connected",
-            lastHealthAt: new Date(),
-            updatedAt: new Date(),
+            lastHealthAt: connectionHealthNow,
+            updatedAt: connectionHealthNow,
           })
           .where(eq(toolConnections.id, taskEndpoint.connectionId));
         if (endpoint.provider === "github") {

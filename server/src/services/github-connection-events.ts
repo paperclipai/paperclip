@@ -444,8 +444,15 @@ export function githubConnectionEventService(
     await database.update(connectionGrants).set({ providerTenant, updatedAt: now() })
       .where(and(eq(connectionGrants.id, binding.grantId), eq(connectionGrants.companyId, binding.companyId)));
     await notifyToolConnectionHealth(database, { companyId: binding.companyId, id: binding.connectionId });
+    const nextHealthStatus = unavailable ? "failed" : "ok";
+    const [currentConnection] = await database
+      .select({ healthStatus: toolConnections.healthStatus })
+      .from(toolConnections)
+      .where(and(eq(toolConnections.id, binding.connectionId), eq(toolConnections.companyId, binding.companyId)))
+      .limit(1);
+    const healthStatusChanged = !currentConnection || currentConnection.healthStatus !== nextHealthStatus;
     await database.update(toolConnections).set({
-      healthStatus: unavailable ? "failed" : "ok",
+      ...(healthStatusChanged ? { healthStatus: nextHealthStatus } : {}),
       healthMessage: unavailable
         ? "GitHub installation access was removed or suspended. Manage repository access on GitHub."
         : "GitHub installation and repository access are available.",
