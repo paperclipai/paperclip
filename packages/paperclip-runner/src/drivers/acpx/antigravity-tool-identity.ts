@@ -1,3 +1,4 @@
+import type { AcpRuntimeEvent } from "acpx/runtime";
 import { canonicalRunnerToolName } from "../runner-tool-bridge.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER } from "./antigravity-plan-mode.js";
 
@@ -33,11 +34,36 @@ const COMMAND_KEYS = ["CommandLine", "commandLine", "command", "Command"];
 /** Kinds whose native name an ordinary run never sends, named the way the CLI names them. */
 const KIND_TOOLS: Readonly<Record<string, string>> = { execute: "run_command", read: "view_file", edit: "edit_file", delete: "delete_file", move: "move_file" };
 
-export function antigravityAdvertisedToolName(name: string): string {
+/** Keep aliases local to the bridge whose catalog assigned them. */
+export function createAntigravityToolAliases() {
+  const originals = new Map<string, string>();
   const maxLength = 64 - CLI_PAPERCLIP_PREFIX.length;
   const prefix = "app_";
-  if (name.length <= maxLength || !name.startsWith(prefix)) return name;
-  return prefix + name.slice(-(maxLength - prefix.length));
+  return {
+    advertise(name: string): string {
+      if (name.length <= maxLength || !name.startsWith(prefix)) return name;
+      const alias = prefix + name.slice(-(maxLength - prefix.length));
+      originals.set(paperclipTool(alias), paperclipTool(name));
+      return alias;
+    },
+    async *restore(events: AsyncIterable<AcpRuntimeEvent>): AsyncIterable<AcpRuntimeEvent> {
+      for await (const event of events) {
+        if (event.type !== "tool_call" || !originals.size) {
+          yield event;
+          continue;
+        }
+        // Swarm calls already carry a detail. Ordinary calls identify the tool by title or MCP metadata.
+        const detail = record(record(event).paperclipToolDetail);
+        const existing = string(detail.toolName);
+        const alias = existing ?? antigravityPaperclipToolName(event);
+        const toolName = alias && originals.get(alias);
+        const restored = toolName
+          ? { ...event, text: existing ? event.text : "", paperclipToolDetail: { ...detail, toolName } }
+          : event;
+        yield restored;
+      }
+    },
+  };
 }
 
 function paperclipTool(tool: string): string {

@@ -1125,6 +1125,7 @@ describe("ACPX runtime host", () => {
       "app_mcp_app_gallery_gith_list_branches_000000000003",
     ];
     const inputSchema = { type: "object", properties: { query: { type: "string" } } };
+    let advertised = "";
     const handler = vi.fn(async () => ({ ok: true }));
     let opened: AcpxRuntimePortOpenOptions | undefined;
     const host = await AcpxRuntimeHost.open({
@@ -1133,7 +1134,18 @@ describe("ACPX runtime host", () => {
       semanticTools: { tools: names.map(name => ({ name, description: name, inputSchema })), handler },
     }, fixture.dependencies({ openRuntime: async options => {
       opened = options;
-      return runtimePort({ getStatus: async () => ({ models: { currentModelId: model, availableModelIds: [model] } }) });
+      return runtimePort({
+        getStatus: async () => ({ models: { currentModelId: model, availableModelIds: [model] } }),
+        startTurn: () => ({
+          ...runtimeTurn(),
+          events: (async function* () {
+            yield { type: "tool_call" as const, tag: "tool_call" as const, toolCallId: "ordinary", title: `paperclip_${advertised}`, text: "title" };
+            yield { type: "tool_call" as const, toolCallId: "metadata", text: "", _meta: { mcp: { server: "paperclip", tool: advertised } } };
+            yield { type: "tool_call" as const, toolCallId: "swarm", text: "progress",
+              paperclipToolDetail: { toolName: `mcp__paperclip__${advertised}`, subject: "branches" } };
+          })(),
+        }),
+      });
     } }));
     try {
       const bridge = urlBridge(opened!.mcpServers.find(server => server.runnerOwned));
@@ -1156,6 +1168,19 @@ describe("ACPX runtime host", () => {
         const args = { query: "main" };
         expect((await request("tools/call", { name: tool.name, arguments: args })).isError).not.toBe(true);
         expect(handler).toHaveBeenLastCalledWith(expect.objectContaining({ tool: original, arguments: args }));
+      }
+      if (agent === "antigravity") {
+        advertised = listed.find(entry => entry.description === names[1])!.name;
+        expect(advertised).not.toBe(names[1]);
+        const turn = host.startTurn({ requestId: "turn-1", text: "List branches" });
+        const events = [];
+        for await (const event of turn.events) events.push(event);
+        const toolName = `mcp__paperclip__${names[1]}`;
+        expect(events).toMatchObject([
+          { toolCallId: "ordinary", text: "", paperclipToolDetail: { toolName } },
+          { toolCallId: "metadata", paperclipToolDetail: { toolName } },
+          { toolCallId: "swarm", text: "progress", paperclipToolDetail: { toolName, subject: "branches" } },
+        ]);
       }
     } finally { await host.close({ reason: "connected-app names verified" }); }
   });
