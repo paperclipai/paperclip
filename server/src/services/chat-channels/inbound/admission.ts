@@ -1,8 +1,9 @@
 import {
   slackMessageMeetsMentionRequirement,
   slackMessageMentionedBot,
+  slackOrphanFollowUp,
 } from "../slack/messages.js";
-import { slackThreadHasEarlierMessageFromAnotherPerson } from "../slack/shared-threads.js";
+import { slackThreadReplyNeedsMention } from "../slack/shared-threads.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
 import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
@@ -86,6 +87,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           setup: chatEndpoints.setup,
           allowDirectMessages: chatEndpoints.allowDirectMessages,
           requireAtMention: chatEndpoints.requireAtMention,
+          threadReplyMode: chatEndpoints.threadReplyMode,
           allowGroupChats: chatEndpoints.allowGroupChats,
           botUsername: chatEndpoints.botUsername,
           botExternalId: chatEndpoints.botExternalId,
@@ -178,18 +180,20 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
-      const unmentionedInSharedSlackThread =
+      const threadReplyNeedsMention =
         slackMentionedBot === false &&
-        currentEndpoint.requireAtMention &&
         !thread.isDM &&
-        (await slackThreadHasEarlierMessageFromAnotherPerson(tx, {
+        slackOrphanFollowUp(thread.id, message.id) &&
+        (await slackThreadReplyNeedsMention(tx, {
           endpointId: endpoint.id,
+          connectionReplyMode: currentEndpoint.threadReplyMode,
+          channelId: normalized.resource.providerResourceId,
           threadId: thread.id,
           messageId: message.id,
           senderId: normalized.principal.externalId,
         }));
       const mentionRequired =
-        unmentionedInSharedSlackThread ||
+        threadReplyNeedsMention ||
         (endpoint.provider === "slack" &&
           !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
       const admittedTrigger =

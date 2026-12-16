@@ -19,6 +19,7 @@ import type {
   ChatConcurrencyPolicy,
   ChatDeliveryState,
   ChatDeploymentMode,
+  ChatThreadReplyMode,
   ChatEndpointSetupState,
   ChatEndpointStatus,
   ChatEventKind,
@@ -71,6 +72,7 @@ export const chatEndpoints = pgTable(
       .notNull()
       .default(true),
     requireAtMention: boolean("require_at_mention").notNull().default(false),
+    threadReplyMode: text("thread_reply_mode").$type<ChatThreadReplyMode>().notNull().default("every_reply"),
     allowGroupChats: boolean("allow_group_chats").notNull().default(false),
     allowUnlinkedPeople: boolean("allow_unlinked_people")
       .notNull()
@@ -223,6 +225,7 @@ export const chatEndpointResources = pgTable(
       .default("available"),
     enabled: boolean("enabled").notNull().default(false),
     executionDefaults: jsonb("execution_defaults").$type<ChatExecutionDefaults>(),
+    threadReplyMode: text("thread_reply_mode").$type<ChatThreadReplyMode>(),
     metadata: jsonb("metadata")
       .$type<Record<string, unknown>>()
       .notNull()

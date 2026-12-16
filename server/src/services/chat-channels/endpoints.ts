@@ -209,6 +209,7 @@ function providerSetupState(
       ...(endpoint.provider === "imessage-photon" && endpoint.botExternalId ? { photonAllocation: endpoint.botExternalId.startsWith("photon-project:") ? "shared" as const : "dedicated" as const } : {}),
       allowDirectMessages: endpoint.allowDirectMessages,
       requireAtMention: endpoint.requireAtMention,
+      threadReplyMode: endpoint.threadReplyMode,
       allowGroupChats: endpoint.allowGroupChats,
       allowUnlinkedPeople: endpoint.allowUnlinkedPeople,
       replyMode: "subscribed",
@@ -461,6 +462,11 @@ function providerSetupState(
           if (existing.endpoint.provider !== "slack")
             throw unprocessable("Require at-mention only applies to Slack connections");
           values.requireAtMention = input.requireAtMention;
+        }
+        if (input.threadReplyMode !== undefined) {
+          if (existing.endpoint.provider !== "slack")
+            throw unprocessable("Thread reply mode only applies to Slack connections");
+          values.threadReplyMode = input.threadReplyMode;
         }
         if (input.allowGroupChats && existing.endpoint.provider === "imessage-photon" && (!existing.endpoint.botExternalId || existing.endpoint.botExternalId.startsWith("photon-project:")))
           throw unprocessable("Photon shared channels support direct messages only; groups require a dedicated channel");

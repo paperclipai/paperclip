@@ -13,6 +13,7 @@ import { useAccountIdentity } from "@/api/companies-query";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { SlackSetupAdvanced } from "./SlackAppDetails";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { SlackThreadReplyMode } from "./SlackThreadReplyMode";
 import { SlackToolsSettings, SlackSearchAccess } from "./SlackToolSettings";
 import { TelegramAvatarSettings } from "./telegram/TelegramAvatarStep";
 import { TelegramInviteDialog, TelegramSettingsSection } from "./telegram/TelegramEndpointSections";
@@ -532,7 +533,7 @@ function Settings({
   });
   const resourcesView = useQueryView(resourcesQuery);
   const saveResources = useMutation({
-    mutationFn: (resource: Pick<ChatEndpointResource, "id" | "enabled">) =>
+    mutationFn: (resource: Pick<ChatEndpointResource, "id"> & Partial<Pick<ChatEndpointResource, "enabled" | "threadReplyMode">>) =>
       chatEndpointsApi.updateResources(endpointId, [resource]),
     onSuccess: (resources) =>
       queryClient.setQueryData(
@@ -628,6 +629,16 @@ function Settings({
                   }
                 />
               </div>
+              {endpoint.provider === "slack" && (
+                <SlackThreadReplyMode
+                  label={`Thread replies in ${resource.label}`}
+                  hideLabel
+                  inherited
+                  value={resource.threadReplyMode ?? null}
+                  pending={saveResources.isPending}
+                  onChange={(threadReplyMode) => saveResources.mutate({ id: resource.id, threadReplyMode })}
+                />
+              )}
               <details className="text-sm">
                 <summary className="cursor-pointer text-muted-foreground">Task defaults</summary>
                 <div className="pt-3"><ChatExecutionDefaults
@@ -668,12 +679,21 @@ function Settings({
           {endpoint.provider === "slack" && (
             <SettingToggle
               label="Require at-mention in channels"
-              detail="In channels, require an @mention to start a conversation with this bot. Replies in a thread do not require an @mention until a second person writes there. Direct messages never require one. Direct messages must be allowed above."
+              detail="In channels, require an @mention to start a conversation with this bot. Direct messages do not require an @mention, but must be allowed above. Use the thread setting below for replies."
               checked={endpoint.requireAtMention ?? false}
               pending={updateEndpoint.isPending}
               onChange={(requireAtMention) =>
                 updateEndpoint.mutate({ requireAtMention })
               }
+            />
+          )}
+          {endpoint.provider === "slack" && (
+            <SlackThreadReplyMode
+              label="Replies in channel threads"
+              detail="Choose which thread replies this bot answers. You can set a different choice for each channel. Direct messages are not affected."
+              value={endpoint.threadReplyMode ?? "every_reply"}
+              pending={updateEndpoint.isPending}
+              onChange={(threadReplyMode) => threadReplyMode && updateEndpoint.mutate({ threadReplyMode })}
             />
           )}
           {endpoint.provider === "microsoft-teams" && (
