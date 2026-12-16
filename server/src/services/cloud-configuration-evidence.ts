@@ -72,3 +72,17 @@ export async function inspectLegacyExternalRegistrations(filePath: string): Prom
     };
   }
 }
+
+type RegistrationIdentity = { pluginKey: string; packageName: string; version: string; manifestJson: unknown };
+/**
+ * Digest of the plugin registrations that package qualification depends on.
+ * Activation status is runtime state, not package identity: startup plugin
+ * activation (`loader.loadAll`) flips rows installed -> ready, or ready -> error
+ * on an activation timeout, while the image is being inspected. Including it
+ * failed startup with `configuration_changed_during_inspection` even though no
+ * registered package changed. Rows that become `uninstalled` still change the
+ * digest because the snapshot excludes them.
+ */
+export function cloudRegistrationIdentityDigest(rows: readonly RegistrationIdentity[]) {
+  return cloudConfigurationDigest(rows.map(({ pluginKey, packageName, version, manifestJson }) => ({ pluginKey, packageName, version, manifestJson })));
+}
