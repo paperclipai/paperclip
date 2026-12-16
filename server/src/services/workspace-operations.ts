@@ -852,14 +852,23 @@ export function workspaceOperationService(db: Db) {
       };
     },
 
-    listForRun: async (runId: string, executionWorkspaceId?: string | null) => {
-      const conditions = [eq(workspaceOperations.heartbeatRunId, runId)];
+    listForRun: async (runId: string, executionWorkspaceId?: string | null, companyId?: string | null) => {
+      const runCondition = companyId
+        ? and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.heartbeatRunId, runId))!
+        : eq(workspaceOperations.heartbeatRunId, runId);
+      const conditions = [runCondition];
       if (executionWorkspaceId) {
-        const cleanupCondition = and(
-          eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId)!,
-          isNull(workspaceOperations.heartbeatRunId),
-        )!;
-        if (cleanupCondition) conditions.push(cleanupCondition);
+        const cleanupCondition = companyId
+          ? and(
+              eq(workspaceOperations.companyId, companyId),
+              eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+              isNull(workspaceOperations.heartbeatRunId),
+            )!
+          : and(
+              eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+              isNull(workspaceOperations.heartbeatRunId),
+            )!;
+        conditions.push(cleanupCondition);
       }
 
       const rows = await db
@@ -871,11 +880,18 @@ export function workspaceOperationService(db: Db) {
       return rows.map(toWorkspaceOperation);
     },
 
-    listForExecutionWorkspace: async (executionWorkspaceId: string) => {
+    listForExecutionWorkspace: async (executionWorkspaceId: string, companyId?: string | null) => {
       const rows = await db
         .select()
         .from(workspaceOperations)
-        .where(eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId))
+        .where(
+          companyId
+            ? and(
+                eq(workspaceOperations.companyId, companyId),
+                eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+              )!
+            : eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+        )
         .orderBy(desc(workspaceOperations.startedAt), desc(workspaceOperations.createdAt));
       return rows.map(toWorkspaceOperation);
     },

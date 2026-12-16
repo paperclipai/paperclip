@@ -795,7 +795,11 @@ describe("agent live run routes", () => {
     expect(response.body).toEqual([]);
     expect(mockHeartbeatService.getRunWorkspaceAccess).toHaveBeenCalledWith("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     expect(mockHeartbeatService.getRun).not.toHaveBeenCalled();
-    expect(mockWorkspaceOperationService.listForRun).toHaveBeenCalledWith("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "workspace-one");
+    expect(mockWorkspaceOperationService.listForRun).toHaveBeenCalledWith(
+      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "workspace-one",
+      "company-1",
+    );
   });
 
   it("lets a board operator read the assigned-work invariant for their company only", async () => {
