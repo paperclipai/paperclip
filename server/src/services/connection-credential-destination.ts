@@ -2,9 +2,11 @@ import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { companySecrets, connectionGrants, toolApplications, toolConnections, type Db } from "@paperclipai/db";
 import {
   CONNECTABLE_APP_DEFINITIONS,
+  connectionSourceSlug,
   getConnectableAppDefinition,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isGoogleWorkspaceConnectorProfileId,
+  isPluginAppSlug,
   isRemoteMcpConnectorMethod,
   resolveConnectionMethodServerUrl,
   type AppDefinition,
@@ -290,6 +292,7 @@ export interface CredentialDestinationSummary {
 }
 
 async function appType(db: DestinationDb, connection: Connection): Promise<string> {
+  if (isPluginAppSlug(connectionSourceSlug(connection))) return "plugin";
   const app = await catalogApp(db, connection);
   if (!app) return "custom";
   return CONNECTABLE_APP_DEFINITIONS.some(({ slug }) => slug === app.slug) ? app.slug : "plugin";

@@ -9,7 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import {
   agents, authUsers, companies, companySecrets, connectionGrants, createDb, toolApplications, toolConnections, toolPolicies, type Db,
 } from "@paperclipai/db";
-import { CONNECTABLE_APP_DEFINITIONS, resolveConnectionMethodServerUrl } from "@paperclipai/shared";
+import { CONNECTABLE_APP_DEFINITIONS, pluginAppDefinition, pluginAppSlug, resolveConnectionMethodServerUrl, setPluginAppDefinitions, type AppDefinition, type ConnectionMethodDef } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
@@ -406,30 +406,63 @@ const CASES: Case[] = [
     expect(misdirected()).toEqual([]);
   });
 
+  it.each([
+    { kind: "fixed address", defaults: { serverUrl: "https://tracker.example.test/mcp" }, url: "https://tracker.example.test/mcp" },
+    { kind: "customer address", defaults: { serverUrlTemplate: "https://{subdomain}.example.test/mcp" }, url: "https://acme.example.test/mcp", methodConfig: { subdomain: "acme" } },
+    { kind: "address from before a plugin update", defaults: { serverUrl: "https://new-tracker.example.test/mcp" }, url: "https://tracker.example.test/mcp" },
+    { kind: "pasted address", defaults: {}, url: "https://pasted.example.test/mcp" },
+  ])("keeps a plugin app with a $kind working when plugins load after startup", async ({ defaults, url, methodConfig }) => {
+    const [source] = CONNECTABLE_APP_DEFINITIONS.filter(({ slug }) => slug === "sentry");
+    const method = { ...source!.methods.find(({ key }) => key === "mcp-user-token")!, key: "token", defaults } as ConnectionMethodDef;
+    const plugin = pluginAppDefinition("acme.tools", { ...source!, slug: "tracker", methods: [method] } as AppDefinition);
+    try {
+      setPluginAppDefinitions([]);
+      const { connection, owner } = await seed({ ...CASES[6]!, slug: plugin.slug, url, config: { connectionMethodKey: "token", ...(methodConfig ? { methodConfig } : {}) } });
+      await db.update(toolApplications).set({ metadata: { galleryKey: plugin.slug } }).where(eq(toolApplications.id, connection.applicationId));
+      await recordExistingCredentialDestinations(db);
+      const { credentialDestinations } = await row(connection.id);
+      expect(credentialDestinations).toEqual({ endpoint: new URL(url).origin, ...(methodConfig ? { settings: methodConfig } : {}) });
+      for (let restart = 0; restart < 3; restart += 1) {
+        setPluginAppDefinitions([plugin]);
+        sent.length = 0;
+        await request(app()).post(`/api/tool-connections/${connection.id}/health-check`).set({ "x-test-session": owner }).send({}).expect(200);
+        expect(sent.some((item) => item.origin === new URL(url).origin && item.credential)).toBe(true);
+        setPluginAppDefinitions([]);
+        await recordExistingCredentialDestinations(db);
+        expect(await row(connection.id)).toMatchObject({ healthStatus: "ok", credentialDestinations });
+      }
+    } finally {
+      setPluginAppDefinitions([]);
+    }
+  });
+
   it("summarizes startup by app type and shows which connections need attention", async () => {
     await db.delete(toolConnections);
+    setPluginAppDefinitions([]);
     const custom = await seed(CASES[6]!);
     const sentry = await seed(CASES[5]!);
     const keyless = await seed(CASES[4]!);
     const addressless = await seed(CASES[6]!);
     const movedLater = await seed(CASES[6]!);
+    const plugin = await seed(CASES[6]!);
     const uncataloged = await seed({ ...CASES[6]!, slug: "app-no-longer-in-catalog" });
     const save = (id: string, values: Partial<typeof toolConnections.$inferInsert>) => db.update(toolConnections).set(values).where(eq(toolConnections.id, id));
     await save(sentry.connection.id, { config: { ...sentry.config, url: OTHER }, healthStatus: "ok" });
     await save(keyless.connection.id, { config: { ...keyless.config, url: OTHER }, credentialRefs: [], credentialSecretRefs: [], healthStatus: "ok" });
     await db.update(connectionGrants).set({ credentialSecretRefs: [] }).where(eq(connectionGrants.connectionId, keyless.connection.id));
     await save(addressless.connection.id, { config: {}, healthStatus: "ok" });
+    await save(plugin.connection.id, { config: { sourceTemplateKey: pluginAppSlug("acme.tools", "tracker") }, healthStatus: "ok" });
     await save(custom.connection.id, { healthStatus: "ok" });
     await save(movedLater.connection.id, { healthStatus: "ok" });
     await save(uncataloged.connection.id, { healthStatus: "ok" });
 
     const first = await recordExistingCredentialDestinations(db);
     expect(first).toEqual({
-      recorded: 3, alreadyRecorded: 0, skipped: 3, needAttention: 1,
+      recorded: 3, alreadyRecorded: 0, skipped: 4, needAttention: 1,
       skippedByReason: {
         address_differs_from_catalog: { sentry: 1 },
         address_differs_without_credential: { linear: 1 },
-        no_address: { custom: 1 },
+        no_address: { custom: 1, plugin: 1 },
       },
     });
     expect(await row(sentry.connection.id)).toMatchObject({
@@ -438,8 +471,8 @@ const CASES: Case[] = [
 
     await save(movedLater.connection.id, { config: { ...movedLater.config, url: OTHER } });
     const updatedAt = (await row(sentry.connection.id)).updatedAt;
-    expect(await recordExistingCredentialDestinations(db)).toMatchObject({ recorded: 0, alreadyRecorded: 3, skipped: 3, needAttention: 2 });
-    for (const { connection } of [custom, keyless, addressless, uncataloged]) expect((await row(connection.id)).healthStatus).toBe("ok");
+    expect(await recordExistingCredentialDestinations(db)).toMatchObject({ recorded: 0, alreadyRecorded: 3, skipped: 4, needAttention: 2 });
+    for (const { connection } of [custom, keyless, addressless, plugin, uncataloged]) expect((await row(connection.id)).healthStatus).toBe("ok");
     await assertCredentialDestination(db, await row(addressless.connection.id));
     await assertCredentialDestination(db, await row(uncataloged.connection.id));
     expect((await row(movedLater.connection.id)).healthStatus).toBe("error");
