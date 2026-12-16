@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Folder as FolderIcon,
   MoreHorizontal,
+  PanelLeftClose,
   Plus,
   Search,
   Trash2,
@@ -164,6 +165,7 @@ export function FolderRail({
   onRename,
   onEdit,
   onDelete,
+  onCollapse,
 }: {
   result: FolderListResult | null | undefined;
   selection: FolderSelection;
@@ -175,6 +177,7 @@ export function FolderRail({
   onRename: (folder: FolderListItem, name: string) => void;
   onEdit: (folder: FolderListItem) => void;
   onDelete: (folder: FolderListItem) => void;
+  onCollapse?: () => void;
 }) {
   const folders = result?.folders ?? [];
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
@@ -226,9 +229,16 @@ export function FolderRail({
     <nav aria-label={`${itemLabelPlural} folders`} className="hidden w-(--sz-folder-rail) shrink-0 border-r border-border pr-3 md:block">
       <div className="mb-2 flex items-center justify-between gap-2 px-2">
         <div className="text-(length:--text-micro) font-medium uppercase tracking-wide text-muted-foreground">Folders</div>
-        <Button variant="ghost" size="icon-sm" title="New folder" onClick={onCreate}>
-          <Plus className="h-3.5 w-3.5" />
-        </Button>
+        <div className="flex items-center gap-0.5">
+          <Button variant="ghost" size="icon-sm" title="New folder" aria-label="New folder" onClick={onCreate}>
+            <Plus className="h-3.5 w-3.5" />
+          </Button>
+          {onCollapse ? (
+            <Button variant="ghost" size="icon-sm" title="Collapse folders" aria-label="Collapse folders" onClick={onCollapse}>
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            </Button>
+          ) : null}
+        </div>
       </div>
       {loading ? (
         <div className="space-y-2">
