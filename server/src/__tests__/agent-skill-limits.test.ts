@@ -199,5 +199,24 @@ describe("agent-skill-limits", () => {
       runtimeSkillEntries: [],
     });
     expect(clearAllOk).toEqual({ ok: true });
+
+    // Skill directories only exclude .git/node_modules (matching runtime delivery),
+    // so binary .DS_Store or __pycache__ files inside a skill are still rejected for cursor_cloud.
+    const skillWithBinaryCache = await makeSkillDir({
+      "SKILL.md": "# Skill with pycache\n",
+      "__pycache__/mod.pyc": Buffer.from([0x00, 0x01, 0x02]),
+    });
+    const rejectedSkillBinary = await validateAgentSkillLimits({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud" },
+      desiredSkills: ["org/pycache-skill"],
+      runtimeSkillEntries: [{ key: "org/pycache-skill", source: skillWithBinaryCache }],
+    });
+    expect(rejectedSkillBinary).toMatchObject({
+      ok: false,
+      code: "agent_skill_limit_exceeded",
+      provider: "cursor_cloud",
+      limit: "utf8_text",
+    });
   });
 });

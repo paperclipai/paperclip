@@ -52,8 +52,8 @@ export interface ValidateAgentSkillLimitsInput {
   instructionSources?: string[];
 }
 
-const IGNORED_ASSET_FILE_NAMES = new Set([".DS_Store", "Thumbs.db", "Desktop.ini"]);
-const IGNORED_ASSET_DIRECTORY_NAMES = new Set([
+const IGNORED_INSTRUCTION_FILE_NAMES = new Set([".DS_Store", "Thumbs.db", "Desktop.ini"]);
+const IGNORED_INSTRUCTION_DIRECTORY_NAMES = new Set([
   ".git",
   ".nox",
   ".pytest_cache",
@@ -64,6 +64,10 @@ const IGNORED_ASSET_DIRECTORY_NAMES = new Set([
   "node_modules",
   "venv",
 ]);
+// Matches company-skills.ts local skill inventory exclusions.
+const IGNORED_SKILL_DIRECTORY_NAMES = new Set([".git", "node_modules"]);
+// Approximate fixed wrapper overhead in cursorCloudInlineInstructions().
+const CURSOR_CLOUD_INLINE_ENVELOPE_OVERHEAD_BYTES = 512;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -130,6 +134,7 @@ function resolveInstructionPaths(
 interface BudgetState {
   totalFiles: number;
   totalBytes: number;
+  renderedBytes: number;
 }
 
 /**
@@ -199,6 +204,21 @@ async function inspectAssetPathBounded(params: {
               : `${policy.label} only supports UTF-8 text files in pinned skills, but "${labelPrefix}" contains a binary or non-UTF-8 file (${relativePath}). Unpin this skill to keep it in the library.`,
         };
       }
+      if (policy.maxTotalBytes !== undefined) {
+        const text = utf8Decoder.decode(content);
+        const virtualPath = `${labelPrefix}/${relativePath}`;
+        state.renderedBytes += Buffer.byteLength(JSON.stringify({ path: virtualPath, text }), "utf8") + 1;
+        if (state.renderedBytes > policy.maxTotalBytes) {
+          return {
+            ok: false,
+            code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
+            provider,
+            limit: policy.maxTotalBytes,
+            current: state.renderedBytes,
+            error: `${subject === "instructions" ? "Agent instructions and pinned skills" : "Pinned skills"} exceed ${policy.label}'s inline payload limit (${formatMiB(state.renderedBytes)}; maximum is ${formatMiB(policy.maxTotalBytes)}). Unpin large skills so they stay in the on-demand library.`,
+          };
+        }
+      }
     }
 
     return null;
@@ -208,6 +228,10 @@ async function inspectAssetPathBounded(params: {
     return checkFile(targetPath, path.basename(targetPath), rootStat.size);
   }
   if (!rootStat.isDirectory()) return null;
+
+  const ignoredDirs =
+    subject === "instructions" ? IGNORED_INSTRUCTION_DIRECTORY_NAMES : IGNORED_SKILL_DIRECTORY_NAMES;
+  const ignoredFiles = subject === "instructions" ? IGNORED_INSTRUCTION_FILE_NAMES : null;
 
   const queue: string[] = [targetPath];
   while (queue.length > 0) {
@@ -222,11 +246,11 @@ async function inspectAssetPathBounded(params: {
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        if (IGNORED_ASSET_DIRECTORY_NAMES.has(entry.name)) continue;
+        if (ignoredDirs.has(entry.name)) continue;
         queue.push(path.join(dir, entry.name));
         continue;
       }
-      if (!entry.isFile() || IGNORED_ASSET_FILE_NAMES.has(entry.name)) continue;
+      if (!entry.isFile() || ignoredFiles?.has(entry.name)) continue;
 
       const filePath = path.join(dir, entry.name);
       let fileStat;
@@ -274,7 +298,11 @@ export async function validateAgentSkillLimits(
 
   if (!needsAssetInspection) return { ok: true };
 
-  const state: BudgetState = { totalFiles: 0, totalBytes: 0 };
+  const state: BudgetState = {
+    totalFiles: 0,
+    totalBytes: 0,
+    renderedBytes: policy.requireUtf8Text ? CURSOR_CLOUD_INLINE_ENVELOPE_OVERHEAD_BYTES : 0,
+  };
 
   // Providers share file/byte/UTF-8 budgets across agent instructions and pinned skills.
   const instructionPaths = resolveInstructionPaths(input.adapterConfig, input.instructionSources);
@@ -299,16 +327,21 @@ export async function validateAgentSkillLimits(
     if (inlinePrompts.length > 0) {
       state.totalFiles += 1;
       for (const prompt of inlinePrompts) {
-        state.totalBytes += Buffer.byteLength(prompt, "utf8");
+        const promptBytes = Buffer.byteLength(prompt, "utf8");
+        state.totalBytes += promptBytes;
+        if (policy.requireUtf8Text) {
+          state.renderedBytes += promptBytes;
+        }
       }
-      if (policy.maxTotalBytes !== undefined && state.totalBytes > policy.maxTotalBytes) {
+      const effectiveBytes = Math.max(state.totalBytes, state.renderedBytes);
+      if (policy.maxTotalBytes !== undefined && effectiveBytes > policy.maxTotalBytes) {
         return {
           ok: false,
           code: AGENT_SKILL_LIMIT_EXCEEDED_CODE,
           provider,
           limit: policy.maxTotalBytes,
-          current: state.totalBytes,
-          error: `Agent instructions and pinned skills exceed ${policy.label}'s size limit (${formatMiB(state.totalBytes)}; maximum is ${formatMiB(policy.maxTotalBytes)}). Unpin large skills so they stay in the on-demand library.`,
+          current: effectiveBytes,
+          error: `Agent instructions and pinned skills exceed ${policy.label}'s size limit (${formatMiB(effectiveBytes)}; maximum is ${formatMiB(policy.maxTotalBytes)}). Unpin large skills so they stay in the on-demand library.`,
         };
       }
     }
