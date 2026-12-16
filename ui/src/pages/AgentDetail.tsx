@@ -39,6 +39,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -401,13 +402,13 @@ export function AgentDetail() {
     return confirmAgentConfigNavigation(configDirty);
   }, [activeView, configDirty, configSaving]);
   const agentQuery = useQuery<AgentDetailRecord>({
-    queryKey: [...queryKeys.agents.detail(routeAgentRef), lookupCompanyId ?? null],
-    queryFn: () => agentsApi.get(routeAgentRef, lookupCompanyId),
+    queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
+    queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);
-  const lifecycle = useAgentLifecycleStatus(agent);
+  const lifecycle = useAgentLifecycleStatus(agent, { initialDataUpdatedAt: agentQuery.dataUpdatedAt });
   const resolvedCompanyId = agent?.companyId ?? selectedCompanyId;
   const canonicalAgentRef = agent ? agentRouteRef(agent) : routeAgentRef;
   const handleLegacyTabChange = useCallback((next: string) => {

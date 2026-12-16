@@ -1,5 +1,5 @@
 import { toolApplications, toolCatalogEntries, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
-import type { ToolCatalogSummaryEntry, ToolProfile, ToolProfileBinding, ToolProfileEffectiveSummaryView, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
+import type { ToolCatalogSummaryEntry, ToolConnection, ToolProfile, ToolProfileBinding, ToolProfileEffectiveConnectionsView, ToolProfileEffectiveSummaryView, ToolProfileEntry, ToolProfileNewToolReviewItem, ToolProfileSummary, ToolProfileWithDetails } from "@paperclipai/shared";
 
 export function toProfile(row: typeof toolProfiles.$inferSelect): ToolProfile {
   return {
@@ -111,6 +111,34 @@ export function projectEffectiveToolProfileSummary(
     entries: result.entries.filter(
       (entry) => entry.effect === "include" && entry.connectionId !== null,
     ),
+  };
+}
+
+export const profileEffectiveConnectionsCatalogColumns = {
+  id: toolCatalogEntries.id,
+  applicationId: toolCatalogEntries.applicationId,
+  connectionId: toolCatalogEntries.connectionId,
+  toolName: toolCatalogEntries.toolName,
+  riskLevel: toolCatalogEntries.riskLevel,
+};
+
+export function projectEffectiveToolProfileConnections(input: {
+  agentId: string;
+  profileIds: string[];
+  allowedCatalogIds: ReadonlySet<string>;
+  eligibleCatalog: ReadonlyArray<Pick<ProfileCatalogMatch, "id" | "connectionId">>;
+  installedConnections: ToolConnection[];
+}): ToolProfileEffectiveConnectionsView {
+  const allowedConnectionIds = [...new Set(
+    input.eligibleCatalog
+      .filter((entry) => input.allowedCatalogIds.has(entry.id))
+      .map((entry) => entry.connectionId),
+  )].sort((a, b) => a.localeCompare(b));
+  return {
+    agentId: input.agentId,
+    profileIds: input.profileIds,
+    allowedConnectionIds,
+    installedConnections: input.installedConnections,
   };
 }
 

@@ -2112,6 +2112,22 @@ function invalidateActivityQueries(
       queryKey: queryKeys.issues.list(companyId),
       predicate: excludingQueryKeys(...issueListBroadcastExclusions(companyId)),
     });
+    // Refresh only cached routine history queries that already list this issue,
+    // leaving routine history untouched on unrelated company-wide issue updates
+    // (new runs invalidate ["routines"] via routine_run events).
+    if (entityId && typeof queryClient.getQueriesData === "function") {
+      const cachedRoutineHistories = queryClient.getQueriesData<{ pages?: Array<Array<{ id?: string }>> }>({
+        queryKey: queryKeys.routines.historyPrefix(companyId),
+      });
+      for (const [historyKey, data] of cachedRoutineHistories) {
+        const containsIssue = Boolean(
+          data?.pages?.some((page) => Array.isArray(page) && page.some((row) => row?.id === entityId)),
+        );
+        if (containsIssue) {
+          queryClient.invalidateQueries({ queryKey: historyKey, exact: true });
+        }
+      }
+    }
     if (shouldRefreshOnboardingFirstTask(queryClient, companyId, action)) {
       queryClient.invalidateQueries({ queryKey: queryKeys.issues.onboardingFirstTask(companyId) });
     }
