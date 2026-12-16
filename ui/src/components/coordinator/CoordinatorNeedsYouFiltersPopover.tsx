@@ -78,29 +78,40 @@ export function CoordinatorNeedsYouFiltersPopover({
   const [projectSearch, setProjectSearch] = useState("");
 
   const resolvedAssigneeOptions = useMemo(() => {
-    if (assignee && assignee.startsWith("user:") && !assigneeOptions.some((option) => option.value === assignee)) {
-      return [...assigneeOptions, { value: assignee, label: "Someone else" }];
-    }
-    return assigneeOptions;
+    const base =
+      assignee && assignee.startsWith("user:") && !assigneeOptions.some((option) => option.value === assignee)
+        ? [...assigneeOptions, { value: assignee, label: "Someone else" }]
+        : assigneeOptions;
+    return base.map((option) => ({ ...option, searchKey: option.label.toLocaleLowerCase() }));
   }, [assignee, assigneeOptions]);
+
+  const indexedAgents = useMemo(
+    () => agents.map((agent) => ({ id: agent.id, name: agent.name, searchKey: agent.name.toLocaleLowerCase() })),
+    [agents],
+  );
+
+  const indexedProjects = useMemo(
+    () => projects.map(([id, name]) => ({ id, name, searchKey: name.toLocaleLowerCase() })),
+    [projects],
+  );
 
   const visibleAssignees = useMemo(() => {
     const q = assigneeSearch.trim().toLocaleLowerCase();
     if (!q) return resolvedAssigneeOptions;
-    return resolvedAssigneeOptions.filter((option) => option.label.toLocaleLowerCase().includes(q));
+    return resolvedAssigneeOptions.filter((option) => option.searchKey.includes(q));
   }, [resolvedAssigneeOptions, assigneeSearch]);
 
   const visibleAgents = useMemo(() => {
     const q = agentSearch.trim().toLocaleLowerCase();
-    if (!q) return agents;
-    return agents.filter((agent) => agent.name.toLocaleLowerCase().includes(q));
-  }, [agents, agentSearch]);
+    if (!q) return indexedAgents;
+    return indexedAgents.filter((agent) => agent.searchKey.includes(q));
+  }, [indexedAgents, agentSearch]);
 
   const visibleProjects = useMemo(() => {
     const q = projectSearch.trim().toLocaleLowerCase();
-    if (!q) return projects;
-    return projects.filter(([, name]) => name.toLocaleLowerCase().includes(q));
-  }, [projects, projectSearch]);
+    if (!q) return indexedProjects;
+    return indexedProjects.filter((project) => project.searchKey.includes(q));
+  }, [indexedProjects, projectSearch]);
 
   const activeFilterCount =
     (agentFilter ? 1 : 0) +
@@ -108,15 +119,19 @@ export function CoordinatorNeedsYouFiltersPopover({
     (showAssigneeFilter && assignee && assignee !== "me" ? 1 : 0) +
     (groupBy !== "type" ? 1 : 0);
 
-  const handleClear = () => {
+  const resetSearches = () => {
     setAssigneeSearch("");
     setAgentSearch("");
     setProjectSearch("");
+  };
+
+  const handleClear = () => {
+    resetSearches();
     onClear();
   };
 
   return (
-    <Popover>
+    <Popover onOpenChange={(open) => { if (!open) resetSearches(); }}>
       <PopoverTrigger asChild>
         <Button
           type="button"
@@ -191,7 +206,7 @@ export function CoordinatorNeedsYouFiltersPopover({
             {showAssigneeFilter && assignee ? (
               <div className="min-w-0 space-y-1">
                 <span className="text-xs text-muted-foreground">Assigned to</span>
-                {resolvedAssigneeOptions.length > SEARCHABLE_FILTER_THRESHOLD ? (
+                {resolvedAssigneeOptions.length > SEARCHABLE_FILTER_THRESHOLD || assigneeSearch.length > 0 ? (
                   <FilterOptionSearch value={assigneeSearch} onChange={setAssigneeSearch} label="Assignees" />
                 ) : null}
                 <div data-filter-options="assignee" className="space-y-0.5">
@@ -226,7 +241,7 @@ export function CoordinatorNeedsYouFiltersPopover({
 
             <div className="min-w-0 space-y-1">
               <span className="text-xs text-muted-foreground">Agents</span>
-              {agents.length > SEARCHABLE_FILTER_THRESHOLD ? (
+              {agents.length > SEARCHABLE_FILTER_THRESHOLD || agentSearch.length > 0 ? (
                 <FilterOptionSearch value={agentSearch} onChange={setAgentSearch} label="Agents" />
               ) : null}
               <div data-filter-options="agents" className="space-y-0.5">
@@ -260,7 +275,7 @@ export function CoordinatorNeedsYouFiltersPopover({
 
             <div className="min-w-0 space-y-1">
               <span className="text-xs text-muted-foreground">Projects</span>
-              {projects.length > SEARCHABLE_FILTER_THRESHOLD ? (
+              {projects.length > SEARCHABLE_FILTER_THRESHOLD || projectSearch.length > 0 ? (
                 <FilterOptionSearch value={projectSearch} onChange={setProjectSearch} label="Projects" />
               ) : null}
               <div data-filter-options="projects" className="space-y-0.5">
@@ -273,15 +288,15 @@ export function CoordinatorNeedsYouFiltersPopover({
                     <span className="truncate text-sm">All projects</span>
                   </label>
                 ) : null}
-                {visibleProjects.length > 0 ? visibleProjects.map(([id, name]) => {
-                  const selected = projectFilter === id;
+                {visibleProjects.length > 0 ? visibleProjects.map((project) => {
+                  const selected = projectFilter === project.id;
                   return (
-                    <label key={id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
+                    <label key={project.id} className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1 hover:bg-accent/50">
                       <Checkbox
                         checked={selected}
-                        onCheckedChange={() => onProjectChange(selected ? "" : id)}
+                        onCheckedChange={() => onProjectChange(selected ? "" : project.id)}
                       />
-                      <span className="truncate text-sm">{name}</span>
+                      <span className="truncate text-sm">{project.name}</span>
                     </label>
                   );
                 }) : (

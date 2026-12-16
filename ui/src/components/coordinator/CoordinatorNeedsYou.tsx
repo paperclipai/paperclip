@@ -77,6 +77,8 @@ function documentKeyLabel(key: string) {
   return words.charAt(0).toLocaleUpperCase() + words.slice(1);
 }
 
+const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
+
 const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   mine: "You're caught up.",
   unassigned: "No cards need an owner.",
@@ -523,7 +525,7 @@ export function CoordinatorNeedsYou() {
           <CoordinatorNeedsYouFiltersPopover
             agentFilter={agentFilter}
             onAgentChange={chooseAgent}
-            agents={agentQuery.data ?? []}
+            agents={agentQuery.data ?? EMPTY_AGENTS}
             projectFilter={projectFilter}
             onProjectChange={chooseProject}
             projects={projects}

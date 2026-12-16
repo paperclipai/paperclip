@@ -13,6 +13,7 @@ const fixture = vi.hoisted(() => ({
   listCalls: [] as Array<{ view?: string }>,
   agents: [] as Agent[] | null,
   agentsGate: null as null | Promise<void>,
+  users: [{ principalId: "dotta", status: "active", user: { name: "Dotta" } }] as Array<{ principalId: string; status: string; user: { name: string } }>,
   boardAccess: null as null | Record<string, unknown>,
   boardAccessGate: null as null | Promise<void>,
   navigate: vi.fn(), breadcrumbs: vi.fn(), openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(),
@@ -31,7 +32,7 @@ vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => {
 } } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: async () => [] } }));
 vi.mock("@/api/access", () => ({ accessApi: {
-  listUserDirectory: async () => ({ users: [{ principalId: "dotta", status: "active", user: { name: "Dotta" } }] }),
+  listUserDirectory: async () => ({ users: fixture.users }),
   getCurrentBoardAccess: async () => {
     if (fixture.boardAccessGate) await fixture.boardAccessGate;
     if (!fixture.boardAccess) throw new Error("No board access");
@@ -76,6 +77,7 @@ let client: QueryClient | null = null;
 beforeEach(() => {
   fixture.byView = {}; fixture.listCalls = []; fixture.boardAccess = null; fixture.boardAccessGate = null; fixture.agentsGate = null;
   fixture.agents = [{ id: "agent-cos", name: "Chief of Staff" }] as Agent[];
+  fixture.users = [{ principalId: "dotta", status: "active", user: { name: "Dotta" } }];
   localStorage.clear();
   container = document.createElement("div"); document.body.appendChild(container); root = createRoot(container);
 });
@@ -520,5 +522,108 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(selectedOptionText("projects")).toBe("All projects");
     expect(activeGroupByText()).toBe("By type");
     await vi.waitFor(() => expect(cards()).toEqual(["ours"]));
+  });
+
+  it("resets popover searches on close so shrinking option lists never leave hidden filters active", async () => {
+    fixture.boardAccess = member("admin");
+    const needsCards = Array.from({ length: 8 }, (_, index) =>
+      card(`needs-${index}`, index + 1, { project: { id: `proj-${index}`, name: `Project ${index}` } }),
+    );
+    const waitingCards = [
+      card("wait-1", 1, { project: { id: "proj-wait-1", name: "Waiting Alpha" } }),
+      card("wait-2", 2, { project: { id: "proj-wait-2", name: "Waiting Beta" } }),
+    ];
+    fixture.byView = { mine: needsCards, waiting: waitingCards };
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toHaveLength(8));
+
+    await openFilters();
+    const projectSearch = document.querySelector<HTMLInputElement>('input[aria-label="Search projects"]')!;
+    expect(projectSearch).not.toBeNull();
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      nativeInputValueSetter.call(projectSearch, "Project 7");
+      projectSearch.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual(["Project 7"]);
+
+    await closeFilters();
+    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')]
+      .find((button) => button.textContent?.startsWith("Waiting"))!;
+    await act(async () => { waitingTab.click(); });
+    await flush();
+    await vi.waitFor(() => expect(cards()).toEqual(["wait-1", "wait-2"]));
+
+    await openFilters();
+    expect(document.querySelector('input[aria-label="Search projects"]')).toBeNull();
+    expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual([
+      "All projects",
+      "Waiting Alpha",
+      "Waiting Beta",
+    ]);
+  });
+
+  it("handles company-sized assignee, agent, and project lists with linear search work", async () => {
+    const COUNT = 250;
+    fixture.boardAccess = member("admin");
+    fixture.agents = Array.from({ length: COUNT }, (_, index) => ({
+      id: `agent-${index}`,
+      name: `Agent ${String(index).padStart(3, "0")}`,
+    })) as Agent[];
+    fixture.users = Array.from({ length: COUNT }, (_, index) => ({
+      principalId: `user-${index}`,
+      status: "active",
+      user: { name: `Person ${String(index).padStart(3, "0")}` },
+    }));
+    const largeCards = Array.from({ length: COUNT }, (_, index) =>
+      card(`card-${index}`, index + 1, {
+        agentId: `agent-${index}`,
+        project: { id: `proj-${index}`, name: `Project ${String(index).padStart(3, "0")}` },
+      }),
+    );
+    fixture.byView = { mine: largeCards, all: largeCards };
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toHaveLength(40));
+
+    await openFilters();
+    expect(optionLabels("assignee").length).toBeGreaterThan(COUNT);
+    expect(optionLabels("agents")).toHaveLength(COUNT + 1);
+    expect(optionLabels("projects")).toHaveLength(COUNT + 1);
+
+    // Measure normalization work across keystrokes in all three searches:
+    // pre-indexed search keys must keep toLocaleLowerCase calls bounded O(1) per keystroke, not O(N).
+    const originalLower = String.prototype.toLocaleLowerCase;
+    let lowerCalls = 0;
+    const MAX_LOWER_CALLS = 100;
+    vi.spyOn(String.prototype, "toLocaleLowerCase").mockImplementation(function (this: string, locales?: Intl.LocalesArgument) {
+      lowerCalls += 1;
+      if (lowerCalls > MAX_LOWER_CALLS) {
+        throw new Error(`Exceeded deterministic toLocaleLowerCase budget (${MAX_LOWER_CALLS})`);
+      }
+      return originalLower.call(this, locales);
+    });
+
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const typeSearch = async (ariaLabel: string, text: string) => {
+      const input = document.querySelector<HTMLInputElement>(`input[aria-label="${ariaLabel}"]`)!;
+      expect(input, ariaLabel).not.toBeNull();
+      await act(async () => {
+        nativeInputValueSetter.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flush();
+    };
+
+    await typeSearch("Search assignees", "Person 241");
+    expect(optionLabels("assignee").map((label) => label.textContent?.trim())).toEqual(["Person 241"]);
+
+    await typeSearch("Search agents", "Agent 199");
+    expect(optionLabels("agents").map((label) => label.textContent?.trim())).toEqual(["Agent 199"]);
+
+    await typeSearch("Search projects", "Project 123");
+    expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual(["Project 123"]);
+
+    expect(lowerCalls).toBeLessThanOrEqual(MAX_LOWER_CALLS);
   });
 });
