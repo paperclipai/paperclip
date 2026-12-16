@@ -2,8 +2,6 @@ import { Router } from "express";
 import { z } from "zod";
 import { AGENT_PALETTE_IDS, AGENT_AVATAR_SIZES, CHARACTER_STATES, appearanceForPalette, type AgentAvatarSize } from "@paperclipai/shared";
 import { AvatarAdmissionError, createAgentAvatarService } from "../services/agent-avatars.js";
-import { createStorageProviderFromConfig } from "../storage/provider-registry.js";
-import { loadConfig } from "../config.js";
 import { logger } from "../middleware/logger.js";
 
 const requestSchema = z.object({
@@ -36,7 +34,7 @@ export function agentAvatarRoutes(injected?: ReturnType<typeof createAgentAvatar
     }
     const { palette, pose, size, scale, background, view } = parsed.data;
     try {
-      service ??= createAgentAvatarService(createStorageProviderFromConfig(loadConfig()));
+      service ??= createAgentAvatarService();
       const { bytes, byteSize, etag } = await service.get({ appearance: appearanceForPalette(palette === "muted-dream" ? AGENT_PALETTE_IDS[0] : palette), muted: palette === "muted-dream", pose, size: size as AgentAvatarSize, scale: Number(scale) as 1 | 2, background, view }, req.ip || req.socket.remoteAddress || "unknown");
       res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       res.setHeader("ETag", etag);

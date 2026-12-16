@@ -90,7 +90,7 @@ async function readCachedObjectFromStorage(storage: StorageProvider, key: string
 }
 
 export function createAgentAvatarService(
-  storage: StorageProvider,
+  storage?: StorageProvider | null,
   render?: (request: AgentAvatarRequest) => Promise<Buffer>,
   options?: AgentAvatarServiceOptions,
 ) {
@@ -134,10 +134,12 @@ export function createAgentAvatarService(
     const cached = readMemoryCache(key);
     if (cached) return cached;
 
-    const stored = await readCachedObjectFromStorage(storage, key);
-    if (stored) {
-      writeMemoryCache(key, stored);
-      return stored;
+    if (storage) {
+      const stored = await readCachedObjectFromStorage(storage, key);
+      if (stored) {
+        writeMemoryCache(key, stored);
+        return stored;
+      }
     }
 
     const active = activeByClient.get(client) ?? 0;
@@ -148,7 +150,9 @@ export function createAgentAvatarService(
     try {
       const bytes = await (render ?? pool!.render)(request);
       const sha256 = createHash("sha256").update(bytes).digest("hex");
-      await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
+      if (storage) {
+        await storage.putObject({ objectKey: key, body: bytes, contentLength: bytes.length, contentType: "image/png" });
+      }
       const entry: AgentAvatarResult = { bytes, byteSize: bytes.length, etag: `"${sha256}"` };
       writeMemoryCache(key, entry);
       return entry;
