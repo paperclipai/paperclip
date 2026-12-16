@@ -1099,11 +1099,12 @@ export function explainFastPathWarmSessionAttach(input: {
   }
   if (!input.currentUsesPluginTask) {
     if (state.hasAntigravityOrGrokOrCursorCloud) return "antigravity_grok_or_cursor_cloud";
+    const hasWriteback = Boolean(input.hasManagedAiCredentialWriteback);
     if (
-      state.managedAiCredentialHome !== input.managedAiCredentialHome ||
+      Boolean(state.hasManagedAiCredentialWriteback) !== hasWriteback ||
       state.managedAiAccountIdentity !== input.managedAiAccountIdentity ||
       state.managedAiCredentialIdentity !== input.managedAiCredentialIdentity ||
-      Boolean(state.hasManagedAiCredentialWriteback) !== Boolean(input.hasManagedAiCredentialWriteback)
+      (!hasWriteback && state.managedAiCredentialHome !== input.managedAiCredentialHome)
     ) {
       return "managed_ai_credential_mismatch";
     }

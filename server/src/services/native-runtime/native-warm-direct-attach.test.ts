@@ -357,7 +357,17 @@ describe("canFastPathWarmSessionAttach (all 5 Paperclip Computer harnesses)", ()
       },
     };
     expect(canFastPathWarmSessionAttach(nonPluginBase)).toBe(true);
-    expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialHome: "/tmp/codex-home-2" })).toBe("managed_ai_credential_mismatch");
+    // Disposable per-run temp home paths may rotate across managed turns when writeback + stable identities match.
+    expect(canFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialHome: "/tmp/codex-home-turn-2" })).toBe(true);
+    // Without writeback, a changed credential home still fails closed.
+    expect(
+      explainFastPathWarmSessionAttach({
+        ...nonPluginBase,
+        hasManagedAiCredentialWriteback: false,
+        managedAiCredentialHome: "/tmp/codex-home-2",
+        warmAttachState: { ...nonPluginBase.warmAttachState, hasManagedAiCredentialWriteback: false },
+      }),
+    ).toBe("managed_ai_credential_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiAccountIdentity: "acct-2" })).toBe("managed_ai_credential_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, managedAiCredentialIdentity: "cred-gen-2" })).toBe("managed_ai_credential_mismatch");
     expect(explainFastPathWarmSessionAttach({ ...nonPluginBase, hasManagedAiCredentialWriteback: false })).toBe("managed_ai_credential_mismatch");
