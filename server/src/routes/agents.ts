@@ -52,7 +52,7 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { toolConnections } from "@paperclipai/db";
+import { connectionGrants, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
 import { antigravityConnectionModels } from "../services/antigravity-connection-models.js";
@@ -4177,9 +4177,29 @@ function inlineAgentFileMimeType(filename: string): string | null {
         : runtimeSkillEntries;
       let connectionInstructionsText: string | null = null;
       if (desiredSkills.length > 0 && providerNeedsAssetInspection(agent.adapterType, nextAdapterConfig)) {
-        const candidates = await db
-          .select()
+        const eligibleRows = await db
+          .select({
+            connection: toolConnections,
+            grantId: connectionGrants.id,
+          })
           .from(toolConnections)
+          .innerJoin(
+            toolConnectionInstalls,
+            and(
+              eq(toolConnectionInstalls.companyId, toolConnections.companyId),
+              eq(toolConnectionInstalls.connectionId, toolConnections.id),
+              sql`(${toolConnectionInstalls.targetType} = 'company' OR (${toolConnectionInstalls.targetType} = 'agent' AND ${toolConnectionInstalls.targetId} = ${agent.id}))`,
+            ),
+          )
+          .innerJoin(
+            connectionGrants,
+            and(
+              eq(connectionGrants.companyId, toolConnections.companyId),
+              eq(connectionGrants.connectionId, toolConnections.id),
+              eq(connectionGrants.status, "active"),
+              sql`(${connectionGrants.kind} = 'organization' OR (${connectionGrants.kind} = 'agent' AND ${connectionGrants.subjectAgentId} = ${agent.id}) OR EXISTS (SELECT 1 FROM connection_grant_delegations d WHERE d.company_id = ${connectionGrants.companyId} AND d.grant_id = ${connectionGrants.id} AND d.agent_id = ${agent.id}))`,
+            ),
+          )
           .where(
             and(
               eq(toolConnections.companyId, agent.companyId),
@@ -4188,11 +4208,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
               sql`${toolConnections.agentInstructions}->>'enabled' = 'true'`,
             ),
           );
-        if (candidates.length > 0) {
+        if (eligibleRows.length > 0) {
+          const deduped = new Map<string, { connection: typeof toolConnections.$inferSelect; grantId: string }>();
+          for (const row of eligibleRows) {
+            if (!deduped.has(row.connection.id)) {
+              deduped.set(row.connection.id, row);
+            }
+          }
           connectionInstructionsText =
-            composeConnectionInstructions(
-              candidates.map((connection) => ({ connection, grantId: connection.id })),
-            )?.text ?? null;
+            composeConnectionInstructions(Array.from(deduped.values()))?.text ?? null;
         }
       }
       const limitCheck = await validateAgentSkillLimits({
