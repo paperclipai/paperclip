@@ -31,6 +31,7 @@ import {
 } from "@paperclipai/shared";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { aiProviderPluginService, validatePluginAiBaseUrl } from "../services/ai-provider-plugin.js";
+import { availablePluginNames } from "../services/plugin-availability-notifications.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { fastResponseService } from "../services/fast-responses.js";
 import { fastResponseModel } from "../services/fast-response-provider.js";
@@ -417,5 +418,23 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
         },
       });
     expect(res.status).toBe(422);
+  });
+
+  it("gates availability notifications on live worker catalog availability", async () => {
+    const slug = aiProviderPluginSlug(pluginKey);
+
+    // Without a worker manager, availability is unknown and must fail closed.
+    const withoutWorker = await availablePluginNames(db);
+    expect(withoutWorker.has(slug)).toBe(false);
+
+    // When the live worker reports available: false, notifications must not fire early.
+    catalogHandler.mockResolvedValueOnce({ available: false, reason: "Missing gateway config", models: [] });
+    const unavailable = await availablePluginNames(db, { pluginWorkerManager: workerManager });
+    expect(unavailable.has(slug)).toBe(false);
+
+    // Once the live worker reports available: true, the plugin becomes eligible.
+    catalogHandler.mockResolvedValueOnce({ available: true, defaultModel: "default", models: [{ id: "default", label: "Default Model" }] });
+    const available = await availablePluginNames(db, { pluginWorkerManager: workerManager });
+    expect(available.get(slug)).toBe("Managed AI");
   });
 });

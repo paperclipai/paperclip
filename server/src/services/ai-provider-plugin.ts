@@ -130,7 +130,8 @@ export function aiProviderPluginService(db: Db, workerManager?: PluginWorkerMana
             description: descriptor.description,
             protocol: descriptor.protocol,
             ...(descriptor.harnesses ? { harnesses: descriptor.harnesses } : {}),
-            available: true,
+            available: false,
+            reason: "The AI provider worker is currently unavailable.",
             models: [],
           };
         }
@@ -168,7 +169,10 @@ export function aiProviderPluginService(db: Db, workerManager?: PluginWorkerMana
           });
         }
         if (!workerManager) {
-          return aiProviderPluginAppDefinition(plugin.pluginKey, descriptor, { available: true });
+          return aiProviderPluginAppDefinition(plugin.pluginKey, descriptor, {
+            available: false,
+            reason: "The AI provider worker is currently unavailable.",
+          });
         }
         const state = await fetchCatalog(plugin.id);
         return aiProviderPluginAppDefinition(plugin.pluginKey, descriptor, {

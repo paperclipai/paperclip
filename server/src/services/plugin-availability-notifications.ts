@@ -7,10 +7,15 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { loadPluginAppCatalog } from "./plugin-app-catalog.js";
 import { aiConnectionRouterService } from "./ai-connection-router.js";
 import { aiProviderPluginService } from "./ai-provider-plugin.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
 export interface PluginNotice { issueId: string; pluginName: string; email: string }
 
-export async function availablePluginNames(db: Db) {
+export interface PluginAvailabilityOptions {
+  pluginWorkerManager?: PluginWorkerManager;
+}
+
+export async function availablePluginNames(db: Db, options?: PluginAvailabilityOptions) {
   const settings = await instanceSettingsService(db).getExperimental();
   const native = APP_STORE_DEFINITIONS.filter(app => isConnectorFeatureEnabled(app, settings)
     // Match Browse's channel exceptions and keep dual-purpose tool integrations visible.
@@ -24,7 +29,7 @@ export async function availablePluginNames(db: Db) {
     && (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug)));
   const plugins = await loadPluginAppCatalog(db);
   const routers = await aiConnectionRouterService(db).catalog();
-  const aiProviders = await aiProviderPluginService(db).catalog();
+  const aiProviders = await aiProviderPluginService(db, options?.pluginWorkerManager).catalog();
   const names = new Map<string, string>();
   for (const entry of [...native, ...plugins.definitions, ...routers, ...aiProviders]) {
     if (entry.availability?.available === false) continue;
@@ -39,11 +44,16 @@ export async function availablePluginNames(db: Db) {
   return names;
 }
 
-export async function deliverAvailablePluginNotifications(db: Db, companyId: string, send: (notice: PluginNotice) => Promise<void>) {
+export async function deliverAvailablePluginNotifications(
+  db: Db,
+  companyId: string,
+  send: (notice: PluginNotice) => Promise<void>,
+  options?: PluginAvailabilityOptions,
+) {
   const pending = and(eq(notices.companyId, companyId), isNull(notices.sentAt));
   const rows = await db.select({ issueId: notices.issueId, pluginName: notices.pluginName, email: notices.email }).from(notices).where(pending);
   if (!rows.length) return;
-  const names = await availablePluginNames(db);
+  const names = await availablePluginNames(db, options);
   const errors: unknown[] = [];
   for (const row of rows) {
     const pluginName = names.get(row.pluginName.trim().toLowerCase());

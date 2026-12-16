@@ -560,7 +560,7 @@
     "packages/shared/src/openrouter-attribution.ts": "b77e887721cbf6bd882004f07df2405b6e58e52c",
     "packages/shared/src/paperclip-peer.test.ts": "304c9db3bb82871834f4e8970d334cb21bb9de7a",
     "packages/shared/src/paperclip-peer.ts": "12d38951f28bc4b492e8074f56279ec0da543ec3",
-    "packages/shared/src/plugin-apps.test.ts": "5c4c20bb5b27f27c00ed29bacc5968eea74fbee3",
+    "packages/shared/src/plugin-apps.test.ts": "189265e77a60dee15a0ef8bcb21fce48aee6fb61",
     "packages/shared/src/plugin-apps.ts": "4b19bc5a84879f5d0d6b0a13d1179f34eac68333",
     "packages/shared/src/portability-fidelity.test.ts": "3cb1d7740cd016d8f2000cf400b87971c571e5ed",
     "packages/shared/src/portability-fidelity.ts": "3465dc57777f0f74bcc018ecc9fa955d3c92f4a3",
