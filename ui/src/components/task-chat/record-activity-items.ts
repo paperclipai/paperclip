@@ -668,16 +668,17 @@ export function buildRecordActivityItems(
     const redacted: MergedRecordMutation[] = [];
     const nonRedacted: MergedRecordMutation[] = [];
     for (const entry of merged) {
+      const rec = recordsById.get(entry.recordId);
       if (
         entry.redacted ||
         redactedRecordIds.has(entry.recordId) ||
-        (entry.databaseId != null && redactedDatabaseIds.has(entry.databaseId))
+        (entry.databaseId != null && redactedDatabaseIds.has(entry.databaseId)) ||
+        (rec != null && redactedDatabaseIds.has(rec.databaseId))
       ) {
         redacted.push(entry);
         continue;
       }
       nonRedacted.push(entry);
-      const rec = recordsById.get(entry.recordId);
       if (rec) {
         hydrated.push({ entry, record: rec });
       }
@@ -727,6 +728,7 @@ export function buildRecordActivityItems(
               "records",
             reason: "Archived during this run",
             archivedAt: formatShortTimestamp(record.archivedAt ?? entry.latestTimestamp) ?? "Just now",
+            archived: record.archivedAt != null,
           })),
         },
       });

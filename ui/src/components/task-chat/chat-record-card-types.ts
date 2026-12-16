@@ -127,6 +127,7 @@ export interface ChatRecordCleanupItem {
   reason: string;
   replacedBy?: ChatRecordRelationChip;
   archivedAt: string;
+  archived?: boolean;
 }
 
 export interface ChatRecordEdgeNotice {

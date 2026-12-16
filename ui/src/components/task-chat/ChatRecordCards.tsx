@@ -909,11 +909,34 @@ export function CleanupArchiveCard({
   pendingIds?: ReadonlySet<string>;
   errorsById?: Readonly<Record<string, string>>;
 }) {
-  const [restoredIds, setRestoredIds] = useState<string[]>([]);
+  const [restoredOverrides, setRestoredOverrides] = useState<Record<string, boolean>>({});
+  const [trackedArchivedById, setTrackedArchivedById] = useState<
+    Record<string, boolean | undefined>
+  >({});
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
 
-  const handleToggle = async (id: string) => {
-    const currentlyRestored = restoredIds.includes(id);
+  const hasArchivedPropChanged = items.some(
+    (item) => item.id in trackedArchivedById && trackedArchivedById[item.id] !== item.archived,
+  );
+  if (hasArchivedPropChanged) {
+    const nextTracked: Record<string, boolean | undefined> = {};
+    const nextOverrides: Record<string, boolean> = { ...restoredOverrides };
+    for (const item of items) {
+      nextTracked[item.id] = item.archived;
+      if (item.id in trackedArchivedById && trackedArchivedById[item.id] !== item.archived) {
+        delete nextOverrides[item.id];
+      }
+    }
+    setTrackedArchivedById(nextTracked);
+    setRestoredOverrides(nextOverrides);
+  }
+
+  const isItemRestored = (item: ChatRecordCleanupItem) =>
+    item.id in restoredOverrides ? restoredOverrides[item.id]! : item.archived === false;
+
+  const handleToggle = async (item: ChatRecordCleanupItem) => {
+    const { id } = item;
+    const currentlyRestored = isItemRestored(item);
     const nextRestore = !currentlyRestored;
     setLocalErrors((prev) => {
       if (!(id in prev)) return prev;
@@ -934,13 +957,8 @@ export function CleanupArchiveCard({
         return;
       }
     }
-    setRestoredIds((prev) =>
-      nextRestore
-        ? prev.includes(id)
-          ? prev
-          : [...prev, id]
-        : prev.filter((x) => x !== id),
-    );
+    setTrackedArchivedById((prev) => ({ ...prev, [id]: item.archived }));
+    setRestoredOverrides((prev) => ({ ...prev, [id]: nextRestore }));
   };
 
   const resolvedTotal = totalCount ?? items.length;
@@ -964,7 +982,7 @@ export function CleanupArchiveCard({
 
       <ul className="divide-y divide-border/70">
         {items.map((item) => {
-          const restored = restoredIds.includes(item.id);
+          const restored = isItemRestored(item);
           const pending = pendingIds?.has(item.id) ?? false;
           const errorMessage = errorsById?.[item.id] ?? localErrors[item.id];
           return (
@@ -1014,7 +1032,7 @@ export function CleanupArchiveCard({
                 size="sm"
                 disabled={pending}
                 className="h-8 self-start px-2 text-xs sm:h-7 sm:shrink-0"
-                onClick={() => void handleToggle(item.id)}
+                onClick={() => void handleToggle(item)}
               >
                 <RotateCcw className="size-3" aria-hidden="true" />
                 {restored ? "Re-archive" : "Restore"}

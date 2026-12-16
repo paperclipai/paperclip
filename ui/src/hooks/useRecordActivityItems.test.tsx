@@ -400,4 +400,44 @@ describe("useRecordActivityItems", () => {
     const afterRerender = snapshots[snapshots.length - 1]!;
     expect(afterRerender).toBe(beforeRerender);
   });
+
+  it("redacts cached record details when an older receipt omits databaseId and the record's database returns 403", async () => {
+    const legacyEvent: ActivityEvent = {
+      ...makeEvent("evt-legacy-db-deny", "rec-legacy-deny", 100),
+      details: { sourceIssueId: "issue-1" },
+    };
+    const restrictedRecord = makeRecord("rec-legacy-deny", "Secret Cached Title");
+    restrictedRecord.databaseId = "db-restricted-legacy";
+
+    vi.mocked(recordsApi.getRecord).mockResolvedValue(restrictedRecord);
+    vi.mocked(recordsApi.getDatabase).mockRejectedValue(
+      new ApiError("Forbidden", 403, { error: "Forbidden" }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Pre-populate cached record detail before database denial arrives.
+    queryClient.setQueryData(
+      queryKeys.records.detail(COMPANY_ID, restrictedRecord.id),
+      restrictedRecord,
+    );
+
+    let latestItems: TaskChatRecordActivityItem[] = [];
+    function Harness() {
+      latestItems = useRecordActivityItems([legacyEvent], COMPANY_ID);
+      return null;
+    }
+
+    mount(
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+    await flushMicrotasks(10);
+
+    expect(latestItems).toHaveLength(1);
+    expect(latestItems[0]?.presentation.variant).toBe("redacted");
+    expect(JSON.stringify(latestItems)).not.toContain("Secret Cached Title");
+  });
 });

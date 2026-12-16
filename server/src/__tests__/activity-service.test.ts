@@ -1797,11 +1797,11 @@ describeEmbeddedPostgres("activity service", () => {
       type: "agent" as const,
       agentId: randomUUID(),
       companyId,
-      keyScope: { kind: "low_trust_issue" as const, issueId },
+      keyScope: { kind: "task_bridge" as const, parentIssueId: issueId },
     };
     const scopedResult = await redactUnauthorizedRecordActivityRows(
       db,
-      scopedAgentActor as Parameters<typeof redactUnauthorizedRecordActivityRows>[1],
+      scopedAgentActor,
       companyId,
       rawRows,
     );

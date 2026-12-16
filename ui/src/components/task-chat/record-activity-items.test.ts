@@ -468,4 +468,76 @@ describe("record-activity-items", () => {
       expect(items[0].presentation.chipLabel).toBe("+45 created");
     }
   });
+
+  it("redacts older receipts without databaseId when the cached record's database is denied", () => {
+    const rec = makeRecord({
+      id: "rec-legacy-1",
+      title: "Sensitive Legacy Record",
+      databaseId: "db-restricted",
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-legacy-1",
+          entityId: rec.id,
+          details: { sourceIssueId: "issue-1" },
+        }),
+      ],
+      new Map([[rec.id, rec]]),
+      dbs,
+      new Set(),
+      new Set(["db-restricted"]),
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("redacted");
+    expect(JSON.stringify(items)).not.toContain("Sensitive Legacy Record");
+  });
+
+  it("passes live archive state into cleanup items so already-restored records show Re-archive", () => {
+    const archivedRec = makeRecord({
+      id: "rec-still-archived",
+      title: "Still Archived",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T01:00:00.000Z",
+    });
+    const restoredRec = makeRecord({
+      id: "rec-already-restored",
+      title: "Already Restored",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: null,
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-arch-1",
+          action: "record.updated",
+          entityId: archivedRec.id,
+          createdAt: new Date("2026-12-16T01:00:00.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, archived: true },
+        }),
+        makeEvent({
+          id: "evt-arch-2",
+          action: "record.updated",
+          entityId: restoredRec.id,
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, archived: true },
+        }),
+      ],
+      new Map([
+        [archivedRec.id, archivedRec],
+        [restoredRec.id, restoredRec],
+      ]),
+      dbs,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("cleanup");
+    if (items[0]?.presentation.variant === "cleanup") {
+      expect(items[0].presentation.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: archivedRec.id, archived: true }),
+          expect.objectContaining({ id: restoredRec.id, archived: false }),
+        ]),
+      );
+    }
+  });
 });

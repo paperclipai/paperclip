@@ -335,6 +335,44 @@ describe("ChatRecordCards", () => {
     expect(el.textContent).toContain("Limited preview (0 of 5 loaded)");
   });
 
+  it("renders Re-archive for already-restored records on mount and passes restore=false on click", async () => {
+    const onToggleRestore = vi.fn().mockResolvedValue(undefined);
+    const el = mount(
+      <CleanupArchiveCard
+        items={[
+          {
+            id: "restored-1",
+            title: "Restored Launch Draft",
+            databasePath: "marketing/campaigns",
+            reason: "Archived during this run",
+            archivedAt: "1:20 PM",
+            archived: false,
+          },
+          {
+            id: "archived-1",
+            title: "Still Archived Stub",
+            databasePath: "marketing/campaigns",
+            reason: "Archived during this run",
+            archivedAt: "1:21 PM",
+            archived: true,
+          },
+        ]}
+        onToggleRestore={onToggleRestore}
+      />,
+    );
+    const buttons = Array.from(el.querySelectorAll("button"));
+    expect(buttons[0]?.textContent).toContain("Re-archive");
+    expect(buttons[1]?.textContent).toContain("Restore");
+    expect(el.textContent).toContain("Restored to active database.");
+
+    await act(async () => {
+      buttons[0]!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(onToggleRestore).toHaveBeenCalledWith("restored-1", false);
+    expect(buttons[0]?.textContent).toContain("Restore");
+  });
+
   it("renders redacted RecordEdgeNoticeCard", () => {
     const el = mount(
       <RecordEdgeNoticeCard
