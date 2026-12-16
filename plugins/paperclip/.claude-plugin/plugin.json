@@ -1,0 +1,22 @@
+{
+  "name": "paperclip",
+  "version": "1.0.0",
+  "description": "Install and run a Paperclip instance, manage companies, issues, agents, skills and approvals with the Paperclip CLI, and coordinate external coding agents on channels and task queues.",
+  "author": {
+    "name": "paperclipai",
+    "url": "https://github.com/paperclipai"
+  },
+  "homepage": "https://paperclip.ing",
+  "repository": "https://github.com/paperclipai/paperclip",
+  "license": "MIT",
+  "keywords": [
+    "paperclip",
+    "ai-agents",
+    "agent-orchestration",
+    "cli",
+    "mcp",
+    "channels",
+    "task-queues",
+    "agent-skills"
+  ]
+}

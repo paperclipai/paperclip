@@ -1,0 +1,27 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "paperclip",
+  "description": "Agent skills marketplace for Paperclip",
+  "owner": {
+    "name": "paperclipai",
+    "url": "https://github.com/paperclipai"
+  },
+  "plugins": [
+    {
+      "name": "paperclip",
+      "source": "./plugins/paperclip",
+      "description": "Install and run a Paperclip instance, manage companies, issues, agents, skills and approvals with the Paperclip CLI, and coordinate external coding agents on channels and task queues.",
+      "category": "productivity",
+      "keywords": [
+        "paperclip",
+        "ai-agents",
+        "agent-orchestration",
+        "cli",
+        "mcp",
+        "channels",
+        "task-queues",
+        "agent-skills"
+      ]
+    }
+  ]
+}

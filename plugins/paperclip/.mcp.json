@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "paperclip": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@paperclipai/mcp-server"
+      ],
+      "env": {
+        "PAPERCLIP_API_URL": "${PAPERCLIP_API_URL}",
+        "PAPERCLIP_API_KEY": "${PAPERCLIP_API_KEY}",
+        "PAPERCLIP_COMPANY_ID": "${PAPERCLIP_COMPANY_ID}"
+      }
+    }
+  }
+}
