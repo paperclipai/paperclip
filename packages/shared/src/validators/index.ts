@@ -972,6 +972,7 @@ export {
   connectionTokenSubjectSchema,
   startConnectionAuthorizationSchema,
   createConnectionGrantDelegationSchema,
+  createConnectionInstallationSchema,
   replaceDedicatedAccountAgentsSchema,
   DEDICATED_ACCOUNT_SHARE_LIMIT,
   replaceConnectionGrantMembersSchema,

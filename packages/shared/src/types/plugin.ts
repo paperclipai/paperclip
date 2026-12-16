@@ -487,6 +487,15 @@ export interface PluginManagedSkillResolution {
   } | null;
 }
 
+export interface IssuePluginChatEmbed {
+  runId: string;
+  agentId: string;
+  pluginKey: string;
+  slotId: string;
+  lastSeq: number;
+  recordedAt: string;
+}
+
 /**
  * Declares a UI extension slot the plugin fills with a React component.
  *
@@ -525,6 +534,20 @@ export interface PluginUiSlotDeclaration {
     contentTypes?: string[];
     extensions?: string[];
     maxBytes?: number;
+  };
+  /**
+   * Also render this agent detail tab inline below the agent's reply in task
+   * and agent chat threads whenever a run records the declared runtime activity.
+   * GET `availabilityPath` with `:entityId` replaced by the run's agent ID
+   * (plus `runId` and `issueId` query parameters) returns `{ available: boolean }`.
+   */
+  chatEmbed?: {
+    availabilityPath: string;
+    closePath?: string;
+    /** Runtime activity that attaches this embed to a turn in chat. */
+    activation: { namespace: string; activityKey: string };
+    /** When true, prefer inline chat embedding over auto-opening TaskSidePanel. */
+    preferInline?: boolean;
   };
 
   /**

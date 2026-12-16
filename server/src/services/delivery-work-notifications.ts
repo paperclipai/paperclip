@@ -164,6 +164,7 @@ export const DELIVERY_QUEUES = {
   terminalWorkspaces: "terminal-workspaces",
   routineExecutionStatus: "routine-execution-status",
   routineSchedules: "routine-schedules",
+  coordinationDeadlines: "coordination-deadlines",
   issueMonitors: "issue-monitors",
   agentTimers: "agent-timers",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",

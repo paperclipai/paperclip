@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { forbidden, HttpError } from "../../errors.js";
 import { authorizationService } from "../authorization.js";
 import { captureRunIdentity } from "../run-identity.js";
@@ -263,12 +263,23 @@ async function spekoToolsForEndpoint(db: Db, session: SpekoTaskSession, endpoint
     upstreamToolName: "call_my_phone", providerMetadata: { endpointId },
   }));
 }
-export async function spekoToolsForSession(db: Db, session: SpekoTaskSession): Promise<ToolGatewayDescriptor[]> {
+export async function spekoToolsForSession(
+  db: Db,
+  session: SpekoTaskSession,
+  candidateConnectionIds?: ReadonlySet<string>,
+): Promise<ToolGatewayDescriptor[]> {
   if (!session.agentId || !session.runId || !session.issueId || !runtimes.has(db)) return [];
-  const endpoints = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).where(and(eq(chatEndpoints.companyId, session.companyId), eq(chatEndpoints.assignedAgentId, session.agentId), eq(chatEndpoints.provider, "speko"), eq(chatEndpoints.status, "active")));
-  const tools: ToolGatewayDescriptor[] = [];
-  for (const endpoint of endpoints) tools.push(...await spekoToolsForEndpoint(db, session, endpoint.id));
-  return tools;
+  if (candidateConnectionIds?.size === 0) return [];
+  const endpoints = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).where(and(
+    eq(chatEndpoints.companyId, session.companyId),
+    eq(chatEndpoints.assignedAgentId, session.agentId),
+    eq(chatEndpoints.provider, "speko"),
+    eq(chatEndpoints.status, "active"),
+    ...(candidateConnectionIds ? [inArray(chatEndpoints.connectionId, [...candidateConnectionIds])] : []),
+  ));
+  if (!endpoints.length) return [];
+  const results = await Promise.all(endpoints.map((endpoint) => spekoToolsForEndpoint(db, session, endpoint.id)));
+  return results.flat();
 }
 
 /** Instructions are assigned for browser voice as well as phone callbacks.

@@ -88,6 +88,7 @@ import {
   EXTERNAL_CHAT_QUESTION_RESPONSE_KEY,
   resolveExternalChatQuestionResponse,
 } from "../native-runtime/external-chat-question-response.js";
+import { withIgnoredHeartbeatRunTokenRevocationInvalidation } from "../native-runtime/assigned-mcp-tools.js";
 import {
   secretService,
   type MissingRuntimeBinding,
@@ -890,17 +891,19 @@ export async function revokeHeartbeatRunGatewayTokens(input: {
   runId: string;
 }): Promise<void> {
   const now = new Date();
-  await input.db
-    .update(toolMcpGatewayTokens)
-    .set({ revokedAt: now, updatedAt: now })
-    .where(
-      and(
-        eq(toolMcpGatewayTokens.companyId, input.companyId),
-        eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
-        eq(toolMcpGatewayTokens.subjectId, input.runId),
-        isNull(toolMcpGatewayTokens.revokedAt),
-      ),
-    );
+  await withIgnoredHeartbeatRunTokenRevocationInvalidation(async () => {
+    await input.db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(toolMcpGatewayTokens.companyId, input.companyId),
+          eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
+          eq(toolMcpGatewayTokens.subjectId, input.runId),
+          isNull(toolMcpGatewayTokens.revokedAt),
+        ),
+      );
+  });
 }
 
 export async function buildPaperclipRuntimeMcpServers(input: {
@@ -3113,6 +3116,47 @@ export function createHeartbeatRunPreparation(db: Db) {
       .then((rows) => rows[0] ?? null);
   }
 
+  function mergeCheckedOutIssueIntoExecutionContext(
+    current: NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>>,
+    checkedOut: typeof issues.$inferSelect,
+  ): NonNullable<Awaited<ReturnType<typeof getIssueExecutionContext>>> {
+    return {
+      ...current,
+      conversationAgentId: checkedOut.conversationAgentId,
+      conversationUserId: checkedOut.conversationUserId,
+      conversationState: checkedOut.conversationState,
+      conversationSessionGeneration: checkedOut.conversationSessionGeneration,
+      conversationBoundaryCommentId: checkedOut.conversationBoundaryCommentId,
+      id: checkedOut.id,
+      identifier: checkedOut.identifier,
+      title: checkedOut.title,
+      titleNeedsGeneration: checkedOut.titleNeedsGeneration,
+      description: checkedOut.description,
+      status: checkedOut.status,
+      workMode: checkedOut.workMode,
+      reviewPolicy: checkedOut.reviewPolicy,
+      priority: checkedOut.priority,
+      projectId: checkedOut.projectId,
+      projectWorkspaceId: checkedOut.projectWorkspaceId,
+      executionWorkspaceId: checkedOut.executionWorkspaceId,
+      executionWorkspacePreference: checkedOut.executionWorkspacePreference,
+      assigneeAgentId: checkedOut.assigneeAgentId,
+      assigneeAdapterOverrides: checkedOut.assigneeAdapterOverrides,
+      executionPolicy: checkedOut.executionPolicy,
+      executionState: checkedOut.executionState,
+      executionWorkspaceSettings: checkedOut.executionWorkspaceSettings,
+      parentId: checkedOut.parentId,
+      createdByUserId: checkedOut.createdByUserId,
+      responsibleUserId: checkedOut.responsibleUserId,
+      originKind: checkedOut.originKind,
+      originId: checkedOut.originId,
+      originRunId: checkedOut.originRunId,
+      originIdentityContextId: checkedOut.originIdentityContextId,
+      continuationIdentityContextId: checkedOut.continuationIdentityContextId,
+      updatedAt: checkedOut.updatedAt,
+    };
+  }
+
   async function getPinnedSkillTestContext(companyId: string, issueId: string) {
     const row = await db
       .select({
@@ -3403,6 +3447,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     listCompanyAgentOrgRows,
     groupAgentOrgRowsByCompany,
     getIssueExecutionContext,
+    mergeCheckedOutIssueIntoExecutionContext,
     getPinnedSkillTestContext,
     getRoutineEnvForExecutionIssue,
     resolveResponsibleUserIdForRunSeed,

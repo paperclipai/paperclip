@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { CoordinatorNeedsYou } from "../components/coordinator/CoordinatorNeedsYou";
 import { CheckCircle2, History, Inbox } from "lucide-react";
 import type { Agent, AttentionItem, AttentionPersonalView, AttentionSubject } from "@paperclipai/shared";
@@ -202,6 +203,8 @@ function ClassicWhatNeedsMe() {
   });
   const { data: feed, isLoading } = feedQuery;
   const feedView = useQueryView(feedQuery);
+  const feedWaiting = feedView.kind === "loading" || feedView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !currentUserId || !feedWaiting);
 
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId!),

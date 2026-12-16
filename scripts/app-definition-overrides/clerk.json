@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "clerk",
+  "name": "Clerk",
+  "description": "Inspect Clerk instances, domains, users, organizations, and email invitations via the Clerk Backend REST API.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/clerk.svg"
+  },
+  "urlPatterns": [
+    "https://clerk.com/*",
+    "https://dashboard.clerk.com/*",
+    "https://api.clerk.com/*"
+  ],
+  "docsUrl": "https://clerk.com/docs/reference/backend-api",
+  "agentInstructions": {
+    "id": "clerk-default-v1",
+    "version": 1,
+    "text": "When using Clerk Backend API tools, start with clerk_get_instance to confirm whether the connected key targets a development (sk_test_) or production (sk_live_) instance before reading or mutating records. Use clerk_list_domains, clerk_count_users, clerk_list_users, clerk_get_user, and clerk_list_invitations for read-only inspection, keeping limit small when paging. Only call clerk_list_organizations when Organizations are enabled on the instance; if it returns HTTP 403 (organization_not_enabled_in_instance), report that Organizations are disabled rather than retrying. Confirm the target emailAddress and notify setting before invoking clerk_create_invitation. If a call fails with 401/403, report that the Clerk Secret Key is invalid or lacks access; if clerk_create_invitation fails with clerk_outcome_unknown or a timeout, inspect clerk_list_invitations before retrying so you do not create duplicate invitations."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Clerk",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a Clerk instance using a Clerk Backend Secret Key (sk_test_... or sk_live_...).",
+      "defaults": {
+        "serverUrl": "https://api.clerk.com/v1"
+      },
+      "guidanceMd": "Open your Clerk Dashboard, navigate to Configure -> API Keys, and copy your Backend Secret Key (`sk_test_...` for development or `sk_live_...` for production). Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Bearer <secret_key>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Clerk Secret Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "sk_test_...",
+          "secret": true,
+          "helperMd": "Copy your Clerk Backend Secret Key from Dashboard -> Configure -> API Keys. The key stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.clerk.com/",
+        "docs": "https://clerk.com/docs/reference/backend-api"
+      }
+    }
+  ]
+}

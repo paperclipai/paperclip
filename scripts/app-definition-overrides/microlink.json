@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "slug": "microlink",
+  "name": "Microlink",
+  "description": "Extract link previews, structured page metadata, screenshots, PDFs, HTTP headers, and technology insights from public URLs with Microlink.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/microlink.png"
+  },
+  "urlPatterns": [
+    "https://microlink.io/*",
+    "https://api.microlink.io/*"
+  ],
+  "docsUrl": "https://microlink.io/docs/api/getting-started/overview",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://microlink.io/docs/api/getting-started/overview",
+    "read": [
+      "microlink_extract_metadata",
+      "microlink_capture_screenshot",
+      "microlink_render_pdf",
+      "microlink_inspect_headers",
+      "microlink_get_insights"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "microlink-default-v1",
+    "version": 1,
+    "text": "Use Microlink for read-only metadata extraction, screenshots, PDF rendering, header inspection, and web technology insights on public HTTP/HTTPS URLs. This connector is read-only and never modifies external resources. Send only public target URLs without embedded credentials, tokens, or private internal addresses. On HTTP 429 rate-limit or quota errors (50 requests/day on the public tier), report the limit clearly rather than retrying aggressively."
+  },
+  "methods": [
+    {
+      "key": "rest-public",
+      "label": "Use Microlink (free public API)",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect immediately with Microlink's free public API (50 requests/day, no API key required).",
+      "defaults": {
+        "serverUrl": "https://api.microlink.io"
+      },
+      "guidanceMd": "Uses Microlink's public REST API (`https://api.microlink.io`, 50 requests/day free tier) with read-only link preview, screenshot, PDF, header, and technology insight tools.",
+      "riskTier": "S2",
+      "consoleLinks": {
+        "docs": "https://microlink.io/docs/api/getting-started/overview"
+      }
+    },
+    {
+      "key": "rest-api-key",
+      "label": "Connect Microlink Pro (API key)",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect with a Microlink Pro API key (`x-api-key`) for higher daily rate limits and priority rendering.",
+      "defaults": {
+        "serverUrl": "https://api.microlink.io"
+      },
+      "guidanceMd": "Paste your Microlink Pro API key. Paperclip stores it in its encrypted vault and sends it in the `x-api-key` header against `https://api.microlink.io`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Microlink Pro API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Microlink Pro API key",
+          "secret": true,
+          "helperMd": "Find your Pro API key in your Microlink account email or dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://microlink.io/pricing",
+        "docs": "https://microlink.io/docs/api/getting-started/overview"
+      }
+    }
+  ]
+}

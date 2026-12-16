@@ -1,3 +1,4 @@
+import { lockConnectionAddress } from "../../connection-credential-destination.js";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections, toolOauthStates } from "@paperclipai/db";
@@ -52,11 +53,9 @@ export function connectionAwaitsFirstSignIn(connection: ConnectionRow, grants: G
 
 export async function lockConnectionForSignIn(
   tx: ToolAccessMutationDb,
-  connection: Pick<ConnectionRow, "id" | "companyId">,
+  connection: Pick<ConnectionRow, "id" | "companyId" | "config">,
 ) {
-  const [locked] = await tx.select({ status: toolConnections.status, lastError: toolConnections.lastError }).from(toolConnections)
-    .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
-    .for("update");
+  const locked = await lockConnectionAddress(tx, connection);
   if (locked && connectionRemovedOrSignInCancelled(locked)) {
     throw conflict("This sign-in was cancelled. Start the connection again.", { code: SIGN_IN_CANCELLED });
   }

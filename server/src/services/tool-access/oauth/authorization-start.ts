@@ -1,3 +1,4 @@
+import { assertCredentialDestination, assertSignInServer, destinationsAfterDiscovery } from "../../connection-credential-destination.js";
 import { notifyIssueReviewState } from "../../issue-review-state-notifications.js";
 import { vercelConnectHttpError, vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
 import { credentialScope, managedConnectorIssuer, managedConnectorProfile } from "./client-settings.js";
@@ -103,6 +104,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
   ): Promise<ToolOAuthStartResult> {
     await input.actor.managementContext?.reauthorize();
     let connection = await getConnectionRow(connectionId, companyId);
+    await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
     await assertExperimentalConnectorSetupEnabled(connection.config.sourceTemplateKey, connection.status !== "draft");
@@ -552,6 +554,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
         "This app uses shared machine credentials and does not need browser sign in",
       );
     }
+    await assertSignInServer(db, connection, endpoints.tokenUrl);
     const resolvedClient = await ensureOAuthClient({
       connection,
       endpoints,
@@ -855,6 +858,7 @@ export function createOAuthAuthorizationStart(db: Db, dependencies: Dependencies
           authKind: "oauth",
           config: nextConfig,
           transportConfig: nextTransportConfig,
+          credentialDestinations: await destinationsAfterDiscovery(tx, saved, nextConfig),
           updatedAt: new Date(),
         })
         .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)));

@@ -13,7 +13,7 @@ import {
   type AttentionSourceKind,
   type AttentionTransferResult,
 } from "@paperclipai/shared";
-import { attentionService } from "../services/attention.js";
+import { attentionService, invalidateAttentionSummaryCache } from "../services/attention.js";
 import { createAttentionHistoryTiming, createAttentionReadTiming } from "../services/attention-read-timing.js";
 import { createCompanySearchRateLimiter } from "../services/company-search-rate-limit.js";
 import {
@@ -217,6 +217,7 @@ export function attentionRoutes(
     }
 
     const claim = await svc.claim(companyId, { sourceKind, sourceId, userId, actor: req.actor });
+    invalidateAttentionSummaryCache(db, companyId);
     if (!claim.alreadyClaimed) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -330,6 +331,7 @@ export function attentionRoutes(
         issueId,
         details: { sourceKind, sourceId, mode: body.mode, reason, until, closedByUserId: userId, ...details },
       });
+      invalidateAttentionSummaryCache(db, companyId);
       const result: AttentionCloseResult = { sourceKind, sourceId, mode: body.mode, closedByUserId: userId, issueId, until };
       res.json(result);
     },
@@ -353,6 +355,7 @@ export function attentionRoutes(
         ? await attentionHandledFor(db, companyId, { sourceKind, sourceId }, userId)
         : null;
       const transfer = await svc.transfer(companyId, { sourceKind, sourceId, toUserId: body.userId, actor: req.actor });
+      invalidateAttentionSummaryCache(db, companyId);
       if (!transfer.alreadyTransferred) {
         const reason = body.reason?.trim() || null;
         const actor = getActorInfo(req);
