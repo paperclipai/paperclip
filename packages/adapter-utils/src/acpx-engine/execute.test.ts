@@ -2773,6 +2773,61 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(stderrLog!.text).toContain(stderrTail);
   });
 
+  const geminiStartupTimeout = "Gemini CLI ACP startup timed out before initialize completed. This usually means the local Gemini CLI is waiting on interactive OAuth or has incompatible ACP subprocess behavior.";
+  it.each([
+    {
+      name: "a Gemini startup timeout with credentials as a runtime handshake timeout",
+      message: `${geminiStartupTimeout} Try upgrading Gemini CLI and using API-key-based auth for non-interactive ACP runs.`,
+      errorCode: "acpx_handshake_timeout",
+      category: "runtime",
+    },
+    {
+      name: "a Gemini startup timeout without an API key as an auth failure",
+      message: `${geminiStartupTimeout} No GEMINI_API_KEY or GOOGLE_API_KEY was set for non-interactive auth.`,
+      errorCode: "acpx_auth_required",
+      category: "auth",
+    },
+    {
+      name: "a plain login failure as an auth failure",
+      message: "authentication required: please login",
+      errorCode: "acpx_auth_required",
+      category: "auth",
+    },
+  ])("classifies $name when ensureSession rejects", async ({ message, errorCode, category }) => {
+    const root = await makeTempRoot();
+    const execute = createAcpxEngineExecutor({
+      createRuntime: () => ({
+        ensureSession: async () => {
+          throw new Error(message);
+        },
+        startTurn: () => ({
+          events: (async function* () {})(),
+          result: Promise.resolve({ status: "completed", stopReason: "end_turn" }),
+          cancel: async () => {},
+        }),
+        close: async () => {},
+      }) as never,
+    });
+
+    const result = await execute({
+      runId: "run-1",
+      agent: { id: "agent-1", companyId: "company-1" },
+      runtime: {},
+      config: {
+        agent: "custom",
+        agentCommand: "node ./fake-acp.js",
+        stateDir: path.join(root, "state"),
+      },
+      context: {},
+      onLog: async () => {},
+      onMeta: async () => {},
+    } as never);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.errorCode).toBe(errorCode);
+    expect(result.errorMeta?.category).toBe(category);
+  });
+
   it("configures in-process child stderr capture without forcing verbose mode", async () => {
     const root = await makeTempRoot();
     const { runtimeOptions } = await runExecutor({ agent: "custom", agentCommand: "node ./fake-acp.js", stateDir: path.join(root, "state") });
