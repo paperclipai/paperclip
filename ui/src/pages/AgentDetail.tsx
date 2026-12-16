@@ -38,7 +38,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
+import { AGENT_DETAIL_STALE_TIME_MS, agentDetailQueryKey, fetchAgentDetailWithAliases } from "../lib/agent-detail-query";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { AgentSkillsTab } from "./agent-skills/AgentSkillsTab";
 import { AgentConfigForm } from "../components/AgentConfigForm";
@@ -405,6 +405,7 @@ export function AgentDetail() {
     queryKey: agentDetailQueryKey(routeAgentRef, lookupCompanyId),
     queryFn: () => fetchAgentDetailWithAliases(queryClient, routeAgentRef, lookupCompanyId),
     enabled: canFetchAgent,
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
   });
   const { data: agent, isLoading, error } = agentQuery;
   const agentView = useQueryView(agentQuery);

@@ -17,6 +17,7 @@ import { isAiConnectionCompatibleForSelection, personalAiDefault } from "./ai-co
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { aiConnectionBindingSchema, aiRuntimeConnectionBindingSchema, isAiConnectionCompatible } from "@paperclipai/shared";
 import { testAgentSetup } from "@/lib/test-agent-setup";
+import { agentDetailQueryKey } from "../lib/agent-detail-query";
 import { setupEfforts } from "../lib/agent-setup-fields";
 import { RuntimeTestCard } from "./RuntimeTestCard";
 import { agentSetupInProgress, useAgentLifecycleStatus } from "./AgentLifecycleStatus";
@@ -1467,7 +1468,17 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   });
   const [testActionPending, setTestActionPending] = useState(false);
   const [testActionError, setTestActionError] = useState<string | null>(null);
-  const lifecycle = useAgentLifecycleStatus(props.mode === "edit" ? props.agent : undefined);
+  const agentDetailUpdatedAt = props.mode === "edit"
+    ? (queryClient.getQueryState(agentDetailQueryKey(props.agent.id, props.agent.companyId))?.dataUpdatedAt
+      || (props.agent.urlKey
+        ? queryClient.getQueryState(agentDetailQueryKey(props.agent.urlKey, props.agent.companyId))?.dataUpdatedAt
+        : undefined)
+      || undefined)
+    : undefined;
+  const lifecycle = useAgentLifecycleStatus(
+    props.mode === "edit" ? props.agent : undefined,
+    agentDetailUpdatedAt ? { initialDataUpdatedAt: agentDetailUpdatedAt } : undefined,
+  );
   const agentSettingUp = props.mode === "edit"
     && agentSetupInProgress(lifecycle.data?.lifecycleState ?? props.agent.lifecycleState);
   const testActionLabel = "Test";
