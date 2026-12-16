@@ -68,7 +68,7 @@ function isInteractiveClickTarget(target: EventTarget | null, container: EventTa
 export interface AgentInstructionFileViewProps {
   filePath: string;
   kind: InstructionFileViewKind;
-  mode: "raw" | "edit";
+  mode: "raw" | "edit" | "source";
   value: string;
   size?: number;
   rawUrl: string;
@@ -260,7 +260,7 @@ export function AgentInstructionFileView({
     );
   }
 
-  if (kind === "markdown") {
+  if (kind === "markdown" && mode !== "source") {
     if (mode === "edit") {
       return (
         <div
@@ -325,8 +325,7 @@ export function AgentInstructionFileView({
     );
   }
 
-  // Plain text files (non-.md text/code/config files, plus .svg when explicitly edited)
-  if (mode === "edit") {
+  if (mode !== "raw") {
     return (
       <textarea
         aria-label="Instruction file editor"

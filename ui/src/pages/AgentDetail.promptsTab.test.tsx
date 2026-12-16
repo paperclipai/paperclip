@@ -715,7 +715,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
   });
 
   it("does not offer a blank editor that can overwrite saved instructions when the bundle request fails", async () => {
-    const savedInstructions = "# Agents\n\nExisting saved instructions.\n";
+    const savedInstructions = "# Agents\n\n*Existing saved instructions.*  \n\n";
     let bundleFails = true;
     instructionsBundleMock.mockImplementation(async () => {
       if (bundleFails) throw new Error("Bundle request failed");
@@ -767,6 +767,7 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     });
     expect(container.querySelector("textarea")).toBeNull();
     expect(container.querySelector('button[aria-label="Edit AGENTS.md"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Edit source for AGENTS.md"]')).toBeNull();
     expect(latestDirty).toBe(false);
     expect(latestSaveAction).toBeNull();
     expect(saveInstructionsFileMock).not.toHaveBeenCalled();
@@ -787,7 +788,28 @@ describe("PromptsTab selection and draft preservation on bundle refresh", () => 
     await waitForCondition(() => {
       expect((container.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe(savedInstructions);
     });
+    const sourceButton = container.querySelector<HTMLButtonElement>('button[aria-label="Edit source for AGENTS.md"]');
+    expect(sourceButton).toBeTruthy();
+    await act(async () => sourceButton!.click());
+    const sourceEditor = container.querySelector<HTMLTextAreaElement>('[data-testid="instructions-text-editor"]');
+    expect(sourceEditor?.value).toBe(savedInstructions);
+    expect(latestDirty).toBe(false);
     expect(saveInstructionsFileMock).not.toHaveBeenCalled();
+
+    const editedInstructions = `${savedInstructions}_New instruction._  \n`;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(sourceEditor, editedInstructions);
+      sourceEditor!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await waitForCondition(() => expect(latestDirty).toBe(true));
+    await act(async () => latestSaveAction?.());
+    await waitForCondition(() => {
+      expect(saveInstructionsFileMock).toHaveBeenCalledWith(
+        agent.id,
+        expect.objectContaining({ path: "AGENTS.md", content: editedInstructions }),
+        "company-1",
+      );
+    });
 
     act(() => root.unmount());
   });

@@ -102,6 +102,7 @@ import {
   Eye,
   EyeOff,
   Copy,
+  CodeXml,
   ChevronRight,
   ChevronDown,
   ArrowLeft,
@@ -1969,7 +1970,7 @@ export function PromptsTab({
     return typeof configured === "string" && configured.trim().length > 0 ? configured.trim() : "AGENTS.md";
   }, [agent.adapterConfig]);
   const [selectedFile, setSelectedFileState] = useState<string>(initialEntryFile);
-  const [instructionMode, setInstructionMode] = useState<"edit" | "raw">("raw");
+  const [instructionMode, setInstructionMode] = useState<"edit" | "raw" | "source">("raw");
   const [showFilePanel, setShowFilePanel] = useState(false);
   const [draft, setDraft] = useState<{ path: string; content: string } | null>(null);
   const draftBaseRevisionRef = useRef<string | null | undefined>(undefined);
@@ -2852,6 +2853,20 @@ export function PromptsTab({
               >
                 <Pencil className="size-4" />
               </Button>
+              {selectedFileKind === "markdown" && !fileLoading && !fileError && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className={cn("size-8", instructionMode === "source" && "bg-(--agent-detail-tile-chip) text-foreground")}
+                  aria-pressed={instructionMode === "source"}
+                  aria-label={`Edit source for ${selectedOrEntryFile}`}
+                  title="Edit Markdown source"
+                  onClick={() => setInstructionMode(instructionMode === "source" ? "raw" : "source")}
+                >
+                  <CodeXml className="size-4" />
+                </Button>
+              )}
               {!fileLoading && canEditSelectedFile && (
                 <Button type="button" variant="ghost" size="icon-xs" className="size-8"
                   aria-label="Copy instructions file as markdown" title="Copy as markdown"
