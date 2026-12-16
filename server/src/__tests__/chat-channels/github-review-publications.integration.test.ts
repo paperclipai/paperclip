@@ -8,6 +8,7 @@ import {
   chatActions,
   chatDeliveries,
   chatEndpoints,
+  chatGitHubConfigurations,
   chatGitHubReviews,
   companySkills,
   companies,
@@ -15,6 +16,7 @@ import {
   issueComments,
   issues,
   toolCatalogEntries,
+  toolConnections,
   toolInvocations,
   toolPolicies,
 } from "@paperclipai/db";
@@ -27,7 +29,7 @@ import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
-import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
+import { githubBotToolUnavailableReasonForSession, githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { formatAssignedToolGatewayError } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { ToolGatewayHttpError } from "../../services/tool-gateway.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
@@ -521,6 +523,79 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         (tool) => tool.upstreamToolName === "submit_review",
       );
       expect(quarantinedDiscovery).toBeUndefined();
+    });
+
+    it.each([
+      "github_bot_session_unscoped",
+      "github_bot_endpoint_not_assigned",
+      "github_bot_conversation_unbound",
+      "github_bot_endpoint_inactive",
+      "github_bot_tools_disabled",
+      "github_bot_connection_disabled",
+      "github_bot_tool_unknown",
+      "github_bot_entry_missing",
+      "github_bot_entry_quarantined",
+      "github_bot_entry_inactive",
+    ] as const)("diagnoses a same-company GitHub bot tool hidden by %s", async reason => {
+      const f = await publicationRetryFixture();
+      let session: Parameters<typeof githubBotToolsForSession>[1] = { ...f.session };
+      let upstreamTool = "comment";
+      const entryWhere = and(eq(toolCatalogEntries.connectionId, f.endpoint.connectionId),
+        eq(toolCatalogEntries.name, "github_bot:comment"));
+      if (reason === "github_bot_session_unscoped") session = { ...session, runId: null };
+      if (reason === "github_bot_endpoint_not_assigned") {
+        const [other] = await db.insert(agents).values({ companyId: f.companyId, name: "Other reviewer", role: "reviewer",
+          adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+        await db.update(chatEndpoints).set({ assignedAgentId: other.id }).where(eq(chatEndpoints.id, f.endpoint.id));
+      }
+      if (reason === "github_bot_conversation_unbound") {
+        const [otherIssue] = await db.insert(issues).values({ companyId: f.companyId, title: "Unbound review task",
+          status: "in_progress", assigneeAgentId: f.assignedAgentId }).returning();
+        session = { ...session, issueId: otherIssue.id };
+      }
+      if (reason === "github_bot_endpoint_inactive")
+        await db.update(chatEndpoints).set({ status: "paused" }).where(eq(chatEndpoints.id, f.endpoint.id));
+      if (reason === "github_bot_tools_disabled") {
+        const [configuration] = await db.select().from(chatGitHubConfigurations)
+          .where(eq(chatGitHubConfigurations.endpointId, f.endpoint.id));
+        await db.update(chatGitHubConfigurations).set({ configuration: { ...configuration!.configuration, toolsEnabled: false } })
+          .where(eq(chatGitHubConfigurations.endpointId, f.endpoint.id));
+      }
+      if (reason === "github_bot_connection_disabled")
+        await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.endpoint.connectionId));
+      if (reason === "github_bot_tool_unknown") upstreamTool = "unknown";
+      if (reason === "github_bot_entry_missing") await db.delete(toolCatalogEntries).where(entryWhere);
+      if (reason === "github_bot_entry_quarantined")
+        await db.update(toolCatalogEntries).set({ quarantinedAt: new Date() }).where(entryWhere);
+      if (reason === "github_bot_entry_inactive")
+        await db.update(toolCatalogEntries).set({ status: "removed" }).where(entryWhere);
+
+      const toolName = `github-bot.${f.endpoint.id}:${upstreamTool}`;
+      expect((await githubBotToolsForSession(db, session)).some(tool => tool.name === toolName)).toBe(false);
+      await expect(githubBotToolUnavailableReasonForSession(db, session, toolName)).resolves.toBe(reason);
+    });
+
+    it("keeps unknown and cross-company endpoint IDs indistinguishable from an unknown tool", async () => {
+      const f = await publicationRetryFixture();
+      const other = await publicationRetryFixture();
+      await expect(githubBotToolUnavailableReasonForSession(db, f.session,
+        `github-bot.${randomUUID()}:comment`)).resolves.toBeNull();
+      await expect(githubBotToolUnavailableReasonForSession(db, f.session,
+        `github-bot.${other.endpoint.id}:comment`)).resolves.toBeNull();
+    });
+
+    it("returns the scoped GitHub bot diagnosis through executeTool without exposing the tool", async () => {
+      const f = await publicationRetryFixture();
+      await db.update(toolCatalogEntries).set({ quarantinedAt: new Date() }).where(and(
+        eq(toolCatalogEntries.connectionId, f.endpoint.connectionId), eq(toolCatalogEntries.name, "github_bot:comment")));
+      const { createToolGatewayService } = await import("../../services/tool-gateway.js");
+      const gateway = createToolGatewayService(db);
+      const gatewaySession = await gateway.createSession({ companyId: f.companyId, agentId: f.assignedAgentId, runId: f.run.id });
+      await expect(gateway.executeTool({
+        sessionToken: gatewaySession.token,
+        tool: `github-bot.${f.endpoint.id}:comment`,
+        parameters: { body: "No publication", idempotencyKey: randomUUID() },
+      })).rejects.toMatchObject({ status: 404, reasonCode: "github_bot_entry_quarantined" });
     });
 
     it.each(["same_head", "new_head"] as const)("reuses one main GitHub PR comment across review requests: %s", async headCase => {
