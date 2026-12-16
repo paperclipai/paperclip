@@ -22,6 +22,11 @@ export type BindMode = (typeof BIND_MODES)[number];
 export const AUTH_BASE_URL_MODES = ["auto", "explicit"] as const;
 export type AuthBaseUrlMode = (typeof AUTH_BASE_URL_MODES)[number];
 
+export const AUTH_SIGN_UP_MODES = ["open", "invite", "disabled"] as const;
+export type AuthSignUpMode = (typeof AUTH_SIGN_UP_MODES)[number];
+export const AUTH_SIGN_UP_INVITE_TOKEN_HEADER = "x-paperclip-invite-token";
+export const AUTH_SIGN_UP_REQUIRES_INVITE_CODE = "SIGN_UP_REQUIRES_INVITE";
+
 export const AGENT_STATUSES = [
   "active",
   "paused",

@@ -38,7 +38,7 @@ export async function startRunnerApiTestServer(options: {
   const origin = options.authPublicBaseUrl ?? "http://127.0.0.1";
   const auth = options.humanSessions ? createBetterAuthInstance(db, {
     deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
-    authPublicBaseUrl: origin, authDisableSignUp: true,
+    authPublicBaseUrl: origin, authSignUpMode: "disabled",
   } as Config, [origin]) : undefined;
   const humanCookies = new Map<string, string>();
   const app = await createApp(db, {
