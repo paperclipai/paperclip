@@ -285,7 +285,7 @@ it.skipIf(process.platform === "win32")("never opts a non-Claude ACPX agent in",
 
 type BacklogAtReattach = "after-snapshots" | "never" | "foreign-snapshot";
 
-function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtReattach) {
+function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtReattach): () => void {
   const answered = new Set<string>();
   let lastAnswerAt: number | null = null;
   const getCommand = core.getCommand.bind(core);
@@ -298,17 +298,19 @@ function controlBacklogAtReattach(core: DurablePrpControlPlane, mode: BacklogAtR
     foreign.result.result.activeProviderTurnId = "foreign-turn";
     return foreign;
   };
-  if (mode === "foreign-snapshot") return;
+  if (mode === "foreign-snapshot") return () => undefined;
   const store = core.store as unknown as { commitEvent: (...args: unknown[]) => Promise<unknown> };
   const commitEvent = store.commitEvent.bind(store);
-  let released = false;
+  let released = false, disposed = false;
   store.commitEvent = async (...args) => {
     while (!released) {
       await new Promise(done => setTimeout(done, 10));
+      if (disposed) throw new Error("fixture disposed");
       released = mode === "after-snapshots" && lastAnswerAt !== null && Date.now() - lastAnswerAt > 500;
     }
     return commitEvent(...args);
   };
+  return () => { disposed = true; };
 }
 
 async function restartFixture(tokens: string, sidecarArgs = "", optIn = true, backlog?: BacklogAtReattach) {
@@ -322,6 +324,7 @@ async function restartFixture(tokens: string, sidecarArgs = "", optIn = true, ba
   await writeFile(background, tokens);
   await writeFile(wrapper, `#!/bin/sh\nexec ${quote(sidecar)} --mode source-reconcile --profile-digest ${quote(QUALIFIED_ACPX_PROFILES.claude.commandDigest)} --journal ${quote(journal)} --source-fault ${quote(fault)} --background-tasks ${quote(background)} --spawn-owned-child${sidecarArgs}\n`, { mode: 0o700 });
   let authority: DurablePrpControlPlane | null = null, registrations = 0;
+  let stopBacklog = () => {};
   const diagnostics: string[] = [];
   const server = createServer();
   server.on("upgrade", (request, socket, head) => authority ? authority.handleUpgrade(request, socket, "/runner", head) : socket.destroy());
@@ -347,7 +350,7 @@ async function restartFixture(tokens: string, sidecarArgs = "", optIn = true, ba
     lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null }, runnerProcessReconnectGraceMs: null, runnerReconnectGraceMs: 10_000,
     controlPlaneRegistration: async next => {
       const generation = ++registrations; authority = next;
-      if (backlog && generation === 2) controlBacklogAtReattach(next, backlog);
+      if (backlog && generation === 2) stopBacklog = controlBacklogAtReattach(next, backlog);
       return { connectUrl: `ws://127.0.0.1:${address.port}/runner`, release: () => { if (generation === registrations) authority = null; } };
     },
     prepareLaunch: async launch => {
@@ -400,6 +403,7 @@ async function restartFixture(tokens: string, sidecarArgs = "", optIn = true, ba
   const atRestart = async () => ({ journalled: await calls(), durable: await durableState(root) });
   const fail = async (error: unknown) => new Error(`${String(error)}\n${await readFile(join(root, "native.stderr"), "utf8").catch(() => "")}`, { cause: error });
   const dispose = async () => {
+    stopBacklog();
     for (const pid of runnerPids) kill(pid);
     for (const entry of await calls()) if (entry.processStart) kill(entry.processStart);
     server.closeAllConnections(); await new Promise<void>(done => server.close(() => done()));
