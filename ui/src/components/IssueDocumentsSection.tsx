@@ -1698,8 +1698,9 @@ function AccountIssueDocumentsSection({
           candidate.lockedAt || candidate.format !== "markdown" || !isGeneralTaskDocumentKey(candidate.key)) return false;
       if (current && (current.id !== candidate.id || current.latestRevisionNumber > candidate.latestRevisionNumber)) return false;
       const occupied = draftRef.current;
+      if (occupied && (occupied.isNew || occupied.key !== candidate.key)) return false;
+      returnToLatestRevision(candidate.key);
       if (occupied) {
-        if (occupied.isNew || occupied.key !== candidate.key) return false;
         setPanelEditingDocumentId(candidate.id);
         return true;
       }

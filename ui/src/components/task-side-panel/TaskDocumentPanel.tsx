@@ -84,7 +84,7 @@ export function TaskDocumentEditorEntry({ intent, companyId, issueId, documentKe
     if (!editing || !host) return;
     const focusEditor = () => {
       if (!host.isConnected || host.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
-      const input = host.querySelector<HTMLElement>('[contenteditable="true"]');
+      const input = host.querySelector<HTMLElement>('[contenteditable="true"], textarea:not([disabled]):not([readonly])');
       if (!input) return false;
       input.focus();
       if (document.activeElement !== input) return false;

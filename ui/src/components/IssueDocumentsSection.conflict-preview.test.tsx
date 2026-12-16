@@ -3,7 +3,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { Issue, IssueDocument } from "@paperclipai/shared";
+import type { DocumentRevision, Issue, IssueDocument } from "@paperclipai/shared";
 import { expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
@@ -12,6 +12,7 @@ import { TaskDocumentEditorEntry } from "./task-side-panel/TaskDocumentPanel";
 
 const api = vi.hoisted(() => ({
   listDocuments: vi.fn(),
+  listDocumentRevisions: vi.fn(),
   getDocument: vi.fn(),
   upsertDocument: vi.fn(),
 }));
@@ -41,7 +42,9 @@ vi.mock("@/components/ui/dropdown-menu", () => ({
   ),
   DropdownMenuLabel: ({ children }: { children: ReactNode }) => children,
   DropdownMenuRadioGroup: ({ children }: { children: ReactNode }) => children,
-  DropdownMenuRadioItem: ({ children }: { children: ReactNode }) => children,
+  DropdownMenuRadioItem: ({ children, onSelect, value }: { children: ReactNode; onSelect: () => void; value: string }) => (
+    <button type="button" value={value} onClick={onSelect}>{children}</button>
+  ),
   DropdownMenuSeparator: () => null,
 }));
 
@@ -357,7 +360,7 @@ it("unfolds a folded document when its editor is located", async () => {
   }
 });
 
-it("focuses a located editor when its editable element is ready and stops on leaving the tab", async () => {
+it.each(["rich text", "raw source"])("focuses the located %s editor and stops on leaving the tab", async (editorKind) => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.body.appendChild(document.createElement("div"));
   const other = document.body.appendChild(document.createElement("button"));
@@ -367,7 +370,9 @@ it("focuses a located editor when its editable element is ready and stops on lea
     const surfaces: IssueDocumentEditorSurfaces = {
       list: () => null,
       panelEditingDocument: undefined,
-      document: () => <div>{ready && <div contentEditable suppressContentEditableWarning />}</div>,
+      document: () => <div>{ready && (editorKind === "rich text"
+        ? <div contentEditable suppressContentEditableWarning />
+        : <textarea aria-label="Raw document source" />)}</div>,
       editingKey: editing ? "report" : null,
       loaded: true,
       beginPanelEdit: () => false,
@@ -380,7 +385,7 @@ it("focuses a located editor when its editable element is ready and stops on lea
     other.focus();
     expect(onLocated).not.toHaveBeenCalled();
     await render(true, true);
-    expect(document.activeElement).toBe(container.querySelector('[contenteditable="true"]'));
+    expect(document.activeElement).toBe(container.querySelector('[contenteditable="true"], textarea'));
     expect(onLocated).toHaveBeenCalledOnce();
     await render(false, false);
     other.focus();
@@ -391,6 +396,56 @@ it("focuses a located editor when its editable element is ready and stops on lea
     await act(async () => root.unmount());
     container.remove();
     other.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it("opens the latest editor from an Artifacts revision preview without exposing document creation in the tab", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  api.upsertDocument.mockReset();
+  const report = createIssueDocument({ key: "report", title: "Report", body: "Current report" });
+  const history: DocumentRevision = {
+    id: "revision-3", companyId: report.companyId, documentId: report.id, issueId: report.issueId,
+    key: report.key, revisionNumber: 3, title: "Report", format: "markdown", body: "Historical report",
+    changeSummary: null, createdByAgentId: null, createdByUserId: "user-1", createdAt: report.createdAt,
+  };
+  api.listDocuments.mockResolvedValue([report]);
+  api.listDocumentRevisions.mockResolvedValue([history]);
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(queryKeys.issues.documentRevisions("issue-1", report.key), [history]);
+  let surfaces!: IssueDocumentEditorSurfaces;
+  const render = (documentTab: boolean) => act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <IssueDocumentsSection issue={createIssue()} canDeleteDocuments={false} generalDocumentsOnly renderSurfaces={(next) => {
+        surfaces = next;
+        return documentTab ? next.document(report.key) : next.list();
+      }} />
+    </QueryClientProvider>,
+  ));
+  try {
+    await render(false);
+    const olderRevision = await vi.waitFor(() => {
+      const button = container.querySelector<HTMLButtonElement>('button[value="revision-3"]');
+      expect(button).not.toBeNull();
+      return button!;
+    });
+    expect(container.textContent).toContain("New document");
+    await act(async () => olderRevision.click());
+    expect(container.textContent).toContain("Historical report");
+    expect(surfaces.editingKey).toBeNull();
+
+    await act(async () => { expect(surfaces.beginPanelEdit(report)).toBe(true); });
+    await render(true);
+    expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Document body"]')?.value).toBe(report.body);
+    expect(container.textContent).not.toContain("New document");
+    expect(api.upsertDocument).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    container.remove();
     vi.unstubAllGlobals();
   }
 });

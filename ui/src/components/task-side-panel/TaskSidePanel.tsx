@@ -1070,7 +1070,7 @@ function TaskSidePanelForScope({
               documentKey={documentTab.documentKey} surfaces={surfaces}
               onLocated={shouldLocate ? clearLocateRequest : undefined}
               reader={<TaskDocumentPanel companyId={issue.companyId} issueId={issue.id} documentKey={documentTab.documentKey}
-                initialDocument={documentByKey.get(documentTab.documentKey)} />} />
+                initialDocument={fullDocumentByKey.get(documentTab.documentKey)} />} />
           ) : null, authoringSlot);
         }} />
       ) : null}
