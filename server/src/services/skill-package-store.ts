@@ -215,6 +215,79 @@ export async function withPackageIo<T>(action: (signal: AbortSignal) => Promise<
     drainPackageIoWaiters(queue);
   }
 }
+export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES = 256 * 1024;
+export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+export const SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES = 1024;
+
+type CachedVersionFile = {
+  sha256: string;
+  size: number;
+  kind: CompanySkillVersionFileInventoryEntry["kind"];
+  encoding: "utf8" | "base64";
+  executable: boolean;
+  content: string;
+  approxBytes: number;
+};
+type VersionFileLru = { entries: Map<string, CachedVersionFile>; bytes: number };
+const versionFileCaches = new WeakMap<Db, VersionFileLru>();
+
+function versionFileCacheFor(owner: Db): VersionFileLru {
+  let cache = versionFileCaches.get(owner);
+  if (!cache) {
+    cache = { entries: new Map(), bytes: 0 };
+    versionFileCaches.set(owner, cache);
+  }
+  return cache;
+}
+
+function getCachedVersionFile(owner: Db, key: string): CachedVersionFile | undefined {
+  const cache = versionFileCaches.get(owner);
+  if (!cache) return undefined;
+  const hit = cache.entries.get(key);
+  if (!hit) return undefined;
+  cache.entries.delete(key);
+  cache.entries.set(key, hit);
+  return hit;
+}
+
+function setCachedVersionFile(owner: Db, key: string, entry: Omit<CachedVersionFile, "approxBytes">) {
+  if (entry.size > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRY_BYTES) return;
+  const approxBytes = Math.max(entry.size, Buffer.byteLength(entry.content, "utf8"));
+  if (approxBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES) return;
+  const cache = versionFileCacheFor(owner);
+  const previous = cache.entries.get(key);
+  if (previous) {
+    cache.bytes -= previous.approxBytes;
+    cache.entries.delete(key);
+  }
+  while (
+    cache.entries.size > 0 &&
+    (cache.entries.size >= SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_ENTRIES ||
+      cache.bytes + approxBytes > SKILL_PACKAGE_VERSION_FILE_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = cache.entries.keys().next().value!;
+    cache.bytes -= cache.entries.get(oldestKey)!.approxBytes;
+    cache.entries.delete(oldestKey);
+  }
+  cache.entries.set(key, { ...entry, approxBytes });
+  cache.bytes += approxBytes;
+}
+
+const pendingCacheTrims = new WeakMap<Db, Map<string, Promise<void>>>();
+const activeCacheTrims = new Set<Promise<void>>();
+
+export async function flushPendingSkillPackageCacheTrims(db?: Db): Promise<void> {
+  if (db) {
+    const pending = pendingCacheTrims.get(db);
+    if (!pending || pending.size === 0) return;
+    await Promise.allSettled([...pending.values()]);
+    return;
+  }
+  while (activeCacheTrims.size > 0) {
+    await Promise.allSettled([...activeCacheTrims]);
+  }
+}
+
 const manifests = new Map<string, { manifest: SkillPackageManifest; bytes: number }>();
 let manifestBytes = 0;
 const MAX_MANIFEST_CACHE = 16 * 1024 * 1024;
@@ -341,7 +414,11 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     const paths = skillPackagePaths(row.companyId, row.id);
     const key = `${paths.manifest}:${row.storage?.manifestSha256 ?? row.contentHash}`;
     const cached = manifests.get(key);
-    if (cached) return cached.manifest;
+    if (cached) {
+      manifests.delete(key);
+      manifests.set(key, cached);
+      return cached.manifest;
+    }
     const load = async (signal: AbortSignal) => {
       await ensureSkillCacheDirectory(paths.parent, true);
       // Legacy manifests have no independently stored checksum. Derive them once
@@ -437,6 +514,38 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
     }
     if (!await verifySkillPackageDirectory(staging, manifest.files)) throw new Error("Restored skill package does not match its manifest");
   }
+  function scheduleCacheTrim(companyId: string, directory: string) {
+    let pending = pendingCacheTrims.get(cacheOwner);
+    if (!pending) {
+      pending = new Map();
+      pendingCacheTrims.set(cacheOwner, pending);
+    }
+    const trimKey = `${companyId}:${path.dirname(directory)}`;
+    if (pending.has(trimKey)) return;
+    const activeStorage = storage();
+    const work = withDedicatedDbConnection(cacheOwner, async database => {
+      // Verify possible eviction candidates outside both the preparation lock
+      // and the storage slot used for this fill; take the lock only to remove.
+      const reader = skillPackageStore(database, activeStorage, cacheOwner);
+      await trimSkillPackageCache(
+        database,
+        companyId,
+        directory,
+        (candidateId, signal) => reader.verifyDurable(companyId, candidateId, signal).catch(() => false),
+        async remove => {
+          try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true, "exclusive"); }
+          catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
+        },
+      );
+    }, { admitWithoutWaiting: true })
+      .catch(() => undefined)
+      .finally(() => {
+        activeCacheTrims.delete(work);
+        if (pending!.get(trimKey) === work) pending!.delete(trimKey);
+      });
+    activeCacheTrims.add(work);
+    pending.set(trimKey, work);
+  }
   // Archive reads and verification own private scratch space outside the warm
   // preparation lock. Administrative reads briefly try that lock to publish.
   async function withIsolatedPackage<T>(companyId: string, id: string,
@@ -493,18 +602,12 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
         return result;
       } finally { await fs.rm(staging, { recursive: true, force: true }); await fs.rm(archive, { force: true }); }
     }, { admitWithoutWaiting: true }), cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
-    if (published) await withDedicatedDbConnection(cacheOwner, async database => {
-      // Verify possible eviction candidates outside both the preparation lock
-      // and the storage slot used for this fill; take the lock only to remove.
-      const reader = skillPackageStore(database, storage(), cacheOwner);
-      await trimSkillPackageCache(database, companyId, skillPackagePaths(companyId, id).directory,
-        (id, signal) => reader.verifyDurable(companyId, id, signal).catch(() => false),
-        async remove => {
-          try { await withSkillVersionCacheLock(cacheOwner, companyId, remove, true); }
-          catch (error) { if (!(error instanceof SkillCacheBusy)) throw error; }
-        }, cancellation);
-    }, { admitWithoutWaiting: cacheRead });
     cancellation?.throwIfAborted();
+    if (published) {
+      // Schedule eviction off the response critical path so cold reads never
+      // stall on S3 verification of unrelated cached packages.
+      scheduleCacheTrim(companyId, skillPackagePaths(companyId, id).directory);
+    }
     return result;
   }
   async function materialize(row: Descriptor, manifest: SkillPackageManifest) {
@@ -999,11 +1102,25 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return row?.file ?? undefined;
     }
     const id = version.packageSnapshotId;
-    const row = await descriptor(version.companyId, id);
-    const manifest = await manifestFor(row);
     const mapping = version.packageFileMap?.find(file => file.path === relativePath);
     if (version.packageFileMap && !mapping) return undefined;
-    const entry = manifest.files.find(file => file.path === (mapping?.sourcePath ?? relativePath));
+    const sourcePath = mapping?.sourcePath ?? relativePath;
+    const fileCacheKey = `${version.companyId}:${id}:${sourcePath}:${mapping?.encoding ?? "default"}`;
+    const memoryCached = getCachedVersionFile(cacheOwner, fileCacheKey);
+    if (memoryCached) {
+      assertSkillPackageFileSize(memoryCached.size, maxBytes);
+      touchSkillPackage(skillPackagePaths(version.companyId, id).directory);
+      return {
+        path: relativePath,
+        kind: mapping?.kind ?? memoryCached.kind,
+        content: memoryCached.content,
+        encoding: memoryCached.encoding,
+        executable: memoryCached.executable,
+      };
+    }
+    const row = await descriptor(version.companyId, id);
+    const manifest = await manifestFor(row);
+    const entry = manifest.files.find(file => file.path === sourcePath);
     if (!entry) return undefined;
     assertSkillPackageFileSize(entry.size, maxBytes);
     const read = async (root: string, signal: AbortSignal) => {
@@ -1012,16 +1129,34 @@ export function skillPackageStore(db: Db, suppliedStorage?: StorageService, cach
       return { path: relativePath, kind: mapping?.kind ?? entry.kind, content: bytes.toString(encoding),
         encoding, executable: entry.executable };
     };
+    const rememberIfImmutable = (
+      result: { path: string; kind: CompanySkillVersionFileInventoryEntry["kind"]; content: string; encoding: "utf8" | "base64"; executable: boolean },
+    ) => {
+      if (row.storage) {
+        setCachedVersionFile(cacheOwner, fileCacheKey, {
+          sha256: entry.sha256,
+          size: entry.size,
+          kind: entry.kind,
+          encoding: result.encoding,
+          executable: entry.executable,
+          content: result.content,
+        });
+      }
+      return result;
+    };
     // Immutable cache files can be read without the preparation lock. An open
     // descriptor survives eviction; missing/racing files fall back to storage.
     const directory = skillPackagePaths(version.companyId, id).directory;
     const cached = await withPackageIo(signal => read(directory, signal).catch(() => null), undefined, inventoryIo, PACKAGE_IO_DEADLINE_MS);
-    if (cached) return cached;
-    if (hasSkillVersionCacheLock(db, version.companyId)) {
-      return withPackage(version.companyId, id, (root) => read(root, new AbortController().signal));
+    if (cached) {
+      touchSkillPackage(directory);
+      return rememberIfImmutable(cached);
     }
-    return flight(db, `file-read:${version.companyId}:${version.id}:${relativePath}:${allowRecovery}`,
-      () => readFromPackageOrFallback(row, manifest, allowRecovery, undefined, read));
+    if (hasSkillVersionCacheLock(db, version.companyId)) {
+      return rememberIfImmutable(await withPackage(version.companyId, id, (root) => read(root, new AbortController().signal)));
+    }
+    return rememberIfImmutable(await flight(db, `file-read:${version.companyId}:${version.id}:${relativePath}:${allowRecovery}`,
+      () => readFromPackageOrFallback(row, manifest, allowRecovery, undefined, read)));
   }
   async function versionInventory(version: StoredSkillVersion): Promise<Array<{ path: string; kind: CompanySkillVersionFileInventoryEntry["kind"] }>> {
     if (version.packageSnapshotId) {
