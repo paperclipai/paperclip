@@ -2,6 +2,7 @@ import {
   slackMessageMeetsMentionRequirement,
   slackMessageMentionedBot,
 } from "../slack/messages.js";
+import { slackThreadHasEarlierMessageFromAnotherPerson } from "../slack/shared-threads.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
 import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
@@ -177,9 +178,20 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
+      const unmentionedInSharedSlackThread =
+        slackMentionedBot === false &&
+        currentEndpoint.requireAtMention &&
+        !thread.isDM &&
+        (await slackThreadHasEarlierMessageFromAnotherPerson(tx, {
+          endpointId: endpoint.id,
+          threadId: thread.id,
+          messageId: message.id,
+          senderId: normalized.principal.externalId,
+        }));
       const mentionRequired =
-        endpoint.provider === "slack" &&
-        !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+        unmentionedInSharedSlackThread ||
+        (endpoint.provider === "slack" &&
+          !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
       const admittedTrigger =
         slackMentionedBot === false && normalized.trigger === "mention"
           ? "unaddressed_message"

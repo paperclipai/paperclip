@@ -211,14 +211,16 @@ Slack app settings include **Require at-mention in channels** directly below
 **Allow direct messages**. It defaults to on for new Slack connections. Existing connections
 keep their saved setting; the setting applies only to channels.
 When enabled, each top-level channel message must explicitly @mention the connected
-bot. Replies in existing channel threads do not require an @mention. Direct messages never require
-an @mention, but must be enabled with **Allow direct messages** and pass the usual
+bot. While one person talks with the bot in a channel thread, replies do not require
+an @mention. After a second person writes in the thread, each reply from any person
+must @mention the bot. Other replies do not reach the agent. Messages from bots do not
+count as a second person. Direct messages never require an @mention, but must be enabled with **Allow direct messages** and pass the usual
 sender authorization checks. Top-level DMs remain a linear conversation with
 top-level replies; use a private channel for conversations organized into threads.
 Unmentioned top-level channel messages do not create a task. Queued messages
 are checked again before starting agent work. If a queued run combines several
 channel messages, an unmentioned top-level input cancels that queued run when this setting
-is enabled. Send a new mention to start it again. Unmentioned thread replies and
+is enabled. Send a new mention to start it again. Accepted thread replies and
 DM inputs do not trigger this cancellation.
 This setting does not cancel work that has already started or revoke its Slack
 tool access.
