@@ -132,7 +132,6 @@ vi.mock("@/api/mcpSkills", () => ({ mcpSkillsApi: { list: vi.fn(async () => []) 
 vi.mock("@/api/companySkills", () => ({
   companySkillsApi: { catalogList: vi.fn(async () => []), list: vi.fn(async () => []), installCatalog: vi.fn() },
 }));
-vi.mock("@/api/cloud", () => ({ cloudApi: { listStacks: vi.fn(async () => ({ stacks: [] })) } }));
 vi.mock("@/api/issues", () => ({ issuesApi: { list: vi.fn(async () => []) } }));
 vi.mock("@/api/decision-models", () => ({
   decisionModelsApi: { settings: (...args: unknown[]) => state.api.decisionModel(...args), update: vi.fn(), test: vi.fn() },
