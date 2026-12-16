@@ -722,7 +722,7 @@ export interface AssignedMcpTools {
   rebindForRun?(next: {
     gatewayPublicId: string;
     bearerToken: string;
-    expectedAssignmentDigest?: string;
+    expectedAssignmentDigest: string;
   }): Promise<AssignedMcpTools | null>;
   close(): void;
 }
@@ -925,9 +925,10 @@ export async function createAssignedMcpTools(input: {
       async rebindForRun(next: {
         gatewayPublicId: string;
         bearerToken: string;
-        expectedAssignmentDigest?: string;
+        expectedAssignmentDigest: string;
       }): Promise<AssignedMcpTools | null> {
         if (typeof input.gateway.validateNamedGatewayToken !== "function") return null;
+        if (!next.expectedAssignmentDigest?.trim()) return null;
         const valid = await input.gateway.validateNamedGatewayToken({
           gatewayPublicId: next.gatewayPublicId,
           bearerToken: next.bearerToken,

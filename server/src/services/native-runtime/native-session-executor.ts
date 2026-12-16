@@ -800,7 +800,7 @@ type WarmAttachAssignedMcpHandle = {
   borrowForRun(next: {
     gatewayPublicId: string;
     bearerToken: string;
-    expectedAssignmentDigest?: string;
+    expectedAssignmentDigest: string;
   }): Promise<Awaited<ReturnType<typeof createAssignedMcpTools>> | null>;
   claimForWarmSession(): boolean;
   releaseWarmSession(): void;
@@ -815,7 +815,7 @@ export function createTransferableAssignedMcpHandle<T extends { close?: () => vo
   borrowForRun(next: {
     gatewayPublicId: string;
     bearerToken: string;
-    expectedAssignmentDigest?: string;
+    expectedAssignmentDigest: string;
   }): Promise<T | null>;
   claimForWarmSession(): boolean;
   releaseWarmSession(): void;
@@ -850,14 +850,14 @@ export function createTransferableAssignedMcpHandle<T extends { close?: () => vo
     borrowForRun: async (next: {
       gatewayPublicId: string;
       bearerToken: string;
-      expectedAssignmentDigest?: string;
+      expectedAssignmentDigest: string;
     }): Promise<T | null> => {
       if (!assignedMcpTools || closed) return null;
       const rebindable = assignedMcpTools as T & {
         rebindForRun?: (input: {
           gatewayPublicId: string;
           bearerToken: string;
-          expectedAssignmentDigest?: string;
+          expectedAssignmentDigest: string;
         }) => Promise<T | null>;
       };
       if (typeof rebindable.rebindForRun !== "function") return null;
@@ -14046,6 +14046,9 @@ async function executePaperclipNativeSessionAttempt(
         if (!assignedGatewayPublicId) return null;
       }
       const pinnedMcpDigest = "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined;
+      if (needsAssignedMcpRebind && !pinnedMcpDigest?.trim()) {
+        return null;
+      }
       const [[reviewRun], reboundAssignedMcp] = await Promise.all([
         input.db
           .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
@@ -14062,7 +14065,7 @@ async function executePaperclipNativeSessionAttempt(
               warmState.assignedMcpHandle.borrowForRun({
                 gatewayPublicId: assignedGatewayPublicId!,
                 bearerToken: assignedMcpToken!,
-                expectedAssignmentDigest: pinnedMcpDigest,
+                expectedAssignmentDigest: pinnedMcpDigest!,
               }),
             )
           : Promise.resolve(warmState.assignedMcpHandle.borrow() ?? null),

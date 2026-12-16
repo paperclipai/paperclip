@@ -5461,7 +5461,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       : null;
     const previousRelease = this.#controlPlaneRelease;
     const previousCheckpoint = this.#controlPlaneCheckpoint;
-    let previousReleased = false;
+    const previousReleaseState: { promise: Promise<unknown> | null; done: boolean } = {
+      promise: null,
+      done: false,
+    };
     let activationStarted = false;
     try {
       this.#assertStartupOpen();
@@ -5555,7 +5558,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
-      let previousReleasePromise: Promise<unknown> | null = null;
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
         await measureAttachStep("runner.attach.physical_proof", async () => {
@@ -5570,13 +5572,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
             if (proof && recoveryIdentityMatches(proof.runnerIdentity, desired)) {
               // Runner has physically rotated to `desired` and is already listening
-              // on `desired`'s route. Close the superseded route in parallel with
-              // activating the new route instead of serially blocking activation.
+              // on `desired`'s route. Start closing the superseded route in parallel
+              // with activating the new route; settle it before returning or failing.
               if (previousRelease) {
-                previousReleasePromise = Promise.resolve().then(() => previousRelease());
-                void previousReleasePromise.catch(() => undefined);
+                previousReleaseState.promise = Promise.resolve().then(() => previousRelease());
+                void previousReleaseState.promise.catch(() => undefined);
+              } else {
+                previousReleaseState.done = true;
               }
-              previousReleased = true;
               break;
             }
             if (Date.now() >= deadline || await this.#runnerHasExited()) throw new Error("native_runner_warm_transition_activation_pending");
@@ -5620,9 +5623,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#deferredTurnStartEvents = [];
       this.#durableTurnId = desired.turnId;
       this.#wakePump();
-      if (previousReleasePromise) await previousReleasePromise;
-      else if (!previousReleased) await previousRelease?.();
-      previousReleased = true;
+      if (previousReleaseState.promise) {
+        const pendingRelease = previousReleaseState.promise;
+        previousReleaseState.promise = null;
+        await pendingRelease;
+      } else if (!previousReleaseState.done) {
+        await previousRelease?.();
+      }
+      previousReleaseState.done = true;
       this.#controlPlaneRelease = registration?.release ?? null;
       this.#controlPlaneCheckpoint = registration?.checkpoint ?? null;
       this.#releaseEpisode = null;
@@ -5635,9 +5643,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.
       // Keep the prior release owned by close until its handoff is confirmed.
+      if (previousReleaseState.promise) {
+        await previousReleaseState.promise.catch(() => undefined);
+        previousReleaseState.promise = null;
+        previousReleaseState.done = true;
+      }
       if (!this.#closed) {
-        this.#controlPlaneRelease = previousReleased ? null : previousRelease;
-        this.#controlPlaneCheckpoint = previousReleased ? null : previousCheckpoint;
+        this.#controlPlaneRelease = previousReleaseState.done ? null : previousRelease;
+        this.#controlPlaneCheckpoint = previousReleaseState.done ? null : previousCheckpoint;
       }
       await Promise.resolve()
         .then(() => registration?.release())
@@ -5647,10 +5660,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // both routes unavailable; neither remains an ordinary-work owner.
         this.#controlPlaneRelease = null;
         this.#controlPlaneCheckpoint = null;
-        if (!previousReleased) {
+        if (!previousReleaseState.done) {
           await Promise.resolve()
             .then(() => previousRelease?.())
             .catch(() => undefined);
+          previousReleaseState.done = true;
         }
         this.#failTransport(failure);
       }

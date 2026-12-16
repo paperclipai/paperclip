@@ -12652,7 +12652,7 @@ export function createToolGatewayService(
       gatewayId?: string | null;
       gatewayPublicId?: string | null;
       bearerToken: string;
-      expectedAssignmentDigest?: string;
+      expectedAssignmentDigest: string;
       callerHeaders?: Record<string, string | string[] | undefined>;
       signal?: AbortSignal;
     }): Promise<boolean> {
@@ -12668,21 +12668,19 @@ export function createToolGatewayService(
         await assertGatewayTokenAction(resolved, "tools/list");
         return resolved;
       });
-      if (input.expectedAssignmentDigest) {
-        if (!input.gatewayPublicId) return false;
-        const [gw] = await db
-          .select({ metadata: toolMcpGateways.metadata })
-          .from(toolMcpGateways)
-          .where(and(
-            eq(toolMcpGateways.companyId, session.companyId),
-            eq(toolMcpGateways.gatewayPublicId, input.gatewayPublicId),
-          ))
-          .limit(1);
-        if (gw?.metadata?.nativeRuntimeAssignmentDigest !== input.expectedAssignmentDigest) {
-          return false;
-        }
+      const expectedDigest = input.expectedAssignmentDigest?.trim();
+      if (!expectedDigest || !input.gatewayPublicId) {
+        return false;
       }
-      return true;
+      const [gw] = await db
+        .select({ metadata: toolMcpGateways.metadata })
+        .from(toolMcpGateways)
+        .where(and(
+          eq(toolMcpGateways.companyId, session.companyId),
+          eq(toolMcpGateways.gatewayPublicId, input.gatewayPublicId),
+        ))
+        .limit(1);
+      return gw?.metadata?.nativeRuntimeAssignmentDigest === expectedDigest;
     },
 
     async executeContextForNamedGateway(input: {
