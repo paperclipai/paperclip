@@ -155,6 +155,9 @@ export function fastResponseModel(
       redirect: "error",
     });
   };
+  if (route?.kind === "plugin") {
+    throw new Error("Plugin-routed AI connections are not supported for direct fast-response provider calls");
+  }
   const baseURL =
     route?.kind === "openrouter"
       ? "https://openrouter.ai/api/v1"

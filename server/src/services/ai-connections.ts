@@ -531,7 +531,9 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrants.id, input.grantId), eq(toolConnections.connectionPurpose, "ai"))).limit(1);
     if (!row || row.grant.kind !== "organization") throw unprocessable("Shared AI connection unavailable", { code: "connection_unavailable" });
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
-    const provider = metadata.success && metadata.data.method === "api_key" ? metadata.data.provider : null;
+    const provider = metadata.success && metadata.data.method === "api_key" && metadata.data.routing?.kind !== "plugin"
+      ? metadata.data.provider
+      : null;
     if (!provider) throw unprocessable("Connection does not support fast responses", { code: "incompatible_connection" });
     await assertCompanyAiBillingPolicyAllowsConnection(db, input.companyId, {
       method: metadata.data!.method,
@@ -598,7 +600,12 @@ export function aiConnectionService(db: Db) {
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
-    if (metadata.routing?.auth === "none" || metadata.routing?.kind === "plugin") return "";
+    if (metadata.routing?.kind === "plugin") {
+      throw unprocessable("Plugin-managed AI connections obtain runtime credentials through their plugin.", {
+        code: "incompatible_connection",
+      });
+    }
+    if (metadata.routing?.auth === "none") return "";
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
     );

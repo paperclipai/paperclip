@@ -31,6 +31,9 @@ import {
 } from "@paperclipai/shared";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { aiProviderPluginService, validatePluginAiBaseUrl } from "../services/ai-provider-plugin.js";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { fastResponseService } from "../services/fast-responses.js";
+import { fastResponseModel } from "../services/fast-response-provider.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { aiConnectionRoutes } from "../routes/ai-connections.js";
@@ -357,6 +360,21 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       agentId,
       leaseId: `lease-${connectionId}-${agentId}`,
     });
+
+    // Plugin-routed connections are excluded from direct fast-response paths and static credential reads
+    const fastChoices = await fastResponseService(db).choices(companyId, userId);
+    expect(fastChoices.some((entry) => entry.id === connectionId)).toBe(false);
+    await expect(
+      aiConnectionService(db).selectFastResponse({ companyId, connectionId, grantId, userId }),
+    ).rejects.toThrow(/fast responses/);
+    const [grantRow] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    expect(() =>
+      fastResponseModel({
+        metadata: (grantRow!.config.ai as Parameters<typeof fastResponseModel>[0]["metadata"]),
+        credential: "",
+        model: "default",
+      }),
+    ).toThrow(/Plugin-routed/);
 
     // Removing the agent from installs revokes that agent's leases
     revokeHandler.mockClear();
