@@ -743,13 +743,32 @@ export function activityService(db: Db) {
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
           ),
         );
+      const recordBranchBase = db
+        .select()
+        .from(activityLog)
+        .where(
+          and(
+            companyPredicate,
+            eq(activityLog.entityType, "record"),
+            inArray(activityLog.action, [
+              "record.created",
+              "record.upserted",
+              "record.updated",
+              "record.document_updated",
+              "record.attachment_uploaded",
+              "record.relations_linked",
+            ]),
+            sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+          ),
+        );
       const combined = limit === undefined
-        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase)
+        ? unionAll(issueBranchBase, projectBranchBase, skillBranchBase, recordBranchBase)
           .orderBy(...orderCols)
         : unionAll(
             issueBranchBase.orderBy(...orderCols).limit(limit),
             projectBranchBase.orderBy(...orderCols).limit(limit),
             skillBranchBase.orderBy(...orderCols).limit(limit),
+            recordBranchBase.orderBy(...orderCols).limit(limit),
           )
           .orderBy(...orderCols)
           .limit(limit);
@@ -785,10 +804,21 @@ export function activityService(db: Db) {
             select (details ->> 'sourceIssueId') as target_issue_id, id as activity_id, created_at
             from ${activityLog}
             where company_id = ${companyId}::uuid
-              and entity_type in ('project', 'company_skill')
+              and entity_type in ('project', 'company_skill', 'record')
               and (
                 (entity_type = 'project' and action = 'project.created')
                 or (entity_type = 'company_skill' and action = 'company.skill_created')
+                or (
+                  entity_type = 'record'
+                  and action in (
+                    'record.created',
+                    'record.upserted',
+                    'record.updated',
+                    'record.document_updated',
+                    'record.attachment_uploaded',
+                    'record.relations_linked'
+                  )
+                )
               )
               and (details ->> 'sourceIssueId') = any(${sql.param(uniqueIssueIds)}::text[])
           ) combined

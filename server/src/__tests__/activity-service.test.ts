@@ -1003,6 +1003,16 @@ describeEmbeddedPostgres("activity service", () => {
           createdAt: new Date("2026-12-04T10:02:00Z"),
         },
         {
+          companyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "record.created",
+          entityType: "record",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId, databasePath: "marketing/campaigns" },
+          createdAt: new Date("2026-12-04T10:02:30Z"),
+        },
+        {
           companyId: otherCompanyId,
           actorType: "agent",
           actorId: randomUUID(),
@@ -1012,17 +1022,30 @@ describeEmbeddedPostgres("activity service", () => {
           details: { sourceIssueId: issueId },
           createdAt: new Date("2026-12-04T10:03:00Z"),
         },
+        {
+          companyId: otherCompanyId,
+          actorType: "agent",
+          actorId: randomUUID(),
+          action: "record.created",
+          entityType: "record",
+          entityId: randomUUID(),
+          details: { sourceIssueId: issueId },
+          createdAt: new Date("2026-12-04T10:03:30Z"),
+        },
       ]);
 
       const service = activityService(db);
       const scoped = await service.forIssue(issueId, undefined, companyId);
       const inferred = await service.forIssue(issueId);
+      const batched = await service.forIssues(companyId, [issueId]);
       expect(scoped.map((row) => row.action)).toEqual([
+        "record.created",
         "company.skill_created",
         "project.created",
         "issue.updated",
       ]);
       expect(inferred.map((row) => row.id)).toEqual(scoped.map((row) => row.id));
+      expect((batched.get(issueId) ?? []).map((row) => row.id)).toEqual(scoped.map((row) => row.id));
     });
   });
 
