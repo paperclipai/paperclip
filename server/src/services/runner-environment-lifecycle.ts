@@ -27,6 +27,8 @@ function explicitLifecycleMode(
   // never keep a warm task or reusable sandbox lease, even over a saved warm admission.
   if (requiresPerTurn(environment.driver, adapterConfig, admittedLifecycleMode)) return "per_turn";
   const config = environment.config ?? {};
+  // A managed account whose session runs one turn at a time still keeps its sandbox
+  // here: the next turn on the task resumes it instead of creating a new one.
   if (admittedLifecycleMode) return admittedLifecycleMode;
   if (config.runnerLifecycleMode === "warm" || config.runnerLifecycleMode === "per_turn") return config.runnerLifecycleMode;
   if (adapterConfig.lifecycleMode === "warm" || adapterConfig.lifecycleMode === "per_turn") return adapterConfig.lifecycleMode;

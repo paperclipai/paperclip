@@ -1,4 +1,5 @@
 import {describe,expect,it} from "vitest";
+import {resolveHeartbeatNativeLifecyclePolicy} from "./heartbeat/native-lifecycle.js";
 import {resolveRunnerEnvironmentForRun,resolveWarmRunnerIdleTimeoutMsForRun,runnerLifecycleDefaultNeedsLeaseProbe} from "./runner-environment-lifecycle.js";
 
 it.each([undefined,"codex","acpx","opencode"])("defaults plugin Runner execution to warm without provider gates: %s",provider=>{
@@ -189,3 +190,39 @@ describe("per-turn-only harnesses on a warm environment", () => {
   });
 });
 
+// The session and the sandbox are separate choices. A saved warm lifecycle keeps
+// the sandbox, which the next turn on the task resumes, also when a managed
+// account limits the session to one turn at a time.
+describe("managed AI account with a saved warm lifecycle", () => {
+  const harnesses = [
+    ["Claude", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" }, "acpx_runtime", { provider: "anthropic", method: "subscription" }, "per_turn"],
+    ["OpenCode", { provider: "opencode", model: "openai/gpt-5" }, "opencode_server", { provider: "openai", method: "api_key" }, "per_turn"],
+    ["Grok", { provider: "acpx", acpxAgent: "grok", model: "grok-4" }, "acpx_runtime", { provider: "xai", method: "api_key" }, "per_turn"],
+    ["Copilot with a GitHub API key", { provider: "acpx", acpxAgent: "copilot", model: "gpt-5.6-luna" }, "acpx_runtime", { provider: "github", method: "api_key" }, "warm"],
+    ["Codex", { provider: "codex" }, "codex_app_server", { provider: "openai", method: "subscription" }, "warm"],
+  ] as const;
+
+  describe.each([
+    ["environment", { provider: "daytona", runnerLifecycleMode: "warm" }, {}],
+    ["agent", { provider: "daytona" }, { lifecycleMode: "warm" }],
+  ] as const)("saved on the %s", (_where, config, agent) => {
+    it.each(harnesses)("%s keeps its sandbox; the session follows the managed list", (_name, harness, backend, attribution, session) => {
+      const environment = { driver: "sandbox" as const, config: { ...config, reuseLease: false } };
+      const adapterConfig: Record<string, unknown> = { ...harness, ...agent };
+      const policy = (admitted?: "warm") => resolveHeartbeatNativeLifecyclePolicy({
+        adapterType: "paperclip_runner", backend, acpxAgent: adapterConfig.acpxAgent,
+        agentMode: adapterConfig.lifecycleMode, agentIdleTimeoutMs: undefined,
+        environmentPolicy: "runnerLifecycleMode" in config ? { mode: "warm", idleTimeoutMs: 300_000 } : null,
+        persistedPolicy: admitted ? { mode: "warm", idleTimeoutMs: 300_000 } : null,
+        managedAiSelected: true, managedAiAttribution: attribution, taskOwned: false,
+      }).mode;
+      // A run admitted as warm before a restart keeps both.
+      for (const admitted of [undefined, "warm"] as const) {
+        expect(resolveRunnerEnvironmentForRun(environment, "paperclip_runner", adapterConfig, admitted, "account:generation").config.reuseLease).toBe(true);
+        expect(resolveWarmRunnerIdleTimeoutMsForRun(environment, "paperclip_runner", adapterConfig, admitted,
+          { managedAiCredentialIdentity: "account:generation" })).toBe(300_000);
+        expect(policy(admitted)).toBe(admitted ?? session);
+      }
+    });
+  });
+});
