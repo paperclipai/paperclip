@@ -35,15 +35,17 @@ function hasLiveKnownMissingPlan(
     );
   };
 
+  let sawFreshAbsence = false;
+
   for (const docsKey of [
     queryKeys.issues.documents(issueId),
     [...queryKeys.issues.documents(issueId), "list"],
   ]) {
     if (!isFreshLiveRead(docsKey)) continue;
     const docs = queryClient.getQueryData<readonly Pick<IssueDocumentSummary, "key">[]>(docsKey);
-    if (Array.isArray(docs)) {
-      return !docs.some((doc) => doc.key === "plan");
-    }
+    if (!Array.isArray(docs)) continue;
+    if (docs.some((doc) => doc.key === "plan")) return false;
+    sawFreshAbsence = true;
   }
 
   for (const detailKey of [
@@ -52,12 +54,12 @@ function hasLiveKnownMissingPlan(
   ]) {
     if (!isFreshLiveRead(detailKey)) continue;
     const cached = queryClient.getQueryData<Pick<Issue, "documentSummaries">>(detailKey);
-    if (Array.isArray(cached?.documentSummaries)) {
-      return !cached.documentSummaries.some((doc) => doc.key === "plan");
-    }
+    if (!Array.isArray(cached?.documentSummaries)) continue;
+    if (cached.documentSummaries.some((doc) => doc.key === "plan")) return false;
+    sawFreshAbsence = true;
   }
 
-  return false;
+  return sawFreshAbsence;
 }
 
 /**

@@ -153,3 +153,12 @@ it("skips a cold 404 plan fetch when live cached documents list has no plan key"
   });
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
 });
+it("still fetches the plan when documents list lacks plan but fresh detail documentSummaries contains plan", async () => {
+  client.setQueryData([...queryKeys.issues.documents(issue.id), "list"], [{ key: "notes" }]);
+  client.setQueryData(queryKeys.issues.detail(issue.id), { ...issue, documentSummaries: [{ key: "plan" }] });
+  await mount();
+  await vi.waitFor(() => {
+    expect(issuesApi.getDocument).toHaveBeenCalledExactlyOnceWith(issue.id, "plan");
+    expect(host.textContent).toBe("Saved plan");
+  });
+});
