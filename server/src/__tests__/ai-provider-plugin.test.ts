@@ -390,6 +390,35 @@ describe("plugin AI provider lifecycle, runtime preparation, and revocation", ()
       agentId,
     });
 
+    // PATCHing status to disabled or archived (even with enabled: true) revokes all connection leases
+    revokeHandler.mockClear();
+    const statusDisableRes = await request(app)
+      .patch(`/api/tool-connections/${connectionId}`)
+      .send({ status: "disabled" });
+    expect(statusDisableRes.status).toBe(200);
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId,
+    });
+
+    const reactivateRes = await request(app)
+      .patch(`/api/tool-connections/${connectionId}`)
+      .send({ status: "active" });
+    expect(reactivateRes.status).toBe(200);
+
+    revokeHandler.mockClear();
+    const statusArchiveRes = await request(app)
+      .patch(`/api/tool-connections/${connectionId}`)
+      .send({ status: "archived" });
+    expect(statusArchiveRes.status).toBe(200);
+    expect(revokeHandler).toHaveBeenCalledWith({
+      companyId,
+      connectionId,
+    });
+
+    // Reactivate so DELETE archive path is also verified
+    await db.update(toolConnections).set({ status: "active", enabled: true }).where(eq(toolConnections.id, connectionId));
+
     // Archiving the connection revokes all connection leases
     revokeHandler.mockClear();
     const deleteRes = await request(app).delete(`/api/tool-connections/${connectionId}`);

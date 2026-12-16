@@ -2817,7 +2817,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
     await assertToolConnectionConfigureAccess(req, existing);
     if (aiConnectionRouterPluginKey(existing)) throw badRequest("Update this connection pool through its pool settings.");
     const connection = await svc.updateConnection(existing.id, req.body, connectionRequestContext(req));
-    if (existing.enabled && !connection.enabled) {
+    const wasUsable = existing.enabled && existing.status === "active";
+    const nowUsable = connection.enabled && connection.status === "active";
+    if (wasUsable && !nowUsable) {
       await aiProviderPlugins.revokeForConnection(connection.companyId, connection.id);
     }
     const lifecycleChanges = classifyConnectionUpdate(
