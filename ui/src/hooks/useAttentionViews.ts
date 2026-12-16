@@ -19,6 +19,8 @@ import { invalidateAttentionRecordViews } from "@/lib/attention-record-views";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
 
+export const ATTENTION_VIEW_FEED_STALE_TIME_MS = 15_000;
+
 interface AttentionViewFeedOptions {
   enabled?: boolean;
   refetchInterval?: number;
@@ -101,7 +103,8 @@ export function useAttentionViewFeed(
       }
       return previousData;
     },
-    refetchOnWindowFocus: true,
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     refetchInterval: options.refetchInterval,
   });
   useEffect(() => {
