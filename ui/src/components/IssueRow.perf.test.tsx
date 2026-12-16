@@ -172,9 +172,18 @@ describe("IssueRow and IssueColumns lazy hover tooltips", () => {
     expect(onFilterWorkspace).toHaveBeenCalledTimes(1);
     expect(onFilterWorkspace).toHaveBeenCalledWith("ws-1");
 
-    // Keyboard focus (without touch pointerdown) activates the workspace filter tooltip lazily
+    // Touch scroll/cancel without focus must clear the touch marker so a later
+    // keyboard Tab focus activates the tooltip on the first try
     await act(async () => {
       wsButton!.blur();
+      wsButton!.dispatchEvent(createPointerEvent("pointerover", "touch"));
+      wsButton!.dispatchEvent(createPointerEvent("pointerdown", "touch"));
+      wsButton!.dispatchEvent(createPointerEvent("pointercancel", "touch"));
+    });
+    expect(document.querySelectorAll('[data-slot="tooltip-trigger"]')).toHaveLength(0);
+
+    // Keyboard focus (without touch pointerdown) activates the workspace filter tooltip lazily
+    await act(async () => {
       wsButton!.focus();
     });
 

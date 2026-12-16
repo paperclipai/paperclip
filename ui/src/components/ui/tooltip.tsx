@@ -70,6 +70,8 @@ function mergeRefs<T>(...refs: Array<React.Ref<T> | undefined>) {
 type LazyTooltipTriggerProps = {
   onPointerDown?: (event: React.PointerEvent<HTMLElement>) => void;
   onPointerEnter?: (event: React.PointerEvent<HTMLElement>) => void;
+  onPointerLeave?: (event: React.PointerEvent<HTMLElement>) => void;
+  onPointerCancel?: (event: React.PointerEvent<HTMLElement>) => void;
   onFocus?: (event: React.FocusEvent<HTMLElement>) => void;
   onBlur?: (event: React.FocusEvent<HTMLElement>) => void;
   ref?: React.Ref<HTMLElement>;
@@ -127,6 +129,16 @@ function LazyHoverTooltip({
         childProps.onPointerEnter?.(event);
         if (event.pointerType === "touch") return;
         setActivated(true);
+      },
+      onPointerLeave: (event: React.PointerEvent<HTMLElement>) => {
+        if (event.pointerType === "touch") {
+          lastPointerTypeRef.current = null;
+        }
+        childProps.onPointerLeave?.(event);
+      },
+      onPointerCancel: (event: React.PointerEvent<HTMLElement>) => {
+        lastPointerTypeRef.current = null;
+        childProps.onPointerCancel?.(event);
       },
       onFocus: (event: React.FocusEvent<HTMLElement>) => {
         childProps.onFocus?.(event);
