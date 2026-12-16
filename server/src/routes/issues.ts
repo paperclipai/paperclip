@@ -21444,7 +21444,7 @@ export function issueRoutes(
       }
       if (!(await assertBoardCommentNotPaused(req, res, issue))) return;
       const actor = getActorInfo(req);
-      const [closedExecutionWorkspace, commentPresentation] = await Promise.all([
+      const [closedExecutionWorkspace, commentPresentation, commentReferenceSummaryBefore] = await Promise.all([
         getClosedIssueExecutionWorkspace(issue),
         req.body.presentation !== undefined
           ? Promise.resolve(req.body.presentation)
@@ -21453,6 +21453,7 @@ export function issueRoutes(
               issue.companyId,
               req.body.body,
             ),
+        issueReferencesSvc.listIssueReferenceSummary(issue.id),
       ]);
       const reopenRequested = req.body.reopen === true && !isConversation(issue);
       const resumeRequested = req.body.resume === true && !isConversation(issue);
@@ -21626,8 +21627,6 @@ export function issueRoutes(
       let commentDecisionStageWakeup: ReturnType<
         typeof buildExecutionStageWakeup
       > | null = null;
-      const commentReferenceSummaryBefore =
-        await issueReferencesSvc.listIssueReferenceSummary(issue.id);
 
       let scheduledRetrySupersededByComment = false;
       let cancelledScheduledRetryRunId: string | null = null;
@@ -22241,14 +22240,27 @@ export function issueRoutes(
         // the wrong (or no-longer-relevant) agent off stale state. The comment
         // is already committed, so a failed re-fetch is logged and falls back to
         // the in-hand snapshot rather than aborting this best-effort wake block.
-        const wakeIssueSnapshot =
-          (await svc.getById(currentIssue.id).catch((err) => {
+        // Overlap the workspace wake-hold check for the in-hand assignee so it
+        // does not add a serial round-trip before heartbeat.wakeup().
+        const inHandAssigneeId = currentIssue.assigneeAgentId;
+        const [refetchedWakeIssue, prefetchedWakeHeldByWorkspace] = await Promise.all([
+          svc.getById(currentIssue.id).catch((err) => {
             logger.warn(
               { err, issueId: currentIssue.id },
               "failed to re-fetch issue for comment wake decision; falling back to in-hand snapshot",
             );
             return null;
-          })) ?? currentIssue;
+          }),
+          inHandAssigneeId && !goalCommentSteered && !claudeCodeBlocksCommentWake
+            ? agentWakeHeldByWorkspace(db, {
+                actorType: actor.actorType,
+                companyId: currentIssue.companyId,
+                issueId: currentIssue.id,
+                assigneeAgentId: inHandAssigneeId,
+              })
+            : Promise.resolve(undefined),
+        ]);
+        const wakeIssueSnapshot = refetchedWakeIssue ?? currentIssue;
         const assigneeId = wakeIssueSnapshot.assigneeAgentId;
         const actorIsAgent = actor.actorType === "agent";
         const selfComment =
@@ -22267,17 +22279,29 @@ export function issueRoutes(
           reopened,
           currentStatus: wakeIssueSnapshot.status,
         });
+        const wakeHeldByWorkspace =
+          assigneeId &&
+          !goalCommentSteered &&
+          !claudeCodeBlocksCommentWake &&
+          shouldWakeAssigneeForComment
+            ? prefetchedWakeHeldByWorkspace !== undefined && assigneeId === inHandAssigneeId
+              ? prefetchedWakeHeldByWorkspace
+              : await agentWakeHeldByWorkspace(db, {
+                  actorType: actor.actorType,
+                  companyId: currentIssue.companyId,
+                  issueId: currentIssue.id,
+                  assigneeAgentId: assigneeId,
+                })
+            : true;
+        const wakeProjectContext = wakeIssueSnapshot.projectId
+          ? { projectId: wakeIssueSnapshot.projectId }
+          : {};
         if (
           assigneeId &&
           !goalCommentSteered &&
           !claudeCodeBlocksCommentWake &&
           shouldWakeAssigneeForComment &&
-          !(await agentWakeHeldByWorkspace(db, {
-            actorType: actor.actorType,
-            companyId: currentIssue.companyId,
-            issueId: currentIssue.id,
-            assigneeAgentId: assigneeId,
-          }))
+          !wakeHeldByWorkspace
         ) {
           if (reopened) {
             addWakeup(assigneeId, {
@@ -22298,6 +22322,7 @@ export function issueRoutes(
               requestedByActorId: actor.actorId,
               contextSnapshot: {
                 issueId: currentIssue.id,
+                ...wakeProjectContext,
                 taskId: currentIssue.id,
                 commentId: comment.id,
                 wakeCommentId: comment.id,
@@ -22336,6 +22361,7 @@ export function issueRoutes(
               requestedByActorId: actor.actorId,
               contextSnapshot: {
                 issueId: currentIssue.id,
+                ...wakeProjectContext,
                 taskId: currentIssue.id,
                 commentId: comment.id,
                 wakeCommentId: comment.id,
