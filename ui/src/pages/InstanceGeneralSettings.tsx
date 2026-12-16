@@ -59,6 +59,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: Boolean(registration),
   });
+  const accessView = useQueryView(accessQuery);
 
   const updateGeneralMutation = useMutation({
     mutationFn: instanceSettingsApi.updateGeneral,
@@ -99,7 +100,9 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
-  const showRegistration = registration && accessQuery.isSuccess && accessQuery.data.isInstanceAdmin === true;
+  const showRegistration = registration &&
+    (accessView.kind === "ready" || accessView.kind === "stale") &&
+    accessView.data?.isInstanceAdmin === true;
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
@@ -173,12 +176,12 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       </section>
       )}
 
-      {registration && accessQuery.isError && (
+      {registration && accessView.kind === "error" && (
         <QueryErrorState
-          error={accessQuery.error}
+          error={accessView.error}
           action="check instance admin access"
-          onRetry={() => void accessQuery.refetch()}
-          retrying={accessQuery.isFetching}
+          onRetry={accessView.retry}
+          retrying={accessView.isFetching}
         />
       )}
 
@@ -198,7 +201,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
                 size="sm"
                 variant={registration.mode === value ? "default" : "outline"}
                 aria-pressed={registration.mode === value}
-                disabled={registration.locked || updateGeneralMutation.isPending || signOutMutation.isPending}
+                disabled={accessView.kind !== "ready" || registration.locked || updateGeneralMutation.isPending || signOutMutation.isPending}
                 onClick={() => {
                   if (registration.mode === value) return;
                   if (value === "open" && !window.confirm(

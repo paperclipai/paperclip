@@ -58,7 +58,7 @@ function registerModuleMocks() {
 
 // Identity object the mocked db.transaction hands to writers; tests assert
 // both the marker clear and the settings update receive THIS same tx.
-const TX_SENTINEL = { __tx: true };
+const TX_SENTINEL = { __tx: true, insert: vi.fn() };
 // Runs the callback with a sentinel tx and propagates throws, so a failing
 // write inside rejects the whole request exactly like a real transaction
 // rollback. This is the default mockDb.transaction implementation; a test
@@ -674,6 +674,23 @@ describe("instance settings routes", () => {
       mockInstanceSettingsService.getGeneral.mockResolvedValue({ registration: { mode: "invite", locked: false } });
       await request(app).patch(path).send({ registrationMode: "open", censorUsernameInLogs: true }).expect(403);
       expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
+    });
+
+    it("records registration changes before the first company exists", async () => {
+      const app = createApp(admin, undefined, undefined, false, config);
+      mockInstanceSettingsService.listCompanyIds.mockResolvedValue([]);
+      mockInstanceSettingsService.updateGeneral.mockResolvedValue({ id: "instance-settings-1", general: {} });
+      const values = vi.fn().mockResolvedValue(undefined);
+      TX_SENTINEL.insert.mockReturnValueOnce({ values });
+      await request(app).patch(path).send({ registrationMode: "invite" }).expect(200);
+      expect(values).toHaveBeenCalledWith(expect.objectContaining({
+        singletonKey: expect.stringMatching(/^registration-audit:/),
+        general: { actorId: "user-1", action: "instance.settings.general_updated", registrationMode: "invite" },
+      }));
+      expect(mockLogActivity).not.toHaveBeenCalled();
+      values.mockRejectedValueOnce(new Error("audit unavailable"));
+      TX_SENTINEL.insert.mockReturnValueOnce({ values });
+      await request(app).patch(path).send({ registrationMode: "open" }).expect(500);
     });
 
     it("audits an instance admin change in the transaction and returns the effective mode", async () => {

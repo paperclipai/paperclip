@@ -2,7 +2,7 @@ import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
-import { companies, type Db } from "@paperclipai/db";
+import { companies, instanceSettings, type Db } from "@paperclipai/db";
 import {
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
@@ -246,6 +246,12 @@ export function instanceSettingsRoutes(
       const updated = await db.transaction(async (tx) => {
         const transaction = tx as unknown as Db;
         const settings = await instanceSettingsService(transaction, { registration }).updateGeneral(req.body);
+        if (companyIds.length === 0 && req.body.registrationMode !== undefined) {
+          await tx.insert(instanceSettings).values({
+            singletonKey: `registration-audit:${crypto.randomUUID()}`,
+            general: { actorId: actor.actorId, action, registrationMode: req.body.registrationMode },
+          });
+        }
         await Promise.all(
           companyIds.map((companyId) =>
             logActivity(transaction, {

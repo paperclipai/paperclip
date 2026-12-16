@@ -65,6 +65,15 @@ In `invite` mode:
 
 A missing, invalid, expired, revoked, used, already claimed or agent-only token fails the registration check with `403 SIGN_UP_REQUIRES_INVITE`. Acceptance returns `404` for an unavailable link or a different account trying to use a claimed link. If registration succeeded but the response or session was lost, sign in with the new credentials and reopen the same link. Retry acceptance, not registration. Request a fresh invitation if the link has expired or was revoked.
 
+### Registration settings
+
+On authenticated self-hosted instances, `GET /api/instance/settings/general` can include
+`registration: { mode, locked }`. Instance administrators can send `registrationMode`
+(`open`, `invite`, or `disabled`) to `PATCH /api/instance/settings/general`. Operator
+policy takes precedence. Hidden or locked registration settings cannot be changed here.
+Changes are recorded in company activity or, before the first company exists, in a
+separate `registration-audit:` entry in `instance_settings` in the same transaction.
+
 ## Company Scoping
 
 All entities belong to a company. The API enforces company boundaries:

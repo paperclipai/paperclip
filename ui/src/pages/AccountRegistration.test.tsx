@@ -69,6 +69,17 @@ describe("Account registration", () => {
     expect(renderSettings()).not.toContain("Account registration");
   });
 
+  it("keeps cached admin settings visible but read-only on a transient access failure", async () => {
+    await expect(client.fetchQuery({
+      queryKey: queryKeys.access.currentBoardAccess,
+      queryFn: async () => { throw new TypeError("Failed to fetch"); },
+    })).rejects.toThrow();
+    const markup = renderSettings();
+    expect(markup).toContain("Account registration");
+    expect(markup).not.toContain('role="alert"');
+    expect(buttons.get("Open")?.disabled).toBe(true);
+  });
+
   it("fails closed and surfaces errors when the access check fails", async () => {
     await expect(client.fetchQuery({
       queryKey: queryKeys.access.currentBoardAccess,
