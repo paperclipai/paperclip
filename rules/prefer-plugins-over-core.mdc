@@ -1,0 +1,52 @@
+---
+description: Default to plugins instead of Core for deployment-specific, hosted-only, vendor-specific, or optional integrations, adding only minimal generic host contracts to Core when needed.
+alwaysApply: true
+---
+
+# Default to plugins over Core
+
+Applies to product design, implementation, and review across `packages/shared`,
+`packages/plugins`, `server/`, and `ui/`.
+
+## Required behavior
+
+- Before adding a new feature, integration, UI control, or route to Core, ask
+  whether it belongs in an external or private plugin instead.
+- Build **deployment-specific, hosted-only, vendor-specific, or internal QA**
+  capabilities as plugins (using plugin UI slots, `api.routes.register`,
+  `connectors.provide`, `plugin.state.*`, and external host/front-door routes)
+  rather than implementing them in Core.
+- When Core lacks the extension point a plugin needs, add **only** the minimal,
+  generic, documented host contract to Core (for example a reusable UI slot,
+  capability, SDK hook, or configuration mechanism) with zero deployment policy
+  or vendor hardcoding.
+- When replacing an existing Core surface with a plugin, stage the change:
+  add the generic slot or handover guard in Core with fallback intact first,
+  roll out the plugin, and retire the legacy Core code in a follow-up cleanup PR.
+
+## Examples
+
+- **Belongs in a plugin (not Core):** hosted account/billing/support menus,
+  hosted telemetry/analytics bridges (PostHog, Sentry browser gates, Honeycomb
+  deep links), internal QA test harnesses, and vendor-specific connectors or
+  overlays.
+- **Belongs in Core:** generic plugin UI slots (`appShellOverlay`,
+  `toolbarButton`, `dashboardWidget`, `sidebarFooterAction`, etc.), plugin SDK
+  capabilities, company-scoped control-plane primitives, and generic operator
+  configuration hooks (such as `PAPERCLIP_UI_CSP_EXTRA_SOURCES`).
+
+## Exceptions
+
+- Core control-plane domain primitives that every self-hosted and hosted
+  Paperclip deployment relies on (companies, agents, tasks, runs, approvals,
+  budgets, auth/access, plugin host runtime) belong in Core.
+- If a capability genuinely cannot be expressed via a clean plugin contract
+  without leaking core invariants, explain why in the PR description.
+
+## Review
+
+- Flag new hosted-only branches, vendor URLs, internal QA harnesses, or
+  optional third-party integrations added directly to Core when a plugin (plus
+  at most a generic host slot or hook) can own them.
+- Verify that any new Core extension point is generic, documented, and contains
+  no deployment allowlists, vendor choices, or rollout defaults.
