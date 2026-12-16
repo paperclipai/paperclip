@@ -1,5 +1,26 @@
 export const NATIVE_RUN_PAYLOAD_TOO_LARGE = "native_run_payload_too_large" as const;
 
+/**
+ * PostgreSQL POSIX case-insensitive regex (`~*`) matching historical failed runs
+ * whose `errorCode` predates `native_run_payload_too_large` classification.
+ */
+export const NATIVE_RUN_CONFIGURATION_LIMIT_SQL_PATTERN =
+  "(AgentCore context exceeds the (Harness skill-source|aggregate (file|byte)) limit"
+  + "|managed runtime context exceeds the (provider skill|aggregate file|aggregate byte) limit"
+  + "|Cursor Cloud (asset is binary|instructions are empty or exceed|instruction/skill assets exceed|asset is unsupported or exceeds|rendered instruction/skill payload exceeds)"
+  + "|The encoded Cursor Cloud request exceeds the client limit"
+  + "|Codex arguments exceed the bounded launch contract"
+  + "|Codex instructions exceed the 1 MiB limit"
+  + "|ACPX system instructions exceed their bounded contract"
+  + "|ACPX sidecar request exceeds the frame limit"
+  + "|(Codex )?authorized tool set exceeds the operation limit"
+  + "|Codex tool input schema exceeds the 1 MiB limit"
+  + "|runtime context[^\\n]*exceeds"
+  + "|runner_skill_"
+  + "|durable_prp_canonical_json_too_large"
+  + "|command_payload_too_large"
+  + "|native_run_payload_too_large)";
+
 export const NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION =
   "This agent's run setup is too large to start. Its connected tools, its instructions or its skills and context "
   + "together exceed what one run can carry. Paperclip does not repeat this automatically, because the same setup "
