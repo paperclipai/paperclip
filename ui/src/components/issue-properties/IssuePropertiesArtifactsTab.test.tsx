@@ -155,4 +155,63 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
     expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [runA, runB]);
     expect(container.textContent).toContain("Builder Bot");
   });
+
+  it("collects deduplicated sorted runIds in linear work on large work-product lists", async () => {
+    const rowCount = 400;
+    const distinctRunCount = 25;
+    const distinctRunIds = Array.from(
+      { length: distinctRunCount },
+      (_, index) => `10000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+    );
+
+    let runIdReads = 0;
+    const maxLinearReads = rowCount * 6;
+    const largeWorkProducts = Array.from({ length: rowCount }, (_, index) => {
+      const assignedRunId = index % 7 === 0 ? null : distinctRunIds[index % distinctRunCount];
+      const item = makeWorkProduct(`wp-${index}`, {
+        createdAt: new Date(Date.UTC(2026, 9, 6, 12, 0, index % 60)),
+        updatedAt: new Date(Date.UTC(2026, 9, 6, 12, 0, index % 60)),
+      });
+      Object.defineProperty(item, "createdByRunId", {
+        enumerable: true,
+        get() {
+          runIdReads += 1;
+          if (runIdReads > maxLinearReads) {
+            throw new Error(`Run ID collection exceeded linear bound (${runIdReads} > ${maxLinearReads})`);
+          }
+          return assignedRunId;
+        },
+      });
+      return item;
+    });
+
+    vi.mocked(issuesApi.listWorkProducts).mockResolvedValue(largeWorkProducts);
+    vi.mocked(agentsApi.list).mockResolvedValue([
+      { id: "agent-1", name: "Builder Bot" } as never,
+    ]);
+    vi.mocked(activityApi.runsByIdsForIssue).mockResolvedValue(
+      distinctRunIds.map((runId) => ({
+        runId,
+        agentId: "agent-1",
+        startedAt: "2026-10-06T12:01:00Z",
+      })) as never,
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <IssuePropertiesArtifactsTab issue={makeIssue()} />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(async () => {
+      await flush();
+      expect(activityApi.runsByIdsForIssue).toHaveBeenCalledTimes(1);
+    });
+
+    expect(activityApi.runsForIssue).not.toHaveBeenCalled();
+    expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [...distinctRunIds].sort());
+    expect(runIdReads).toBeGreaterThanOrEqual(rowCount);
+    expect(runIdReads).toBeLessThanOrEqual(maxLinearReads);
+  });
 });

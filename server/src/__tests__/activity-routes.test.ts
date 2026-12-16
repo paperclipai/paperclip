@@ -138,6 +138,8 @@ describe("activity routes", () => {
     mockAccessService.decide.mockReset();
     mockAccessService.canUser.mockReset();
     mockAgentActionAuditService.list.mockReset();
+    mockIssueContextUsage.mockReset();
+    mockContextCompactionAvailability.mockReset();
     mockAccessService.decide.mockResolvedValue({
       allowed: true,
       action: "company_scope:read",
