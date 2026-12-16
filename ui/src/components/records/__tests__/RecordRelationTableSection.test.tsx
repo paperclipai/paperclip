@@ -615,4 +615,71 @@ describe("RecordRelationTableSection in RecordDetailContent", () => {
     expect(drawerRelated.querySelector(".record-page-bleed")).toBeNull();
     expect(drawerRelated.querySelector(".record-page-bleed-track")).toBeNull();
   });
+
+  it("uses task-page header typography on the record detail page for editable and read-only titles", async () => {
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{ id: "db-campaigns", path: "marketing/campaigns", name: "Campaigns" }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const editableTitle = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === CAMPAIGN_RECORD.title,
+    );
+    expect(editableTitle).toBeDefined();
+    expect(editableTitle?.className).toContain("text-2xl");
+    expect(editableTitle?.className).toContain("font-normal");
+    expect(editableTitle?.className).toContain("leading-normal");
+    expect(editableTitle?.className).not.toContain("font-semibold");
+    expect(editableTitle?.className).not.toContain("tracking-tight");
+
+    await render(
+      <RecordDetailContent
+        mode="page"
+        companyId="company-1"
+        record={CAMPAIGN_RECORD}
+        database={{
+          id: "db-campaigns",
+          path: "marketing/campaigns",
+          name: "Campaigns",
+          effectivePermissions: {
+            read: true,
+            create: false,
+            update: false,
+            delete: false,
+            manage_schema: false,
+          },
+        }}
+        columns={CAMPAIGN_COLUMNS}
+        onUpdateTitle={vi.fn()}
+        onUpdateProperty={vi.fn()}
+        onLinkRelation={vi.fn()}
+        onUnlinkRelation={vi.fn()}
+        onLinkTask={vi.fn()}
+        onUnlinkTask={vi.fn()}
+        onSaveDocumentBody={vi.fn()}
+        onToggleArchive={vi.fn()}
+      />,
+    );
+
+    const heading = container.querySelector("h1");
+    expect(heading?.textContent).toBe(CAMPAIGN_RECORD.title);
+    expect(heading?.className).toContain("text-2xl");
+    expect(heading?.className).toContain("font-normal");
+    expect(heading?.className).toContain("leading-normal");
+    expect(heading?.className).not.toContain("font-semibold");
+    expect(heading?.className).not.toContain("tracking-tight");
+  });
 });

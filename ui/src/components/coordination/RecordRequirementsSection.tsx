@@ -21,6 +21,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useParams } from "@/lib/router";
+import { cn } from "@/lib/utils";
 import {
   AskPrimaryAgentInput,
   ChecklistStatusGlyph,
@@ -230,12 +231,14 @@ export function RecordRequirementsSection({
   recordGeneration,
   documentRevision,
   readOnly = false,
+  className,
 }: {
   companyId: string;
   recordId: string;
   recordGeneration?: number;
   documentRevision?: number | null;
   readOnly?: boolean;
+  className?: string;
 }) {
   const queryClient = useQueryClient();
   const [reviewNoteForId, setReviewNoteForId] = useState<string | null>(null);
@@ -321,7 +324,7 @@ export function RecordRequirementsSection({
     return (
       <section
         aria-label="Plan & requirements"
-        className="flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5"
+        className={cn("flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5", className)}
       >
         <QueryErrorState
           size="inline"
@@ -340,7 +343,7 @@ export function RecordRequirementsSection({
   return (
     <section
       aria-label="Plan & requirements"
-      className="flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5"
+      className={cn("flex flex-col gap-2.5 rounded-lg border border-border/70 bg-muted/15 p-3.5", className)}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">

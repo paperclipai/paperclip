@@ -102,7 +102,7 @@ export function RecordLinkedTasksSection({
   };
 
   return (
-    <div className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
+    <div className="-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3">
       <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
         <ListTodo className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="truncate">Tasks</span>
@@ -428,11 +428,11 @@ export function RecordDetailContent({
           <div className="min-w-0 flex-1">
             {!canUpdate ? (
               mode === "page" ? (
-                <h1 className="px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground">
+                <h1 className="py-0.5 text-2xl font-normal leading-normal text-balance text-foreground">
                   {record.title}
                 </h1>
               ) : (
-                <h2 className="px-1.5 py-0.5 text-xl font-semibold tracking-tight text-foreground">
+                <h2 className="py-0.5 text-xl font-normal leading-normal text-balance text-foreground">
                   {record.title}
                 </h2>
               )
@@ -445,8 +445,9 @@ export function RecordDetailContent({
                 aria-label="Edit record title"
                 autoFocus
                 className={cn(
-                  "font-semibold tracking-tight",
+                  "font-normal text-foreground",
                   mode === "page" ? "h-10 text-2xl" : "h-9 text-xl",
+                  "leading-normal",
                 )}
               />
             ) : (
@@ -454,8 +455,9 @@ export function RecordDetailContent({
                 type="button"
                 onClick={() => setEditingTitle(true)}
                 className={cn(
-                  "w-full rounded-md px-1.5 py-0.5 text-left font-semibold tracking-tight text-foreground transition-colors hover:bg-muted/40",
+                  "-mx-1.5 w-full rounded-md px-1.5 py-0.5 text-left font-normal text-balance text-foreground transition-colors hover:bg-muted/40",
                   mode === "page" ? "text-2xl" : "text-xl",
+                  "leading-normal",
                 )}
               >
                 {record.title}
@@ -469,7 +471,7 @@ export function RecordDetailContent({
         </div>
 
         {isPrivateDatabase || isArchived || record.externalRef ? (
-          <div className="flex flex-wrap items-center gap-2 px-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             {isPrivateDatabase ? (
               <span className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-xs text-muted-foreground">
                 <Lock className="size-3" aria-hidden="true" />
@@ -521,7 +523,7 @@ export function RecordDetailContent({
         {scalarColumns.map((col) => (
           <div
             key={col.id}
-            className="flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3"
+            className="-mx-1.5 flex flex-col gap-0.5 rounded-md px-1.5 py-1 transition-colors hover:bg-muted/20 sm:flex-row sm:items-start sm:gap-3"
           >
             <div className="flex w-full shrink-0 items-center gap-2 text-xs text-muted-foreground sm:h-7 sm:w-44">
               <RecordColumnIcon kind={col.kind} />
@@ -567,6 +569,7 @@ export function RecordDetailContent({
         recordGeneration={record.generation}
         documentRevision={record.document?.latestRevisionNumber ?? null}
         readOnly={!canUpdate}
+        className="record-page-column"
       />
 
       {relationColumns.length > 0 ? (
