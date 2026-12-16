@@ -341,8 +341,19 @@ export function setupLiveEventsWebSocketServer(
       });
       if (!principalActive) return null;
       const payload = event.payload;
+      const detailsRecord =
+        payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
+          ? (payload.details as Record<string, unknown>)
+          : null;
+      const recordSourceIssueId =
+        event.type === "activity.logged" &&
+        payload.entityType === "record" &&
+        typeof detailsRecord?.sourceIssueId === "string"
+          ? detailsRecord.sourceIssueId
+          : null;
       const issueId = typeof payload.issueId === "string" ? payload.issueId
-        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId : null;
+        : payload.entityType === "issue" && typeof payload.entityId === "string" ? payload.entityId
+        : recordSourceIssueId;
       const runId = typeof payload.runId === "string" ? payload.runId
         : payload.entityType === "heartbeat_run" && typeof payload.entityId === "string" ? payload.entityId : null;
       if (event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log" || event.type === "heartbeat.run.tool_progress") {
@@ -406,7 +417,10 @@ export function setupLiveEventsWebSocketServer(
         ...(payload.entityType === "issue"
           ? { taskIdentityChanged: issueActivityChangesTaskIdentity(payload.action, payload.details) }
           : {}),
-        ...(issueId ? await readActivityIdentity(event) : {}),
+        // Expose only the authorized sourceIssueId for record events so signed-in
+        // task chat threads invalidate live without sending restricted record details.
+        ...(recordSourceIssueId ? { sourceIssueId: recordSourceIssueId } : {}),
+        ...(issueId && payload.entityType !== "record" ? await readActivityIdentity(event) : {}),
         ...await recentSubtaskParents(db, context!.actor, event.companyId, payload, reads),
       } };
       if (event.type === "agent.status") return { ...event, payload: { agentId: payload.agentId, status: payload.status } };

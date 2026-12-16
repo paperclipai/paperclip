@@ -85,6 +85,7 @@ export type TaskChatRecordActivityPresentation =
   | {
       variant: "cleanup";
       items: ChatRecordCleanupItem[];
+      totalCount: number;
     }
   | {
       variant: "redacted";
@@ -645,6 +646,7 @@ export function buildRecordActivityItems(
   recordsById: ReadonlyMap<string, CompanyRecordDetail>,
   databasesById: ReadonlyMap<string, RecordDatabaseDetail>,
   redactedRecordIds: ReadonlySet<string> = new Set(),
+  redactedDatabaseIds: ReadonlySet<string> = new Set(),
 ): TaskChatRecordActivityItem[] {
   const receipts = extractRecordActivityReceipts(events);
   const bursts = groupReceiptsIntoBursts(receipts);
@@ -666,7 +668,11 @@ export function buildRecordActivityItems(
     const redacted: MergedRecordMutation[] = [];
     const nonRedacted: MergedRecordMutation[] = [];
     for (const entry of merged) {
-      if (entry.redacted || redactedRecordIds.has(entry.recordId)) {
+      if (
+        entry.redacted ||
+        redactedRecordIds.has(entry.recordId) ||
+        (entry.databaseId != null && redactedDatabaseIds.has(entry.databaseId))
+      ) {
         redacted.push(entry);
         continue;
       }
@@ -710,6 +716,7 @@ export function buildRecordActivityItems(
         timestamp: latestTimestamp,
         presentation: {
           variant: "cleanup",
+          totalCount: nonRedacted.length,
           items: hydrated.map(({ entry, record }) => ({
             id: record.id,
             title: record.title,
@@ -836,11 +843,14 @@ export function buildRecordActivityItems(
 
     // 4. Multiple databases -> BulkMutationSummaryCard
     const groups: ChatRecordBulkGroup[] = Array.from(allEntriesByDb.entries())
-      .filter(([dbId]) => (hydratedByDb.get(dbId)?.length ?? 0) > 0)
       .map(([dbId, allEntries]) => {
-        const pairs = hydratedByDb.get(dbId)!;
+        const pairs = hydratedByDb.get(dbId) ?? [];
         const db = databasesById.get(dbId);
-        const dbRef = toDatabaseRef(dbId, pairs[0]!.record.databasePath ?? null, db);
+        const fallbackPath =
+          pairs[0]?.record.databasePath ??
+          allEntries.find((entry) => entry.databasePath)?.databasePath ??
+          null;
+        const dbRef = toDatabaseRef(dbId, fallbackPath, db);
         const records = pairs.map((p) => p.record);
         const { columns, sourceColumns, statusCol, optionsIndex } = selectTableColumns(db, records);
         const rows = pairs.map(({ entry, record }) =>
@@ -864,7 +874,7 @@ export function buildRecordActivityItems(
       timestamp: latestTimestamp,
       presentation: {
         variant: "bulk",
-        headline: `Updated ${nonRedacted.length} records across ${groups.length} databases`,
+        headline: `Updated ${nonRedacted.length} records across ${groups.length} ${groups.length === 1 ? "database" : "databases"}`,
         groups,
       },
     });

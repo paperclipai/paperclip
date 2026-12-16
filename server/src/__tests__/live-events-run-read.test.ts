@@ -675,4 +675,100 @@ describe("live-event run read boundaries", () => {
     }
   });
 
+  it("delivers only sourceIssueId for signed-in record activity events and withholds them from unauthorized issue viewers", async () => {
+    const companyId = randomUUID();
+    const allowedViewer = randomUUID();
+    const deniedViewer = randomUUID();
+    const issueId = randomUUID();
+    const recordId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Record Live Refresh Co",
+      issuePrefix: `RL${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(authUsers).values([
+      { id: allowedViewer, name: "Allowed Viewer", email: `${allowedViewer}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+      { id: deniedViewer, name: "Denied Viewer", email: `${deniedViewer}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: allowedViewer, membershipRole: "owner", status: "active" },
+      { companyId, principalType: "user", principalId: deniedViewer, membershipRole: "member", status: "active" },
+    ]);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Private task with record mutation",
+      status: "in_progress",
+      visibility: "private",
+      createdByUserId: allowedViewer,
+      responsibleUserId: allowedViewer,
+    });
+
+    const server = createServer();
+    const wss = setupLiveEventsWebSocketServer(server, db, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => {
+        const who = req.headers["x-test-viewer"];
+        const userId = who === "denied" ? deniedViewer : allowedViewer;
+        return { userId, companyIds: [companyId] };
+      },
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`;
+    const allowedSocket = new WebSocket(url, { headers: { "x-test-viewer": "allowed" } });
+    const deniedSocket = new WebSocket(url, { headers: { "x-test-viewer": "denied" } });
+    const allowedMessages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    const deniedMessages: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+    allowedSocket.on("message", (bytes) => allowedMessages.push(JSON.parse(bytes.toString())));
+    deniedSocket.on("message", (bytes) => deniedMessages.push(JSON.parse(bytes.toString())));
+
+    try {
+      await Promise.all([once(allowedSocket, "open"), once(deniedSocket, "open")]);
+      publishLiveEvent({
+        companyId,
+        type: "activity.logged",
+        payload: {
+          action: "record.attachment_uploaded",
+          entityType: "record",
+          entityId: recordId,
+          details: {
+            sourceIssueId: issueId,
+            databaseId: randomUUID(),
+            databasePath: "finance/secret-budgets",
+            filename: "executive-salaries.pdf",
+          },
+        },
+      });
+      const barrierId = randomUUID();
+      publishLiveEvent({ companyId, type: "agent.status", payload: { agentId: barrierId, status: "idle" } });
+      await expect.poll(() => allowedMessages.some((m) => m.payload?.agentId === barrierId)).toBe(true);
+      await expect.poll(() => deniedMessages.some((m) => m.payload?.agentId === barrierId)).toBe(true);
+
+      const delivered = allowedMessages.find((m) => m.type === "activity.logged" && m.payload?.entityId === recordId);
+      expect(delivered?.payload).toMatchObject({
+        action: "record.attachment_uploaded",
+        entityType: "record",
+        entityId: recordId,
+        sourceIssueId: issueId,
+      });
+      expect(delivered?.payload).not.toHaveProperty("details");
+      expect(JSON.stringify(delivered)).not.toContain("finance/secret-budgets");
+      expect(JSON.stringify(delivered)).not.toContain("executive-salaries.pdf");
+
+      expect(deniedMessages.some((m) => m.type === "activity.logged" && m.payload?.entityId === recordId)).toBe(false);
+    } finally {
+      allowedSocket.terminate();
+      deniedSocket.terminate();
+      await Promise.all([...wss.clients].map((client) => {
+        const closed = new Promise<void>((resolve) => client.on("close", resolve));
+        client.terminate();
+        return closed;
+      }));
+      await new Promise<void>((resolve, reject) => (wss as typeof wss & { close(callback: (error?: Error) => void): void }).close((error) => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
 });

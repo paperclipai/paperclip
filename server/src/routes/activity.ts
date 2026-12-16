@@ -157,7 +157,9 @@ export function activityRoutes(db: Db) {
 
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
     const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
-    return { ...page, items: await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items) };
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
+    const items = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    return { ...page, items };
   }
 
   function hasAttributionFilters(query: z.infer<typeof agentActionAuditQuerySchema>) {
@@ -278,8 +280,9 @@ export function activityRoutes(db: Db) {
       dashboardUserId: req.actor.type === "board" ? req.actor.userId : null,
     };
     const listed = await svc.list(filters);
+    const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
     const [sanitized, named] = await Promise.all([
-      withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed),
+      redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle),
       svc.withActorNames(listed),
     ]);
     res.json(

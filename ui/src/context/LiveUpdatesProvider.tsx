@@ -2353,7 +2353,9 @@ function invalidateActivityQueries(
   }
 
   if (entityType === "record") {
-    const sourceIssueId = readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
+    const sourceIssueId =
+      readString(payload.sourceIssueId) ??
+      readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.records.all(companyId) });
     return;

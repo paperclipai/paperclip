@@ -91,6 +91,7 @@ export function TaskChatRecordActivityCard({
       return (
         <CleanupArchiveCard
           items={presentation.items}
+          totalCount={presentation.totalCount}
           onToggleRestore={companyId ? handleToggleRestore : undefined}
           pendingIds={pendingIds}
           errorsById={errorsById}

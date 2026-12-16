@@ -16,6 +16,13 @@ import {
   type RecordServiceActor,
 } from "./common.js";
 
+const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
+  "record",
+  "record_database",
+  "record_column",
+  "record_view",
+]);
+
 function redactRecordActivityDetails(
   details: Record<string, unknown> | null,
 ): Record<string, unknown> {
@@ -29,9 +36,10 @@ function redactRecordActivityDetails(
 }
 
 /**
- * Redacts restricted record metadata from `entityType === "record"` activity rows
- * whenever the requesting actor lacks `company_scope:read` or `"read"` permission
- * on the record's database. Preserves only `sourceIssueId` and `redacted: true`.
+ * Redacts restricted record metadata from record-related activity rows
+ * (`record`, `record_database`, `record_column`, `record_view`) whenever the
+ * requesting actor lacks `company_scope:read` or `"read"` permission on the
+ * record's database. Preserves only `sourceIssueId` and `redacted: true`.
  */
 export async function redactUnauthorizedRecordActivityRows<
   T extends {
@@ -45,7 +53,7 @@ export async function redactUnauthorizedRecordActivityRows<
   companyId: string,
   rows: T[],
 ): Promise<T[]> {
-  const recordRows = rows.filter((row) => row.entityType === "record");
+  const recordRows = rows.filter((row) => RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType));
   if (recordRows.length === 0) return rows;
 
   const isRestrictedKeyScope =
@@ -70,7 +78,7 @@ export async function redactUnauthorizedRecordActivityRows<
 
   if (!recordActor) {
     return rows.map((row) =>
-      row.entityType === "record"
+      RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType)
         ? { ...row, details: redactRecordActivityDetails(row.details) }
         : row,
     );
@@ -82,7 +90,9 @@ export async function redactUnauthorizedRecordActivityRows<
     const rawDbId = row.details?.databaseId;
     if (typeof rawDbId === "string" && isUuid(rawDbId)) {
       dbIdByRow.set(row, rawDbId);
-    } else if (isUuid(row.entityId)) {
+    } else if (row.entityType === "record_database" && isUuid(row.entityId)) {
+      dbIdByRow.set(row, row.entityId);
+    } else if (row.entityType === "record" && isUuid(row.entityId)) {
       missingRecordIds.add(row.entityId);
     }
   }
@@ -147,7 +157,7 @@ export async function redactUnauthorizedRecordActivityRows<
 
   let changed = false;
   const result = rows.map((row) => {
-    if (row.entityType !== "record") return row;
+    if (!RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType)) return row;
     const dbId = dbIdByRow.get(row);
     if (dbId && canReadByDbId.get(dbId) === true) {
       return row;

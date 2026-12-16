@@ -505,17 +505,29 @@ export function BulkMutationSummaryCard({
 
         {groups.map((group) => (
           <TabsContent key={group.id} value={group.id} className="mt-0">
-            <CompactRecordTable
-              columns={group.columns}
-              rows={group.rows.slice(0, 4)}
-              showMutationBadge
-            />
+            {group.rows.length > 0 ? (
+              <CompactRecordTable
+                columns={group.columns}
+                rows={group.rows.slice(0, 4)}
+                showMutationBadge
+              />
+            ) : (
+              <p className="px-3 py-3 text-xs text-muted-foreground sm:px-4">
+                Limited preview: {group.totalCount}{" "}
+                {group.totalCount === 1 ? "record" : "records"} updated in this
+                database (outside the latest 40-record preview).
+              </p>
+            )}
             <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
               <div className="flex flex-wrap items-center gap-2">
                 <ChatRecordDatabaseBreadcrumb database={group.database} />
                 {group.totalCount > group.rows.length ? (
                   <span className="font-mono">
-                    · Limited preview (latest {group.rows.length} of {group.totalCount})
+                    · Limited preview (
+                    {group.rows.length > 0
+                      ? `latest ${group.rows.length} of ${group.totalCount}`
+                      : `0 of ${group.totalCount} loaded`}
+                    )
                   </span>
                 ) : null}
               </div>
@@ -882,6 +894,7 @@ export function AssetGalleryRecordCard({
 
 export function CleanupArchiveCard({
   items,
+  totalCount,
   label,
   subtitle = "Archived records",
   onToggleRestore,
@@ -889,6 +902,7 @@ export function CleanupArchiveCard({
   errorsById,
 }: {
   items: ChatRecordCleanupItem[];
+  totalCount?: number;
   label?: string;
   subtitle?: string;
   onToggleRestore?: (id: string, restore: boolean) => Promise<void> | void;
@@ -929,9 +943,11 @@ export function CleanupArchiveCard({
     );
   };
 
+  const resolvedTotal = totalCount ?? items.length;
   const chipLabel =
     label ??
-    `${items.length} ${items.length === 1 ? "record" : "records"} archived`;
+    `${resolvedTotal} ${resolvedTotal === 1 ? "record" : "records"} archived`;
+  const isLimitedPreview = resolvedTotal > items.length;
 
   return (
     <ChatRecordCardShell testId="chat-record-cleanup" ariaLabel={chipLabel}>
@@ -1007,6 +1023,13 @@ export function CleanupArchiveCard({
           );
         })}
       </ul>
+      {isLimitedPreview ? (
+        <footer className="border-t border-border/70 px-3 py-2 text-xs text-muted-foreground sm:px-4">
+          <span className="font-mono">
+            Limited preview (latest {items.length} of {resolvedTotal} archived)
+          </span>
+        </footer>
+      ) : null}
     </ChatRecordCardShell>
   );
 }

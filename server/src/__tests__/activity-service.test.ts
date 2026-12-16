@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -24,6 +26,7 @@ import {
   records,
 } from "@paperclipai/db";
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { activityRoutes } from "../routes/activity.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -1853,6 +1856,166 @@ describeEmbeddedPostgres("activity service", () => {
       sourceIssueId: issueId,
       databasePath: "finance/secret-budgets",
       filename: "executive-salaries.pdf",
+    });
+  });
+
+  it("redacts restricted record and database metadata in company activity and agent audit routes", async () => {
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const agentId = randomUUID();
+    const restrictedDbId = randomUUID();
+    const openDbId = randomUUID();
+    const restrictedRecordId = randomUUID();
+    const openRecordId = randomUUID();
+    const memberUserId = `member-${randomUUID()}`;
+    const ownerUserId = `owner-${randomUUID()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Audit Redaction Co",
+      issuePrefix: `AR${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Audit Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+    });
+    await db.insert(authUsers).values([
+      { id: memberUserId, name: "Member", email: `${memberUserId}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+      { id: ownerUserId, name: "Owner", email: `${ownerUserId}@example.com`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: memberUserId,
+        membershipRole: "member",
+        status: "active",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: ownerUserId,
+        membershipRole: "owner",
+        status: "active",
+      },
+    ]);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Audit visibility issue",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(recordDatabases).values([
+      {
+        id: restrictedDbId,
+        companyId,
+        path: "finance/secret-budgets",
+        name: "Secret Budgets",
+        singularName: "Budget",
+        accessMode: "restricted",
+      },
+      {
+        id: openDbId,
+        companyId,
+        path: "marketing/campaigns",
+        name: "Campaigns",
+        singularName: "Campaign",
+        accessMode: "company_open",
+      },
+    ]);
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        action: "record.attachment_uploaded",
+        entityType: "record",
+        entityId: restrictedRecordId,
+        details: {
+          sourceIssueId: issueId,
+          databaseId: restrictedDbId,
+          databasePath: "finance/secret-budgets",
+          filename: "secret-payroll.pdf",
+          propertyKeys: ["salary"],
+        },
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        action: "record_database.updated",
+        entityType: "record_database",
+        entityId: restrictedDbId,
+        details: {
+          sourceIssueId: issueId,
+          databasePath: "finance/secret-budgets",
+          name: "Secret Budgets",
+        },
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        action: "record.created",
+        entityType: "record",
+        entityId: openRecordId,
+        details: {
+          sourceIssueId: issueId,
+          databaseId: openDbId,
+          databasePath: "marketing/campaigns",
+        },
+      },
+    ]);
+
+    const makeApp = (actorUserId: string, isOwner: boolean) => {
+      const app = express();
+      app.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          userId: actorUserId,
+          source: "session",
+          isInstanceAdmin: isOwner,
+          companyIds: [companyId],
+        };
+        next();
+      });
+      app.use("/api", activityRoutes(db));
+      return app;
+    };
+
+    const memberApp = makeApp(memberUserId, false);
+    const ownerApp = makeApp(ownerUserId, true);
+
+    // 1) Company-wide activity route
+    const memberActivityRes = await request(memberApp).get(`/api/companies/${companyId}/activity`);
+    expect(memberActivityRes.status).toBe(200);
+    const memberRestrictedRec = memberActivityRes.body.find((r: { entityId: string }) => r.entityId === restrictedRecordId);
+    const memberRestrictedDb = memberActivityRes.body.find((r: { entityId: string }) => r.entityId === restrictedDbId);
+    const memberOpenRec = memberActivityRes.body.find((r: { entityId: string }) => r.entityId === openRecordId);
+    expect(memberRestrictedRec?.details).toEqual({ sourceIssueId: issueId, redacted: true });
+    expect(memberRestrictedDb?.details).toEqual({ sourceIssueId: issueId, redacted: true });
+    expect(memberOpenRec?.details).toMatchObject({ databasePath: "marketing/campaigns" });
+
+    // 2) Agent audit route (actorScope=all for member, actorScope=agents for owner)
+    const memberAuditRes = await request(memberApp).get(`/api/companies/${companyId}/audit/agent-actions?actorScope=all`);
+    expect(memberAuditRes.status).toBe(200);
+    expect(JSON.stringify(memberAuditRes.body)).not.toContain("secret-payroll.pdf");
+    expect(JSON.stringify(memberAuditRes.body)).not.toContain("finance/secret-budgets");
+
+    const ownerAuditRes = await request(ownerApp).get(`/api/companies/${companyId}/audit/agent-actions?actorScope=agents`);
+    expect(ownerAuditRes.status).toBe(200);
+    const ownerRestrictedRec = ownerAuditRes.body.items.find((r: { entityId: string }) => r.entityId === restrictedRecordId);
+    expect(ownerRestrictedRec?.details).toMatchObject({
+      databasePath: "finance/secret-budgets",
+      filename: "secret-payroll.pdf",
     });
   });
 });

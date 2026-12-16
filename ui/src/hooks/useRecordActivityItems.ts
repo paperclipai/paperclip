@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import type {
   ActivityEvent,
@@ -63,14 +63,19 @@ export function useRecordActivityItems(
     };
   }, [receipts]);
 
-  const recordResults = useQueries({
-    queries: recordIds.map((recordId) => ({
-      queryKey: queryKeys.records.detail(companyId ?? "", recordId),
-      queryFn: () => recordsApi.getRecord(companyId!, recordId, { includeArchived: true }),
-      enabled: Boolean(companyId),
-      staleTime: 30_000,
-    })),
-    combine: (results: UseQueryResult<CompanyRecordDetail>[]) => {
+  const recordQueries = useMemo(
+    () =>
+      recordIds.map((recordId) => ({
+        queryKey: queryKeys.records.detail(companyId ?? "", recordId),
+        queryFn: () => recordsApi.getRecord(companyId!, recordId, { includeArchived: true }),
+        enabled: Boolean(companyId),
+        staleTime: 30_000,
+      })),
+    [companyId, recordIds],
+  );
+
+  const combineRecordResults = useCallback(
+    (results: UseQueryResult<CompanyRecordDetail>[]) => {
       const records = new Map<string, CompanyRecordDetail>();
       const redacted = new Set<string>(preRedactedIds);
       results.forEach((result, idx) => {
@@ -86,6 +91,12 @@ export function useRecordActivityItems(
       });
       return { records, redacted };
     },
+    [recordIds, preRedactedIds],
+  );
+
+  const recordResults = useQueries({
+    queries: recordQueries,
+    combine: combineRecordResults,
   });
 
   // Also include any databaseIds discovered from hydrated records.
@@ -97,23 +108,38 @@ export function useRecordActivityItems(
     return Array.from(set);
   }, [databaseIds, recordResults.records]);
 
-  const databasesById = useQueries({
-    queries: allDatabaseIds.map((dbId) => ({
-      queryKey: queryKeys.records.database(companyId ?? "", dbId, false),
-      queryFn: () => recordsApi.getDatabase(companyId!, dbId),
-      enabled: Boolean(companyId),
-      staleTime: 60_000,
-    })),
-    combine: (results: UseQueryResult<RecordDatabaseDetail>[]) => {
-      const map = new Map<string, RecordDatabaseDetail>();
+  const databaseQueries = useMemo(
+    () =>
+      allDatabaseIds.map((dbId) => ({
+        queryKey: queryKeys.records.database(companyId ?? "", dbId, false),
+        queryFn: () => recordsApi.getDatabase(companyId!, dbId),
+        enabled: Boolean(companyId),
+        staleTime: 60_000,
+      })),
+    [allDatabaseIds, companyId],
+  );
+
+  const combineDatabaseResults = useCallback(
+    (results: UseQueryResult<RecordDatabaseDetail>[]) => {
+      const databases = new Map<string, RecordDatabaseDetail>();
+      const redactedDatabases = new Set<string>();
       results.forEach((result, idx) => {
         const id = allDatabaseIds[idx];
-        if (id && result.isSuccess && result.data) {
-          map.set(id, result.data);
+        if (!id) return;
+        if (result.error && isRedactedError(result.error)) {
+          redactedDatabases.add(id);
+        } else if (result.data) {
+          databases.set(id, result.data);
         }
       });
-      return map;
+      return { databases, redactedDatabases };
     },
+    [allDatabaseIds],
+  );
+
+  const databaseResults = useQueries({
+    queries: databaseQueries,
+    combine: combineDatabaseResults,
   });
 
   return useMemo(
@@ -121,9 +147,16 @@ export function useRecordActivityItems(
       buildRecordActivityItems(
         events,
         recordResults.records,
-        databasesById,
+        databaseResults.databases,
         recordResults.redacted,
+        databaseResults.redactedDatabases,
       ),
-    [events, recordResults.records, recordResults.redacted, databasesById],
+    [
+      events,
+      recordResults.records,
+      recordResults.redacted,
+      databaseResults.databases,
+      databaseResults.redactedDatabases,
+    ],
   );
 }

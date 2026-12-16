@@ -289,6 +289,52 @@ describe("ChatRecordCards", () => {
     expect(el.textContent).toContain("Limited preview (latest 5)");
   });
 
+  it("shows total archived count and limited-preview footer in CleanupArchiveCard when totalCount exceeds items", () => {
+    const el = mount(
+      <CleanupArchiveCard
+        totalCount={45}
+        items={[
+          {
+            id: "old-1",
+            title: "Old Demo Stub",
+            databasePath: "marketing/campaigns",
+            reason: "Archived during this run",
+            archivedAt: "1:20 PM",
+          },
+        ]}
+      />,
+    );
+    expect(el.textContent).toContain("45 records archived");
+    expect(el.textContent).toContain("Limited preview (latest 1 of 45 archived)");
+  });
+
+  it("renders a limited-preview message in BulkMutationSummaryCard when a database group has 0 hydrated rows", () => {
+    const el = mount(
+      <BulkMutationSummaryCard
+        headline="Updated 45 records across 2 databases"
+        groups={[
+          {
+            id: "g-unhydrated",
+            database: {
+              path: "marketing/assets",
+              name: "Assets",
+              singularName: "Asset",
+              href: "/records/marketing/assets",
+            },
+            createdCount: 5,
+            updatedCount: 0,
+            archivedCount: 0,
+            columns: [],
+            rows: [],
+            totalCount: 5,
+          },
+        ]}
+      />,
+    );
+    expect(el.textContent).toContain("Limited preview: 5 records updated in this database");
+    expect(el.textContent).toContain("Limited preview (0 of 5 loaded)");
+  });
+
   it("renders redacted RecordEdgeNoticeCard", () => {
     const el = mount(
       <RecordEdgeNoticeCard
