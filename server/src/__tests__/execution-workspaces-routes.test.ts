@@ -77,6 +77,12 @@ vi.mock("../services/workspace-runtime.js", async (importActual) => {
   };
 });
 
+vi.mock("../services/instance-settings.js", () => ({
+  instanceSettingsService: () => ({
+    getExperimental: async () => ({ enableManagedSandboxOnly: false }),
+  }),
+}));
+
 function createApp(actor: Record<string, unknown> = {
   type: "board",
   userId: "local-board",

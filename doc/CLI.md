@@ -452,8 +452,10 @@ Notes:
   or `/api/agents/me` and then reads only that scoped company.
 - `company create` requires board/instance-admin authentication because it is
   an instance-wide setup command.
-- Deletion is server-gated by `PAPERCLIP_ENABLE_COMPANY_DELETION`.
-- With agent authentication, company deletion is company-scoped. Use the current company ID/prefix (for example via `--company-id` or `PAPERCLIP_COMPANY_ID`), not another company.
+- `company delete` needs the company `owner` role, and `company archive` needs
+  `owner` or `admin`. Instance admins and the local board can do both. A board
+  API key has its user's role, and agents can do neither.
+- `PAPERCLIP_ENABLE_COMPANY_DELETION=false` makes the server refuse deletion for everyone.
 
 ## Issue Commands
 

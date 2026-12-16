@@ -139,7 +139,7 @@ const routeCases = [
     TEST_SIDE_BRANCH_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     TEST_SYNTHETIC_BASE_REF_PARENT_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   }],
-  ["base history lookup unavailable", { TEST_COMPARE_FAIL: "1" }],
+  ["base history lookup unavailable", { TEST_LIVE_BASE_REF_SHA: "7777777777777777777777777777777777777777", TEST_COMPARE_FAIL: "1" }],
   ["disabled AWS", { AWS_CI_ENABLED: "false" }],
   ["missing AWS variables", { AWS_CI_ENABLED: "", TRUSTED_USER_IDS: "" }],
   ["unlisted author", { EVENT_PR_AUTHOR_ID: "99999999" }],
@@ -163,7 +163,7 @@ const routeCases = [
   ["owner rerun validates its own attempt", { RUN_ATTEMPT: "2", TEST_RUN_ATTEMPT: "2" }, awsRunner],
   ["missing base", { EVENT_BASE_REF: "" }],
   ["wrong base repository", { EVENT_BASE_REPOSITORY_ID: "999999999" }],
-  ["replaced base ancestry", { TEST_BASE_COMPARISON_MERGE_BASE_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }],
+  ["replaced base ancestry", { TEST_LIVE_BASE_REF_SHA: "7777777777777777777777777777777777777777", TEST_BASE_COMPARISON_MERGE_BASE_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }],
   ["stale head", { TEST_PR_HEAD_SHA: "3333333333333333333333333333333333333333" }],
   ["event merge has the wrong head", { TEST_EVENT_MERGE_HEAD_SHA: "3333333333333333333333333333333333333333" }],
   ["stacked base with wrong parent", { ...stackedBase, TEST_SYNTHETIC_BASE_REF_PARENT_SHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }],
@@ -553,4 +553,20 @@ test("merge_group runner routing and placement decisions", () => {
     PR_BASE_REF: "",
     TEST_COMPARE_FILES: files("server/src/index.ts"),
   }).full_ci, "true");
+});
+
+test("ci-routing deduplicates trusted master SHA and batches planner files via GraphQL", () => {
+  const planScript = stepScript("Plan affected CI tasks from trusted definitions");
+  assert.match(planScript, /RUNNER_TEMP\/trusted-master-sha/);
+  assert.match(planScript, /gh api graphql/);
+  assert.doesNotMatch(planScript, /\/contents\/\$file/);
+
+  const profileScript = stepScript("Authorize CODEOWNERS CI profiling");
+  assert.match(profileScript, /RUNNER_TEMP\/trusted-master-sha/);
+  assert.match(profileScript, /RUNNER_TEMP\/aws-ci-owners\.mjs/);
+
+  assert.equal(
+    executeStep("Validate PR identity and select runner", { TEST_COMPARE_FAIL: "1" }).runner,
+    awsRunner,
+  );
 });

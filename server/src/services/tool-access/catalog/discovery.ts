@@ -2,6 +2,7 @@ import { assertSupportedConnection } from "../connections/setup-policy.js";
 import { isAwsMcpConnection } from "../../connectors/aws/mcp-credentials.js";
 import { usesClientCredentials } from "../oauth/client-credentials.js";
 import { vercelCredentialFor, vercelConnectResourcesFor } from "../vercel-credentials.js";
+import { destinationsAfterDiscovery, lockConnectionAddress } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import type { ActorInfo } from "../types.js";
 import { createOAuthDiscovery } from "../oauth/discovery.js";
@@ -462,41 +463,49 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
           authenticate,
         );
         if (endpoints) {
-          const nextConfig = {
-            ...connection.config,
-            oauth: {
-              ...oauthConfig(connection),
-              provider: endpoints.provider,
-              authorizationUrl: endpoints.authorizationUrl,
-              tokenUrl: endpoints.tokenUrl,
-              registrationUrl: endpoints.registrationUrl ?? null,
-              metadataUrl: endpoints.metadataUrl ?? null,
-              scopes: endpoints.scopes,
-              codeChallengeMethodsSupported:
-                endpoints.codeChallengeMethodsSupported ?? [],
-              tokenEndpointAuthMethodsSupported:
-                endpoints.tokenEndpointAuthMethodsSupported ?? [],
-              grantType: endpoints.grantType ?? "authorization_code",
-              issuer: endpoints.issuer ?? null,
-              resource: endpoints.resource ?? null,
-              clientIdMetadataDocumentSupported:
-                endpoints.clientIdMetadataDocumentSupported === true,
-              issParameterSupported: endpoints.issParameterSupported === true,
-              discoveredAt: new Date().toISOString(),
-            },
-          };
-          await db
-            .update(toolConnections)
-            .set({
-              // Record the discovered auth kind now, so a URL-only connection that
-              // is waiting on sign-in reads as OAuth everywhere rather than
-              // falling back to `authKind: none` semantics.
-              authKind: "oauth",
-              config: nextConfig,
-              transportConfig: nextConfig,
-              updatedAt: new Date(),
-            })
-            .where(eq(toolConnections.id, connection.id));
+          await db.transaction(async (tx) => {
+            const locked = await lockConnectionAddress(tx, connection);
+            if (!locked) return;
+            const nextConfig = {
+              ...locked.config,
+              oauth: {
+                ...oauthConfig(locked),
+                provider: endpoints.provider,
+                authorizationUrl: endpoints.authorizationUrl,
+                tokenUrl: endpoints.tokenUrl,
+                registrationUrl: endpoints.registrationUrl ?? null,
+                metadataUrl: endpoints.metadataUrl ?? null,
+                scopes: endpoints.scopes,
+                codeChallengeMethodsSupported:
+                  endpoints.codeChallengeMethodsSupported ?? [],
+                tokenEndpointAuthMethodsSupported:
+                  endpoints.tokenEndpointAuthMethodsSupported ?? [],
+                grantType: endpoints.grantType ?? "authorization_code",
+                issuer: endpoints.issuer ?? null,
+                resource: endpoints.resource ?? null,
+                clientIdMetadataDocumentSupported:
+                  endpoints.clientIdMetadataDocumentSupported === true,
+                issParameterSupported: endpoints.issParameterSupported === true,
+                discoveredAt: new Date().toISOString(),
+              },
+            };
+            // Refuses a sign-in server that may not receive this connection's
+            // tokens, and records an accepted one so later use still matches.
+            const credentialDestinations = await destinationsAfterDiscovery(tx, locked, nextConfig);
+            await tx
+              .update(toolConnections)
+              .set({
+                credentialDestinations,
+                // Record the discovered auth kind now, so a URL-only connection that
+                // is waiting on sign-in reads as OAuth everywhere rather than
+                // falling back to `authKind: none` semantics.
+                authKind: "oauth",
+                config: nextConfig,
+                transportConfig: nextConfig,
+                updatedAt: new Date(),
+              })
+              .where(eq(toolConnections.id, locked.id));
+          });
         }
         throw unprocessable("This app needs you to sign in.", {
           code: "oauth_challenge",

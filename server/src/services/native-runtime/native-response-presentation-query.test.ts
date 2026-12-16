@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -642,5 +642,18 @@ describe.skipIf(!support.supported)("native response presentation query optimiza
 
     expect(pageSizes).toEqual([100, 15]);
     expect(collected).toEqual(expectedIds);
+
+    await readNativeResponsePresentationCandidates(db, { companyId, runId: expectedIds[0] });
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      const firstPage = await readNativeResponsePresentationCandidates(db, { companyId });
+      const secondPage = await readNativeResponsePresentationCandidates(db, { companyId }, firstPage[firstPage.length - 1]!.id);
+      const exactRun = await readNativeResponsePresentationCandidates(db, { companyId, runId: expectedIds[0] });
+      expect(firstPage.length + secondPage.length).toBe(expectedIds.length);
+      expect(exactRun.map((row) => row.id)).toEqual([expectedIds[0]]);
+      expect(selectSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSpy.mockRestore();
+    }
   }, 60_000);
 });

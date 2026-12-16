@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "slug": "rocket-reach",
+  "name": "RocketReach",
+  "description": "Search professional profiles and companies, check credit balances, and enrich verified contact emails, phone numbers, and firmographics with RocketReach from your Paperclip agents.",
+  "categories": [
+    "data",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/rocket-reach.png"
+  },
+  "urlPatterns": [
+    "https://rocketreach.co/*",
+    "https://api.rocketreach.co/*"
+  ],
+  "docsUrl": "https://rocketreach.co/api/docs",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "rocket_reach_check_person_status",
+      "rocket_reach_get_account",
+      "rocket_reach_lookup_company",
+      "rocket_reach_lookup_person",
+      "rocket_reach_search_companies",
+      "rocket_reach_search_people"
+    ]
+  },
+  "agentInstructions": {
+    "id": "rocket-reach-default-v1",
+    "version": 1,
+    "text": "When working with RocketReach:\n- Check account credit balances and use zero-credit person or company search previews first to narrow down target profiles before running credit-consuming lookups.\n- Only enrich a person or company when the user explicitly needs verified contact details or full firmographics.\n- Reuse returned RocketReach profile IDs when polling asynchronous lookup status."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect RocketReach",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect RocketReach REST API v2 with your API key from RocketReach Account Settings -> API.",
+      "defaults": {
+        "serverUrl": "https://api.rocketreach.co/api/v2"
+      },
+      "guidanceMd": "Copy your API key from [RocketReach Account Settings -> API](https://rocketreach.co/account). Paperclip stores the key in its encrypted vault and authenticates against `https://api.rocketreach.co/api/v2`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "RocketReach API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your RocketReach API key",
+          "secret": true,
+          "helperMd": "Copy your API key from RocketReach Account Settings -> API."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://rocketreach.co/account",
+        "docs": "https://rocketreach.co/api/docs"
+      }
+    }
+  ]
+}
