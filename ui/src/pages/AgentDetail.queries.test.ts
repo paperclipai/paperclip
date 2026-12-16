@@ -6,7 +6,7 @@ import {
   agentDetailHeartbeatsQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
   selectAgentOverviewRecentIssues,
-} from "./AgentDetail";
+} from "./agent-detail/overview-queries";
 
 describe("AgentDetail overview query bounds", () => {
   it("bounds participantAgentId recent-tasks query to updated desc with limit so the server uses the seed_top fast path", async () => {
@@ -35,7 +35,7 @@ describe("AgentDetail overview query bounds", () => {
     expect(OVERVIEW_RECENT_TASKS_LIMIT).toBe(5);
   });
 
-  it("uses summary=true and a summary-scoped query key for overview heartbeats, and full list for run-detail", async () => {
+  it("uses summary=true with overview freshness settings on overview, and preserves default freshness on run-detail", async () => {
     const listHeartbeats = vi.fn().mockResolvedValue([]);
 
     const overviewOptions = agentDetailHeartbeatsQueryOptions({
@@ -68,6 +68,8 @@ describe("AgentDetail overview query bounds", () => {
       listHeartbeats,
     });
     expect(runDetailOptions.queryKey).toEqual(queryKeys.heartbeats("company-1", "agent-1"));
+    expect("staleTime" in runDetailOptions).toBe(false);
+    expect("refetchOnWindowFocus" in runDetailOptions).toBe(false);
     await runDetailOptions.queryFn();
     expect(listHeartbeats).toHaveBeenCalledWith(
       "company-1",

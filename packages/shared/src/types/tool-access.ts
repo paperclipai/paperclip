@@ -953,14 +953,9 @@ export interface ToolProfileEffectiveSummary {
   installedConnections: ToolConnection[];
 }
 
-export interface ToolProfileEffectiveSummaryView {
-  agentId: string;
-  profiles: ToolProfileWithDetails[];
-  entries: ToolProfileEntry[];
-  bindings: ToolProfileBinding[];
+export interface ToolProfileEffectiveSummaryView
+  extends Omit<ToolProfileEffectiveSummary, "allowedTools"> {
   allowedTools: ToolCatalogSummaryEntry[];
-  allowedToolNames: string[];
-  installedConnections: ToolConnection[];
 }
 
 export interface ToolPolicy {
