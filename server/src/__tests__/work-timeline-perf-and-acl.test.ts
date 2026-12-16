@@ -454,7 +454,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
 
     // 2) Under a forced generic prepared plan (PREPARE + EXPLAIN EXECUTE), the live partial
     // index and created_at range index still match with zero filtered historical rows.
-    const planDb = createDb(tempDb!.connectionString, { max: 1 });
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     let genericPlanTree: Record<string, unknown>;
     try {
       genericPlanTree = await explainGenericPlanTree(planDb, {
