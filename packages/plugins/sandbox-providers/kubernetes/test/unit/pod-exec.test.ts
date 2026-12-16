@@ -99,6 +99,44 @@ describe("exec socket setup", () => {
     expect(execAttempts).toBe(1);
   });
 
+  it("stops after four retryable connect failures", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    scriptedOpen = async () => {
+      throw Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:443"), {
+        code: "ECONNREFUSED",
+        syscall: "connect",
+      });
+    };
+
+    const result = expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 10_000),
+    ).rejects.toThrow("ECONNREFUSED");
+    await vi.runAllTimersAsync();
+    await result;
+    expect(execAttempts).toBe(4);
+    vi.useRealTimers();
+  });
+
+  it("stops retrying when the exec timeout expires during backoff", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    scriptedOpen = async () => {
+      throw Object.assign(new Error("connect ETIMEDOUT 10.0.0.1:443"), {
+        code: "ETIMEDOUT",
+        syscall: "connect",
+      });
+    };
+
+    const result = expect(
+      execInPod(KC, "ns", "pod", "agent", ["true"], undefined, 100),
+    ).rejects.toThrow("timed out after 100ms");
+    await vi.advanceTimersByTimeAsync(100);
+    await result;
+    expect(execAttempts).toBe(1);
+    vi.useRealTimers();
+  });
+
   it("closes a socket that opens after the exec timeout", async () => {
     let closed = false;
     scriptedOpen = () => new Promise((resolve) => {
