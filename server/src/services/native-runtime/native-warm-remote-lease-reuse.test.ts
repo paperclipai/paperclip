@@ -12,6 +12,7 @@ import * as assignedMcpModule from "./assigned-mcp-tools.js";
 import * as codexRunnerModule from "./native-codex-runner.js";
 import * as controllerRecovery from "./native-controller-recovery.js";
 import * as credentialWritebackModule from "./native-credential-writeback.js";
+import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
 import {
   executePaperclipNativeSession,
   scopedRunnerdStateRoot,
@@ -37,47 +38,104 @@ afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
 });
 
-function createLeaseDb(
-  execution: NativeExecutionInput,
-  lease: { leaseId: string; providerLeaseId: string },
-  previous?: NativeExecutionInput,
-) {
-  const coordinator = {
-    runId: execution.binding.runId,
-    companyId: execution.binding.companyId,
-    issueId: execution.binding.issueId,
-    attempt: 0,
-    phase: "observed",
-    leaseOwner: null,
-    leaseExpiresAt: null,
-    resultId: null,
-    controllerBootId: null,
-    controllerGeneration: 0,
-    failureDetail: null,
+type LeaseRecord = {
+  id: string;
+  companyId: string;
+  heartbeatRunId: string;
+  provider: string;
+  providerLeaseId: string;
+  metadata: Record<string, unknown>;
+};
+
+function extractMatchedLeaseId(condition: unknown, knownIds: readonly string[]): string | null {
+  const visited = new Set<unknown>();
+  const stack: unknown[] = [condition];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || visited.has(current)) continue;
+    if (typeof current === "string") {
+      if (knownIds.includes(current)) return current;
+      continue;
+    }
+    if (typeof current !== "object") continue;
+    visited.add(current);
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    for (const value of Object.values(current as Record<string, unknown>)) {
+      stack.push(value);
+    }
+  }
+  return null;
+}
+
+function createSharedSandboxDb(initialLeases: LeaseRecord[]) {
+  const leasesById = new Map<string, LeaseRecord>(initialLeases.map(row => [row.id, row]));
+  const updatedLeaseIds: string[] = [];
+  let currentExecution: NativeExecutionInput | null = null;
+  let previousExecution: NativeExecutionInput | undefined;
+  let currentLeaseId = initialLeases[0]!.id;
+  let coordinator: Record<string, unknown> = {};
+
+  const setActiveTurn = (
+    execution: NativeExecutionInput,
+    leaseId: string,
+    previous?: NativeExecutionInput,
+  ) => {
+    currentExecution = execution;
+    previousExecution = previous;
+    currentLeaseId = leaseId;
+    coordinator = {
+      runId: execution.binding.runId,
+      companyId: execution.binding.companyId,
+      issueId: execution.binding.issueId,
+      attempt: 0,
+      phase: "observed",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      resultId: null,
+      controllerBootId: null,
+      controllerGeneration: 0,
+      failureDetail: null,
+    };
   };
-  const makeChain = (rows: unknown[]) => {
+
+  const makeChain = (rows: unknown[], onWhere?: (condition: unknown) => unknown[]) => {
+    let resolvedRows = rows;
     const chain: Record<string, unknown> = {
-      where: () => chain,
+      where: (condition: unknown) => {
+        if (onWhere) resolvedRows = onWhere(condition);
+        return chain;
+      },
       innerJoin: () => chain,
       leftJoin: () => chain,
       orderBy: () => chain,
       for: () => chain,
       limit: () => chain,
-      then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => Promise.resolve(rows).then(resolve, reject),
+      then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+        Promise.resolve(resolvedRows).then(resolve, reject),
     };
     return chain;
   };
+
   const db = {
     execute: async () => [],
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
     select: (fields?: Record<string, unknown>) => ({
       from: (table: unknown) => {
+        const execution = currentExecution!;
         if (table === nativeRunFinalizations) return makeChain([coordinator]);
         if (table === heartbeatRuns) {
-          if (previous && fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson && !fields?.nativeIssueId) {
+          if (
+            previousExecution &&
+            fields?.status === heartbeatRuns.status &&
+            fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson &&
+            !fields?.nativeIssueId
+          ) {
             return makeChain([{
               status: "succeeded",
-              runnerProfileJson: { nativeExecutionInput: previous },
+              runnerProfileJson: { nativeExecutionInput: previousExecution },
             }]);
           }
           if (fields?.runId === heartbeatRuns.id || fields?.run === heartbeatRuns) {
@@ -105,13 +163,12 @@ function createLeaseDb(
           }]);
         }
         if (table === environmentLeases) {
-          return makeChain([{
-            id: lease.leaseId,
-            companyId: execution.binding.companyId,
-            provider: "paperclip-sandbox",
-            providerLeaseId: lease.providerLeaseId,
-            metadata: {},
-          }]);
+          const defaultRow = leasesById.get(currentLeaseId);
+          return makeChain(defaultRow ? [defaultRow] : [], condition => {
+            const matchedId = extractMatchedLeaseId(condition, [...leasesById.keys()]);
+            const row = matchedId ? leasesById.get(matchedId) : defaultRow;
+            return row ? [row] : [];
+          });
         }
         if (table === issues) {
           return makeChain([{ id: execution.binding.issueId, companyId: execution.binding.companyId, conversationAgentId: null }]);
@@ -128,19 +185,36 @@ function createLeaseDb(
     }),
     update: (table: unknown) => ({
       set: (values: Record<string, unknown>) => ({
-        where: () => ({
+        where: (condition: unknown) => ({
           returning: async () => {
             if (table === nativeRunFinalizations) {
               Object.assign(coordinator, values);
               return [coordinator];
             }
-            return [{ id: execution.binding.runId }];
+            if (table === environmentLeases) {
+              const matchedId = extractMatchedLeaseId(condition, [...leasesById.keys()]);
+              if (!matchedId) return [];
+              const existing = leasesById.get(matchedId);
+              if (!existing) return [];
+              if (values.metadata && typeof values.metadata === "object") {
+                existing.metadata = values.metadata as Record<string, unknown>;
+              }
+              updatedLeaseIds.push(matchedId);
+              return [{ id: matchedId }];
+            }
+            return [{ id: currentExecution!.binding.runId }];
           },
         }),
       }),
     }),
   };
-  return db as unknown as Db;
+
+  return {
+    db: db as unknown as Db,
+    leasesById,
+    updatedLeaseIds,
+    setActiveTurn,
+  };
 }
 
 function createSandboxExecution(cwd: string, suffix: string, runId: string): NativeExecutionInput {
@@ -176,18 +250,50 @@ function createSandboxExecution(cwd: string, suffix: string, runId: string): Nat
   } as unknown as NativeExecutionInput;
 }
 
-function makeSandboxRunner(label: string) {
+function makeSandboxRunner(label: string, checkpointState?: { runnerInstanceId: string; normalizedSessionId: string }) {
   return {
     label,
-    execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })),
+    execute: vi.fn(async (input: { args?: string[] }) => {
+      const script = input.args?.[1] ?? "";
+      if (checkpointState && script.includes("base64 <")) {
+        if (script.includes("runner-state.json")) {
+          const payload = JSON.stringify({
+            runnerInstanceId: checkpointState.runnerInstanceId,
+            normalizedSessionId: checkpointState.normalizedSessionId,
+            lifecycle: "suspended",
+          });
+          return { exitCode: 0, stdout: Buffer.from(payload, "utf8").toString("base64"), stderr: "", timedOut: false };
+        }
+        const providerPayload = JSON.stringify({
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "session_open",
+          threadId: "codex-thread-1",
+          providerSessionId: "provider-session-1",
+          activeProviderTurnId: null,
+          ambiguousTurnStartPending: false,
+          config: { provider: "codex", driver: "codex_app_server" },
+        });
+        return { exitCode: 0, stdout: Buffer.from(providerPayload, "utf8").toString("base64"), stderr: "", timedOut: false };
+      }
+      return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+    }),
     spawn: vi.fn(),
     syncIn: vi.fn(async () => undefined),
-    syncOut: vi.fn(async () => undefined),
+    syncOut: vi.fn(async (operations: Array<{ files?: Array<{ targetPath?: string }> }>) => {
+      for (const operation of operations) {
+        for (const file of operation.files ?? []) {
+          if (file.targetPath) {
+            await mkdir(file.targetPath, { recursive: true });
+            await writeFile(join(file.targetPath, "state.json"), JSON.stringify({ ok: true }), "utf8");
+          }
+        }
+      }
+    }),
   };
 }
 
 describe("executePaperclipNativeSession remote sandbox provider-lease warm attach", () => {
-  it("hits fast path when Turn 2 gets a new environment_leases id for the same providerLeaseId, rebinds remote runner, and falls back on refreshTools", async () => {
+  it("hits fast path when Turn 2 gets a new environment_leases id for the same providerLeaseId, rebinds remote runner and checkpoint stamp, and falls back on refreshTools", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-remote-lease-reuse-"));
     tempDirs.push(root);
     await mkdir(join(root, "state"), { recursive: true });
@@ -201,6 +307,19 @@ describe("executePaperclipNativeSession remote sandbox provider-lease warm attac
     vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
     vi.spyOn(runtimeApi, "resolveLocalRuntimeApiUrl").mockReturnValue("http://127.0.0.1:3100");
     vi.spyOn(codexRunnerModule, "resolveRemotePaperclipRunnerBinary").mockResolvedValue(fakeRunnerBinary);
+
+    type AttachmentContext = Parameters<NativeRunnerAttachmentRegistry["set"]>[2];
+    const registeredAttachments = new Map<string, AttachmentContext>();
+    const origRegistrySet = NativeRunnerAttachmentRegistry.prototype.set;
+    vi.spyOn(NativeRunnerAttachmentRegistry.prototype, "set").mockImplementation(function (
+      this: NativeRunnerAttachmentRegistry,
+      scope: string,
+      runId: string,
+      context: AttachmentContext,
+    ) {
+      registeredAttachments.set(runId, context);
+      return origRegistrySet.call(this, scope, runId, context);
+    });
 
     const mcpCloseCalls: ReturnType<typeof vi.fn>[] = [];
     vi.spyOn(assignedMcpModule, "getAssignedMcpGateway").mockReturnValue({} as never);
@@ -268,8 +387,38 @@ describe("executePaperclipNativeSession remote sandbox provider-lease warm attac
       };
     });
 
+    const sharedDb = createSharedSandboxDb([
+      {
+        id: "lease-1",
+        companyId: turn1.binding.companyId,
+        heartbeatRunId: turn1.binding.runId,
+        provider: "paperclip-sandbox",
+        providerLeaseId: "sbx-codie-1",
+        metadata: {},
+      },
+      {
+        id: "lease-2",
+        companyId: turn2.binding.companyId,
+        heartbeatRunId: turn2.binding.runId,
+        provider: "paperclip-sandbox",
+        providerLeaseId: "sbx-codie-1",
+        metadata: {},
+      },
+      {
+        id: "lease-3",
+        companyId: turn3.binding.companyId,
+        heartbeatRunId: turn3.binding.runId,
+        provider: "paperclip-sandbox",
+        providerLeaseId: "sbx-codie-1",
+        metadata: {},
+      },
+    ]);
+
     const runner1 = makeSandboxRunner("runner-1");
-    const runner2 = makeSandboxRunner("runner-2");
+    const runner2 = makeSandboxRunner("runner-2", {
+      runnerInstanceId: `runner-${suffix}`,
+      normalizedSessionId: turn2.session.normalizedSessionId ?? "",
+    });
     const runner3 = makeSandboxRunner("runner-3");
 
     const makeSandboxTarget = (
@@ -309,11 +458,12 @@ describe("executePaperclipNativeSession remote sandbox provider-lease warm attac
       } as never,
     };
 
+    sharedDb.setActiveTurn(turn1, "lease-1");
     await executePaperclipNativeSession({
       ...sharedOptions,
       runnerEnvironment: baseEnv,
       runnerExecutionTarget: makeSandboxTarget("lease-1", "sbx-codie-1", "created", runner1) as never,
-      db: createLeaseDb(turn1, { leaseId: "lease-1", providerLeaseId: "sbx-codie-1" }),
+      db: sharedDb.db,
       execution: turn1,
     });
     expect(createMcpSpy).toHaveBeenCalledTimes(1);
@@ -321,11 +471,12 @@ describe("executePaperclipNativeSession remote sandbox provider-lease warm attac
     expect(credentialWritebackSpy.mock.calls[0]?.[0]?.remote?.runner).toBe(runner1);
     expect(mcpCloseCalls[0]).not.toHaveBeenCalled();
 
+    sharedDb.setActiveTurn(turn2, "lease-2", turn1);
     await executePaperclipNativeSession({
       ...sharedOptions,
       runnerEnvironment: baseEnv,
       runnerExecutionTarget: makeSandboxTarget("lease-2", "sbx-codie-1", "resumed", runner2) as never,
-      db: createLeaseDb(turn2, { leaseId: "lease-2", providerLeaseId: "sbx-codie-1" }, turn1),
+      db: sharedDb.db,
       execution: turn2,
     });
     expect(observedExistingSessions[1]).toBe(warmSession);
@@ -334,12 +485,38 @@ describe("executePaperclipNativeSession remote sandbox provider-lease warm attac
     expect(credentialWritebackSpy.mock.calls[1]?.[0]?.remote?.runner).toBe(runner2);
     expect(mcpCloseCalls[0]).not.toHaveBeenCalled();
 
+    const turn2Attachment = registeredAttachments.get(turn2.binding.runId);
+    expect(turn2Attachment?.checkpoint).toBeDefined();
+    runner1.execute.mockImplementation(async () => {
+      throw new Error("stale_runner_1_must_not_be_used");
+    });
+    runner1.syncOut.mockImplementation(async () => {
+      throw new Error("stale_runner_1_sync_out_must_not_be_used");
+    });
+    runner1.execute.mockClear();
+    runner1.syncOut.mockClear();
+    runner2.execute.mockClear();
+    runner2.syncOut.mockClear();
+
+    await turn2Attachment!.checkpoint!("settled");
+
+    expect(runner1.execute).not.toHaveBeenCalled();
+    expect(runner1.syncOut).not.toHaveBeenCalled();
+    expect(runner2.execute).toHaveBeenCalled();
+    expect(runner2.syncOut).toHaveBeenCalled();
+    expect(sharedDb.updatedLeaseIds).toEqual(["lease-2"]);
+    expect(sharedDb.leasesById.get("lease-1")?.metadata.nativeHarnessBackup).toBeUndefined();
+    expect(sharedDb.leasesById.get("lease-2")?.metadata.nativeHarnessBackup).toMatchObject({
+      authorizedProviderLeaseId: "sbx-codie-1",
+    });
+
+    sharedDb.setActiveTurn(turn3, "lease-3", turn2);
     await executePaperclipNativeSession({
       ...sharedOptions,
       refreshTools: true,
       runnerEnvironment: baseEnv,
       runnerExecutionTarget: makeSandboxTarget("lease-3", "sbx-codie-1", "resumed", runner3) as never,
-      db: createLeaseDb(turn3, { leaseId: "lease-3", providerLeaseId: "sbx-codie-1" }, turn2),
+      db: sharedDb.db,
       execution: turn3,
     });
     expect(createMcpSpy).toHaveBeenCalledTimes(2);
