@@ -7,7 +7,7 @@ import type { AttentionItem } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { coordinatorAttentionSummaryQueryKey, coordinatorAttentionTasksQueryKey } from "@/lib/coordinator-attention";
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
-import { useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
+import { useAttentionBadge, useAttentionCloseActions, useAttentionViewFeed, useClaimAttentionItem, type AttentionWithdrawAllResult } from "./useAttentionViews";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -417,5 +417,65 @@ describe("useAttentionViewFeed summary cache seeding & useCoordinatorAttentionCo
     });
     expect(container.querySelector("[data-items]")?.getAttribute("data-items")).toBe("");
     expect(container.querySelector("[data-placeholder]")?.getAttribute("data-placeholder")).toBe("false");
+  });
+
+  it("deduplicates sequential useAttentionBadge and useAttentionViewFeed mounts within staleTime without blocking explicit invalidations", async () => {
+    const dedupClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    fixture.list.mockResolvedValue({
+      companyId: "company",
+      generatedAt: "2026-12-15T12:00:00.000Z",
+      totalCount: 2,
+      deskBadgeCount: 2,
+      waitingCount: 0,
+      nextSnoozeAt: null,
+      viewCounts: { mine: 2, unassigned: 0, company: 0, archived: 0, all: 2 },
+      countsBySourceKind: {},
+      nextCursor: null,
+      items: [item("card-1"), item("card-2")],
+      receipts: [],
+    });
+
+    function BadgeAndOptionalFeed({ mountFeed }: { mountFeed: boolean }) {
+      const { count } = useAttentionBadge("company");
+      return (
+        <div>
+          <span data-badge>{count}</span>
+          {mountFeed ? <MineFeed /> : null}
+        </div>
+      );
+    }
+
+    function MineFeed() {
+      const feed = useAttentionViewFeed("company", "mine");
+      return <span data-feed-count>{feed.data?.items.length ?? 0}</span>;
+    }
+
+    // 1. Sidebar badge mounts first and fetches the mine feed once.
+    await act(async () => {
+      root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={false} /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(container.querySelector("[data-badge]")?.textContent).toBe("2"));
+    expect(fixture.list).toHaveBeenCalledTimes(1);
+
+    // 2. Decisions feed mounts sequentially right after -> reuses fresh cache with 0 extra fetches.
+    await act(async () => {
+      root.render(<QueryClientProvider client={dedupClient}><BadgeAndOptionalFeed mountFeed={true} /></QueryClientProvider>);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector("[data-feed-count]")?.textContent).toBe("2");
+    expect(fixture.list).toHaveBeenCalledTimes(1);
+
+    // 3. Window focus does not trigger a redundant full-feed refetch.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(fixture.list).toHaveBeenCalledTimes(1);
+
+    // 4. Explicit invalidation (e.g. WebSocket live event or mutation) refreshes immediately.
+    await act(async () => {
+      await dedupClient.invalidateQueries({ queryKey: queryKeys.attention("company") });
+    });
+    await vi.waitFor(() => expect(fixture.list).toHaveBeenCalledTimes(2));
   });
 });

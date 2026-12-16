@@ -78,6 +78,16 @@ function documentKeyLabel(key: string) {
 }
 
 const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
+const RECENT_HISTORY_LIMIT = 30;
+const RECENT_HISTORY_STALE_TIME_MS = 60_000;
+const RECENT_HISTORY_SINCE_BUCKET_MS = 60_000;
+
+function recentHistorySinceIso(nowMs = Date.now()): string {
+  const bucketedMs =
+    Math.floor((nowMs - COORDINATOR_RECENT_DECISION_MS) / RECENT_HISTORY_SINCE_BUCKET_MS) *
+    RECENT_HISTORY_SINCE_BUCKET_MS;
+  return new Date(bucketedMs).toISOString();
+}
 
 const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   mine: "You're caught up.",
@@ -224,8 +234,18 @@ export function CoordinatorNeedsYou() {
   // The newest page is read here only so an answered card can turn into its
   // receipt in place before it leaves, and so a card already answered elsewhere
   // never shows twice.
-  const recent = useQuery({ queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
-    queryFn: () => attentionApi.history(selectedCompanyId!, { limit: 100, scope: DEFAULT_DECISION_HISTORY_SCOPE, since: new Date(Date.now() - COORDINATOR_RECENT_DECISION_MS).toISOString() }), enabled: !!selectedCompanyId && !historyOpen && !waitingOpen, refetchOnWindowFocus: true });
+  const recent = useQuery({
+    queryKey: [...queryKeys.attention(selectedCompanyId!), "history", "recent", DEFAULT_DECISION_HISTORY_SCOPE],
+    queryFn: () =>
+      attentionApi.history(selectedCompanyId!, {
+        limit: RECENT_HISTORY_LIMIT,
+        scope: DEFAULT_DECISION_HISTORY_SCOPE,
+        since: recentHistorySinceIso(),
+      }),
+    enabled: !!selectedCompanyId && !historyOpen && !waitingOpen,
+    staleTime: RECENT_HISTORY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+  });
   const agentMap = useMemo(() => new Map((agentQuery.data ?? []).map((agent) => [agent.id, agent])), [agentQuery.data]);
   const activeAgentId = waitingOpen ? waitingFilters.agentId : toolbar.agentId;
   const agentFilter = agentMap.has(activeAgentId) ? activeAgentId : "";
