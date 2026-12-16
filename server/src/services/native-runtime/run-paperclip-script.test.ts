@@ -289,6 +289,7 @@ describe("run_paperclip_script sandbox runtime", () => {
             const cp = await import("node:child_process");
             const result = {
               envKeys: Object.keys(proc.env),
+              pwd: proc.env.PWD ?? null,
               sentinel: proc.env.PAPERCLIP_TEST_SENTINEL_SECRET ?? null,
             };
             try {
@@ -375,6 +376,7 @@ describe("run_paperclip_script sandbox runtime", () => {
 
         const parsed = JSON.parse(rawOutput.trim()) as {
           envKeys: string[];
+          pwd: string | null;
           sentinel: string | null;
           fsAllowed?: boolean;
           fsCode?: string;
@@ -385,8 +387,12 @@ describe("run_paperclip_script sandbox runtime", () => {
           netAllowed?: boolean;
           netCode?: string;
         };
-        // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve; zero user/host secrets survive.
-        expect(parsed.envKeys.filter((key) => key !== "__CF_USER_TEXT_ENCODING")).toEqual([]);
+        // macOS libSystem preserves __CF_USER_TEXT_ENCODING across empty-env execve, and bwrap always exports
+        // PWD for its `--chdir /tmp` sandbox tmpfs (even with --clearenv/--unsetenv); zero user/host secrets survive.
+        const usesBwrap = spec.command === "/usr/bin/bwrap";
+        const sandboxEnvKeys = new Set(["__CF_USER_TEXT_ENCODING", ...(usesBwrap ? ["PWD"] : [])]);
+        expect(parsed.envKeys.filter((key) => !sandboxEnvKeys.has(key))).toEqual([]);
+        expect(parsed.pwd).toBe(usesBwrap ? "/tmp" : null);
         expect(parsed.sentinel).toBeNull();
         expect(parsed.fsAllowed).toBeUndefined();
         expect(parsed.fsCode).toBe("ERR_ACCESS_DENIED");
@@ -397,7 +403,6 @@ describe("run_paperclip_script sandbox runtime", () => {
         // Linux bwrap `--unshare-all` provides network namespace isolation (ECONNREFUSED/ENETUNREACH
         // with 0 hits to the parent localhost listener) while node:vm omits network globals altogether.
         const nodeMajor = Number(process.versions.node.split(".")[0]);
-        const usesBwrap = spec.command === "/usr/bin/bwrap";
         if (nodeMajor >= 25 || usesBwrap) {
           expect(parsed.fetchAllowed).toBeUndefined();
           expect(parsed.netAllowed).toBeUndefined();
