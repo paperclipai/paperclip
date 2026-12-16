@@ -4,7 +4,7 @@ import { agents, toolCatalogEntries, toolProfileBindings, toolProfileEntries, to
 import type { ToolCatalogEntry, ToolConnection, ToolProfileEffectiveSummary, ToolProfileWithDetails } from "@paperclipai/shared";
 import { effectiveToolProfileBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { readConnectionAccessBoundaries } from "../connection-access-boundary.js";
-import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveSummaryCatalogColumns, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
+import { buildProfileDetails, createCatalogById, profileCatalogColumns, profileCatalogMatcher, profileEffectiveSummaryCatalogColumns, projectEffectiveToolProfileSummary, toProfileBinding, toProfileEntry, toSummaryCatalogEntry, type ProfileCatalogEntry, type ProfileEntryMatch, type ProfileCatalogMatch } from "./projection.js";
 type ProfileAssignmentDependencies = {
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
   resolveInstalledConnectionsForAgent(companyId: string, agentId: string, options?: { agentVerified?: boolean }): Promise<ToolConnection[]>;
@@ -329,7 +329,10 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
       );
       const allowedIds = resolved.allowedTools;
       if (allowedIds.length === 0) {
-        return { ...resolved, allowedTools: [] };
+        const emptyResult = { ...resolved, allowedTools: [] };
+        return options?.view === "summary"
+          ? projectEffectiveToolProfileSummary(emptyResult)
+          : emptyResult;
       }
       if (options?.view === "summary") {
         const summaryRows = await db
@@ -344,7 +347,7 @@ export function createToolProfileResolver(db: Db, { assertOptionalAgent, resolve
           .map((id) => rowsById.get(id))
           .filter((row): row is NonNullable<typeof row> => row !== undefined)
           .map(toSummaryCatalogEntry);
-        return { ...resolved, allowedTools };
+        return projectEffectiveToolProfileSummary({ ...resolved, allowedTools });
       }
       const fullRows = await db
         .select()

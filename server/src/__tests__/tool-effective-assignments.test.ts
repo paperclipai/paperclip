@@ -281,21 +281,22 @@ describeDatabase("effective tool assignments", () => {
     expect(summaryRes!.status).toBe(200);
     expect(JSON.stringify(events)).not.toContain(allowedMarker.slice(0, 64));
     const readTool = summaryRes!.body.allowedTools.find((tool: { id: string }) => tool.id === f.read.id);
-    expect(readTool).toMatchObject({
+    expect(readTool).toEqual({
       id: f.read.id,
-      companyId: f.company.id,
-      applicationId: f.application.id,
       connectionId: f.connection.id,
       toolName: "read_item",
       title: "Read Item Title",
       riskLevel: "read",
       isReadOnly: true,
-      description: null,
-      inputSchema: {},
-      outputSchema: null,
-      annotations: {},
-      icons: null,
+      isWrite: false,
+      isDestructive: false,
     });
+    expect("description" in readTool).toBe(false);
+    expect("inputSchema" in readTool).toBe(false);
+    expect("versionHash" in readTool).toBe(false);
+    expect("schemaHash" in readTool).toBe(false);
+    expect(summaryRes!.body.profiles[0]?.entries).toEqual([]);
+    expect(summaryRes!.body.profiles[0]?.bindings).toEqual([]);
 
     const fullRes = await request(app).get(
       `/api/companies/${f.company.id}/tools/profiles/effective/agents/${f.agent.id}`,

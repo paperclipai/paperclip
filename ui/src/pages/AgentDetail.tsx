@@ -308,6 +308,61 @@ export function runDetailRefetchIntervalMs(status: HeartbeatRun["status"]): 5000
 
 const UNTITLED_AGENT_VIEWS: ReadonlySet<AgentDetailView> = new Set(["overview", "instructions", "budgets"]);
 const OVERVIEW_ACTIVITY_LIMIT = 200;
+export const OVERVIEW_RECENT_TASKS_LIMIT = 5;
+const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
+
+export function agentOverviewRecentIssuesQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  enabled: boolean;
+  listIssues?: typeof issuesApi.list;
+}) {
+  const listIssues = input.listIssues ?? issuesApi.list;
+  return {
+    queryKey: [
+      ...queryKeys.issues.list(input.companyId ?? "__none__"),
+      "participant-agent",
+      input.agentId ?? "__none__",
+      "recent",
+      OVERVIEW_RECENT_TASKS_LIMIT,
+    ] as const,
+    queryFn: () =>
+      listIssues(input.companyId!, {
+        participantAgentId: input.agentId!,
+        sortField: "updated",
+        sortDir: "desc",
+        limit: OVERVIEW_RECENT_TASKS_LIMIT,
+      }),
+    enabled: Boolean(input.companyId && input.agentId && input.enabled),
+    staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
+
+export function agentDetailHeartbeatsQueryOptions(input: {
+  companyId: string | null | undefined;
+  agentId: string | null | undefined;
+  needsRunData: boolean;
+  enabled: boolean;
+  listHeartbeats?: typeof heartbeatsApi.list;
+}) {
+  const listHeartbeats = input.listHeartbeats ?? heartbeatsApi.list;
+  const summaryOnly = !input.needsRunData;
+  const baseKey = queryKeys.heartbeats(input.companyId ?? "__none__", input.agentId ?? undefined);
+  return {
+    queryKey: summaryOnly ? ([...baseKey, "summary"] as const) : baseKey,
+    queryFn: () =>
+      listHeartbeats(
+        input.companyId!,
+        input.agentId ?? undefined,
+        HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
+        summaryOnly ? { summary: true } : {},
+      ),
+    enabled: Boolean(input.companyId && input.agentId && input.enabled),
+    staleTime: OVERVIEW_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false as const,
+  };
+}
 
 function agentViewDescription(view: AgentDetailView, name: string): string | null {
   switch (view) {
@@ -503,17 +558,22 @@ export function AgentDetail() {
     enabled: Boolean(resolvedAgentId) && needsOverviewData,
   });
 
-  const { data: heartbeats } = useQuery({
-    queryKey: queryKeys.heartbeats(resolvedCompanyId!, agent?.id ?? undefined),
-    queryFn: () => heartbeatsApi.list(resolvedCompanyId!, agent?.id ?? undefined),
-    enabled: !!resolvedCompanyId && !!agent?.id && shouldLoadHeartbeats,
-  });
+  const { data: heartbeats } = useQuery(
+    agentDetailHeartbeatsQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: agent?.id,
+      needsRunData,
+      enabled: shouldLoadHeartbeats,
+    }),
+  );
 
-  const { data: allIssues } = useQuery({
-    queryKey: [...queryKeys.issues.list(resolvedCompanyId!), "participant-agent", resolvedAgentId ?? "__none__"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { participantAgentId: resolvedAgentId! }),
-    enabled: !!resolvedCompanyId && !!resolvedAgentId && needsOverviewData,
-  });
+  const { data: allIssues } = useQuery(
+    agentOverviewRecentIssuesQueryOptions({
+      companyId: resolvedCompanyId,
+      agentId: resolvedAgentId,
+      enabled: needsOverviewData,
+    }),
+  );
 
   const { data: allAgents } = useQuery({
     queryKey: queryKeys.agents.list(resolvedCompanyId!),
@@ -1601,7 +1661,7 @@ export function AgentOverview({
           </div>
         ) : (
           <div className="overflow-hidden rounded-lg border border-border bg-(--agent-detail-tile)">
-            <TaskSummaryList issues={assignedIssues.slice(0, 5)} />
+            <TaskSummaryList issues={assignedIssues.slice(0, OVERVIEW_RECENT_TASKS_LIMIT)} />
           </div>
         )}
       </section>
