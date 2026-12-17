@@ -105,3 +105,14 @@ it("reports a run that finished before its owner received the Stop, not an inten
   await expect(waitForNativeCancellation(b, { companyId, runId, intentId }, 50)).rejects.toThrow("native_cancellation_run_settled");
   expect(provider.stop).not.toHaveBeenCalled();
 });
+it("reports a run that finished after the waiter first read the pending Stop", async () => {
+  // No schema: the live delivery worker skips this intent, so only completion can settle the wait.
+  await b.update(heartbeatRuns).set({ status: "running", resultJson: { nativeCancellation: { intentId, dispatchState: "pending" } } })
+    .where(eq(heartbeatRuns.id, runId));
+  const waiting = waitForNativeCancellation(b, { companyId, runId, intentId }, 400);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  // Completion commits without a nativeCancellation notification.
+  await b.update(heartbeatRuns).set({ status: "succeeded", resultJson: { summary: "finished" } }).where(eq(heartbeatRuns.id, runId));
+  await expect(waiting).rejects.toThrow("native_cancellation_run_settled");
+  expect(provider.stop).not.toHaveBeenCalled();
+});
