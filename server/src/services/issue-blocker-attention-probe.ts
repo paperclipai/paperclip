@@ -8,12 +8,18 @@ export type BlockedRootProbeRow = {
 };
 
 /** Canonical explicit-blocker candidate predicate shared between the probe and BFS. */
-export function explicitBlockerCandidateCondition() {
+export function explicitBlockerCandidateCondition(tableAlias?: "bi") {
+  if (tableAlias) {
+    return sql`(${sql.raw(tableAlias)}.status <> 'done' or ${sql.raw(tableAlias)}.execution_workspace_id is not null)`;
+  }
   return sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`;
 }
 
 /** Canonical open non-hidden child-blocker predicate shared between the probe and BFS. */
-export function openChildBlockerCondition() {
+export function openChildBlockerCondition(tableAlias?: "child") {
+  if (tableAlias) {
+    return sql`${sql.raw(tableAlias)}.hidden_at is null and ${sql.raw(tableAlias)}.status not in ('done', 'cancelled')`;
+  }
   return sql`${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')`;
 }
 
@@ -61,19 +67,19 @@ export async function probeBlockedRootsFastPath(
           exists (
             select 1
             from ${issueRelations}
-            inner join ${issues} on ${issues.id} = ${issueRelations.issueId}
+            inner join ${issues} as bi on bi.id = ${issueRelations.issueId}
             where ${issueRelations.companyId} = ${companyId}
               and ${issueRelations.type} = 'blocks'
               and ${issueRelations.relatedIssueId} = b.id
-              and ${issues.companyId} = ${companyId}
-              and ${explicitBlockerCandidateCondition()}
+              and bi.company_id = ${companyId}
+              and ${explicitBlockerCandidateCondition("bi")}
           )
           or exists (
             select 1
-            from ${issues}
-            where ${issues.companyId} = ${companyId}
-              and ${issues.parentId} = b.id
-              and ${openChildBlockerCondition()}
+            from ${issues} as child
+            where child.company_id = ${companyId}
+              and child.parent_id = b.id
+              and ${openChildBlockerCondition("child")}
           )
         ) as has_blocker_edge
       from blocked_roots b
