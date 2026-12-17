@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { healthRoutes } from "../routes/health.js";
 import * as devServerStatus from "../dev-server-status.js";
 import { serverVersion } from "../version.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 
 const mockReadPersistedDevServerStatus = vi.hoisted(() => vi.fn());
 const testServerInfo = {
@@ -84,7 +85,16 @@ describe("GET /health", () => {
     const app = createApp();
     const res = await request(app).get("/health");
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ status: "ok", version: serverVersion, serverVersion: serverVersion, commit: testServerInfo.git.fullSha, serverInfo: testServerInfo });
+    expect(res.body).toEqual({
+      status: "ok",
+      version: serverVersion,
+      serverVersion: serverVersion,
+      commit: testServerInfo.git.fullSha,
+      serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
+    });
   }, 15_000);
 
   it("keeps the self-hosted health response byte-identical and omits cloud", async () => {
@@ -98,6 +108,9 @@ describe("GET /health", () => {
       serverVersion,
       commit: testServerInfo.git.fullSha,
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     };
     expect(res.text).toBe(JSON.stringify(baseline));
     expect(Object.prototype.hasOwnProperty.call(res.body, "cloud")).toBe(false);
@@ -680,6 +693,9 @@ describe("GET /health", () => {
     expect(anonRes.body.version).toBeUndefined();
     expect(anonRes.body.serverVersion).toBeUndefined();
     expect(anonRes.body.serverInfo).toBeUndefined();
+    expect(anonRes.body.bootId).toBeUndefined();
+    expect(anonRes.body.processRole).toBeUndefined();
+    expect(anonRes.body.pid).toBeUndefined();
 
     const boardApp = express();
     boardApp.use((req, _res, next) => {
@@ -705,6 +721,60 @@ describe("GET /health", () => {
       commit: testServerInfo.git.fullSha,
       error: "database_unreachable",
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     });
+  });
+
+  it("exposes bootId, processRole, and pid when exposeFullDetails is true and omits them when redacted", async () => {
+    const defaultApp = createApp(undefined, testServerInfo, undefined, {});
+    const defaultRes = await request(defaultApp).get("/health");
+    expect(defaultRes.status).toBe(200);
+    expect(defaultRes.body).toMatchObject({
+      bootId: currentControllerBootId(),
+      processRole: "all",
+      pid: process.pid,
+    });
+
+    const workerApp = createApp(createHealthyDb(), testServerInfo, undefined, {
+      PAPERCLIP_PROCESS_ROLE: "worker",
+    });
+    const workerRes = await request(workerApp).get("/health");
+    expect(workerRes.status).toBe(200);
+    expect(workerRes.body).toMatchObject({
+      bootId: currentControllerBootId(),
+      processRole: "worker",
+      pid: process.pid,
+    });
+
+    const invalidRoleApp = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_PROCESS_ROLE: "unknown-role",
+    });
+    const invalidRoleRes = await request(invalidRoleApp).get("/health");
+    expect(invalidRoleRes.status).toBe(200);
+    expect(invalidRoleRes.body.processRole).toBe("all");
+
+    const anonNoDbApp = express();
+    anonNoDbApp.use((req, _res, next) => {
+      (req as any).actor = { type: "none", source: "none" };
+      next();
+    });
+    anonNoDbApp.use(
+      "/health",
+      healthRoutes(undefined, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+        runtimeEnv: { PAPERCLIP_PROCESS_ROLE: "web" },
+      }),
+    );
+    const anonNoDbRes = await request(anonNoDbApp).get("/health");
+    expect(anonNoDbRes.status).toBe(200);
+    expect(anonNoDbRes.body.bootId).toBeUndefined();
+    expect(anonNoDbRes.body.processRole).toBeUndefined();
+    expect(anonNoDbRes.body.pid).toBeUndefined();
   });
 });

@@ -1,11 +1,21 @@
 import { EventEmitter } from "node:events";
-import type { IncomingMessage } from "node:http";
+import http, { type IncomingMessage } from "node:http";
+import { createRequire } from "node:module";
 import type { Duplex } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authorizeUpgrade, setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
+import { ingestCompanyResyncSignal } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
 import { idleWorkSnapshot, startTaskDrain, stopTaskDrain } from "../services/task-admission.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
+
+const require = createRequire(import.meta.url);
+const { WebSocket } = require("ws") as {
+  WebSocket: new (url: string) => EventEmitter & {
+    send(data: string): void;
+    close(): void;
+  };
+};
 
 vi.mock("../middleware/logger.js", () => ({
   logger: {
@@ -261,6 +271,7 @@ describe("setupLiveEventsWebSocketServer", () => {
     expect(socket.endedChunks[0]).toContain("403 Forbidden");
   });
 
+<<<<<<< HEAD
   it("rejects expired agent API keys and inactive/setup-held agents on WebSocket upgrade", async () => {
     const makeAgentUpgradeDb = (
       keyRow: Record<string, unknown> | null,
@@ -459,5 +470,62 @@ describe("setupLiveEventsWebSocketServer", () => {
       actorType: "board",
       actorId: "user-1",
     });
+  });
+
+  it("delivers live.resync frames to a connected WebSocket client when ingestCompanyResyncSignal fires for its company", async () => {
+    const httpServer = http.createServer();
+    const wss = setupLiveEventsWebSocketServer(httpServer, {} as never, {
+      deploymentMode: "local_trusted",
+    });
+
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const address = httpServer.address();
+    if (!address || typeof address === "string") {
+      throw new Error("expected ephemeral loopback port");
+    }
+
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}/api/companies/company-1/events/ws`);
+    const received: Array<Record<string, unknown>> = [];
+    const nextMessage = (timeoutMs = 500) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          client.off("message", onMessage);
+          reject(new Error(`timed out waiting for WS message; received=${JSON.stringify(received)}`));
+        }, timeoutMs);
+        const onMessage = (raw: Buffer | string) => {
+          clearTimeout(timer);
+          const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+          received.push(parsed);
+          resolve(parsed);
+        };
+        client.once("message", onMessage);
+      });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.once("open", resolve);
+        client.once("error", reject);
+      });
+
+      const subscribedPromise = nextMessage();
+      client.send(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: [] }));
+      expect(await subscribedPromise).toEqual({ type: "live.subscribed", version: 1, revision: 1 });
+
+      const resyncPromise = nextMessage();
+      // A resync signal for another company must not be delivered to this connection.
+      ingestCompanyResyncSignal({ companyId: "company-other", reason: "peer_sequence_gap" });
+      ingestCompanyResyncSignal({ companyId: "company-1", reason: "controller_change" });
+
+      expect(await resyncPromise).toEqual({
+        type: "live.resync",
+        version: 1,
+        revision: 1,
+        reason: "controller_change",
+      });
+    } finally {
+      client.close();
+      wss.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
   });
 });

@@ -2,11 +2,11 @@ import { notifyAgentRecovery, notifyCompanyRecovery, notifyIssueRecovery, notify
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 /** `everyTask` re-checks every task of the company; see IssueRecoveryScope. */
-export type RunDispatchScope = { companyId: string; issueId?: string | null; runId?: string | null; everyTask?: boolean };
+export type RunDispatchScope = { companyId: string; agentId?: string | null; issueId?: string | null; runId?: string | null; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.queuedRunDispatch,
-    scope ? JSON.stringify({ companyId: scope.companyId }) : "*");
+    scope ? JSON.stringify(scope.agentId ? { companyId: scope.companyId, agentId: scope.agentId } : { companyId: scope.companyId }) : "*");
 }
 
 export async function notifyRunDispatch(transaction: object, scope?: RunDispatchScope) {
