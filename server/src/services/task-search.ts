@@ -1,108 +1,7 @@
-import { issueThreadInteractions } from "@paperclipai/db";
+import { issueDisplayStatusResolutionCtes } from "./issue-display-status.js";
 import { sql, type SQL } from "drizzle-orm";
-import {
-  COMPANY_SEARCH_MAX_QUERY_LENGTH,
-  COMPANY_SEARCH_MAX_TOKENS,
-  EXECUTION_RECONCILIATION_CAUSES,
-  PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
-  type IssueDisplayStatus,
-} from "@paperclipai/shared";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { COMPANY_SEARCH_MAX_QUERY_LENGTH, COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
-
-const DISPLAYED_NO_REPLAY_HOLD_CAUSES = EXECUTION_RECONCILIATION_CAUSES
-  .filter((cause) => cause !== "legacy_execution_requires_reconciliation");
-
-/**
- * Candidate-scoped `DISTINCT issue_id` CTEs backing set-based `display_status`
- * derivation in `taskSearchCtes(..., { includeDisplayStatus: true })`.
- *
- * Restricting every signal lookup to `display_status_candidates` (the matched
- * `in_progress`, agent-assigned rows) achieves both goals at once:
- * - Selective searches never scan unrelated company-wide run, recovery, or
- *   pending-interaction history (and non-`in_progress` matches scan 0 rows).
- * - Broad searches materialize each signal set once and LEFT JOIN it instead
- *   of running four per-row correlated `EXISTS` SubPlans, while preserving
- *   100% parity with `issueDisplayStatusSql()`.
- */
-function displayStatusResolutionCtes(companyId: string): SQL {
-  return sql`
-    display_status_candidates AS MATERIALIZED (
-      SELECT mb.id
-      FROM matched_base mb
-      WHERE mb.status = 'in_progress'
-        AND mb.assignee_agent_id IS NOT NULL
-        AND mb.assignee_user_id IS NULL
-    ),
-    display_active_runs AS MATERIALIZED (
-      SELECT DISTINCT display_run.issue_id
-      FROM display_status_candidates dsc
-      JOIN heartbeat_runs display_run
-        ON display_run.company_id = ${companyId}
-        AND display_run.issue_id = dsc.id
-        AND display_run.status IN ('queued', 'running')
-    ),
-    display_active_recoveries AS MATERIALIZED (
-      SELECT DISTINCT display_recovery.source_issue_id AS issue_id
-      FROM display_status_candidates dsc
-      JOIN issue_recovery_actions display_recovery
-        ON display_recovery.company_id = ${companyId}
-        AND display_recovery.source_issue_id = dsc.id
-        AND display_recovery.status IN ('active', 'escalated')
-    ),
-    display_replay_holds AS MATERIALIZED (
-      SELECT DISTINCT display_hold.source_issue_id AS issue_id
-      FROM display_status_candidates dsc
-      JOIN issue_recovery_actions display_hold
-        ON display_hold.company_id = ${companyId}
-        AND display_hold.source_issue_id = dsc.id
-        AND display_hold.cause IN (${sql.join(DISPLAYED_NO_REPLAY_HOLD_CAUSES.map((cause) => sql`${cause}`), sql`, `)})
-        AND display_hold.evidence->'automaticRecovery'->>'replay' = 'blocked'
-        AND display_hold.evidence->'workspaceRestoreRecovery'->>'schema' IS DISTINCT FROM ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
-    ),
-    display_pending_interactions AS MATERIALIZED (
-      SELECT DISTINCT ${issueThreadInteractions.issueId} AS issue_id
-      FROM display_status_candidates dsc
-      JOIN ${issueThreadInteractions}
-        ON ${issueThreadInteractions.companyId} = ${companyId}
-        AND ${issueThreadInteractions.issueId} = dsc.id
-        AND ${issueThreadInteractions.status} = 'pending'
-        AND ${activeIssueInteractionCondition()}
-    ),
-    display_status_resolved AS MATERIALIZED (
-      SELECT
-        issues.id,
-        (${sql<IssueDisplayStatus>`CASE
-          WHEN dar.issue_id IS NOT NULL THEN 'in_progress'
-          WHEN drec.issue_id IS NOT NULL THEN 'blocked'
-          WHEN issues.conversation_agent_id IS NULL AND dhold.issue_id IS NOT NULL THEN 'blocked'
-          WHEN (issues.execution_state->>'status' = 'pending'
-            AND issues.execution_state->>'currentParticipant' IS NOT NULL)
-            OR dpi.issue_id IS NOT NULL THEN 'in_review'
-          WHEN issues.monitor_next_check_at IS NOT NULL
-            AND issues.execution_run_id IS NULL AND issues.checkout_run_id IS NULL
-            AND COALESCE(issues.execution_state#>>'{monitor,status}', 'scheduled') = 'scheduled'
-            AND issues.execution_policy->'monitor' IS NOT NULL
-            AND COALESCE(issues.execution_policy#>>'{monitor,serviceName}', '') <> ${PROVIDER_QUOTA_MONITOR_SERVICE_NAME}
-            THEN 'monitoring'
-          ELSE 'todo' END`}) AS display_status
-      FROM display_status_candidates dsc
-      JOIN issues
-        ON issues.id = dsc.id
-        AND issues.company_id = ${companyId}
-      LEFT JOIN display_active_runs dar ON dar.issue_id = issues.id
-      LEFT JOIN display_active_recoveries drec ON drec.issue_id = issues.id
-      LEFT JOIN display_replay_holds dhold ON dhold.issue_id = issues.id
-      LEFT JOIN display_pending_interactions dpi ON dpi.issue_id = issues.id
-    ),
-    matched AS MATERIALIZED (
-      SELECT mb.*, COALESCE(dsr.display_status, mb.status) AS display_status
-      FROM matched_base mb
-      LEFT JOIN display_status_resolved dsr ON dsr.id = mb.id
-    )
-  `;
-}
 
 // Only grammatical filler is ignored, only in multi-term queries, and never
 // inside quotes. Keep negation and domain words (API, UI, PR, etc.) meaningful.
@@ -410,7 +309,7 @@ export function taskSearchCtes(
         WHERE ${emptyMatch}
           AND issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND ${readCondition ?? sql`true`}
           ${scopeFilter ? sql`AND ${scopeFilter}` : sql``}
-      )${includeDisplayStatus ? sql`, ${displayStatusResolutionCtes(companyId)}` : sql``}
+      )${includeDisplayStatus ? sql`, ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}
     `;
   }
 
@@ -524,12 +423,12 @@ export function taskSearchCtes(
       LEFT JOIN comment_masks cm ON cm.issue_id = issues.id
       LEFT JOIN document_masks dm ON dm.issue_id = issues.id
     )${includeDisplayStatus ? sql`,
-    ${displayStatusResolutionCtes(companyId)}` : sql``}`
+    ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}`
     : sql`
     ${matchedBaseName} AS MATERIALIZED (
       ${literalMatchesSelect}
     )${includeDisplayStatus ? sql`,
-    ${displayStatusResolutionCtes(companyId)}` : sql``}`;
+    ${issueDisplayStatusResolutionCtes(companyId)}` : sql``}`;
 
   // NOTE: Keep `WHERE` strictly on GIN-indexable `ILIKE` predicates (`identStarts`
   // already covers `identExact` without an unindexed `lower(identifier) = ...`
