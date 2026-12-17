@@ -1795,13 +1795,14 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
   return [];
 }
 
-/** A Claude Agent/Task call is a delegation with one child, keyed by the call. */
+/** A delegated subagent call (Claude Agent/Task, Antigravity invoke_subagent/swarm) with one child. */
 function acpxSubagentDelegationEvent(
   event: AcpRuntimeEventShape,
   subagent: AcpxSubagentIdentity,
   status: ReturnType<typeof canonicalStatus>,
   itemId: string,
 ): CanonicalProviderEvent {
+  const delegationId = subagent.delegationId ? safeId(subagent.delegationId, itemId) : itemId;
   // An async subagent outlives its tool call; its own state wins.
   const childStatus =
     subagent.state ??
@@ -1821,12 +1822,12 @@ function acpxSubagentDelegationEvent(
         : "delegation.completed",
     payload: {
       schema: "paperclip.delegation.v1",
-      delegationId: itemId,
+      delegationId,
       action: "spawn",
       status: childStatus,
       children: [
         {
-          childId: itemId,
+          childId: delegationId,
           role: subagent.role,
           model: subagent.model,
           status: childStatus,
@@ -1837,7 +1838,7 @@ function acpxSubagentDelegationEvent(
         },
       ],
     },
-    itemId,
+    itemId: delegationId,
   };
 }
 

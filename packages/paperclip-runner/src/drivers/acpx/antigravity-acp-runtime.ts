@@ -471,6 +471,10 @@ export async function openAntigravityAcpRuntime(
         if (Object.keys(breakdown).length > 0) streamedUsage = breakdown;
       }
       if (event.type === "text_delta" && event.stream === "output") transcript += event.text;
+      if (event.type === "tool_call" && update.name === "invoke_subagent") {
+        events.push({ ...event, paperclipToolDetail: { toolName: "invoke_subagent" } } as typeof event);
+        return;
+      }
       events.push(event);
     };
 

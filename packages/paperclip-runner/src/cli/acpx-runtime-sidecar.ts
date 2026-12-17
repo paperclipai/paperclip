@@ -36,6 +36,7 @@ import { acpxProfileClientCapabilities, bindAcpxExtensionTurn, validateAcpxRichE
 import type { PaperclipQuestionSet } from "../contracts/question-set.js";
 import { acpxToolDetailFromRuntimeEvent, acpxToolInputPath, boundedAcpMeta, canonicalProviderEventsFromAcpxRuntimeEvent, claudePlanProposalEvent, type AcpRuntimeEventShape, createAcpxToolBoundaryMessageNormalizer, createAcpxToolEventNormalizer, createGrokMessageNormalizer } from "../provider-events.js";
 import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { claudeHookCanonicalEvent } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
@@ -779,12 +780,14 @@ function createRuntimeEventStep(
     : initializedAgent === "antigravity"
       ? createAcpxToolBoundaryMessageNormalizer<AcpRuntimeEvent>("antigravity")
       : (event: AcpRuntimeEvent) => event;
-  // Claude subagent lineage reads the bounded `_meta` and `rawInput` before
-  // they are dropped at this boundary. Only display data leaves: a
-  // schema-checked delegation rich event and a child tool's parent id.
+  // Subagent lineage reads the bounded `_meta`, `rawInput`, and Antigravity
+  // swarm annotations before they are dropped at this boundary. Only display
+  // data leaves: a schema-checked delegation rich event and any child parent id.
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
-    : null;
+    : initializedAgent === "antigravity"
+      ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
+      : null;
   const projectToolEvent = acpxProfileActivity(openParams?.agent ?? initializedAgent).createToolEventProjection?.()
     ?? ((event: AcpRuntimeEvent) => event);
   const accept = (raw: AcpRuntimeEvent): void => {
@@ -807,9 +810,13 @@ function createRuntimeEventStep(
           type: "tool_call",
           toolCallId: sanitized.toolCallId,
           tag: event.tag,
+          title: event.title,
           status: event.status,
           rawInput: event.rawInput,
           rawOutput: event.rawOutput,
+          content: event.content,
+          paperclipToolDetail: (event as { paperclipToolDetail?: unknown }).paperclipToolDetail,
+          paperclipAntigravitySwarm: (event as { paperclipAntigravitySwarm?: unknown }).paperclipAntigravitySwarm,
           _meta: boundedAcpMeta((event as { _meta?: unknown })._meta),
         })
       : null;
@@ -818,7 +825,7 @@ function createRuntimeEventStep(
     if (lineage?.paperclipSubagent) {
       // Rust names the tool call (and each child's parentItemId) with
       // acpx_opaque_item_id; the delegation must use the same identity.
-      const delegationId = acpxOpaqueToolItemId(String(sanitized.toolCallId));
+      const delegationId = acpxOpaqueToolItemId(String(lineage.paperclipSubagent.delegationId ?? sanitized.toolCallId));
       for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineage, `${currentTurnId}:subagent`, currentTurnId)) {
         const rich = withDelegationIdentity(mapped, delegationId);
         try {

@@ -63,6 +63,7 @@ import {
   createGrokMessageNormalizer,
 } from "../../provider-events.js";
 import { createClaudeSubagentLineageTracker } from "../../claude-subagent-lineage.js";
+import { createAntigravitySubagentLineageTracker } from "./antigravity-subagent-lineage.js";
 import {
   canonicalRunnerToolName,
   type RunnerToolCall,
@@ -1556,7 +1557,9 @@ class CodexAcpxSession implements HarnessSession {
           : (event: AcpRuntimeEvent) => event;
       const trackSubagents = this.#agent === "claude"
         ? createClaudeSubagentLineageTracker<AcpRuntimeEvent>(activity.toolExecutionId ?? ((id) => id))
-        : (event: AcpRuntimeEvent) => event;
+        : this.#agent === "antigravity"
+          ? createAntigravitySubagentLineageTracker<AcpRuntimeEvent>()
+          : (event: AcpRuntimeEvent) => event;
       const projectToolEvent = activity.createToolEventProjection?.() ?? ((event: AcpRuntimeEvent) => event);
       for await (const raw of turn.events) {
         toolEvidence?.tool(raw);
