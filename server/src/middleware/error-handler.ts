@@ -22,11 +22,14 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
 import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { readAwsSecretsManagerOutage } from "../secrets/aws-secrets-manager-provider.js";
 import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+
+const SECRET_PROVIDER_UNAVAILABLE_CODE = "secret_provider_unavailable";
 
 export interface ErrorContext {
   error: {
@@ -399,6 +402,25 @@ export function errorHandler(
     if (!res.headersSent) {
       res.set("Retry-After", "30");
       res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
+  // A company's AWS Secrets Manager vault that the server cannot reach (for
+  // example every endpoint in its region timed out) is the vault's outage, not
+  // a server fault. Answer with the provider's fixed text and retry guidance.
+  // Other secret provider failures stay on the crash path.
+  const secretVaultOutage = readAwsSecretsManagerOutage(rootError);
+  if (secretVaultOutage) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, provider: "aws_secrets_manager", operation: secretVaultOutage.operation },
+      "Secret provider vault was unreachable for a request",
+    );
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: secretVaultOutage.message, code: SECRET_PROVIDER_UNAVAILABLE_CODE });
     } else {
       res.end();
     }
