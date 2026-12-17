@@ -15,6 +15,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
+import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -305,6 +306,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
+  "native_continuation_requires_reconciliation",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...WORKSPACE_STORAGE_RETRY_CODES,
 ]);
@@ -322,6 +324,8 @@ async function isUnstartedInheritedFollowUp(
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) || run.processPid !== null ||
       run.processGroupId !== null || run.processStartedAt !== null || run.runnerProfileJson.nativeControllerRecovery != null ||
       identity.runId !== run.id || identity.sessionId !== input.normalizedSessionId || checkpoint.cursor !== null) return false;
+  if (run.status === "failed" && checkpoint.activeTurnId == null && checkpoint.terminal == null
+    && await nativeRunNeverOpened(db, { ...input, runId: run.id })) return true;
   const [evidence] = await db.select({
     executionRecovery: sql<unknown>`${heartbeatRuns.resultJson}->'executionRecovery'`,
     startupCleanup: sql<unknown>`${heartbeatRuns.resultJson}->'nativeStartupCleanup'`,

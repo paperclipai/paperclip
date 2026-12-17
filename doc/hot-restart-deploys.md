@@ -137,6 +137,31 @@ look like a zero-loss restart.
 
 A healthy guarded deploy must compare the report against `/api/health` (`version` or `serverVersion`) and treat any `lostRunIds` entry as a continuity failure that needs recovery before marking deployment complete.
 
+### A restart during the start of a follow-up run
+
+In a sandbox environment without lease reuse, each run gets a new sandbox and
+restores its saved session there before the Runner starts. If a restart cuts this
+start, the same run starts again and gets its own sandbox back.
+
+- The run restores the session again when it holds the restart claim for its own
+  start, the backup is verified, and no Runner was launched in the sandbox. Each
+  Runner file there must equal the backup or be the first part of it. The old files
+  move aside and stay in the sandbox.
+- Files that differ from the backup can belong to a newer session. They stay in
+  place and the run log says so.
+- The Runner folder is restored last, and an old Runner state moves aside first. A
+  restore that was cut off thus has no Runner state and never looks complete.
+- If the local disk has no verified backup, the run loads it from remote storage. The
+  load ends after 60 seconds without progress or 13 minutes in total. The server log
+  line `Native harness backup downloaded` has the size and the time of each step.
+- If the session cannot be restored, the run ends with
+  `runner_harness_state_mismatch` and a new run continues the task.
+
+A run that ends this way can leave its two start commands open. A later follow-up
+skips that run only when `native-never-opened-run.ts` proves that no Runner received
+the commands. If a part of the proof is missing or cannot be read, the follow-up is
+refused. The skipped state moves to `continuity-breaks/`.
+
 ### Recovering a deploy blocked by missing process metadata
 
 If the currently installed version already has a running local-agent heartbeat

@@ -315,6 +315,22 @@ export function unconnectedAuthorityRefusals(
   return refusals;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function runnerdStateIsNeverOpenedBootstrap(
+  state: Record<string, unknown>,
+  expected: UnconnectedAuthorityIdentity,
+): boolean {
+  if (unconnectedAuthorityRefusals(state, expected).length !== 0) return false;
+  if (![state.tickets, state.leases, state.commandDeliveryCounts].every(isPlainRecord)) return false;
+  if (Object.keys(state.commandDeliveryCounts as object).length !== 0 || state.replayDeliveries !== 0) return false;
+  const commands = (state.commands as unknown[]).map(record);
+  return commands.length === 2 && commands[0]!.type === "run.prepare" && commands[1]!.type === "session.open"
+    && commands.every(command => command.status === "pending" && command.result == null);
+}
+
 /** Collects every recorded process and process-group id so each can be proven gone. */
 function collectRecordedProcessIds(value: unknown, into: Array<{ id: unknown; group: boolean }>, depth = 0): boolean {
   if (depth > 10) return false;
