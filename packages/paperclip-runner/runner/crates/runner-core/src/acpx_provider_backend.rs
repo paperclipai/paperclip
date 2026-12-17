@@ -2929,15 +2929,11 @@ impl AcpxCommandExecutor {
             if let Some(live_requests) = live_requests {
                 break live_requests;
             }
-            if session.awaits_next_turn()
-                || session.buffered_event_count() == 0
-                || Instant::now() >= deadline
-            {
+            if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
                 return Err(DurableRunnerError::invalid(
                     "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
                 ));
             }
-            self.retain_buffered_provider_events()?;
         };
         let session = self.session.as_ref().ok_or_else(|| {
             DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
@@ -3065,28 +3061,30 @@ impl AcpxCommandExecutor {
         self.poll_provider_events(MAX_EVENTS_PER_POLL, disconnected)
     }
 
-    fn retain_buffered_provider_events(&mut self) -> Result<(), DurableRunnerError> {
+    fn retain_buffered_provider_events(&mut self) -> Result<bool, DurableRunnerError> {
         if self
             .session
             .as_ref()
             .is_some_and(AcpxProviderSession::awaits_next_turn)
         {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(session) = self.session.as_mut() {
             session.settle_park_observation().map_err(|error| {
                 DurableRunnerError::invalid(format!("ACPX observation settlement failed: {error}"))
             })?;
         }
+        let mut processed = false;
         loop {
             let count = self
                 .session
                 .as_ref()
                 .map_or(0, AcpxProviderSession::buffered_event_count);
             if count == 0 {
-                return Ok(());
+                return Ok(processed);
             }
             self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
+            processed = true;
         }
     }
 

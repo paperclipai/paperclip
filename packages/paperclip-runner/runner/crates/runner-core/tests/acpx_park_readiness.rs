@@ -631,3 +631,53 @@ fn a_live_request_snapshot_follows_more_than_three_turn_changes_within_a_time_li
         executor.shutdown().unwrap();
     }
 }
+
+#[test]
+fn a_live_request_snapshot_is_read_once_while_the_session_waits_for_the_next_turn() {
+    let (fixture, _config, mut executor, _opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    executor.prepare_next_turn().unwrap();
+    let reads = || {
+        fs::read_to_string(fixture.0.join("sidecar.jsonl"))
+            .unwrap()
+            .matches(r#""command":"session.snapshot""#)
+            .count()
+    };
+    let snapshot = |executor: &mut NativeProviderCommandExecutor, sequence| {
+        executor.execute(&command(
+            sequence,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+    };
+    fs::write(
+        fixture.0.join("fault"),
+        format!("turn-changes={}", u64::MAX),
+    )
+    .unwrap();
+    let before = reads();
+    let error = snapshot(&mut executor, 4).unwrap_err().to_string();
+    assert!(error.contains("changed session or turn"), "{error}");
+    assert_eq!(reads() - before, 1);
+    fs::write(fixture.0.join("fault"), "").unwrap();
+    let recovered = snapshot(&mut executor, 5).unwrap();
+    assert_eq!(recovered.result["activeProviderTurnId"], Value::Null);
+    executor
+        .execute(&command(
+            6,
+            "turn.start",
+            json!({"turnId":"second", "text":"Continue."}),
+        ))
+        .unwrap();
+    assert!(settle(&mut executor)
+        .iter()
+        .any(|event| event["type"] == "turn.completed"));
+    executor.shutdown().unwrap();
+}
