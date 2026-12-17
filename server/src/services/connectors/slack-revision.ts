@@ -115,6 +115,9 @@ export async function slackAuthorizationRevision(
         profileKey: toolProfiles.profileKey,
         status: toolProfiles.status,
         defaultAction: toolProfiles.defaultAction,
+        metadataSource: sql<unknown>`${toolProfiles.metadata}->'source'`,
+        metadataConnectionId: sql<unknown>`${toolProfiles.metadata}->'connectionId'`,
+        metadataAgentId: sql<unknown>`${toolProfiles.metadata}->'agentId'`,
       })
       .from(toolProfiles)
       .where(
