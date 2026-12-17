@@ -772,8 +772,8 @@ export function chatChannelRoutes(db: Db, options: ChatChannelRouteOptions) {
     }
     const resolved = await getExternalChannelBindingWithEndpointAuth(
       db,
+      resourceContext.companyId,
       issueId,
-      resourceContext.companyId || undefined,
     );
     if (resolved) {
       const endpoint = await getAccessibleResource(

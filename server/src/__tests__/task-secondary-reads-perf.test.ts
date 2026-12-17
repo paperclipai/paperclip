@@ -131,8 +131,8 @@ describe("chat-channel-binding single-query optimization", () => {
       chatChannelBinding as unknown as {
         getExternalChannelBindingWithEndpointAuth?: (
           db: Db,
+          companyId: string,
           issueId: string,
-          companyId?: string,
         ) => Promise<{
           binding: unknown;
           endpoint: {
@@ -146,12 +146,16 @@ describe("chat-channel-binding single-query optimization", () => {
     ).getExternalChannelBindingWithEndpointAuth;
     expect(typeof fn).toBe("function");
 
+    const whereClauses: string[] = [];
     const select = vi.fn(() => {
       const query = {
         from: () => query,
         innerJoin: () => query,
         leftJoin: () => query,
-        where: () => query,
+        where: (condition: SQL) => {
+          whereClauses.push(dialect.sqlToQuery(condition).sql);
+          return query;
+        },
         orderBy: () => query,
         limit: () =>
           Promise.resolve([
@@ -175,8 +179,11 @@ describe("chat-channel-binding single-query optimization", () => {
       return query;
     });
 
-    const result = await fn!({ select } as unknown as Db, issueId, companyId);
+    const result = await fn!({ select } as unknown as Db, companyId, issueId);
     expect(select).toHaveBeenCalledTimes(1);
+    expect(whereClauses).toHaveLength(1);
+    expect(whereClauses[0]).toContain('"chat_conversations"."company_id"');
+    expect(whereClauses[0]).toContain('"chat_conversations"."issue_id"');
     expect(result).toEqual({
       binding: {
         endpointId,
