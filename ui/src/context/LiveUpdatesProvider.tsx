@@ -1442,22 +1442,31 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
     queryClient: ReturnType<typeof useQueryClient>,
     companyId: string,
     flag: TFlag,
-  ): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } => {
+  ): {
+    hasFetching: boolean;
+    fetchingPromises: Array<Promise<unknown>>;
+    fetchingQueries: Array<{ queryKey: readonly unknown[] }>;
+    latestUpdatedAt: number;
+  } => {
     if (typeof queryClient.getQueryCache !== "function") {
-      return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+      return { hasFetching: false, fetchingPromises: [], fetchingQueries: [], latestUpdatedAt: 0 };
     }
     const cache = queryClient.getQueryCache();
     if (!cache || typeof cache.findAll !== "function") {
-      return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+      return { hasFetching: false, fetchingPromises: [], fetchingQueries: [], latestUpdatedAt: 0 };
     }
     let hasFetching = false;
     const fetchingPromises: Array<Promise<unknown>> = [];
+    const fetchingQueries: Array<{ queryKey: readonly unknown[] }> = [];
     let latestUpdatedAt = 0;
     for (const query of cache.findAll({ queryKey: config.queryKeyForCompany(companyId) })) {
       if (config.includeQuery && !config.includeQuery(query, flag)) continue;
       if (query.state.fetchStatus === "fetching") {
         hasFetching = true;
-        if (query.promise) fetchingPromises.push(query.promise);
+        if (query.promise) {
+          fetchingPromises.push(query.promise);
+          fetchingQueries.push(query);
+        }
       }
       const countsUpdatedAt =
         !config.requireObserversForUpdatedAt ||
@@ -1467,7 +1476,7 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
         latestUpdatedAt = query.state.dataUpdatedAt;
       }
     }
-    return { hasFetching, fetchingPromises, latestUpdatedAt };
+    return { hasFetching, fetchingPromises, fetchingQueries, latestUpdatedAt };
   };
 
   const flushOrAwaitSettle = (
@@ -1544,23 +1553,40 @@ function createThrottledCompanyInvalidator<TFlag>(config: {
       clearTimeout(state.timer);
       state.timer = null;
     }
-    state.pendingClient = queryClient;
-    state.pendingFlag = mergedFlag;
-    const { fetchingPromises } = inspect(queryClient, companyId, mergedFlag);
-    if (fetchingPromises.length > 0) {
-      // Do not drop an in-flight settle follow-up: keep a fresh refetch queued
-      // for as soon as the older in-flight read completes so it cannot hide this event.
-      if (!state.awaitingSettle) {
-        flushOrAwaitSettle(byCompany, state, queryClient, companyId);
-      }
-      return;
-    }
+    // Capture which queries were already fetching BEFORE refreshing idle
+    // queries immediately, so an unrelated slow read (e.g. attention/history)
+    // never blocks an idle Decisions feed from refreshing right away.
+    const { fetchingPromises, fetchingQueries } = inspect(queryClient, companyId, mergedFlag);
     state.generation += 1;
     state.awaitingSettle = false;
     state.pendingClient = null;
     state.pendingFlag = config.initialFlag;
     state.lastInvalidatedAt = Date.now();
     config.invalidate(queryClient, companyId, mergedFlag);
+
+    if (fetchingPromises.length > 0) {
+      state.awaitingSettle = true;
+      const gen = state.generation;
+      void Promise.allSettled(fetchingPromises).then(() => {
+        if (byCompany.get(companyId) !== state || state.generation !== gen) return;
+        state.awaitingSettle = false;
+        const subsequentClient = state.pendingClient;
+        const subsequentFlag = state.pendingFlag;
+        state.pendingClient = null;
+        state.pendingFlag = config.initialFlag;
+        state.lastInvalidatedAt = Date.now();
+        if (subsequentClient) {
+          config.invalidate(subsequentClient, companyId, config.mergeFlag(mergedFlag, subsequentFlag));
+          return;
+        }
+        for (const query of fetchingQueries) {
+          void queryClient.invalidateQueries(
+            { queryKey: query.queryKey, exact: true },
+            { cancelRefetch: false },
+          );
+        }
+      });
+    }
   };
 
   const clear = (queryClient: ReturnType<typeof useQueryClient>, companyId?: string | null) => {

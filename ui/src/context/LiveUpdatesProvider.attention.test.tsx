@@ -609,4 +609,61 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
     unsubHistory();
     unsubHandoffs();
   });
+
+  it("refreshes an idle attention feed immediately on approval.approved even while a slow attention/history read is in flight", async () => {
+    const feedKey = [...queryKeys.attention(COMPANY), "viewer", "mine", "coordinator", "pending"] as const;
+    const historyKey = [...queryKeys.attention(COMPANY), "history", "recent", "mine"] as const;
+
+    let resolveSlowHistory!: (value: { items: unknown[] }) => void;
+    const feedRead = vi.fn(async () => ({ items: feedRead.mock.calls.length === 1 ? [{ id: "approval-1" }] : [] }));
+    const historyRead = vi.fn(() => {
+      if (historyRead.mock.calls.length === 1) {
+        return new Promise<{ items: unknown[] }>((resolve) => {
+          resolveSlowHistory = resolve;
+        });
+      }
+      return Promise.resolve({ items: [{ id: "approval-1-resolved" }] });
+    });
+
+    const unsubFeed = new QueryObserver(client, { queryKey: feedKey, queryFn: feedRead, staleTime: Infinity }).subscribe(() => {});
+    const unsubHistory = new QueryObserver(client, { queryKey: historyKey, queryFn: historyRead, staleTime: Infinity }).subscribe(() => {});
+
+    // Feed settles immediately; history remains slow/in-flight.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedRead).toHaveBeenCalledTimes(1);
+    expect(historyRead).toHaveBeenCalledTimes(1);
+
+    const gate = makeGate();
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/DEMO/decisions",
+      makeLiveEvent("activity.logged", {
+        entityType: "approval",
+        entityId: "approval-1",
+        action: "approval.approved",
+        actorType: "user",
+        actorId: "viewer",
+      }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+
+    // Idle feed refreshes IMMEDIATELY without waiting for slow history!
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedRead).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData(feedKey)).toEqual({ items: [] });
+    expect(historyRead).toHaveBeenCalledTimes(1);
+
+    // Once slow history finishes, history follows up with a fresh read (feed is not double-fetched).
+    resolveSlowHistory({ items: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedRead).toHaveBeenCalledTimes(2);
+    expect(historyRead).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData(historyKey)).toEqual({ items: [{ id: "approval-1-resolved" }] });
+
+    unsubFeed();
+    unsubHistory();
+  });
 });
