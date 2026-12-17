@@ -276,6 +276,73 @@ describeEmbeddedPostgres("agent service secret binding sync", () => {
     expect(JSON.stringify(persistedConfig)).not.toContain(literalApiKey);
   });
 
+  it("resolves OpenClaw gateway authToken secret refs and converts literal authToken values", async () => {
+    const companyId = await seedCompany();
+    const secrets = secretService(db);
+    const gatewaySecret = await secrets.create(companyId, {
+      name: `openclaw-token-${randomUUID()}`,
+      provider: "local_encrypted",
+      value: "gateway-secret-token",
+    });
+
+    const created = await createAgentLifecycle(db).requestHire(companyId, {
+      name: "OpenClaw Gateway",
+      role: "engineer",
+      status: "idle",
+      adapterType: "openclaw_gateway",
+      adapterConfig: {
+        url: "wss://gateway.example/ws",
+        authToken: {
+          type: "secret_ref",
+          secretId: gatewaySecret.id,
+          version: "latest",
+        },
+      },
+      runtimeConfig: {},
+      spentMonthlyCents: 0,
+      lastHeartbeatAt: null,
+    });
+
+    const persistedRows = await db
+      .select()
+      .from(agents)
+      .where(eq(agents.id, created.id));
+    const persistedConfig = persistedRows[0]?.adapterConfig as Record<string, unknown>;
+    expect(persistedConfig.authToken).toEqual({
+      type: "secret_ref",
+      secretId: gatewaySecret.id,
+      version: "latest",
+    });
+
+    const bindings = await db
+      .select()
+      .from(companySecretBindings)
+      .where(and(
+        eq(companySecretBindings.companyId, companyId),
+        eq(companySecretBindings.targetType, "agent"),
+        eq(companySecretBindings.targetId, created.id),
+      ));
+    expect(bindings).toHaveLength(1);
+    expect(bindings[0]).toMatchObject({
+      secretId: gatewaySecret.id,
+      configPath: "authToken",
+      versionSelector: "latest",
+      required: true,
+    });
+
+    const resolved = await secrets.resolveAdapterConfigForRuntime(
+      companyId,
+      persistedConfig,
+      {
+        consumerType: "agent",
+        consumerId: created.id,
+      },
+      { adapterType: "openclaw_gateway" },
+    );
+    expect(resolved.config.authToken).toBe("gateway-secret-token");
+    expect(resolved.secretKeys.has("authToken")).toBe(true);
+  });
+
   it("replaces agent secret bindings when adapterConfig env changes", async () => {
     const companyId = await seedCompany();
     const secrets = secretService(db);

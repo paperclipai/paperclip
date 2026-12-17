@@ -121,6 +121,7 @@ import {
 } from "@paperclipai/adapter-opencode-local";
 import {
   execute as openclawGatewayExecute,
+  getConfigSchema as getOpenclawGatewayConfigSchema,
   startsNoHostProcess as openclawGatewayStartsNoHostProcess,
   testEnvironment as openclawGatewayTestEnvironment,
 } from "@paperclipai/adapter-openclaw-gateway/server";
@@ -976,6 +977,7 @@ const openclawGatewayAdapter: ServerAdapterModule = {
   supportsInstructionsBundle: false,
   requiresMaterializedRuntimeSkills: false,
   agentConfigurationDoc: openclawGatewayAgentConfigurationDoc,
+  getConfigSchema: getOpenclawGatewayConfigSchema,
 };
 
 const openCodeLocalAdapter: ServerAdapterModule = {
