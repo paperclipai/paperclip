@@ -19,6 +19,13 @@ type AgentAliasEntry = {
 };
 
 const inFlightAgentDetailFetches = new WeakMap<QueryClient, Map<string, Promise<AgentDetail>>>();
+const inFlightLifecycleFetches = new WeakMap<
+  QueryClient,
+  Map<string, { promise: Promise<AgentDetail>; generation: number }>
+>();
+const uuidInvalidationGen = new WeakMap<QueryClient, Map<string, number>>();
+const pendingUuidInvalidations = new WeakMap<QueryClient, Set<string>>();
+const pendingSlugInvalidationGen = new WeakMap<QueryClient, Map<string, number>>();
 const agentSlugAliases = new WeakMap<QueryClient, Map<string, AgentAliasEntry>>();
 const subscribedAliasClients = new WeakSet<QueryClient>();
 
@@ -27,6 +34,39 @@ function getInFlightMap(queryClient: QueryClient) {
   if (!map) {
     map = new Map();
     inFlightAgentDetailFetches.set(queryClient, map);
+  }
+  return map;
+}
+
+function getInFlightLifecycleMap(queryClient: QueryClient) {
+  let map = inFlightLifecycleFetches.get(queryClient);
+  if (!map) {
+    map = new Map();
+    inFlightLifecycleFetches.set(queryClient, map);
+  }
+  return map;
+}
+
+function getUuidInvalidationGen(queryClient: QueryClient, agentId: string) {
+  return uuidInvalidationGen.get(queryClient)?.get(agentId) ?? 0;
+}
+
+function bumpUuidInvalidationGen(queryClient: QueryClient, agentId: string) {
+  let map = uuidInvalidationGen.get(queryClient);
+  if (!map) {
+    map = new Map();
+    uuidInvalidationGen.set(queryClient, map);
+  }
+  const next = (map.get(agentId) ?? 0) + 1;
+  map.set(agentId, next);
+  return next;
+}
+
+function getPendingSlugInvalidationMap(queryClient: QueryClient) {
+  let map = pendingSlugInvalidationGen.get(queryClient);
+  if (!map) {
+    map = new Map();
+    pendingSlugInvalidationGen.set(queryClient, map);
   }
   return map;
 }
@@ -63,7 +103,29 @@ function registerAgentSlugAlias(
     if (!invalidatedRef) return;
     const known = agentSlugAliases.get(queryClient)?.get(invalidatedRef);
     if (!known || known.slugs.size === 0) return;
+    let pendingUuids = pendingUuidInvalidations.get(queryClient);
+    if (!pendingUuids) {
+      pendingUuids = new Set();
+      pendingUuidInvalidations.set(queryClient, pendingUuids);
+    }
+    if (pendingUuids.has(invalidatedRef)) return;
+    pendingUuids.add(invalidatedRef);
+
     const slugsToRefresh = [...known.slugs];
+    const generation = bumpUuidInvalidationGen(queryClient, invalidatedRef);
+    const inFlightMap = inFlightAgentDetailFetches.get(queryClient);
+    const preExistingBySlug = new Map<string, Set<Promise<AgentDetail>>>();
+    for (const slug of slugsToRefresh) {
+      const existing = new Set<Promise<AgentDetail>>();
+      if (inFlightMap) {
+        const suffix = `:${slug}`;
+        for (const [k, promise] of inFlightMap.entries()) {
+          if (k.endsWith(suffix)) existing.add(promise);
+        }
+      }
+      preExistingBySlug.set(slug, existing);
+    }
+
     propagating = true;
     try {
       for (const slug of slugsToRefresh) {
@@ -76,22 +138,41 @@ function registerAgentSlugAlias(
       propagating = false;
     }
     // Defer active slug refetch to a microtask so paired UUID+slug invalidations
-    // (which start the slug fetch synchronously) are not duplicated, while
-    // UUID-only live-event invalidations still refresh active slug-keyed views.
+    // (which start a new slug fetch synchronously) are not duplicated, while
+    // UUID-only live-event invalidations refresh active slug-keyed views even if
+    // a slower pre-invalidation fetch was already in flight.
     queueMicrotask(() => {
+      pendingUuidInvalidations.get(queryClient)?.delete(invalidatedRef);
+      const pendingMap = getPendingSlugInvalidationMap(queryClient);
+      const currentMap = inFlightAgentDetailFetches.get(queryClient);
       for (const slug of slugsToRefresh) {
+        const preExisting = preExistingBySlug.get(slug);
+        let hasNewFetch = false;
+        if (currentMap) {
+          const suffix = `:${slug}`;
+          for (const [k, promise] of currentMap.entries()) {
+            if (k.endsWith(suffix) && !preExisting?.has(promise)) {
+              hasNewFetch = true;
+              break;
+            }
+          }
+        }
+        if (hasNewFetch) continue;
         const matching = queryClient.getQueryCache().findAll({
           queryKey: queryKeys.agents.detail(slug),
           type: "active",
         });
-        const needsRefresh = matching.some(
-          (query) => query.state.isInvalidated && query.state.fetchStatus !== "fetching",
-        );
-        if (needsRefresh) {
-          void queryClient.refetchQueries({
-            queryKey: queryKeys.agents.detail(slug),
-            type: "active",
-          });
+        if (!matching.some((query) => query.state.isInvalidated)) continue;
+        pendingMap.set(slug, generation);
+        try {
+          void queryClient.refetchQueries(
+            { queryKey: queryKeys.agents.detail(slug), type: "active" },
+            { cancelRefetch: true },
+          );
+        } finally {
+          if (pendingMap.get(slug) === generation) {
+            pendingMap.delete(slug);
+          }
         }
       }
     });
@@ -212,6 +293,32 @@ function findAlternateInFlightAgentDetailFetch(
   return undefined;
 }
 
+function findSameGenerationLifecycleFetch(
+  queryClient: QueryClient,
+  agentRef: string,
+  companyId: string | null | undefined,
+  generation: number,
+): Promise<AgentDetail> | undefined {
+  const lifecycleMap = inFlightLifecycleFetches.get(queryClient);
+  if (!lifecycleMap || lifecycleMap.size === 0) return undefined;
+  const aliasMap = agentSlugAliases.get(queryClient);
+  if (!aliasMap) return undefined;
+  for (const [knownId, entry] of aliasMap.entries()) {
+    if (!entry.slugs.has(agentRef)) continue;
+    if (companyId && entry.companyId && entry.companyId !== companyId) continue;
+    const candidates = companyId
+      ? [inFlightKey(knownId, companyId), inFlightKey(knownId, null)]
+      : [inFlightKey(knownId, entry.companyId), inFlightKey(knownId, null)];
+    for (const candidateKey of candidates) {
+      const pending = lifecycleMap.get(candidateKey);
+      if (pending && pending.generation === generation) {
+        return pending.promise;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function fetchAgentDetailWithAliases(
   queryClient: QueryClient,
   agentRef: string,
@@ -234,16 +341,33 @@ export function fetchAgentDetailWithAliases(
   }
 
   if (!seedDetailCache) {
-    return agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
+    const lifecycleMap = getInFlightLifecycleMap(queryClient);
+    const generation = getUuidInvalidationGen(queryClient, agentRef);
+    let trackedLifecycle!: Promise<AgentDetail>;
+    const lifecycleRequest = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
       if (data.id && data.urlKey) {
         registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);
       }
       return data;
     });
+    trackedLifecycle = lifecycleRequest.finally(() => {
+      if (lifecycleMap.get(key)?.promise === trackedLifecycle) {
+        lifecycleMap.delete(key);
+      }
+    });
+    lifecycleMap.set(key, { promise: trackedLifecycle, generation });
+    return trackedLifecycle;
   }
 
+  const pendingGen = pendingSlugInvalidationGen.get(queryClient)?.get(agentRef);
+  const sharedLifecyclePromise =
+    pendingGen !== undefined
+      ? findSameGenerationLifecycleFetch(queryClient, agentRef, companyId, pendingGen)
+      : undefined;
+
   let tracked!: Promise<AgentDetail>;
-  const request = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
+  const baseRequest = sharedLifecyclePromise ?? agentsApi.get(agentRef, companyId ?? undefined);
+  const request = baseRequest.then((data) => {
     const isLatest = inFlightMap.get(key) === tracked;
     if (data.id && data.urlKey) {
       registerAgentSlugAlias(queryClient, data.id, data.urlKey, data.companyId ?? companyId ?? null);

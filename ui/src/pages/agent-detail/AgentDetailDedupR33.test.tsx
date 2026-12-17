@@ -349,4 +349,126 @@ describe("Agent detail R33 deduplication and lifecycle polling", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
     expect(container.textContent).toContain("Codie Renamed");
   });
+
+  it("coalesces slug detail and useAgentLifecycleStatus into 1 fetch on a live UUID invalidation", async () => {
+    const initial = makeAgent({ name: "Codie", urlKey: "codie", lifecycleVersion: 1 });
+    const updated = makeAgent({ name: "Codie Live", urlKey: "codie", lifecycleVersion: 2 });
+    let resolveLive!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveLive = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function SlugDetailAndLifecycleHarness() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(initial.urlKey, COMPANY_ID),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, initial.urlKey, COMPANY_ID),
+        staleTime: AGENT_DETAIL_STALE_TIME_MS,
+        refetchOnWindowFocus: false,
+      });
+      const lifecycle = useAgentLifecycleStatus(detail.data, {
+        initialDataUpdatedAt: detail.dataUpdatedAt,
+      });
+      return (
+        <div
+          data-name={detail.data?.name ?? ""}
+          data-version={lifecycle.data?.lifecycleVersion ?? ""}
+        />
+      );
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SlugDetailAndLifecycleHarness />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    // Live event invalidates only the UUID detail key -> lifecycle + slug detail coalesce into 1 fetch
+    await act(async () => {
+      void queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveLive(updated);
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("[data-name]")?.getAttribute("data-name")).toBe("Codie Live");
+    expect(container.querySelector("[data-version]")?.getAttribute("data-version")).toBe("2");
+  });
+
+  it("refreshes a slug-keyed view when a live UUID invalidation arrives while a slower initial fetch is in flight", async () => {
+    const initial = makeAgent({ name: "Codie Initial", urlKey: "codie" });
+    const slowStale = makeAgent({ name: "Codie Stale", urlKey: "codie" });
+    const freshLive = makeAgent({ name: "Codie Fresh", urlKey: "codie" });
+    let resolveSlow!: (value: Agent) => void;
+    let resolveFresh!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveSlow = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveFresh = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    function SlugObserver() {
+      const detail = useQuery({
+        queryKey: agentDetailQueryKey(initial.urlKey, COMPANY_ID),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, initial.urlKey, COMPANY_ID),
+        staleTime: AGENT_DETAIL_STALE_TIME_MS,
+        refetchOnWindowFocus: false,
+      });
+      return <div data-name={detail.data?.name ?? ""} />;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SlugObserver />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    // Start a slow slug refetch, then fire a live UUID invalidation while it is still in flight
+    await act(async () => {
+      void queryClient.refetchQueries({ queryKey: agentDetailQueryKey(initial.urlKey, COMPANY_ID) });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      void queryClient.invalidateQueries({ queryKey: ["agents", "detail", AGENT_ID] });
+    });
+    await flushReact();
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveFresh(freshLive);
+      resolveSlow(slowStale);
+    });
+    await flushReact();
+    expect(container.querySelector("[data-name]")?.getAttribute("data-name")).toBe("Codie Fresh");
+  });
 });

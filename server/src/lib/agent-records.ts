@@ -451,6 +451,9 @@ export function agentRecordQueries(db: Db) {
     const { start, end } = currentUtcMonthWindow();
     const startIso = start.toISOString();
     const endIso = end.toISOString();
+    const outerCompanyId = sql`${agents}.${sql.identifier(agents.companyId.name)}`;
+    const outerReportsTo = sql`${agents}.${sql.identifier(agents.reportsTo.name)}`;
+    const outerId = sql`${agents}.${sql.identifier(agents.id.name)}`;
     const result = await db
       .select({
         agent: agents,
@@ -465,9 +468,9 @@ export function agentRecordQueries(db: Db) {
               1,
               array[m.id]
             from (values (1)) as _seed
-            inner join agents m
-              on m.company_id = "agents"."company_id"
-             and m.id = "agents"."reports_to"
+            inner join ${agents} m
+              on m.company_id = ${outerCompanyId}
+             and m.id = ${outerReportsTo}
             union all
             select
               m.id,
@@ -478,7 +481,7 @@ export function agentRecordQueries(db: Db) {
               c.depth + 1,
               c.path || m.id
             from chain c
-            inner join agents m
+            inner join ${agents} m
               on m.company_id = c.company_id
              and m.id = c.reports_to
              and not (m.id = any(c.path))
@@ -501,9 +504,9 @@ export function agentRecordQueries(db: Db) {
         spentMonthlyCents: sql<number>`(
           select coalesce(sum(ce.cost_cents), 0)::double precision
           from (values (1)) as _spend
-          left join cost_events ce
-            on ce.company_id = "agents"."company_id"
-           and ce.agent_id = "agents"."id"
+          left join ${costEvents} ce
+            on ce.company_id = ${outerCompanyId}
+           and ce.agent_id = ${outerId}
            and ce.occurred_at >= ${startIso}::timestamptz
            and ce.occurred_at < ${endIso}::timestamptz
         )`.as("spent_monthly_cents"),
