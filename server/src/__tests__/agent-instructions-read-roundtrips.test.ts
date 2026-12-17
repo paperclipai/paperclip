@@ -173,7 +173,7 @@ describe("agent instructions read DB roundtrips", () => {
     expect(fileQueries.filter((q) => /agent_file_roots/i.test(q))).toHaveLength(1);
     expect(fileQueries.some((q) => /^\s*begin\b/i.test(q))).toBe(false);
     expect(fileQueries.some((q) => /\bfor\s+share\b/i.test(q))).toBe(false);
-    expect(fileQueries).toHaveLength(2); // 1x agent_file_roots + 1x activity_log file dates
+    expect(fileQueries).toHaveLength(1); // 1x agent_file_roots (activity_log file dates served from cache)
   });
 
   it("cold durable readCurrent with pre-authorized agent skips duplicate authz, skips FOR SHARE tx, and overlaps findSaveRecord with S3 fetch", async () => {

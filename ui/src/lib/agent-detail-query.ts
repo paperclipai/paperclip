@@ -72,6 +72,7 @@ function inFlightKey(agentRef: string, companyId?: string | null) {
 export function getInFlightAgentDetailFetch(
   queryClient: QueryClient,
   agent: Pick<Agent, "id" | "urlKey" | "companyId">,
+  options?: { excludeKey?: string },
 ): Promise<AgentDetail> | undefined {
   const map = inFlightAgentDetailFetches.get(queryClient);
   if (!map) return undefined;
@@ -82,8 +83,80 @@ export function getInFlightAgentDetailFetch(
     ...(agent.urlKey ? [inFlightKey(agent.urlKey, null)] : []),
   ];
   for (const key of candidates) {
+    if (key === options?.excludeKey) continue;
     const pending = map.get(key);
     if (pending) return pending;
+  }
+  return undefined;
+}
+
+export function getFreshSeededAgentDetail(
+  queryClient: QueryClient,
+  agent: Pick<Agent, "id" | "urlKey" | "companyId">,
+): { data: Agent; dataUpdatedAt: number } | undefined {
+  const candidateKeys = [
+    agentDetailQueryKey(agent.id, agent.companyId),
+    ...(agent.urlKey ? [agentDetailQueryKey(agent.urlKey, agent.companyId)] : []),
+    agentDetailQueryKey(agent.id, null),
+    ...(agent.urlKey ? [agentDetailQueryKey(agent.urlKey, null)] : []),
+  ];
+  let best: { data: Agent; dataUpdatedAt: number } | undefined;
+  for (const key of candidateKeys) {
+    const state = queryClient.getQueryState<AgentDetail>(key);
+    if (!state?.data || state.isInvalidated || state.dataUpdatedAt <= 0) continue;
+    if (!best || state.dataUpdatedAt > best.dataUpdatedAt) {
+      best = { data: state.data, dataUpdatedAt: state.dataUpdatedAt };
+    }
+  }
+  return best;
+}
+
+function findAlternateInFlightAgentDetailFetch(
+  queryClient: QueryClient,
+  agentRef: string,
+  companyId: string | null | undefined,
+  excludeKey: string,
+): Promise<AgentDetail> | undefined {
+  const map = inFlightAgentDetailFetches.get(queryClient);
+  if (!map || map.size === 0) return undefined;
+
+  const cachedAgent =
+    queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, companyId))
+    ?? queryClient.getQueryData<AgentDetail>(agentDetailQueryKey(agentRef, null));
+  if (cachedAgent) {
+    const coalesced = getInFlightAgentDetailFetch(queryClient, cachedAgent, { excludeKey });
+    if (coalesced) return coalesced;
+  }
+
+  const refs = new Set<string>([agentRef]);
+  const aliasMap = agentSlugAliases.get(queryClient);
+  if (aliasMap) {
+    const knownSlugs = aliasMap.get(agentRef);
+    if (knownSlugs) {
+      for (const slug of knownSlugs) refs.add(slug);
+    }
+    for (const [knownId, slugs] of aliasMap.entries()) {
+      if (slugs.has(agentRef)) {
+        refs.add(knownId);
+        for (const slug of slugs) refs.add(slug);
+      }
+    }
+  }
+
+  for (const ref of refs) {
+    if (companyId) {
+      for (const candidateKey of [inFlightKey(ref, companyId), inFlightKey(ref, null)]) {
+        if (candidateKey === excludeKey) continue;
+        const pending = map.get(candidateKey);
+        if (pending) return pending;
+      }
+    } else {
+      const suffix = `:${ref}`;
+      for (const [candidateKey, pending] of map.entries()) {
+        if (candidateKey === excludeKey) continue;
+        if (candidateKey.endsWith(suffix)) return pending;
+      }
+    }
   }
   return undefined;
 }
@@ -96,6 +169,11 @@ export function fetchAgentDetailWithAliases(
   const inFlightMap = getInFlightMap(queryClient);
   const key = inFlightKey(agentRef, companyId);
 
+  const coalesced = findAlternateInFlightAgentDetailFetch(queryClient, agentRef, companyId, key);
+  if (coalesced) {
+    return coalesced;
+  }
+
   let tracked!: Promise<AgentDetail>;
   const request = agentsApi.get(agentRef, companyId ?? undefined).then((data) => {
     const isLatest = inFlightMap.get(key) === tracked;
@@ -106,11 +184,14 @@ export function fetchAgentDetailWithAliases(
       return data;
     }
     const companyKey = companyId ?? data.companyId ?? null;
-    if (data.id && data.id !== agentRef) {
-      queryClient.setQueryData(agentDetailQueryKey(data.id, companyKey), data);
-    }
-    if (data.urlKey && data.urlKey !== agentRef) {
-      queryClient.setQueryData(agentDetailQueryKey(data.urlKey, companyKey), data);
+    const requestedCompanyKey = companyId ?? null;
+    const seedCompanyKeys = companyKey !== null ? [companyKey, null] : [null];
+    const seedRefs = [data.id, data.urlKey].filter((ref): ref is string => Boolean(ref));
+    for (const ref of seedRefs) {
+      for (const cKey of seedCompanyKeys) {
+        if (ref === agentRef && cKey === requestedCompanyKey) continue;
+        queryClient.setQueryData(agentDetailQueryKey(ref, cKey), data);
+      }
     }
     if (data.id) {
       queryClient.setQueryData(agentLifecycleQueryKey(data.id, data.companyId), data);

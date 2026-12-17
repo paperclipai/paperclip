@@ -18,6 +18,83 @@ type Owner = { companyId: string; id: string; createdAt: Date };
 export type DurableAgentFileHead = typeof agentFileRoots.$inferSelect;
 type Head = DurableAgentFileHead;
 const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+const DURABLE_FILE_BYTES_CACHE_MAX_ENTRIES = 128;
+const DURABLE_FILE_BYTES_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES = 512 * 1024;
+
+const durableFileBytesCache = new Map<string, Buffer>();
+let durableFileBytesCacheTotalBytes = 0;
+
+function durableFileBytesCacheKey(companyId: string, objectKey: string, sha256: string): string {
+  return `${companyId}\0${objectKey}\0${sha256}`;
+}
+
+function getCachedDurableFileBytes(key: string, expectedSize: number): Buffer | null {
+  const cached = durableFileBytesCache.get(key);
+  if (!cached || cached.length !== expectedSize) return null;
+  durableFileBytesCache.delete(key);
+  durableFileBytesCache.set(key, cached);
+  return Buffer.from(cached);
+}
+
+function setCachedDurableFileBytes(key: string, bytes: Buffer): void {
+  if (bytes.length > DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES) return;
+  const existing = durableFileBytesCache.get(key);
+  if (existing) {
+    durableFileBytesCacheTotalBytes -= existing.length;
+    durableFileBytesCache.delete(key);
+  }
+  while (
+    durableFileBytesCache.size >= DURABLE_FILE_BYTES_CACHE_MAX_ENTRIES
+    || durableFileBytesCacheTotalBytes + bytes.length > DURABLE_FILE_BYTES_CACHE_MAX_TOTAL_BYTES
+  ) {
+    const oldestKey = durableFileBytesCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = durableFileBytesCache.get(oldestKey);
+    durableFileBytesCache.delete(oldestKey);
+    if (oldest) durableFileBytesCacheTotalBytes -= oldest.length;
+  }
+  durableFileBytesCache.set(key, bytes);
+  durableFileBytesCacheTotalBytes += bytes.length;
+}
+
+type ColdDurableRootRow = {
+  agent: typeof agents.$inferSelect;
+  head: Head | null;
+};
+
+const inFlightColdRootReads = new WeakMap<Db, Map<string, Promise<ColdDurableRootRow | undefined>>>();
+
+function readColdDurableRoot(
+  db: Db,
+  owner: { companyId: string; id: string },
+): Promise<ColdDurableRootRow | undefined> {
+  let byOwner = inFlightColdRootReads.get(db);
+  if (!byOwner) {
+    byOwner = new Map();
+    inFlightColdRootReads.set(db, byOwner);
+  }
+  const key = `${owner.companyId}\0${owner.id}`;
+  const existing = byOwner.get(key);
+  if (existing) return existing;
+
+  const pending = db
+    .select({ agent: agents, head: agentFileRoots })
+    .from(agents)
+    .leftJoin(
+      agentFileRoots,
+      and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)),
+    )
+    .where(and(eq(agents.id, owner.id), eq(agents.companyId, owner.companyId)))
+    .then((rows) => rows[0])
+    .finally(() => {
+      if (byOwner.get(key) === pending) {
+        byOwner.delete(key);
+      }
+    });
+  byOwner.set(key, pending);
+  return pending;
+}
 const where = (owner: Pick<Owner, "companyId" | "id">) => and(eq(agentFileRoots.companyId, owner.companyId), eq(agentFileRoots.agentId, owner.id));
 const marker = (root: string) => path.join(path.dirname(root), "file-sync", "durable-generation");
 const adoptionReceipt = (root: string) => path.join(path.dirname(root), "file-sync", "durable-adoption.json");
@@ -106,6 +183,7 @@ export async function readDurableAgentFileBytes(
   entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
   options?: { maxBytes?: number; signal?: AbortSignal },
 ): Promise<Buffer> {
+  options?.signal?.throwIfAborted();
   const maxBytes = options?.maxBytes;
   if (maxBytes !== undefined && entry.size > maxBytes) {
     throw new Error("Agent file exceeds maximum readable size");
@@ -115,6 +193,11 @@ export async function readDurableAgentFileBytes(
       throw new Error("Agent file does not match its committed digest");
     }
     return Buffer.alloc(0);
+  }
+  const cacheKey = durableFileBytesCacheKey(owner.companyId, entry.objectKey, entry.sha256);
+  const cached = getCachedDurableFileBytes(cacheKey, entry.size);
+  if (cached !== null) {
+    return cached;
   }
   const service = storage();
   const signal = options?.signal
@@ -142,7 +225,9 @@ export async function readDurableAgentFileBytes(
   if (size !== entry.size || hash.digest("hex") !== entry.sha256) {
     throw new Error("Agent file does not match its committed digest");
   }
-  return Buffer.concat(chunks);
+  const result = Buffer.concat(chunks);
+  setCachedDurableFileBytes(cacheKey, result);
+  return Buffer.from(result);
 }
 
 type SharedProjectionReadOutcome<T> =
@@ -198,14 +283,7 @@ export async function withSharedAgentFileProjectionRead<T>(
   },
 ): Promise<T> {
   if (durableRead && options?.coldRoot && !(await hasLocalProjectionOnDisk(options.coldRoot))) {
-    const [row] = await db
-      .select({ agent: agents, head: agentFileRoots })
-      .from(agents)
-      .leftJoin(
-        agentFileRoots,
-        and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)),
-      )
-      .where(and(eq(agents.id, owner.id), eq(agents.companyId, owner.companyId)));
+    const row = await readColdDurableRoot(db, owner);
     if (!row) throw notFound("Agent not found");
     const freshRoot = resolveRoot(row.agent);
     if (!freshRoot) return fallback();
