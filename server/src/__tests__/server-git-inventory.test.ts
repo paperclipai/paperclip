@@ -8,6 +8,7 @@ const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".
 const HELPER: Record<string, number> = {
   "packages/adapter-utils/src/repository-settings.ts": 1,
   "packages/adapter-utils/src/server-git-network.ts": 1,
+  "packages/adapter-utils/src/server-git-repair.ts": 1,
   "packages/adapter-utils/src/server-git.ts": 3,
   "server/src/services/server-git.ts": 1,
 };
@@ -95,7 +96,7 @@ function fileOf(file: string, source: string): string {
 }
 
 function findHiddenErrors(files: readonly string[], readText: (file: string) => string = read): string[] {
-  const started = ["withServerGit", "withServerGitNetwork", "serverGit", "serverGitBytes", "withServerRepositoriesHeld", "cleanServerRepositories"];
+  const started = ["withServerGit", "withServerGitNetwork", "serverGit", "serverGitBytes", "withServerRepositoriesHeld", "cleanServerRepositories", "prepareServerRepository"];
   const entries = files.map((file) => {
     const text = readText(file);
     const program = parseSync(file, text, { lang: "ts" }).program as unknown as Syntax;

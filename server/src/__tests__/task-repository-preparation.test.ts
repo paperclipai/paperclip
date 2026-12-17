@@ -1,6 +1,10 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { executionWorkspaces } from "@paperclipai/db";
+import { recordStorageFailure } from "../storage/failure-diagnostics.js";
+import { getStorageService } from "../storage/index.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import { collectRepositoryNotices } from "../services/task-repository-preparation.js";
@@ -40,6 +44,11 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     git(f.cwd, "commit", "-m", name);
     return git(f.cwd, "rev-parse", "HEAD");
   };
+  const removeObject = (f: Fixture, name: string) => fs.rm(path.join(f.baseCwd, ".git/objects", name.slice(0, 2), name.slice(2)));
+  const useNewFormat = (f: Fixture) => {
+    git(f.baseCwd, "config", "core.repositoryformatversion", "1");
+    git(f.baseCwd, "config", "extensions.madeUpFormat", "true");
+  };
 
   it("leaves a usable repository and its record as they are", async () => {
     const f = await fixture(false, true);
@@ -49,6 +58,19 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(notices).toBe("");
     expect(realized.branchName).toBe(before.branchName);
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+    expect(await f.row()).toEqual(before);
+  });
+
+  it("keeps local commits and the branch when only the format is too new", async () => {
+    const f = await fixture(false, true);
+    const local = await commitLocally(f, "local.txt");
+    const before = await f.row();
+    useNewFormat(f);
+    const { realized, notices } = await prepare(f);
+    expect(notices).toContain("newer than Paperclip's Git");
+    expect(realized.branchName).toBe(before.branchName);
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+    expect(git(f.cwd, "status", "--porcelain")).toBe("");
     expect(await f.row()).toEqual(before);
   });
 
@@ -73,16 +95,81 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     expect(git(f.baseCwd, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", `refs/heads/${before.branchName}`)).toBe(local);
   });
 
-  it("stops with a clear error, and changes nothing, when the format is too new", async () => {
+  it("takes a commit that is missing from the last save", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
     const f = await fixture(false, true);
     const local = await commitLocally(f, "local.txt");
-    const before = await f.row();
-    git(f.baseCwd, "config", "core.repositoryformatversion", "1");
-    git(f.baseCwd, "config", "extensions.madeUpFormat", "true");
-    await expect(prepare(f)).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
-    isRestricted = false;
-    git(f.baseCwd, "config", "--file", path.join(f.baseCwd, ".git/config"), "--unset", "extensions.madeUpFormat");
+    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } }))
+      .toMatchObject({ expired: true, restorePoint: true });
+    expect(await f.reopen()).toMatchObject({ ok: true });
+    const branch = (await f.row()).branchName;
+    await removeObject(f, local);
+    useNewFormat(f);
+    const { realized, notices } = await prepare(f);
+    expect(notices).not.toContain("Not readable");
+    expect(realized.branchName).toBe(branch);
     expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+    expect(git(f.cwd, "show", "HEAD:local.txt")).toBe("local.txt");
+    vi.unstubAllEnvs();
+  });
+
+  it("continues on a new branch, and saves its name everywhere, when a commit is in no save", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+    const f = await fixture(false, true);
+    await commitLocally(f, "local.txt");
+    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } }))
+      .toMatchObject({ expired: true });
+    expect(await f.reopen()).toMatchObject({ ok: true });
+    const before = await f.row();
+    const lost = await commitLocally(f, "later.txt");
+    await removeObject(f, lost);
+    useNewFormat(f);
+    const { realized, notices } = await prepare(f);
+    const branch = git(f.cwd, "branch", "--show-current");
+    expect(branch).toMatch(new RegExp(`^${before.branchName}-new-`));
+    expect(notices).toContain(`continues on the new branch ${branch}`);
+    expect(realized.branchName).toBe(branch);
+    const after = await f.row();
+    expect(after.branchName).toBe(branch);
+    expect(after.metadata).toEqual({ ...before.metadata, gitCacheRestoration: { ...before.metadata!.gitCacheRestoration as object, branchName: branch } });
+    expect(git(f.baseCwd, "for-each-ref", `refs/heads/${before.branchName}`)).toBe("");
+    expect(await fs.readFile(path.join(f.cwd, "later.txt"), "utf8")).toBe("later.txt\n");
+    const again = await prepare(f);
+    expect(again.notices).toBe("");
+    expect(again.realized.branchName).toBe(branch);
+    vi.unstubAllEnvs();
+  });
+
+  it("does not touch another company's workspace with the same branch name", async () => {
+    const f = await fixture(false, true);
+    const other = await fixture(false, true);
+    await removeObject(f, await commitLocally(f, "later.txt"));
+    useNewFormat(f);
+    const before = await other.row();
+    await prepare(f);
+    expect(await other.row()).toEqual(before);
+    expect((await f.row()).branchName).not.toBe(before.branchName);
+  });
+
+  it("changes nothing while the storage of the save is not available", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+    const f = await fixture(false, true);
+    const local = await commitLocally(f, "local.txt");
+    const storage = getStorageService();
+    expect(await f.expire({ expireBase: false, restorePoint: { storage, notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } })).toMatchObject({ expired: true });
+    expect(await f.reopen()).toMatchObject({ ok: true });
+    await removeObject(f, local);
+    useNewFormat(f);
+    const before = await f.row();
+    const down = new Error("down");
+    recordStorageFailure(down, { provider: "s3", operation: "read_object_body", errorCode: "SlowDown", httpStatus: 503, requestId: null, attempts: 3 });
+    vi.spyOn(storage, "getObject").mockRejectedValue(down);
+    await expect(prepare(f)).rejects.toThrow("down");
+    expect(git(f.baseCwd, "config", "--file", path.join(f.baseCwd, ".git/config"), "extensions.madeUpFormat")).toBe("true");
     expect(await f.row()).toEqual(before);
+    vi.restoreAllMocks();
+    expect((await prepare(f)).realized.branchName).toBe(before.branchName);
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+    vi.unstubAllEnvs();
   });
 });

@@ -498,7 +498,7 @@ The server starts Git for task repositories only through `withServerGit`
 a new place starts Git in another way.
 
 Without `enableManagedSandboxOnly` the helper passes the arguments and the
-environment on unchanged. With it, the helper does three things:
+environment on unchanged. With it, the server does five things:
 
 - **Settings.** It gives a fixed value to each repository setting that names a
   program, a proxy, a certificate rule, or another address. It removes settings
@@ -515,9 +515,23 @@ environment on unchanged. With it, the helper does three things:
   This also applies to submodules, worktrees, borrowed files, linked folders, and
   files that a setting names. Otherwise the command stops before it changes
   anything. Only a setting that names such a file is left out.
+- **Preparation.** Before a run, `prepareTaskRepository` writes settings again
+  that Git cannot read. If a repository borrows files from outside the company but
+  is complete without them, it moves the list of borrowed files to
+  `replaced-repositories`. The list stays there. A repair first checks everything
+  that it needs. If it cannot find something out, it changes nothing.
+- **Replacement.** If Git still cannot read the repository,
+  `server-git-replace.ts` makes a new one. Commits come from the old repository
+  first, then from the last saves, then from a new clone. If commits of a branch
+  are lost, the work continues on a new branch with the name
+  `<old name>-new-<8 characters>`. The run log and the task name everything that
+  the new repository does not have.
 
-When Git cannot read a repository, the caller gets
-`workspace_repository_unreadable` with the reason, and the repository stays as it is.
+The old Git folder moves to `replaced-repositories`. The server removes it after
+30 days only if the new repository has all of it and nothing changed in it since.
+The state file there names both folders, so the next run completes a replacement
+that stopped at any step. A submodule that Git cannot read gets new settings, or
+the server leaves it out and keeps its commits.
 
 A fetch runs from a separate folder in `repository-fetches`. It holds the lock
 only while it writes the result.

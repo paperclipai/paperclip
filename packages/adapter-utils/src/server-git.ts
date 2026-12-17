@@ -58,7 +58,7 @@ const KNOWN_EXTENSIONS: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [/^extensions\.(preciousobjects|worktreeconfig)$/, /^(true|false|yes|no|on|off|1|0)$/i],
   [/^extensions\.objectformat$/, /^sha(1|256)$/],
 ];
-const MAX_SUBMODULES = 500;
+export const MAX_SUBMODULES = 500;
 const MAX_INDEX_RECORD_BYTES = 64 * 1024;
 const MAX_REMEMBERED = 2_000;
 const MAX_POINTER_BYTES = 8 * 1024;
@@ -196,7 +196,7 @@ export async function companyOfFolder(folder: string): Promise<string | null> {
   return await lookUpAgentCompany?.(owner) ?? owner;
 }
 
-async function companyOfStart(directory: string): Promise<string | null> {
+export async function companyOfStart(directory: string): Promise<string | null> {
   const given = path.resolve(directory);
   const root = resolvePaperclipInstanceRootForAdapter();
   const actualRoot = await fs.realpath(root).catch(() => null);
@@ -205,7 +205,7 @@ async function companyOfStart(directory: string): Promise<string | null> {
   return await companyOfFolder(await fs.realpath(given).catch(() => given));
 }
 
-async function isOwn(folder: string, company: string | null): Promise<boolean> {
+export async function isOwn(folder: string, company: string | null): Promise<boolean> {
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
   if (!root) return true;
   return company === null ? !contains(root, folder) : contains(root, folder) && await companyOfFolder(folder) === company;
@@ -228,10 +228,10 @@ export async function assertOwnGitFolder(repository: ServerRepository): Promise<
 const MAX_STORE_LIST_BYTES = 64 * 1024;
 const MAX_STORES = 100;
 
-export async function borrowedStores(repository: ServerRepository): Promise<string[]> {
+export async function findStores(repository: ServerRepository): Promise<{ stores: string[]; outside: string[] }> {
   const { company } = repository;
   const root = await fs.realpath(resolvePaperclipInstanceRootForAdapter()).catch(() => null);
-  if (!root || !contains(root, repository.top ?? repository.gitFolder)) return [];
+  if (!root || !contains(root, repository.top ?? repository.gitFolder)) return { stores: [path.join(repository.commonFolder, "objects")], outside: [] };
   const outside: string[] = [];
   const stores = [path.join(repository.commonFolder, "objects")];
   for (const store of stores) {
@@ -252,8 +252,10 @@ export async function borrowedStores(repository: ServerRepository): Promise<stri
       else if (!stores.includes(folder)) stores.push(folder);
     }
   }
-  return outside;
+  return { stores, outside };
 }
+
+export const borrowedStores = async (repository: ServerRepository) => (await findStores(repository)).outside;
 
 async function assertOwnObjects(repository: ServerRepository): Promise<void> {
   if ((await borrowedStores(repository)).length > 0) throw new RepositoryUnreadableError(repository, "objects");
@@ -540,6 +542,11 @@ async function withSubmodules(repository: ServerRepository, env: NodeJS.ProcessE
     }
   }
   return [...found.values()];
+}
+
+export async function listSubmoduleFolders(repository: ServerRepository): Promise<string[]> {
+  const { overrides } = await settingsOverrides(repository);
+  return await listSubmodules(repository, await serverEnvironment(undefined, repository, repository.top ?? repository.gitFolder), toArguments([...FIXED_OVERRIDES, ...overrides]));
 }
 
 export async function checkServerRepository(repository: ServerRepository, options: RepositoryLockOptions = {}): Promise<void> {

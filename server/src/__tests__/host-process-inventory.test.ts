@@ -21,6 +21,7 @@ const FIXED = [
   "packages/adapter-utils/src/repository-settings.ts",
   "packages/adapter-utils/src/sandbox-managed-runtime.ts",
   "packages/adapter-utils/src/server-git-network.ts",
+  "packages/adapter-utils/src/server-git-repair.ts",
   "packages/adapter-utils/src/server-git.ts",
   "packages/adapter-utils/src/ssh-runner-tunnel.ts",
   "packages/adapter-utils/src/ssh.ts",
