@@ -84,11 +84,6 @@ export function listAttentionExhaustedRuns(
       )`
     : sql``;
 
-  // Pre-filter surviving candidate runs (deduplicated exhaustion receipts,
-  // non-terminated agents, failed/timed_out runs, and open-issue filtering)
-  // inside a MATERIALIZED CTE so correlated EXISTS subqueries (`providerWorkResumed`,
-  // `settledProviderHold`) and JSONB detoasts (`result_json`, `context_snapshot`)
-  // execute only on the small surviving open-issue set.
   const candidateRunsSubquery = sql`(
     with "candidate_runs" as materialized (
       select

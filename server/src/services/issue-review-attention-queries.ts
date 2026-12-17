@@ -591,11 +591,6 @@ export async function loadConsolidatedReviewAttentionFacts(
         )`);
   }
   if (loadActiveRuns) {
-    // Split indexed UUID lookups (`native_issue_id`, `issue_id`) from the legacy
-    // `context_snapshot` fallback into mutually-exclusive UNION ALL branches so
-    // Postgres can use the UUID indexes without detoasting `context_snapshot` on
-    // modern runs while preserving exact precedence (`native_issue_id` > `issue_id`
-    // > `coalesce(context_snapshot->>'issueId', context_snapshot->>'taskId')`).
     const activeRunBranches: SQL[] = [];
     if (hasUuidTargets) {
       activeRunBranches.push(sql`(

@@ -97,7 +97,6 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
         contextSnapshot: { taskId: legacyTaskId },
       },
       {
-        // Explicit empty string `issueId: ""` must NOT fall through to `taskId`.
         id: emptyIssueIdShadowRunId,
         companyId,
         agentId: workerId,
@@ -108,7 +107,6 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
         contextSnapshot: { issueId: "", taskId: legacyTaskId },
       },
       {
-        // `native_issue_id` takes precedence over `issue_id` and `context_snapshot`.
         id: nativeShadowsDirectRunId,
         companyId,
         agentId: workerId,
@@ -144,15 +142,12 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     expect(matchedByRunId.has(nativeShadowsDirectRunId)).toBe(false);
     expect(result.activeRuns).toHaveLength(4);
 
-    // Must not wrap `coalesce(native_issue_id::text, issue_id::text, context_snapshot...) = any(...)`
-    // in `_active_runs`; instead split indexed UUID predicates from the legacy fallback.
     const bundleSql = queries.find((q) => q.includes("_active_runs as materialized")) ?? "";
     expect(bundleSql).toBeTruthy();
     expect(bundleSql).toContain(`"heartbeat_runs"."native_issue_id" = any(`);
     expect(bundleSql).toContain(`"heartbeat_runs"."issue_id" = any(`);
     expect(bundleSql).not.toMatch(/coalesce\(\s*"heartbeat_runs"\."native_issue_id"::text,\s*"heartbeat_runs"\."issue_id"::text[\s\S]*?\)\s*=\s*any\(/i);
 
-    // Non-UUID target IDs must not throw `invalid input syntax for type uuid`.
     const legacyOnlyRunId = randomUUID();
     await db.insert(heartbeatRuns).values({
       id: legacyOnlyRunId,
@@ -221,8 +216,6 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
       payload: {},
     });
 
-    // When `toolActionReviewIds` is empty, neither `_active_tool_action_wakes` nor
-    // `runLinkedToolWakes` should scan `agent_wakeup_requests` for `tool-action-response:%`.
     const emptyToolTargets = await captureExecutedSql(() =>
       loadConsolidatedReviewAttentionFacts(db, companyId, [reviewIssueId], {
         loadIssues: false,
@@ -243,7 +236,6 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     expect(emptyToolSql).not.toContain("tool-action-response:%");
     expect(emptyToolTargets.result.runLinkedToolWakes).toEqual([]);
 
-    // When `toolActionReviewIds` includes the review issue, both active and run-linked tool wakes are returned.
     const populatedToolTargets = await loadConsolidatedReviewAttentionFacts(db, companyId, [reviewIssueId], {
       loadIssues: false,
       loadAgents: false,
@@ -350,21 +342,16 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     const allRows = await listAttentionExhaustedRuns(db, companyId, { excludeClosedIssues: false });
     expect(allRows.map((r) => r.id)).toEqual([unkeyedRunId, openRunId, closedRunId]);
 
-    // The SQL must pre-filter candidates inside a MATERIALIZED CTE before
-    // evaluating correlated EXISTS / JSONB projections in the outer SELECT.
     const filteredQuery = listAttentionExhaustedRuns(db, companyId, { excludeClosedIssues: true }).toSQL();
     const loweredSql = filteredQuery.sql.toLowerCase();
     const materializedIdx = loweredSql.indexOf("as materialized");
     const holdExistsIdx = loweredSql.indexOf("issue_recovery_actions");
     expect(materializedIdx).toBeGreaterThan(-1);
     expect(holdExistsIdx).toBeGreaterThan(-1);
-    // `issue_recovery_actions` correlated EXISTS and `result_json` detoast must
-    // live in the outer SELECT, never inside the MATERIALIZED candidate CTE.
     expect(holdExistsIdx).toBeLessThan(materializedIdx);
     expect(loweredSql.slice(materializedIdx)).not.toContain("issue_recovery_actions");
     expect(loweredSql.slice(materializedIdx)).not.toContain("result_json");
 
-    // Partial index on `heartbeat_run_events` must still be used in both fresh and generic plans.
     await db.$client.unsafe("ANALYZE heartbeat_run_events");
     await db.$client.unsafe("ANALYZE heartbeat_runs");
     await db.$client.unsafe("ANALYZE agents");

@@ -429,7 +429,6 @@ describe("useRecentTaskOpenWarmup", () => {
       return null;
     }
 
-    // Initial visit to Tasks -> All warms its top tasks once.
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -440,8 +439,6 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    // Switching Tasks -> All to Tasks -> Mine unmounts IssuesList and mounts Inbox with different tasks.
-    // Within the cooldown window, this view switch must NOT re-fire an unsolicited chat-bootstrap.
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -452,7 +449,6 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    // Switching back to All within the cooldown window also stays silent.
     act(() => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -463,7 +459,6 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(1);
 
-    // After the cooldown window elapses, remounting Mine with unwarmed tasks warms only unwarmed ones.
     vi.setSystemTime(Date.now() + 61_000);
     act(() => {
       root.render(
@@ -475,6 +470,46 @@ describe("useRecentTaskOpenWarmup", () => {
     await settle();
     expect(chatBootstrap).toHaveBeenCalledTimes(2);
     expect(chatBootstrap.mock.calls[1]![1]).toEqual(["id-10", "id-11"]);
+  });
+
+  it("does not latch unrequested page tasks dropped by the shared 10-task budget after cooldown", async () => {
+    const recentTasks = tasks(10);
+    const pageTasks = tasks(20).slice(10);
+
+    function DualMount() {
+      useRecentTaskOpenWarmup({ companyId: "company-1", userId: "user-1", tasks: recentTasks, navigationKey: "/issues" });
+      usePreloadTaskChats("company-1", pageTasks, true);
+      return null;
+    }
+    function PageOnly() {
+      usePreloadTaskChats("company-1", pageTasks, true);
+      return null;
+    }
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <DualMount />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(1);
+    const firstBatch = chatBootstrap.mock.calls[0]![1] as string[];
+    const unrequestedPageIds = pageTasks.map((t) => t.id).filter((id) => !firstBatch.includes(id));
+    expect(unrequestedPageIds.length).toBeGreaterThan(0);
+
+    vi.setSystemTime(Date.now() + 61_000);
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <PageOnly />
+        </QueryClientProvider>,
+      );
+    });
+    await settle();
+    expect(chatBootstrap).toHaveBeenCalledTimes(2);
+    expect(chatBootstrap.mock.calls[1]![1]).toEqual(unrequestedPageIds);
   });
 
   it("does not re-fire sidebar Recents chat-bootstrap on route/tab hops when companyId, userId, and topTasksKey are unchanged", async () => {

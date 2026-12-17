@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
-  CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS,
   CHAT_BOOTSTRAP_PRELOAD_LIMIT,
   scheduleBackgroundIssueChatBootstrap,
   type ChatBootstrapTarget,
@@ -9,21 +8,15 @@ import {
 import { hasFreshIssueChatFirstFrame } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
-/**
- * Cooldown window per (QueryClient, account, company) for unsolicited task-list
- * background preloads. Prevents unmount/remount view switches (e.g. Tasks All
- * <-> Mine) from immediately firing a fresh `chat-bootstrap` request without
- * the user opening a task.
- */
 export const TASK_LIST_PRELOAD_COOLDOWN_MS = 60_000;
 
-const preloadLatchByClient = new WeakMap<QueryClient, Map<string, number>>();
+const companyCooldownByClient = new WeakMap<QueryClient, Map<string, number>>();
 
-function getPreloadLatchMap(queryClient: QueryClient): Map<string, number> {
-  let map = preloadLatchByClient.get(queryClient);
+function getCompanyCooldownMap(queryClient: QueryClient): Map<string, number> {
+  let map = companyCooldownByClient.get(queryClient);
   if (!map) {
     map = new Map<string, number>();
-    preloadLatchByClient.set(queryClient, map);
+    companyCooldownByClient.set(queryClient, map);
   }
   return map;
 }
@@ -34,11 +27,7 @@ function sessionAccountKey(queryClient: QueryClient): string {
 }
 
 function companyCooldownKey(account: string, companyId: string): string {
-  return `company:${account}:${companyId}`;
-}
-
-function targetLatchKey(account: string, companyId: string, ref: string): string {
-  return `target:${account}:${companyId}:${ref.trim().toLowerCase()}`;
+  return `${account}:${companyId}`;
 }
 
 function targetRefsOf(target: ChatBootstrapTarget): string[] {
@@ -56,59 +45,39 @@ function isCompanyOnPreloadCooldown(
   companyId: string,
   now: number,
 ): boolean {
-  const map = preloadLatchByClient.get(queryClient);
+  const map = companyCooldownByClient.get(queryClient);
   if (!map) return false;
   const account = sessionAccountKey(queryClient);
   const at = map.get(companyCooldownKey(account, companyId));
   return at !== undefined && now - at < TASK_LIST_PRELOAD_COOLDOWN_MS;
 }
 
-function filterTargetsNeedingPreload(
+function filterColdTargets(
   queryClient: QueryClient,
-  companyId: string,
   targets: readonly ChatBootstrapTarget[],
   now: number,
 ): ChatBootstrapTarget[] {
-  const map = preloadLatchByClient.get(queryClient);
-  const account = sessionAccountKey(queryClient);
   const result: ChatBootstrapTarget[] = [];
   for (const target of targets) {
     const refs = targetRefsOf(target);
     if (refs.length === 0) continue;
     if (hasFreshIssueChatFirstFrame(queryClient, refs, now)) continue;
-    if (
-      map &&
-      refs.some((ref) => {
-        const at = map.get(targetLatchKey(account, companyId, ref));
-        return at !== undefined && now - at < CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS;
-      })
-    ) {
-      continue;
-    }
     result.push(target);
     if (result.length >= CHAT_BOOTSTRAP_PRELOAD_LIMIT) break;
   }
   return result;
 }
 
-function recordPreloadLatch(
+function recordCompanyPreloadCooldown(
   queryClient: QueryClient,
   companyId: string,
-  targets: readonly ChatBootstrapTarget[],
   now: number,
 ): void {
-  const map = getPreloadLatchMap(queryClient);
+  const map = getCompanyCooldownMap(queryClient);
   for (const [key, at] of map) {
-    const ttl = key.startsWith("company:") ? TASK_LIST_PRELOAD_COOLDOWN_MS : CHAT_BOOTSTRAP_BACKGROUND_REPEAT_MS;
-    if (now - at >= ttl) map.delete(key);
+    if (now - at >= TASK_LIST_PRELOAD_COOLDOWN_MS) map.delete(key);
   }
-  const account = sessionAccountKey(queryClient);
-  map.set(companyCooldownKey(account, companyId), now);
-  for (const target of targets) {
-    for (const ref of targetRefsOf(target)) {
-      map.set(targetLatchKey(account, companyId, ref), now);
-    }
-  }
+  map.set(companyCooldownKey(sessionAccountKey(queryClient), companyId), now);
 }
 
 /**
@@ -194,7 +163,7 @@ export function usePreloadTaskChats(
       scheduledRef.current = { companyId, queryClient };
       return;
     }
-    if (filterTargetsNeedingPreload(queryClient, companyId, latestTargets.current, now).length === 0) {
+    if (filterColdTargets(queryClient, latestTargets.current, now).length === 0) {
       scheduledRef.current = { companyId, queryClient };
       return;
     }
@@ -207,14 +176,9 @@ export function usePreloadTaskChats(
         if (isCompanyOnPreloadCooldown(queryClient, companyId, settleNow)) {
           return [];
         }
-        const needed = filterTargetsNeedingPreload(
-          queryClient,
-          companyId,
-          latestTargets.current,
-          settleNow,
-        );
+        const needed = filterColdTargets(queryClient, latestTargets.current, settleNow);
         if (needed.length > 0) {
-          recordPreloadLatch(queryClient, companyId, needed, settleNow);
+          recordCompanyPreloadCooldown(queryClient, companyId, settleNow);
         }
         return needed;
       },
