@@ -3,7 +3,7 @@ import sharp from "sharp";
 import type { AgentAppearance, AgentAvatarSize, AgentAvatarBackground, AgentAvatarView, CharacterState } from "@paperclipai/shared";
 import type { StorageProvider } from "../storage/types.js";
 import { createInviteRateLimiter } from "./invite-rate-limit.js";
-import { createAgentAvatarPool } from "./agent-avatar-pool.js";
+import { createAgentAvatarPool, DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY } from "./agent-avatar-pool.js";
 
 export interface AgentAvatarRequest {
   appearance: AgentAppearance;
@@ -24,9 +24,14 @@ export interface AgentAvatarResult {
 export interface AgentAvatarServiceOptions {
   maxCacheBytes?: number;
   prewarmWorker?: boolean;
+  maxResizeConcurrency?: number;
+  maxResizeQueue?: number;
+  downscale?: (sourceBytes: Buffer, targetPixelSize: number) => Promise<Buffer>;
 }
 
 export const DEFAULT_AGENT_AVATAR_CACHE_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_AGENT_AVATAR_RESIZE_CONCURRENCY = DEFAULT_AGENT_AVATAR_POOL_CONCURRENCY;
+export const DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE = 64;
 const MAX_AGENT_AVATAR_OBJECT_BYTES = 8 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -135,6 +140,9 @@ export function createAgentAvatarService(
     ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test");
   const pool = render ? undefined : createAgentAvatarPool({ prewarmOnCreate: shouldPrewarm });
   const maxCacheBytes = Math.max(0, options?.maxCacheBytes ?? DEFAULT_AGENT_AVATAR_CACHE_BYTES);
+  const maxResizeConcurrency = Math.max(1, options?.maxResizeConcurrency ?? DEFAULT_AGENT_AVATAR_RESIZE_CONCURRENCY);
+  const maxResizeQueue = Math.max(0, options?.maxResizeQueue ?? DEFAULT_AGENT_AVATAR_RESIZE_MAX_QUEUE);
+  const downscaleFn = options?.downscale ?? downscaleAvatarPng;
   const memoryCache = new Map<string, AgentAvatarResult>();
   const cacheMeta = new Map<string, { geometryKey: string; pixelSize: number }>();
   const cachedByGeometry = new Map<string, Map<string, number>>();
@@ -145,6 +153,61 @@ export function createAgentAvatarService(
   // remain available. Leave at least half the pool queue for other clients.
   const activeByClient = new Map<string, number>();
   const limiter = createInviteRateLimiter({ maxRequests: 256 });
+  let closed = false;
+  let activeResizes = 0;
+  const resizeQueue: Array<{
+    sourceBytes: Buffer;
+    targetPixelSize: number;
+    resolve: (bytes: Buffer) => void;
+    reject: (error: Error) => void;
+  }> = [];
+
+  function drainResizeQueue(): void {
+    while (!closed && activeResizes < maxResizeConcurrency && resizeQueue.length > 0) {
+      const job = resizeQueue.shift()!;
+      activeResizes++;
+      void downscaleFn(job.sourceBytes, job.targetPixelSize)
+        .then(
+          (bytes) => {
+            activeResizes--;
+            if (closed) job.reject(new Error("Avatar service closed"));
+            else job.resolve(bytes);
+            drainResizeQueue();
+          },
+          (error) => {
+            activeResizes--;
+            job.reject(error instanceof Error ? error : new Error(String(error)));
+            drainResizeQueue();
+          },
+        );
+    }
+  }
+
+  function enqueueDownscale(sourceBytes: Buffer, targetPixelSize: number): Promise<Buffer> {
+    if (closed) return Promise.reject(new Error("Avatar service closed"));
+    if (activeResizes >= maxResizeConcurrency && resizeQueue.length >= maxResizeQueue) {
+      return Promise.reject(new AvatarAdmissionError(5));
+    }
+    return new Promise<Buffer>((resolve, reject) => {
+      resizeQueue.push({ sourceBytes, targetPixelSize, resolve, reject });
+      drainResizeQueue();
+    });
+  }
+
+  async function withColdAdmission<T>(client: string, work: () => Promise<T>): Promise<T> {
+    const active = activeByClient.get(client) ?? 0;
+    if (active >= 32) throw new AvatarAdmissionError(5);
+    const admission = limiter.consume(client);
+    if (!admission.allowed) throw new AvatarAdmissionError(admission.retryAfterSeconds);
+    activeByClient.set(client, active + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = (activeByClient.get(client) ?? 1) - 1;
+      if (remaining) activeByClient.set(client, remaining);
+      else activeByClient.delete(client);
+    }
+  }
 
   function readMemoryCache(key: string): AgentAvatarResult | undefined {
     const hit = memoryCache.get(key);
@@ -255,11 +318,17 @@ export function createAgentAvatarService(
       const bytes =
         sourcePixelSize === targetPixelSize
           ? sourceBytes
-          : await downscaleAvatarPng(sourceBytes, targetPixelSize);
+          : await enqueueDownscale(sourceBytes, targetPixelSize);
       return await storeAndCacheAvatar(request, key, bytes);
-    } catch {
+    } catch (error) {
+      if (closed || error instanceof AvatarAdmissionError) throw error;
       return null;
     }
+  }
+
+  async function renderColdUncached(request: AgentAvatarRequest, key: string): Promise<AgentAvatarResult> {
+    const bytes = await (render ?? pool!.render)(request);
+    return await storeAndCacheAvatar(request, key, bytes);
   }
 
   async function loadOrRender(request: AgentAvatarRequest, key: string, client: string): Promise<AgentAvatarResult> {
@@ -274,19 +343,7 @@ export function createAgentAvatarService(
       }
     }
 
-    const active = activeByClient.get(client) ?? 0;
-    if (active >= 32) throw new AvatarAdmissionError(5);
-    const admission = limiter.consume(client);
-    if (!admission.allowed) throw new AvatarAdmissionError(admission.retryAfterSeconds);
-    activeByClient.set(client, active + 1);
-    try {
-      const bytes = await (render ?? pool!.render)(request);
-      return await storeAndCacheAvatar(request, key, bytes);
-    } finally {
-      const remaining = (activeByClient.get(client) ?? 1) - 1;
-      if (remaining) activeByClient.set(client, remaining);
-      else activeByClient.delete(client);
-    }
+    return await withColdAdmission(client, () => renderColdUncached(request, key));
   }
 
   return {
@@ -300,25 +357,28 @@ export function createAgentAvatarService(
         const targetPixelSize = avatarPixelSize(request);
         const warmSource = findWarmSameGeometrySource(geometryKey, targetPixelSize);
         if (warmSource) {
-          inflight = (async () => {
+          inflight = withColdAdmission(client, async () => {
             const derived = await tryDeriveFromPng(request, key, warmSource.bytes, warmSource.pixelSize);
             if (derived) return derived;
-            return await loadOrRender(request, key, client);
-          })().finally(() => pending.delete(key));
+            return await renderColdUncached(request, key);
+          }).finally(() => pending.delete(key));
           pending.set(key, inflight);
         } else {
           const inflightSource = findInflightSameGeometrySource(geometryKey, targetPixelSize);
           if (inflightSource) {
-            inflight = (async () => {
+            inflight = withColdAdmission(client, async () => {
+              let sourceResult: AgentAvatarResult | undefined;
               try {
-                const sourceResult = await inflightSource.promise;
-                const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
-                if (derived) return derived;
+                sourceResult = await inflightSource.promise;
               } catch {
                 // Fall back to an independent render if the larger in-flight render failed.
               }
-              return await loadOrRender(request, key, client);
-            })().finally(() => pending.delete(key));
+              if (sourceResult) {
+                const derived = await tryDeriveFromPng(request, key, sourceResult.bytes, inflightSource.pixelSize);
+                if (derived) return derived;
+              }
+              return await renderColdUncached(request, key);
+            }).finally(() => pending.delete(key));
             pending.set(key, inflight);
           } else {
             inflight = loadOrRender(request, key, client).finally(() => {
@@ -341,6 +401,10 @@ export function createAgentAvatarService(
       }
       return await inflight;
     },
-    async close() { await pool?.close(); },
+    async close() {
+      closed = true;
+      for (const job of resizeQueue.splice(0)) job.reject(new Error("Avatar service closed"));
+      await pool?.close();
+    },
   };
 }

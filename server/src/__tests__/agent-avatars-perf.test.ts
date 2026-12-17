@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import type { Server } from "node:http";
 import sharp from "sharp";
-import { appearanceForPalette } from "@paperclipai/shared";
+import { AGENT_PALETTE_IDS, appearanceForPalette, type AgentAvatarSize, type AgentAvatarView } from "@paperclipai/shared";
+import { renderAgentSvg } from "@paperclipai/shared/cliplab/static";
 import {
+  AvatarAdmissionError,
   avatarGeometryGroup,
   avatarGeometryKey,
   createAgentAvatarService,
@@ -273,4 +275,160 @@ describe("agent avatar multi-size downscale, dedup, and sleep-safe pool lifecycl
     expect(pool.prewarm(1)).toBe(false);
     await expect(pool.render(makeRequest({ size: 24, scale: 1 }))).rejects.toThrow("Avatar renderer is busy");
   }, 15_000);
+
+  it("matches real ClipLab renderer artwork across every shared geometry group and both views", async () => {
+    const appearance = appearanceForPalette("arctic-blue");
+
+    async function renderDirectRaw(size: AgentAvatarSize, scale: 1 | 2, view: AgentAvatarView): Promise<Buffer> {
+      const svg = renderAgentSvg(appearance, size, scale, "rest", false, view);
+      return await sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer();
+    }
+
+    async function renderDownscaledRaw(
+      sourceSize: AgentAvatarSize,
+      sourceScale: 1 | 2,
+      targetPx: number,
+      view: AgentAvatarView,
+    ): Promise<Buffer> {
+      const svg = renderAgentSvg(appearance, sourceSize, sourceScale, "rest", false, view);
+      const sourcePng = await sharp(Buffer.from(svg)).png({ compressionLevel: 2, adaptiveFiltering: false }).toBuffer();
+      return await sharp(sourcePng)
+        .resize(targetPx, targetPx, { kernel: "lanczos3" })
+        .ensureAlpha()
+        .raw()
+        .toBuffer();
+    }
+
+    function meanPremultipliedChannelDiff(a: Buffer, b: Buffer): number {
+      expect(a.length).toBe(b.length);
+      let sum = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        const aAlpha = a[i + 3]! / 255;
+        const bAlpha = b[i + 3]! / 255;
+        sum +=
+          Math.abs(a[i]! * aAlpha - b[i]! * bAlpha) +
+          Math.abs(a[i + 1]! * aAlpha - b[i + 1]! * bAlpha) +
+          Math.abs(a[i + 2]! * aAlpha - b[i + 2]! * bAlpha) +
+          Math.abs(a[i + 3]! - b[i + 3]!);
+      }
+      return sum / a.length;
+    }
+
+    // Every shared geometry group must produce matching normalized artwork for both front & portrait views
+    const sharedPairs: Array<{
+      source: [AgentAvatarSize, 1 | 2];
+      target: [AgentAvatarSize, 1 | 2];
+      maxDiff: number;
+    }> = [
+      { source: [24, 2], target: [24, 1], maxDiff: 3.5 },
+      { source: [48, 2], target: [40, 1], maxDiff: 1.5 },
+      { source: [128, 2], target: [64, 1], maxDiff: 1.5 },
+      { source: [128, 2], target: [96, 1], maxDiff: 1.5 },
+      { source: [512, 1], target: [256, 1], maxDiff: 1.0 },
+    ];
+
+    for (const view of ["front", "portrait"] as const) {
+      for (const { source, target, maxDiff } of sharedPairs) {
+        expect(avatarGeometryGroup(source[0])).toBe(avatarGeometryGroup(target[0]));
+        const direct = await renderDirectRaw(target[0], target[1], view);
+        const derived = await renderDownscaledRaw(source[0], source[1], target[0] * target[1], view);
+        // Anti-aliasing / Lanczos3 resampling produces tiny edge rounding only.
+        expect(meanPremultipliedChannelDiff(direct, derived)).toBeLessThan(maxDiff);
+      }
+
+      // Cross-group pair (256@1x -> 128px vs direct 128@1x) has different camera padding (0.72 vs 0.55)
+      // so mean channel diff is substantially larger, proving this check catches geometry drift.
+      expect(avatarGeometryGroup(256)).not.toBe(avatarGeometryGroup(128));
+      const direct128 = await renderDirectRaw(128, 1, view);
+      const mismatched = await renderDownscaledRaw(256, 1, 128, view);
+      expect(meanPremultipliedChannelDiff(direct128, mismatched)).toBeGreaterThan(7);
+    }
+  }, 20_000);
+
+  it("bounds concurrent avatar resizes, enforces queue overflow, and applies cold admission to derived misses", async () => {
+    const render = vi.fn(async (req: AgentAvatarRequest) => makeSyntheticPng(req.size * req.scale));
+    let activeResizes = 0;
+    let peakResizes = 0;
+    const resizeReleases: Array<() => void> = [];
+    const downscale = vi.fn(async (sourceBytes: Buffer, targetPixelSize: number) => {
+      activeResizes++;
+      peakResizes = Math.max(peakResizes, activeResizes);
+      await new Promise<void>((resolve) => resizeReleases.push(resolve));
+      try {
+        return await sharp(sourceBytes)
+          .resize(targetPixelSize, targetPixelSize, { kernel: "lanczos3" })
+          .png({ compressionLevel: 2, adaptiveFiltering: false })
+          .toBuffer();
+      } finally {
+        activeResizes--;
+      }
+    });
+
+    const service = createAgentAvatarService(null, render, {
+      maxResizeConcurrency: 2,
+      maxResizeQueue: 2,
+      downscale,
+    });
+
+    // Warm 5 distinct palettes at 128@2x (256px)
+    const palettes = AGENT_PALETTE_IDS.slice(0, 5);
+    await Promise.all(
+      palettes.map((palette) => service.get(makeRequest({ appearance: appearanceForPalette(palette), size: 128, scale: 2 }))),
+    );
+    expect(render).toHaveBeenCalledTimes(5);
+
+    // Fire 5 distinct warm-derived resizes: 2 run, 2 queue, 5th overflows with AvatarAdmissionError
+    const burst = palettes.map((palette, i) =>
+      service.get(makeRequest({ appearance: appearanceForPalette(palette), size: 64, scale: 1 }), `client-${i}`),
+    );
+    await vi.waitFor(() => expect(resizeReleases).toHaveLength(2));
+    expect(peakResizes).toBe(2);
+    await expect(burst[4]).rejects.toBeInstanceOf(AvatarAdmissionError);
+
+    // Release active resizes in wave 1, wait for the 2 queued jobs to enter downscale, then release wave 2
+    resizeReleases.splice(0).forEach((release) => release());
+    await vi.waitFor(() => expect(resizeReleases).toHaveLength(2));
+    expect(peakResizes).toBe(2);
+    resizeReleases.splice(0).forEach((release) => release());
+    const completed = await Promise.all(burst.slice(0, 4));
+    expect(peakResizes).toBe(2);
+    expect(render).toHaveBeenCalledTimes(5);
+    for (const item of completed) {
+      expect(await sharp(item.bytes).metadata()).toMatchObject({ width: 64, height: 64, format: "png" });
+    }
+
+    // Per-client active cap (32) applies to warm-derived misses as well
+    const admissionReleases: Array<() => void> = [];
+    const gatedService = createAgentAvatarService(null, render, {
+      maxResizeConcurrency: 64,
+      maxResizeQueue: 64,
+      downscale: async (sourceBytes, targetPixelSize) => {
+        await new Promise<void>((resolve) => admissionReleases.push(resolve));
+        return await sharp(sourceBytes)
+          .resize(targetPixelSize, targetPixelSize, { kernel: "lanczos3" })
+          .png({ compressionLevel: 2, adaptiveFiltering: false })
+          .toBuffer();
+      },
+    });
+    const warmPalettes = AGENT_PALETTE_IDS.slice(0, 11);
+    await Promise.all(
+      warmPalettes.map((palette) =>
+        gatedService.get(makeRequest({ appearance: appearanceForPalette(palette), size: 128, scale: 2 }), "warm"),
+      ),
+    );
+    const derivedKeys = warmPalettes.flatMap((palette) =>
+      ([64, 96, 128] as const).map((size) =>
+        makeRequest({ appearance: appearanceForPalette(palette), size, scale: 1 }),
+      ),
+    );
+    const activeDerived = derivedKeys.slice(0, 32).map((req) => gatedService.get(req, "burst-client"));
+    await vi.waitFor(() => expect(admissionReleases).toHaveLength(32));
+    // 33rd distinct derived key from the same client is rejected by the 32-active cap
+    await expect(gatedService.get(derivedKeys[32]!, "burst-client")).rejects.toBeInstanceOf(AvatarAdmissionError);
+    // Another client is still admitted
+    const otherClientPromise = gatedService.get(derivedKeys[32]!, "other-client");
+    await vi.waitFor(() => expect(admissionReleases).toHaveLength(33));
+    admissionReleases.splice(0).forEach((release) => release());
+    await Promise.all([...activeDerived, otherClientPromise]);
+  });
 });
