@@ -1437,4 +1437,60 @@ describe("resolveEnvironmentExecutionTarget", () => {
     expect(execSpan!.parent).toBe(stepSpan);
     expect(execSpan!.attributes[A.execCriticalPath]).toBe(false);
   });
+
+  it("uses PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS for warm sandbox environments without runnerIdleTimeoutMs", async () => {
+    const prev = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = "600000";
+    try {
+      mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+        driver: "sandbox",
+        config: {
+          provider: "daytona",
+          reuseLease: true,
+          runnerLifecycleMode: "warm",
+        },
+      });
+      const target = await resolveEnvironmentExecutionTarget({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona", runnerLifecycleMode: "warm" } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: "lease-1" } as never,
+      });
+      expect(target).toMatchObject({
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 600_000 },
+      });
+
+      // Explicit runnerIdleTimeoutMs on the sandbox config still overrides the env default.
+      mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+        driver: "sandbox",
+        config: {
+          provider: "daytona",
+          reuseLease: true,
+          runnerLifecycleMode: "warm",
+          runnerIdleTimeoutMs: 900_000,
+        },
+      });
+      const explicitTarget = await resolveEnvironmentExecutionTarget({
+        db: {} as never,
+        companyId: "company-1",
+        adapterType: "paperclip_runner",
+        environment: { id: "env-1", driver: "sandbox", config: { provider: "daytona", runnerLifecycleMode: "warm", runnerIdleTimeoutMs: 900_000 } },
+        leaseId: "lease-1",
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: "lease-1" } as never,
+      });
+      expect(explicitTarget).toMatchObject({
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 900_000 },
+      });
+    } finally {
+      if (prev === undefined) {
+        delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+      } else {
+        process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = prev;
+      }
+    }
+  });
 });
