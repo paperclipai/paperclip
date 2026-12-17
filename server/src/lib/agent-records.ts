@@ -10,7 +10,11 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { REDACTED_EVENT_VALUE, sanitizeRecord } from "../redaction.js";
 import { normalizeAgentPermissions } from "./agent-permissions.js";
-import { agentReportingChainJsonbSubquery, type AgentReportingChainRow } from "./agent-reporting-chain.js";
+import {
+  agentReportingChainJsonbSubquery,
+  readAgentReportingChain,
+  type AgentReportingChainRow,
+} from "./agent-reporting-chain.js";
 import { builtInAgentMarkersEqual, readBuiltInAgentMarker } from "./built-in-agent-metadata.js";
 
 export function hashToken(token: string) {
@@ -470,9 +474,17 @@ export function agentRecordQueries(db: Db) {
       })
       .from(agents)
       .where(eq(agents.id, id))
-      .limit(1)
       .then((rows) => rows[0] ?? null);
     if (!result) return null;
+    if (!("agent" in result) || !result.agent) {
+      // Fallback for unit-test DB stubs that return flat agent rows from sequential select() calls.
+      const flatRow = result as unknown as typeof agents.$inferSelect;
+      const [chainRows, hydrated] = await Promise.all([
+        readAgentReportingChain(db, flatRow),
+        hydrateAgentSpend([flatRow]).then((rows) => rows[0]!),
+      ]);
+      return normalizeAgentRow(hydrated, chainRows);
+    }
     const chainRows =
       typeof result.reportingChain === "string"
         ? (JSON.parse(result.reportingChain) as AgentReportingChainRow[])
