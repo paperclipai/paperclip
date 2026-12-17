@@ -24957,7 +24957,7 @@ describe("runnerd provider runtime wiring", () => {
     state.createBackend.mockClear();
     try {
       const backend = createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
-        runnerIngressAuthorized: true, runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "new-task-lease", runnerTask: describeNewTaskFirst(task as never, false) },
+        runnerIngressAuthorized: true, runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "new-task-lease", runnerTask: describeNewTaskFirst(operation => task(operation), false) },
         ...(mode.startsWith("disposition-") ? {} : { restartRecovery: { kind: "resume_dead_runner" as const, runId: current.binding.runId, leaseOwner: "controller", controllerGeneration: 2,
           providerAttempt: 2, restartKind: "hard" as const, recoveryRequestId: null } }) });
       if (mode === "verified" || mode === "disposition-retry") {
