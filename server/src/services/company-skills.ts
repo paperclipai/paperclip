@@ -1,3 +1,7 @@
+import {
+  resolveSlimListDescriptions,
+  selectCompanySkillSlimListColumns,
+} from "./company-skills-list-view.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { skillExecutionContent } from "./skill-execution-content.js";
 import { notifySkillVersionRetention } from "./skill-version-retention-notifications.js";
@@ -2110,7 +2114,11 @@ function toCompanySkill(row: CompanySkillRow): CompanySkill {
   };
 }
 
-function toCompanySkillListRow(row: CompanySkillListDbRow): CompanySkillListRow {
+type CompanySkillListDbRowInput = Omit<CompanySkillListDbRow, "fileInventory"> & {
+  fileInventory?: CompanySkillListDbRow["fileInventory"];
+};
+
+function toCompanySkillListRow(row: CompanySkillListDbRowInput): CompanySkillListRow {
   return {
     ...row,
     description: row.description ?? null,
@@ -2119,7 +2127,7 @@ function toCompanySkillListRow(row: CompanySkillListDbRow): CompanySkillListRow 
     sourceRef: row.sourceRef ?? null,
     trustLevel: row.trustLevel as CompanySkillTrustLevel,
     compatibility: row.compatibility as CompanySkillCompatibility,
-    fileInventory: normalizeFileInventory(row),
+    fileInventory: row.fileInventory === undefined ? [] : normalizeFileInventory({ fileInventory: row.fileInventory }),
     iconUrl: row.iconUrl ?? null,
     color: row.color ?? null,
     tagline: row.tagline ?? null,
@@ -3936,7 +3944,28 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   async function list(
     companyId: string,
     query: CompanySkillListQuery = {},
+    options?: { slim?: boolean },
   ): Promise<CompanySkillListItem[]> {
+    const slim = Boolean(options?.slim);
+    const hasTextSearch = Boolean(query.q?.trim());
+    const loadSkillListRows = () =>
+      (slim
+        ? db
+            .select(
+              selectCompanySkillSlimListColumns(selectCompanySkillListColumns(), {
+                fullDescription: hasTextSearch,
+              }),
+            )
+            .from(companySkills)
+            .where(eq(companySkills.companyId, companyId))
+            .orderBy(asc(companySkills.name), asc(companySkills.key))
+        : db
+            .select(selectCompanySkillListColumns())
+            .from(companySkills)
+            .where(eq(companySkills.companyId, companyId))
+            .orderBy(asc(companySkills.name), asc(companySkills.key))) as Promise<
+        Array<CompanySkillListDbRowInput & { accessSourceId: string | null }>
+      >;
     const timingBox = skillListRefreshTimingStorage.getStore();
     if (!visibility().canReadCompany(companyId)) {
       if (timingBox) timingBox.durationMs = 0;
@@ -3972,11 +4001,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       speculativeReleaseResult,
       speculativeLastEditors,
     ] = await Promise.all([
-      db
-        .select(selectCompanySkillListColumns())
-        .from(companySkills)
-        .where(eq(companySkills.companyId, companyId))
-        .orderBy(asc(companySkills.name), asc(companySkills.key)),
+      loadSkillListRows(),
       folderSvc.listViews(companyId, "skill"),
       db
         .select({
@@ -4037,11 +4062,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       await ensureSkillInventoryCurrent(companyId, { force: true });
       releasesVerified = true;
       [effectiveSkillRows, folderViews] = await Promise.all([
-        db
-          .select(selectCompanySkillListColumns())
-          .from(companySkills)
-          .where(eq(companySkills.companyId, companyId))
-          .orderBy(asc(companySkills.name), asc(companySkills.key)),
+        loadSkillListRows(),
         folderSvc.listViews(companyId, "skill"),
       ]);
       refreshDurationMs += performance.now() - repairStart;
@@ -4049,15 +4070,18 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const reconcileStart = performance.now();
       const preloadedCounts = countAttachedAgentsBySkillKey(allSkillRows, agentRows);
       localMutated = await reconcileLocalPathSkillSources(companyId, undefined, {
-        localRows: allSkillRows.filter((row) => row.sourceType === "local_path"),
+        ...(slim
+          ? {}
+          : {
+              localRows: allSkillRows.filter(
+                (row): row is CompanySkillListDbRow & { accessSourceId: string | null } =>
+                  row.sourceType === "local_path" && row.fileInventory !== undefined,
+              ),
+            }),
         usedSkillKeys: new Set(preloadedCounts.keys()),
       });
       if (localMutated) {
-        effectiveSkillRows = await db
-          .select(selectCompanySkillListColumns())
-          .from(companySkills)
-          .where(eq(companySkills.companyId, companyId))
-          .orderBy(asc(companySkills.name), asc(companySkills.key));
+        effectiveSkillRows = await loadSkillListRows();
       }
       refreshDurationMs += performance.now() - reconcileStart;
     }
@@ -4066,7 +4090,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const visibleDbRows = (allowedSourceIdSet === null
       ? effectiveSkillRows
       : effectiveSkillRows.filter((row) => row.accessSourceId === null || allowedSourceIdSet.has(row.accessSourceId))
-    ).map((entry) => toCompanySkillListRow(entry as CompanySkillListDbRow));
+    ).map((entry) => toCompanySkillListRow(entry));
 
     const folderPaths = new Map(folderViews.map((folder) => [folder.id, folder.path]));
     const rows = visibleDbRows.map((skill) => ({
@@ -4103,7 +4127,20 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
       return true;
     });
-    const items = filtered.map((skill) => toCompanySkillListItem(skill, attachedAgentCounts.get(skill.key) ?? 0));
+    const slimDescriptionsById = slim
+      ? await resolveSlimListDescriptions(db, companyId, filtered, {
+          boundedPrefix: !hasTextSearch,
+        })
+      : null;
+    const items = filtered.map((skill) => {
+      const item = toCompanySkillListItem(skill, attachedAgentCounts.get(skill.key) ?? 0);
+      if (!slimDescriptionsById) return item;
+      return {
+        ...item,
+        description: slimDescriptionsById.get(skill.id) ?? null,
+        fileInventory: [],
+      };
+    });
     const sort = query.sort ?? "alphabetical";
     items.sort((left, right) => {
       if (sort === "recent") return right.updatedAt.getTime() - left.updatedAt.getTime() || left.name.localeCompare(right.name);
