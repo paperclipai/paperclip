@@ -14,7 +14,7 @@ function system(options: {
   changedHistorical?: boolean;
   detailUnavailable?: boolean;
   failedArrival?: "primary" | "secondary";
-  secondaryEntry?: "no_links" | "missing" | "duplicate" | "label";
+  secondaryEntry?: "no_links" | "missing" | "duplicate" | "label" | "duplicate_on_rescan";
 } = {}) {
   const primary: IsolationWorkspace = { stackId: "one", stackSlug: "one", companyId: "company-one", origin: "https://one.example.test", displayName: "One", issuePrefix: "ONE" };
   const secondary: IsolationWorkspace = { stackId: "two", stackSlug: "two", companyId: "company-two", origin: "https://two.example.test", displayName: "Two", issuePrefix: "TWO" };
@@ -56,6 +56,7 @@ function system(options: {
       return structuredClone(row);
     },
   }])) as unknown as { primary: JourneyContext["api"]; secondary: JourneyContext["api"] };
+  let secondaryMenuReads = 0;
   const page = {
     async goto(url: string) { current = new URL(url); }, url: () => current.href, async reload() {},
     async waitForURL(accept: (url: URL) => boolean) {
@@ -71,8 +72,10 @@ function system(options: {
     },
     locator() { return { async all() {
       if (!menu || options.secondaryEntry === "no_links") return [];
+      const duplicateOnRescan = options.secondaryEntry === "duplicate_on_rescan"
+        && current.origin === primary.origin && ++secondaryMenuReads === 2;
       const rows = options.secondaryEntry === "missing" ? [primary]
-        : options.secondaryEntry === "duplicate" ? [primary, secondary, secondary]
+        : options.secondaryEntry === "duplicate" || duplicateOnRescan ? [primary, secondary, secondary]
           : [primary, secondary];
       return rows.map(workspace => ({
         visible: true, text: workspace === secondary && options.secondaryEntry === "label" ? "Private unexpected label" : workspace.displayName,
@@ -100,6 +103,11 @@ function system(options: {
   return { context, evidence, session };
 }
 describe("isolation workspace switch diagnostics", () => {
+  it("continues with the entry from the successful observation", async () => {
+    const f = system({ secondaryEntry: "duplicate_on_rescan" });
+    await companyAccessIsolation(f.context, f.session, "journey-123-abcd1234", f.evidence);
+    expect(f.evidence.checks).toContainEqual({ id: "cloud-workspace-switch-and-return", passed: true });
+  });
   it.each(["no_links", "missing", "duplicate", "label"] as const)("diagnoses a secondary entry failure with %s", async secondaryEntry => {
     const f = system({ secondaryEntry });
     const code = `isolation_secondary_switch_entry_${secondaryEntry}_failed`;
