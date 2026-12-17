@@ -20,6 +20,8 @@ import { executePaperclipNativeSession } from "./native-session-executor.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { heartbeatService } from "../heartbeat.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE, NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS, nativeResumeRefusedHint,
   nativeResumeRefusedMessage, type NativeResumeRefusalReason as Reason } from "./native-resume-refused-continuation.js";
@@ -41,7 +43,8 @@ describe("native run whose environment refuses to resume its saved session", () 
   afterAll(async () => { await temporary?.cleanup(); });
 
   async function refuseAdmission(input: { reason: Reason; resumedFrom: string | null; scheduledRetryReason?: string;
-    scheduledRetryAttempt?: number; resultJson?: Record<string, unknown>; attachFailure?: Record<string, unknown>; priorTurn?: boolean }) {
+    scheduledRetryAttempt?: number; resultJson?: Record<string, unknown>; attachFailure?: Record<string, unknown>; priorTurn?: boolean;
+    interruptedStart?: { reusableLeaseConfigured: boolean } }) {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Write the brief", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId, createdByUserId: "board-user", responsibleUserId: "board-user" });
@@ -54,8 +57,12 @@ describe("native run whose environment refuses to resume its saved session", () 
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const native = await prepareNativeHeartbeatRun({ db, run, issue, environmentLeaseId: randomUUID() });
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
-    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
-    await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, providerLeaseId: "attempt-task",
+    const controller = await currentNativeControllerIdentity();
+    const claim = { leaseOwner: "recovered-controller", controllerGeneration: 2 };
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed", ...(input.interruptedStart ? {
+      ...claim, attempt: 1, controllerBootId: controller.bootId, controllerPid: controller.pid, leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+    } : {}) });
+    if (!input.interruptedStart) await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, providerLeaseId: "attempt-task",
       metadata: { driver: "plugin", runnerTaskResumeFrom: input.resumedFrom, runnerTaskDispatched: false, runnerTaskExecutionStopped: true,
         runnerTaskAdmissionRejection: { taskId: "attempt-task", reason: input.reason } } });
     const execution: NativeExecutionInputV1 = {
@@ -70,16 +77,24 @@ describe("native run whose environment refuses to resume its saved session", () 
         contract: buildNativeCompletionContract(issue, { revision: contract.revision }) },
       interactionResponses: [], credentialBindings: [],
     };
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution,
+      ...(input.interruptedStart ? { sessionCheckpoint: { providerSessionId: "saved-session" } } : {}) } }).where(eq(heartbeatRuns.id, runId));
     if (input.priorTurn) await db.insert(heartbeatRunEvents).values({
       companyId, runId, agentId, seq: 1, eventType: "turn.started", stream: "system", level: "info",
     });
-    const message = input.attachFailure
+    const message = input.interruptedStart
+      ? "runner_ingress_unavailable: runnerd process failed: runner_harness_state_mismatch: resumed_unavailable"
+      : input.attachFailure
       ? `PRP command run.attach failed: ${JSON.stringify({ commandType: "run.attach", status: "failed",
           result: { code: "command_execution_failed", ...input.attachFailure } })}`
       : `runner_task_admission_rejected: ${input.reason}`;
     provider.execute.mockReset().mockRejectedValue(new Error(message));
-    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend: {
+    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
+      ...(input.interruptedStart ? { leaseOwner: claim.leaseOwner, restartRecovery: { ...claim, kind: "bootstrap_incomplete" as const, runId,
+        providerAttempt: 1, restartKind: "hard" as const, recoveryRequestId: null },
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona",
+          ...input.interruptedStart, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
+          runner: { execute: async () => ({ exitCode: 1, timedOut: false, stdout: "", stderr: "" }) } } as never } : {}), backend: {
       descriptor: async () => { throw new Error("Unexpected provider call"); },
       openSession: async () => { throw new Error("Unexpected provider call"); },
     } }).catch(() => undefined);
@@ -154,6 +169,32 @@ describe("native run whose environment refuses to resume its saved session", () 
     const refused = await refuseAdmission({ reason: "session_state_incompatible", resumedFrom: null, ...options });
     expect(refused.retries).toHaveLength(0);
     expect(refused.coordinator.failureDetail).not.toHaveProperty("successorRunId");
+  }, 120_000);
+
+  // A same-run retry has no restart claim, so it can only refuse again. It used
+  // to hold the task until the interruption deadline, about 20 minutes.
+  it("ends a refused interrupted start at once and continues in exactly one new run", async () => {
+    const refused = await refuseAdmission({ reason: "session_state_unavailable", resumedFrom: null,
+      interruptedStart: { reusableLeaseConfigured: false } });
+    expect(refused.coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_session_interrupted",
+      leaseOwner: null, nextAttemptAt: null });
+    expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, refused.runId)))
+      .toEqual([{ status: "failed" }]);
+    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+    for (let pass = 0; pass < 3; pass += 1) {
+      await settleUnrecoverableExecutions(db);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    }
+    await heartbeat.drainActiveRunExecutions();
+    const successors = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, refused.runId)));
+    expect(successors).toEqual([{ context: expect.objectContaining({ issueId: refused.issueId, previousRunId: refused.runId }) }]);
+  }, 120_000);
+
+  it("keeps the same-run retry when the environment reuses its sandbox", async () => {
+    const refused = await refuseAdmission({ reason: "session_state_unavailable", resumedFrom: null,
+      interruptedStart: { reusableLeaseConfigured: true } });
+    expect(refused.coordinator).toMatchObject({ phase: "retryable_failure", nextAttemptAt: expect.any(Date) });
   }, 120_000);
 
   it("names why the saved session could not be resumed", () => {

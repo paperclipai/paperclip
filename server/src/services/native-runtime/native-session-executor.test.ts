@@ -28902,6 +28902,10 @@ describe("runnerd provider runtime wiring", () => {
     });
     const syncIn = vi.fn(async (operations: Array<{ files: Array<{ sourcePath: string; targetPath: string }> }>) => {
       for (const operation of operations) for (const file of operation.files) {
+        // Daytona's assertConfinedSandboxPath: a copy stays below the workspace folder.
+        const target = posix.normalize(file.targetPath);
+        if (!posix.isAbsolute(target) || (target !== remoteCwd && !target.startsWith(`${remoteCwd}/`)))
+          throw new Error(`Daytona sync target path escapes the workspace remote dir: ${file.targetPath}`);
         await mkdir(dirname(file.targetPath), { recursive: true });
         await cp(file.sourcePath, file.targetPath, { recursive: true });
       }
