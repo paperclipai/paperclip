@@ -2,11 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { issuesApi } from "../api/issues";
+import { queryKeys } from "../lib/queryKeys";
 import {
   isDispatchingVisibleRowDetailInvalidation,
   subscribeVisibleRowDetailInvalidations,
-} from "../lib/live-invalidation-policy";
-import { queryKeys } from "../lib/queryKeys";
+} from "../lib/visible-row-details-invalidation";
 
 /** Enrich visible rows without replacing the index that owns membership and order. */
 export function mergeIssueRowDetails(issue: Issue, details: Issue | undefined): Issue {

@@ -3,6 +3,7 @@ import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, type Agent, type InboxMineSnapshot }
 import { toCompanyRelativePath } from "./company-routes";
 import { isLiveReconciledQuery, startsWithQueryKey } from "./live-reconcile";
 import { parseMineOlderPageKey, queryKeys } from "./queryKeys";
+import { runWithVisibleRowDetailInvalidationDispatch } from "./visible-row-details-invalidation";
 
 /**
  * Company-scoped query families whose data is a company-wide list or
@@ -449,84 +450,41 @@ export function isVisibleRowDetailDirectAction(action: string | null): boolean {
   );
 }
 
-type VisibleRowDetailInvalidationListener = (companyId: string, issueId?: string | null) => void;
-const visibleRowDetailListeners = new WeakMap<QueryClient, Set<VisibleRowDetailInvalidationListener>>();
-let dispatchingVisibleRowDetailInvalidation = 0;
-
-export function subscribeVisibleRowDetailInvalidations(
-  queryClient: QueryClient,
-  listener: VisibleRowDetailInvalidationListener,
-): () => void {
-  let listeners = visibleRowDetailListeners.get(queryClient);
-  if (!listeners) {
-    listeners = new Set();
-    visibleRowDetailListeners.set(queryClient, listeners);
-  }
-  listeners.add(listener);
-  return () => {
-    listeners?.delete(listener);
-  };
-}
-
-export function isDispatchingVisibleRowDetailInvalidation(): boolean {
-  return dispatchingVisibleRowDetailInvalidation > 0;
-}
-
 export function invalidateVisibleRowDetails(
   queryClient: QueryClient,
   companyId: string,
   issueId?: string | null,
 ) {
   const prefix = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
-  dispatchingVisibleRowDetailInvalidation += 1;
-  try {
+  runWithVisibleRowDetailInvalidationDispatch(queryClient, companyId, issueId, () => {
     if (!issueId) {
       queryClient.invalidateQueries({ queryKey: prefix });
-    } else {
-      const matches = queryClient.getQueryCache().findAll({ queryKey: prefix });
-      for (const query of matches) {
-        const visibleIds = query.queryKey[3];
-        if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
-          queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
-        }
+      return;
+    }
+    for (const query of queryClient.getQueryCache().findAll({ queryKey: prefix })) {
+      const visibleIds = query.queryKey[3];
+      if (Array.isArray(visibleIds) && visibleIds.includes(issueId)) {
+        queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true });
       }
     }
-  } finally {
-    dispatchingVisibleRowDetailInvalidation -= 1;
-  }
-  const listeners = visibleRowDetailListeners.get(queryClient);
-  if (listeners) {
-    for (const listener of listeners) {
-      listener(companyId, issueId);
-    }
-  }
+  });
 }
 
-function hasCachedCompanyIssues(
-  queryClient: Pick<QueryClient, "getQueriesData">,
-  companyId: string,
-): boolean {
+function hasCachedCompanyIssues(queryClient: Pick<QueryClient, "getQueriesData">, companyId: string): boolean {
   if (typeof queryClient.getQueriesData !== "function") return false;
-  const labelsKey = queryKeys.issues.labels(companyId);
-  const onboardingKey = queryKeys.issues.onboardingFirstTask(companyId);
-  const starPromptKey = queryKeys.issues.starPromptDone(companyId);
-  const visibleRowDetailsKey = [...queryKeys.issues.list(companyId), "visible-row-details"] as const;
+  const skipped = [
+    queryKeys.issues.labels(companyId),
+    queryKeys.issues.onboardingFirstTask(companyId),
+    queryKeys.issues.starPromptDone(companyId),
+    [...queryKeys.issues.list(companyId), "visible-row-details"] as const,
+  ];
   for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.issues.list(companyId) })) {
-    if (
-      startsWithQueryKey(queryKey, labelsKey) ||
-      startsWithQueryKey(queryKey, onboardingKey) ||
-      startsWithQueryKey(queryKey, starPromptKey) ||
-      startsWithQueryKey(queryKey, visibleRowDetailsKey)
-    ) {
-      continue;
-    }
+    if (skipped.some((prefix) => startsWithQueryKey(queryKey, prefix))) continue;
     if (Array.isArray(data) && data.length > 0) return true;
     const record = readRecord(data);
     if (!record) continue;
     if (Array.isArray(record.issues) && record.issues.length > 0) return true;
-    if (Array.isArray(record.pages) && record.pages.some((page) => Array.isArray(page) && page.length > 0)) {
-      return true;
-    }
+    if (Array.isArray(record.pages) && record.pages.some((p) => Array.isArray(p) && p.length > 0)) return true;
   }
   return false;
 }
