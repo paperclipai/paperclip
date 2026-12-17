@@ -275,7 +275,14 @@ export function AiProviderSetup({
             id: `plugin:${p.pluginKey}`,
             name: p.name,
             description: p.description,
-            icon: (
+            icon: p.logoUrl ? (
+              <AppLogo
+                name={p.name}
+                brandKey={p.slug}
+                logoUrl={p.logoUrl}
+                darkLogoUrl={p.darkLogoUrl}
+              />
+            ) : (
               <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
                 <Sparkles className="size-5" />
               </span>

@@ -217,6 +217,7 @@ export function AiConnectionField({
         onUseHarnessAuth={onUseHarnessAuth}
         requirement={{ companyId, provider }}
         connections={accounts.data?.connections ?? []}
+        pluginProviders={accounts.data?.pluginProviders}
         value={value}
         currentUserId={accounts.data?.currentUserId ?? ""}
         agentId={agentId ?? ""}
