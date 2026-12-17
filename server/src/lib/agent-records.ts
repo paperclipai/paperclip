@@ -403,11 +403,8 @@ export function agentRecordQueries(db: Db) {
         companyId: agents.companyId,
         name: agents.name,
         role: agents.role,
-        title: agents.title,
-        icon: agents.icon,
         status: agents.status,
         reportsTo: agents.reportsTo,
-        adapterType: agents.adapterType,
       })
       .from(agents)
       .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated")));

@@ -12,7 +12,12 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
-import { companySkillRoutes } from "../routes/company-skills.js";
+import {
+  companySkillRoutes,
+  formatSkillAutocompleteDescription,
+  SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+  SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+} from "../routes/company-skills.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
@@ -281,6 +286,108 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       (item) => item.id === longId,
     );
     expect(fullLong?.description).toBe(fullLongDescription);
+  }, 60_000);
+
+  it("handles leading/heavy whitespace past the SQL prefix cap and exact 120/121/360/361 codepoint boundaries", async () => {
+    // Direct unit checks on formatSkillAutocompleteDescription boundaries
+    const exact120 = "a".repeat(SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS);
+    expect(formatSkillAutocompleteDescription(exact120, { boundedPrefix: true })).toEqual({
+      preview: exact120,
+      needsFullFallback: false,
+    });
+
+    const exact121 = "a".repeat(SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS + 1);
+    expect(formatSkillAutocompleteDescription(exact121, { boundedPrefix: true })).toEqual({
+      preview: `${"a".repeat(SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1)}…`,
+      needsFullFallback: false,
+    });
+
+    const exact360Collapsible = `${" ".repeat(300)}${"b".repeat(60)}`;
+    expect(exact360Collapsible.length).toBe(SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS);
+    expect(formatSkillAutocompleteDescription(exact360Collapsible, { boundedPrefix: true })).toEqual({
+      preview: "b".repeat(60),
+      needsFullFallback: false,
+    });
+
+    const over360WhitespaceOnlyPrefix = `${" ".repeat(361)}`;
+    expect(formatSkillAutocompleteDescription(over360WhitespaceOnlyPrefix, { boundedPrefix: true })).toEqual({
+      preview: null,
+      needsFullFallback: true,
+    });
+
+    // End-to-end HTTP checks proving the fallback path recovers visible text after >360 spaces
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Whitespace Fallback");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    const leading400Id = randomUUID();
+    const mixed111Id = randomUUID();
+    const mixedOver120Id = randomUUID();
+    const spacesOnly400Id = randomUUID();
+
+    await ctx.db.insert(companySkills).values([
+      {
+        id: leading400Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/leading-400`,
+        slug: "leading-400",
+        name: "Leading 400 Spaces",
+        description: `${" ".repeat(400)}Visible text after leading spaces`,
+        markdown: "# Leading",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: mixed111Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/mixed-111`,
+        slug: "mixed-111",
+        name: "Mixed 111",
+        description: `${" ".repeat(300)}${"X".repeat(60)} ${"Y".repeat(50)}`,
+        markdown: "# Mixed 111",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: mixedOver120Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/mixed-over-120`,
+        slug: "mixed-over-120",
+        name: "Mixed Over 120",
+        description: `${" ".repeat(300)}${"X".repeat(60)} ${"Y".repeat(70)}`,
+        markdown: "# Mixed Over 120",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: spacesOnly400Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/spaces-only-400`,
+        slug: "spaces-only-400",
+        name: "Spaces Only 400",
+        description: " ".repeat(400),
+        markdown: "# Spaces Only",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+    ]);
+
+    const res = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const items = res.body as Array<{ id: string; description: string | null }>;
+
+    expect(items.find((item) => item.id === leading400Id)?.description).toBe("Visible text after leading spaces");
+    expect(items.find((item) => item.id === mixed111Id)?.description).toBe(`${"X".repeat(60)} ${"Y".repeat(50)}`);
+    expect(items.find((item) => item.id === mixedOver120Id)?.description).toBe(`${"X".repeat(60)} ${"Y".repeat(58)}…`);
+    expect(items.find((item) => item.id === spacesOnly400Id)?.description).toBeNull();
   }, 60_000);
 
   it("enforces project-scoped skill source visibility on view=autocomplete", async () => {

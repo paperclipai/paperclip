@@ -115,6 +115,9 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/org & orgForCompany lean
     expect(sqlText).not.toContain("metadata");
     expect(sqlText).not.toContain("appearance");
     expect(sqlText).not.toContain("capabilities");
+    expect(sqlText).not.toContain("adapter_type");
+    expect(sqlText).not.toContain('"title"');
+    expect(sqlText).not.toContain('"icon"');
 
     // Verify hierarchy returned by orgForCompany: CEO -> Manager -> IC, Orphan IC promoted to root, Terminated excluded
     const rootIds = capture.result.map((node) => node.id).sort();

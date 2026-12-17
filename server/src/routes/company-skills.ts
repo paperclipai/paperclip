@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { activityLog, companySkills, companySkillMutationReceipts } from "@paperclipai/db";
 import { persistActivity, publishActivity } from "../services/activity-log.js";
 import { projectToolContext } from "../services/project-tool-context.js";
@@ -184,6 +184,40 @@ async function readExpectedBundledSkillKeys(): Promise<string[]> {
       bundledAutocompleteSkillKeysInFlight.delete(cacheKey);
     }
   }
+}
+
+export const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
+export const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
+
+export function formatSkillAutocompleteDescription(
+  raw: string | null,
+  options?: { boundedPrefix?: boolean },
+): { preview: string | null; needsFullFallback: boolean } {
+  if (raw == null) {
+    return { preview: null, needsFullFallback: false };
+  }
+  const boundedPrefix = options?.boundedPrefix ?? false;
+  const rawChars = Array.from(raw);
+  const hitSqlPrefixCap = boundedPrefix && rawChars.length > SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS;
+  const candidate = hitSqlPrefixCap
+    ? rawChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS).join("")
+    : raw;
+  const collapsed = candidate.replace(/\s+/g, " ").trim();
+  const collapsedChars = Array.from(collapsed);
+
+  if (hitSqlPrefixCap && collapsedChars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
+    return { preview: collapsed.length > 0 ? collapsed : null, needsFullFallback: true };
+  }
+  if (collapsedChars.length === 0) {
+    return { preview: null, needsFullFallback: false };
+  }
+  if (collapsedChars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
+    return { preview: collapsed, needsFullFallback: false };
+  }
+  return {
+    preview: `${collapsedChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1).join("").trimEnd()}…`,
+    needsFullFallback: false,
+  };
 }
 
 export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: PluginWorkerManager } = {}) {
@@ -659,27 +693,6 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           res.json([]);
           return;
         }
-        const SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS = 120;
-        const SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS = 360;
-        const truncateAutocompleteDescription = (raw: string | null): string | null => {
-          if (raw == null) return null;
-          const rawChars = Array.from(raw);
-          const sqlTruncated = rawChars.length > SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS;
-          const bounded = sqlTruncated
-            ? rawChars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS).join("")
-            : raw;
-          const collapsed = bounded.replace(/\s+/g, " ").trim();
-          if (collapsed.length === 0) return null;
-          const chars = Array.from(collapsed);
-          if (chars.length <= SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS) {
-            if (!sqlTruncated) return collapsed;
-            const prefix = chars.length === SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS
-              ? chars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1).join("").trimEnd()
-              : collapsed;
-            return `${prefix}…`;
-          }
-          return `${chars.slice(0, SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1).join("").trimEnd()}…`;
-        };
         const visibilityCondition = await skillAccess.condition(companyId);
         const loadAutocompleteSkills = () =>
           db
@@ -711,18 +724,40 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
           refreshDurationMs = performance.now() - refreshStart;
           rows = await loadAutocompleteSkills();
         }
+        const initialPreviews = rows.map((row) =>
+          formatSkillAutocompleteDescription(row.description, { boundedPrefix: true }),
+        );
+        const fallbackIds = rows
+          .filter((_, index) => initialPreviews[index]!.needsFullFallback)
+          .map((row) => row.id);
+        let fallbackDescriptionsById: Map<string, string | null> | null = null;
+        if (fallbackIds.length > 0) {
+          const fallbackRows = await db
+            .select({
+              id: companySkills.id,
+              description: companySkills.description,
+            })
+            .from(companySkills)
+            .where(and(eq(companySkills.companyId, companyId), inArray(companySkills.id, fallbackIds)));
+          fallbackDescriptionsById = new Map(fallbackRows.map((row) => [row.id, row.description]));
+        }
         res.setHeader(
           "Server-Timing",
           `paperclip_skills;dur=${(performance.now() - start).toFixed(1)}, skills_refresh;dur=${refreshDurationMs.toFixed(1)}`,
         );
         res.json(
-          rows.map(({ id, key, name, slug, description }) => ({
-            id,
-            key,
-            name,
-            slug,
-            description: truncateAutocompleteDescription(description),
-          })),
+          rows.map(({ id, key, name, slug }, index) => {
+            const description = fallbackDescriptionsById?.has(id)
+              ? formatSkillAutocompleteDescription(fallbackDescriptionsById.get(id) ?? null).preview
+              : initialPreviews[index]!.preview;
+            return {
+              id,
+              key,
+              name,
+              slug,
+              description,
+            };
+          }),
         );
         return;
       }

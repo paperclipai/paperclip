@@ -23,6 +23,15 @@ import { createAgentLifecycle } from "./agent-lifecycle.js";
 
 export { hasAgentShortnameCollision, deduplicateAgentName } from "../lib/agent-records.js";
 
+export interface OrgAgentNode extends Record<string, unknown> {
+  id: string;
+  companyId: string;
+  name: string;
+  role: string;
+  status: string;
+  reports: OrgAgentNode[];
+}
+
 export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
   const {
     normalizeAgentRows,
@@ -295,7 +304,7 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
       return rows[0] ?? null;
     },
 
-    orgForCompany: async (companyId: string) => {
+    orgForCompany: async (companyId: string): Promise<OrgAgentNode[]> => {
       const rows = await listCompanyOrgAgentRows(companyId);
       const activeIds = new Set(rows.map((row) => row.id));
       const byManager = new Map<string | null, typeof rows>();
@@ -306,11 +315,14 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         byManager.set(key, group);
       }
 
-      const build = (managerId: string | null): Array<Record<string, unknown>> => {
+      const build = (managerId: string | null): OrgAgentNode[] => {
         const members = byManager.get(managerId) ?? [];
         return members.map((member) => ({
-          ...member,
-          urlKey: normalizeAgentUrlKey(member.name) ?? member.id,
+          id: member.id,
+          companyId: member.companyId,
+          name: member.name,
+          role: member.role,
+          status: member.status,
           reports: build(member.id),
         }));
       };
