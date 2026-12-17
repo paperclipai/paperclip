@@ -347,17 +347,23 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
 
   const effective = useQuery({
     queryKey: queryKeys.tools.effectiveProfilesForAgent(companyId, agent.id),
-    queryFn: () => toolsApi.getEffectiveProfilesForAgent(companyId, agent.id),
+    queryFn: ({ signal }) => toolsApi.getEffectiveProfilesForAgent(companyId, agent.id, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const connectionsQuery = useQuery({
     queryKey: queryKeys.tools.connections(companyId),
-    queryFn: () => toolsApi.listConnections(companyId),
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const policiesQuery = useQuery({
     queryKey: queryKeys.tools.policies(companyId),
-    queryFn: () => toolsApi.listPolicies(companyId),
+    queryFn: ({ signal }) => toolsApi.listPolicies(companyId, { signal }),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const connectionList = connectionsQuery.data?.connections ?? [];
@@ -368,8 +374,9 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   const githubGrantQueries = useQueries({
     queries: eligibleGitHubConnections.map((connection) => ({
       queryKey: queryKeys.tools.connectionGrants(connection.id),
-      queryFn: () => toolsApi.listConnectionGrants(connection.id),
-      staleTime: 30_000,
+      queryFn: ({ signal }) => toolsApi.listConnectionGrants(connection.id, { signal }),
+      staleTime: 60_000,
+      refetchOnWindowFocus: false,
     })),
   });
   const githubIdentityRows = eligibleGitHubConnections.flatMap((connection, index) =>
@@ -489,8 +496,9 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   const catalogQueries = useQueries({
     queries: connectionList.map((connection) => ({
       queryKey: queryKeys.tools.catalog(connection.id),
-      queryFn: () => toolsApi.listCatalog(connection.id),
+      queryFn: ({ signal }) => toolsApi.listCatalog(connection.id, { signal }),
       staleTime: 60_000,
+      refetchOnWindowFocus: false,
     })),
   });
 

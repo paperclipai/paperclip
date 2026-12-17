@@ -120,7 +120,9 @@ describe("Agent Identity connections view widgets", () => {
 
     expect(mockToolsApi.getEffectiveProfilesForAgent).not.toHaveBeenCalled();
     expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledTimes(1);
-    expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledWith(companyId, agentId);
+    expect(mockToolsApi.getEffectiveProfileConnectionsForAgent).toHaveBeenCalledWith(companyId, agentId, {
+      signal: expect.any(AbortSignal),
+    });
     expect(container.querySelector('li[title="GitHub"]')).not.toBeNull();
     expect(container.textContent).toContain("Use GitHub issues for tracking bugs.");
   });

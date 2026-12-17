@@ -494,8 +494,10 @@ export const toolsApi = {
     api.post<ToolCatalogRefreshResult>(`/tool-connections/${connectionId}/catalog/refresh`, {}),
   listProviderToolIcons: (companyId: string) =>
     api.get<ProviderToolIconsResponse>(`/companies/${companyId}/tool-icons`),
-  listCatalog: (connectionId: string) =>
-    api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`),
+  listCatalog: (connectionId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`, options)
+      : api.get<ToolCatalogResponse>(`/tool-connections/${connectionId}/catalog`),
   listConnectionActivity: (connectionId: string, limit = 20) =>
     api.get<ToolConnectionActivityResponse>(
       `/tool-connections/${connectionId}/activity?limit=${limit}`,
@@ -552,10 +554,14 @@ export const toolsApi = {
   // --- Profiles ---
   listConnectionProfileConfiguration: (connectionId: string, options?: RequestOptions) =>
     api.get<{ profiles: ToolProfileConfiguration[] }>(`/tool-connections/${connectionId}/profile-configuration`, options),
-  listProfiles: (companyId: string) =>
-    api.get<ToolProfilesResponse>(`/companies/${companyId}/tools/profiles`),
-  listProfileSummaries: (companyId: string) =>
-    api.get<{ profiles: ToolProfileListItem[] }>(`/companies/${companyId}/tools/profiles/summary`),
+  listProfiles: (companyId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ToolProfilesResponse>(`/companies/${companyId}/tools/profiles`, options)
+      : api.get<ToolProfilesResponse>(`/companies/${companyId}/tools/profiles`),
+  listProfileSummaries: (companyId: string, options?: RequestOptions) =>
+    options
+      ? api.get<{ profiles: ToolProfileListItem[] }>(`/companies/${companyId}/tools/profiles/summary`, options)
+      : api.get<{ profiles: ToolProfileListItem[] }>(`/companies/${companyId}/tools/profiles/summary`),
   getProfileNewTools: (profileId: string) =>
     api.get<ToolProfileNewToolsReview>(`/tool-profiles/${profileId}/new-tools`),
   reviewProfileNewTools: (profileId: string, input: ReviewNewToolsInput) =>
@@ -582,14 +588,24 @@ export const toolsApi = {
     api.post<ToolProfileBinding>(`/companies/${companyId}/tools/profiles/${profileId}/bind`, input),
   unbindProfile: (companyId: string, profileId: string, input: UnbindToolProfileInput) =>
     api.post<{ unbound: number }>(`/companies/${companyId}/tools/profiles/${profileId}/unbind`, input),
-  getEffectiveProfilesForAgent: (companyId: string, agentId: string) =>
-    api.get<ToolProfileEffectiveSummaryView>(
-      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
-    ),
-  getEffectiveProfileConnectionsForAgent: (companyId: string, agentId: string) =>
-    api.get<ToolProfileEffectiveConnectionsView>(
-      `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=connections`,
-    ),
+  getEffectiveProfilesForAgent: (companyId: string, agentId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ToolProfileEffectiveSummaryView>(
+          `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
+          options,
+        )
+      : api.get<ToolProfileEffectiveSummaryView>(
+          `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=summary`,
+        ),
+  getEffectiveProfileConnectionsForAgent: (companyId: string, agentId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ToolProfileEffectiveConnectionsView>(
+          `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=connections`,
+          options,
+        )
+      : api.get<ToolProfileEffectiveConnectionsView>(
+          `/companies/${companyId}/tools/profiles/effective/agents/${encodeURIComponent(agentId)}?view=connections`,
+        ),
 
   // --- Runtime ---
   listRuntimeSlots: (companyId: string) =>
