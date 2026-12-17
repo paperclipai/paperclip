@@ -40,10 +40,13 @@ function publishStatus(agent: typeof agents.$inferSelect, outcome: string) {
   });
 }
 
+const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: Date) {
-  const localRuns = liveRunIds.size > 0
+  const runIds = [...liveRunIds].filter(id => RUN_ID_PATTERN.test(id));
+  const localRuns = runIds.length > 0
     ? sql`AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r
-        WHERE r.id IN (${sql.join([...liveRunIds].map(id => sql`${id}::uuid`), sql`, `)})
+        WHERE r.id IN (${sql.join(runIds.map(id => sql`${id}::uuid`), sql`, `)})
           AND r.company_id = ${agents.companyId} AND r.agent_id = ${agents.id})`
     : sql``;
   return sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs r
