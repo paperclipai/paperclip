@@ -2762,6 +2762,8 @@ impl AcpxCommandExecutor {
             .as_mut()
             .expect("ACPX state remains available after provider termination");
         state.provider_exit_unconfirmed = false;
+        let open = std::mem::take(&mut state.open_semantic_calls);
+        state.retired_semantic_calls.extend(open);
         if let Err(error) = self.save_state() {
             self.state
                 .as_mut()
