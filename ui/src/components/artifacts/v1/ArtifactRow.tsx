@@ -44,7 +44,7 @@ function Thumbnail({ subject, small = false }: { subject: ArtifactSubject; small
           className="absolute inset-0 h-full w-full object-cover"
           muted
           playsInline
-          preload={videoNear ? "metadata" : "none"}
+          preload="none"
           onError={onError}
         />
       ) : (

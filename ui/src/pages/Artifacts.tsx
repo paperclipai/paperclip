@@ -113,7 +113,7 @@ export function Artifacts() {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
         mutate(next);
-        return next;
+        return next.toString() === prev.toString() ? prev : next;
       });
     },
     [setSearchParams],
@@ -229,6 +229,7 @@ export function Artifacts() {
     if (!target || !hasNextPage || isFetching || isFetchingNextPage) return;
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
         void fetchNextPage();
       }
     }, { rootMargin: "320px 0px" });
