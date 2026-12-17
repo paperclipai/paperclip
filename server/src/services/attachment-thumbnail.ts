@@ -13,7 +13,9 @@ import {
   readBoundedStreamBuffer,
   tryResizeRasterAssetImage,
   type AssetContentCache,
+  type AssetThumbnailFormat,
 } from "./asset-content-cache.js";
+import { resolveThumbnailNegotiation } from "./asset-thumbnail-negotiation.js";
 
 export const ATTACHMENT_THUMBNAIL_MAX_ENTRY_BYTES = 1024 * 1024;
 const ATTACHMENT_THUMBNAIL_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
@@ -161,10 +163,11 @@ async function computeAttachmentThumbnail(options: {
   storage: StorageService;
   attachment: AttachmentThumbnailTarget;
   effectiveThumbnailSize: AssetThumbnailSize;
+  format: AssetThumbnailFormat;
   resolveResponseContentType: (objectContentType?: string) => string;
   signal: AbortSignal;
 }): Promise<{ body: Buffer; contentType: string; cacheable: boolean }> {
-  const { storage, attachment, effectiveThumbnailSize, resolveResponseContentType, signal } = options;
+  const { storage, attachment, effectiveThumbnailSize, format, resolveResponseContentType, signal } = options;
   const object = await storage.getObject(attachment.companyId, attachment.objectKey, { signal });
   if (object.contentLength !== undefined && object.contentLength > MAX_ATTACHMENT_BYTES) {
     if (!object.stream.destroyed) object.stream.destroy();
@@ -182,6 +185,7 @@ async function computeAttachmentThumbnail(options: {
     sourceContentType,
     effectiveThumbnailSize,
     signal,
+    { format },
   );
   if (!resized) {
     throw new AttachmentThumbnailRawFallbackError(sourceBuffer, sourceContentType);
@@ -234,10 +238,14 @@ export async function tryServeAttachmentThumbnail(options: {
     return "fallback";
   }
 
+  const thumbnailVariant = resolveThumbnailNegotiation(storedResponseContentType, req.headers.accept);
   const etagToken = validSha256
-    ? formatAssetEtagToken(validSha256, effectiveThumbnailSize)
+    ? formatAssetEtagToken(validSha256, effectiveThumbnailSize, thumbnailVariant.format)
     : null;
   res.setHeader("Accept-Ranges", "none");
+  if (thumbnailVariant.varyAccept) {
+    res.vary("Accept");
+  }
   if (etagToken) {
     res.setHeader("ETag", `"${etagToken}"`);
     if (matchesIfNoneMatch(req.headers["if-none-match"], etagToken)) {
@@ -249,8 +257,8 @@ export async function tryServeAttachmentThumbnail(options: {
   }
 
   const cacheKey = validSha256
-    ? `attachment:${attachment.companyId}:${attachment.id}:${validSha256}:s${effectiveThumbnailSize}`
-    : `attachment:${attachment.companyId}:${attachment.id}:${attachment.objectKey}:${attachment.byteSize}:s${effectiveThumbnailSize}`;
+    ? `attachment:${attachment.companyId}:${attachment.id}:${validSha256}:s${effectiveThumbnailSize}${thumbnailVariant.cacheKeySuffix}`
+    : `attachment:${attachment.companyId}:${attachment.id}:${attachment.objectKey}:${attachment.byteSize}:s${effectiveThumbnailSize}${thumbnailVariant.cacheKeySuffix}`;
 
   const runtime = getAttachmentThumbnailRuntime(storage);
   const requestAbort = new AbortController();
@@ -281,6 +289,7 @@ export async function tryServeAttachmentThumbnail(options: {
               storage,
               attachment,
               effectiveThumbnailSize,
+              format: thumbnailVariant.format,
               resolveResponseContentType,
               signal,
             });
