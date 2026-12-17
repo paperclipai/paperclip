@@ -205,3 +205,18 @@ it("does not hand the related task's text files to the host task without its own
   );
   expect(container.querySelector('[data-testid="open-text"]')).toBeNull();
 });
+
+it("finishes and cancels the related task's decision reviews through its own interactions", async () => {
+  const post = vi.spyOn(api, "post").mockImplementation(async (path: string) =>
+    ({ id: "decision", issueId: "source", kind: "request_decision_view", status: path.endsWith("/cancel") ? "cancelled" : "answered" }) as never);
+  await renderPanel();
+  const card = { id: "decision", issueId: "source", kind: "request_decision_view", status: "pending" } as never;
+  const before = readsOf(/\/issues\/source\/interactions$/);
+
+  await act(async () => { await (thread.props as unknown as ThreadProps).onSubmitInteractionDecision!(card, { value: "ship", summary: "Ship it" }); });
+  expect(post).toHaveBeenCalledWith("/issues/source/interactions/decision/decision", { value: "ship", summary: "Ship it" });
+  expect(readsOf(/\/issues\/source\/interactions$/)).toBeGreaterThan(before);
+
+  await act(async () => { await (thread.props as unknown as ThreadProps).onCancelInteraction!(card); });
+  expect(post).toHaveBeenCalledWith("/issues/source/interactions/decision/cancel", {});
+});

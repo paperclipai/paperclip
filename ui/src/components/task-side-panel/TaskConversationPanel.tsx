@@ -339,6 +339,9 @@ export function TaskConversationPanel({ issue, target, requestId, currentUserId,
                 resolve(card.id, issuesApi.respondToInteraction(id, card.id, { answers }))}
               onSubmitInteractionVerdicts={(card, verdicts) =>
                 resolve(card.id, issuesApi.submitInteractionVerdicts(id, card.id, verdicts))}
+              onSubmitInteractionDecision={(card, decision) =>
+                resolve(card.id, issuesApi.submitInteractionDecision(id, card.id, decision))}
+              onCancelInteraction={card => resolve(card.id, issuesApi.cancelInteraction(id, card.id))}
             />
           </FileViewerProvider></TextAttachmentContext.Provider>
         </div>
