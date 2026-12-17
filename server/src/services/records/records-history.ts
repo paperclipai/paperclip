@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   agents,
   authUsers,
   documentRevisions,
   documents,
   heartbeatRuns,
+  issues,
   recordChanges,
   recordDatabasePermissions,
   recordDatabases,
@@ -23,6 +24,8 @@ import type {
   RecordChangeActorType,
   RecordChangeEntryDiff,
   RecordChangeEventKind,
+  RecordChangeIssueRef,
+  RecordChangeIssueUpdateRef,
   RecordDocumentRevisionSummary,
   RecordExternalRef,
   RecordHistoryEntry,
@@ -31,6 +34,7 @@ import type {
   RestoreRecordDocumentRevisionResponse,
 } from "@paperclipai/shared";
 import { badRequest, conflict, notFound } from "../../errors.js";
+import { issueReadSqlCondition } from "../authorization.js";
 import { reconstructDocumentRevisionBodiesInTx } from "../document-revision-delta.js";
 import {
   flushCoordinationUnblocksAfterRecordTx,
@@ -42,6 +46,7 @@ import {
   evaluateEffectivePermissions,
   isUuid,
   RecordGenerationConflictError,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -129,6 +134,8 @@ export function computeRecordCreationChanges(params: {
   columns: readonly RecordColumnRow[];
   recordKey?: string | null;
   documentRevisionNumber?: number | null;
+  relations?: ReadonlyMap<string, readonly string[]>;
+  addedIssues?: readonly RecordChangeIssueRef[];
 }): RecordChangeEntryDiff[] {
   const changes: RecordChangeEntryDiff[] = [
     { field: "title", from: null, to: params.title },
@@ -162,6 +169,27 @@ export function computeRecordCreationChanges(params: {
       });
     }
   }
+  if (params.relations) {
+    for (const [colId, targetIds] of params.relations.entries()) {
+      if (targetIds.length === 0) continue;
+      const col = colById.get(colId);
+      changes.push({
+        colId,
+        colKey: col?.key ?? colId,
+        ...(col?.name ? { colName: col.name } : {}),
+        kind: "relation",
+        added: [...targetIds],
+        removed: [],
+      });
+    }
+  }
+  if (params.addedIssues && params.addedIssues.length > 0) {
+    changes.push({
+      field: "issues",
+      added: [...params.addedIssues],
+      removed: [],
+    });
+  }
   if (params.documentRevisionNumber) {
     changes.push({
       field: "document",
@@ -178,6 +206,10 @@ export function computeRecordPatchChanges(params: {
   allColumns: readonly RecordColumnRow[];
   beforeRelations?: ReadonlyMap<string, readonly string[]>;
   afterRelations?: ReadonlyMap<string, readonly string[]>;
+  issueChanges?: {
+    added: readonly RecordChangeIssueRef[];
+    updated?: readonly RecordChangeIssueUpdateRef[];
+  } | null;
   documentChange?: {
     fromRevisionNumber: number | null;
     toRevisionNumber: number;
@@ -188,7 +220,15 @@ export function computeRecordPatchChanges(params: {
   eventKind: RecordChangeEventKind;
   changes: RecordChangeEntryDiff[];
 } {
-  const { beforeRow, afterRow, allColumns, beforeRelations, afterRelations, documentChange } = params;
+  const {
+    beforeRow,
+    afterRow,
+    allColumns,
+    beforeRelations,
+    afterRelations,
+    issueChanges,
+    documentChange,
+  } = params;
   const changes: RecordChangeEntryDiff[] = [];
 
   if (beforeRow.title !== afterRow.title) {
@@ -276,6 +316,20 @@ export function computeRecordPatchChanges(params: {
     }
   }
 
+  if (
+    issueChanges &&
+    (issueChanges.added.length > 0 || (issueChanges.updated?.length ?? 0) > 0)
+  ) {
+    changes.push({
+      field: "issues",
+      added: [...issueChanges.added],
+      removed: [],
+      ...(issueChanges.updated && issueChanges.updated.length > 0
+        ? { updated: [...issueChanges.updated] }
+        : {}),
+    });
+  }
+
   if (documentChange) {
     changes.push({
       field: "document",
@@ -296,6 +350,8 @@ export function computeRecordPatchChanges(params: {
       eventKind = only.to === true ? "archived" : "restored";
     } else if ("field" in only && only.field === "document") {
       eventKind = "document_updated";
+    } else if ("field" in only && only.field === "issues") {
+      eventKind = "issues_changed";
     } else if ("kind" in only && only.kind === "relation") {
       eventKind = "relations_changed";
     }
@@ -391,10 +447,11 @@ function encodeCursor(payload: Record<string, unknown>): string {
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
-function decodeHistoryCursor(raw: string): { g: number; id: string } {
+function decodeHistoryCursor(raw: string): { g: number; t: Date | null; id: string } {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as {
       g?: unknown;
+      t?: unknown;
       id?: unknown;
     };
     if (
@@ -403,7 +460,15 @@ function decodeHistoryCursor(raw: string): { g: number; id: string } {
       typeof parsed?.id === "string" &&
       isUuid(parsed.id)
     ) {
-      return { g: parsed.g, id: parsed.id };
+      let t: Date | null = null;
+      if (typeof parsed.t === "string") {
+        const d = new Date(parsed.t);
+        if (Number.isNaN(d.getTime())) {
+          throw new Error("Invalid timestamp");
+        }
+        t = d;
+      }
+      return { g: parsed.g, t, id: parsed.id };
     }
   } catch {
     // fall through
@@ -451,7 +516,45 @@ export async function listRecordHistory(
   ];
 
   if (query.kind) {
-    conditions.push(eq(recordChanges.eventKind, query.kind));
+    if (query.kind === "document_updated") {
+      conditions.push(
+        or(
+          eq(recordChanges.eventKind, "document_updated"),
+          isNotNull(recordChanges.documentRevisionId),
+          sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${recordChanges.changes}) AS elem WHERE elem->>'field' = 'document')`,
+        )!,
+      );
+    } else if (query.kind === "relations_changed") {
+      conditions.push(
+        or(
+          eq(recordChanges.eventKind, "relations_changed"),
+          sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${recordChanges.changes}) AS elem WHERE elem->>'kind' = 'relation')`,
+        )!,
+      );
+    } else if (query.kind === "issues_changed") {
+      conditions.push(
+        or(
+          eq(recordChanges.eventKind, "issues_changed"),
+          sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${recordChanges.changes}) AS elem WHERE elem->>'field' = 'issues')`,
+        )!,
+      );
+    } else if (query.kind === "attachments_changed") {
+      conditions.push(
+        or(
+          eq(recordChanges.eventKind, "attachments_changed"),
+          sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${recordChanges.changes}) AS elem WHERE elem->>'field' = 'attachments')`,
+        )!,
+      );
+    } else if (query.kind === "updated") {
+      conditions.push(
+        or(
+          eq(recordChanges.eventKind, "updated"),
+          sql`EXISTS (SELECT 1 FROM jsonb_array_elements(${recordChanges.changes}) AS elem WHERE (elem ? 'colId' AND elem->>'kind' <> 'relation') OR elem->>'field' IN ('title', 'recordKey', 'externalRef', 'archived', 'position'))`,
+        )!,
+      );
+    } else {
+      conditions.push(eq(recordChanges.eventKind, query.kind));
+    }
   }
   if (query.actorType) {
     conditions.push(eq(recordChanges.actorType, query.actorType));
@@ -462,12 +565,26 @@ export async function listRecordHistory(
   }
   if (query.cursor) {
     const cur = decodeHistoryCursor(query.cursor);
-    conditions.push(
-      or(
-        lt(recordChanges.generation, cur.g),
-        and(eq(recordChanges.generation, cur.g), lt(recordChanges.id, cur.id)),
-      )!,
-    );
+    if (cur.t) {
+      conditions.push(
+        or(
+          lt(recordChanges.generation, cur.g),
+          and(eq(recordChanges.generation, cur.g), lt(recordChanges.createdAt, cur.t)),
+          and(
+            eq(recordChanges.generation, cur.g),
+            eq(recordChanges.createdAt, cur.t),
+            lt(recordChanges.id, cur.id),
+          ),
+        )!,
+      );
+    } else {
+      conditions.push(
+        or(
+          lt(recordChanges.generation, cur.g),
+          and(eq(recordChanges.generation, cur.g), lt(recordChanges.id, cur.id)),
+        )!,
+      );
+    }
   }
 
   const rows = await db
@@ -481,7 +598,7 @@ export async function listRecordHistory(
       eq(documentRevisions.id, recordChanges.documentRevisionId),
     )
     .where(and(...conditions))
-    .orderBy(desc(recordChanges.generation), desc(recordChanges.id))
+    .orderBy(desc(recordChanges.generation), desc(recordChanges.createdAt), desc(recordChanges.id))
     .limit(limit + 1);
 
   const hasMore = rows.length > limit;
@@ -503,8 +620,9 @@ export async function listRecordHistory(
     ),
   ];
 
-  // Collect relation target record IDs referenced in sparse diffs
+  // Collect relation target record IDs and linked issue IDs referenced in sparse diffs
   const relatedRecordIds = new Set<string>();
+  const referencedIssueIds = new Set<string>();
   for (const row of pageRows) {
     for (const diff of row.change.changes ?? []) {
       if ("kind" in diff && diff.kind === "relation") {
@@ -514,11 +632,32 @@ export async function listRecordHistory(
         for (const id of diff.removed ?? []) {
           if (typeof id === "string" && isUuid(id)) relatedRecordIds.add(id);
         }
+      } else if ("field" in diff && diff.field === "issues") {
+        for (const ref of diff.added ?? []) {
+          if (typeof ref.issueId === "string" && isUuid(ref.issueId)) {
+            referencedIssueIds.add(ref.issueId);
+          }
+        }
+        for (const ref of diff.removed ?? []) {
+          if (typeof ref.issueId === "string" && isUuid(ref.issueId)) {
+            referencedIssueIds.add(ref.issueId);
+          }
+        }
+        for (const ref of diff.updated ?? []) {
+          if (typeof ref.issueId === "string" && isUuid(ref.issueId)) {
+            referencedIssueIds.add(ref.issueId);
+          }
+        }
       }
     }
   }
 
-  const [userRows, agentRows, targetRecordRows] = await Promise.all([
+  const issueReadCond =
+    referencedIssueIds.size > 0 && actor
+      ? await issueReadSqlCondition(db, toAuthorizationActorForRecords(actor, companyId))
+      : undefined;
+
+  const [userRows, agentRows, targetRecordRows, visibleIssueRows] = await Promise.all([
     userIds.length > 0
       ? db
           .select({ id: authUsers.id, name: authUsers.name, email: authUsers.email })
@@ -549,7 +688,22 @@ export async function listRecordHistory(
             ),
           )
       : Promise.resolve([]),
+    referencedIssueIds.size > 0
+      ? db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(
+            and(
+              eq(issues.companyId, companyId),
+              inArray(issues.id, [...referencedIssueIds]),
+              isNull(issues.hiddenAt),
+              ...(issueReadCond ? [issueReadCond] : []),
+            ),
+          )
+      : Promise.resolve([]),
   ]);
+
+  const visibleIssueIdSet = new Set(visibleIssueRows.map((r) => r.id));
 
   const userLabelMap = new Map(
     userRows.map((u) => [u.id, (u.name && u.name.trim()) || u.email || u.id]),
@@ -613,7 +767,7 @@ export async function listRecordHistory(
     }
 
     const entryRelatedTitles: Record<string, RecordHistoryRelatedRecordTitle> = {};
-    for (const diff of change.changes ?? []) {
+    const sanitizedChanges: RecordChangeEntryDiff[] = (change.changes ?? []).map((diff) => {
       if ("kind" in diff && diff.kind === "relation") {
         for (const id of [...(diff.added ?? []), ...(diff.removed ?? [])]) {
           if (typeof id === "string") {
@@ -623,8 +777,34 @@ export async function listRecordHistory(
             }
           }
         }
+        return diff;
       }
-    }
+      if ("field" in diff && diff.field === "issues") {
+        const sanitizeIssueRef = (ref: RecordChangeIssueRef): RecordChangeIssueRef => {
+          if (!ref.issueId || !visibleIssueIdSet.has(ref.issueId)) {
+            return { issueId: null, identifier: null, redacted: true };
+          }
+          return ref;
+        };
+        const sanitizeIssueUpdateRef = (
+          ref: RecordChangeIssueUpdateRef,
+        ): RecordChangeIssueUpdateRef => {
+          if (!ref.issueId || !visibleIssueIdSet.has(ref.issueId)) {
+            return { issueId: null, identifier: null, redacted: true };
+          }
+          return ref;
+        };
+        return {
+          field: "issues",
+          added: (diff.added ?? []).map(sanitizeIssueRef),
+          removed: (diff.removed ?? []).map(sanitizeIssueRef),
+          ...(diff.updated && diff.updated.length > 0
+            ? { updated: diff.updated.map(sanitizeIssueUpdateRef) }
+            : {}),
+        };
+      }
+      return diff;
+    });
 
     return {
       id: change.id,
@@ -638,7 +818,7 @@ export async function listRecordHistory(
       actorAgentId: change.actorAgentId ?? null,
       actorRunId: change.actorRunId ?? null,
       actorLabel,
-      changes: change.changes ?? [],
+      changes: sanitizedChanges,
       documentRevisionId: change.documentRevisionId ?? null,
       documentRevisionNumber: documentRevisionNumber ?? null,
       createdAt: change.createdAt.toISOString(),
@@ -651,7 +831,11 @@ export async function listRecordHistory(
   const lastRow = pageRows[pageRows.length - 1];
   const nextCursor =
     hasMore && lastRow
-      ? encodeCursor({ g: lastRow.change.generation, id: lastRow.change.id })
+      ? encodeCursor({
+          g: lastRow.change.generation,
+          t: lastRow.change.createdAt.toISOString(),
+          id: lastRow.change.id,
+        })
       : null;
 
   return { entries, nextCursor };

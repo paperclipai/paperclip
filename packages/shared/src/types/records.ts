@@ -677,9 +677,19 @@ export interface RecordChangeAttachmentRef {
 }
 
 export interface RecordChangeIssueRef {
-  issueId: string;
+  issueId: string | null;
   identifier: string | null;
   relationship?: RecordIssueLinkRelationship;
+  redacted?: boolean;
+}
+
+export interface RecordChangeIssueUpdateRef {
+  issueId: string | null;
+  identifier: string | null;
+  fromRelationship?: RecordIssueLinkRelationship;
+  toRelationship?: RecordIssueLinkRelationship;
+  noteChanged?: boolean;
+  redacted?: boolean;
 }
 
 export type RecordChangeEntryDiff =
@@ -710,6 +720,7 @@ export type RecordChangeEntryDiff =
       field: "issues";
       added: RecordChangeIssueRef[];
       removed: RecordChangeIssueRef[];
+      updated?: RecordChangeIssueUpdateRef[];
     }
   | {
       field: "document";

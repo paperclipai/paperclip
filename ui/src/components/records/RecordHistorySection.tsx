@@ -122,7 +122,7 @@ function renderDiffItem(params: {
         >
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-medium text-foreground">Document</span>
-            <span className="font-mono text-[11px]">{revLabel}</span>
+            <span className="font-mono text-xs">{revLabel}</span>
             {diff.changeSummary ? (
               <span className="truncate text-muted-foreground">· {diff.changeSummary}</span>
             ) : null}
@@ -135,7 +135,7 @@ function renderDiffItem(params: {
               onClick={() =>
                 onOpenDocumentDiff(diff.fromRevisionNumber, diff.toRevisionNumber)
               }
-              className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
             >
               <FileDiff className="size-3" />
               View diff
@@ -154,7 +154,7 @@ function renderDiffItem(params: {
           {diff.added.map((att) => (
             <span
               key={`add-${att.assetId}`}
-              className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+              className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground"
             >
               + {att.filename}
             </span>
@@ -162,7 +162,7 @@ function renderDiffItem(params: {
           {diff.removed.map((att) => (
             <span
               key={`rem-${att.assetId}`}
-              className="rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground line-through"
+              className="rounded bg-muted/60 px-1.5 py-0.5 text-xs text-muted-foreground line-through"
             >
               − {att.filename}
             </span>
@@ -175,20 +175,28 @@ function renderDiffItem(params: {
       return (
         <div key={`iss-${index}`} className="flex flex-wrap items-center gap-1.5 text-xs">
           <span className="font-medium text-foreground">Tasks</span>
-          {diff.added.map((item) => (
+          {diff.added.map((item, i) => (
             <span
-              key={`add-${item.issueId}`}
-              className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+              key={`add-${item.issueId ?? i}`}
+              className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground"
             >
-              + {item.identifier ?? "Task"}
+              + {item.redacted ? "Private task" : (item.identifier ?? "Task")}
             </span>
           ))}
-          {diff.removed.map((item) => (
+          {(diff.updated ?? []).map((item, i) => (
             <span
-              key={`rem-${item.issueId}`}
-              className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground line-through"
+              key={`upd-${item.issueId ?? i}`}
+              className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground"
             >
-              − {item.identifier ?? "Task"}
+              ~ {item.redacted ? "Private task" : (item.identifier ?? "Task")}
+            </span>
+          ))}
+          {diff.removed.map((item, i) => (
+            <span
+              key={`rem-${item.issueId ?? i}`}
+              className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-xs text-muted-foreground line-through"
+            >
+              − {item.redacted ? "Private task" : (item.identifier ?? "Task")}
             </span>
           ))}
         </div>
@@ -234,7 +242,7 @@ function renderDiffItem(params: {
         {added.map((id, i) => (
           <span
             key={`add-${i}`}
-            className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+            className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground"
           >
             + {resolveTitle(id)}
           </span>
@@ -242,7 +250,7 @@ function renderDiffItem(params: {
         {removed.map((id, i) => (
           <span
             key={`rem-${i}`}
-            className="rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground line-through"
+            className="rounded bg-muted/60 px-1.5 py-0.5 text-xs text-muted-foreground line-through"
           >
             − {resolveTitle(id)}
           </span>
@@ -263,7 +271,7 @@ function renderDiffItem(params: {
         {added.map((val, i) => (
           <span
             key={`add-${i}`}
-            className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+            className="rounded bg-muted px-1.5 py-0.5 text-xs text-foreground"
           >
             + {formatScalarValue(val, column, userLabels, agentLabels)}
           </span>
@@ -271,7 +279,7 @@ function renderDiffItem(params: {
         {removed.map((val, i) => (
           <span
             key={`rem-${i}`}
-            className="rounded bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground line-through"
+            className="rounded bg-muted/60 px-1.5 py-0.5 text-xs text-muted-foreground line-through"
           >
             − {formatScalarValue(val, column, userLabels, agentLabels)}
           </span>
@@ -356,7 +364,17 @@ export function RecordHistorySection({
           entry.eventKind === "created" ||
           entry.eventKind === "updated" ||
           entry.eventKind === "archived" ||
-          entry.eventKind === "restored",
+          entry.eventKind === "restored" ||
+          entry.changes.some(
+            (d) =>
+              ("kind" in d && d.kind !== "relation") ||
+              ("field" in d &&
+                (d.field === "title" ||
+                  d.field === "recordKey" ||
+                  d.field === "externalRef" ||
+                  d.field === "archived" ||
+                  d.field === "position")),
+          ),
       );
     }
     return all;
@@ -390,7 +408,7 @@ export function RecordHistorySection({
                 aria-selected={activeTab === tab.id}
                 onClick={() => setActiveTab(tab.id)}
                 className={cn(
-                  "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                  "rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
                   activeTab === tab.id
                     ? "bg-muted text-foreground"
                     : "text-muted-foreground hover:bg-muted/40 hover:text-foreground",
@@ -405,17 +423,11 @@ export function RecordHistorySection({
 
       {expanded ? (
         <div className="space-y-2 px-1.5">
-          {historyQuery.isLoading ? (
-            <p className="py-3 text-xs text-muted-foreground">Loading history…</p>
-          ) : historyQuery.isError ? (
-            <p className="py-3 text-xs text-destructive">Could not load record history.</p>
-          ) : entries.length === 0 ? (
-            <p className="py-3 text-xs text-muted-foreground">No recorded changes yet.</p>
-          ) : (
+          {entries.length > 0 ? (
             <ol className="space-y-2 border-l border-border/60 pl-3">
               {entries.map((entry) => (
                 <li key={entry.id} className="space-y-1 py-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                     <ActorIcon actorType={entry.actorType} />
                     <span className="font-medium text-foreground">
                       {entry.actorLabel ?? "System"}
@@ -424,12 +436,12 @@ export function RecordHistorySection({
                     {entry.actorRunId ? (
                       <Link
                         to={`/agents/${entry.actorAgentId ?? ""}/runs/${entry.actorRunId}`}
-                        className="font-mono text-[10px] text-info hover:underline"
+                        className="font-mono text-xs text-info hover:underline"
                       >
                         run
                       </Link>
                     ) : null}
-                    <span className="ml-auto font-mono text-[10px] text-muted-foreground">
+                    <span className="ml-auto font-mono text-xs text-muted-foreground">
                       #{entry.generation} · {relativeTime(entry.createdAt)}
                     </span>
                   </div>
@@ -452,6 +464,12 @@ export function RecordHistorySection({
                 </li>
               ))}
             </ol>
+          ) : historyQuery.isLoading ? (
+            <p className="py-3 text-xs text-muted-foreground">Loading history…</p>
+          ) : historyQuery.error ? (
+            <p className="py-3 text-xs text-destructive">Could not load record history.</p>
+          ) : (
+            <p className="py-3 text-xs text-muted-foreground">No recorded changes yet.</p>
           )}
 
           {historyQuery.hasNextPage ? (

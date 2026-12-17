@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import {
   Download,
   FileDiff,
@@ -229,15 +229,23 @@ function RecordDocumentHistoryMenu({
   }>({});
   const [restoringRevisionId, setRestoringRevisionId] = useState<string | null>(null);
 
-  const revisionsQuery = useQuery({
+  const revisionsQuery = useInfiniteQuery({
     queryKey: queryKeys.records.documentRevisions(companyId, recordId, false),
-    queryFn: () =>
+    queryFn: ({ pageParam }) =>
       recordsApi.listDocumentRevisions(companyId, recordId, {
         includeBody: false,
         limit: 30,
+        cursor: typeof pageParam === "string" ? pageParam : undefined,
       }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: historyOpen,
   });
+
+  const revisions = useMemo(
+    () => revisionsQuery.data?.pages.flatMap((page) => page.revisions) ?? [],
+    [revisionsQuery.data],
+  );
 
   useEffect(() => {
     if (!externalDiffRequest) return;
@@ -300,86 +308,104 @@ function RecordDocumentHistoryMenu({
           </div>
 
           <div className="max-h-72 overflow-y-auto py-1">
-            {revisionsQuery.isLoading ? (
+            {revisions.length > 0 ? (
+              <>
+                <ul className="space-y-0.5">
+                  {revisions.map((rev) => {
+                    const author = resolveRevisionAuthor(rev, userLabels, agentLabels);
+                    const isRestoringThis = restoringRevisionId === rev.id;
+                    return (
+                      <li
+                        key={rev.id}
+                        className="flex items-start justify-between gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/50"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-medium text-foreground">
+                              v{rev.revisionNumber}
+                            </span>
+                            {rev.isLatest ? (
+                              <span className="rounded bg-muted px-1 py-0.5 text-xs font-medium text-muted-foreground">
+                                Latest
+                              </span>
+                            ) : null}
+                            <span className="truncate text-muted-foreground">
+                              {author}
+                            </span>
+                            <span className="shrink-0 text-muted-foreground">
+                              · {relativeTime(rev.createdAt)}
+                            </span>
+                          </div>
+                          {rev.changeSummary ? (
+                            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                              {rev.changeSummary}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {rev.revisionNumber > 1 ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              aria-label={`Diff revision v${rev.revisionNumber}`}
+                              onClick={() =>
+                                handleOpenDiff(rev.revisionNumber - 1, rev.revisionNumber)
+                              }
+                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                            >
+                              Diff
+                            </Button>
+                          ) : null}
+                          {!rev.isLatest && !readOnly && onRestoreRevision ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={pending || Boolean(restoringRevisionId)}
+                              aria-label={`Restore revision v${rev.revisionNumber}`}
+                              onClick={() => void handleRestore(rev.id)}
+                              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                            >
+                              <RotateCcw className="size-3" />
+                              {isRestoringThis ? "…" : "Restore"}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {revisionsQuery.hasNextPage ? (
+                  <div className="border-t border-border/60 px-2 pt-1.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      disabled={revisionsQuery.isFetchingNextPage}
+                      onClick={() => void revisionsQuery.fetchNextPage()}
+                      className="w-full text-xs text-muted-foreground hover:text-foreground"
+                    >
+                      {revisionsQuery.isFetchingNextPage
+                        ? "Loading older revisions…"
+                        : "Load older revisions"}
+                    </Button>
+                  </div>
+                ) : null}
+              </>
+            ) : revisionsQuery.isLoading ? (
               <div className="px-2 py-4 text-center text-xs text-muted-foreground">
                 Loading revisions…
               </div>
-            ) : revisionsQuery.isError ? (
+            ) : revisionsQuery.error ? (
               <div className="px-2 py-4 text-center text-xs text-destructive">
                 Could not load revisions.
               </div>
-            ) : (revisionsQuery.data?.revisions ?? []).length === 0 ? (
+            ) : (
               <div className="px-2 py-4 text-center text-xs text-muted-foreground">
                 No revisions yet.
               </div>
-            ) : (
-              <ul className="space-y-0.5">
-                {(revisionsQuery.data?.revisions ?? []).map((rev) => {
-                  const author = resolveRevisionAuthor(rev, userLabels, agentLabels);
-                  const isRestoringThis = restoringRevisionId === rev.id;
-                  return (
-                    <li
-                      key={rev.id}
-                      className="flex items-start justify-between gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted/50"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono font-medium text-foreground">
-                            v{rev.revisionNumber}
-                          </span>
-                          {rev.isLatest ? (
-                            <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground">
-                              Latest
-                            </span>
-                          ) : null}
-                          <span className="truncate text-muted-foreground">
-                            {author}
-                          </span>
-                          <span className="shrink-0 text-muted-foreground">
-                            · {relativeTime(rev.createdAt)}
-                          </span>
-                        </div>
-                        {rev.changeSummary ? (
-                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                            {rev.changeSummary}
-                          </p>
-                        ) : null}
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        {rev.revisionNumber > 1 ? (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            aria-label={`Diff revision v${rev.revisionNumber}`}
-                            onClick={() =>
-                              handleOpenDiff(rev.revisionNumber - 1, rev.revisionNumber)
-                            }
-                            className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-                          >
-                            Diff
-                          </Button>
-                        ) : null}
-                        {!rev.isLatest && !readOnly && onRestoreRevision ? (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            disabled={pending || Boolean(restoringRevisionId)}
-                            aria-label={`Restore revision v${rev.revisionNumber}`}
-                            onClick={() => void handleRestore(rev.id)}
-                            className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-                          >
-                            <RotateCcw className="size-3" />
-                            {isRestoringThis ? "…" : "Restore"}
-                          </Button>
-                        ) : null}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
             )}
           </div>
         </DropdownMenuContent>
@@ -392,13 +418,35 @@ function RecordDocumentHistoryMenu({
         onOpenChange={setDiffOpen}
         initialLeftRevisionNumber={diffSelection.left}
         initialRightRevisionNumber={diffSelection.right}
-        revisionsQueryKey={queryKeys.records.documentRevisions(companyId, recordId, true)}
+        revisionsQueryKey={[
+          ...queryKeys.records.documentRevisions(companyId, recordId, true),
+          diffSelection.left ?? null,
+          diffSelection.right ?? null,
+        ]}
         revisionsQueryFn={async () => {
-          const res = await recordsApi.listDocumentRevisions(companyId, recordId, {
-            includeBody: true,
-            limit: 50,
-          });
-          return toDocumentDiffRevisions(companyId, res.revisions);
+          const collected: RecordDocumentRevisionSummary[] = [];
+          let cursor: string | undefined;
+          const targetMin =
+            diffSelection.left != null && diffSelection.right != null
+              ? Math.min(diffSelection.left, diffSelection.right)
+              : diffSelection.left ?? diffSelection.right ?? null;
+
+          for (let page = 0; page < 10; page += 1) {
+            const res = await recordsApi.listDocumentRevisions(companyId, recordId, {
+              includeBody: true,
+              limit: 50,
+              cursor,
+            });
+            collected.push(...res.revisions);
+            if (!res.nextCursor) break;
+            const loadedMin = collected.reduce(
+              (min, r) => Math.min(min, r.revisionNumber),
+              Number.POSITIVE_INFINITY,
+            );
+            if (targetMin === null || loadedMin <= targetMin) break;
+            cursor = res.nextCursor;
+          }
+          return toDocumentDiffRevisions(companyId, collected);
         }}
       />
     </>
@@ -683,8 +731,9 @@ export function RecordDocumentSection({
     );
   }
 
-  if (savedBody.trim() || inlineMediaAttachments.length > 0) {
+  if (savedBody.trim() || inlineMediaAttachments.length > 0 || canShowHistory) {
     const latestRevNumber = document?.latestRevisionNumber ?? 0;
+    const isEmptyNotes = !savedBody.trim() && inlineMediaAttachments.length === 0;
     return (
       <section aria-label="Record notes" className="group/doc space-y-3">
         {!readOnly || canShowHistory ? (
@@ -703,7 +752,7 @@ export function RecordDocumentSection({
               />
             ) : null}
 
-            {!readOnly ? (
+            {!readOnly && !isEmptyNotes ? (
               <Button
                 type="button"
                 variant="ghost"
@@ -717,6 +766,16 @@ export function RecordDocumentSection({
               </Button>
             ) : null}
           </div>
+        ) : null}
+
+        {isEmptyNotes && !readOnly ? (
+          <button
+            type="button"
+            onClick={startEditing}
+            className="min-h-24 w-full rounded-md px-1.5 py-2 text-left text-sm text-muted-foreground/60 transition-colors hover:bg-muted/25 hover:text-muted-foreground"
+          >
+            Add notes…
+          </button>
         ) : null}
 
         {savedBody.trim() ? (

@@ -3043,5 +3043,118 @@ describeEmbeddedPostgres("Record file, image, and video attachments & private as
       toRevisionNumber: 13,
       restoredFromRevisionNumber: 5,
     });
+
+    // 7. Mixed title + body patch is returned under ?kind=document_updated
+    const mixedBody = `${expectedBodies.get(5)!}\n- Mixed edit`;
+    await request(app)
+      .patch(`/api/companies/${companyId}/records/${recordId}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ title: "Final Spec v2", body: mixedBody })
+      .expect(200);
+
+    const docFilteredHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${recordId}/history?kind=document_updated&limit=5`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(docFilteredHist.body.entries[0].eventKind).toBe("updated");
+    expect(
+      docFilteredHist.body.entries[0].changes.some(
+        (c: { field?: string; toRevisionNumber?: number }) =>
+          c.field === "document" && c.toRevisionNumber === 14,
+      ),
+    ).toBe(true);
+
+    // 8. Task link history: initial relations + issueIds on create, dedupe repeated links,
+    //    generation bump on link/unlink, and redaction of hidden/private tasks
+    const [publicTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Public linked task",
+        status: "todo",
+        issueNumber: 501,
+        identifier: `HIS-${randomUUID().slice(0, 4).toUpperCase()}-501`,
+      })
+      .returning();
+    const [privateTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Private secret task",
+        status: "todo",
+        issueNumber: 502,
+        identifier: `HIS-${randomUUID().slice(0, 4).toUpperCase()}-502`,
+      })
+      .returning();
+
+    const createdWithLinks = await request(app)
+      .post(`/api/companies/${companyId}/record-databases/${mainDbRes.body.id}/records`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        title: "Record with initial links",
+        properties: { partner: [secretRecRes.body.id] },
+        issueIds: [publicTask!.id],
+      })
+      .expect(201);
+    const linkedRecordId = createdWithLinks.body.id as string;
+
+    const createdHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${linkedRecordId}/history`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(createdHist.body.entries).toHaveLength(1);
+    expect(createdHist.body.entries[0].eventKind).toBe("created");
+    expect(
+      createdHist.body.entries[0].changes.some(
+        (c: { kind?: string; added?: string[] }) =>
+          c.kind === "relation" && c.added?.includes(secretRecRes.body.id),
+      ),
+    ).toBe(true);
+    expect(
+      createdHist.body.entries[0].changes.some(
+        (c: { field?: string; added?: Array<{ issueId?: string }> }) =>
+          c.field === "issues" && c.added?.some((i) => i.issueId === publicTask!.id),
+      ),
+    ).toBe(true);
+
+    // Repeated identical link is a no-op (no duplicate history entry)
+    await request(app)
+      .post(`/api/companies/${companyId}/records/${linkedRecordId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: publicTask!.id, relationship: "related" })
+      .expect(200);
+    const histAfterRepeatLink = await request(app)
+      .get(`/api/companies/${companyId}/records/${linkedRecordId}/history`)
+      .set("x-test-user-id", ownerUserId)
+      .expect(200);
+    expect(histAfterRepeatLink.body.entries).toHaveLength(1);
+
+    // Link second task and then hide it; history must redact hidden task ref
+    const linkPrivateRes = await request(app)
+      .post(`/api/companies/${companyId}/records/${linkedRecordId}/issues`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ issueId: privateTask!.id, relationship: "work" })
+      .expect(200);
+    expect(linkPrivateRes.body.generation).toBeGreaterThan(createdWithLinks.body.generation);
+
+    // Mark privateTask hidden (simulating private/hidden task not visible via issue:read/hiddenAt)
+    await db
+      .update(issues)
+      .set({ hiddenAt: new Date() })
+      .where(eq(issues.id, privateTask!.id));
+
+    const redactedIssueHist = await request(app)
+      .get(`/api/companies/${companyId}/records/${linkedRecordId}/history?kind=issues_changed`)
+      .set("x-test-user-id", uninvitedUserId)
+      .expect(200);
+    const privateEntry = redactedIssueHist.body.entries.find(
+      (e: { eventKind: string }) => e.eventKind === "issues_changed",
+    );
+    expect(privateEntry).toBeTruthy();
+    expect(privateEntry.changes[0]).toEqual({
+      field: "issues",
+      added: [{ issueId: null, identifier: null, redacted: true }],
+      removed: [],
+    });
   });
 });

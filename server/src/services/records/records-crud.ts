@@ -304,6 +304,7 @@ async function insertAndFinalizeRecordInTx(params: {
     clearedColumnIds: normalized.clearedColumnIds,
     actor,
   });
+  let createdRelations: Awaited<ReturnType<typeof loadOneHopRelationsInTx>> | undefined;
   if (Object.keys(normalized.relations).length > 0) {
     await applyRelationOperationsInTx({
       tx,
@@ -313,16 +314,23 @@ async function insertAndFinalizeRecordInTx(params: {
       relations: normalized.relations,
       actor,
     });
-  }
-  if (params.issueIds && params.issueIds.length > 0) {
-    await linkIssuesToRecordInTx({
+    createdRelations = await loadOneHopRelationsInTx(
       tx,
       companyId,
-      recordId: recordRow.id,
-      items: params.issueIds.map((issueRef) => ({ issueRef })),
-      actor,
-    });
+      recordRow.id,
+      activeColumns,
+    );
   }
+  const createdIssueLinks =
+    params.issueIds && params.issueIds.length > 0
+      ? await linkIssuesToRecordInTx({
+          tx,
+          companyId,
+          recordId: recordRow.id,
+          items: params.issueIds.map((issueRef) => ({ issueRef })),
+          actor,
+        })
+      : undefined;
   await appendRecordChangeInTx({
     tx,
     companyId,
@@ -336,6 +344,10 @@ async function insertAndFinalizeRecordInTx(params: {
       columns: activeColumns,
       recordKey: recordRow.recordKey,
       documentRevisionNumber: createdDocRevisionNumber,
+      relations: createdRelations
+        ? extractRelationTargetIdsByColId(createdRelations, activeColumns)
+        : undefined,
+      addedIssues: createdIssueLinks?.added,
     }),
     documentRevisionId: createdDocRevisionId,
     actor,
@@ -672,15 +684,16 @@ async function applyRecordPatchToExistingInTx(params: {
     );
   }
 
-  if (patch.issueIds && patch.issueIds.length > 0) {
-    await linkIssuesToRecordInTx({
-      tx,
-      companyId,
-      recordId: updatedRow.id,
-      items: patch.issueIds.map((issueRef) => ({ issueRef })),
-      actor,
-    });
-  }
+  const issueLinkResult =
+    patch.issueIds && patch.issueIds.length > 0
+      ? await linkIssuesToRecordInTx({
+          tx,
+          companyId,
+          recordId: updatedRow.id,
+          items: patch.issueIds.map((issueRef) => ({ issueRef })),
+          actor,
+        })
+      : undefined;
 
   const patchDiff = computeRecordPatchChanges({
     beforeRow: existingRecord,
@@ -692,6 +705,7 @@ async function applyRecordPatchToExistingInTx(params: {
     afterRelations: afterRelations
       ? extractRelationTargetIdsByColId(afterRelations, activeColumns)
       : undefined,
+    issueChanges: issueLinkResult,
     documentChange: docRevisionChange
       ? {
           fromRevisionNumber: docRevisionChange.fromRevisionNumber,
