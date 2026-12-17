@@ -1,9 +1,12 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as gitSync from "./git-workspace-sync.js";
 import { setHostProcessRestriction } from "./host-process-policy.js";
 import { withServerGit } from "./server-git.js";
@@ -276,40 +279,96 @@ it("cleans the repositories before an SSH restore starts", async () => {
   await expectLocksAreFree();
 }, 60_000);
 
-it.each([["without", false], ["with", true]])("a run with Git LFS files gives the same files and commits as without the restriction, %s LFS settings in the repository", async (_name, hasSettings) => {
-  vi.stubEnv("GIT_CONFIG_GLOBAL", os.devNull);
-  const pointer = (size: number) => `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize ${size}\n`;
-  const results = [];
-  for (const isRestricted of [false, true]) {
+describe("a run with Git LFS files", () => {
+  const LFS_SETTINGS = [["clean", "git-lfs clean -- %f"], ["smudge", "git-lfs smudge -- %f"], ["process", "git-lfs filter-process"], ["required", "true"]] as const;
+  const hasLfs = spawnSync("git-lfs", ["version"]).status === 0;
+  const pointer = (content: string) => `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash("sha256").update(content).digest("hex")}\nsize ${content.length}\n`;
+  const stored = new Map<string, string>();
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET") return response.end(stored.get(request.url!.slice(1)));
+    let body = "";
+    for await (const part of request) body += part;
+    const objects = (JSON.parse(body) as { objects: { oid: string; size: number }[] }).objects.map(({ oid, size }) => stored.has(oid)
+      ? { oid, size, actions: { download: { href: `${address()}/${oid}` } } }
+      : { oid, size, error: { code: 404, message: "Object does not exist" } });
+    response.setHeader("content-type", "application/vnd.git-lfs+json");
+    response.end(JSON.stringify({ transfer: "basic", objects }));
+  });
+  const address = () => `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  beforeAll(() => new Promise<void>((resolve) => { server.listen(0, "127.0.0.1", resolve); }));
+  afterAll(() => new Promise((resolve) => { server.close(resolve); }));
+  const dated = (day: string) => ({ ...gitEnv, GIT_AUTHOR_DATE: `2026-01-0${day}T00:00:00Z`, GIT_COMMITTER_DATE: `2026-01-0${day}T00:00:00Z` });
+  const commit = (folder: string, message: string, day: string) => run("git", ["-C", folder, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", message], { env: dated(day) });
+  const stateOf = async () => ({ files: await listFiles(local), log: await git(local, "log", "--format=%H %s"), index: await git(local, "ls-files", "--stage"), changes: await git(local, "status", "--porcelain") });
+
+  async function prepareWith(input: { isRestricted: boolean; isInstalled?: boolean; hasObject?: boolean; hasSettings?: boolean }) {
     endRestriction();
-    endRestriction = setHostProcessRestriction(() => isRestricted);
+    endRestriction = setHostProcessRestriction(() => input.isRestricted);
+    const system = path.join(path.dirname(local), "system-settings");
+    await fs.mkdir(path.dirname(system), { recursive: true });
+    await fs.writeFile(system, input.isInstalled ? `[filter "lfs"]\n${LFS_SETTINGS.map(([key, value]) => `${key} = ${value}\n`).join("")}` : "");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", os.devNull);
+    vi.stubEnv("GIT_CONFIG_SYSTEM", system);
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", undefined);
     for (const folder of [local, remote]) await fs.rm(folder, { recursive: true, force: true });
     await fs.mkdir(local, { recursive: true });
     await git(local, "init", "-q", "-b", "main");
     await fs.writeFile(path.join(local, ".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n");
-    for (const name of ["kept.bin", "changed.bin", "committed.bin"]) await fs.writeFile(path.join(local, name), pointer(3));
+    for (const name of ["kept.bin", "changed.bin", "committed.bin"]) await fs.writeFile(path.join(local, name), pointer("one"));
     await git(local, "add", ".");
-    await run("git", ["-C", local, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base"], { env: { ...gitEnv, GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" } });
-    if (hasSettings && isRestricted) {
-      for (const [key, value] of [["clean", "git-lfs clean -- %f"], ["smudge", "git-lfs smudge -- %f"], ["process", "git-lfs filter-process"], ["required", "true"]]) await git(local, "config", `filter.lfs.${key}`, value!);
-    }
-    const prepared = await prepareSandboxManagedRuntime({
+    await commit(local, "base", "1");
+    await git(local, "remote", "add", "origin", `${address()}/project.git`);
+    stored.clear();
+    if (input.hasObject) stored.set(createHash("sha256").update("one").digest("hex"), "one");
+    if (input.hasSettings) for (const [key, value] of LFS_SETTINGS) await git(local, "config", `filter.lfs.${key}`, value);
+    return await prepareSandboxManagedRuntime({
       spec: { transport: "sandbox", provider: "test", sandboxId: "sandbox-1", remoteCwd: remote, timeoutMs: 30_000, apiKey: null },
       client: makeClient(), adapterKey: "test", workspaceLocalDir: local, workspaceRestoreRetryDelaysMs: [0, 0],
     });
+  }
+
+  async function runWith(input: Parameters<typeof prepareWith>[0]) {
+    const prepared = await prepareWith(input);
     const inSandbox = await listFiles(remote);
-    await fs.writeFile(path.join(remote, "committed.bin"), pointer(4));
+    await fs.writeFile(path.join(remote, "committed.bin"), pointer("four"));
     await git(remote, "add", "committed.bin");
-    await run("git", ["-C", remote, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "from the run"], { env: { ...gitEnv, GIT_AUTHOR_DATE: "2026-01-02T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-02T00:00:00Z" } });
+    await commit(remote, "from the run", "2");
     await fs.writeFile(path.join(remote, "changed.bin"), "the file itself\n");
     await prepared.restoreWorkspace();
-    for (const key of ["clean", "smudge", "process", "required"]) await git(local, "config", "--unset-all", `filter.lfs.${key}`).catch(() => {});
-    results.push({ inSandbox, files: await listFiles(local), log: await git(local, "log", "--format=%H %s"), index: await git(local, "ls-files", "--stage"), changes: await git(local, "status", "--porcelain") });
+    for (const [key] of LFS_SETTINGS) await git(local, "config", "--unset-all", `filter.lfs.${key}`).catch(() => {});
+    return { inSandbox, ...await stateOf() };
   }
-  expect(results[1]).toEqual(results[0]);
-  expect(results[0]!.log.split("\n")).toHaveLength(2);
-  expect(results[0]!.changes).toContain("changed.bin");
-}, 60_000);
+
+  it.each([
+    ["no LFS program", false, false], ["LFS settings in the repository", false, true], ["an LFS program on the server", true, false], ["both", true, true],
+  ])("gives the same files and commits as on a server without an LFS program, with %s, whether the file is there or missing", async (_name, isInstalled, hasSettings) => {
+    const expected = await runWith({ isRestricted: false });
+    expect(expected.log.split("\n")).toHaveLength(2);
+    expect(expected.changes).toContain("changed.bin");
+    for (const hasObject of [false, true]) expect(await runWith({ isRestricted: true, isInstalled, hasSettings, hasObject })).toEqual(expected);
+  }, 60_000);
+
+  it.skipIf(!hasLfs)("still uses the LFS program of a server without the restriction, and a file missing at the start stops the start before anything changes", async () => {
+    await prepareWith({ isRestricted: false, isInstalled: true, hasObject: true });
+    expect(await listFiles(remote)).toContainEqual(expect.stringMatching(/^kept\.bin file \d+ one$/));
+    await expect(prepareWith({ isRestricted: false, isInstalled: true })).rejects.toThrow("smudge filter lfs failed");
+    expect(await fs.readFile(path.join(local, "kept.bin"), "utf8")).toBe(pointer("one"));
+    expect(await git(local, "log", "--format=%s")).toBe("base");
+  }, 60_000);
+
+  it.skipIf(!hasLfs)("loses no work on a server without the restriction when a file of the run is missing during the restore", async () => {
+    const prepared = await prepareWith({ isRestricted: false, isInstalled: true, hasObject: true });
+    await fs.writeFile(path.join(remote, "committed.bin"), pointer("four"));
+    await git(remote, "add", "committed.bin");
+    await commit(remote, "from the run", "2");
+    await fs.writeFile(path.join(remote, "changed.bin"), "the file itself\n");
+    await prepared.restoreWorkspace();
+    expect((await git(local, "log", "--format=%s")).split("\n")).toEqual(["from the run", "base"]);
+    expect(await fs.readFile(path.join(local, "committed.bin"), "utf8")).toBe(pointer("four"));
+    expect(await fs.readFile(path.join(local, "changed.bin"), "utf8")).toBe("the file itself\n");
+    expect(await fs.readFile(path.join(local, "kept.bin"), "utf8")).toBe("one");
+  }, 60_000);
+});
 
 it("a restore never shows another Git command a setting that the server does not use", async () => {
   const { attempt } = await prepareRun("full");

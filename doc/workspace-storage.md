@@ -508,12 +508,16 @@ environment on unchanged. With it, the helper does three things:
   `locks/repositories`. A change of the settings file or a repair uses it alone.
   After 20 seconds the caller gets `workspace_repository_busy`, and the run
   starts again automatically. A full disk or a missing permission gives
-  `workspace_repository_not_writable` instead. Use `ifGitFails` for a fallback value, so that a
-  repository in use never looks like an empty one.
-- **Preparation.** Before a run, `prepareTaskRepository` writes settings again
-  that Git cannot read. If a repository borrows files from outside the company but
-  is complete without them, it moves the list of borrowed files to
-  `replaced-repositories`. The list stays there.
+  `workspace_repository_not_writable` instead. Use `ifGitFails` for a fallback
+  value, so that a repository in use never looks like an empty one.
+- **Company.** The company comes from the folder where the command starts. Each
+  repository that the command reaches from there must belong to the same company.
+  This also applies to submodules, worktrees, borrowed files, linked folders, and
+  files that a setting names. Otherwise the command stops before it changes
+  anything. Only a setting that names such a file is left out.
+
+When Git cannot read a repository, the caller gets
+`workspace_repository_unreadable` with the reason, and the repository stays as it is.
 
 A fetch runs from a separate folder in `repository-fetches`. It holds the lock
 only while it writes the result.
