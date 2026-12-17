@@ -826,7 +826,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     const root = createRoot(container);
     roots.push(root);
 
-    // 1. Land on bare /agents/fry before agent detail resolves -> ONLY agentsApi.get fires.
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -856,7 +855,6 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(0);
     expect(mockResourceMembershipsApi.listMine).toHaveBeenCalledTimes(0);
 
-    // 2. Resolve agent detail -> redirects to /agents/fry/overview, remounts once, fires each query 1x with UUID and 0 aborts.
     await act(async () => {
       resolveAgent(fry);
     });
@@ -904,5 +902,77 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
       needsOverviewData: false,
       shouldLoadHeartbeats: true,
     });
+  });
+
+  it("reads warm view=list company skills cache on AgentDetail overview without fetching", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    mockCompanyState.selectedCompanyId = companyId;
+    const fry = makeAgent({
+      id: "00000000-0000-4000-8000-0000000000f2",
+      companyId,
+      name: "Fry",
+      urlKey: "fry",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: { canCreateAgents: false },
+    });
+    mockAgentsApi.get.mockResolvedValue(fry);
+    mockAgentsApi.list.mockResolvedValue([fry]);
+    mockAgentsApi.runtimeState.mockResolvedValue({ sessionId: null });
+    mockAgentsApi.activitySummary.mockResolvedValue({ count: 0, capped: false });
+    mockAgentsApi.skills.mockResolvedValue({
+      adapterType: "paperclip_runner",
+      supported: true,
+      mode: "ephemeral",
+      desiredSkills: ["org/deploy-tool"],
+      entries: [],
+      warnings: [],
+    });
+    mockHeartbeatsApi.list.mockResolvedValue([]);
+    mockIssuesApi.list.mockResolvedValue([]);
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ source: "local_implicit", isInstanceAdmin: true });
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBuiltInAgents: false });
+    mockBuiltInAgentsApi.list.mockResolvedValue([]);
+    mockResourceMembershipsApi.listMine.mockResolvedValue({
+      projectMemberships: {},
+      agentMemberships: {},
+      starredProjectIds: [],
+      starredAgentIds: [],
+      starredDocumentIds: [],
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData([...queryKeys.companySkills.list(companyId), "list"], [
+      { key: "org/deploy-tool", name: "Deploy Helper" },
+    ]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/agents/fry/overview"]}>
+              <Routes>
+                <Route path="agents/:agentId/:tab" element={<AgentDetail />} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(container.textContent).toContain("Deploy Helper");
+    expect(container.textContent).not.toContain("org/deploy-tool");
   });
 });

@@ -173,6 +173,7 @@ import {
   agentDetailHeartbeatsQueryOptions,
   agentOverviewActivitySummaryQueryOptions,
   agentOverviewCompanySkillsCacheQueryOptions,
+  agentOverviewCompanySkillsListCacheQueryOptions,
   agentOverviewRecentIssuesQueryOptions,
   agentOverviewSkillsSnapshotQueryOptions,
   resolveAgentDetailQueryGates,
@@ -567,6 +568,12 @@ export function AgentDetail() {
     }),
   );
 
+  const { data: overviewCompanySkillsList } = useQuery(
+    agentOverviewCompanySkillsListCacheQueryOptions({
+      companyId: resolvedCompanyId,
+    }),
+  );
+
   const assignedIssues = useMemo(
     () => selectAgentOverviewRecentIssues(allIssues),
     [allIssues],
@@ -600,8 +607,12 @@ export function AgentDetail() {
   };
   const directReports = (allAgents ?? []).filter((a) => a.reportsTo === agent?.id && a.status !== "terminated");
   const overviewSkillNames = useMemo(
-    () => selectAgentOverviewSkillNames(skillSnapshot, overviewCompanySkills),
-    [overviewCompanySkills, skillSnapshot],
+    () =>
+      selectAgentOverviewSkillNames(
+        skillSnapshot,
+        overviewCompanySkillsList ?? overviewCompanySkills,
+      ),
+    [overviewCompanySkills, overviewCompanySkillsList, skillSnapshot],
   );
   const mobileLiveRun = useMemo(
     () => (heartbeats ?? []).find((r) => r.status === "running" || r.status === "queued") ?? null,

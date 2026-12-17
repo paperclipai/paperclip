@@ -85,6 +85,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const [versionPins, setVersionPins] = useState<Record<string, string>>({});
   const versionPinsRef = useRef<Record<string, string>>({});
   const [search, setSearch] = useState("");
+  const trimmedSearch = search.trim();
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    if (!trimmedSearch) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timeout = window.setTimeout(() => setDebouncedSearch(trimmedSearch), 150);
+    return () => window.clearTimeout(timeout);
+  }, [trimmedSearch]);
   const [detectedOpen, setDetectedOpen] = useState(false);
   const lastSavedSkillsRef = useRef<string[]>([]);
   const hasHydratedSkillSnapshotRef = useRef(false);
@@ -112,6 +122,28 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+
+  const { data: serverSearchMatches } = useQuery({
+    queryKey: [
+      ...queryKeys.companySkills.list(companyId ?? ""),
+      "list",
+      "search",
+      debouncedSearch,
+    ],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(companyId!)}/skills?view=list&q=${encodeURIComponent(debouncedSearch)}`,
+        { signal },
+      ),
+    enabled: Boolean(companyId && debouncedSearch),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+
+  const serverMatchedSkillKeys = useMemo(
+    () => new Set((serverSearchMatches ?? []).map((skill) => skill.key)),
+    [serverSearchMatches],
+  );
 
   // Beta skills experimental flag — gates the per-agent release picker entirely.
   const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
@@ -315,8 +347,24 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     [companySkillByKey, skillDraft],
   );
 
-  const filteredEnabled = useMemo(() => filterAgentSkills(enabledRows, search), [enabledRows, search]);
-  const filteredAvailable = useMemo(() => filterAgentSkills(availableRows, search), [availableRows, search]);
+  const filteredEnabled = useMemo(() => {
+    const localMatches = filterAgentSkills(enabledRows, search);
+    if (!debouncedSearch || serverMatchedSkillKeys.size === 0) return localMatches;
+    const seen = new Set(localMatches.map((row) => row.key));
+    return [
+      ...localMatches,
+      ...enabledRows.filter((row) => !seen.has(row.key) && serverMatchedSkillKeys.has(row.key)),
+    ];
+  }, [debouncedSearch, enabledRows, search, serverMatchedSkillKeys]);
+  const filteredAvailable = useMemo(() => {
+    const localMatches = filterAgentSkills(availableRows, search);
+    if (!debouncedSearch || serverMatchedSkillKeys.size === 0) return localMatches;
+    const seen = new Set(localMatches.map((row) => row.key));
+    return [
+      ...localMatches,
+      ...availableRows.filter((row) => !seen.has(row.key) && serverMatchedSkillKeys.has(row.key)),
+    ];
+  }, [availableRows, debouncedSearch, search, serverMatchedSkillKeys]);
   const filteredDetected = useMemo(() => filterAgentSkills(detectedRows, search), [detectedRows, search]);
 
   const applicationLabel = useMemo(() => {

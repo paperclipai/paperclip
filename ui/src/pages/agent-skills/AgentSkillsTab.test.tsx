@@ -526,12 +526,10 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     );
     expect(container.textContent).toContain("Skill 1");
 
-    // Prefix invalidation on queryKeys.companySkills.list("company-1") refreshes the view=list query.
     await queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list("company-1") });
     await flushReact();
     expect(getSpy).toHaveBeenCalledTimes(2);
 
-    // Unmount and mount with a fresh QueryClient pre-warmed by CompanySkills.tsx's exact list cache key -> 0 fetches.
     flushSync(() => {
       root.render(<div />);
     });
@@ -556,5 +554,50 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
 
     expect(getSpy).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Skill 1");
+  });
+
+  it("queries server search with ?view=list&q= so truncated descriptions still match", async () => {
+    const agent = makeAgent("paperclip_runner");
+    const library = makeLibrarySkills(2);
+    const tailSkill = library[1]!;
+    const getSpy = vi.spyOn(api, "get").mockImplementation(async (path: string) => {
+      if (path === "/companies/company-1/skills?view=list&q=tailneedle") {
+        return [tailSkill];
+      }
+      return library;
+    });
+    mockAgentsApi.skills.mockResolvedValue(makeSnapshot([library[0]!.key]));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const input = container.querySelector('input[aria-label="Search skills"]') as HTMLInputElement | null;
+    expect(input).toBeTruthy();
+
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    flushSync(() => {
+      valueSetter?.call(input, "tailneedle");
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledWith(
+      "/companies/company-1/skills?view=list&q=tailneedle",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(container.textContent).toContain("Skill 2");
   });
 });
