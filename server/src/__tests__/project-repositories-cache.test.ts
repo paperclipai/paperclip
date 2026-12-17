@@ -73,6 +73,7 @@ vi.mock("../services/tool-access/connections/removal.js", () => ({
 import { loadGitHubGrantMetadata } from "../services/tool-access/github-access-discovery.js";
 import {
   awaitPendingGitHubCatalogRevalidationsForTests,
+  shutdownGitHubCatalogRevalidations,
   toolAccessService,
 } from "../services/tool-access.js";
 
@@ -871,5 +872,58 @@ describe("persisted GitHub grant catalog reuse and parallel discovery", () => {
     const settled = await svc.listProjectRepositories("company-1", "user-1", false);
     expect(settled.repositories.map((repo) => repo.id)).toEqual(["201", "204"]);
     expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(2);
+  });
+
+  it("bounds background SWR refreshes to GITHUB_CATALOG_FETCH_CONCURRENCY and cancels queued work on shutdown", async () => {
+    const baseMs = 70_000_000;
+    const now = () => new Date(baseMs);
+    const grants = [1, 2, 3, 4, 5, 6].map((n) => ({
+      id: `grant-q-${n}`,
+      connectionId: "conn-1",
+      providerTenant: {
+        github: {
+          repositories: [{ id: `30${n}`, fullName: `acme/repo-${n}`, installationId: "101" }],
+          lastAccessRefreshAt: new Date(baseMs - 10 * 60_000).toISOString(),
+        },
+      },
+    }));
+    const db = createManagedGitHubDb({
+      connections: [{ id: "conn-1", name: "GitHub App" }],
+      grants,
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    continuityMocks.refreshManagedGitHubGrantAccess.mockImplementation(
+      (_conn, grant) =>
+        new Promise((resolve) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          resolvers.push(() => {
+            inFlight -= 1;
+            resolve(grant);
+          });
+        }),
+    );
+
+    const svc = toolAccessService(db, { now });
+    const immediate = await svc.listProjectRepositories("company-1", "user-1", false);
+    expect(immediate.repositories).toHaveLength(6);
+    // Only 4 grants enter concurrently; 2 stay queued.
+    expect(maxInFlight).toBe(4);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(4);
+
+    // Shutdown cancels the 2 queued refreshes and awaits the 4 active ones.
+    const shutdownPromise = shutdownGitHubCatalogRevalidations(db, 1_000);
+    for (const release of resolvers) release();
+    await shutdownPromise;
+
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(4);
+    expect(inFlight).toBe(0);
+
+    // New stale reads after shutdown do not schedule additional background refreshes.
+    await svc.listProjectRepositories("company-1", "user-1", true);
+    expect(continuityMocks.refreshManagedGitHubGrantAccess).toHaveBeenCalledTimes(4);
   });
 });

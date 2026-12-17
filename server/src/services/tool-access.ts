@@ -1,5 +1,6 @@
 import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { trackIdleWork } from "./task-admission.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
@@ -800,10 +801,22 @@ interface GitHubRepositoryCatalogCacheEntry {
   value: GitHubRepositoryCatalogResult;
 }
 
+interface BackgroundGitHubGrantRefreshEntry {
+  companyId: string;
+  revalKey: string;
+  promise: Promise<void>;
+  run: () => Promise<void>;
+  resolve: () => void;
+  cancelled: boolean;
+}
+
 interface GitHubRepositoryCatalogCacheState {
   entries: Map<string, GitHubRepositoryCatalogCacheEntry>;
   inflight: Map<string, { companyId: string; promise: Promise<GitHubRepositoryCatalogResult> }>;
-  backgroundGrantRefreshes: Map<string, { companyId: string; promise: Promise<void> }>;
+  backgroundGrantRefreshes: Map<string, BackgroundGitHubGrantRefreshEntry>;
+  backgroundRefreshQueue: BackgroundGitHubGrantRefreshEntry[];
+  activeBackgroundRefreshes: number;
+  shuttingDown: boolean;
   companyGenerations: Map<string, number>;
 }
 
@@ -816,6 +829,9 @@ function getGitHubRepositoryCatalogCache(db: Db): GitHubRepositoryCatalogCacheSt
       entries: new Map(),
       inflight: new Map(),
       backgroundGrantRefreshes: new Map(),
+      backgroundRefreshQueue: [],
+      activeBackgroundRefreshes: 0,
+      shuttingDown: false,
       companyGenerations: new Map(),
     };
     githubRepositoryCatalogCaches.set(db, state);
@@ -823,10 +839,63 @@ function getGitHubRepositoryCatalogCache(db: Db): GitHubRepositoryCatalogCacheSt
   return state;
 }
 
+function pumpBackgroundGitHubGrantRefreshes(cache: GitHubRepositoryCatalogCacheState): void {
+  while (
+    !cache.shuttingDown &&
+    cache.activeBackgroundRefreshes < GITHUB_CATALOG_FETCH_CONCURRENCY &&
+    cache.backgroundRefreshQueue.length > 0
+  ) {
+    const entry = cache.backgroundRefreshQueue.shift()!;
+    if (entry.cancelled) continue;
+    cache.activeBackgroundRefreshes += 1;
+    void trackIdleWork(entry.run()).finally(() => {
+      cache.activeBackgroundRefreshes -= 1;
+      if (cache.backgroundGrantRefreshes.get(entry.revalKey) === entry) {
+        cache.backgroundGrantRefreshes.delete(entry.revalKey);
+      }
+      entry.resolve();
+      pumpBackgroundGitHubGrantRefreshes(cache);
+    });
+  }
+}
+
+export async function shutdownGitHubCatalogRevalidations(
+  db: Db,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const cache = githubRepositoryCatalogCaches.get(db);
+  if (!cache) return;
+  cache.shuttingDown = true;
+  const queued = cache.backgroundRefreshQueue.splice(0);
+  for (const entry of queued) {
+    entry.cancelled = true;
+    if (cache.backgroundGrantRefreshes.get(entry.revalKey) === entry) {
+      cache.backgroundGrantRefreshes.delete(entry.revalKey);
+    }
+    entry.resolve();
+  }
+  const activePromises = [...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise);
+  if (activePromises.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(activePromises),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function awaitPendingGitHubCatalogRevalidationsForTests(db: Db): Promise<void> {
   const cache = githubRepositoryCatalogCaches.get(db);
-  if (!cache || cache.backgroundGrantRefreshes.size === 0) return;
-  await Promise.allSettled([...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise));
+  if (!cache) return;
+  while (cache.backgroundGrantRefreshes.size > 0) {
+    await Promise.allSettled([...cache.backgroundGrantRefreshes.values()].map((entry) => entry.promise));
+  }
 }
 
 function githubRepositoryCatalogCacheKey(
@@ -4634,29 +4703,38 @@ export function toolAccessService(
         initialGrant: typeof connectionGrants.$inferSelect,
       ): void => {
         const cache = getGitHubRepositoryCatalogCache(db);
+        if (cache.shuttingDown) {
+          return;
+        }
         const revalKey = JSON.stringify([companyId, initialGrant.id]);
         if (cache.backgroundGrantRefreshes.has(revalKey)) {
           return;
         }
-        const entry: { companyId: string; promise: Promise<void> } = {
+        let resolveEntry!: () => void;
+        const promise = new Promise<void>((resolve) => {
+          resolveEntry = resolve;
+        });
+        const entry: BackgroundGitHubGrantRefreshEntry = {
           companyId,
-          promise: Promise.resolve(),
+          revalKey,
+          promise,
+          resolve: resolveEntry,
+          cancelled: false,
+          run: async () => {
+            try {
+              await refreshManagedGitHubGrantAccess(connection, initialGrant, actor);
+              if (!cache.shuttingDown) {
+                invalidateGitHubRepositoryCatalog(db, companyId);
+              }
+            } catch {
+              // Best-effort background refresh: swallow provider/credential errors
+              // (which may contain sensitive details) and allow subsequent reads to retry.
+            }
+          },
         };
         cache.backgroundGrantRefreshes.set(revalKey, entry);
-        const promise = (async () => {
-          await refreshManagedGitHubGrantAccess(connection, initialGrant, actor);
-          invalidateGitHubRepositoryCatalog(db, companyId);
-        })()
-          .catch(() => {
-            // Best-effort background refresh: swallow provider/credential errors
-            // (which may contain sensitive details) and allow subsequent reads to retry.
-          })
-          .finally(() => {
-            if (cache.backgroundGrantRefreshes.get(revalKey) === entry) {
-              cache.backgroundGrantRefreshes.delete(revalKey);
-            }
-          });
-        entry.promise = promise;
+        cache.backgroundRefreshQueue.push(entry);
+        pumpBackgroundGitHubGrantRefreshes(cache);
       };
 
       const loadGrantCatalog = async (
