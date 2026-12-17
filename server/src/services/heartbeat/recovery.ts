@@ -180,6 +180,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   timerClaimWasFirstHeartbeat: HeartbeatRetries["timerClaimWasFirstHeartbeat"];
   executeRun: (runId: string, options?: {
     nativeLeaseOwner?: string;
+    nativeResumeClaim?: { leaseOwner: string; attempt: number };
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
     portablePreparationLeaseId?: string;
     onNativeExecutionLeaseAcquired?: () => Promise<void>;
@@ -2440,6 +2441,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
+                nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
               }).catch((error) => {
                 logger.error(
                   { err: error, runId: claim.runId },
