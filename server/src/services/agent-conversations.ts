@@ -645,14 +645,15 @@ export async function heldConversationComments(
   issue: { id: string; companyId: string; conversationAgentId?: string | null },
 ) {
   if (!issue.conversationAgentId) return null;
+  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
+  if (comments.length === 0) return null;
   const [agent] = await db.select().from(agents).where(and(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
   const hold = await conversationDeliveryHold(db, agent);
   if (!hold) return null;
-  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
-  return comments.length ? { hold, comments } : null;
+  return { hold, comments };
 }
 
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
