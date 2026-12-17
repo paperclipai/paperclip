@@ -18,8 +18,8 @@ export const SSH_WORKSPACE_PATH_NEXT_ACTION =
 export class SshWorkspacePathUnavailableError extends Error {
   readonly remoteWorkspacePath: string;
 
-  constructor(remoteWorkspacePath: string, cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  constructor(remoteWorkspacePath: string, refusal: string, cause: unknown) {
+    super(refusal, { cause });
     this.name = "SshWorkspacePathUnavailableError";
     this.remoteWorkspacePath = remoteWorkspacePath;
   }

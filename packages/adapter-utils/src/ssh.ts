@@ -2258,12 +2258,26 @@ async function restoreWorkspaceRootFromSsh(input: {
   }
 }
 
+// The workspace probe prints this line and exits with this status when
+// `mkdir` or `cd` refuses the configured path. The shell's own message stays
+// on stderr for the owner, but detection does not depend on its wording,
+// which varies by shell and locale.
+const SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER = "paperclip:ssh-workspace-path-unavailable";
+const SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT = 73;
+
 export async function ensureSshWorkspaceReady(
   config: SshConnectionConfig,
 ): Promise<{ remoteCwd: string }> {
+  const remotePath = shellQuote(config.remoteWorkspacePath);
+  // LC_ALL=C keeps the refusal text stable, so a full disk stays recognizable.
   const result = await runSshCommand(
     config,
-    `mkdir -p ${shellQuote(config.remoteWorkspacePath)} && cd ${shellQuote(config.remoteWorkspacePath)} && pwd`,
+    "LC_ALL=C; export LC_ALL\n"
+      + `if ! { mkdir -p ${remotePath} && cd ${remotePath}; }; then\n`
+      + `  printf '%s\\n' '${SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER}' >&2\n`
+      + `  exit ${SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT}\n`
+      + "fi\n"
+      + "pwd",
   );
   return {
     remoteCwd: result.stdout.trim(),
@@ -2296,26 +2310,26 @@ export function isSshTransportFailure(error: unknown): boolean {
   return !SSH_PERMANENT_FAILURE_OUTPUT.test(stderr) && SSH_TRANSPORT_FAILURE_OUTPUT.test(stderr);
 }
 
-// GNU and BSD `mkdir`, and the `cd` builtin of sh, bash and zsh, name the
-// command before the reason, for example "mkdir: cannot create directory
-// '/Users/coder': Permission denied" or "cd: permission denied: /srv/ws".
-const SSH_WORKSPACE_PATH_FAILURE_OUTPUT =
-  /\b(?:mkdir|cd):.*(?:permission denied|read-only file system|not a directory|file exists|no such file or directory)/i;
+// A full disk or an exhausted quota on the host is not a path the owner chose.
+const SSH_WORKSPACE_STORAGE_FAILURE_OUTPUT = /no space left on device|disk quota exceeded/i;
 
 /**
- * Whether a failed `ensureSshWorkspaceReady` shows that the SSH user could not
- * create or enter the configured remote workspace path: the remote shell ran
- * and `mkdir` or `cd` refused the path itself. Only the host owner can repair
- * that, by choosing another path or granting the SSH user access, so a retry
- * repeats it. Transport failures (exit 255) and commands stopped at their
- * deadline do not count.
+ * The remote shell's refusal when a failed `ensureSshWorkspaceReady` shows
+ * that the SSH user could not create or enter the configured remote workspace
+ * path, in any shell or locale; otherwise null. Only the host owner can
+ * repair that, by choosing another path or granting the SSH user access, so a
+ * retry repeats it. Transport failures (exit 255), a full disk or quota, and
+ * commands stopped at their deadline return null.
  */
-export function isSshWorkspacePathFailure(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
+export function readSshWorkspacePathRefusal(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
   const failure = error as { code?: unknown; killed?: unknown; stderr?: unknown };
-  if (typeof failure.code !== "number" || failure.code === 0 || failure.code === 255 || failure.killed === true) return false;
-  const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
-  return SSH_WORKSPACE_PATH_FAILURE_OUTPUT.test(stderr);
+  if (failure.code !== SSH_WORKSPACE_PATH_UNAVAILABLE_EXIT || failure.killed === true) return null;
+  const lines = (typeof failure.stderr === "string" ? failure.stderr : "").split("\n");
+  if (!lines.some((line) => line.trim() === SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER)) return null;
+  const refusal = lines.filter((line) => line.trim() !== SSH_WORKSPACE_PATH_UNAVAILABLE_MARKER).join("\n").trim();
+  if (SSH_WORKSPACE_STORAGE_FAILURE_OUTPUT.test(refusal)) return null;
+  return refusal || "The remote shell could not create or enter the folder.";
 }
 
 const SSH_ENV_LAB_FIXTURE_PATH_FIELDS = [

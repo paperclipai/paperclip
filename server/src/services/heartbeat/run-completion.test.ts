@@ -1577,7 +1577,9 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const refusal = Object.assign(new Error("mkdir: cannot create directory '/Users/coder': Permission denied"),
       { code: 1, stdout: "", stderr: "mkdir: cannot create directory '/Users/coder': Permission denied\n", killed: false });
     const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: {
-      acquireRunLease: async () => { throw new SshWorkspacePathUnavailableError("/Users/coder/Paperclip", refusal); },
+      acquireRunLease: async () => {
+        throw new SshWorkspacePathUnavailableError("/Users/coder/Paperclip", refusal.message, refusal);
+      },
     } as never });
     const environmentId = randomUUID();
     const error = await orchestrator.acquireLease({ companyId: f.run.companyId,

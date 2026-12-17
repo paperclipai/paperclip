@@ -2248,6 +2248,7 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
         });
         expect((error as Error).message).toContain(remoteWorkspacePath);
         expect((error as Error).message).toMatch(/mkdir: .*Permission denied/);
+        expect((error as Error).message).not.toContain("paperclip:ssh-workspace-path-unavailable");
         expect(findEnvironmentProviderUnavailableError(error)).toBeNull();
         expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environment.id)))
           .toHaveLength(0);
