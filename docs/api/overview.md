@@ -66,7 +66,7 @@ General authenticated board and agent CRUD routes are not rate-limited in local 
 
 Targeted sensitive endpoints enforce built-in per-IP rate limits across all deployment modes (including `local_trusted`):
 
-- **OAuth callback and code-completion routes** (`GET /api/tools/oauth/callback`, `GET /api/tools/oauth/cloud-connector/callback`, `GET /api/tools/oauth/paperclip-id/callback`, `GET /api/tools/oauth/tailscale/callback`, `GET /api/tools/vercel-connect/callback`, and `POST /api/tools/oauth/{connectionId}/complete-code`): share a budget of **30 requests per IP per 60-second window** (keyed by Express `req.ip`). Every response includes `X-RateLimit-Limit` and `X-RateLimit-Remaining`; requests over the budget return `429` (`{ "error": "Too many OAuth callback requests" }`) with `Retry-After` in seconds.
+- **OAuth callback and code-completion routes** (`GET /api/tools/oauth/callback`, `GET /api/tools/oauth/cloud-connector/callback`, `GET /api/tools/oauth/paperclip-id/callback`, `GET /api/tools/vercel-connect/callback`, and `POST /api/tools/oauth/{connectionId}/complete-code`): share a budget of **30 requests per IP per 60-second window** (keyed by Express `req.ip`). Every response includes `X-RateLimit-Limit` and `X-RateLimit-Remaining`; requests over the budget return `429` (`{ "error": "Too many OAuth callback requests" }`) with `Retry-After` in seconds.
 
 ## Network Connectors
 
