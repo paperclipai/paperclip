@@ -3,7 +3,8 @@
 //
 // API mode (default): GET /api/companies/:companyId/telemetry/tool-timings.
 //   node scripts/tool-timing-report.mjs --company <id> [--api http://localhost:3100] [--since-hours 24]
-//   Token: PAPERCLIP_API_KEY, else the ~/.paperclip/auth.json credential for the API origin.
+//   Token: PAPERCLIP_API_KEY, else the CLI credential for the API origin
+//   (PAPERCLIP_AUTH_STORE, else $PAPERCLIP_HOME/auth.json, else ~/.paperclip/auth.json).
 // Database mode: --database or DATABASE_URL without --api; runs the same aggregation
 //   as server/src/services/tool-timing-report.ts directly against heartbeat_run_events.
 // --json prints the raw report instead of a table.
@@ -37,7 +38,15 @@ export function parseArgs(argv) {
   return options;
 }
 
-export function loadToken(apiBase, env = process.env, authPath = path.join(os.homedir(), ".paperclip/auth.json")) {
+export function resolveAuthStorePath(env = process.env) {
+  // Same precedence as the CLI (cli/src/client/board-auth.ts and shared home-paths).
+  if (env.PAPERCLIP_AUTH_STORE?.trim()) return path.resolve(env.PAPERCLIP_AUTH_STORE.trim());
+  const home = env.PAPERCLIP_HOME?.trim();
+  const homeDir = home ? path.resolve(home.replace(/^~(?=$|[\\/])/, os.homedir())) : path.join(os.homedir(), ".paperclip");
+  return path.join(homeDir, "auth.json");
+}
+
+export function loadToken(apiBase, env = process.env, authPath = resolveAuthStorePath(env)) {
   if (env.PAPERCLIP_API_KEY) return env.PAPERCLIP_API_KEY;
   try {
     const origin = new URL(apiBase).origin;

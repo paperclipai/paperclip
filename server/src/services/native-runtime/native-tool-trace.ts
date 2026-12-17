@@ -89,6 +89,13 @@ export interface SlowToolLogger {
 
 export const DEFAULT_SLOW_TOOL_MS = 1_000;
 
+/** Tools report many failures as data (`{ outcome: "failed" }` or MCP `isError`), not as a thrown error. */
+function isReturnedToolFailure(result: unknown): boolean {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const value = result as { outcome?: unknown; isError?: unknown };
+  return value.outcome === "failed" || value.isError === true;
+}
+
 /** `PAPERCLIP_SLOW_TOOL_MS`: a positive threshold in ms, `0` disables, anything else uses the default. */
 export function resolveSlowToolThresholdMs(value: string | undefined = process.env.PAPERCLIP_SLOW_TOOL_MS): number {
   const text = value?.trim();
@@ -163,7 +170,9 @@ export function createNativeToolTrace(trace: NativeRunTrace, now: () => number =
       const root: ToolPhaseFrame = { state, phase: null, childMs: 0 };
       let outcome: "ok" | "failed" = "ok";
       try {
-        return await trace.run(scope, () => phaseStorage.run(root, work));
+        const result = await trace.run(scope, () => phaseStorage.run(root, work));
+        if (isReturnedToolFailure(result)) outcome = "failed";
+        return result;
       } catch (error) {
         outcome = "failed";
         throw error;

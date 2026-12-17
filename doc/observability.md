@@ -169,13 +169,11 @@ for this workload; everything else from
   See [Cloud browser product analytics](cloud-browser-analytics.md).
 - **Native tool timing.** Each native `tool.execute` span opens
   `tool.authorize`, `tool.receipt`, and `tool.handler` child spans (at most 32
-  per call). They carry only the closed `operation` attribute. The run log keeps
-  one `tool.execute` row per call, with exclusive `authorizeMs`, `receiptMs`, and
-  `handlerMs` totals. A call that takes at least `PAPERCLIP_SLOW_TOOL_MS`
-  (default `1000`; `0` turns it off) writes a `slow native tool call` server
-  warning with the run, company, operation, outcome, and phase totals. It never
-  includes tool arguments, results, or errors. Board users can read per-operation
-  totals at `GET /api/companies/{companyId}/telemetry/tool-timings`, or run
+  per call) that carry only the closed `operation` attribute. A call that takes
+  at least `PAPERCLIP_SLOW_TOOL_MS` (default `1000`; `0` turns it off) writes a
+  `slow native tool call` server warning. It never includes tool arguments,
+  results, or errors. Board users can read per-operation totals at
+  `GET /api/companies/{companyId}/telemetry/tool-timings`, or run
   `node scripts/tool-timing-report.mjs --company <id>`.
 
 ## Sentry Error Monitoring

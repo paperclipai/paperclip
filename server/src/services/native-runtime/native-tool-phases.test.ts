@@ -56,6 +56,15 @@ describe("tool.execute phases", () => {
     await expect(measureToolPhase("authorize", async () => "value")).resolves.toBe("value");
   });
 
+  it("records tool failures returned as data as failed without changing the result", async () => {
+    const { spans, timing } = phaseFixture({ slowToolMs: 0 });
+    const returned = { outcome: "failed", code: "runner_bridge_invalid_arguments" };
+    await expect(timing.execute({ callId: "a", tool: "get_identity" }, async () => returned)).resolves.toBe(returned);
+    await timing.execute({ callId: "b", tool: "call_assigned_tool" }, async () => ({ isError: true, content: [] }));
+    await timing.execute({ callId: "c", tool: "get_identity" }, async () => ({ outcome: "ok" }));
+    expect(spans.map((span) => span.outcome)).toEqual(["failed", "failed", "ok"]);
+  });
+
   it("keeps concurrent calls' phases attributed to their own tool.execute", async () => {
     const { spans, tick, timing } = phaseFixture({ slowToolMs: 0 });
     let release!: () => void;
