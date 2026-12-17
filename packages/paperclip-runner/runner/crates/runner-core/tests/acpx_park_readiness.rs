@@ -599,3 +599,35 @@ fn a_live_request_snapshot_still_rejects_another_session_or_turn() {
         }
     }
 }
+
+#[test]
+fn a_live_request_snapshot_follows_more_than_three_turn_changes_within_a_time_limit() {
+    for (changes, accepted) in [(6, true), (u64::MAX, false)] {
+        let (fixture, _config, mut executor, _opened) = fixture("claude");
+        executor
+            .execute(&command(
+                3,
+                "turn.start",
+                json!({"turnId":"first", "text":"Complete."}),
+            ))
+            .unwrap();
+        settle(&mut executor);
+        fs::write(fixture.0.join("fault"), format!("turn-changes={changes}")).unwrap();
+        let started = Instant::now();
+        let snapshot = executor.execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        if accepted {
+            let snapshot = snapshot.unwrap();
+            assert_eq!(snapshot.result["activeProviderTurnId"], Value::Null);
+            assert_eq!(snapshot.result["runtimeRequestsLive"], true);
+        } else {
+            let error = snapshot.unwrap_err().to_string();
+            assert!(error.contains("changed session or turn"), "{error}");
+        }
+        executor.shutdown().unwrap();
+    }
+}
