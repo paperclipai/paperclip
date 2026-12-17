@@ -439,17 +439,20 @@ it("bounds cache scans to O(1) after initial alias discovery across many cached 
   findAllSpy.mockRestore();
 });
 
-it("canonicalizes identifier via agent-chats cache and skips 404 plan fetch when detail/core has empty documentSummaries or seeded null plan", async () => {
+it("canonicalizes identifier via agent-chats cache and skips 404 plan fetch when detail/core has empty documentSummaries", async () => {
   const uuid = "11111111-1111-4111-8111-111111111111";
-  const chatIssue = {
+  const rawChatRow = {
     ...issue,
     id: uuid,
     identifier: "CHAT-42",
+    conversationAgentId: "agent-1",
+  } as Issue;
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
+  client.setQueryData([...queryKeys.issues.detail(uuid), "core"], {
+    ...rawChatRow,
     planDocument: null,
     documentSummaries: [],
-  } as Issue;
-  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [chatIssue]);
-  client.setQueryData([...queryKeys.issues.detail(uuid), "core"], chatIssue);
+  } as Issue);
 
   await mount("CHAT-42");
   await vi.waitFor(() => {
@@ -460,23 +463,22 @@ it("canonicalizes identifier via agent-chats cache and skips 404 plan fetch when
   expect(client.getQueryState([...queryKeys.issues.documents("CHAT-42"), "plan"])).toBeUndefined();
 });
 
-it("waits for an in-flight agent-chat query and skips 404 plan fetch when it resolves with planDocument null", async () => {
+it("resolves alias from raw agent-chat cache and waits for an in-flight detail/core query before skipping 404 plan fetch", async () => {
   const uuid = "22222222-2222-4222-8222-222222222222";
   const chatKey = queryKeys.agentChats.detail("company-id", "user-1", "agent-1");
-  const initialChat = {
+  const rawChatRow = {
     ...issue,
     id: uuid,
     identifier: "CHAT-43",
     conversationAgentId: "agent-1",
   } as Issue;
-  // Seed initial list snapshot so agent-chat starts with id/identifier while refreshing.
-  client.setQueryData(chatKey, initialChat);
+  client.setQueryData(chatKey, rawChatRow);
 
-  let resolveChat!: (value: Issue) => void;
-  const chatPromise = client.fetchQuery({
-    queryKey: chatKey,
+  let resolveCore!: (value: Issue) => void;
+  const corePromise = client.fetchQuery({
+    queryKey: [...queryKeys.issues.detail(uuid), "core"],
     queryFn: () => new Promise<Issue>((resolve) => {
-      resolveChat = resolve;
+      resolveCore = resolve;
     }),
   });
 
@@ -485,8 +487,8 @@ it("waits for an in-flight agent-chat query and skips 404 plan fetch when it res
   expect(host.firstElementChild?.getAttribute("data-loading")).toBe("true");
 
   await act(async () => {
-    resolveChat({ ...initialChat, planDocument: null } as Issue);
-    await chatPromise;
+    resolveCore({ ...rawChatRow, planDocument: null, documentSummaries: [] } as Issue);
+    await corePromise;
   });
 
   await vi.waitFor(() => {
@@ -498,13 +500,13 @@ it("waits for an in-flight agent-chat query and skips 404 plan fetch when it res
 
 it("shares an in-flight chat-bootstrap across agent-chats identifier and UUID aliases with zero /documents/plan fetches", async () => {
   const uuid = "33333333-3333-4333-8333-333333333333";
-  const chatIssue = {
+  const rawChatRow = {
     ...issue,
     id: uuid,
     identifier: "CHAT-44",
-    planDocument: null,
+    conversationAgentId: "agent-1",
   } as Issue;
-  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [chatIssue]);
+  client.setQueryData(queryKeys.agentChats.list("company-id", "user-1"), [rawChatRow]);
 
   let resolveBootstrap!: (value: { items: Array<{ ref: string; issue: Issue }> }) => void;
   vi.mocked(issuesApi.chatBootstrap).mockReturnValue(
@@ -518,7 +520,7 @@ it("shares an in-flight chat-bootstrap across agent-chats identifier and UUID al
   expect(issuesApi.getDocument).not.toHaveBeenCalled();
 
   await act(async () => {
-    resolveBootstrap({ items: [{ ref: uuid, issue: chatIssue }] });
+    resolveBootstrap({ items: [{ ref: uuid, issue: { ...rawChatRow, planDocument: null } as Issue }] });
     await bootstrapPromise;
   });
 
@@ -543,23 +545,4 @@ it("disables refetchOnWindowFocus so window focus does not fire 404 /documents/p
     exact: true,
   });
   expect(query?.observers[0]?.options.refetchOnWindowFocus).toBe(false);
-});
-
-it("uses fresh or refreshing agent-chat metadata even when a metadata-less direct issues.detail entry already exists", async () => {
-  const uuid = "55555555-5555-4555-8555-555555555555";
-  const staleSnapshot = {
-    ...issue,
-    id: uuid,
-    identifier: "CHAT-45",
-  } as Issue;
-  // Direct detail exists without documentSummaries or planDocument.
-  client.setQueryData(queryKeys.issues.detail(uuid), staleSnapshot);
-  const chatKey = queryKeys.agentChats.detail("company-id", "user-1", "agent-1");
-  client.setQueryData(chatKey, { ...staleSnapshot, planDocument: null });
-
-  await mount(uuid);
-  await vi.waitFor(() => {
-    expect(host.firstElementChild?.getAttribute("data-null")).toBe("true");
-  });
-  expect(issuesApi.getDocument).not.toHaveBeenCalled();
 });

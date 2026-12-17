@@ -67,7 +67,7 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
     issueReadSqlConditionMock.mockResolvedValue(sql`true`);
   });
 
-  it("evaluates issueReadSqlCondition once per list() call across source() and taskScopes()", async () => {
+  it("evaluates issueReadSqlCondition once across source() and taskScopes() for list() on empty scope", async () => {
     const db = makeMockDb([
       [makeConversationRow()], // source()
       [], // handoffTasks
@@ -85,7 +85,7 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);
   });
 
-  it("evaluates issueReadSqlCondition once per listPendingQuestions() call across source() and taskScopes()", async () => {
+  it("evaluates issueReadSqlCondition once across source() and taskScopes() for listPendingQuestions() on empty scope", async () => {
     const db = makeMockDb([
       [makeConversationRow()], // source()
       [], // handoffTasks
@@ -103,10 +103,24 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);
   });
 
-  it("evaluates issueReadSqlCondition once per listCreatedTasks() call across source() and handoffs query", async () => {
+  it("evaluates issueReadSqlCondition once across source() and handoffs query for listCreatedTasks() including non-empty rows", async () => {
+    const taskId = "44444444-4444-4444-8444-444444444444";
+    const createdAt = new Date("2026-10-06T12:05:00Z");
     const db = makeMockDb([
       [makeConversationRow()], // source()
-      [], // created tasks query
+      [
+        {
+          issueId: taskId,
+          identifier: "CHAT-101",
+          title: "Follow-up task",
+          status: "in_progress",
+          createdAt,
+          sourceRunId: null,
+          createdAtCursor: createdAt.toISOString(),
+          suggestionInteractionId: null,
+          completionReportCommentId: null,
+        },
+      ], // created tasks query
     ]);
     const service = conversationDecisionReceiptsService(db);
 
@@ -115,7 +129,9 @@ describe("conversationDecisionReceiptsService ACL deduplication", () => {
       userId: USER_ID,
     });
 
-    expect(page).toEqual({ items: [], nextCursor: null });
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]?.id).toBe(`chat_handoff:${taskId}`);
+    expect(page.nextCursor).toBeNull();
     expect(issueReadSqlConditionMock).toHaveBeenCalledTimes(1);
     expect(issueReadSqlConditionMock).toHaveBeenCalledWith(db, actor);
   });
