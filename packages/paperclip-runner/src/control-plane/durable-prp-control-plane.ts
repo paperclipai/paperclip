@@ -101,11 +101,25 @@ export function isRunnerRecoveryMaintenanceCommand(type: string): boolean {
   return ["session.snapshot", "session.goal.get", "runner.drain", "runner.suspend", "runner.shutdown", "turn.stop"].includes(type);
 }
 const orderIndependentResultTypes = new Set(["session.snapshot", "session.goal.get", "runner.drain", "semantic_tool.result"]);
+const attachBurstCoalescibleEventTypes = new Set([
+  "session.started",
+  "session.resumed",
+  "session.capabilities.updated",
+  "session.goal.snapshot",
+  "run.attached",
+]);
+function isQuiesceWarmAttachSnapshot(command: DurableRecoveryCoreCommand | undefined): boolean {
+  return command !== undefined && command.type === "session.snapshot" && command.payload.quiesceForWarmAttach === true;
+}
 function answersAheadOfEvents(command: DurableRecoveryCoreCommand | undefined, result: unknown): boolean {
   if (command === undefined || command.status !== "pending" || !orderIndependentResultTypes.has(command.type)) return false;
-  if (command.type === "session.snapshot" && command.payload.quiesceForWarmAttach === true) return false;
+  if (isQuiesceWarmAttachSnapshot(command)) return false;
   const status = isRecord(result) ? result.status : undefined;
   return status === "completed" || status === "rejected";
+}
+
+function isDeferredQuiesceSnapshotResult(command: DurableRecoveryCoreCommand | undefined): boolean {
+  return isQuiesceWarmAttachSnapshot(command) && (command!.status === "completed" || command!.status === "rejected");
 }
 
 /** The Runner journaled this command before its effect, then died. It sends
@@ -433,7 +447,7 @@ function isStreamingEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType"
   return event.priority !== 0 && (event.eventType === "item.delta" || event.eventType === "usage.reported");
 }
 
-function evictionCandidate(state: StoredCoreState): number {
+export function evictionCandidate(state: Pick<StoredCoreState, "committedEvents" | "commands" | "identity">): number {
   const latest = new Map<string, DurableRecoveryCommittedEvent>();
   for (const event of state.committedEvents) if (evictionAnchorEventTypes.has(event.eventType)) latest.set(event.eventType, event);
   return state.committedEvents.findIndex(event => latest.get(event.eventType) !== event && !unsettledSemanticInput(event, state));
@@ -2709,6 +2723,7 @@ export interface PrpWireConnection {
 /** Read-only authentication state for an attached PRP peer. */
 export interface PrpWireAttachment {
   isAuthenticated(): boolean;
+  whenAuthenticated?: Promise<void>;
 }
 
 /** Read surface retained for live transports that project durable PRP state. */
@@ -2868,6 +2883,8 @@ class AuthorityConnection {
   unacknowledgedEvents = 0;
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
+  readonly whenAuthenticated: Promise<void>;
+  #resolveAuthenticated!: () => void;
   #closed = false;
   #onClose: () => void;
   #onJson: (value: unknown) => void;
@@ -2878,8 +2895,15 @@ class AuthorityConnection {
     onClose: () => void;
   }) {
     this.wire = input.wire;
+    this.whenAuthenticated = new Promise<void>(resolve => {
+      this.#resolveAuthenticated = resolve;
+    });
     this.#onClose = input.onClose;
     this.#onJson = input.onJson;
+  }
+
+  markAuthenticated(): void {
+    this.#resolveAuthenticated();
   }
 
   start(): void {
@@ -3369,6 +3393,27 @@ export class DurablePrpControlPlane {
     };
   }
 
+  #overlayDeferredQuiesceSnapshots(
+    published: StoredCoreState,
+    working: StoredCoreState,
+  ): DurableRecoveryCoreCommand[] {
+    let commands = published.commands;
+    let workingById: Map<string, DurableRecoveryCoreCommand> | null = null;
+    for (let i = 0; i < published.commands.length; i += 1) {
+      const entry = published.commands[i]!;
+      if (entry.status !== "pending" || !isQuiesceWarmAttachSnapshot(entry)) continue;
+      if (workingById === null) {
+        workingById = new Map(working.commands.map(command => [command.commandId, command]));
+      }
+      const current = workingById.get(entry.commandId);
+      if (current && current.controllerSeq === entry.controllerSeq && isDeferredQuiesceSnapshotResult(current)) {
+        if (commands === published.commands) commands = [...published.commands];
+        commands[i] = structuredClone(current);
+      }
+    }
+    return commands;
+  }
+
   #visibleState(): StoredCoreState {
     const published = this.#publishedState!;
     const working = this.#store.state;
@@ -3379,7 +3424,11 @@ export class DurablePrpControlPlane {
     if (canonicalJson(working.identity) !== canonicalJson(published.identity)) return published;
     const barrier = this.#persistedRevision === this.#store.revision ? -1
       : working.committedEvents.findIndex(event => event.sourceSeq > published.ackedSourceSeq && !isStreamingEvent(event));
+    const commands = barrier < 0 && this.#persistedRevision !== this.#store.revision && working.warmTransition === undefined
+      ? this.#overlayDeferredQuiesceSnapshots(published, working)
+      : published.commands;
     const state = { ...published,
+      commands,
       committedEvents: barrier < 0 ? working.committedEvents : working.committedEvents.slice(0, barrier),
       ackedSourceSeq: barrier < 0 ? working.ackedSourceSeq : Math.min(working.ackedSourceSeq, working.committedEvents[barrier].sourceSeq - 1),
     };
@@ -4438,6 +4487,7 @@ export class DurablePrpControlPlane {
     connection.start();
     return {
       isAuthenticated: () => connection.secureChannel !== null,
+      whenAuthenticated: connection.whenAuthenticated,
     };
   }
 
@@ -4624,7 +4674,11 @@ export class DurablePrpControlPlane {
         this.#store.state.warmTransition.phase !== "activated"
       )
         connection.replayOnly = true;
-      this.#commandResult(connection, envelope);
+      const settlement = this.#commandResult(connection, envelope);
+      if (settlement.deferredCheckpoint) {
+        this.#readableStateChanged();
+        return;
+      }
       await this.flushCheckpoint();
       return;
     }
@@ -5239,6 +5293,7 @@ export class DurablePrpControlPlane {
       pending.serverProof,
       clientProof,
     );
+    connection.markAuthenticated();
     this.#runnerDisconnectedAt = null;
     this.#eventOwner = connection;
     for (const active of this.#connections) {
@@ -5420,12 +5475,12 @@ export class DurablePrpControlPlane {
   #commandResult(
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
-  ): void {
+  ): { deferredCheckpoint: boolean } {
     const result = envelope.payload as Record<string, unknown> | undefined;
     const commandId = result?.commandId;
     if (result === undefined || typeof commandId !== "string") {
       connection.close();
-      return;
+      return { deferredCheckpoint: false };
     }
     const transition = this.#store.state.warmTransition;
     if (connection.replayOnly) {
@@ -5438,7 +5493,7 @@ export class DurablePrpControlPlane {
           canonicalJson(transition.expectedResult ?? transition.command.result)
       ) {
         connection.close();
-        return;
+        return { deferredCheckpoint: false };
       }
       if (transition.phase === "awaiting_result") {
         const candidate = structuredClone(this.#store.state);
@@ -5456,14 +5511,14 @@ export class DurablePrpControlPlane {
         this.#store.commit(candidate);
       }
       this.#ackWarmTransition(connection, transition.receipt);
-      return;
+      return { deferredCheckpoint: false };
     }
     const command = this.#store.state.commands.find(
       (candidate) => candidate.commandId === commandId,
     );
     if (command === undefined) {
       connection.close();
-      return;
+      return { deferredCheckpoint: false };
     }
     if (this.#isTerminalLifecycleCommand(command)) {
       connection.terminalLifecycleCommandId = command.commandId;
@@ -5481,12 +5536,12 @@ export class DurablePrpControlPlane {
       status !== "indeterminate"
     ) {
       connection.close();
-      return;
+      return { deferredCheckpoint: false };
     }
     if (command.status !== "pending") {
       if (canonicalJson(command.result) !== canonicalJson(result)) {
         connection.close();
-        return;
+        return { deferredCheckpoint: false };
       }
       this.#store.state.duplicateCommandResults += 1;
       this.#store.save();
@@ -5495,7 +5550,7 @@ export class DurablePrpControlPlane {
       if (!this.#isTerminalLifecycleCommand(command) || connection.terminalLifecycleCommandId === null) {
         this.#sendNextCommand(connection);
       }
-      return;
+      return { deferredCheckpoint: false };
     }
     if (
       command.type === "run.attach" &&
@@ -5504,7 +5559,7 @@ export class DurablePrpControlPlane {
     ) {
       if (connection.warmTransitionVersion !== 1 || connection.lease === null) {
         connection.close();
-        return;
+        return { deferredCheckpoint: false };
       }
       const receipt = warmTransitionReceipt(
         this.#identity,
@@ -5531,7 +5586,7 @@ export class DurablePrpControlPlane {
       this.#store.commit(candidate);
       connection.replayOnly = true;
       this.#ackWarmTransition(connection, receipt);
-      return;
+      return { deferredCheckpoint: false };
     }
     const turnStart = command.type === "turn.start";
     if (turnStart) crashPoint("runner.turn_start.after_runner_accept_before_controller_checkpoint");
@@ -5553,6 +5608,12 @@ export class DurablePrpControlPlane {
     if (!this.#isTerminalLifecycleCommand(command) || connection.terminalLifecycleCommandId === null) {
       this.#sendNextCommand(connection);
     }
+    return {
+      deferredCheckpoint:
+        !connection.replayOnly &&
+        this.#store.state.warmTransition === undefined &&
+        isDeferredQuiesceSnapshotResult(command),
+    };
   }
 
   /**
@@ -5632,7 +5693,7 @@ export class DurablePrpControlPlane {
     if (connection.unacknowledgedEvents === 0) return;
     connection.unacknowledgedEvents = 0;
     const identity = this.#identity;
-    if (this.#eventOwner !== connection || this.#protocolIntegrityError !== null) return;
+    if (this.#eventOwner !== connection || this.#protocolIntegrityError !== null || connection.replayOnly) return;
     try {
       await this.flushCheckpoint();
     } catch (error) {
@@ -5641,7 +5702,7 @@ export class DurablePrpControlPlane {
       }
       return;
     }
-    if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null) return;
+    if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null || connection.replayOnly) return;
     this.#sendJson(connection, this.#controlEnvelope(connection, `ack_${this.#store.state.ackedSourceSeq}`, "ack",
       { ackedSourceSeq: this.#store.state.ackedSourceSeq }));
   }
@@ -5901,7 +5962,8 @@ export class DurablePrpControlPlane {
     }
     if (!isCurrentOwner()) return;
     this.#eventCommittedAt = Date.now();
-    if (!critical && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
+    const canDeferAck = !critical || attachBurstCoalescibleEventTypes.has(eventType);
+    if (canDeferAck && connection.queuedInboundFrames > 1 && connection.unacknowledgedEvents + 1 < maxEventsPerAck) {
       connection.unacknowledgedEvents += 1;
       return;
     }

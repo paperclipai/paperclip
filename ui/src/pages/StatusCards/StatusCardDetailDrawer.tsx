@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -341,7 +342,7 @@ export function StatusCardDetailDrawer({
                     {setupRunning ? (
                       <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
                     ) : (
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+                      <AlertTriangle className={uiStyle("h-4 w-4 shrink-0 text-amber-500", "h-4 w-4 shrink-0 text-warning")} />
                     )}
                     {setupRunning
                       ? "Setting up — the first summary is generated automatically once this finishes."

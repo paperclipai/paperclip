@@ -13,7 +13,7 @@ import { Issues } from "./Issues";
 import { BlockedInboxView } from "@/components/BlockedInboxView";
 import { TaskListPagination } from "@/components/TaskListPagination";
 
-const api = vi.hoisted(() => ({ compact: vi.fn(), inboxMine: vi.fn(), list: vi.fn(), taskIndex: vi.fn(), agents: vi.fn(), projects: vi.fn(), directory: vi.fn(), labels: vi.fn() }));
+const api = vi.hoisted(() => ({ compact: vi.fn(), inboxMine: vi.fn(), list: vi.fn(), taskIndex: vi.fn(), agents: vi.fn(), projects: vi.fn(), directory: vi.fn(), labels: vi.fn(), heartbeatsList: vi.fn() }));
 const archive = vi.hoisted(() => ({ mutate: vi.fn(), pushToast: vi.fn() }));
 const route = vi.hoisted(() => ({ params: new URLSearchParams("view=all"), navigate: vi.fn(), setParams: vi.fn(), setBreadcrumbs: vi.fn(), autoScroll: false, streamlined: false, pathname: "/issues" }));
 vi.mock("@/api/issues", () => ({ issuesApi: { listCompact: api.compact, inboxMine: api.inboxMine, list: api.list, listLabels: api.labels, archiveFromInbox: archive.mutate } }));
@@ -21,6 +21,7 @@ vi.mock("@/api/attention", () => ({ attentionApi: { taskIndex: api.taskIndex } }
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: api.projects } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
+vi.mock("@/api/heartbeats", () => ({ heartbeatsApi: { list: api.heartbeatsList, liveRunsForCompany: vi.fn().mockResolvedValue([]) } }));
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: archive.pushToast }),
   useOptionalToastActions: () => ({ pushToast: archive.pushToast }),
@@ -92,7 +93,7 @@ beforeEach(async () => {
   route.autoScroll = false;
   route.streamlined = false;
   route.pathname = "/issues";
-  api.agents.mockResolvedValue([]); api.projects.mockResolvedValue([]); api.directory.mockResolvedValue({ users: [] }); api.labels.mockResolvedValue([]);
+  api.agents.mockResolvedValue([]); api.projects.mockResolvedValue([]); api.directory.mockResolvedValue({ users: [] }); api.labels.mockResolvedValue([]); api.heartbeatsList.mockResolvedValue([]);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
   root = createRoot(container);
@@ -259,4 +260,24 @@ it.each(["Inbox", "Tasks", "All tasks"] as const)("archives a task without a toa
   expect(archive.mutate).toHaveBeenCalledExactlyOnceWith(task.id);
   await act(async () => vi.waitFor(() => expect(client.isMutating()).toBe(0)));
   expect(archive.pushToast).not.toHaveBeenCalled();
+});
+
+it("does not fetch heartbeat failure runs when viewing the Blocked tab", async () => {
+  route.streamlined = true;
+  route.pathname = "/issues";
+  route.params = new URLSearchParams("view=blocked");
+  client.setDefaultOptions({ queries: { retry: false, staleTime: Infinity } });
+  client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" }, session: { userId: "user-1" } });
+  client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: false, enableExternalObjects: false });
+  for (const key of [queryKeys.agents.list("company-1"), queryKeys.projects.list("company-1", { includeArchived: true }),
+    queryKeys.issues.labels("company-1"), queryKeys.approvals.list("company-1"), queryKeys.access.joinRequests("company-1"),
+    queryKeys.inboxDismissals("company-1"), queryKeys.liveRuns("company-1"),
+  ]) client.setQueryData(key, []);
+  client.setQueryData(queryKeys.access.companyUserDirectory("company-1"), { users: [] });
+  client.setQueryData(queryKeys.dashboard("company-1"), { agents: { error: 0 }, costs: { monthBudgetCents: 0, monthUtilizationPercent: 0 } });
+  api.list.mockResolvedValue([]);
+
+  await render(<Inbox surfaceLabel="Tasks" tab="blocked" />);
+  await vi.waitFor(() => expect(api.list).toHaveBeenCalled());
+  expect(api.heartbeatsList).not.toHaveBeenCalled();
 });

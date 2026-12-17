@@ -1,3 +1,5 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { DashboardListRow } from "../components/DashboardListRow";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useAccountIdentity } from "@/api/companies-query";
 import { AgentIdentity } from "../components/AgentIdentity";
@@ -451,16 +453,16 @@ export function Dashboard() {
       ) : null}
 
       {hasNoAgents && (
-        <div className="flex items-center justify-between gap-3 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-500/25 dark:bg-amber-950/60">
+        <div className={`flex items-center justify-between gap-3 rounded-md border ${uiStyle("border-amber-300 bg-amber-50 px-4 py-3 dark:border-amber-500/25 dark:bg-amber-950/60", "border-warning/30 bg-warning-surface px-4 py-3")}`}>
           <div className="flex items-center gap-2.5">
-            <Bot className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-            <p className="text-sm text-amber-900 dark:text-amber-100">
+            <Bot className={uiStyle("h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0", "h-4 w-4 text-warning shrink-0")} />
+            <p className={uiStyle("text-sm text-amber-900 dark:text-amber-100", "text-sm text-warning")}>
               You have no agents.
             </p>
           </div>
           <button
             onClick={() => openOnboarding({ initialStep: 3, companyId: selectedCompanyId! })}
-            className="text-sm font-medium text-amber-700 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-100 underline underline-offset-2 shrink-0"
+            className={`text-sm font-medium ${uiStyle("text-amber-700 hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-100", "text-warning hover:text-foreground")} underline underline-offset-2 shrink-0`}
           >
             Create one here
           </button>
@@ -472,19 +474,19 @@ export function Dashboard() {
       {data && (
         <>
           {data.budgets.activeIncidents > 0 ? (
-            <div className="flex items-start justify-between gap-3 rounded-xl border border-red-500/20 bg-(image:--gradient-extract-1) px-4 py-3">
+            <div className={`flex items-start justify-between gap-3 rounded-xl border ${uiStyle("border-red-500/20", "border-destructive/30")} bg-(image:--gradient-extract-1) px-4 py-3`}>
               <div className="flex items-start gap-2.5">
-                <PauseCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700 dark:text-red-300" />
+                <PauseCircle className={uiStyle("mt-0.5 h-4 w-4 shrink-0 text-red-700 dark:text-red-300", "mt-0.5 h-4 w-4 shrink-0 text-destructive")} />
                 <div>
-                  <p className="text-sm font-medium text-red-950 dark:text-red-50">
+                  <p className={uiStyle("text-sm font-medium text-red-950 dark:text-red-50", "text-sm font-medium text-destructive")}>
                     {data.budgets.activeIncidents} active budget incident{data.budgets.activeIncidents === 1 ? "" : "s"}
                   </p>
-                  <p className="text-xs text-red-900/70 dark:text-red-100/70">
+                  <p className={uiStyle("text-xs text-red-900/70 dark:text-red-100/70", "text-xs text-destructive")}>
                     {data.budgets.pausedAgents} agents paused · {data.budgets.pausedProjects} projects paused · {data.budgets.pendingApprovals} pending budget approvals
                   </p>
                 </div>
               </div>
-              <Link to="/costs" className="text-sm underline underline-offset-2 text-red-900 dark:text-red-100">
+              <Link to="/costs" className={`text-sm underline underline-offset-2 ${uiStyle("text-red-900 dark:text-red-100", "text-destructive")}`}>
                 Open budgets
               </Link>
             </div>
@@ -576,7 +578,7 @@ export function Dashboard() {
             itemClassName="rounded-lg border bg-card p-4 shadow-sm"
           />
 
-          <div className="grid md:grid-cols-2 gap-4">
+          <div className={uiStyle("grid md:grid-cols-2 gap-4", "dashboard-recent-lists grid gap-4")}>
             {/* Recent Activity */}
             {recentActivity.length > 0 && (
               <div className="min-w-0">
@@ -584,9 +586,10 @@ export function Dashboard() {
                   Recent Activity
                 </h3>
                 <Card className="@container block py-0 divide-y divide-border overflow-hidden">
-                  {designSandbox ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
+                  {designSandbox && !uiRefresh ? <ActivityList events={recentActivity} agentMap={agentMap} userProfileMap={userProfileMap} entityNameMap={entityNameMap} entityTitleMap={entityTitleMap} rowClassName={event => animatedActivityIds.has(event.id) ? "activity-row-enter" : undefined} /> : recentActivity.map((event) => (
                     <ActivityRow
                       key={event.id}
+                      appearance={uiRefresh ? "dashboard" : "default"}
                       event={event}
                       agentMap={agentMap}
                       userProfileMap={userProfileMap}
@@ -609,7 +612,25 @@ export function Dashboard() {
                   <p className="text-sm text-muted-foreground">No tasks yet.</p>
                 </Card>
               ) : (
-                designSandbox ? <Card className="block overflow-hidden py-0">
+                uiRefresh ? (
+                  <Card className="@container block divide-y divide-border overflow-hidden py-0">
+                    {recentIssues.map((issue) => {
+                      const agent = issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId);
+                      return (
+                        <DashboardListRow
+                          key={issue.id}
+                          to={`/issues/${issue.identifier ?? issue.id}`}
+                          leading={<StatusIcon {...taskStatusIconProps(issue)} />}
+                          identifier={issue.identifier ?? issue.id.slice(0, 8)}
+                          timestamp={issue.updatedAt}
+                          metadata={agent && <AgentIdentity agent={agent} size="sm" className="w-1/5 max-w-24 shrink-0" />}
+                        >
+                          {issue.title}
+                        </DashboardListRow>
+                      );
+                    })}
+                  </Card>
+                ) : designSandbox ? <Card className="block overflow-hidden py-0">
                   <TaskSummaryList issues={recentIssues.slice(0, 10)} />
                 </Card> : <Card className="@container block py-0 divide-y divide-border overflow-hidden">
                   {recentIssues.slice(0, 10).map((issue) => (

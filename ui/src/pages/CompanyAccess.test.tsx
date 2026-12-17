@@ -77,6 +77,9 @@ vi.mock("@/lib/router", () => ({
 
 vi.mock("@/plugins/slots", () => ({
   usePluginSlots: mockUsePluginSlots,
+  PluginSlotMount: ({ slot }: { slot: { id: string; displayName: string } }) => (
+    <div data-testid={`plugin-slot-${slot.id}`}>{slot.displayName}</div>
+  ),
 }));
 
 vi.mock("@/context/SidebarContext", () => ({
@@ -773,6 +776,41 @@ describe("CompanyAccess read resilience", () => {
 
     expect(container.textContent).toContain("You do not have permission to manage organization members.");
     expect(container.querySelector('[data-query-view="error"]')).toBeNull();
+
+    await act(async () => root.unmount());
+  });
+
+  it("renders companyMembersHeaderAction plugin slots and skips legacy cloud portfolio query", async () => {
+    mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
+      if (slotTypes.includes("companyMembersHeaderAction")) {
+        return {
+          slots: [{
+            id: "members-invite",
+            type: "companyMembersHeaderAction",
+            displayName: "Invite people (plugin)",
+            exportName: "MembersInviteButton",
+            pluginId: "plugin-account-id",
+            pluginKey: "paperclip-cloud.plugin-account",
+            pluginDisplayName: "Paperclip Account",
+            pluginVersion: "0.1.4",
+          }],
+          isLoading: false,
+          errorMessage: null,
+          error: null,
+          retry: vi.fn(),
+        };
+      }
+      return { slots: [], isLoading: false, errorMessage: null, error: null, retry: vi.fn() };
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.health, {
+      status: "ok",
+      cloud: { stackSlug: "acme", cloudBaseUrl: "https://app.paperclip.ing" },
+    });
+    const root = await renderPage(client);
+
+    expect(container.querySelector('[data-testid="plugin-slot-members-invite"]')?.textContent).toBe("Invite people (plugin)");
+    expect(listCloudStacksMock).not.toHaveBeenCalled();
 
     await act(async () => root.unmount());
   });

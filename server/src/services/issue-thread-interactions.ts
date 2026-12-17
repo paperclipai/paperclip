@@ -240,6 +240,8 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
 type CreateInteractionOptions = {
   /** Keep independently owned pending cards actionable. Internal runtime bridges use this. */
   supersedePendingSiblingInteractions?: boolean;
+  /** Allow internal server-owned bridges (e.g. provider-native question bridge, MCP elicitation) to create human_only ask_user_questions attributed to an agent. */
+  allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
@@ -5596,6 +5598,18 @@ export function issueThreadInteractionService(
             return interaction;
           }
         }
+      }
+
+      if (
+        data.kind === "ask_user_questions" &&
+        actor.agentId &&
+        !options.allowAgentHumanOnlyQuestion &&
+        (data.resolverPolicy === "human_only" || data.resolverPolicy === "board_only")
+      ) {
+        throw unprocessable(
+          'Agents cannot set resolverPolicy to "human_only" on ask_user_questions; omit resolverPolicy.',
+          { code: "interaction_agent_human_only_disallowed" },
+        );
       }
 
       if (data.sourceCommentId) {
