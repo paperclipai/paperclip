@@ -541,8 +541,8 @@ function artifactResult(artifact: CompanyArtifact, normalizedQuery: string, toke
 }
 
 function simpleTextCondition(fields: SQL[], containsPattern: string, tokenPatternArray: SQL) {
-  const phraseConditions = fields.map((field) => sql<boolean>`coalesce(${field}, '') ILIKE ${containsPattern}`);
-  const tokenConditions = fields.map((field) => sql<boolean>`coalesce(${field}, '') ILIKE ANY(${tokenPatternArray})`);
+  const phraseConditions = fields.map((field) => sql<boolean>`${field} ILIKE ${containsPattern}`);
+  const tokenConditions = fields.map((field) => sql<boolean>`${field} ILIKE ANY(${tokenPatternArray})`);
   return sql<boolean>`(${sql.join([...phraseConditions, ...tokenConditions], sql` OR `)})`;
 }
 
@@ -653,61 +653,192 @@ export function companySearchService(db: Db) {
               : sort === "priority"
                 ? sql`${priorityOrderSql} ASC, m.updated_at DESC, score DESC, m.id DESC`
                 : sql`score DESC, m.updated_at DESC, m.id DESC`;
+          const matchedFieldsSql = hasSearchText
+            ? sql`array_remove(ARRAY[
+                CASE WHEN ranked.ident_exact OR ranked.ident_starts
+                  OR issue_text.identifier ILIKE ${containsPattern}
+                  OR ${taskSearchFieldMatch(sql`issue_text.identifier`, taskSearch)} THEN 'identifier' END,
+                CASE WHEN ${taskSearchFieldMatch(sql`issue_text.title`, taskSearch)}
+                  OR ranked.fuzzy_title THEN 'title' END,
+                CASE WHEN ${taskSearchFieldMatch(sql`issue_text.description`, taskSearch)} THEN 'description' END,
+                CASE WHEN ranked.comment_match THEN 'comment' END,
+                CASE WHEN ranked.document_match THEN 'document' END
+              ], NULL)::text[]`
+            : sql`ARRAY[]::text[]`;
+          // Defer heavy `issues.description` detoasting and field-match flags to
+          // only the top `fetchLimit` ranked rows after `ORDER BY ... LIMIT`.
           branches.push(sql`(
             SELECT
               'result'::text AS kind,
               NULL::text AS value,
               0 AS count,
-              m.id,
-              m.identifier,
-              m.title,
-              (SELECT issue_text.description FROM issues issue_text
-                WHERE issue_text.id = m.id AND issue_text.company_id = ${companyId}) AS description,
-              m.status,
-              m.display_status AS "displayStatus",
-              m.priority,
-              m.assignee_agent_id AS "assigneeAgentId",
-              m.assignee_user_id AS "assigneeUserId",
-              m.project_id AS "projectId",
-              m.created_at AS "createdAt",
-              m.updated_at AS "updatedAt",
-              ${scoreSql} AS score,
-              array_remove(ARRAY[
-                CASE WHEN m.ident_exact OR m.ident_starts OR m.ident_phrase OR m.ident_token THEN 'identifier' END,
-                CASE WHEN m.title_token OR m.fuzzy_title THEN 'title' END,
-                CASE WHEN m.desc_token THEN 'description' END,
-                CASE WHEN m.comment_match THEN 'comment' END,
-                CASE WHEN m.document_match THEN 'document' END
-              ], NULL)::text[] AS "matchedFields"
-            FROM matched m
-            ${branchWhere([...facetsAll, scopeCond])}
-            ORDER BY ${orderBySql}
-            LIMIT ${fetchLimitSql}
+              ranked.id,
+              ranked.identifier,
+              ranked.title,
+              issue_text.description,
+              ranked.status,
+              ranked.display_status AS "displayStatus",
+              ranked.priority,
+              ranked.assignee_agent_id AS "assigneeAgentId",
+              ranked.assignee_user_id AS "assigneeUserId",
+              ranked.project_id AS "projectId",
+              ranked.created_at AS "createdAt",
+              ranked.updated_at AS "updatedAt",
+              ranked.score,
+              ${matchedFieldsSql} AS "matchedFields"
+            FROM (
+              SELECT
+                m.id,
+                m.identifier,
+                m.title,
+                m.status,
+                m.display_status,
+                m.priority,
+                m.assignee_agent_id,
+                m.assignee_user_id,
+                m.project_id,
+                m.created_at,
+                m.updated_at,
+                m.ident_exact,
+                m.ident_starts,
+                m.fuzzy_title,
+                m.comment_match,
+                m.document_match,
+                ${scoreSql} AS score
+              FROM matched m
+              ${branchWhere([...facetsAll, scopeCond])}
+              ORDER BY ${orderBySql}
+              LIMIT ${fetchLimitSql}
+            ) ranked
+            INNER JOIN issues issue_text
+              ON issue_text.id = ranked.id
+              AND issue_text.company_id = ${companyId}
           )`);
         }
 
+        // Single-pass conditional aggregation over `matched` for all scalar
+        // counts (type counts, updatedWithin buckets, totals, and membership
+        // expiry), replacing 9-16 separate full scans of `matched`.
+        const filterExpr = (conditions: SQL[]) =>
+          conditions.length > 0 ? sql`FILTER (WHERE ${sql.join(conditions, sql` AND `)})` : sql``;
+        const scalarSelects: SQL[] = [];
+        const scalarValues: SQL[] = [];
+        let scalarIndex = 0;
+        const addScalarCount = (kind: string, value: string | null, conditions: SQL[]) => {
+          const alias = sql.raw(`c_${scalarIndex++}`);
+          scalarSelects.push(sql`count(*) ${filterExpr(conditions)}::int AS ${alias}`);
+          scalarValues.push(sql`(${kind}::text, ${value === null ? sql`NULL::text` : sql`${value}::text`}, agg.${alias})`);
+        };
+
         if (scope === "all" || scope === "issues") {
-          branches.push(sql`SELECT 'type:issue' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([...facetsAll, titleCond])}`);
+          addScalarCount("type:issue", null, [...facetsAll, titleCond]);
         }
         if (hasSearchText && (scope === "all" || scope === "comments")) {
-          branches.push(sql`SELECT 'type:comment' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([...facetsAll, flagScopeCondition("m", "comments")])}`);
+          addScalarCount("type:comment", null, [...facetsAll, flagScopeCondition("m", "comments")]);
         }
         if (hasSearchText && (scope === "all" || scope === "documents")) {
-          branches.push(sql`SELECT 'type:document' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([...facetsAll, flagScopeCondition("m", "documents")])}`);
+          addScalarCount("type:document", null, [...facetsAll, flagScopeCondition("m", "documents")]);
         }
 
-        const facetBranch = (kind: string, valueSql: SQL, omit: CompanySearchIssueFilterKey, extra: SQL[] = []) => sql`
-          SELECT ${kind}::text AS kind, ${valueSql}::text AS value, count(*)::int AS count ${countTail}
-          FROM matched m
-          ${branchWhere([optionCond, ...matchedFacetConditions(companyId, query, omit), ...extra])}
-          GROUP BY 2
-        `;
-        branches.push(facetBranch("facet:status", sql`m.status`, "status"));
-        branches.push(facetBranch("facet:displayStatus", sql`m.display_status`, "status"));
-        branches.push(facetBranch("facet:priority", sql`m.priority`, "priority"));
-        branches.push(facetBranch("facet:assigneeAgentId", sql`m.assignee_agent_id`, "assigneeAgentId", [sql`m.assignee_agent_id IS NOT NULL`]));
-        branches.push(facetBranch("facet:assigneeUserId", sql`m.assignee_user_id`, "assigneeUserId", [sql`m.assignee_user_id IS NOT NULL`]));
-        branches.push(facetBranch("facet:projectId", sql`m.project_id`, "projectId", [sql`m.project_id IS NOT NULL`]));
+        const updatedBaseQuery = { ...query, updatedWithin: undefined, updatedAfter: undefined };
+        const updatedBaseFacets = matchedFacetConditions(companyId, updatedBaseQuery);
+        for (const option of COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS) {
+          const start = updatedWithinStart(option);
+          if (!start) continue;
+          addScalarCount("facet:updatedWithin", option, [
+            optionCond,
+            ...updatedBaseFacets,
+            sql`m.updated_at >= ${start.toISOString()}::timestamptz`,
+          ]);
+        }
+
+        if (scopeIncludesIssues(scope)) {
+          addScalarCount("total:current", null, [scopeCond, ...facetsAll]);
+          if (filtersActive.length > 0) {
+            addScalarCount("total:unfiltered", null, [scopeCond]);
+            for (const filter of filtersActive) {
+              addScalarCount(`total:omit:${filter.key}`, null, [scopeCond, ...matchedFacetConditions(companyId, query, filter.key)]);
+            }
+          }
+        }
+
+        const membershipWindow = companySearchUpdatedWithinMs(query.updatedWithin);
+        if (options?.onNextMembershipChange && membershipWindow !== null && scopeIncludesIssues(scope)) {
+          // Includes rows outside the visible page: their expiry can move an
+          // offset/priority-ranked result into the watched set without a write.
+          const expiryAlias = sql.raw(`t_${scalarIndex++}`);
+          scalarSelects.push(sql`min(m.updated_at) ${filterExpr([scopeCond, ...facetsAll])}::text AS ${expiryAlias}`);
+          scalarValues.push(sql`('membership-expiry'::text, agg.${expiryAlias}, 0::int)`);
+        }
+
+        if (scalarSelects.length > 0) {
+          branches.push(sql`
+            SELECT v.kind, v.value, v.count ${countTail}
+            FROM (
+              SELECT ${sql.join(scalarSelects, sql`, `)}
+              FROM matched m
+            ) agg
+            CROSS JOIN LATERAL (
+              VALUES ${sql.join(scalarValues, sql`, `)}
+            ) AS v(kind, value, count)
+          `);
+        }
+
+        // Partition GROUP BY facets by effective omit-filter set so facets that
+        // share the same WHERE predicate (all 6 when unfiltered) scan `matched`
+        // once via GROUPING SETS instead of 6 separate scans.
+        const activeFilterKeySet = new Set(filtersActive.map((filter) => filter.key));
+        const facetSpecs: Array<{
+          kind: string;
+          columnSql: SQL;
+          omit: CompanySearchIssueFilterKey;
+          nonNull?: boolean;
+        }> = [
+          { kind: "facet:status", columnSql: sql`m.status`, omit: "status" },
+          { kind: "facet:displayStatus", columnSql: sql`m.display_status`, omit: "status" },
+          { kind: "facet:priority", columnSql: sql`m.priority`, omit: "priority" },
+          { kind: "facet:assigneeAgentId", columnSql: sql`m.assignee_agent_id`, omit: "assigneeAgentId", nonNull: true },
+          { kind: "facet:assigneeUserId", columnSql: sql`m.assignee_user_id`, omit: "assigneeUserId", nonNull: true },
+          { kind: "facet:projectId", columnSql: sql`m.project_id`, omit: "projectId", nonNull: true },
+        ];
+        const facetGroups = new Map<string, { omit?: CompanySearchIssueFilterKey; specs: typeof facetSpecs }>();
+        for (const spec of facetSpecs) {
+          const groupKey = activeFilterKeySet.has(spec.omit) ? spec.omit : "__all__";
+          let group = facetGroups.get(groupKey);
+          if (!group) {
+            group = { omit: groupKey === "__all__" ? undefined : spec.omit, specs: [] };
+            facetGroups.set(groupKey, group);
+          }
+          group.specs.push(spec);
+        }
+        for (const { omit, specs } of facetGroups.values()) {
+          const groupConditions = [optionCond, ...matchedFacetConditions(companyId, query, omit)];
+          if (specs.length === 1) {
+            const spec = specs[0]!;
+            const extra = spec.nonNull ? [sql`${spec.columnSql} IS NOT NULL`] : [];
+            branches.push(sql`
+              SELECT ${spec.kind}::text AS kind, ${spec.columnSql}::text AS value, count(*)::int AS count ${countTail}
+              FROM matched m
+              ${branchWhere([...groupConditions, ...extra])}
+              GROUP BY 2
+            `);
+          } else {
+            const kindCases = specs.map((spec) => sql`WHEN grouping(${spec.columnSql}) = 0 THEN ${spec.kind}::text`);
+            const valueCases = specs.map((spec) => sql`WHEN grouping(${spec.columnSql}) = 0 THEN ${spec.columnSql}::text`);
+            const groupingSets = specs.map((spec) => sql`(${spec.columnSql})`);
+            branches.push(sql`
+              SELECT
+                CASE ${sql.join(kindCases, sql` `)} END AS kind,
+                CASE ${sql.join(valueCases, sql` `)} END AS value,
+                count(*)::int AS count
+                ${countTail}
+              FROM matched m
+              ${branchWhere(groupConditions)}
+              GROUP BY GROUPING SETS (${sql.join(groupingSets, sql`, `)})
+            `);
+          }
+        }
+
         branches.push(sql`
           SELECT 'facet:labelId' AS kind, matched_labels.label_id::text AS value, count(DISTINCT m.id)::int AS count ${countTail}
           FROM matched m
@@ -718,41 +849,11 @@ export function companySearchService(db: Db) {
           GROUP BY 2
         `);
 
-        const updatedBaseQuery = { ...query, updatedWithin: undefined, updatedAfter: undefined };
-        const updatedBaseFacets = matchedFacetConditions(companyId, updatedBaseQuery);
-        for (const option of COMPANY_SEARCH_UPDATED_WITHIN_OPTIONS) {
-          const start = updatedWithinStart(option);
-          if (!start) continue;
-          branches.push(sql`
-            SELECT 'facet:updatedWithin'::text AS kind, ${option}::text AS value, count(*)::int AS count ${countTail}
-            FROM matched m
-            ${branchWhere([optionCond, ...updatedBaseFacets, sql`m.updated_at >= ${start.toISOString()}::timestamptz`])}
-          `);
-        }
-
-        if (scopeIncludesIssues(scope)) {
-          branches.push(sql`SELECT 'total:current' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond, ...facetsAll])}`);
-          if (filtersActive.length > 0) {
-            branches.push(sql`SELECT 'total:unfiltered' AS kind, NULL::text AS value, count(*)::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond])}`);
-            for (const filter of filtersActive) {
-              branches.push(sql`
-                SELECT ${`total:omit:${filter.key}`}::text AS kind, NULL::text AS value, count(*)::int AS count ${countTail}
-                FROM matched m
-                ${branchWhere([scopeCond, ...matchedFacetConditions(companyId, query, filter.key)])}
-              `);
-            }
-          }
-        }
-
-        const membershipWindow = companySearchUpdatedWithinMs(query.updatedWithin);
-        if (options?.onNextMembershipChange && membershipWindow !== null && scopeIncludesIssues(scope)) {
-          // Includes rows outside the visible page: their expiry can move an
-          // offset/priority-ranked result into the watched set without a write.
-          branches.push(sql`SELECT 'membership-expiry' AS kind, min(m.updated_at)::text AS value,
-            0::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond, ...facetsAll])}`);
-        }
         const resultRows = await db.execute(sql`
-          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition)}
+          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, {
+            includeDisplayStatus: true,
+            includeFieldMatchFlags: false,
+          })}
           ${sql.join(branches, sql` UNION ALL `)}
         `) as unknown as Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>;
 
@@ -974,9 +1075,9 @@ export function companySearchService(db: Db) {
           or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
           notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
           sql<boolean>`(
-            coalesce(${documents.title}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            ${documents.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
             OR ${documents.latestBody} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
             OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
           )`,
           ...artifactIssueConditions,
@@ -987,8 +1088,8 @@ export function companySearchService(db: Db) {
           eq(issueWorkProducts.provider, "paperclip"),
           sql<boolean>`(
             ${issueWorkProducts.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR coalesce(${issueWorkProducts.summary}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issueWorkProducts.summary} ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
             OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
           )`,
           ...artifactIssueConditions,
@@ -1007,14 +1108,14 @@ export function companySearchService(db: Db) {
               AND "dedupe_work_product"."metadata"->>'attachmentId' = ${issueAttachments.id}::text
               AND (
                 "dedupe_work_product"."title" ILIKE ${artifactContainsPattern} ESCAPE '\\'
-                OR coalesce("dedupe_work_product"."summary", '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
-                OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+                OR "dedupe_work_product"."summary" ILIKE ${artifactContainsPattern} ESCAPE '\\'
+                OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
                 OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
               )
           )`,
           sql<boolean>`(
-            coalesce(${assets.originalFilename}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
-            OR coalesce(${issues.identifier}, '') ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            ${assets.originalFilename} ILIKE ${artifactContainsPattern} ESCAPE '\\'
+            OR ${issues.identifier} ILIKE ${artifactContainsPattern} ESCAPE '\\'
             OR ${issues.title} ILIKE ${artifactContainsPattern} ESCAPE '\\'
           )`,
           ...artifactIssueConditions,

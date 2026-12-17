@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
-import { parseTaskSearch } from "../services/task-search.js";
+import { parseTaskSearch, taskSearchCtes, taskSearchDirectScoreExpr } from "../services/task-search.js";
+
+const dialect = new PgDialect();
 
 describe("task search query intent", () => {
   it("keeps negation, short domain terms and quoted filler", () => {
@@ -23,5 +27,43 @@ describe("task search query intent", () => {
     // `wordCoverage * 10 + titleStarts(30) + activeStatus(10) < 1000`.
     const maxBonus = COMPANY_SEARCH_MAX_TOKENS * 10 + 30 + 10;
     expect(maxBonus).toBeLessThan(1000);
+  });
+
+  it("omits display_status subplans and description field-flag scans by default in taskSearchCtes", () => {
+    const search = parseTaskSearch("slack");
+    const defaultSql = dialect.sqlToQuery(taskSearchCtes("company-1", search)).sql;
+    expect(defaultSql).not.toContain("heartbeat_runs");
+    expect(defaultSql).not.toContain("issue_recovery_actions");
+    // literal_matches must not re-scan issues.description when includeFieldMatchFlags is false.
+    const literalStart = defaultSql.indexOf("literal_matches AS MATERIALIZED");
+    const fuzzyStart = defaultSql.indexOf("fuzzy_candidates AS MATERIALIZED");
+    const literalSection = defaultSql.slice(literalStart, fuzzyStart);
+    expect(literalSection).not.toContain("issues.description ILIKE");
+    // Word-boundary regex is guarded by the title ILIKE check.
+    expect(literalSection).toMatch(/issues\.title ILIKE \$\d+ AND issues\.title ~\* \$\d+/);
+    // Without fallbackFilters, fuzzy_candidates checks literal_matches without re-joining issues.
+    const fuzzySection = defaultSql.slice(fuzzyStart);
+    expect(fuzzySection).toMatch(/NOT EXISTS \(\s*SELECT 1 FROM literal_matches literal\s*\)/);
+
+    // Explicit includeDisplayStatus: true restores issueDisplayStatusSql() for facet callers.
+    const withDisplayStatus = dialect.sqlToQuery(
+      taskSearchCtes("company-1", search, true, undefined, undefined, { includeDisplayStatus: true }),
+    ).sql;
+    expect(withDisplayStatus).toContain("heartbeat_runs");
+  });
+
+  it("skips fuzzy_candidates CTE when fuzzy matching is disallowed and guards direct score word regex", () => {
+    const quotedSql = dialect.sqlToQuery(taskSearchCtes("company-1", parseTaskSearch('"slack"'))).sql;
+    expect(quotedSql).not.toContain("fuzzy_candidates");
+    expect(quotedSql).not.toContain("literal_matches");
+    expect(quotedSql).toContain("matched AS MATERIALIZED");
+
+    const identSql = dialect.sqlToQuery(taskSearchCtes("company-1", parseTaskSearch("ACME-42"))).sql;
+    expect(identSql).not.toContain("fuzzy_candidates");
+
+    const directScoreSql = dialect.sqlToQuery(
+      sql`SELECT ${taskSearchDirectScoreExpr(parseTaskSearch("deadlock"), "issue")}`,
+    ).sql;
+    expect(directScoreSql).toMatch(/issues\.title ILIKE \$\d+ AND issues\.title ~\* \$\d+/);
   });
 });
