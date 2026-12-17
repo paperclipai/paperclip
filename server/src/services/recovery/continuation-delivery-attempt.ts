@@ -1,7 +1,8 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agents, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { agents, issueRecoveryActions, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { isUnstartedSameRunResume } from "../native-runtime/scheduled-resume-continuation.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 
 export const CONTINUATION_AGENT_WAIT_BASE_MS = 60_000;
@@ -22,6 +23,20 @@ export function recordContinuationDeliveryAttempt(db: Db, action: PendingAction)
     .set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
       { continuationDeliveryAttemptedAt: new Date().toISOString() })}::jsonb` })
     .where(pendingDelivery(action));
+}
+
+export function deferContinuationDelivery(db: Db, action: PendingAction, retryAt: Date, now = new Date()) {
+  return db.update(issueRecoveryActions)
+    .set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ continuationDeliveryAttemptedAt: now.toISOString(),
+      continuationDeliveryRetryAt: retryAt.toISOString() })}::jsonb` })
+    .where(pendingDelivery(action));
+}
+
+export async function followsFailedSameRunRetry(db: Db, companyId: string, sourceRunId: string) {
+  const [source] = await db.select({ phase: nativeRunFinalizations.phase, attempt: nativeRunFinalizations.attempt,
+    recoveryHistory: nativeRunFinalizations.recoveryHistory }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, sourceRunId)));
+  return source?.phase === "terminal_failure" && isUnstartedSameRunResume(source);
 }
 
 export function continuationAgentWait(evidence: Record<string, unknown>, now = new Date()) {
