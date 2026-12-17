@@ -3,6 +3,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
 import { PENDING_INTERACTION_STATUSES } from "./attention-source-lanes.js";
@@ -186,12 +187,16 @@ export function conversationDecisionReceiptsService(db: Db) {
       const id = raw.trim();
       const identifier = normalizeIssueIdentifier(id);
       if (identifier) {
-        const [row] = await db.select(conversationAccessContextColumns).from(issues).where(eq(issues.identifier, identifier)).limit(1);
-        return row ?? null;
+        return retryIdempotentDatabaseOperation(() =>
+          db.select(conversationAccessContextColumns).from(issues).where(eq(issues.identifier, identifier)).limit(1)
+            .then((rows) => rows[0] ?? null),
+        );
       }
       if (!isUuidLike(id)) return null;
-      const [row] = await db.select(conversationAccessContextColumns).from(issues).where(eq(issues.id, id)).limit(1);
-      return row ?? null;
+      return retryIdempotentDatabaseOperation(() =>
+        db.select(conversationAccessContextColumns).from(issues).where(eq(issues.id, id)).limit(1)
+          .then((rows) => rows[0] ?? null),
+      );
     },
     async listPendingQuestions(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation; precomputedReadCondition?: SQL<boolean>;
