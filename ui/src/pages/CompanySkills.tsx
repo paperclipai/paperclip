@@ -7,7 +7,7 @@ import { skillFileLinkHref } from "@/lib/skill-file-links";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -812,9 +812,10 @@ function SkillCategoryChip({ label }: { label: string }) {
   );
 }
 
-function SkillCard({
+const SkillCard = memo(function SkillCard({
   card,
   folders,
+  foldersById,
   selected = false,
   selectMode = false,
   showFolderBadge = false,
@@ -826,6 +827,7 @@ function SkillCard({
 }: {
   card: DiscoveryCard;
   folders?: FolderListItem[];
+  foldersById?: ReadonlyMap<string, FolderListItem>;
   selected?: boolean;
   selectMode?: boolean;
   /** Show the card's folder so search results reveal where an item lives (user story 5). */
@@ -836,12 +838,13 @@ function SkillCard({
   onCreateFolderAndMove?: (card: DiscoveryCard) => void;
   onOpenMove?: (card: DiscoveryCard) => void;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const source = sourceMeta(card.sourceBadge ?? "catalog", card.sourceLabel ?? null);
   const SourceIcon = source.icon;
-  const badgeFolder = showFolderBadge && card.installed
-    ? (card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null)
-    : undefined;
-  const cardFolder = card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null;
+  const cardFolder = card.folderId
+    ? (foldersById ? foldersById.get(card.folderId) ?? null : folders?.find((folder) => folder.id === card.folderId) ?? null)
+    : null;
+  const badgeFolder = showFolderBadge && card.installed ? cardFolder : undefined;
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
@@ -856,7 +859,7 @@ function SkillCard({
     />
   ) : null;
   const menu = canMove && folders && onMove && onCreateFolderAndMove ? (
-    <DropdownMenu>
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
       <DropdownMenuTrigger asChild>
         <Button
           variant="ghost"
@@ -868,23 +871,25 @@ function SkillCard({
           <MoreHorizontal className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-        {onOpenMove ? (
-          <>
-            <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-              <FolderInput className="h-3.5 w-3.5" />
-              Move to folder…
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-          </>
-        ) : null}
-        <MoveToMenu
-          folders={folders}
-          currentFolderId={card.folderId}
-          onMove={(folderId) => onMove(card, folderId)}
-          onCreateAndMove={() => onCreateFolderAndMove(card)}
-        />
-      </DropdownMenuContent>
+      {menuOpen ? (
+        <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+          {onOpenMove ? (
+            <>
+              <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+                <FolderInput className="h-3.5 w-3.5" />
+                Move to folder…
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+          <MoveToMenu
+            folders={folders}
+            currentFolderId={card.folderId}
+            onMove={(folderId) => onMove(card, folderId)}
+            onCreateAndMove={() => onCreateFolderAndMove(card)}
+          />
+        </DropdownMenuContent>
+      ) : null}
     </DropdownMenu>
   ) : null;
   const folder = badgeFolder !== undefined ? (
@@ -893,12 +898,16 @@ function SkillCard({
       <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
     </div>
   ) : null;
-  const summary = resolveSkillSummaryText({
-    tagline: card.tagline,
-    description: card.description,
-    key: card.key,
-    name: card.name,
-  }) ?? "";
+  const summary = useMemo(
+    () =>
+      resolveSkillSummaryText({
+        tagline: card.tagline,
+        description: card.description,
+        key: card.key,
+        name: card.name,
+      }) ?? "",
+    [card.tagline, card.description, card.key, card.name],
+  );
   const enablement = card.installed
     ? card.agentCount > 0
       ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
@@ -961,7 +970,7 @@ function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_184px]",
         card.required && "bg-muted/30",
       )}
     >
@@ -1036,7 +1045,9 @@ function SkillCard({
       </div>
     </div>
   );
-}
+});
+
+export const INITIAL_VISIBLE_CARDS = 48;
 
 export type DiscoveryCategory = { slug: string; count: number };
 
@@ -1237,11 +1248,53 @@ export function DiscoveryGrid({
   const showFolderRail = Boolean(
     showBrowseRails && folderResult && folderResult.folders.length > 0 && onFolderSelect && folderActionsReady,
   );
+  const foldersById = useMemo<ReadonlyMap<string, FolderListItem>>(() => {
+    const map = new Map<string, FolderListItem>();
+    for (const folder of folderResult?.folders ?? []) {
+      map.set(folder.id, folder);
+    }
+    return map;
+  }, [folderResult?.folders]);
+  const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
+  const batchResetKey = `${collectionView ?? ""}\0${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
+  const [visibleBatch, setVisibleBatch] = useState<{ key: string; count: number }>(() => ({
+    key: batchResetKey,
+    count: INITIAL_VISIBLE_CARDS,
+  }));
+  const visibleCount = visibleBatch.key === batchResetKey ? visibleBatch.count : INITIAL_VISIBLE_CARDS;
+  const showMoreCards = useCallback(() => {
+    setVisibleBatch((current) => ({
+      key: batchResetKey,
+      count: (current.key === batchResetKey ? current.count : INITIAL_VISIBLE_CARDS) + INITIAL_VISIBLE_CARDS,
+    }));
+  }, [batchResetKey]);
+  const visibleCards = useMemo(
+    () => sourceFilteredCards.slice(0, visibleCount),
+    [sourceFilteredCards, visibleCount],
+  );
+  const remainingCount = Math.max(0, sourceFilteredCards.length - visibleCards.length);
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (remainingCount <= 0) return;
+    if (typeof IntersectionObserver === "undefined") return;
+    const target = loadMoreRef.current;
+    if (!target) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          showMoreCards();
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [remainingCount, showMoreCards]);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
-    const folder = folderResult.folders.find((candidate) => candidate.id === folderSelection);
+    const folder = foldersById.get(folderSelection);
     return folder?.systemKey?.startsWith("project:") ? folder : null;
-  }, [folderResult, folderSelection]);
+  }, [folderResult, folderSelection, foldersById]);
   const activeProjectId = activeProjectFolder?.systemKey?.slice("project:".length) || null;
 
   return (
@@ -1433,12 +1486,13 @@ export function DiscoveryGrid({
                 role={uiRefresh ? "list" : undefined}
                 className={uiStyle("grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]", "grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr))]")}
               >
-                {sourceFilteredCards.map((card) => (
+                {visibleCards.map((card) => (
                   <SkillCard
                     key={card.key}
                     card={card}
                     folders={folderResult?.folders}
-                    selected={selectedSkillIds.includes(card.skillId ?? "")}
+                    foldersById={foldersById}
+                    selected={Boolean(card.skillId && selectedSkillIdSet.has(card.skillId))}
                     selectMode={selectMode}
                     showFolderBadge={Boolean(folderResult && search.trim())}
                     onOpen={onOpenCard}
@@ -1449,6 +1503,18 @@ export function DiscoveryGrid({
                   />
                 ))}
               </div>
+              {remainingCount > 0 ? (
+                <div ref={loadMoreRef} className="mt-6 flex justify-center">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={showMoreCards}
+                  >
+                    Show more ({remainingCount} remaining)
+                  </Button>
+                </div>
+              ) : null}
             </>
           )}
         </div>
@@ -4185,17 +4251,21 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   }, [effectiveDiscoveryTab, discoverySearch, visibleDiscoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
-    setSearchParams((current) => withDiscoveryTab(current, tab));
+    startTransition(() => {
+      setSearchParams((current) => withDiscoveryTab(current, tab));
+    });
   }
 
   function setLegacyDiscoveryTab(tab: "all" | "installed" | "catalog" | "bundled") {
-    setSearchParams((current) => {
-      const params = new URLSearchParams(current);
-      if (tab === "installed") params.delete("tab");
-      else params.set("tab", tab);
-      params.delete("category");
-      if (tab !== "installed") params.delete("folder");
-      return params;
+    startTransition(() => {
+      setSearchParams((current) => {
+        const params = new URLSearchParams(current);
+        if (tab === "installed") params.delete("tab");
+        else params.set("tab", tab);
+        params.delete("category");
+        if (tab !== "installed") params.delete("folder");
+        return params;
+      });
     });
   }
 
