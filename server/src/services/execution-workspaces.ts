@@ -1,5 +1,5 @@
 import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
-import { readPreparedBranch } from "./task-repository-preparation.js";
+import { prepareTaskRepository } from "./task-repository-preparation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { PENDING_FOLDER_NOTICE_KEY } from "./heartbeat/unused-saved-settings.js";
 import { permittedHostFolder } from "./managed-sandbox-host-floor.js";
@@ -4939,6 +4939,12 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       try {
         if (projectWorkspace?.cwd) await retainCurrentWorkspaceSource(projectWorkspace.cwd);
         if (recipe?.sourcePath) await retainCurrentWorkspaceSource(recipe.sourcePath);
+        if (isClosedExecutionWorkspaceStatus(snapshot.status)) {
+          const repository = { companyId: snapshot.companyId, repoUrl: snapshot.repoUrl, resolveGitAuth: gitAuth, saved: { db, executionWorkspaceId: snapshot.id } };
+          const bases = snapshot.strategyType === "git_worktree" ? [recipe?.sourcePath, projectWorkspace?.cwd] : [];
+          for (const cwd of new Set(bases)) if (cwd) await prepareTaskRepository({ ...repository, cwd });
+          if (folder) await prepareTaskRepository({ ...repository, cwd: folder, branchName: snapshot.branchName });
+        }
         resolvedBaseCwd = recipe && isClosedExecutionWorkspaceStatus(snapshot.status)
           ? await restoreGitCacheBase(snapshot, recipe, gitAuth, undefined, { freshStart })
           : await verifiedRecordedIsolatedRemoteSource(snapshot) ?? projectWorkspace?.cwd ?? null;
@@ -4948,7 +4954,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (isClosedExecutionWorkspaceStatus(snapshot.status) && resolvedBaseCwd == null && snapshot.strategyType === "git_worktree" && snapshot.projectId) {
         try {
           const managedWorkspace = await ensureManagedProjectWorkspace({
-            db,
             companyId: snapshot.companyId,
             projectId: snapshot.projectId,
             repoUrl: snapshot.repoUrl,
@@ -5068,7 +5073,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           const repositoryRows = await tx.select().from(projectWorkspaces).where(and(
             eq(projectWorkspaces.companyId, row.companyId), eq(projectWorkspaces.projectId, row.projectId!),
           )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
-          await prepareProjectRepositoryWorkspaces({ db: tx as unknown as Db, cwd: targetCwd, anchorRepoUrl: row.repoUrl, workspaces: repositoryRows,
+          await prepareProjectRepositoryWorkspaces({ cwd: targetCwd, anchorRepoUrl: row.repoUrl, workspaces: repositoryRows,
             sharedBase: { companyId: row.companyId, projectId: row.projectId! }, resolveGitAuth: gitAuth,
             prepareLocalSource: async sourceCwd => {
               const sourceIdentity = await fs.realpath(sourceCwd);
@@ -5212,11 +5217,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           rebuildError = error instanceof Error ? error.message : String(error);
           rebuildCause = error;
           rebuildDiagnostic = workspaceReopenDiagnostic("workspace_rebuild", error);
-        }
-
-        const prepared = await readPreparedBranch(tx as unknown as Db, row.companyId, row.id);
-        if (prepared && prepared.branchName !== row.branchName && nextMetadata.gitCacheRestoration) {
-          nextMetadata.gitCacheRestoration = { ...nextMetadata.gitCacheRestoration as Record<string, unknown>, branchName: prepared.branchName };
         }
 
         if (rebuildError) {

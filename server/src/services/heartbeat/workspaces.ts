@@ -452,7 +452,6 @@ const managedCheckoutMaterializations = new Map<
 >();
 
 export async function ensureManagedProjectWorkspace(input: {
-  db?: Db;
   companyId: string;
   projectId: string;
   repoUrl: string | null;
@@ -509,7 +508,6 @@ export async function ensureManagedProjectWorkspace(input: {
 
 /** Keep every distinct project repository inside the task's writable/synced root. */
 export async function prepareProjectRepositoryWorkspaces(input: {
-  db?: Db;
   cwd: string;
   anchorRepoUrl: string | null;
   workspaces: Array<Pick<typeof projectWorkspaces.$inferSelect, "id" | "repoUrl" | "repoRef"> & { cwd?: string | null }>;
@@ -546,7 +544,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       if (existing) results.push({ workspaceId: workspace.id, cwd, repoUrl, repoRef: workspace.repoRef });
       continue;
     }
-    if (existing && input.sharedBase) await prepareTaskRepository({ db: input.db, companyId: input.sharedBase.companyId, cwd, repoUrl, resolveGitAuth: input.resolveGitAuth });
+    if (existing && input.sharedBase) await prepareTaskRepository({ companyId: input.sharedBase.companyId, cwd, repoUrl, resolveGitAuth: input.resolveGitAuth });
     const baseCandidates = input.sharedBase ? nestedRepositoryBaseCandidates({ ...input.sharedBase, repoUrl }) : null;
     const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(ifGitFails(() => {
       throw new Error("Invalid project repository checkout path");
@@ -567,7 +565,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
     };
     if (!linked) {
       const shared = input.sharedBase && !existing && !localSource
-        ? await ensureManagedProjectWorkspace({ ...input.sharedBase, db: input.db, repoUrl, resolveGitAuth: input.resolveGitAuth }) : null;
+        ? await ensureManagedProjectWorkspace({ ...input.sharedBase, repoUrl, resolveGitAuth: input.resolveGitAuth }) : null;
       if (shared && !shared.warning && await isVerifiedNestedRepositoryBase(shared.cwd, baseCandidates!, repoUrl)) {
         await addNestedRepositoryWorktree({ base: shared.cwd, cwd, repoUrl, repoRef: workspace.repoRef,
           resolveGitAuth: input.resolveGitAuth, beforeAdd: beforePublish });
@@ -599,7 +597,6 @@ export async function prepareProjectRepositoryWorkspaces(input: {
  * checkout cannot be prepared (for example, a clone failure).
  */
 async function resolveConfiguredOrManagedProjectCwd(input: {
-  db?: Db;
   companyId: string;
   projectId: string;
   cwd: string | null;
@@ -622,7 +619,6 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
     return { ...managed, unusedRepository: true, unusedFolder: savedCwd ?? localRepositoryPath(repoUrl) ?? repoUrl };
   }
   const managed = await ensureManagedProjectWorkspace({
-    db: input.db,
     companyId: input.companyId,
     projectId: input.projectId,
     repoUrl,
@@ -668,7 +664,6 @@ function defaultAdditionalProjectWorkspaceDeps(
     resolveConfiguredOrManagedProjectCwd: (input) =>
       resolveConfiguredOrManagedProjectCwd({
         ...input,
-        db,
         prepareLocalSource: input.prepareLocalSource ?? prepareLocalSource,
         resolveGitAuth:
           input.resolveGitAuth ??
@@ -678,7 +673,6 @@ function defaultAdditionalProjectWorkspaceDeps(
     ensureManagedProjectWorkspace: (input) =>
       ensureManagedProjectWorkspace({
         ...input,
-        db,
         prepareLocalSource: input.prepareLocalSource ?? prepareLocalSource,
         resolveGitAuth:
           input.resolveGitAuth ??
@@ -3461,7 +3455,6 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       managedSourceRoot: resolvePaperclipInstanceRoot(),
       materializeOriginalRepository: workspace.repoUrl && workspace.projectId ? async () => {
         const original = await ensureManagedProjectWorkspace({
-          db,
           companyId: agent.companyId,
           projectId: workspace.projectId!,
           repoUrl: workspace.repoUrl,
@@ -3628,7 +3621,6 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         let unusedFolder: string | undefined;
         try {
           const resolvedCwd = await resolveConfiguredOrManagedProjectCwd({
-            db,
             companyId: agent.companyId,
             projectId:
               workspaceProjectId ?? resolvedProjectId ?? workspace.projectId,

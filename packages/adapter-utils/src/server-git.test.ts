@@ -518,6 +518,16 @@ describe("a repository that a command reaches from a task", () => {
       await fs.cp(path.join(repository, ".git/objects"), path.join(other, ".git/objects"), { recursive: true });
       await linkFolder(path.join(repository, ".git/objects"), path.join(other, ".git/objects"));
     }, "stops"],
+    ...["objects/aa", "refs/heads/team", "logs/refs/heads/team", "objects/pack/made.pack", "logs/HEAD", "index", "packed-refs", "reftable", "added-later"].map((name): [string, () => Promise<void>, "stops"] => [`a link at .git/${name}`, async () => {
+      const target = path.join(other, ".git", name);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      if (!/\.|index|packed|HEAD/.test(name)) await fs.mkdir(target, { recursive: true });
+      else if (name === "packed-refs") await git(other, "pack-refs", "--all");
+      else if (name.endsWith(".pack")) await fs.writeFile(target, "");
+      await fs.mkdir(path.dirname(path.join(repository, ".git", name)), { recursive: true });
+      await linkFolder(path.join(repository, ".git", name), target);
+    }, "stops"]),
+    ["a link to a new file in the .git folder", () => linkFolder(path.join(repository, ".git/ORIG_HEAD"), path.join(other, ".git/ORIG_HEAD")), "stops"],
     ["a task folder that is a link", () => linkFolder(repository, other), "stops"],
     ["a folder in a linked task folder", async () => {
       await fs.mkdir(path.join(other, "folder"));
@@ -552,6 +562,25 @@ describe("a repository that a command reaches from a task", () => {
       expect(outcome, way).toBe(atOther === "stops" ? "workspace_repository_unreadable" : "leaves it out");
       expect(await stateOf(other)).toEqual(before);
     });
+
+  it("is stopped by a link that was added after an earlier check", async () => {
+    const folder = path.join(repository, ".git/refs/heads/team");
+    await fs.mkdir(folder);
+    await fs.utimes(folder, new Date(0), new Date(0));
+    expect(await server(repository, "status", "--porcelain")).toBe("");
+    await fs.symlink(path.join(home, "instances/default/projects/company-b/made"), path.join(folder, "added"));
+    await expect(server(repository, "status")).rejects.toThrow("has a link that leads outside");
+  });
+
+  it("is not used when its Git folder has more than 500,000 entries", async () => {
+    const opendir = fs.opendir;
+    const spy = vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
+      if (args[0] !== path.join(repository, ".git/logs")) return await opendir(...args);
+      return (function* () { for (let count = 0; count <= 500_000; count += 1) yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; })() as unknown as Awaited<ReturnType<typeof opendir>>;
+    });
+    await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
+    await expect(server(repository, "status").finally(() => spy.mockRestore())).rejects.toThrow("too many entries to check");
+  });
 
   it.each([["the same company", "company-a", ""], ["another company", "company-b", "?? made.log\n"]])("is the only place whose files a setting can name (%s)", async (_whose, owner, expected) => {
     const patterns = path.join(home, "instances/default/projects", owner, "other/patterns");

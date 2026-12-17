@@ -1718,7 +1718,6 @@ async function prepareHeartbeatWorkspaceLocked(
   if (shouldPrepareProjectRepositories && repositoryRowsPromise) {
     const repositoryRows = await repositoryRowsPromise;
     const repositories = await timeWorkspace("workspace_project_repositories", () => prepareProjectRepositoryWorkspaces({
-      db,
       cwd: executionWorkspace.cwd,
       anchorRepoUrl: executionWorkspace.repoUrl,
       workspaces: repositoryRows,

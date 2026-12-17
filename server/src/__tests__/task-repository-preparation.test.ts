@@ -1,13 +1,13 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
 import { executionWorkspaces } from "@paperclipai/db";
 import { recordStorageFailure } from "../storage/failure-diagnostics.js";
 import { getStorageService } from "../storage/index.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
-import { collectRepositoryNotices } from "../services/task-repository-preparation.js";
+import { collectRepositoryNotices, prepareTaskRepository } from "../services/task-repository-preparation.js";
 import { ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { db, describeEmbeddedPostgres, fixture, git, useGitWorkspaceExpirationHarness } from "./helpers/git-workspace-expiration-harness.js";
 
@@ -23,14 +23,14 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
   let endSettings: () => void;
   beforeEach(() => {
     isRestricted = false;
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     endSettings = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: isRestricted }) } as never);
   });
   afterEach(() => endSettings());
 
   type Fixture = Awaited<ReturnType<typeof fixture>>;
-  const prepare = async (f: Fixture) => {
+  const prepare = async (f: Fixture, notices: string[] = []) => {
     isRestricted = true;
-    const notices: string[] = [];
     const realized = await collectRepositoryNotices(notices, async () => await ensurePersistedExecutionWorkspaceAvailable({
       db, base: f.base, workspace: (await executionWorkspaceService(db).getStoredById(f.companyId, f.workspaceId))!,
       issue: { id: f.issueId, identifier: "GC-1", title: "Resumed task" }, agent: { id: null, name: "Fixture", companyId: f.companyId }, skipHostProvision: true,
@@ -113,42 +113,66 @@ describeEmbeddedPostgres("preparing a task's repository on an instance that runs
     vi.unstubAllEnvs();
   });
 
-  it("continues on a new branch, and saves its name everywhere, when a commit is in no save", async () => {
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+  it("changes nothing, and says so, when a commit is in no save", async () => {
     const f = await fixture(false, true);
-    await commitLocally(f, "local.txt");
-    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } }))
-      .toMatchObject({ expired: true });
-    expect(await f.reopen()).toMatchObject({ ok: true });
-    const before = await f.row();
     const lost = await commitLocally(f, "later.txt");
     await removeObject(f, lost);
     useNewFormat(f);
-    const { realized, notices } = await prepare(f);
-    const branch = git(f.cwd, "branch", "--show-current");
-    expect(branch).toMatch(new RegExp(`^${before.branchName}-new-`));
-    expect(notices).toContain(`continues on the new branch ${branch}`);
-    expect(realized.branchName).toBe(branch);
-    const after = await f.row();
-    expect(after.branchName).toBe(branch);
-    expect(after.metadata).toEqual({ ...before.metadata, gitCacheRestoration: { ...before.metadata!.gitCacheRestoration as object, branchName: branch } });
-    expect(git(f.baseCwd, "for-each-ref", `refs/heads/${before.branchName}`)).toBe("");
+    const before = await f.row();
+    const notices: string[] = [];
+    await expect(prepare(f, notices)).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    isRestricted = false;
+    expect(notices.join("")).toContain("some of its files or commits are missing");
+    expect(await fs.readFile(path.join(f.baseCwd, ".git/config"), "utf8")).toContain("madeUpFormat");
     expect(await fs.readFile(path.join(f.cwd, "later.txt"), "utf8")).toBe("later.txt\n");
-    const again = await prepare(f);
-    expect(again.notices).toBe("");
-    expect(again.realized.branchName).toBe(branch);
+    expect(await f.row()).toEqual(before);
+  });
+
+  it("does not read the save of another workspace with the same repository", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+    const f = await fixture(false, true);
+    const local = await commitLocally(f, "local.txt");
+    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } })).toMatchObject({ expired: true });
+    expect(await f.reopen()).toMatchObject({ ok: true });
+    const row = (await f.row());
+    const another = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...row, id: another, metadata: {} });
+    await removeObject(f, local);
+    useNewFormat(f);
+    isRestricted = true;
+    const getObject = vi.spyOn(getStorageService(), "getObject");
+    await expect(prepareTaskRepository({ companyId: f.companyId, cwd: f.baseCwd, repoUrl: row.repoUrl, saved: { db, executionWorkspaceId: another } })).rejects.toMatchObject({ code: "workspace_repository_unreadable" });
+    expect(getObject).not.toHaveBeenCalled();
+    await prepareTaskRepository({ companyId: f.companyId, cwd: f.baseCwd, repoUrl: row.repoUrl, saved: { db, executionWorkspaceId: f.workspaceId } });
+    isRestricted = false;
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   });
 
-  it("does not touch another company's workspace with the same branch name", async () => {
+  it("a closed workspace with a save reopens when its base repository cannot be used, and no database transaction waits for it", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
     const f = await fixture(false, true);
-    const other = await fixture(false, true);
-    await removeObject(f, await commitLocally(f, "later.txt"));
+    const local = await commitLocally(f, "local.txt");
+    expect(await f.expire({ expireBase: false, restorePoint: { storage: getStorageService(), notBefore: new Date(Date.now() - 24 * 3_600_000), keyDurable: true } })).toMatchObject({ expired: true });
+    const branch = (await f.row()).branchName;
     useNewFormat(f);
-    const before = await other.row();
-    await prepare(f);
-    expect(await other.row()).toEqual(before);
-    expect((await f.row()).branchName).not.toBe(before.branchName);
+    isRestricted = true;
+    let isInTransaction = false;
+    const transaction = db.transaction.bind(db);
+    const starts: boolean[] = [];
+    vi.spyOn(db, "transaction").mockImplementation((async (work: never, ...rest: never[]) => {
+      isInTransaction = true;
+      return await transaction(work, ...rest).finally(() => { isInTransaction = false; });
+    }) as never);
+    vi.mocked(console.warn).mockImplementation((text: unknown) => { if (String(text).startsWith("Replaced ")) starts.push(isInTransaction); });
+    expect(await f.reopen()).toMatchObject({ ok: true });
+    isRestricted = false;
+    expect(starts).toEqual([false]);
+    expect((await f.row()).branchName).toBe(branch);
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(local);
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it("changes nothing while the storage of the save is not available", async () => {

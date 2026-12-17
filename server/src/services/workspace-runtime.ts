@@ -11,10 +11,10 @@ import type { StorageService } from "../storage/types.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { hostCommandsRestricted, hostWorkspaceCommandUnavailable, permittedHostFolder } from "./managed-sandbox-host-floor.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
-import { withServerGit, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { ownerFolderOf, withServerGit, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { withServerGitNetwork } from "@paperclipai/adapter-utils/server-git-network";
 import { serverGit } from "./server-git.js";
-import { prepareTaskRepository, readPreparedBranch } from "./task-repository-preparation.js";
+import { prepareTaskRepository } from "./task-repository-preparation.js";
 import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
@@ -3541,7 +3541,7 @@ export async function realizeExecutionWorkspace(input: {
     };
   }
 
-  await prepareTaskRepository({ db: input.db, companyId: input.agent.companyId, cwd: input.base.baseCwd, repoUrl: input.base.repoUrl, resolveGitAuth: input.resolveGitAuth });
+  await prepareTaskRepository({ companyId: input.agent.companyId, cwd: input.base.baseCwd, repoUrl: input.base.repoUrl, resolveGitAuth: input.resolveGitAuth });
   const repoRoot = await resolveGitOwnerRepoRoot(input.base.baseCwd);
   assertGitRefNames(requestedExistingBranch, asString(rawStrategy.baseRef, "").trim(), input.base.repoRef);
   let branchName: string;
@@ -4034,17 +4034,11 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
   };
   const provisionCommand = asString(input.workspace.config?.provisionCommand, "").trim();
 
-  if (permitted && await hostCommandsRestricted()) {
-    const repository = { db: input.db, companyId: input.agent.companyId, repoUrl: realized.repoUrl, resolveGitAuth: input.resolveGitAuth, storage: input.restorePointStorage };
+  if (permitted) {
+    const repository = { companyId: input.agent.companyId, repoUrl: realized.repoUrl, resolveGitAuth: input.resolveGitAuth,
+      saved: input.db && input.workspace.id ? { db: input.db, executionWorkspaceId: input.workspace.id, storage: input.restorePointStorage } : undefined };
     if (strategy === "git_worktree" && input.base.baseCwd) await prepareTaskRepository({ ...repository, cwd: input.base.baseCwd });
     await prepareTaskRepository({ ...repository, cwd, branchName: realized.branchName });
-    const current = input.db && input.workspace.id ? await readPreparedBranch(input.db, input.agent.companyId, input.workspace.id) : null;
-    if (current && current.branchName !== realized.branchName) {
-      realized.branchName = current.branchName;
-      input = { ...input, workspace: { ...input.workspace, branchName: current.branchName } };
-      const recipe = input.workspace.metadata?.gitCacheRestoration;
-      if (recipe) input.workspace.metadata!.gitCacheRestoration = { ...recipe, branchName: current.branchName };
-    }
   }
 
   if (strategy !== "git_worktree" || !permitted) {
@@ -4421,7 +4415,7 @@ async function deleteGitBranchAtVerifiedTip(input: {
   const commonDir = path.isAbsolute(commonDirRaw)
     ? commonDirRaw
     : path.resolve(input.repoRoot, commonDirRaw);
-  const detachedGitDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-branch-delete-"));
+  const detachedGitDir = await fs.mkdtemp(path.join(await ownerFolderOf(commonDir) ?? os.tmpdir(), ".paperclip-branch-delete-"));
   const detachedWorktree = `${detachedGitDir}-worktree`;
 
   try {

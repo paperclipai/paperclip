@@ -132,15 +132,6 @@ export class RepositoryRecords {
     return found;
   }
 
-  async links(): Promise<string[]> {
-    const found: string[] = [];
-    for (const name of await this.list(this.commonFolder, "refs")) {
-      const value = await readLimited(path.join(this.commonFolder, name), MAX_POINTER_BYTES);
-      if (value?.startsWith("ref: ") && !name.startsWith("refs/remotes/")) found.push(name);
-    }
-    return found;
-  }
-
   async heads(names: readonly string[] = HEADS): Promise<Set<string>> {
     const found = new Set<string>();
     for (const folder of await this.gitFolders()) {
@@ -167,7 +158,7 @@ export class RepositoryRecords {
     const hash = createHash("sha256");
     const add = async (file: string, hasContent: boolean) => {
       const stats = await fs.lstat(file, { bigint: true }).catch(() => null);
-      hash.update(`${path.relative(this.commonFolder, file)}\0${stats ? hasContent ? [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(":") : [stats.dev, stats.ino].join(":") : "none"}\0`);
+      hash.update(`${file}\0${stats ? hasContent ? [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(":") : [stats.dev, stats.ino].join(":") : "none"}\0`);
     };
     await add(this.commonFolder, false);
     for (const name of ["packed-refs", "config", "shallow", ...withBorrowing ? ["objects/info/alternates"] : []]) await add(path.join(this.commonFolder, name), true);

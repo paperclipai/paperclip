@@ -1,400 +1,270 @@
-import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { hostProcessesRestricted } from "./host-process-policy.js";
-import { asRepositoryError, repositoryStateFolder, withRepositoryToItself } from "./repository-lock.js";
-import { MAX_POINTER_BYTES, RepositoryRecords, isObjectName, listSome, lstat, objectFolders, readLimited } from "./repository-records.js";
-import { formatRepositorySettings, isPlainRepositorySetting, readRepositorySettingsFile } from "./repository-settings.js";
-import { RepositoryUnreadableError, companyOfFolder, companyOfStart, findServerRepository, findStores, ifGitFails, isOwn, prepareSeparateGit, say, writeSettings } from "./server-git.js";
-import { git, moveForGood, storedNameLength, prepareServerRepository as repairServerRepository, run, succeeds, type Repaired, type ServerRepositorySource as Source } from "./server-git-repair.js";
-import { prepareSubmodules } from "./server-git-submodules.js";
+import { RepositoryBusyError, asRepositoryError, repositoryStateFolder, withRepositoryToItself } from "./repository-lock.js";
+import { MAX_POINTER_BYTES, RepositoryRecords, listSome, lstat, objectFolders, readLimited } from "./repository-records.js";
+import { formatRepositorySettings, isRepositorySettingsFileDamaged, readRepositorySettingsFile, type RepositorySetting } from "./repository-settings.js";
+import {
+  RepositoryUnreadableError, cleanServerRepositories, companyOfStart, findServerRepository, findStores, findUnusableSubmodules, isKeptSetting, isOwn, say, withServerGit,
+  type ServerRepository,
+} from "./server-git.js";
 
 export const REPLACED_REPOSITORY_DAYS = 30;
+export const REPLACEMENT_LIMITS = { copiedBytes: 2 * 1024 ** 3, files: 2_000_000, keptBytes: 20 * 1024 ** 3, kept: 1_000, timeMs: 10 * 60_000 };
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_STATE_BYTES = 32 * 1024 * 1024;
-const MAX_COPIED_BYTES = 1024 * 1024 * 1024;
-const MAX_OBJECT_FILES = 2_000_000;
-const MAX_LISTED = 10_000;
-const CARRIED_FILES = ["index", "info/exclude", "info/sparse-checkout", "MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD", "ORIG_HEAD", "SQUASH_MSG"];
-const UNFINISHED = ["rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"];
-const KEPT_SETTINGS = /^(user|branch|remote)\.|^core\.(autocrlf|eol|filemode|ignorecase|precomposeunicode|safecrlf|sparsecheckout|sparsecheckoutcone|symlinks)$/;
+const REPLACEABLE = new Set(["settings", "format", "folder", "objects", "links"]);
+const NOT_COPIED = /^(config|commondir|objects\/info)$|^(worktrees\/[^/]+\/)?config\.worktree$|\.lock$/;
+const HELD_OBJECT = /(^|\/)objects\/([0-9a-f]{2}|pack)\//;
+const KEPT_EXTENSIONS = new Set(["extensions.objectformat", "extensions.partialclone", "extensions.worktreeconfig"]);
 
-export type RestartedBranch = { folder: string; from: string | null; to: string };
-export type ServerRepositorySource = Source & {
+export type ServerRepositorySource = {
+  cwd: string;
+  repoUrl: string | null;
   branchName?: string | null;
-  create: (folder: string) => Promise<void>;
-  addSaved?: (folder: string, isComplete: () => Promise<boolean>) => Promise<void>;
-  onBranchesRestarted?: (branches: readonly RestartedBranch[]) => Promise<void>;
+  create: (folder: string, signal: AbortSignal) => Promise<void>;
+  addSaved?: (folder: string, signal: AbortSignal) => Promise<string | null>;
 };
-type Missing = { names: string[]; others: string[] };
-type TakenOver = Missing & { restarted: RestartedBranch[]; hasSameNames: boolean };
-type Replacement = { target: string; oldId: string; newId: string; stamp: string; hasSameNames: boolean; isComplete: boolean; restarted: RestartedBranch[]; message: string; oldPlace: string | null };
-type OldRecords = { refs: Map<string, string>; commits: Set<string>; links: string[]; isWhole: boolean; readHead: (folder: string) => Promise<string> };
+type Work = { source: ServerRepositorySource; signal: AbortSignal; copied: { bytes: number; files: number }; leftOut: string[]; hasLostHistory: boolean };
 
-class RepositoryChangedError extends Error {}
+class CannotReplaceError extends Error {}
+
+function git(work: Pick<Work, "signal">, folder: string, args: readonly string[]): Promise<string> {
+  return withServerGit({ args: ["-C", folder, ...args] }, (prepared, env) => new Promise((resolve, reject) => {
+    execFile("git", prepared, { env, signal: work.signal, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => {
+      if (!error) resolve(stdout.trim());
+      else reject(typeof error.code === "number" ? error : new RepositoryBusyError(0));
+    });
+  }));
+}
+
+const ask = (work: Pick<Work, "signal">, folder: string, args: readonly string[]) => git(work, folder, args).catch((error: { code?: unknown }) => {
+  if (typeof error.code !== "number") throw error;
+  return null;
+});
 
 async function identify(file: string): Promise<string | null> {
   const stats = await lstat(file);
   return stats ? `${stats.dev}:${stats.ino}` : null;
 }
 
-async function stampTarget(target: string): Promise<string> {
-  const stats = await lstat(target);
-  if (stats?.isDirectory()) return await new RepositoryRecords(target).stamp();
-  return stats ? [stats.dev, stats.ino, stats.size, stats.mtimeMs].join(":") : "none";
-}
-
-async function inFolder(gitFolder: string, objects: string, args: readonly string[], input?: string): Promise<string> {
-  const prepared = await prepareSeparateGit({ args }, gitFolder, objects);
-  return await run(prepared.args, prepared.env, input);
-}
-
-async function addObjects(from: string, to: string): Promise<boolean> {
-  let isWhole = true;
-  let count = 0;
-  const addFrom = async (folder: string, name: RegExp) => {
-    const source = path.join(from, folder);
-    const stats = await lstat(source);
-    if (!stats?.isDirectory()) {
-      isWhole &&= stats === null;
-      return;
-    }
+async function copyFolder(from: string, to: string, work: Work, start = ""): Promise<void> {
+  const folders = [start];
+  for (const folder of folders) {
+    work.signal.throwIfAborted();
     await fs.mkdir(path.join(to, folder), { recursive: true });
-    for await (const entry of await fs.opendir(source)) {
-      if ((count += 1) > MAX_OBJECT_FILES) {
-        isWhole = false;
-        return;
-      }
-      if (!name.test(entry.name)) continue;
-      if (!entry.isFile()) {
-        isWhole = false;
-        continue;
-      }
-      const file = path.join(source, entry.name);
-      const target = path.join(to, folder, entry.name);
-      try {
-        await fs.link(file, target).catch(async (error: NodeJS.ErrnoException) => {
-          if (error.code !== "EEXIST") await fs.copyFile(file, target);
-        });
-      } catch (error) {
-        if (!await lstat(file)) throw new RepositoryChangedError();
-        throw asRepositoryError(error);
+    for await (const entry of await fs.opendir(path.join(from, folder), { bufferSize: 1024 })) {
+      const name = folder ? `${folder}/${entry.name}` : entry.name;
+      if (NOT_COPIED.test(name)) continue;
+      if ((work.copied.files += 1) > REPLACEMENT_LIMITS.files) throw new CannotReplaceError("it has too many files");
+      const [source, target] = [path.join(from, name), path.join(to, name)];
+      if (entry.isDirectory()) folders.push(name);
+      else if (!entry.isFile()) work.leftOut.push(name);
+      else if (!HELD_OBJECT.test(name) || !await fs.link(source, target).then(() => true, (error: NodeJS.ErrnoException) => error.code === "EEXIST")) {
+        if ((work.copied.bytes += (await fs.lstat(source)).size) > REPLACEMENT_LIMITS.copiedBytes) throw new CannotReplaceError("it is too large to copy");
+        await fs.copyFile(source, target);
       }
     }
+  }
+}
+
+async function usesSha256(objects: string): Promise<boolean> {
+  for (const folder of objectFolders(objects)) for await (const name of listSome(folder, 1)) return name.length === 62;
+  for await (const name of listSome(path.join(objects, "pack"), 1)) return /-[0-9a-f]{64}\./.test(name);
+  return false;
+}
+
+async function writeSettings(old: string, next: string, work: Work): Promise<void> {
+  const { repoUrl } = work.source;
+  const read = async (file: string) => {
+    const settings = await readRepositorySettingsFile(file);
+    if (!settings && await lstat(file) && !await isRepositorySettingsFileDamaged(file)) throw new RepositoryBusyError(0);
+    return settings;
   };
-  for (const folder of objectFolders(from)) if (await lstat(folder)) await addFrom(path.basename(folder), /^[0-9a-f]+$/);
-  await addFrom("pack", /^pack-[0-9a-f]+\.(pack|rev)$/);
-  await addFrom("pack", /^pack-[0-9a-f]+\.idx$/);
-  return isWhole;
-}
-
-async function copyPlain(from: string, to: string, name: string): Promise<boolean> {
-  const stats = await lstat(path.join(from, name));
-  if (!stats?.isFile()) return true;
-  if (stats.size > MAX_COPIED_BYTES) return false;
-  await fs.mkdir(path.dirname(path.join(to, name)), { recursive: true });
-  await fs.copyFile(path.join(from, name), path.join(to, name));
-  return true;
-}
-
-async function findIncomplete(checkout: string, commits: ReadonlySet<string>): Promise<Set<string>> {
-  if (commits.size === 0) return new Set();
-  const isComplete = (names: readonly string[]) => succeeds(git(checkout, ["rev-list", "--objects", "--quiet", "--stdin"], `${names.join("\n")}\n`));
-  const listed = await git(checkout, ["cat-file", "--batch-check=%(objectname)"], `${[...commits].join("\n")}\n`);
-  const incomplete = new Set(listed.split("\n").filter((line) => line.endsWith(" missing")).map((line) => line.split(" ")[0]!));
-  const check = async (names: readonly string[]): Promise<void> => {
-    if (names.length === 0 || await isComplete(names)) return;
-    if (names.length === 1) {
-      incomplete.add(names[0]!);
-      return;
-    }
-    const middle = Math.ceil(names.length / 2);
-    await check(names.slice(0, middle));
-    await check(names.slice(middle));
+  const found = await read(path.join(old, "config"));
+  const kept = (settings: readonly RepositorySetting[]) => settings.filter((setting) => isKeptSetting(setting) && !/^(core\.(repositoryformatversion|worktree)|include.*)$/.test(setting.key)
+    && (!setting.key.startsWith("extensions.") || KEPT_EXTENSIONS.has(setting.key)));
+  const settings = found ? kept(found) : [
+    { key: "core.bare", value: "false" }, { key: "core.logallrefupdates", value: "true" },
+    ...await usesSha256(path.join(next, "objects")) ? [{ key: "extensions.objectformat", value: "sha256" }] : [],
+    ...repoUrl ? [{ key: "remote.origin.url", value: repoUrl }, { key: "remote.origin.fetch", value: "+refs/heads/*:refs/remotes/origin/*" }] : [],
+  ];
+  if (await lstat(path.join(next, "reftable"))) settings.push({ key: "extensions.refstorage", value: "reftable" });
+  const write = async () => {
+    const version = settings.some(({ key }) => key.startsWith("extensions.")) ? "1" : "0";
+    await fs.writeFile(path.join(next, "config"), formatRepositorySettings([{ key: "core.repositoryformatversion", value: version }, ...settings]));
   };
-  await check([...commits].filter((commit) => !incomplete.has(commit)));
-  return incomplete;
-}
-
-async function readOldRecords(old: string, error: RepositoryUnreadableError): Promise<OldRecords> {
-  const records = new RepositoryRecords(old);
-  if (!await lstat(path.join(old, "reftable"))) {
-    const refs = await records.refs();
-    const commits = new Set([...refs.values(), ...await records.heads(), ...await records.history()]);
-    return { refs, commits, links: await new RepositoryRecords(old).links(), isWhole: records.isWhole,
-      readHead: async (folder) => (await readLimited(path.join(folder, "HEAD"), MAX_POINTER_BYTES))?.trim() ?? "" };
+  await write();
+  for (const folder of await new RepositoryRecords(next).gitFolders()) {
+    const name = path.relative(next, folder);
+    const file = path.join(old, name, "config.worktree");
+    const own = kept(await read(file) ?? []);
+    const isSparseKnown = found && (!await lstat(file) || own.length > 0);
+    if (!isSparseKnown && /^S /m.test(await ask(work, folder, ["ls-files", "-t"]) ?? "")) own.push({ key: "core.sparsecheckout", value: "true" });
+    if (own.length === 0) continue;
+    await fs.writeFile(path.join(folder, "config.worktree"), formatRepositorySettings(own));
+    if (!settings.some(({ key }) => key === "extensions.worktreeconfig")) settings.push({ key: "extensions.worktreeconfig", value: "true" });
   }
-  if (await storedNameLength(error.repository) === null) return { refs: new Map(), commits: new Set(), links: [], isWhole: false, readHead: async () => "" };
-  if ((await records.gitFolders()).length > 1) throw error;
-  const read = (...args: string[]) => inFolder(old, path.join(old, "objects"), args);
-  if (!await succeeds(read("for-each-ref", "--count=1"))) throw error;
-  const refs = new Map<string, string>();
-  const links: string[] = [];
-  for (const line of (await read("for-each-ref", "--format=%(objectname) %(refname) %(symref)")).split("\n").filter(Boolean)) {
-    const [commit, name, target] = line.split(" ");
-    if (target) links.push(name!);
-    else refs.set(name!, commit!);
-  }
-  const branch = await read("symbolic-ref", "--quiet", "HEAD").then((text) => `ref: ${text.trim()}`, () => "");
-  const head = branch || await read("rev-parse", "--verify", "--quiet", "HEAD").then((text) => text.trim(), () => "");
-  return { refs, commits: new Set([...refs.values(), ...isObjectName(head) ? [head] : []]), links, isWhole: false, readHead: async () => head };
-}
-
-async function addShallow(old: string, checkout: string): Promise<boolean> {
-  if (!await lstat(path.join(old, "shallow"))) return true;
-  const text = await readLimited(path.join(old, "shallow"), MAX_STATE_BYTES);
-  if (text === null) return false;
-  const incomplete = await findIncomplete(checkout, new Set(text.split("\n").filter(isObjectName)));
-  const present = [...incomplete].length > 0 ? (await git(checkout, ["cat-file", "--batch-check=%(objectname)"], `${[...incomplete].join("\n")}\n`)).split("\n").filter(isObjectName) : [];
-  if (present.length === 0) return true;
-  const file = path.join(checkout, ".git", "shallow");
-  const own = (await readLimited(file, MAX_STATE_BYTES) ?? "").split("\n").filter(Boolean);
-  await fs.writeFile(file, `${[...new Set([...own, ...present])].sort().join("\n")}\n`);
-  return true;
-}
-
-async function hasAllStaged(gitFolder: string, objects: string): Promise<boolean> {
-  let entries = "";
-  if (!await succeeds(inFolder(gitFolder, objects, ["ls-files", "--stage", "-z"]).then((text) => { entries = text; }))) return false;
-  const names = new Set(entries.split("\0").filter((line) => line && !line.startsWith("160000 ")).map((line) => line.split(" ")[1]!));
-  if (names.size === 0) return true;
-  return !/ missing$/m.test(await inFolder(gitFolder, objects, ["cat-file", "--batch-check=%(objectname)"], `${[...names].join("\n")}\n`));
-}
-
-async function startNewBranch(checkout: string, from: string | null, start: string | null, gitFolder: string): Promise<string> {
-  const name = `${from ?? "work"}-new-${randomUUID().slice(0, 8)}`;
-  if (start) await git(checkout, ["update-ref", `refs/heads/${name}`, start]);
-  await fs.writeFile(path.join(gitFolder, "HEAD"), `ref: refs/heads/${name}\n`);
-  return name;
-}
-
-const shorten = (name: string) => name.replace(/^refs\/(heads|tags)\//, "");
-
-async function takeOver(old: string, checkout: string, source: ServerRepositorySource, error: RepositoryUnreadableError): Promise<TakenOver> {
-  const fresh = path.join(checkout, ".git");
-  const objects = path.join(fresh, "objects");
-  const restarted: RestartedBranch[] = [];
-  const others: string[] = [];
-  const { refs, commits, links, isWhole, readHead } = await readOldRecords(old, error);
-  const oldLength = await storedNameLength(error.repository);
-  const isSha256 = (await git(checkout, ["rev-parse", "--show-object-format"])).trim() === "sha256";
-  const hasSameNames = oldLength === null || oldLength === (isSha256 ? 64 : 40);
-  let hasAllFiles = hasSameNames;
-  if (hasSameNames) for (const store of (await findStores(error.repository)).stores) hasAllFiles = await addObjects(store, objects) && hasAllFiles;
-  if (!hasAllFiles) others.push("some stored files");
-  if (!isWhole) others.push("a part of the history or of the branch list");
-  if (hasSameNames && !await addShallow(old, checkout)) others.push("the limits of a shallow history");
-  let incomplete = await findIncomplete(checkout, commits);
-  if (incomplete.size > 0 && hasSameNames) {
-    await source.addSaved?.(checkout, async () => (await findIncomplete(checkout, incomplete)).size === 0);
-    incomplete = await findIncomplete(checkout, incomplete);
-  }
-  const start = await git(checkout, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"])
-    .catch(ifGitFails(() => git(checkout, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]))).then((commit) => commit.trim(), ifGitFails(() => null));
-  if (start) await git(checkout, ["update-ref", "--no-deref", "HEAD", start]);
-  const onRemote = new Set<string>();
-  for (const name of (await git(checkout, ["for-each-ref", "--format=%(refname)"])).split("\n").filter(Boolean)) {
-    if (name.startsWith("refs/heads/")) await git(checkout, ["update-ref", "-d", name]);
-    else if (name.startsWith("refs/remotes/")) onRemote.add(name);
-  }
-  const ownNames = [...refs].filter(([name]) => !onRemote.has(name));
-  for (const [name, commit] of ownNames) if (!incomplete.has(commit)) await succeeds(git(checkout, ["update-ref", name, commit]));
-  const now = new Map((await git(checkout, ["for-each-ref", "--format=%(objectname) %(refname)"])).split("\n").filter(Boolean).map((line) => [line.slice(line.indexOf(" ") + 1), line.slice(0, line.indexOf(" "))]));
-  const isTaken = (name: string) => now.get(name) === refs.get(name) && refs.has(name);
-  const names = [...ownNames.map(([name]) => name).filter((name) => !isTaken(name)), ...links.filter((name) => !now.has(name))].map(shorten);
-  const unusedCount = [...incomplete].filter((commit) => ![...refs.values()].includes(commit)).length;
-  if (unusedCount > 0) others.push(`${unusedCount} older commit${unusedCount === 1 ? "" : "s"} that no branch uses`);
-  for (const from of await new RepositoryRecords(old).gitFolders()) {
-    const isMain = from === old;
-    const to = isMain ? fresh : path.join(fresh, "worktrees", path.basename(from));
-    await fs.mkdir(to, { recursive: true });
-    const shared: string[] = [];
-    for await (const name of listSome(from, MAX_LISTED)) if (/^sharedindex\.[0-9a-f]+$/.test(name)) shared.push(name);
-    for (const name of [...isMain ? [] : ["commondir", "gitdir", "locked"], ...CARRIED_FILES, ...shared, ...await new RepositoryRecords(old).list(from, "logs")]) if (!await copyPlain(from, to, name)) others.push(`the file ${name}, which is too large`);
-    const pointer = isMain ? null : await readLimited(path.join(from, "gitdir"), MAX_POINTER_BYTES);
-    const folder = pointer ? path.dirname(path.resolve(from, pointer.trim())) : path.dirname(old);
-    const head = await readHead(from);
-    const branch = /^ref: (refs\/heads\/.+)$/.exec(head)?.[1];
-    const isUnborn = branch !== undefined && !refs.has(branch) && isWhole;
-    if (branch && (isTaken(branch) || isUnborn) && await succeeds(git(checkout, ["check-ref-format", branch]))) await fs.writeFile(path.join(to, "HEAD"), `ref: ${branch}\n`);
-    else if (isObjectName(head) && !incomplete.has(head)) await fs.writeFile(path.join(to, "HEAD"), `${head}\n`);
-    else {
-      const name = branch?.slice("refs/heads/".length) ?? null;
-      restarted.push({ folder, from: name, to: await startNewBranch(checkout, name, start, to) });
+  if (!found) {
+    const names = new Set((await ask(work, next, ["for-each-ref", "--format=%(refname)"]) ?? "").split("\n"));
+    if (!repoUrl && [...names].some((name) => name.startsWith("refs/remotes/"))) throw new CannotReplaceError("the address of its remote repository is not known");
+    for (const name of names) {
+      const branch = name.slice("refs/heads/".length);
+      if (name.startsWith("refs/heads/") && names.has(`refs/remotes/origin/${branch}`)) settings.push({ key: `branch.${branch}.remote`, value: "origin" }, { key: `branch.${branch}.merge`, value: name });
     }
-    if (await lstat(path.join(from, "index")) && !await hasAllStaged(to, objects)) {
-      others.push("staged changes");
-      await fs.rm(path.join(to, "index"), { force: true });
-      await succeeds(inFolder(to, objects, ["read-tree", "HEAD"]));
-    }
-    for (const name of UNFINISHED) if (await lstat(path.join(from, name))) others.push("an unfinished rebase or similar operation");
   }
-  const settings = await readRepositorySettingsFile(path.join(old, "config")).catch(() => null) ?? [];
-  const kept = settings.filter((setting) => KEPT_SETTINGS.test(setting.key) && !setting.key.startsWith("remote.origin.") && isPlainRepositorySetting(setting));
-  const own = await readRepositorySettingsFile(path.join(fresh, "config")) ?? [];
-  await writeSettings(path.join(fresh, "config"), formatRepositorySettings([...own.filter(({ key }) => !kept.some((setting) => setting.key === key)), ...kept]), 0o644);
-  return { names, others: [...new Set(others)], restarted, hasSameNames };
+  await write();
 }
 
-async function carryFolders(old: string, target: string): Promise<void> {
-  if (!(await lstat(old))?.isDirectory()) return;
-  const folders = ["modules", "lfs", ...(await new RepositoryRecords(old).gitFolders()).slice(1).map((folder) => path.join("worktrees", path.basename(folder), "modules"))];
-  for (const name of folders) {
-    if ((await lstat(path.join(old, name)))?.isDirectory() && !await lstat(path.join(target, name))) await fs.rename(path.join(old, name), path.join(target, name));
+async function pointHead(folder: string, saved: string | null, work: Work): Promise<void> {
+  const branch = work.source.branchName ?? (await ask(work, folder, ["symbolic-ref", "--short", "HEAD"]) || "main");
+  for (const start of [saved, `refs/remotes/origin/${branch}`, "refs/remotes/origin/HEAD", "HEAD"]) {
+    const commit = start && await ask(work, folder, ["rev-parse", "--verify", "--quiet", `${start}^{commit}`]);
+    if (!commit) continue;
+    await git(work, folder, ["update-ref", `refs/heads/${branch}`, commit]);
+    break;
   }
+  await git(work, folder, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
 }
 
-async function swap(folder: string, { target, oldId, newId, stamp, hasSameNames }: Replacement): Promise<"replaced" | "changed" | "taken"> {
-  const old = path.join(folder, "old");
+async function isComplete(next: string, work: Work, history: readonly string[] = []): Promise<boolean> {
+  return await ask(work, next, ["fsck", "--connectivity-only", "--no-dangling", "--no-progress", ...history]) !== null;
+}
+
+async function makeCopy(repository: ServerRepository, old: string, folder: string, work: Work): Promise<void> {
   const next = path.join(folder, "new", ".git");
-  const parent = path.dirname(target);
-  if (await fs.realpath(parent).catch(() => null) !== parent) return "taken";
-  if (await identify(target) === oldId) await fs.rename(target, old);
-  if (await identify(target) === null) {
-    if (await identify(old) !== oldId) return "taken";
-    if (await identify(next) !== newId || await stampTarget(old) !== stamp) {
-      await fs.rename(old, target);
-      return "changed";
-    }
-    await fs.rename(next, target).catch((error: NodeJS.ErrnoException) => {
-      if (!["EEXIST", "ENOTEMPTY", "ENOTDIR", "EISDIR"].includes(error.code ?? "")) throw error;
-    });
+  await copyFolder(old, next, work);
+  for (const name of ["objects", "refs"]) await fs.mkdir(path.join(next, name), { recursive: true });
+  if (!await lstat(path.join(next, "HEAD"))) await fs.writeFile(path.join(next, "HEAD"), `ref: refs/heads/${work.source.branchName ?? "main"}\n`);
+  const { stores, outside } = await findStores(repository);
+  const borrowsFromOutside = outside.length > 0;
+  if (stores.length > 1) {
+    await fs.mkdir(path.join(next, "objects/info"), { recursive: true });
+    await fs.writeFile(path.join(next, "objects/info/alternates"), `${stores.slice(1).join("\n")}\n`);
   }
-  if (await identify(target) !== newId) return "taken";
-  await carryFolders(old, target);
-  if (hasSameNames) await addObjects(path.join(old, "objects"), path.join(target, "objects")).catch((error: unknown) => {
-    if (!(error instanceof RepositoryChangedError)) throw error;
-  });
-  return "replaced";
+  for (const worktree of (await new RepositoryRecords(next).gitFolders()).slice(1)) {
+    const place = (await readLimited(path.join(worktree, "gitdir"), MAX_POINTER_BYTES))?.trim();
+    if (place && !path.isAbsolute(place)) await fs.writeFile(path.join(worktree, "gitdir"), `${path.resolve(old, path.relative(next, worktree), place)}\n`);
+  }
+  await writeSettings(old, next, work);
+  const isWhole = await isComplete(next, work);
+  work.hasLostHistory = !isWhole && !borrowsFromOutside && await isComplete(next, work, ["--no-reflogs"]);
+  if ((isWhole || work.hasLostHistory) && (work.leftOut.length === 0 || await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"]))) return;
+  let saved: string | null = null;
+  if (work.source.repoUrl) {
+    const clone = path.join(folder, "clone");
+    await work.source.create(clone, work.signal);
+    saved = await work.source.addSaved?.(clone, work.signal) ?? null;
+    await copyFolder(path.join(clone, ".git"), next, work, "objects");
+  }
+  if (!await isComplete(next, work)) {
+    if (!await isComplete(next, work, ["--no-reflogs"])) throw new CannotReplaceError("some of its files or commits are missing");
+    work.hasLostHistory = true;
+  }
+  if (!await ask(work, next, ["rev-parse", "--verify", "--quiet", "HEAD"])) await pointHead(next, saved, work);
 }
 
-async function readState(folder: string): Promise<Replacement | null> {
-  const text = await readLimited(path.join(folder, "state.json"), MAX_STATE_BYTES);
-  return text ? JSON.parse(text) as Replacement : null;
-}
-
-async function finish(folder: string, state: Replacement, source: ServerRepositorySource, outcome: Awaited<ReturnType<typeof swap>>): Promise<Repaired> {
-  const old = path.join(folder, "old");
-  if (outcome === "changed") {
-    await fs.rm(folder, { recursive: true, force: true });
-    return "changed";
-  }
-  if (outcome === "taken") {
-    console.warn(`Another program made ${state.target} while it was replaced. The earlier one stays in ${old}.`);
-    await say("[paperclip] Another program changed the Git repository of this task while Paperclip replaced it. Paperclip keeps the earlier one in its own folder.\n");
-  } else {
-    if (state.restarted.length > 0) await source.onBranchesRestarted?.(state.restarted);
-    const isUnchanged = await stampTarget(old) === state.stamp;
-    console.warn(`Replaced ${state.target}${state.oldPlace ? `, which led to ${state.oldPlace}` : ""}. The old one is in ${old}.`);
-    await say(`[paperclip] ${state.message} ${state.isComplete && isUnchanged
-      ? `Paperclip keeps the old Git folder for ${REPLACED_REPOSITORY_DAYS} days.`
-      : `Paperclip keeps the old Git folder and does not remove it, because ${isUnchanged ? "not everything in it could be read" : "another program changed it"}.`}\n`);
-    if (state.isComplete && isUnchanged) {
-      await fs.writeFile(path.join(folder, "stamp"), state.stamp);
-      await fs.rm(path.join(folder, "keep"), { force: true });
-    }
-  }
-  await fs.rm(path.join(folder, "new"), { recursive: true, force: true });
-  await fs.rm(path.join(folder, "state.json"), { force: true });
-  return outcome === "taken" ? "changed" : "repaired";
-}
-
-async function removeOld(folder: string, startedAt: number): Promise<void> {
-  const age = Date.now() - startedAt;
-  if (!await lstat(path.join(folder, "old"))) {
-    if (age > DAY_MS) await fs.rm(folder, { recursive: true, force: true });
-    return;
-  }
-  if (!(age > REPLACED_REPOSITORY_DAYS * DAY_MS) || await lstat(path.join(folder, "keep"))) return;
-  if (await readLimited(path.join(folder, "stamp"), MAX_POINTER_BYTES) === await stampTarget(path.join(folder, "old"))) await fs.rm(folder, { recursive: true, force: true });
-  else await fs.writeFile(path.join(folder, "keep"), "");
-}
-
-async function finishReplacements(source: ServerRepositorySource): Promise<void> {
+async function listKept(): Promise<string[]> {
   const root = repositoryStateFolder("replaced-repositories");
-  const company = await companyOfStart(source.cwd);
-  for (const name of await fs.readdir(root).catch(() => [])) {
-    const folder = path.join(root, name);
-    const found = await readState(folder);
-    if (!found) {
-      await removeOld(folder, Number(name.split("-")[0]));
-      continue;
-    }
-    if (await companyOfFolder(found.target) !== company) continue;
-    const outcome = await withRepositoryToItself(found.target, async () => await readState(folder) ? await swap(folder, found) : null, { onWait: say });
-    if (outcome) await finish(folder, found, source, outcome);
+  const found: string[] = [];
+  for await (const company of listSome(root, 100_000)) for await (const name of listSome(path.join(root, company), 100_000)) found.push(path.join(root, company, name));
+  return found;
+}
+
+async function assertRoom(size: number): Promise<void> {
+  let bytes = size;
+  const kept = await listKept();
+  for (const folder of kept) bytes += Number(await readLimited(path.join(folder, "size"), MAX_POINTER_BYTES) ?? 0);
+  if (bytes > REPLACEMENT_LIMITS.keptBytes || kept.length > REPLACEMENT_LIMITS.kept) throw new CannotReplaceError("the server already keeps too many old repositories");
+}
+
+async function sizeOf(root: string): Promise<number> {
+  if (!(await lstat(root))?.isDirectory()) return 0;
+  let bytes = 0;
+  const folders = [root];
+  for (const folder of folders) for await (const entry of await fs.opendir(folder, { bufferSize: 1024 })) {
+    if (entry.isDirectory()) folders.push(path.join(folder, entry.name));
+    else if (entry.isFile()) bytes += (await fs.lstat(path.join(folder, entry.name))).size;
   }
+  return bytes;
 }
 
-function describeReplacement(error: RepositoryUnreadableError, isPointerOnly: boolean, { names, others, restarted }: TakenOver): string {
-  const list = (all: readonly string[]) => `${[...all].sort().slice(0, 20).join(", ")}${all.length > 20 ? ` and ${all.length - 20} more` : ""}`;
-  return [
-    isPointerOnly ? "Paperclip could not use the Git repository of this task and made a new one." : `${error.message} Paperclip made a new one with the branches and commits that it could read.`,
-    "The files of the task are unchanged.",
-    ...names.length > 0 ? [`Not readable: ${list(names)}.`] : [],
-    ...others.length > 0 ? [`Also not taken over: ${list(others)}.`] : [],
-    ...restarted.map(({ from, to }) => `${from ? `The commits of the branch ${from} could not be read. ` : ""}The work continues on the new branch ${to}, which starts from the project's default branch. A push of it does not change ${from ?? "another branch"}.`),
-  ].join(" ");
-}
-
-async function leaveGitFolder(error: RepositoryUnreadableError, source: ServerRepositorySource): Promise<Repaired> {
-  const { gitFolder } = error.repository;
-  if (gitFolder !== await fs.realpath(source.cwd)) throw error;
-  const aside = await withRepositoryToItself(gitFolder, async () => await lstat(path.join(gitFolder, "HEAD")) ? await moveForGood(path.join(gitFolder, "HEAD")) : null, { onWait: say });
-  if (aside) {
-    console.warn(`${gitFolder} is no longer used as a Git folder. Its HEAD file is in ${aside}.`);
-    await say("[paperclip] The folder of this task looked like a Git repository that Paperclip cannot use. Paperclip does not use it as one any more. The other files of the task are unchanged.\n");
-  }
-  return "repaired";
-}
-
-async function replaceRepository(error: RepositoryUnreadableError, source: ServerRepositorySource): Promise<Repaired> {
+async function replaceRepository(error: RepositoryUnreadableError, source: ServerRepositorySource): Promise<void> {
   const { repository, problem } = error;
-  if (problem === "submodules" || !await isOwn(repository.top ?? repository.gitFolder, repository.company)) throw error;
-  if (!repository.top) return await leaveGitFolder(error, source);
-  const isPointerOnly = problem === "folder";
-  const target = isPointerOnly ? path.join(repository.top, ".git") : repository.commonFolder;
-  const folder = path.join(repositoryStateFolder("replaced-repositories"), `${Date.now()}-${randomUUID()}`);
-  await fs.mkdir(folder, { recursive: true, mode: 0o700 });
-  const checkout = path.join(folder, "new");
-  const fresh = path.join(checkout, ".git");
-  try {
-    const oldId = await identify(target);
-    if (!oldId) throw new RepositoryChangedError();
-    const stamp = await stampTarget(target);
-    await source.create(checkout);
-    let outcome: TakenOver = { names: [], others: [], restarted: [], hasSameNames: false };
-    if (!isPointerOnly) outcome = await takeOver(target, checkout, source, error);
-    else {
-      if (source.branchName) {
-        const start = await git(checkout, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).then((commit) => commit.trim(), ifGitFails(() => null));
-        outcome.restarted.push({ folder: repository.top, from: source.branchName, to: await startNewBranch(checkout, source.branchName, start, fresh) });
+  const { top, company } = repository;
+  if (!REPLACEABLE.has(problem) || !top || !company || !await isOwn(top, company)) throw error;
+  const target = path.join(top, ".git");
+  const isFolder = (await lstat(target))?.isDirectory() ?? false;
+  if (!isFolder && await isOwn(repository.gitFolder, company) && await isOwn(repository.commonFolder, company)) throw error;
+  const before = await identify(target);
+  await withRepositoryToItself(target, async () => {
+    if (await identify(target) !== before) return;
+    const work: Work = { source, signal: AbortSignal.timeout(REPLACEMENT_LIMITS.timeMs), copied: { bytes: 0, files: 0 }, leftOut: [], hasLostHistory: false };
+    const folder = path.join(repositoryStateFolder("replaced-repositories"), company, `${Date.now()}-${createHash("sha256").update(target).digest("hex").slice(0, 16)}`);
+    const next = path.join(folder, "new", ".git");
+    try {
+      const size = await sizeOf(target);
+      await assertRoom(size);
+      await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+      if (isFolder) await makeCopy(repository, target, folder, work);
+      else {
+        await source.create(path.dirname(next), work.signal);
+        await pointHead(next, await source.addSaved?.(path.dirname(next), work.signal) ?? null, work);
+        await ask(work, path.dirname(next), ["read-tree", "HEAD"]);
       }
-      await succeeds(git(checkout, ["read-tree", "HEAD"]));
+      await fs.writeFile(path.join(folder, "size"), String(size));
+      work.signal.throwIfAborted();
+      await fs.writeFile(path.join(folder, "target"), target);
+      await fs.rename(target, path.join(folder, "old"));
+      await fs.rename(next, target);
+      await fs.rm(path.join(folder, "target"));
+      await fs.rm(path.join(folder, "clone"), { recursive: true, force: true });
+    } catch (cause) {
+      if (!await lstat(path.join(folder, "old"))) await fs.rm(folder, { recursive: true, force: true });
+      if (cause instanceof CannotReplaceError) {
+        await say(`[paperclip] ${error.message} Paperclip did not change it, because ${cause.message}.\n`);
+        throw error;
+      }
+      if (work.signal.aborted) throw new RepositoryBusyError(0);
+      const { syscall } = cause as NodeJS.ErrnoException;
+      if (syscall && !syscall.startsWith("spawn")) throw asRepositoryError(cause);
+      throw cause;
     }
-    if (outcome.restarted.length > 0 && !source.onBranchesRestarted) throw error;
-    const state: Replacement = { target, oldId, newId: (await identify(fresh))!, stamp, hasSameNames: outcome.hasSameNames, restarted: outcome.restarted,
-      isComplete: !isPointerOnly && outcome.names.length + outcome.others.length + outcome.restarted.length === 0, message: describeReplacement(error, isPointerOnly, outcome), oldPlace: isPointerOnly ? repository.gitFolder : null };
-    await fs.writeFile(path.join(folder, "keep"), "");
-    const result = await withRepositoryToItself(target, async () => {
-      if (await identify(target) !== oldId || await stampTarget(target) !== stamp) return "changed";
-      const file = path.join(folder, "state.json");
-      await fs.writeFile(`${file}.new`, JSON.stringify(state), { mode: 0o600 });
-      await fs.rename(`${file}.new`, file);
-      return await swap(folder, state);
-    }, { onWait: say });
-    return await finish(folder, state, source, result);
-  } catch (cause) {
-    if (!await lstat(path.join(folder, "state.json"))) await fs.rm(folder, { recursive: true, force: true });
-    if (cause instanceof RepositoryChangedError) return "changed";
-    throw cause;
+    console.warn(`Replaced ${target}. The old one is in ${folder}.`);
+    const left = work.leftOut.sort();
+    await say(`[paperclip] ${error.message} Paperclip made a new one. ${isFolder ? "It has the same branches, commits and staged changes." : "Commits that were only in the old one are not in it."} The files of the task are unchanged.${
+      left.length > 0 ? ` Links that are not in the new one: ${left.slice(0, 20).join(", ")}${left.length > 20 ? ` and ${left.length - 20} more` : ""}.` : ""}${work.hasLostHistory ? " Some older commits that no branch uses are missing. They are not in the old one either, or only outside this company's folders." : ""} Paperclip keeps the old one for ${REPLACED_REPOSITORY_DAYS} days.\n`);
+  }, { onWait: say });
+}
+
+async function finishReplacements(cwd: string): Promise<void> {
+  const company = await companyOfStart(cwd);
+  const target = path.join(await fs.realpath(cwd), ".git");
+  for (const folder of await listKept()) {
+    const age = Date.now() - Number(path.basename(folder).split("-")[0]);
+    if (age > (await lstat(path.join(folder, "old")) ? REPLACED_REPOSITORY_DAYS * DAY_MS : DAY_MS)) await fs.rm(folder, { recursive: true, force: true });
+    else if (path.basename(path.dirname(folder)) === company && await readLimited(path.join(folder, "target"), MAX_POINTER_BYTES) === target) {
+      await withRepositoryToItself(target, async () => {
+        if (!await lstat(path.join(folder, "target"))) return;
+        if (!await lstat(target)) await fs.rename(path.join(folder, "new", ".git"), target);
+        await fs.rm(path.join(folder, "target"));
+      }, { onWait: say });
+    }
   }
 }
 
-export async function prepareServerRepository(input: ServerRepositorySource): Promise<void> {
+export async function prepareServerRepository(source: ServerRepositorySource): Promise<void> {
   if (!await hostProcessesRestricted()) return;
-  await finishReplacements(input);
-  await repairServerRepository(input, (error) => replaceRepository(error, input));
-  const repository = await findServerRepository(input.cwd);
-  if (repository?.top) await prepareSubmodules(repository);
+  await finishReplacements(source.cwd);
+  try {
+    await cleanServerRepositories([source.cwd], { onWait: say });
+  } catch (error) {
+    if (!(error instanceof RepositoryUnreadableError)) throw error;
+    await replaceRepository(error, source);
+    await cleanServerRepositories([source.cwd], { onWait: say });
+  }
+  const repository = await findServerRepository(source.cwd);
+  if (!repository) return;
+  for (const { name, error } of await findUnusableSubmodules(repository)) await say(`[paperclip] Git cannot use the submodule ${name}: ${error.message} Paperclip did not change it.\n`);
 }

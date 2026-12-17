@@ -498,7 +498,7 @@ The server starts Git for task repositories only through `withServerGit`
 a new place starts Git in another way.
 
 Without `enableManagedSandboxOnly` the helper passes the arguments and the
-environment on unchanged. With it, the server does five things:
+environment on unchanged. With it, the helper does three things:
 
 - **Settings.** It gives a fixed value to each repository setting that names a
   program, a proxy, a certificate rule, or another address. It removes settings
@@ -515,23 +515,27 @@ environment on unchanged. With it, the server does five things:
   This also applies to submodules, worktrees, borrowed files, linked folders, and
   files that a setting names. Otherwise the command stops before it changes
   anything. Only a setting that names such a file is left out.
-- **Preparation.** Before a run, `prepareTaskRepository` writes settings again
-  that Git cannot read. If a repository borrows files from outside the company but
-  is complete without them, it moves the list of borrowed files to
-  `replaced-repositories`. The list stays there. A repair first checks everything
-  that it needs. If it cannot find something out, it changes nothing.
-- **Replacement.** If Git still cannot read the repository,
-  `server-git-replace.ts` makes a new one. Commits come from the old repository
-  first, then from the last saves, then from a new clone. If commits of a branch
-  are lost, the work continues on a new branch with the name
-  `<old name>-new-<8 characters>`. The run log and the task name everything that
-  the new repository does not have.
+  No link in a Git folder may lead outside the company, also when its target does
+  not exist. The folders that hold only object files are not searched. A
+  temporary Git folder that uses a repository belongs in `ownerFolderOf`.
 
-The old Git folder moves to `replaced-repositories`. The server removes it after
-30 days only if the new repository has all of it and nothing changed in it since.
-The state file there names both folders, so the next run completes a replacement
-that stopped at any step. A submodule that Git cannot read gets new settings, or
-the server leaves it out and keeps its commits.
+When Git cannot use a repository, the caller gets
+`workspace_repository_unreadable` with the reason, and the repository stays as it is.
+
+Before a run, `prepareTaskRepository` makes a new Git folder for a repository in
+that state (`server-git-replace.ts`). It copies branches, commits, stashes, the
+index, worktrees, and the known settings. It leaves out links, unknown settings,
+and borrowed files from outside the company. Git then checks the copy. If
+something is missing, the server takes it from a new clone of the project and
+from the last save of the same task. If something is still missing, the server
+changes nothing, and the run log says why. The new folder takes the place of the
+old one only after the check. Branches keep their names.
+
+The old Git folder stays in `replaced-repositories/<company>` for 30 days. If the
+server stops during a replacement, the next run completes it. There is a limit
+for the size of one copy, for everything that the server keeps, and for the time
+of a replacement. The server does not change a submodule that Git cannot use. The
+run log names it.
 
 A fetch runs from a separate folder in `repository-fetches`. It holds the lock
 only while it writes the result.
