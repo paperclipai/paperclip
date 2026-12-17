@@ -62,6 +62,7 @@ function drainQuotaProbeQueue() {
 function enqueueQuotaProbe(
   run: () => Promise<ProviderQuotaResult>,
   priority: "foreground" | "background",
+  onQueueTimeout?: () => ProviderQuotaResult,
 ): BackgroundRefreshHandle {
   let resolvePromise!: (value: ProviderQuotaResult) => void;
   let rejectPromise!: (reason: unknown) => void;
@@ -69,11 +70,19 @@ function enqueueQuotaProbe(
     resolvePromise = resolve;
     rejectPromise = reject;
   });
+  let queueTimeoutId: NodeJS.Timeout | null = null;
+  const clearQueueTimer = () => {
+    if (queueTimeoutId) {
+      clearTimeout(queueTimeoutId);
+      queueTimeoutId = null;
+    }
+  };
   const item: QueuedQuotaProbe = {
     priority,
     started: false,
     cancelled: false,
     run: () => {
+      clearQueueTimer();
       activeQuotaProbes += 1;
       void run().then(resolvePromise, rejectPromise).finally(() => {
         activeQuotaProbes -= 1;
@@ -87,6 +96,14 @@ function enqueueQuotaProbe(
   } else if (priority === "foreground") {
     const firstBgIndex = quotaProbeQueue.findIndex((queued) => queued.priority === "background" && !queued.cancelled);
     quotaProbeQueue.splice(firstBgIndex === -1 ? quotaProbeQueue.length : firstBgIndex, 0, item);
+    if (onQueueTimeout) {
+      queueTimeoutId = setTimeout(() => {
+        queueTimeoutId = null;
+        if (item.started || item.cancelled) return;
+        item.cancelled = true;
+        resolvePromise(onQueueTimeout());
+      }, QUOTA_PROVIDER_TIMEOUT_MS);
+    }
   } else {
     quotaProbeQueue.push(item);
   }
@@ -94,6 +111,7 @@ function enqueueQuotaProbe(
     promise,
     cancelIfQueued: () => {
       if (item.started || item.cancelled) return false;
+      clearQueueTimer();
       item.cancelled = true;
       return true;
     },
@@ -281,7 +299,29 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
       nextRevalidateAfter: 0,
       revalidating: null,
     };
-    entry.result = enqueueQuotaProbe(() => startAccountProbe(entry, false), "foreground").promise;
+    entry.result = enqueueQuotaProbe(
+      () => startAccountProbe(entry, false),
+      "foreground",
+      () => {
+        const timeoutObservation: ProviderQuotaResult = {
+          ...base,
+          ok: false,
+          windows: [],
+          error: publicError,
+          errorFamily: "provider_unavailable",
+        };
+        const completedAt = Date.now();
+        if (accountRequests.get(key) === entry) {
+          entry.settled = timeoutObservation;
+          entry.result = Promise.resolve(timeoutObservation);
+          entry.revalidating = null;
+          entry.nextRevalidateAfter = 0;
+          entry.freshUntil = completedAt + QUOTA_ERROR_TTL_MS;
+          entry.staleUntil = completedAt + QUOTA_ERROR_TTL_MS;
+        }
+        return timeoutObservation;
+      },
+    ).promise;
     setAccountCacheEntry(key, entry);
     return entry.result;
   }

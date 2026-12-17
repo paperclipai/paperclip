@@ -359,7 +359,7 @@ describe("connected account quotas", () => {
     expect(mocks.codex).toHaveBeenCalledTimes(10);
   });
 
-  it("coalesces a queued foreground probe even if it waits past 30s before starting", async () => {
+  it("coalesces a queued foreground probe behind separate blockers and bounds foreground queue wait at 20s", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-17T06:00:00.000Z"));
     const blockers = Array.from({ length: 4 }, (_, i) => account(`fg-blocker-${i}`));
@@ -367,24 +367,66 @@ describe("connected account quotas", () => {
     const resolvers: Array<(w: Array<{ label: string; usedPercent: number; resetsAt: null; valueLabel: null }>) => void> = [];
     mocks.codex.mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve); }));
 
-    mocks.accounts.mockResolvedValue([...blockers, target]);
-    const firstBatch = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    // Fill all 4 shared slots from a separate request first.
+    mocks.accounts.mockResolvedValue(blockers);
+    const blockerCall = fetchCompanyQuotaWindows(db, "fg-blocker-co", "fg-blocker-user");
     await vi.advanceTimersByTimeAsync(0);
-    expect(resolvers).toHaveLength(4); // target is waiting in queue
+    expect(resolvers).toHaveLength(4);
 
-    // Advance 35s while target is still queued; a second request for target must coalesce.
-    await vi.advanceTimersByTimeAsync(35_000);
+    // Enqueue target in its own foreground request while all 4 slots are busy.
     mocks.accounts.mockResolvedValue([target]);
-    const secondCall = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    const firstTargetCall = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
+    await vi.advanceTimersByTimeAsync(10_000);
+    // A second request for target while still queued coalesces onto the same entry.
+    const secondTargetCall = fetchCompanyQuotaWindows(db, "fg-queue-co", "fg-queue-user");
     await vi.advanceTimersByTimeAsync(0);
+    expect(resolvers).toHaveLength(4); // target still queued
 
-    // Blockers timed out at 20s and released slots, so target started once.
+    // Release one blocker at 15s: target starts once and both callers receive the same result.
+    await vi.advanceTimersByTimeAsync(5_000);
+    resolvers[0]!([{ label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null }]);
+    await vi.advanceTimersByTimeAsync(0);
     expect(resolvers).toHaveLength(5);
     resolvers[4]!([{ label: "5h", usedPercent: 0.33, resetsAt: null, valueLabel: null }]);
-    const [batchRes, secondRes] = await Promise.all([firstBatch, secondCall]);
-    expect(batchRes[4]?.ok).toBe(true);
-    expect(secondRes[0]?.windows[0]?.usedPercent).toBe(0.33);
-    expect(mocks.codex).toHaveBeenCalledTimes(5); // 4 blockers + 1 coalesced target
+    const [resA, resB] = await Promise.all([firstTargetCall, secondTargetCall]);
+    expect(resA[0]?.ok).toBe(true);
+    expect(resA[0]?.windows[0]?.usedPercent).toBe(0.33);
+    expect(resB[0]?.windows[0]?.usedPercent).toBe(0.33);
+
+    // Release remaining blockers so slots are clear for the saturation timeout test.
+    for (const r of resolvers.slice(1, 4)) r([{ label: "5h", usedPercent: 0.1, resetsAt: null, valueLabel: null }]);
+    await blockerCall;
+
+    // Saturation timeout: 4 stalled active probes + 4 wave-2 probes + 2 extra queued
+    // foreground requests. The extra waiters must time out at 20s rather than waiting
+    // behind wave-2 for 40s+, and cancelled waiters never start provider probes.
+    mocks.codex.mockClear();
+    mocks.codex.mockImplementation((_t, _id, signal: AbortSignal) => new Promise((_res, rej) => {
+      signal.addEventListener("abort", () => rej(signal.reason), { once: true });
+    }));
+    const stalledWave1 = Array.from({ length: 4 }, (_, i) => account(`fg-stall-w1-${i}`));
+    const stalledWave2 = Array.from({ length: 4 }, (_, i) => account(`fg-stall-w2-${i}`));
+    mocks.accounts.mockResolvedValue(stalledWave1);
+    const wave1Call = fetchCompanyQuotaWindows(db, "fg-stall-w1", "fg-stall-user");
+    await vi.advanceTimersByTimeAsync(0);
+    mocks.accounts.mockResolvedValue(stalledWave2);
+    const wave2Call = fetchCompanyQuotaWindows(db, "fg-stall-w2", "fg-stall-user");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.codex).toHaveBeenCalledTimes(4);
+
+    mocks.accounts.mockResolvedValue([account("fg-waiter-1")]);
+    const waiter1 = fetchCompanyQuotaWindows(db, "fg-wait-1", "fg-wait-user");
+    mocks.accounts.mockResolvedValue([account("fg-waiter-2")]);
+    const waiter2 = fetchCompanyQuotaWindows(db, "fg-wait-2", "fg-wait-user");
+
+    await vi.advanceTimersByTimeAsync(20_001);
+    const [[w1], [w2]] = await Promise.all([waiter1, waiter2]);
+    expect(w1).toMatchObject({ ok: false, errorFamily: "provider_unavailable", windows: [] });
+    expect(w2).toMatchObject({ ok: false, errorFamily: "provider_unavailable", windows: [] });
+    // Advance another 20s to let wave2 finish cleanly; cancelled waiters never ran.
+    await vi.advanceTimersByTimeAsync(20_001);
+    await Promise.all([wave1Call, wave2Call]);
+    expect(mocks.codex).toHaveBeenCalledTimes(8); // 4 wave1 + 4 wave2, 0 for cancelled waiters
   });
 
   it("caches successful quota for 180s fresh, serves stale-while-revalidate up to 300s with coalesced refresh, and blocks after 300s", async () => {
