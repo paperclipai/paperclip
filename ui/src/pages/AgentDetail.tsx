@@ -2072,8 +2072,10 @@ export function PromptsTab({
 
   const { data: bundle, isLoading: bundleLoading, error: bundleError, refetch: refetchBundle, isFetching: bundleFetching } = useQuery({
     queryKey: queryKeys.agents.instructionsBundle(agent.id),
-    queryFn: () => agentsApi.instructionsBundle(agent.id, companyId),
+    queryFn: ({ signal }) => agentsApi.instructionsBundle(agent.id, companyId, { signal }),
     enabled: Boolean(companyId && isLocal),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: draft === null ? 30_000 : false,
   });
 
@@ -2135,13 +2137,15 @@ export function PromptsTab({
 
   const { data: selectedFileDetail, isLoading: fileLoading, error: fileError } = useQuery({
     queryKey: queryKeys.agents.instructionsFile(agent.id, selectedOrEntryFile),
-    queryFn: () => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId),
+    queryFn: ({ signal }) => agentsApi.instructionsFile(agent.id, selectedOrEntryFile, companyId, { signal }),
     enabled: Boolean(
       companyId &&
       isLocal &&
       !isDirectMediaFile &&
       (selectedFileExists || optimisticInitialEntryFetch),
     ),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: draft === null ? 30_000 : false,
     retry: (failureCount, err) => {
       if (err instanceof ApiError && err.status === 404) return false;
@@ -2151,8 +2155,10 @@ export function PromptsTab({
 
   const candidates = useQuery({
     queryKey: queryKeys.agents.instructionCandidates(agent.id),
-    queryFn: () => agentsApi.instructionCandidates(agent.id, companyId),
-    enabled: Boolean(companyId && isLocal && currentMode === "managed"),
+    queryFn: ({ signal }) => agentsApi.instructionCandidates(agent.id, companyId, { signal }),
+    enabled: Boolean(companyId && isLocal && bundle && currentMode === "managed"),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   // Whole-folder failures belong to their run's diagnostics. They have no
   // preserved edits to resolve and do not describe the current saved files.

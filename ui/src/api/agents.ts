@@ -159,8 +159,10 @@ export const agentsApi = {
     api.patch<Agent & import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId), data),
   updatePermissions: (id: string, data: AgentPermissionUpdate, companyId?: string) =>
     api.patch<AgentDetail>(agentPath(id, companyId, "/permissions"), data),
-  instructionsBundle: (id: string, companyId?: string) =>
-    api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle")),
+  instructionsBundle: (id: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), options)
+      : api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle")),
   updateInstructionsBundle: (
     id: string,
     data: {
@@ -172,10 +174,15 @@ export const agentsApi = {
     },
     companyId?: string,
   ) => api.patch<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), data),
-  instructionsFile: (id: string, relativePath: string, companyId?: string) =>
-    api.get<AgentInstructionsFileDetail>(
-      agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
-    ),
+  instructionsFile: (id: string, relativePath: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionsFileDetail>(
+        agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
+        options,
+      )
+      : api.get<AgentInstructionsFileDetail>(
+        agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),
+      ),
   saveInstructionsFile: (
     id: string,
     data: { path: string; content: string; baseRevisionId?: string | null; baseHash?: string | null; clearLegacyPromptTemplate?: boolean },
@@ -183,8 +190,10 @@ export const agentsApi = {
   ) => api.put<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/file"), data),
   renameInstructionsFile: (id: string, data: { path: string; renameTo: string; content: string; baseHash: string | null }, companyId?: string) =>
     api.put<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/file"), data),
-  instructionCandidates: (id: string, companyId?: string) =>
-    api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates")),
+  instructionCandidates: (id: string, companyId?: string, options?: RequestOptions) =>
+    options
+      ? api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates"), options)
+      : api.get<AgentInstructionCandidate[]>(agentPath(id, companyId, "/instructions-bundle/candidates")),
   resolveInstructionCandidate: (id: string, runId: string, data: ResolveAgentInstructionCandidate, companyId?: string) =>
     api.post<AgentInstructionsFileDetail>(agentPath(id, companyId, `/instructions-bundle/candidates/${runId}/resolve`), data),
   instructionHistory: (id: string, path: string, companyId?: string, cursor?: string) =>

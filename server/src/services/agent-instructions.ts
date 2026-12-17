@@ -625,8 +625,85 @@ export function syncInstructionsBundleConfigFromFilePath(
   return applyBundleConfig(next, { mode, rootPath, entryFile });
 }
 
+type CachedManagedFileDates = {
+  dates: { createdAt?: string; updatedAt?: string };
+  expiresAt: number;
+};
+
+const MANAGED_FILE_DATES_CACHE_MAX_ENTRIES = 512;
+const MANAGED_FILE_DATES_CACHE_TTL_MS = 300_000;
+const MANAGED_FILE_DATES_EMPTY_TTL_MS = 30_000;
+const managedFileDatesCaches = new WeakMap<Db, Map<string, CachedManagedFileDates>>();
+
+function getManagedFileDatesCache(db: Db): Map<string, CachedManagedFileDates> {
+  let cache = managedFileDatesCaches.get(db);
+  if (!cache) {
+    cache = new Map();
+    managedFileDatesCaches.set(db, cache);
+  }
+  return cache;
+}
+
+function managedFileDatesKey(
+  companyId: string,
+  agentId: string,
+  generation: string,
+  relativePath: string,
+  contentHash: string,
+): string {
+  return `${companyId}\0${agentId}\0${generation}\0${relativePath}\0${contentHash}`;
+}
+
+function readCachedManagedFileDates(
+  cache: Map<string, CachedManagedFileDates>,
+  key: string,
+  now = Date.now(),
+): { createdAt?: string; updatedAt?: string } | null {
+  const entry = cache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    cache.delete(key);
+    return null;
+  }
+  cache.delete(key);
+  cache.set(key, entry);
+  return { ...entry.dates };
+}
+
+function writeCachedManagedFileDates(
+  cache: Map<string, CachedManagedFileDates>,
+  key: string,
+  dates: { createdAt?: string; updatedAt?: string },
+  now = Date.now(),
+): void {
+  const ttl = dates.createdAt || dates.updatedAt
+    ? MANAGED_FILE_DATES_CACHE_TTL_MS
+    : MANAGED_FILE_DATES_EMPTY_TTL_MS;
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MANAGED_FILE_DATES_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { dates: { ...dates }, expiresAt: now + ttl });
+}
+
+function invalidateManagedFileDates(
+  cache: Map<string, CachedManagedFileDates>,
+  companyId: string,
+  agentId: string,
+): void {
+  const prefix = `${companyId}\0${agentId}\0`;
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) {
+      cache.delete(key);
+    }
+  }
+}
+
 export function agentInstructionsService(db?: Db) {
   if (db) db = fileStorageDb(db);
+  const fileDatesCache = db ? getManagedFileDatesCache(db) : null;
   async function resolveBundleState(agent: AgentLike): Promise<BundleState> {
     const state = await recoverManagedBundleState(agent, deriveBundleState(agent));
     if (!state.rootPath || await permittedInstructionsRoot(agent, state.rootPath)) return state;
@@ -657,7 +734,15 @@ export function agentInstructionsService(db?: Db) {
     relativePath: string,
     contentHash: string,
     connection: Pick<Db, "select">,
+    generation?: string,
   ): Promise<{ createdAt?: string; updatedAt?: string }> {
+    const cacheKey = fileDatesCache && generation
+      ? managedFileDatesKey(agent.companyId, agent.id, generation, relativePath, contentHash)
+      : null;
+    if (fileDatesCache && cacheKey) {
+      const cached = readCachedManagedFileDates(fileDatesCache, cacheKey);
+      if (cached !== null) return cached;
+    }
     // One bounded lookup for the open file, never one query per tree row.
     // Match the content hash so an unrecorded external edit cannot inherit an old save date.
     const [saved] = await connection.select({ date: activityLog.createdAt, details: activityLog.details }).from(activityLog)
@@ -666,15 +751,22 @@ export function agentInstructionsService(db?: Db) {
         eq(sql<string>`${activityLog.details}->>'path'`, relativePath),
         eq(sql<string>`${activityLog.details}->>'contentHash'`, contentHash)))
       .orderBy(desc(activityLog.createdAt)).limit(1);
-    if (!saved) return {};
-    return saved.details?.created === true ? { createdAt: saved.date.toISOString() } : { updatedAt: saved.date.toISOString() };
+    const dates = !saved
+      ? {}
+      : saved.details?.created === true
+        ? { createdAt: saved.date.toISOString() }
+        : { updatedAt: saved.date.toISOString() };
+    if (fileDatesCache && cacheKey) {
+      writeCachedManagedFileDates(fileDatesCache, cacheKey, dates);
+    }
+    return dates;
   }
-  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">): Promise<{ createdAt?: string; updatedAt?: string }> {
+  async function getFileDates(agent: AgentLike, relativePath: string, contentHash?: string, connection?: Pick<Db, "select">, generation?: string): Promise<{ createdAt?: string; updatedAt?: string }> {
     const state = await resolveBundleState(agent);
     if (!state.rootPath) return {};
     const filename = await assertInstructionPathSafe(state.rootPath, relativePath);
     if (connection && contentHash) {
-      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection);
+      const dates = await lookupManagedFileDates(agent, relativePath, contentHash, connection, generation);
       if (dates.createdAt || dates.updatedAt) return dates;
     }
     if (db && state.mode !== "external") return {};
@@ -734,7 +826,7 @@ export function agentInstructionsService(db?: Db) {
     return toBundle(agent, state, summaries);
   }
 
-  async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">): Promise<AgentInstructionsFileDetail> {
+  async function readFile(agent: AgentLike, relativePath: string, connection?: Pick<Db, "select">, generation?: string): Promise<AgentInstructionsFileDetail> {
     const state = await resolveBundleState(agent);
     if (relativePath === LEGACY_PROMPT_TEMPLATE_PATH) {
       const content = asString(state.config[PROMPT_KEY]);
@@ -756,7 +848,7 @@ export function agentInstructionsService(db?: Db) {
     const file = await inspectAgentFile(state.rootPath, relativePath);
     if (file === null) throw notFound("Instructions file not found");
     const summary = summarizeFile(relativePath, state.entryFile, file.size, file.bytes, file.hash);
-    return { ...summary, ...await getFileDates(agent, relativePath, file.hash, connection), content: summary.binary ? "" : file.bytes!.toString("utf8") };
+    return { ...summary, ...await getFileDates(agent, relativePath, file.hash, connection, generation), content: summary.binary ? "" : file.bytes!.toString("utf8") };
   }
 
   async function ensureWritableBundle(
@@ -957,10 +1049,18 @@ export function agentInstructionsService(db?: Db) {
     });
   }
   async function writeFile(...args: Parameters<typeof writeFileUnversioned>) {
-    return withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
+    const result = await withCurrentAgent(args[0], args[1], (current) => writeFileUnversioned(current, args[1], args[2], args[3]));
+    if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+    }
+    return result;
   }
   async function deleteFile(...args: Parameters<typeof deleteFileUnversioned>) {
-    return withCurrentAgent(args[0], args[1], (current) => deleteFileUnversioned(current, args[1]));
+    const result = await withCurrentAgent(args[0], args[1], (current) => deleteFileUnversioned(current, args[1]));
+    if (fileDatesCache && args[1] !== LEGACY_PROMPT_TEMPLATE_PATH) {
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+    }
+    return result;
   }
 
   async function exportFiles(agent: AgentLike, options?: { rejectSymlinks?: boolean }): Promise<{
@@ -1078,7 +1178,7 @@ export function agentInstructionsService(db?: Db) {
     ...args: Parameters<typeof materializeManagedBundleUnversioned>
   ) {
     if (!db) throw unprocessable("Bundle initialization requires the database-backed instructions service");
-    return db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const agent = args[0];
       const [owner] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))).for("update");
       if (!owner) throw notFound("Agent not found");
@@ -1092,10 +1192,14 @@ export function agentInstructionsService(db?: Db) {
       if (agentInstructionsBundleMode(owner) === "external") await restoreDurableAgentFiles(tx, owner, root);
       else await adoptAgentFiles(tx, owner);
       await invalidateAgentFileProjection(root);
-      const result = await materializeManagedBundleUnversioned(...args);
+      const materialized = await materializeManagedBundleUnversioned(...args);
       await persistDurableAgentFiles(tx, owner, root);
-      return result;
+      return materialized;
     });
+    if (fileDatesCache) {
+      invalidateManagedFileDates(fileDatesCache, args[0].companyId, args[0].id);
+    }
+    return result;
   }
 
   // Public managed reads use `FOR SHARE` when a local projection exists on disk
@@ -1106,7 +1210,7 @@ export function agentInstructionsService(db?: Db) {
   async function withProjection<T>(
     agent: AgentLike,
     write: boolean,
-    operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead) => Promise<T>,
+    operation: (current: AgentLike, connection?: Pick<Db, "select">, head?: DurableAgentFileHead, headGeneration?: string) => Promise<T>,
     managedDestination = false,
     durableRead?: (current: AgentLike, connection: Pick<Db, "select">, head: DurableAgentFileHead) => Promise<(() => Promise<T>) | null>,
     prefetchHeadForWarmRead = false,
@@ -1128,7 +1232,7 @@ export function agentInstructionsService(db?: Db) {
       db,
       { companyId: agent.companyId, id: agent.id },
       (current) => (agentInstructionsBundleMode(current) !== "external" ? resolveManagedInstructionsRoot(current) : null),
-      (tx, current, _root, head) => operation(current, tx, head),
+      (tx, current, _root, head, headGeneration) => operation(current, tx, head, headGeneration),
       runExclusive,
       durableRead ? (connection, current, _root, head) => durableRead(current, connection, head) : undefined,
       durableRead
@@ -1181,13 +1285,13 @@ export function agentInstructionsService(db?: Db) {
     const { normalizedPath, entry } = resolved;
     return async (): Promise<AgentInstructionsFileDetail> => {
       if (entry.size > MAX_INSTRUCTION_BYTES) {
-        const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, db!);
+        const dates = await lookupManagedFileDates(current, normalizedPath, entry.sha256, db!, head.generation);
         const summary = summarizeFile(relativePath, state.entryFile, entry.size, null, entry.sha256);
         return { ...summary, ...dates, content: "" };
       }
       const [bytes, dates] = await Promise.all([
         readDurableAgentFileBytes(current, entry, { maxBytes: MAX_INSTRUCTION_BYTES }),
-        lookupManagedFileDates(current, normalizedPath, entry.sha256, db!),
+        lookupManagedFileDates(current, normalizedPath, entry.sha256, db!, head.generation),
       ]);
       const summary = summarizeFile(relativePath, state.entryFile, bytes.length, bytes, entry.sha256);
       return { ...summary, ...dates, content: summary.binary ? "" : bytes.toString("utf8") };
@@ -1202,11 +1306,15 @@ export function agentInstructionsService(db?: Db) {
     readFile: (agent: AgentLike, relativePath: string) => withProjection(
       agent,
       false,
-      (current, connection) => readFile(current, relativePath, connection),
+      (current, connection, _head, headGeneration) => readFile(current, relativePath, connection, headGeneration),
       false,
       (current, connection, head) => readDurableFile(current, relativePath, connection, head),
     ),
-    updateBundle: (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed"),
+    updateBundle: async (agent: AgentLike, input: Parameters<typeof updateBundle>[1]) => {
+      const result = await withProjection(agent, true, current => updateBundle(current, input), input.mode === "managed");
+      if (fileDatesCache) invalidateManagedFileDates(fileDatesCache, agent.companyId, agent.id);
+      return result;
+    },
     writeFile,
     deleteFile,
     exportFiles: exportFilesForAgent,

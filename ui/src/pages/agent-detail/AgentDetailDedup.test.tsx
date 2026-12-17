@@ -496,4 +496,170 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     expect(mockAgentsApi.get).toHaveBeenCalledTimes(2);
     expect(container.querySelector("[data-agent-name]")?.getAttribute("data-agent-name")).toBe("Saved");
   });
+
+  it("coalesces concurrent slug/companyId vs undefined fetches, seeds both companyId and null alias keys, and avoids duplicate UUID fetches", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const agent = makeAgent({ companyId, urlKey: "codie", name: "Codie" });
+    let resolveFetch!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementationOnce(
+      () => new Promise<Agent>((resolve) => { resolveFetch = resolve; }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    // Two concurrent fetches for the same slug with scoped companyId vs undefined coalesce to 1 network request.
+    const scopedFetch = fetchAgentDetailWithAliases(queryClient, agent.urlKey, companyId);
+    const unscopedFetch = fetchAgentDetailWithAliases(queryClient, agent.urlKey, undefined);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    resolveFetch(agent);
+    await expect(Promise.all([scopedFetch, unscopedFetch])).resolves.toEqual([agent, agent]);
+
+    // All 4 alias keys (id + urlKey, scoped + null) are seeded.
+    expect(queryClient.getQueryData(agentDetailQueryKey(agent.id, companyId))).toEqual(agent);
+    expect(queryClient.getQueryData(agentDetailQueryKey(agent.id, null))).toEqual(agent);
+    expect(queryClient.getQueryData(agentDetailQueryKey(agent.urlKey, null))).toEqual(agent);
+
+    // Subsequent observers querying by UUID (with or without companyId) and useAgentLifecycleStatus
+    // without initialDataUpdatedAt all hit the seeded cache with 0 additional fetches.
+    function SecondaryObservers() {
+      const byUuidScoped = useQuery({
+        queryKey: agentDetailQueryKey(agent.id, companyId),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.id, companyId),
+        staleTime: 30_000,
+      });
+      const byUuidUnscoped = useQuery({
+        queryKey: agentDetailQueryKey(agent.id, undefined),
+        queryFn: () => fetchAgentDetailWithAliases(queryClient, agent.id, undefined),
+        staleTime: 30_000,
+      });
+      const lifecycle = useAgentLifecycleStatus(agent);
+      return (
+        <div
+          data-scoped={byUuidScoped.data?.name ?? ""}
+          data-unscoped={byUuidUnscoped.data?.name ?? ""}
+          data-lifecycle={lifecycle.data?.lifecycleState ?? ""}
+        />
+      );
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <SecondaryObservers />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-scoped]")?.getAttribute("data-scoped")).toBe("Codie");
+    expect(container.querySelector("[data-unscoped]")?.getAttribute("data-unscoped")).toBe("Codie");
+    expect(container.querySelector("[data-lifecycle]")?.getAttribute("data-lifecycle")).toBe("ready");
+  });
+
+  it("reuses fresh seeded agentDetailQueryKey in useAgentLifecycleStatus even when lifecycle key was not seeded", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    const agent = makeAgent({ companyId, urlKey: "codie", name: "Codie" });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+    queryClient.setQueryData(agentDetailQueryKey(agent.id, null), agent);
+
+    function LifecycleOnly() {
+      const lifecycle = useAgentLifecycleStatus(agent);
+      return <div data-lifecycle={lifecycle.data?.lifecycleState ?? ""} />;
+    }
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <LifecycleOnly />
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(0);
+    expect(container.querySelector("[data-lifecycle]")?.getAttribute("data-lifecycle")).toBe("ready");
+  });
+
+  it("forwards AbortSignal options on instructionsBundle, instructionsFile, and instructionCandidates", async () => {
+    const [{ agentsApi: realAgentsApi }, { api }] = await Promise.all([
+      vi.importActual<typeof import("@/api/agents")>("@/api/agents"),
+      vi.importActual<typeof import("@/api/client")>("@/api/client"),
+    ]);
+    const getSpy = vi.spyOn(api, "get").mockResolvedValue({} as never);
+    const controller = new AbortController();
+    const opts = { signal: controller.signal };
+    try {
+      await realAgentsApi.instructionsBundle("agent-1", "company-1", opts);
+      await realAgentsApi.instructionsFile("agent-1", "AGENTS.md", "company-1", opts);
+      await realAgentsApi.instructionCandidates("agent-1", "company-1", opts);
+
+      expect(getSpy).toHaveBeenNthCalledWith(
+        1,
+        "/agents/agent-1/instructions-bundle?companyId=company-1",
+        opts,
+      );
+      expect(getSpy).toHaveBeenNthCalledWith(
+        2,
+        "/agents/agent-1/instructions-bundle/file?path=AGENTS.md&companyId=company-1",
+        opts,
+      );
+      expect(getSpy).toHaveBeenNthCalledWith(
+        3,
+        "/agents/agent-1/instructions-bundle/candidates?companyId=company-1",
+        opts,
+      );
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("does not coalesce shortname fetches across different companies even when null-scoped cache holds another company's agent", async () => {
+    const companyA = "00000000-0000-4000-8000-0000000000a1";
+    const companyB = "00000000-0000-4000-8000-0000000000b2";
+    const agentA = makeAgent({ id: "00000000-0000-4000-8000-00000000000a", companyId: companyA, urlKey: "codie", name: "Codie A" });
+    const agentB = makeAgent({ id: "00000000-0000-4000-8000-00000000000b", companyId: companyB, urlKey: "codie", name: "Codie B" });
+
+    let resolveA!: (value: Agent) => void;
+    let resolveB!: (value: Agent) => void;
+    mockAgentsApi.get
+      .mockResolvedValueOnce(agentA)
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveA = resolve; }))
+      .mockImplementationOnce(() => new Promise<Agent>((resolve) => { resolveB = resolve; }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+
+    // 1. Load company A's codie first (seeds aliases and null-scoped cache).
+    await fetchAgentDetailWithAliases(queryClient, "codie", companyA);
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+
+    // 2. Company A starts a refresh while user switches to company B's codie.
+    const refreshA = fetchAgentDetailWithAliases(queryClient, "codie", companyA);
+    const loadB = fetchAgentDetailWithAliases(queryClient, "codie", companyB);
+
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(3);
+    expect(mockAgentsApi.get).toHaveBeenLastCalledWith("codie", companyB);
+
+    resolveA(agentA);
+    resolveB(agentB);
+    await expect(refreshA).resolves.toEqual(agentA);
+    await expect(loadB).resolves.toEqual(agentB);
+  });
 });
