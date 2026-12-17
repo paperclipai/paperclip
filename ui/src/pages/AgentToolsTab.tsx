@@ -353,15 +353,15 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   });
 
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(companyId),
-    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { signal }),
+    queryKey: [...queryKeys.tools.connections(companyId), "permissions"],
+    queryFn: ({ signal }) => toolsApi.listConnections(companyId, { view: "permissions", signal }),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
 
   const policiesQuery = useQuery({
-    queryKey: queryKeys.tools.policies(companyId),
-    queryFn: ({ signal }) => toolsApi.listPolicies(companyId, { signal }),
+    queryKey: [...queryKeys.tools.policies(companyId), { agentId: agent.id }],
+    queryFn: ({ signal }) => toolsApi.listPolicies(companyId, { agentId: agent.id, signal }),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -556,7 +556,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   const governingPolicies = useMemo(() => {
     const policies = policiesQuery.data?.policies ?? [];
     return policies
-      .map((policy, index) => ({ policy, order: index + 1 }))
+      .map((policy, index) => ({ policy, order: policy.order ?? index + 1 }))
       .filter(({ policy }) => policy.enabled && policyGovernsAgent(policy, agent.id));
   }, [policiesQuery.data?.policies, agent.id]);
 

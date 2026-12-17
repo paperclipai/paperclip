@@ -100,7 +100,8 @@ export type ToolCatalogResponse = { catalog: ToolCatalogEntry[] };
 export type ToolRuntimeSlotsResponse = { runtimeSlots: ToolRuntimeSlot[] };
 export type ToolRuntimeHealthResponse = ToolRuntimeHealthSummary;
 export type ToolTrustRulesResponse = { trustRules: ToolPolicy[] };
-export type ToolPoliciesResponse = { policies: ToolPolicy[] };
+export type ToolPolicyWithOrder = ToolPolicy & { order?: number };
+export type ToolPoliciesResponse = { policies: ToolPolicyWithOrder[] };
 export type ToolProfilesResponse = { profiles: ToolProfileWithDetails[] };
 export type ToolGalleryResponse = {
   apps: AppDefinition[];
@@ -399,9 +400,14 @@ export const toolsApi = {
     api.delete<ToolApplication>(`/tool-applications/${applicationId}`),
 
   // --- Connections ---
-  listConnections: (companyId: string, options?: RequestOptions) =>
-    options ? api.get<ToolConnectionsResponse>(`/companies/${companyId}/tools/connections`, options)
-      : api.get<ToolConnectionsResponse>(`/companies/${companyId}/tools/connections`),
+  listConnections: (companyId: string, options?: RequestOptions & { view?: "permissions" }) => {
+    const { view, ...requestOptions } = options ?? {};
+    const query = view ? `?view=${encodeURIComponent(view)}` : "";
+    const path = `/companies/${companyId}/tools/connections${query}`;
+    return Object.keys(requestOptions).length > 0
+      ? api.get<ToolConnectionsResponse>(path, requestOptions)
+      : api.get<ToolConnectionsResponse>(path);
+  },
   getConnection: (connectionId: string, options?: RequestOptions) =>
     api.get<ToolConnection>(`/tool-connections/${connectionId}`, options),
   // --- Installs (Phase 3b, PAP-13618): which agents carry this connection's
@@ -622,8 +628,14 @@ export const toolsApi = {
     api.get<ToolRuntimeSlot[]>(`/tool-gateway/runtime-slots?companyId=${encodeURIComponent(companyId)}`),
 
   // --- Policies (trust rules + decision simulator) ---
-  listPolicies: (companyId: string, options?: RequestOptions) =>
-    api.get<ToolPoliciesResponse>(`/companies/${companyId}/tools/policies`, options),
+  listPolicies: (companyId: string, options?: RequestOptions & { agentId?: string }) => {
+    const { agentId, ...requestOptions } = options ?? {};
+    const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
+    const path = `/companies/${companyId}/tools/policies${query}`;
+    return Object.keys(requestOptions).length > 0
+      ? api.get<ToolPoliciesResponse>(path, requestOptions)
+      : api.get<ToolPoliciesResponse>(path);
+  },
   createPolicy: (companyId: string, input: CreateToolPolicy) =>
     api.post<ToolPolicy>(`/companies/${companyId}/tools/policies`, input),
   reorderPolicies: (companyId: string, input: ReorderToolPolicies) =>

@@ -24,6 +24,7 @@ import {
   isAgentStatusAssignableToWork,
   isGitHubConnectorProfileId,
   isGoogleWorkspaceConnectorProfileId,
+  isUuidLike,
   TOOL_ACTION_REQUEST_STATUSES,
   type DeploymentExposure,
   type DeploymentMode,
@@ -81,6 +82,7 @@ import { validate } from "../middleware/validate.js";
 import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
+import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
@@ -2238,8 +2240,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const rawView = req.query.view;
+    if (rawView !== undefined && rawView !== "permissions") {
+      throw badRequest("Unsupported connections view");
+    }
+    const permissionsView = rawView === "permissions";
     const [{ connections, total }, canManageConnections] = await Promise.all([
-      svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
+      permissionsView
+        ? svc.listConnectionsPermissionsWithTotal(companyId)
+        : svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
       isToolConnectionManagerQuiet(req, companyId),
     ]);
     let visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
@@ -2255,9 +2264,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
       res.json({ connections: visible });
       return;
     }
-    if (isCloudSupportSession(req.actor)) {
+    if (!permissionsView && isCloudSupportSession(req.actor)) {
       // Support can see that Google is connected, never Google's own words
-      // about the owner's account.
+      // about the owner's account. (Permissions view already omits healthMessage/lastError.)
       const google = await googleConnectionIdsAmong(db, companyId, visible.map(connection => connection.id));
       visible = visible.map(connection => google.has(connection.id) ? { ...connection, healthMessage: null, lastError: null } : connection);
     }
@@ -3380,7 +3389,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json({ policies: await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId)) });
+    const rawAgentId = req.query.agentId;
+    let agentId: string | undefined;
+    if (rawAgentId !== undefined) {
+      if (typeof rawAgentId !== "string" || !isUuidLike(rawAgentId)) {
+        throw badRequest("Invalid agentId");
+      }
+      agentId = rawAgentId;
+    }
+    const visible = await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId));
+    res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
   });
 
   // Rules UI sentence slots map exactly onto policy selectors:

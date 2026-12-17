@@ -22,6 +22,7 @@ import { classifyRisk, normalizeToolDescriptor, type McpToolDescriptor } from ".
 export { classifyRisk, isGmailToolPermanentlyBlocked, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./tool-access/catalog/descriptors.js";
 import { toCatalogEntry } from "./tool-access/catalog/projection.js";
 import { toConnection, toConnectionInstall } from "./tool-access/connections/projection.js";
+import { listConnectionsPermissionsSnapshot, type ToolConnectionPermissionsView } from "./tool-access/connections/permissions-view.js";
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
@@ -5289,6 +5290,11 @@ export function toolAccessService(
       viewerUserId?: string,
     ): Promise<{ connections: ToolConnection[]; total: number }> =>
       listConnectionsSnapshot(companyId, viewerUserId),
+
+    listConnectionsPermissionsWithTotal: async (
+      companyId: string,
+    ): Promise<{ connections: ToolConnectionPermissionsView[]; total: number }> =>
+      listConnectionsPermissionsSnapshot(db, companyId),
 
     /**
      * Narrow connection projection for visibility checks (such as tool-icons),
