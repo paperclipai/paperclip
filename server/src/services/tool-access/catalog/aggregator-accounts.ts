@@ -312,9 +312,11 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
       ),
     }).returning();
     if (lease) {
+      let activeLeaseId = lease.id;
+      let activeCredentialKey = credentialKey;
       const updateLease = async (values: Partial<typeof toolConnectionAppSyncs.$inferInsert>) => {
         const updated = await db.update(toolConnectionAppSyncs).set({ ...values, updatedAt: new Date() })
-          .where(and(eq(toolConnectionAppSyncs.id, lease.id), eq(toolConnectionAppSyncs.leaseId, leaseId))).returning({ id: toolConnectionAppSyncs.id });
+          .where(and(eq(toolConnectionAppSyncs.id, activeLeaseId), eq(toolConnectionAppSyncs.leaseId, leaseId))).returning({ id: toolConnectionAppSyncs.id });
         if (!updated.length) throw conflict("App checks were replaced by a newer sync.");
       };
       const job = (async () => {
@@ -324,7 +326,32 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
             if (Date.now() - startedAt.getTime() > composioSyncLeaseMs) throw new Error("Sync deadline exceeded");
             await updateLease({});
             const current = await openComposioGateway(connectionId, actor);
-            if (current.credentialKey !== credentialKey) throw conflict("Composio credentials changed during sync.");
+            if (current.credentialKey !== activeCredentialKey) {
+              if (start > 0) throw conflict("Composio credentials changed during sync.");
+              const nextLease = await db.transaction(async tx => {
+                const [held] = await tx.select({ id: toolConnectionAppSyncs.id }).from(toolConnectionAppSyncs)
+                  .where(and(eq(toolConnectionAppSyncs.id, activeLeaseId), eq(toolConnectionAppSyncs.leaseId, leaseId))).for("update");
+                if (!held) throw conflict("App checks were replaced by a newer sync.");
+                const [acquired] = await tx.insert(toolConnectionAppSyncs).values({
+                  companyId: connection.companyId, connectionId, userId: aggregatorUserId(actor),
+                  credentialKey: current.credentialKey, leaseId, status: "syncing", total: toolkits.length, updatedAt: startedAt,
+                }).onConflictDoUpdate({
+                  target: [toolConnectionAppSyncs.companyId, toolConnectionAppSyncs.connectionId, toolConnectionAppSyncs.userId, toolConnectionAppSyncs.credentialKey],
+                  set: { leaseId, status: "syncing", checked: 0, total: toolkits.length, failed: 0, updatedAt: startedAt },
+                  setWhere: and(
+                    or(ne(toolConnectionAppSyncs.status, "syncing"), lt(toolConnectionAppSyncs.updatedAt, new Date(Date.now() - composioSyncLeaseMs))),
+                    force ? sql`true` : or(ne(toolConnectionAppSyncs.status, "ready"), isNull(toolConnectionAppSyncs.lastCompletedAt),
+                      lt(toolConnectionAppSyncs.lastCompletedAt, new Date(Date.now() - composioSyncTtlMs))),
+                  ),
+                }).returning();
+                await tx.delete(toolConnectionAppSyncs)
+                  .where(and(eq(toolConnectionAppSyncs.id, activeLeaseId), eq(toolConnectionAppSyncs.leaseId, leaseId)));
+                return acquired ?? null;
+              });
+              if (!nextLease) return;
+              activeLeaseId = nextLease.id;
+              activeCredentialKey = current.credentialKey;
+            }
             const batch = toolkits.slice(start, start + 32);
             const result = await current.checkBatch(batch.map(name => ({ name, action: "list" })), true);
             failed += result.failedToolkits.length;
@@ -333,12 +360,12 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
           await updateLease({ status: failed > 0 ? "error" : "ready", lastCompletedAt: new Date(), failed });
         } catch {
           const [activeLease] = await db.select({ id: toolConnectionAppSyncs.id }).from(toolConnectionAppSyncs)
-            .where(and(eq(toolConnectionAppSyncs.id, lease.id), eq(toolConnectionAppSyncs.leaseId, leaseId)));
+            .where(and(eq(toolConnectionAppSyncs.id, activeLeaseId), eq(toolConnectionAppSyncs.leaseId, leaseId)));
           if (!activeLease) return;
           // Preserve observations, but never present a failed check as current authorization.
           await db.update(toolConnectionAppSnapshots).set({ errorAt: new Date() }).where(and(
             eq(toolConnectionAppSnapshots.companyId, connection.companyId), eq(toolConnectionAppSnapshots.connectionId, connectionId),
-            eq(toolConnectionAppSnapshots.userId, aggregatorUserId(actor)), eq(toolConnectionAppSnapshots.credentialKey, credentialKey),
+            eq(toolConnectionAppSnapshots.userId, aggregatorUserId(actor)), eq(toolConnectionAppSnapshots.credentialKey, activeCredentialKey),
             lte(toolConnectionAppSnapshots.checkedAt, startedAt),
           ));
           await updateLease({ status: "error", failed }).catch(() => undefined);

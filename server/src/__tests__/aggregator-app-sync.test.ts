@@ -4,8 +4,9 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { companies, companyMemberships, connectionGrants, createDb, toolApplications, toolCatalogEntries, toolConnections, toolConnectionAppSnapshots } from "@paperclipai/db";
+import { companies, companyMemberships, connectionGrants, createDb, toolApplications, toolCatalogEntries, toolConnections, toolConnectionAppSnapshots, toolConnectionAppSyncs } from "@paperclipai/db";
 import { toolAccessService } from "../services/tool-access.js";
+import { createOAuthCredentialStore } from "../services/tool-access/oauth/credential-store.js";
 import { secretService } from "../services/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -478,5 +479,128 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     expect(freshCapture.queries.filter((q) => q.query.includes('"tool_connection_app_syncs"'))).toHaveLength(1);
     expect(freshCapture.queries.filter((q) => q.query.includes('"tool_connections"'))).toHaveLength(1);
     expect(freshCapture.queries.filter((q) => q.query.includes('"company_secret_versions"'))).toHaveLength(0);
+  });
+
+  it("transfers the Composio sync lease cleanly when background gateway opening refreshes an expired OAuth token", async () => {
+    const [company] = await db.insert(companies).values({ name: "Composio OAuth refresh test", issuePrefix: randomUUID().slice(0, 6).toUpperCase() }).returning();
+    const userId = randomUUID();
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: userId, membershipRole: "admin", status: "active" });
+    const [application] = await db.insert(toolApplications).values({ companyId: company.id, applicationKey: randomUUID(), name: "composio", type: "mcp_http", metadata: { sourceTemplateKey: "composio" } }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application.id,
+      uid: randomUUID(),
+      name: "Composio OAuth gateway",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      status: "active",
+      enabled: true,
+      credentialRefs: [],
+      credentialSecretRefs: [],
+      credentialDestinations: { endpoint: "https://composio.example", tokenEndpoint: "https://composio.example" },
+      config: {
+        sourceTemplateKey: "composio",
+        url: "https://composio.example/mcp",
+        oauth: {
+          provider: "composio",
+          clientId: "composio-client",
+          clientRegistrationSource: "cimd",
+          tokenUrl: "https://composio.example/token",
+        },
+      },
+    }).returning();
+    const oauthStore = createOAuthCredentialStore(db, secretService(db));
+    const accessRef = await oauthStore.createOrRotateOAuthSecret({
+      companyId: company.id,
+      connection,
+      configPath: "oauth.access_token",
+      label: "Composio access token",
+      value: "expired-access-token",
+    });
+    const refreshRef = await oauthStore.createOrRotateOAuthSecret({
+      companyId: company.id,
+      connection,
+      configPath: "oauth.refresh_token",
+      label: "Composio refresh token",
+      value: "valid-refresh-token",
+    });
+    const credentialSecretRefs = [accessRef, refreshRef];
+    await db.update(toolConnections).set({
+      credentialSecretRefs,
+    }).where(eq(toolConnections.id, connection.id));
+    await oauthStore.syncCredentialBindings(connection, credentialSecretRefs);
+    await db.insert(connectionGrants).values({
+      companyId: company.id,
+      connectionId: connection.id,
+      kind: "organization",
+      status: "active",
+      isDefault: true,
+      credentialSecretRefs,
+      providerTenant: { oauth: { accessTokenExpiresAt: new Date(Date.now() - 60_000).toISOString(), scopes: [] } },
+    });
+    await db.insert(toolCatalogEntries).values({
+      companyId: company.id,
+      connectionId: connection.id,
+      name: "COMPOSIO_MANAGE_CONNECTIONS",
+      toolName: "COMPOSIO_MANAGE_CONNECTIONS",
+      versionHash: "v1",
+      status: "active",
+      riskLevel: "read",
+    });
+
+    const actor = { actorType: "user" as const, actorId: userId };
+    let tokenRefreshed = false;
+    const mcpAuthHeaders: string[] = [];
+    const access = toolAccessService(db, {
+      composioAppToolkits: ["github"],
+      remoteHttpRequest: async (url, init) => {
+        if (String(url) === "https://composio.example/token") {
+          tokenRefreshed = true;
+          return Response.json({
+            access_token: "fresh-access-token",
+            refresh_token: "rotated-refresh-token",
+            token_type: "Bearer",
+            expires_in: 3600,
+          });
+        }
+        mcpAuthHeaders.push(new Headers(init.headers).get("Authorization") ?? "");
+        const rpc = init.body ? JSON.parse(String(init.body)) : undefined;
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                results: {
+                  github: {
+                    toolkit: "github",
+                    status: "active",
+                    active_connection: true,
+                    accounts: [{ id: "acct-oauth-1", status: "ACTIVE", alias: "refreshed-user" }],
+                  },
+                },
+              }),
+            }],
+          },
+        });
+      },
+    });
+
+    const started = await access.syncAggregatorApps(connection.id, false, actor);
+    expect(started.sync.status).toBe("syncing");
+
+    await vi.waitFor(async () => {
+      const current = await access.listAggregatorApps(connection.id, actor);
+      expect(current.sync.status).toBe("ready");
+      expect(current.apps[0]).toMatchObject({ provider: "composio", toolkit: "github", status: "connected" });
+    }, { timeout: 5000 });
+
+    expect(tokenRefreshed).toBe(true);
+    expect(mcpAuthHeaders).toContain("Bearer fresh-access-token");
+    const syncRows = await db.select().from(toolConnectionAppSyncs).where(eq(toolConnectionAppSyncs.connectionId, connection.id));
+    expect(syncRows).toHaveLength(1);
+    expect(syncRows[0]?.status).toBe("ready");
   });
 });
