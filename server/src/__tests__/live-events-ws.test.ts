@@ -293,7 +293,7 @@ describe("setupLiveEventsWebSocketServer", () => {
         id: "key-1",
         agentId: "agent-1",
         companyId: "company-1",
-        responsibleUserId: null,
+        responsibleUserId: "user-1",
         scopeConfig: null,
         expiresAt: new Date(Date.now() - 60_000),
         revokedAt: null,
@@ -304,6 +304,23 @@ describe("setupLiveEventsWebSocketServer", () => {
       await authorizeUpgrade(expired.db as never, req, "company-1", { deploymentMode: "authenticated" }),
     ).toBeNull();
     expect(expired.update).not.toHaveBeenCalled();
+
+    const missingResponsibleUser = makeAgentUpgradeDb(
+      {
+        id: "key-1",
+        agentId: "agent-1",
+        companyId: "company-1",
+        responsibleUserId: null,
+        scopeConfig: null,
+        expiresAt: new Date(Date.now() + 60_000),
+        revokedAt: null,
+      },
+      { id: "agent-1", companyId: "company-1", status: "idle", lifecycleHolds: [] },
+    );
+    expect(
+      await authorizeUpgrade(missingResponsibleUser.db as never, req, "company-1", { deploymentMode: "authenticated" }),
+    ).toBeNull();
+    expect(missingResponsibleUser.update).not.toHaveBeenCalled();
 
     for (const badAgent of [
       { id: "agent-1", companyId: "company-1", status: "terminated", lifecycleHolds: [] },
@@ -317,7 +334,7 @@ describe("setupLiveEventsWebSocketServer", () => {
           id: "key-1",
           agentId: "agent-1",
           companyId: "company-1",
-          responsibleUserId: null,
+          responsibleUserId: "user-1",
           scopeConfig: null,
           expiresAt: new Date(Date.now() + 60_000),
           revokedAt: null,
@@ -413,6 +430,31 @@ describe("setupLiveEventsWebSocketServer", () => {
       { deploymentMode: "authenticated", resolveSessionFromHeaders },
     );
     expect(sameOrigin).toMatchObject({
+      companyId: "company-1",
+      actorType: "board",
+      actorId: "user-1",
+    });
+
+    const behindTrustedProxy = await authorizeUpgrade(
+      makeSessionDb() as never,
+      createUpgradeRequest({
+        headers: {
+          host: "127.0.0.1:3100",
+          "x-forwarded-host": "proxy.paperclip.example",
+          "x-forwarded-proto": "https",
+          origin: "https://proxy.paperclip.example",
+          cookie: "paperclip.session_token=secret",
+        },
+        socket: { remoteAddress: "127.0.0.1" } as never,
+      }),
+      "company-1",
+      {
+        deploymentMode: "authenticated",
+        trustProxy: "loopback",
+        resolveSessionFromHeaders,
+      },
+    );
+    expect(behindTrustedProxy).toMatchObject({
       companyId: "company-1",
       actorType: "board",
       actorId: "user-1",

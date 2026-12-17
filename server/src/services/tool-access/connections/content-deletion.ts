@@ -25,10 +25,16 @@ import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
-import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutFreeText, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
+import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
 import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
 import { forgetRunSessions, RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
+import {
+  forgetRunInteractions,
+  runInteractionsRemainSql,
+  taintedContinuationForConnectionSql,
+  taintedContinuationForIssueSql,
+} from "./interaction-content-deletion.js";
 import {
   initialContentDeletionProgress,
   nextPhase,
@@ -158,7 +164,8 @@ function runsCallingConnectionSql(scope: Scope & { connectionId: string; cutoff:
       or (${heartbeatRuns.issueId} in (select ${toolActionRequests.issueId} from ${toolActionRequests}
             join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId} where ${calls})
         and ${heartbeatRuns.contextSnapshot}->'toolActionRequestIds' ?| array(select ${toolActionRequests.id}::text from ${toolActionRequests}
-            join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId} where ${calls})))`;
+            join ${toolInvocations} on ${toolInvocations.id} = ${toolActionRequests.invocationId} where ${calls}))
+      or ${taintedContinuationForConnectionSql(scope.connectionId)})`;
 }
 
 export function runUsedToolsSql(companyId: string): SQL {
@@ -167,410 +174,12 @@ export function runUsedToolsSql(companyId: string): SQL {
     or coalesce(${heartbeatRuns.contextSnapshot} ? 'toolActionRequestIds', false))`;
 }
 
-function runInteractionsRemainSql(runId: SQL, companyId: SQL): SQL {
-  return sql`exists (select 1 from ${issueThreadInteractions} interaction
-    where interaction.company_id = ${companyId}
-      and interaction.kind <> 'connection_intent'
-      and (
-        (interaction.source_run_id = ${runId}
-          and (interaction.title is not null
-            or interaction.summary is not null
-            or not coalesce(interaction.payload ? ${RUN_CONTENT_DELETED_MARKER}, false)
-            or (interaction.result is not null and not coalesce(interaction.result ? ${RUN_CONTENT_DELETED_MARKER}, false))))
-        or (interaction.resolved_by_run_id = ${runId}
-          and interaction.result is not null
-          and not coalesce(interaction.result ? ${RUN_CONTENT_DELETED_MARKER}, false))
-      ))`;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function scrubInteractionTarget(target: unknown): unknown {
-  if (!isPlainRecord(target)) return target;
-  return {
-    ...target,
-    ...(target.label != null ? { label: DELETED_TEXT } : {}),
-    ...(typeof target.href === "string" && /^https?:\/\//i.test(target.href) ? { href: null } : {}),
-  };
-}
-
-function scrubInteractionPayload(kind: string, payload: Record<string, unknown>, deletedAt: string): Record<string, unknown> {
-  switch (kind) {
-    case "request_decision_view":
-      return {
-        ...payload,
-        prompt: DELETED_TEXT,
-        html: `<p>${DELETED_TEXT}</p>`,
-        data: null,
-        media: null,
-        submitLabel: null,
-        cancelLabel: null,
-        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target) } : {}),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    case "ask_user_questions": {
-      const next: Record<string, unknown> = {
-        ...payload,
-        title: null,
-        submitLabel: null,
-        questions: Array.isArray(payload.questions)
-          ? payload.questions.map((question) =>
-              isPlainRecord(question)
-                ? {
-                    ...question,
-                    prompt: DELETED_TEXT,
-                    ...(question.helpText !== undefined ? { helpText: null } : {}),
-                    options: Array.isArray(question.options)
-                      ? question.options.map((option) =>
-                          isPlainRecord(option)
-                            ? {
-                                ...option,
-                                label: DELETED_TEXT,
-                                ...(option.description !== undefined ? { description: null } : {}),
-                              }
-                            : option,
-                        )
-                      : question.options,
-                  }
-                : question,
-            )
-          : payload.questions,
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-      if (isPlainRecord(payload.questionSet)) {
-        const nextQuestionSet: Record<string, unknown> = { ...payload.questionSet };
-        if (nextQuestionSet.title !== undefined) nextQuestionSet.title = DELETED_TEXT;
-        if (nextQuestionSet.description !== undefined) nextQuestionSet.description = DELETED_TEXT;
-        delete nextQuestionSet.submitLabel;
-        if (Array.isArray(payload.questionSet.questions)) {
-          nextQuestionSet.questions = payload.questionSet.questions.map((question) => {
-            if (!isPlainRecord(question)) return question;
-            const nextQuestion: Record<string, unknown> = { ...question, prompt: DELETED_TEXT };
-            delete nextQuestion.header;
-            delete nextQuestion.helpText;
-            delete nextQuestion.initialText;
-            if (Array.isArray(question.options)) {
-              nextQuestion.options = question.options.map((option) => {
-                if (!isPlainRecord(option)) return option;
-                const nextOption: Record<string, unknown> = { ...option, label: DELETED_TEXT };
-                delete nextOption.description;
-                return nextOption;
-              });
-            }
-            if (isPlainRecord(question.customAnswer)) {
-              nextQuestion.customAnswer = { enabled: Boolean(question.customAnswer.enabled) };
-            }
-            if (isPlainRecord(question.textValidation)) {
-              const nextValidation: Record<string, unknown> = { ...question.textValidation };
-              delete nextValidation.pattern;
-              nextQuestion.textValidation = nextValidation;
-            }
-            return nextQuestion;
-          });
-        }
-        next.questionSet = nextQuestionSet;
-      }
-      return next;
-    }
-    case "request_item_verdicts":
-      return {
-        ...payload,
-        prompt: DELETED_TEXT,
-        detailsMarkdown: null,
-        reasonLabel: null,
-        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target) } : {}),
-        items: Array.isArray(payload.items)
-          ? payload.items.map((item) =>
-              isPlainRecord(item)
-                ? {
-                    ...item,
-                    label: DELETED_TEXT,
-                    description: null,
-                    previewMarkdown: null,
-                    ...(typeof item.href === "string" && /^https?:\/\//i.test(item.href) ? { href: null } : {}),
-                    ...(item.target !== undefined ? { target: scrubInteractionTarget(item.target) } : {}),
-                  }
-                : item,
-            )
-          : payload.items,
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    case "suggest_tasks":
-      return {
-        ...payload,
-        tasks: Array.isArray(payload.tasks)
-          ? payload.tasks.map((task) =>
-              isPlainRecord(task)
-                ? {
-                    ...task,
-                    title: DELETED_TEXT,
-                    ...(task.description !== undefined ? { description: null } : {}),
-                    ...(task.billingCode !== undefined ? { billingCode: null } : {}),
-                    ...(task.labels !== undefined ? { labels: [] } : {}),
-                  }
-                : task,
-            )
-          : payload.tasks,
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    case "request_confirmation":
-    case "request_checkbox_confirmation":
-      return {
-        ...payload,
-        prompt: DELETED_TEXT,
-        detailsMarkdown: null,
-        acceptLabel: null,
-        rejectLabel: null,
-        rejectReasonLabel: null,
-        declineReasonPlaceholder: null,
-        ...(payload.target !== undefined ? { target: scrubInteractionTarget(payload.target) } : {}),
-        ...(Array.isArray(payload.options)
-          ? {
-              options: payload.options.map((option) =>
-                isPlainRecord(option)
-                  ? { ...option, label: DELETED_TEXT, description: null }
-                  : option,
-              ),
-            }
-          : {}),
-        ...(isPlainRecord(payload.toolAction)
-          ? {
-              toolAction: {
-                ...payload.toolAction,
-                previewMarkdown: typeof payload.toolAction.previewMarkdown === "string" ? DELETED_TEXT : null,
-                argumentsSummaryJson: typeof payload.toolAction.argumentsSummaryJson === "string" ? "" : null,
-              },
-            }
-          : {}),
-        ...(isPlainRecord(payload.secretProposal)
-          ? {
-              secretProposal: {
-                ...payload.secretProposal,
-                justification: DELETED_TEXT,
-              },
-            }
-          : {}),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    default:
-      return {
-        ...(withoutFreeText(payload) as Record<string, unknown>),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-  }
-}
-
-function scrubInteractionResult(
-  kind: string,
-  result: unknown,
-  deletedAt: string,
-): Record<string, unknown> | null {
-  if (!isPlainRecord(result)) return null;
-  switch (kind) {
-    case "request_decision_view": {
-      const next: Record<string, unknown> = {
-        ...result,
-        summary: null,
-        reason: null,
-        ...(result.staleTarget !== undefined ? { staleTarget: scrubInteractionTarget(result.staleTarget) } : {}),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-      delete next.value;
-      return next;
-    }
-    case "ask_user_questions": {
-      const next: Record<string, unknown> = {
-        ...result,
-        ...(result.reason !== undefined ? { reason: null } : {}),
-        ...(result.cancellationReason !== undefined ? { cancellationReason: null } : {}),
-        ...(result.summaryMarkdown !== undefined ? { summaryMarkdown: null } : {}),
-        answers: Array.isArray(result.answers)
-          ? result.answers.map((answer) =>
-              isPlainRecord(answer)
-                ? {
-                    ...answer,
-                    ...(answer.otherText !== undefined ? { otherText: null } : {}),
-                  }
-                : answer,
-            )
-          : result.answers,
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-      delete next.workLookup;
-      return next;
-    }
-    case "request_item_verdicts":
-      return {
-        ...result,
-        reason: null,
-        ...(result.staleTarget !== undefined ? { staleTarget: scrubInteractionTarget(result.staleTarget) } : {}),
-        items: Array.isArray(result.items)
-          ? result.items.map((item) => (isPlainRecord(item) ? { ...item, reason: null } : item))
-          : result.items,
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    case "suggest_tasks":
-      return {
-        ...result,
-        ...(result.reason !== undefined ? { reason: null } : {}),
-        ...(result.rejectionReason !== undefined ? { rejectionReason: null } : {}),
-        ...(Array.isArray(result.createdTasks)
-          ? {
-              createdTasks: result.createdTasks.map((task) =>
-                isPlainRecord(task)
-                  ? { ...task, ...(task.title != null ? { title: DELETED_TEXT } : {}) }
-                  : task,
-              ),
-            }
-          : {}),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    case "request_confirmation":
-    case "request_checkbox_confirmation":
-      return {
-        ...result,
-        reason: null,
-        ...(result.staleTarget !== undefined ? { staleTarget: scrubInteractionTarget(result.staleTarget) } : {}),
-        ...(isPlainRecord(result.toolAction)
-          ? {
-              toolAction: {
-                ...result.toolAction,
-                resultSummary: null,
-                errorMessage: null,
-                resultHref: null,
-              },
-            }
-          : {}),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-    default:
-      return {
-        ...(withoutFreeText(result) as Record<string, unknown>),
-        [RUN_CONTENT_DELETED_MARKER]: deletedAt,
-      };
-  }
-}
-
-function readRunSessionIds(resultJson: unknown): string[] {
-  if (!isPlainRecord(resultJson)) return [];
-  return [resultJson.sessionId, resultJson.session_id].flatMap((value) =>
-    typeof value === "string" && value ? [value] : [],
-  );
-}
-
-async function forgetRunInteractions(
-  tx: Db,
-  companyId: string,
-  run: { id: string; changed: boolean },
-  row: {
-    agentId: string;
-    createdAt: Date;
-    sessionIdBefore: string | null;
-    sessionIdAfter: string | null;
-    resultJson: unknown;
-  },
-  deletedAt: string,
-) {
-  const sessionIds = [
-    ...new Set(
-      [row.sessionIdBefore, row.sessionIdAfter, ...readRunSessionIds(row.resultJson)].flatMap((id) =>
-        id ? [id] : [],
-      ),
-    ),
-  ];
-  let sameSessionRunIds: string[] = [];
-  if (sessionIds.length > 0) {
-    const ids = sql`array[${sql.join(sessionIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
-    const continuations = await tx
-      .select({ id: heartbeatRuns.id })
-      .from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, row.agentId),
-        sql`${heartbeatRuns.createdAt} >= ${row.createdAt.toISOString()}::timestamptz`,
-        settledRunSql(sql`${heartbeatRuns.id}`),
-        sql`(${heartbeatRuns.sessionIdBefore} = any(${ids}) or ${heartbeatRuns.sessionIdAfter} = any(${ids})
-          or ${heartbeatRuns.resultJson}->>'sessionId' = any(${ids}) or ${heartbeatRuns.resultJson}->>'session_id' = any(${ids}))`,
-      ));
-    sameSessionRunIds = continuations.map((entry) => entry.id);
-  }
-  const targetRunIds = [...new Set([run.id, ...sameSessionRunIds])];
-  const targetSet = new Set(targetRunIds);
-  const interactions = await tx
-    .select({
-      id: issueThreadInteractions.id,
-      kind: issueThreadInteractions.kind,
-      sourceRunId: issueThreadInteractions.sourceRunId,
-      resolvedByRunId: issueThreadInteractions.resolvedByRunId,
-      title: issueThreadInteractions.title,
-      summary: issueThreadInteractions.summary,
-      payload: issueThreadInteractions.payload,
-      result: issueThreadInteractions.result,
-    })
-    .from(issueThreadInteractions)
-    .where(and(
-      eq(issueThreadInteractions.companyId, companyId),
-      sql`${issueThreadInteractions.kind} <> 'connection_intent'`,
-      or(
-        inArray(issueThreadInteractions.sourceRunId, targetRunIds),
-        inArray(issueThreadInteractions.resolvedByRunId, targetRunIds),
-      ),
-    ))
-    .for("update");
-  for (const interaction of interactions) {
-    const sourceTainted = Boolean(interaction.sourceRunId && targetSet.has(interaction.sourceRunId));
-    const resolverTainted = Boolean(interaction.resolvedByRunId && targetSet.has(interaction.resolvedByRunId));
-    const payloadAlreadyDeleted = isPlainRecord(interaction.payload) && typeof interaction.payload[RUN_CONTENT_DELETED_MARKER] === "string";
-    const resultAlreadyDeleted = interaction.result === null
-      || (isPlainRecord(interaction.result) && typeof interaction.result[RUN_CONTENT_DELETED_MARKER] === "string");
-    const needsSourceScrub = sourceTainted && (
-      interaction.title !== null
-      || interaction.summary !== null
-      || !payloadAlreadyDeleted
-      || !resultAlreadyDeleted
-    );
-    const needsResolverScrub = resolverTainted && !resultAlreadyDeleted;
-    if (!needsSourceScrub && !needsResolverScrub) continue;
-
-    await tx
-      .update(issueThreadInteractions)
-      .set({
-        ...(sourceTainted ? { title: null, summary: null } : {}),
-        ...(sourceTainted && isPlainRecord(interaction.payload)
-          ? {
-              payload: scrubInteractionPayload(
-                interaction.kind,
-                interaction.payload,
-                deletedAt,
-              ) as unknown as typeof issueThreadInteractions.$inferInsert["payload"],
-            }
-          : {}),
-        ...((sourceTainted || resolverTainted) && interaction.result !== null
-          ? {
-              result: scrubInteractionResult(
-                interaction.kind,
-                interaction.result,
-                deletedAt,
-              ) as unknown as typeof issueThreadInteractions.$inferInsert["result"],
-            }
-          : {}),
-      })
-      .where(and(
-        eq(issueThreadInteractions.id, interaction.id),
-        eq(issueThreadInteractions.companyId, companyId),
-      ));
-    run.changed = true;
-  }
-}
-
 export function runsWithStoredContentSql(scope: Scope): SQL {
   const resultText = sql.join(RESULT_TEXT_KEYS.map((key) =>
     sql.raw(`jsonb_path_exists(coalesce("heartbeat_runs"."result_json", '{}'::jsonb), 'lax $.**.${key} ? (@.type() == "string" && @ != "" && @ != "${DELETED_TEXT}")')`)), sql` or `);
   const inScope = scope.connectionId && scope.cutoff
     ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
-    : sql`${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) and ${runUsedToolsSql(scope.companyId)}`;
+    : sql`((${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) and ${runUsedToolsSql(scope.companyId)}) or ${taintedContinuationForIssueSql(scope.issueId)})`;
   const answerCopiesRemainSql = sql`((jsonb_path_exists(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), 'lax $.** ? (@.schema == "paperclip.run_result.v1")')
       and not coalesce(${heartbeatRuns.resultJson} ? ${RUN_ANSWER_COPIES_DELETED_MARKER}, false))
     or (jsonb_typeof(${heartbeatRuns.runnerProfileJson} -> 'sessionCheckpoint') = 'object'
@@ -1015,7 +624,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
     return saved.length > 0;
   }
 
-  async function finishRun(tx: Db, companyId: string, run: RunInProgress) {
+  async function finishRun(tx: Db, scope: Scope, progress: Progress, run: RunInProgress) {
+    const companyId = scope.companyId;
     const [row] = await tx
       .select({
         agentId: heartbeatRuns.agentId,
@@ -1051,7 +661,8 @@ export function createConnectionContentDeletion(db: Db, deps: {
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, companyId)));
     await forgetRunInTrainingExamples(tx, companyId, run);
     await forgetRunCopies(tx, companyId, run, row);
-    await forgetRunInteractions(tx, companyId, run, row, deletedAt);
+    const { unsettledContinuationCount } = await forgetRunInteractions(tx, scope, run, row, deletedAt);
+    progress.counts.runsInProgress += unsettledContinuationCount;
     if (await forgetRunSessions(tx, companyId, run.id, row)) run.changed = true;
   }
 
@@ -1107,7 +718,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       return false;
     }
     if (!(await runEventPage(tx, scope.companyId, run))) return false;
-    await finishRun(tx, scope.companyId, run);
+    await finishRun(tx, scope, progress, run);
     run.stage = "log";
     return false;
   }
@@ -1199,7 +810,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       where ${toolActionRequests.companyId} = ${scope.companyId} and ${calls})`;
     const runsInScope = scope.connectionId && scope.cutoff
       ? runsCallingConnectionSql({ ...scope, connectionId: scope.connectionId, cutoff: scope.cutoff })
-      : sql`${heartbeatRuns.id} = any(${uuidList(scope.runIds)})`;
+      : sql`(${heartbeatRuns.id} = any(${uuidList(scope.runIds)}) or ${taintedContinuationForIssueSql(scope.issueId)})`;
     const [open] = await tx.execute<{ count: number }>(sql`select (
       (select count(*) from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${scope.companyId}
         and ${runsInScope} and not ${settledRunSql(sql`${heartbeatRuns.id}`)})

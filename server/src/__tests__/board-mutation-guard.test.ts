@@ -212,14 +212,25 @@ describe("boardMutationGuard", () => {
       .set("Origin", "http://board.paperclip.example")
       .send({ ok: true });
     expect(downgradeRes.status).toBe(403);
+
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "http://board.paperclip.example");
+    const misconfiguredHttpPublicUrlRes = await request(app)
+      .post("/mutate")
+      .set("Host", "127.0.0.1")
+      .set("X-Forwarded-Host", "board.paperclip.example")
+      .set("X-Forwarded-Proto", "https")
+      .set("Origin", "http://board.paperclip.example")
+      .send({ ok: true });
+    expect(misconfiguredHttpPublicUrlRes.status).toBe(403);
   });
 
-  it("validates WebSocket upgrade Origin with trustedWebSocketUpgradeOrigin", () => {
-    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://app.paperclip.example");
+  it("validates WebSocket upgrade Origin with trustedWebSocketUpgradeOrigin across TRUST_PROXY and PAPERCLIP_ALLOWED_HOSTNAMES", () => {
     const checkWsOrigin = (guardModule as Record<string, unknown>).trustedWebSocketUpgradeOrigin as
-      | ((req: unknown, opts?: { allowedHostnames?: readonly string[] }) => string | null)
+      | ((req: unknown, opts?: { allowedHostnames?: readonly string[]; trustProxy?: unknown }) => string | null)
       | undefined;
     expect(checkWsOrigin).toEqual(expect.any(Function));
+
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://app.paperclip.example");
     expect(
       checkWsOrigin!({ headers: { host: "app.paperclip.example", origin: "https://app.paperclip.example" } }),
     ).toBe("https://app.paperclip.example");
@@ -229,10 +240,48 @@ describe("boardMutationGuard", () => {
     expect(
       checkWsOrigin!({ headers: { host: "app.paperclip.example", origin: "http://app.paperclip.example" } }),
     ).toBeNull();
+
+    vi.unstubAllEnvs();
+    vi.stubEnv("TRUST_PROXY", "loopback");
     expect(
-      checkWsOrigin!({ headers: { host: "internal:3100", origin: "https://custom.paperclip.example" } }, {
-        allowedHostnames: ["custom.paperclip.example"],
+      checkWsOrigin!({
+        headers: {
+          host: "127.0.0.1:3100",
+          "x-forwarded-host": "proxy.paperclip.example",
+          "x-forwarded-proto": "https",
+          origin: "https://proxy.paperclip.example",
+        },
+        socket: { remoteAddress: "127.0.0.1" },
       }),
-    ).toBe("https://custom.paperclip.example");
+    ).toBe("https://proxy.paperclip.example");
+    expect(
+      checkWsOrigin!({
+        headers: {
+          host: "127.0.0.1:3100",
+          "x-forwarded-host": "proxy.paperclip.example",
+          "x-forwarded-proto": "https",
+          origin: "http://proxy.paperclip.example",
+        },
+        socket: { remoteAddress: "127.0.0.1" },
+      }),
+    ).toBeNull();
+    expect(
+      checkWsOrigin!({
+        headers: {
+          host: "internal.service:3100",
+          "x-forwarded-host": "spoofed.paperclip.example",
+          "x-forwarded-proto": "https",
+          origin: "https://spoofed.paperclip.example",
+        },
+        socket: { remoteAddress: "198.51.100.25" },
+      }),
+    ).toBeNull();
+
+    vi.stubEnv("PAPERCLIP_ALLOWED_HOSTNAMES", "allowed.paperclip.example, second.paperclip.example");
+    expect(
+      checkWsOrigin!({
+        headers: { host: "internal:80", origin: "https://allowed.paperclip.example" },
+      }),
+    ).toBe("https://allowed.paperclip.example");
   });
 });

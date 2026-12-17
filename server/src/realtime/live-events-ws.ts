@@ -3,7 +3,11 @@ import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
-import { trustedWebSocketUpgradeOrigin } from "../middleware/board-mutation-guard.js";
+import { agentApiKeyAuthenticationQuery } from "../middleware/auth.js";
+import {
+  trustedWebSocketUpgradeOrigin,
+  type TrustProxyPolicy,
+} from "../middleware/board-mutation-guard.js";
 import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-credential";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
@@ -96,6 +100,7 @@ const liveEventsActiveApiKeyStatement = preparedStatement((db: Db) =>
         eq(agentApiKeys.id, sql.placeholder("apiKeyId")),
         isNull(agentApiKeys.revokedAt),
         sql`(${agentApiKeys.expiresAt} is null or ${agentApiKeys.expiresAt} > now())`,
+        sql`coalesce(btrim(${agentApiKeys.responsibleUserId}), '') <> ''`,
         sql`${agents.status} not in ('terminated', 'pending_approval')`,
         sql`not (coalesce(${agents.lifecycleHolds}, '[]'::jsonb) @> '["setup"]'::jsonb)`,
       ),
@@ -266,6 +271,7 @@ export async function authorizeUpgrade(
   opts: {
     deploymentMode: DeploymentMode;
     allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
@@ -312,9 +318,13 @@ export async function authorizeUpgrade(
       return null;
     }
 
+    const originCheckOpts = {
+      allowedHostnames: opts.allowedHostnames,
+      trustProxy: opts.trustProxy,
+    };
     if (
       req.headers.origin !== undefined
-      && !trustedWebSocketUpgradeOrigin(req, { allowedHostnames: opts.allowedHostnames })
+      && !trustedWebSocketUpgradeOrigin(req, originCheckOpts)
     ) {
       return null;
     }
@@ -323,7 +333,7 @@ export async function authorizeUpgrade(
     const userId = session?.user?.id;
     if (!userId) return null;
 
-    if (!trustedWebSocketUpgradeOrigin(req, { allowedHostnames: opts.allowedHostnames })) {
+    if (!trustedWebSocketUpgradeOrigin(req, originCheckOpts)) {
       return null;
     }
 
@@ -357,33 +367,18 @@ export async function authorizeUpgrade(
   }
 
   const tokenHash = hashToken(token);
-  const key = await db
-    .select()
-    .from(agentApiKeys)
-    .where(and(eq(agentApiKeys.keyHash, tokenHash), isNull(agentApiKeys.revokedAt)))
+  const key = await agentApiKeyAuthenticationQuery(db, tokenHash)
     .then((rows) => rows[0] ?? null);
 
+  const responsibleUserId = typeof key?.responsibleUserId === "string" ? key.responsibleUserId.trim() : "";
   if (
     !key
     || key.companyId !== companyId
     || key.scopeConfig
+    || !responsibleUserId
     || (key.expiresAt && key.expiresAt.getTime() <= Date.now())
+    || !isAgentRecordAuthenticable(key.agentRecord, companyId)
   ) {
-    return null;
-  }
-
-  const agentRecord = await db
-    .select({
-      companyId: agents.companyId,
-      status: agents.status,
-      lifecycleHolds: agents.lifecycleHolds,
-    })
-    .from(agents)
-    .where(eq(agents.id, key.agentId))
-    .limit(1)
-    .then((rows) => rows[0] ?? null);
-
-  if (!isAgentRecordAuthenticable(agentRecord, companyId)) {
     return null;
   }
 
@@ -397,7 +392,7 @@ export async function authorizeUpgrade(
     actorType: "agent",
     actorId: key.agentId,
     apiKeyId: key.id,
-    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: key.responsibleUserId },
+    actor: { type: "agent", agentId: key.agentId, companyId, source: "agent_key", onBehalfOfUserId: responsibleUserId },
   };
 }
 
@@ -407,6 +402,7 @@ export function setupLiveEventsWebSocketServer(
   opts: {
     deploymentMode: DeploymentMode;
     allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
     subscribeInvalidation?: (companyId: string, resync: () => void) => () => void;
     resolveSessionFromHeaders?: (headers: Headers) => Promise<BetterAuthSessionResult | null>;
     /**
@@ -490,12 +486,17 @@ export function setupLiveEventsWebSocketServer(
               id: agentApiKeys.id,
               agentId: agentApiKeys.agentId,
               companyId: agentApiKeys.companyId,
+              responsibleUserId: agentApiKeys.responsibleUserId,
               expiresAt: agentApiKeys.expiresAt,
             })
             .from(agentApiKeys)
             .where(and(eq(agentApiKeys.id, context!.apiKeyId), isNull(agentApiKeys.revokedAt)))
             .limit(1);
-          if (!activeKey || (activeKey.expiresAt && activeKey.expiresAt.getTime() <= Date.now())) {
+          if (
+            !activeKey
+            || !activeKey.responsibleUserId?.trim()
+            || (activeKey.expiresAt && activeKey.expiresAt.getTime() <= Date.now())
+          ) {
             return false;
           }
           const [activeAgent] = await db
@@ -754,6 +755,8 @@ export function setupLiveEventsWebSocketServer(
     // socket close must not make its accepted database writes disappear.
     void trackIdleWork(authorizeUpgrade(db, req, companyId, {
       deploymentMode: opts.deploymentMode,
+      allowedHostnames: opts.allowedHostnames,
+      trustProxy: opts.trustProxy,
       resolveSessionFromHeaders: opts.resolveSessionFromHeaders,
       resolveCloudActor: opts.resolveCloudActor,
     })

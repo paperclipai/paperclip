@@ -1,5 +1,6 @@
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
-import type { Request, RequestHandler } from "express";
+import express, { type Request, type RequestHandler } from "express";
+import { applyTrustProxy, parseTrustProxyEnv, type TrustProxyValue } from "./trust-proxy.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const DEFAULT_DEV_ORIGINS = [
@@ -62,11 +63,69 @@ function readHeader(req: OriginCheckRequestLike, name: string): string | undefin
   return firstHeaderValue(raw);
 }
 
-function isTrustedProxyPeer(req: OriginCheckRequestLike): boolean {
+export type TrustProxyPolicy =
+  | TrustProxyValue
+  | string
+  | ((address: string, hop: number) => boolean);
+
+let cachedEnvTrustProxyRaw: string | undefined;
+let cachedEnvTrustProxyFn: ((address: string, hop: number) => boolean) | undefined;
+
+function compileTrustProxyValue(
+  value: TrustProxyValue | string | undefined,
+): ((address: string, hop: number) => boolean) | undefined {
+  const normalized = typeof value === "string" ? parseTrustProxyEnv(value) : value;
+  if (normalized === undefined || normalized === false) return undefined;
+  const compilerApp = express();
+  applyTrustProxy(compilerApp, normalized);
+  const compiled = compilerApp.get("trust proxy fn");
+  return typeof compiled === "function"
+    ? (compiled as (address: string, hop: number) => boolean)
+    : undefined;
+}
+
+function resolveEnvTrustProxyFn(): ((address: string, hop: number) => boolean) | undefined {
+  const raw = process.env.TRUST_PROXY;
+  if (raw === cachedEnvTrustProxyRaw) return cachedEnvTrustProxyFn;
+  cachedEnvTrustProxyRaw = raw;
+  try {
+    cachedEnvTrustProxyFn = compileTrustProxyValue(parseTrustProxyEnv(raw));
+  } catch {
+    cachedEnvTrustProxyFn = undefined;
+  }
+  return cachedEnvTrustProxyFn;
+}
+
+function resolveTrustProxyFn(
+  req: OriginCheckRequestLike,
+  explicitPolicy?: TrustProxyPolicy,
+): ((address: string, hop: number) => boolean) | undefined {
+  if (typeof explicitPolicy === "function") return explicitPolicy;
+  if (explicitPolicy !== undefined) return compileTrustProxyValue(explicitPolicy);
+  const appTrustProxy = req.app?.get?.("trust proxy fn");
+  if (typeof appTrustProxy === "function") {
+    return appTrustProxy as (address: string, hop: number) => boolean;
+  }
+  // Raw WebSocket `IncomingMessage` upgrades have no Express `req.app`, so fall
+  // back to the operator's `TRUST_PROXY` environment policy.
+  if (!req.app) return resolveEnvTrustProxyFn();
+  return undefined;
+}
+
+function parseAllowedHostnamesEnv(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+}
+
+function isTrustedProxyPeer(
+  req: OriginCheckRequestLike,
+  explicitPolicy?: TrustProxyPolicy,
+): boolean {
   const remoteAddress = req.socket?.remoteAddress;
-  const trustProxy = req.app?.get?.("trust proxy fn") as
-    | ((address: string, hop: number) => boolean)
-    | undefined;
+  const trustProxy = resolveTrustProxyFn(req, explicitPolicy);
   return Boolean(
     remoteAddress
       && typeof trustProxy === "function"
@@ -80,18 +139,22 @@ function isTrustedProxyPeer(req: OriginCheckRequestLike): boolean {
  * compiles the operator's TRUST_PROXY setting into `trust proxy fn`; only a
  * trusted immediate peer may supply the forwarded host.
  */
-function requestHost(req: OriginCheckRequestLike): string | undefined {
+function requestHost(req: OriginCheckRequestLike, explicitPolicy?: TrustProxyPolicy): string | undefined {
   const host = readHeader(req, "host")?.trim();
-  if (isTrustedProxyPeer(req)) {
+  if (isTrustedProxyPeer(req, explicitPolicy)) {
     return readHeader(req, "x-forwarded-host")?.split(",")[0]?.trim() || host;
   }
   return host;
 }
 
-function isHttpsRequestOrDeployment(req: OriginCheckRequestLike, publicUrlOrigin: string | null): boolean {
+function isHttpsRequestOrDeployment(
+  req: OriginCheckRequestLike,
+  publicUrlOrigin: string | null,
+  explicitPolicy?: TrustProxyPolicy,
+): boolean {
   if (publicUrlOrigin?.startsWith("https://")) return true;
   if (req.secure === true || req.socket?.encrypted === true) return true;
-  if (isTrustedProxyPeer(req)) {
+  if (isTrustedProxyPeer(req, explicitPolicy)) {
     const forwardedProto = readHeader(req, "x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
     if (forwardedProto === "https") return true;
   }
@@ -100,11 +163,14 @@ function isHttpsRequestOrDeployment(req: OriginCheckRequestLike, publicUrlOrigin
 
 function trustedOriginsForRequest(
   req: OriginCheckRequestLike,
-  opts?: { allowedHostnames?: readonly string[] },
+  opts?: {
+    allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
+  },
 ) {
   const publicUrl = parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim());
-  const host = requestHost(req);
-  const httpsRequired = isHttpsRequestOrDeployment(req, publicUrl);
+  const host = requestHost(req, opts?.trustProxy);
+  const httpsRequired = isHttpsRequestOrDeployment(req, publicUrl, opts?.trustProxy);
   const origins = new Set<string>();
 
   if (!httpsRequired && (!host || isLoopbackHostHeader(host))) {
@@ -123,16 +189,21 @@ function trustedOriginsForRequest(
   // Behind some reverse proxies the Host / X-Forwarded-Host header may
   // not match the public URL (for example when TLS terminates at the
   // edge and the inbound Host is an internal service name). Trust the
-  // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set.
-  if (publicUrl) origins.add(publicUrl);
+  // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set, without
+  // accepting a cleartext `http://` origin when the deployment is HTTPS.
+  if (publicUrl && (!httpsRequired || publicUrl.startsWith("https://"))) {
+    origins.add(publicUrl);
+  }
 
-  if (opts?.allowedHostnames?.length) {
+  const allowedHostnames =
+    opts?.allowedHostnames ?? parseAllowedHostnamesEnv(process.env.PAPERCLIP_ALLOWED_HOSTNAMES);
+  if (allowedHostnames.length > 0) {
     const parsedHost = parseHostHeader(host);
     const portSuffix =
       parsedHost?.port && parsedHost.port !== "80" && parsedHost.port !== "443"
         ? `:${parsedHost.port}`
         : "";
-    for (const rawHostname of opts.allowedHostnames) {
+    for (const rawHostname of allowedHostnames) {
       const hostname = rawHostname.trim().toLowerCase();
       if (!hostname) continue;
       origins.add(`https://${hostname}`);
@@ -153,7 +224,10 @@ function trustedOriginsForRequest(
  */
 export function trustedWebSocketUpgradeOrigin(
   req: Pick<IncomingMessage, "headers"> & { socket?: { encrypted?: boolean; remoteAddress?: string } },
-  opts?: { allowedHostnames?: readonly string[] },
+  opts?: {
+    allowedHostnames?: readonly string[];
+    trustProxy?: TrustProxyPolicy;
+  },
 ): string | null {
   const allowedOrigins = trustedOriginsForRequest(req, opts);
   const origin = parseOrigin(firstHeaderValue(req.headers?.origin));
