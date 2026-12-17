@@ -16,6 +16,7 @@ import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.j
 import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   companies,
   companyLogos,
   assets,
@@ -25,7 +26,7 @@ import {
   heartbeatRuns,
   costEvents,
 } from "@paperclipai/db";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, tooManyRequests, unprocessable } from "../errors.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -38,7 +39,9 @@ import {
   rekeyCompanyIssueIdentifiers,
 } from "./issue-prefix.js";
 import { environmentService } from "./environments.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+
+const ISSUE_PREFIX_CHANGE_COOLDOWN_MS = 60 * 60 * 1000;
 import { builtInAgentService } from "./built-in-agents.js";
 import type { Company } from "@paperclipai/shared";
 
@@ -266,6 +269,24 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       .where(eq(companies.issuePrefix, requestedPrefix))
       .then((rows) => rows[0] ?? null);
     if (holder) throw conflict(`Issue prefix ${requestedPrefix} is already in use`);
+    const recentChange = await tx
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "company"),
+        eq(activityLog.entityId, companyId),
+        eq(activityLog.action, "company.updated"),
+        sql`${activityLog.details} ->> 'reason' = 'issue_prefix_set'`,
+        gte(activityLog.createdAt, new Date(Date.now() - ISSUE_PREFIX_CHANGE_COOLDOWN_MS)),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (recentChange) {
+      throw tooManyRequests("The issue prefix was changed in the last hour. Try again later", {
+        code: "issue_prefix_change_cooldown",
+      });
+    }
     return { fromPrefix: locked.issuePrefix, toPrefix: requestedPrefix };
   }
 
@@ -326,6 +347,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       options: { refuseStatusChangeIfArchived?: boolean } = {},
     ) => {
       const budgetPublications: ActivityPublication[] = [];
+      const prefixPublications: ActivityPublication[] = [];
       const result = await db.transaction(async (tx) => {
         if (data.status !== undefined || data.budgetMonthlyCents !== undefined) {
           await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, id)).for("no key update");
@@ -417,6 +439,17 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             issuePrefix: prefixChange.toPrefix,
             issuesRekeyed: rekeyed.issues,
           };
+          await logActivity(tx as unknown as Db, {
+            companyId: id,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId ?? null,
+            runId: actor.runId ?? null,
+            action: "company.updated",
+            entityType: "company",
+            entityId: id,
+            details: issuePrefixRederived,
+          }, prefixPublications);
         }
 
         let agentsRestored = 0;
@@ -484,19 +517,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (result.archiveCascade || result.unarchived) {
         void notifyCloudOfPrimaryCompanyLifecycleChange(id);
       }
-      if (result.issuePrefixRederived) {
-        await logActivity(db, {
-          companyId: id,
-          actorType: actor.actorType,
-          actorId: actor.actorId,
-          agentId: actor.agentId ?? null,
-          runId: actor.runId ?? null,
-          action: "company.updated",
-          entityType: "company",
-          entityId: id,
-          details: result.issuePrefixRederived,
-        });
-      }
+      for (const publication of prefixPublications) publishActivity(publication);
       if (result.reactivated) {
         await logActivity(db, {
           companyId: id,

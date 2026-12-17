@@ -1224,6 +1224,25 @@ describeEmbeddedPostgres("companyService", () => {
         });
       });
 
+      it("refuses a second prefix change inside the cooldown and allows it afterwards", async () => {
+        const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
+        await companyService(db).update(companyId, { issuePrefix: "ROBO" }, TEST_ACTOR);
+
+        await expect(
+          companyService(db).update(companyId, { issuePrefix: "ACM" }, TEST_ACTOR),
+        ).rejects.toMatchObject({ status: 429 });
+        await expect(readIdentifiers(companyId)).resolves.toEqual({
+          issues: ["ROBO-1", "ROBO-12", null],
+        });
+
+        await db
+          .update(activityLog)
+          .set({ createdAt: new Date(Date.now() - 2 * 60 * 60 * 1000) })
+          .where(eq(activityLog.companyId, companyId));
+        const updated = await companyService(db).update(companyId, { issuePrefix: "ACM" }, TEST_ACTOR);
+        expect(updated?.issuePrefix).toBe("ACM");
+      });
+
       it("keeps the requested prefix when the same update also renames the company", async () => {
         const companyId = await seedCompanyWithWork("Acme Robotics", "ACM");
 
