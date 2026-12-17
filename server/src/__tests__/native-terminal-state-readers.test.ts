@@ -13,7 +13,7 @@ const sourceRoot = path.resolve(here, "..");
 const TERMINAL_STATE_READ = /runTerminalState|turnTerminalState|prp(Run|Turn)TerminalState|\{terminal,|->'terminal'/;
 
 const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: string]> = [
-  ["services/task-interruption-presentation.ts", "and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'", "runner session checkpoint, not a stored result"],
+  ["services/task-interruption-loaders.ts", "and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,terminal,turnTerminalState}' = 'completed'", "runner session checkpoint, not a stored result"],
   ["services/chat-channels/failed-run-retry.ts", "terminal.turnTerminalState !== \"completed\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/chat-channels/failed-run-retry.ts", "terminal.runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
   ["services/chat-channels/failed-run-retry.ts", "nativeEffectiveTerminal(accepted?.resultJson, { ...(accepted?.resultJson.terminal as Record<string, unknown> | undefined) }).runTerminalState === \"failed\";", "reads the effective outcome (accepted outcome applied)"],
@@ -49,12 +49,7 @@ const ALLOWED: ReadonlyArray<readonly [file: string, line: string, reason: strin
   ["services/native-runtime/native-accepted-result-settlement.ts", "errorMessage: succeeded ? null : `Native session ${nativeTerminal.runTerminalState}`,", "reads the effective outcome (accepted outcome applied)"],
   ["services/native-runtime/completed-turn-cleanup-hold-settlement.ts", "and run.runner_profile_json->'sessionCheckpoint'->'terminal'->>'turnTerminalState' = 'completed'`;", "runner session checkpoint, not a stored result"],
   ["services/native-runtime/native-chat-review-presentation.ts", "record(canonical.terminal).runTerminalState !== \"succeeded\" ||", "only yielded/blocked results reach here; an accepted outcome only exists for done"],
-  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson, \"turnTerminalState\")} = 'completed'`,", "reads the effective outcome (accepted outcome applied)"],
-  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}' = 'done'`),", "reads the effective outcome (accepted outcome applied)"],
-  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}' = 'needs_review'`),", "reads the effective outcome (accepted outcome applied)"],
-  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}' = 'blocked'`,", "reads the effective outcome (accepted outcome applied)"],
-  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}' = 'yielded'`),", "reads the effective outcome (accepted outcome applied)"],
-  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}' = 'yielded'`,", "reads the effective outcome (accepted outcome applied)"],
+  ["services/native-runtime/native-response-presentation-query.ts", "sql`${nativeRunResults.resultJson} #>> '{result,reportedWorkDisposition}' = ${nativeRunResults.resultJson} #>> '{terminal,reportedWorkDisposition}'`,", "only compares the accepted disposition; the effective terminal state is checked separately"],
   ["services/native-runtime/native-finalization-upgrade-readiness.ts", "terminalState: sql<string>`${nativeRunResults.resultJson}->'terminal'->>'runTerminalState'` }).from(nativeRunResults).where(and(eq(nativeRunResults.id, coordinator.resultId),", "checks the stored terminal is well formed, not which outcome it settles"],
   ["services/native-runtime/preserved-native-result-finalization.ts", "terminalDisposition: sql<string>`${nativeRunResults.resultJson}#>>'{terminal,reportedWorkDisposition}'`,", "reported disposition is the same in the raw and effective terminal"],
   ["services/native-runtime/completed-turn-cleanup.ts", "&& terminal.turnTerminalState === \"completed\";", "runner session checkpoint, not a stored result"],

@@ -153,7 +153,7 @@ export interface InboxIssueGroupCreateDefaults {
 
 const defaultInboxFilterPreferences: InboxFilterPreferences = {
   allCategoryFilter: "everything",
-  allApprovalFilter: "all",
+  allApprovalFilter: "actionable",
   issueFilters: defaultIssueFilterState,
 };
 
@@ -167,8 +167,8 @@ function normalizeInboxCategoryFilter(value: unknown): InboxCategoryFilter {
     : "everything";
 }
 
-function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
-  return value === "actionable" || value === "resolved" ? value : "all";
+export function normalizeInboxApprovalFilter(value: unknown): InboxApprovalFilter {
+  return value === "resolved" ? "resolved" : "actionable";
 }
 
 function getInboxFilterPreferencesStorageKey(companyId: string | null | undefined): string | null {
@@ -779,25 +779,18 @@ export function getApprovalsForTab(
   if (tab === "mine") {
     return sortedApprovals.filter((approval) => isApprovalVisibleInMine(approval, currentUserId));
   }
-  if (tab === "recent") return sortedApprovals;
-  if (tab === "unread") {
-    return sortedApprovals.filter((approval) => ACTIONABLE_APPROVAL_STATUSES.has(approval.status));
-  }
-  if (filter === "all") return sortedApprovals;
-
+  const includeHistory = tab === "all" && filter === "resolved";
   return sortedApprovals.filter((approval) => {
     const isActionable = ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
-    return filter === "actionable" ? isActionable : !isActionable;
+    return includeHistory ? !isActionable : isActionable;
   });
 }
 
 export function isApprovalVisibleInMine(
   approval: Approval,
-  currentUserId?: string | null,
+  _currentUserId?: string | null,
 ): boolean {
-  if (ACTIONABLE_APPROVAL_STATUSES.has(approval.status)) return true;
-  if (!currentUserId) return false;
-  return approval.requestedByUserId === currentUserId || approval.decidedByUserId === currentUserId;
+  return ACTIONABLE_APPROVAL_STATUSES.has(approval.status);
 }
 
 export function approvalActivityTimestamp(approval: Approval): number {

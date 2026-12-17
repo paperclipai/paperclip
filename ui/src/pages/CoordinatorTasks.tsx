@@ -3,6 +3,7 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
 import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TaskCancellationDismissedError, useTaskCancellation } from "@/hooks/useTaskCancellation";
 import { ListChecks, SearchX } from "lucide-react";
@@ -232,7 +233,7 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const items: TaskListItem[] = [...new Map(scopedRecords.map(issue => [issue.id, issue])).values()].map(issue => ({
     issue: { ...issue, project: issue.project ?? projectById.get(issue.projectId ?? "") },
     unread: unreadIds.has(issue.id) || issue.isUnreadForMe === true,
-    createdBy: issue.createdByAgentId ? agentById.get(issue.createdByAgentId)?.name ?? "Unknown agent" : users.get(issue.createdByUserId ?? "")?.label ?? "Board",
+    createdBy: issue.createdByAgentId ? agentById.get(issue.createdByAgentId)?.name ?? "Unknown agent" : users.get(issue.createdByUserId ?? "")?.label ?? "Unknown user",
     assignee: issue.assigneeAgentId ? agentById.get(issue.assigneeAgentId)?.name ?? "Unknown agent" : users.get(issue.assigneeUserId ?? "")?.label ?? formatUserLabel(issue.assigneeUserId),
     assigneeAgent: agentById.get(issue.assigneeAgentId ?? ""),
     assigneeUserAvatarUrl: users.get(issue.assigneeUserId ?? "")?.image,
@@ -315,6 +316,11 @@ export function CoordinatorTasks({ viewControl }: { viewControl?: ReactNode } = 
   const pending = (needsAttention ? attention.isPending || (records.length === 0 && attentionTasks.some(task => task.isPending)) : tasks.isPending)
     || (view === "unread" && parentIds.length > 0 && parentContext.isPending)
     || (collection.filters.liveOnly && liveRuns.isPending);
+  // The coordinator task list is loaded once its first page of rows (or error/empty
+  // state) renders; do not wait for sidebar summary or visible-row enrichment reads.
+  usePageContentReady(
+    !companyId || (archivedView && identitySettled && !userId) || !pending || Boolean(error),
+  );
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     companyId, listRef,

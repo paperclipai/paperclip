@@ -15,7 +15,7 @@ test("a one-click connector starts sign-in from its card, skipping the confirmat
     // The flow takes over the window the card opened and starts on its own,
     // so the "Continue to Notion" confirmation never shows.
     await expect(page).toHaveURL(new RegExp(`/${prefix}/apps/connect\\?source=notion`), { timeout: 20_000 });
-    await expect(page.getByRole("heading", { name: /Preparing secure sign-in|Opening Notion|Notion couldn’t connect/ })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("heading", { name: /Preparing secure sign-in|Waiting for Notion|Notion couldn’t connect/ })).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Continue to Notion" })).toHaveCount(0);
     await popup.close().catch(() => undefined);
 

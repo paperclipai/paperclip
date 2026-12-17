@@ -400,6 +400,14 @@ export const chatConversations = pgTable(
       sql`${table.state} in ('active', 'waiting', 'completed', 'unavailable', 'endpoint_removed')`,
     ),
     index("chat_conversations_issue_idx").on(table.companyId, table.issueId),
+    index("chat_conversations_company_active_issue_idx")
+      .on(table.companyId, table.issueId, table.endpointId, table.state)
+      .where(sql`${table.state} IN ('active', 'waiting')`)
+      .concurrently(),
+    index("chat_conversations_company_waiting_endpoint_issue_idx")
+      .on(table.companyId, table.endpointId, table.issueId)
+      .where(sql`${table.state} = 'waiting'`)
+      .concurrently(),
     uniqueIndex("chat_conversations_thread_uq").on(
       table.endpointId,
       table.externalConversationId,

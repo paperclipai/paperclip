@@ -15,6 +15,7 @@ export const PAPERCLIP_RUNNER_DEFAULT_MODELS = {
   acpx: "claude-opus-5-5",
   opencode: "openrouter/deepseek/deepseek-v4-flash-0731",
 } as const;
+export const PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL = "grok-4.7" as const;
 
 export interface PaperclipRunnerPermissionOption<
   TMode extends string = string,
@@ -233,7 +234,7 @@ export function paperclipRunnerTransitionConfig(
   const converted: Record<string, unknown> = {
     provider,
     model: provider === "acpx" && previousAdapterType === "grok_local"
-      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : "grok-4.7"
+      ? typeof previousModel === "string" && previousModel.trim() && previousModel.trim() !== "grok-build" ? previousModel.trim() : PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL
       : provider === "acpx" && previousAdapterType === "pi_local"
       ? typeof previousModel === "string" ? previousModel.trim() : ""
       : resolvePaperclipRunnerModel(

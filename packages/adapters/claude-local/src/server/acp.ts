@@ -439,29 +439,39 @@ export function mapClaudeAcpAuthErrorCode(
   };
 }
 
-/**
- * Mirror the CLI lane's minimum-version check (`execute.ts`) for the Claude
- * Code bundled with the local ACP bridge. Without it an unsupported model
- * fails only as a generic terminal service failure. A remote target, a custom
- * agentCommand, or CLAUDE_CODE_EXECUTABLE brings its own Claude Code.
- */
-async function bundledClaudeCodeVersionFailure(
-  ctx: AdapterExecutionContext,
+/** A custom bridge or executable brings its own Claude Code. */
+async function localClaudeAcpVersionMismatch(
   config: Record<string, unknown>,
-  target: ReturnType<typeof readAdapterExecutionTarget>,
-): Promise<AdapterExecutionResult | null> {
+  readBundledVersion: () => Promise<string | null> = readBundledClaudeCodeVersion,
+): Promise<{ model: string; minimumCliVersion: string; bundledCliVersion: string } | null> {
   const model = asString(config.model, "");
   const minimumCliVersion = minimumClaudeCliVersionForModel(model);
   if (
     !minimumCliVersion ||
-    target?.kind === "remote" ||
     firstNonEmptyString(config.agentCommand) ||
     firstNonEmptyString(parseObject(config.env).CLAUDE_CODE_EXECUTABLE)
   ) {
     return null;
   }
-  const bundledCliVersion = await readBundledClaudeCodeVersion();
+  const bundledCliVersion = await readBundledVersion();
   if (!bundledCliVersion || claudeCliVersionAtLeast(bundledCliVersion, minimumCliVersion)) return null;
+  return { model, minimumCliVersion, bundledCliVersion };
+}
+
+/** Share one lazy SDK version read across an eligibility check for several tasks. */
+export function createLocalClaudeAcpVersionCheck() {
+  let version: Promise<string | null> | undefined;
+  return (config: Record<string, unknown>) =>
+    localClaudeAcpVersionMismatch(config, () => version ??= readBundledClaudeCodeVersion());
+}
+
+async function bundledClaudeCodeVersionFailure(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+): Promise<AdapterExecutionResult | null> {
+  const mismatch = await localClaudeAcpVersionMismatch(config);
+  if (!mismatch) return null;
+  const { model, minimumCliVersion, bundledCliVersion } = mismatch;
   const errorMessage =
     `${model} requires Claude Code ${minimumCliVersion} or newer; the ACP lane runs the bundled Claude Code ${bundledCliVersion}. ` +
     "Set CLAUDE_CODE_EXECUTABLE in the agent env to a newer Claude Code, or set engine=cli, before retrying.";
@@ -476,6 +486,7 @@ async function bundledClaudeCodeVersionFailure(
     model,
     resultJson: {
       stopReason: "claude_cli_version_incompatible",
+      claudeCodeEngine: "acp",
       requiredClaudeCodeVersion: minimumCliVersion,
       detectedClaudeCodeVersion: bundledCliVersion,
     },
@@ -496,7 +507,7 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
       legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
     });
     const config = buildClaudeAcpConfig(ctx.config, target?.kind === "remote" ? {} : process.env);
-    const versionFailure = await bundledClaudeCodeVersionFailure(ctx, config, target);
+    const versionFailure = target?.kind === "remote" ? null : await bundledClaudeCodeVersionFailure(ctx, config);
     if (versionFailure) return versionFailure;
     const result = await currentExecutor({ ...ctx, config });
     return mapClaudeAcpAuthErrorCode(result);

@@ -52,7 +52,11 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
         .closest<HTMLElement>('[data-testid="task-chat-thread"]')
         ?.querySelector<HTMLElement>('[data-testid="task-chat-composer-dock"]');
       const main = scroller.closest<HTMLElement>("#main-content");
-      const dockHeight = dock?.getBoundingClientRect().height ?? 0;
+      // Overlaid docks (e.g. during takeover scroll-scrub) do not shrink the
+      // scroller viewport, so hiding them adds no dock-height growth.
+      const dockHeight = dock && getComputedStyle(dock).position !== "absolute"
+        ? dock.getBoundingClientRect().height
+        : 0;
       const padding = main ? Number.parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0;
       return dockHeight + padding;
     };
@@ -97,6 +101,10 @@ export function useMobileNavVisibility(enabled: boolean, pathname: string): bool
         const target = pendingThread;
         pendingThread = null;
         if (!target?.isConnected) return;
+        if (target.closest<HTMLElement>('[data-testid="task-chat-thread"]')?.dataset.takeoverScrollScrub === "true") {
+          apply(true);
+          return;
+        }
         const { top, max } = threadBounds(target);
         let tracker = threadTrackers.get(target);
         if (!tracker) {

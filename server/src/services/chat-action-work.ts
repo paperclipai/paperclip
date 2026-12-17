@@ -1,9 +1,10 @@
-import { and, eq, inArray, lte, or, sql } from "drizzle-orm";
+import { and, eq, lte, sql } from "drizzle-orm";
 import { chatActions, chatEndpoints, toolConnections, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { CHAT_ACTION_QUEUES, type ScheduledChatAction } from "./chat-work-notifications.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { registerChatQueueWork } from "./chat-delivery-work.js";
+import { preparedStatements } from "./prepared-statements.js";
 
 export const SLACK_COMMAND_POST_STALE_MS = 60_000;
 export const SLACK_COMMAND_EXPLICIT_RETRY_STALE_MS = 5 * 60_000;
@@ -37,21 +38,29 @@ export function chatActionDeadline(kind: ScheduledChatAction) {
     when ${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true' then ${retry} end`;
 }
 
+const SCHEDULED_CHAT_ACTION_KIND_SQL: Record<ScheduledChatAction, ReturnType<typeof sql.raw>> = {
+  failed_run_retry: sql.raw("'failed_run_retry'"),
+  telegram_maintenance: sql.raw("'telegram_maintenance'"),
+  provider_effect: sql.raw("'provider_effect'"),
+  github_webhook_ingress: sql.raw("'github_webhook_ingress'"),
+  slack_session_sync: sql.raw("'slack_session_sync'"),
+  slack_board_message: sql.raw("'slack_board_message'"),
+  slash_task_start: sql.raw("'slash_task_start'"),
+  receipt_reaction: sql.raw("'receipt_reaction'"),
+  slack_session_stop: sql.raw("'slack_session_stop'"),
+};
+
 function pendingChatAction(kind: ScheduledChatAction) {
-  // Filter history before the endpoint join and aggregate. Failed actions
-  // only remain live when the saved result permits another attempt.
+  const kindLiteral = SCHEDULED_CHAT_ACTION_KIND_SQL[kind];
   const status = kind === "failed_run_retry"
-    ? inArray(chatActions.status, ["issued", "processing"])
+    ? sql`${chatActions.status} in ('issued', 'processing')`
     : kind === "slack_board_message"
-      ? eq(chatActions.status, "received")
+      ? sql`${chatActions.status} = 'received'`
       : kind === "slash_task_start"
-        ? inArray(chatActions.status, ["queued", "provider_confirmed", "admitting", "resolving", "validating"])
+        ? sql`${chatActions.status} in ('queued', 'provider_confirmed', 'admitting', 'resolving', 'validating')`
         : kind === "slack_session_sync"
-          ? inArray(chatActions.status, ["received", "processing"])
-          : or(inArray(chatActions.status, ["received", "processing"]),
-          and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`));
-  // Subscription repair is parked while its current endpoint/connection is
-  // inactive. Registration and removal retain their existing dispatch rules.
+          ? sql`${chatActions.status} in ('received', 'processing')`
+          : sql`(${chatActions.status} in ('received', 'processing') or (${chatActions.status} = 'failed' and ${chatActions.result}->>'retryable' = 'true'))`;
   const telegramEligible = kind === "telegram_maintenance" ? sql`(
     ${chatActions.payload}->>'operation' <> 'stop_subscription' or exists (
       select 1 from ${chatEndpoints} inner join ${toolConnections}
@@ -60,18 +69,24 @@ function pendingChatAction(kind: ScheduledChatAction) {
         and ${chatEndpoints.provider} = 'telegram' and ${chatEndpoints.status} = 'active'
         and ${toolConnections.status} = 'active' and ${toolConnections.enabled} = true
     ))` : undefined;
-  return and(eq(chatActions.kind, kind), status, telegramEligible);
+  return and(sql`${chatActions.kind} = ${kindLiteral}`, status, telegramEligible);
 }
 
 export function dueChatAction(kind: ScheduledChatAction, now = Date.now()) {
   return and(pendingChatAction(kind), lte(chatActionDeadline(kind), now));
 }
 
-export async function nextChatActionAt(db: Db, kind: ScheduledChatAction): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
+const nextChatActionAtStatements = preparedStatements((db, kind: ScheduledChatAction) =>
+  db
+    .select({ at: sql<string | null>`min(${chatActionDeadline(kind)})` })
     .from(chatActions)
     .leftJoin(chatEndpoints, and(eq(chatEndpoints.id, chatActions.endpointId), eq(chatEndpoints.companyId, chatActions.companyId)))
-    .where(pendingChatAction(kind));
+    .where(pendingChatAction(kind))
+    .prepare(`chat_action_next_at_${kind}`),
+);
+
+export async function nextChatActionAt(db: Db, kind: ScheduledChatAction): Promise<number | null> {
+  const [row] = await nextChatActionAtStatements(db, kind).execute();
   return row?.at == null ? null : Number(row.at);
 }
 

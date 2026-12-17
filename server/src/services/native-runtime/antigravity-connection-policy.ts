@@ -24,12 +24,8 @@ export function antigravityConnectionRefusal(input: {
    */
   remoteCandidateAdmitted?: boolean;
 }): AntigravityConnectionRefusal | null {
-  // Antigravity runs one turn at a time on every connection until a warm
-  // owner is separately qualified; lifecycle resolution already enforces it.
-  if (input.lifecycleMode === "warm") {
-    return { code: ANTIGRAVITY_WARM_UNSUPPORTED,
-      message: "Google Antigravity runs one turn at a time. Turn off warm sessions for this agent." };
-  }
+  // Warm sessions are now supported for both Google API key and Google sign-in:
+  // credential-identity changes retire the warm owner and refresh its native home.
   if (input.remote && input.releasePending && !(input.remoteCandidateAdmitted && input.apiKey)) {
     if (input.remoteCandidateAdmitted) {
       return { code: ANTIGRAVITY_REMOTE_SIGN_IN_UNSUPPORTED,

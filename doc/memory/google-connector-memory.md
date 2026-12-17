@@ -171,10 +171,12 @@ They apply only while a service is on the REST fallback.
   Revocation at Google for this removal was not checked on the test
   account's Google connections page. The test left a Google Doc named
   "Paperclip QA 1205 reviewer" in the test account.
-- **Live test on Google's MCP servers.** The switch back (Nov 24) is tested
-  with fakes only. On the staging tester: mark the client as an agent client,
-  enable the six MCP APIs, then run all 36 actions, one Google confirmation
-  answered and one declined, disconnect and "Delete data".
+- **Live test on Google's MCP servers.** The Console is ready (checked
+  December 5: the tester's client is an agent client and its project has the
+  six MCP APIs on). The December 5 reviewer test used the Drive, Docs, Gmail
+  and Sheets MCP APIs. Still to do on the staging tester: run all 36 actions,
+  one Google confirmation answered and one declined, disconnect and "Delete
+  data".
 - **Retention after disconnect (owner decision).** See "Google AI Tools
   Addendum".
 - **Company deletion race.** A late activity entry can fail a company
@@ -206,8 +208,9 @@ They apply only while a service is on the REST fallback.
 
 ## Next steps
 
-1. Mark the OAuth clients as agent clients in the Google Console and test
-   the MCP build live on the staging tester (see "Still open").
+1. Test the MCP build live on the staging tester (see "Still open"). The
+   Console part is done: every connector client is an agent client and both
+   projects have the six MCP APIs on (checked December 5).
 2. Done December 5: the reviewer journey passed on the staging tester.
    Fix its four findings (see "Still open") before the link goes to Google.
 3. Deploy to production on the owner's go: app first, then broker. The
@@ -240,7 +243,8 @@ Staging tester state (November 23):
 - **On the separate Google app.** That app is External, In Production, with
   the six REST APIs enabled and the staging broker callback on its one web
   client. For the MCP build it also needs the six Workspace MCP APIs enabled
-  and its client marked as an agent client (not done as of Nov 24). The consent screen names the app by its domain and shows one
+  and its client marked as an agent client. Both were done when checked on
+  December 5. The consent screen names the app by its domain and shows one
   unticked box per permission. The staging environment lists the tester's
   stack for the alternate client, for the Workspace group only.
 - Never set the alternate stack list before its client secret exists: the
@@ -306,7 +310,10 @@ the reviewers only through the review channel.
 - On Google's MCP servers (since Nov 24), each project needs the Gmail,
   Drive, Docs, Sheets, Slides and Calendar MCP APIs enabled, and each OAuth
   client that calls them marked "Use this client for an AI-powered agent".
-  Keep the REST APIs enabled too, for the fallback.
+  Keep the REST APIs enabled too, for the fallback. Checked December 5:
+  done in both projects for every connector client (production, staging and
+  the tester's alternate client). The sign-in (Paperclip ID) clients do not
+  call Google's MCP servers and need nothing.
 
 ## Google AI Tools Addendum
 

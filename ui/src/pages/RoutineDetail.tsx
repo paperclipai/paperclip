@@ -38,6 +38,7 @@ import { resolveRoutineAddress, routinePath, type RoutineView } from "@/componen
 import { routineAutomationState } from "@/components/routine-page/routine-summary";
 import { useRoutineFormOptions } from "@/components/routine-page/useRoutineFormOptions";
 import { useRoutineWebhookDialog } from "@/components/routine-page/useRoutineWebhookDialog";
+import { useRoutineEditRequest } from "@/components/routine-page/useRoutineEditRequest";
 import { RoutineAuditActivity } from "@/pages/audit/RoutineAuditActivity";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
@@ -47,6 +48,7 @@ import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
+import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
@@ -55,7 +57,7 @@ import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecen
 export const ROUTINE_HISTORY_PAGE_SIZE = 20;
 
 export function routineHistoryQueryKey(companyId: string, routineId: string) {
-  return [...queryKeys.issues.list(companyId), "routine", routineId, "history"] as const;
+  return queryKeys.routines.history(companyId, routineId);
 }
 
 /** `/routines/:routineId` and its two sub-views; every older section address redirects here. */
@@ -83,9 +85,10 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const { setBreadcrumbs, setBreadcrumbToolbar } = useBreadcrumbs();
   const { isMobile } = useSidebar();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const options = useRoutineFormOptions(companyId);
-
   const [editOpen, setEditOpen] = useState(false);
+  const options = useRoutineFormOptions(companyId, {
+    includeSecrets: editOpen || view === "history",
+  });
   const [editInitial, setEditInitial] = useState<RoutineFormDraft | null>(null);
   const [saveConflict, setSaveConflict] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -112,7 +115,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const detailKey = queryKeys.routines.detail(routineId);
   const routineQuery = useQuery({
     queryKey: detailKey,
-    queryFn: () => routinesApi.get(routineId),
+    queryFn: ({ signal }) => routinesApi.get(routineId, { signal }),
     // Live webhook status while its dialog is open (test events, first delivery).
     refetchInterval: webhookDialogOpen ? 2000 : false,
   });
@@ -123,19 +126,25 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
 
   const historyQuery = useInfiniteQuery({
     queryKey: routineHistoryQueryKey(companyId, routineId),
-    queryFn: ({ pageParam }) =>
-      issuesApi.list(companyId, {
-        originKind: "routine_execution",
-        originId: routineId,
-        limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
-        offset: pageParam,
-        sortField: "created",
-        sortDir: "desc",
-      }),
+    queryFn: ({ pageParam, signal }) =>
+      issuesApi.list(
+        companyId,
+        {
+          originKind: "routine_execution",
+          originId: routineId,
+          limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
+          offset: pageParam,
+          sortField: "created",
+          sortDir: "desc",
+        },
+        { signal },
+      ),
     initialPageParam: 0,
     getNextPageParam: (last: Issue[], pages: Issue[][]) =>
       last.length > ROUTINE_HISTORY_PAGE_SIZE ? pages.length * ROUTINE_HISTORY_PAGE_SIZE : undefined,
     enabled: view === "routine",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const historyView = useQueryView(historyQuery);
   const history = useMemo(
@@ -148,6 +157,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     queryKey: [...queryKeys.responsibilities.routineLinks(companyId, routineId), userId],
     queryFn: () => responsibilitiesApi.lookupRoutineLinks(companyId, routineId),
     enabled: options.responsibilitiesOn && !!userId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const linkEntries = linksQuery.data?.responsibilities;
   const linksView = useQueryView(linksQuery);
@@ -155,9 +166,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const annotationTarget = { kind: "routine" as const, routineId, documentKey: "description" as const };
   const annotationsQuery = useQuery({
     queryKey: queryKeys.routines.documentAnnotations(routineId, "description", "all"),
-    queryFn: () => documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) =>
+      documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }, { signal }),
     enabled: Boolean(routine?.descriptionDocument),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const openCommentCount = (annotationsQuery.data ?? []).filter(
     (thread) => thread.status === "open" && thread.anchorState !== "orphaned",
@@ -448,6 +461,14 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       ) : null,
     [archived, hasRoutine, runPending, view],
   );
+  // The list's "Edit" action lands here with `?edit=1`; wait for the routine and
+  // the responsibilities flag so the form never opens on partial data.
+  const responsibilitiesFlag = useResponsibilitiesEnabled();
+  const editRequest = useRoutineEditRequest({
+    ready: view === "routine" && hasRoutine && responsibilitiesFlag.loaded,
+    canEdit: !archived,
+    open: () => void handlers.current.edit(),
+  });
   useEffect(() => {
     if (!actionsInToolbar) return;
     setBreadcrumbToolbar(actions);
@@ -511,6 +532,10 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...options.loadErrors,
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
+      : []),
+    // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
+    ...(editRequest.pending && responsibilitiesFlag.error
+      ? [{ action: "load your settings to open the editor", error: responsibilitiesFlag.error, retry: responsibilitiesFlag.retry, retrying: false }]
       : []),
   ];
   const webhooks = routine.triggers.filter((trigger) => trigger.kind === "webhook");
@@ -647,6 +672,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           projects={projects}
           people={options.people}
           secrets={options.secrets}
+          secretsLoading={options.secretsLoading}
           responsibilities={responsibilityOptions}
           mentions={options.mentions}
           canChangeResponsibleUser={routine.canChangeResponsibleUser !== false}

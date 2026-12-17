@@ -1,3 +1,4 @@
+import { userDisplayName } from "../services/user-display-name.js";
 import { Router } from "express";
 import { eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -7,6 +8,7 @@ import {
   currentUserProfileSchema,
   updateCurrentUserProfileSchema,
 } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
@@ -21,7 +23,8 @@ import {
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
-  const user = await db
+  // A read-only lookup, so a dropped pooled connection can safely replay it.
+  const user = await retryIdempotentDatabaseOperation(() => db
     .select({
       id: authUsers.id,
       email: authUsers.email,
@@ -30,7 +33,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
     })
     .from(authUsers)
     .where(eq(authUsers.id, userId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
 
   if (!user) {
     throw unauthorized("Signed-in user not found");
@@ -39,7 +42,7 @@ async function loadCurrentUserProfile(db: Db, userId: string) {
   return currentUserProfileSchema.parse({
     id: user.id,
     email: user.email ?? null,
-    name: user.name ?? null,
+    name: userDisplayName(user.id, user.name ?? null),
     image: user.image ?? null,
   });
 }
@@ -51,7 +54,7 @@ export function authRoutes(db: Db) {
 
   router.get("/get-session", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
@@ -107,7 +110,7 @@ export function authRoutes(db: Db) {
 
   router.get("/profile", async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     res.json(await loadCurrentUserProfile(db, req.actor.userId));
@@ -115,7 +118,7 @@ export function authRoutes(db: Db) {
 
   router.patch("/profile", validate(updateCurrentUserProfileSchema), async (req, res) => {
     if (req.actor.type !== "board" || !req.actor.userId) {
-      throw unauthorized("Board authentication required");
+      throw unauthorized("User authentication required");
     }
 
     const patch = updateCurrentUserProfileSchema.parse(req.body);

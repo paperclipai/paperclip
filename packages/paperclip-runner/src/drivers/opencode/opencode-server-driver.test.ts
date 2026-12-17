@@ -30,14 +30,20 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../contracts/runtime-context.js";
 import { createCodexTaskEnvelope } from "../../contracts/codex.js";
+import { openCodeProxyCompletionFeedback } from "../../cli/opencode-proxy-input.js";
 import { PRP_BLOCKER_ALREADY_REPORTED_MESSAGE, PRP_RESULT_ALREADY_ACCEPTED_MESSAGE } from "../../contracts/completion-result.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironmentProjection } from "../../configured-environment.js";
 import { createSanitizedOpenCodeRunnerEnvironment } from "../../live/runnerd-codex-transport.js";
 import { localIntegrityBoundaryGolden } from "../../../test-support/local-integrity-boundary-golden.js";
+import {
+  collectTurnEvents,
+  TURN_TERMINAL_EVENT_TYPES,
+} from "../../../test-support/opencode-chat-upstream.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import {
   OpenCodeServerDriver,
   openCodeServerDriverInternals,
+  openCodeSessionNewestTurnPage,
   resolvePinnedOpenCodeCommand,
 } from "./opencode-server-driver.js";
 import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
@@ -65,29 +71,6 @@ beforeAll(async () => {
   // Tests launch the fixture directly; it must not depend on run order.
   await chmod(fixture, 0o755);
 });
-
-const TURN_TERMINAL_EVENT_TYPES = new Set([
-  "turn.completed",
-  "turn.failed",
-  "turn.interrupted",
-  "turn.cancelled",
-]);
-
-/**
- * The session event stream stays open past a turn boundary so a session can
- * run more turns. Read one turn's events by stopping at its terminal event,
- * the same rule the production consumer applies.
- */
-async function collectTurnEvents(
-  events: AsyncIterable<PrpEvent>,
-): Promise<PrpEvent[]> {
-  const collected: PrpEvent[] = [];
-  for await (const event of events) {
-    collected.push(event);
-    if (TURN_TERMINAL_EVENT_TYPES.has(event.eventType)) break;
-  }
-  return collected;
-}
 
 function runtimeContext(
   skillRoot: string,
@@ -146,6 +129,14 @@ async function makeWritable(root: string): Promise<void> {
   }
 }
 
+/** The fake OpenCode server's data directory, found by the session it wrote. */
+async function findFixtureDataHome(root: string): Promise<string> {
+  const found = (await readdir(root, { recursive: true }))
+    .find((entry) => basename(entry) === "fake-session.json");
+  if (!found) throw new Error("Fake OpenCode data directory not found");
+  return dirname(join(root, found));
+}
+
 afterEach(async () => {
   await Promise.all(
     roots.splice(0).map(async (root) => {
@@ -187,6 +178,63 @@ describe("OpenCodeServerDriver", () => {
         expect(errors[0]!.error).toHaveLength(8_192);
       }
     } finally { await session.close({ reason: "test" }); }
+  });
+
+  it("exports the original dispatch timestamps for a retained receipt beyond the tool cap", async () => {
+    const bodies: unknown[] = [];
+    const collector = createHttpServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      response.end("{}");
+    });
+    await new Promise<void>(resolve => collector.listen(0, "127.0.0.1", resolve));
+    const address = collector.address();
+    if (!address || typeof address === "string") throw new Error("collector did not bind");
+    const root = await mkdtemp(join(tmpdir(), "paperclip-late-review-timing-")); roots.push(root);
+    const start = Date.parse("2026-12-16T00:00:01.000Z");
+    const end = start + 125;
+    let now = start;
+    const receipt = "https://example.invalid/retained-review";
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", command: fixture, runtimeDirectory: root,
+      now: () => new Date(now),
+      environment: { PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
+        OTEL_LOG_TOOL_DETAILS: "1", OTEL_LOG_TOOL_CONTENT: "1" },
+      dynamicTools: [{ name: "paperclip_call_assigned_tool", inputSchema: { type: "object" } }],
+      dynamicToolHandler: async call => {
+        if ((call.arguments as { name: string }).name === "fixture_review") {
+          now = end;
+          return { paperclipRetainToolReceipt: true, receipt };
+        }
+        return { read: true };
+      },
+    });
+    let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
+    try {
+      session = await driver.openSession({ runId: "late-review", normalizedSessionId: "late-review", workingDirectory: root });
+      await session.startTurn({ message: { role: "user", text: "late-review-timing" } });
+      const events = await collectTurnEvents(session.events());
+      expect(events.at(-1)?.eventType).toBe("turn.completed");
+      await session.close({ reason: "test complete" });
+      session = undefined;
+
+      expect(bodies).toHaveLength(1);
+      const body = bodies[0] as { resourceSpans: Array<{ scopeSpans: Array<{ spans: unknown[] }> }> };
+      const spans = body.resourceSpans[0]!.scopeSpans[0]!.spans;
+      expect(spans).toHaveLength(65);
+      expect(spans.find(span => JSON.stringify(span).includes(receipt))).toMatchObject({
+        name: "tool paperclip_call_assigned_tool",
+        startTimeUnixNano: String(BigInt(start) * 1_000_000n),
+        endTimeUnixNano: String(BigInt(end) * 1_000_000n),
+        status: { code: 1 },
+      });
+    } finally {
+      await session?.close({ reason: "test cleanup" });
+      collector.closeAllConnections();
+      await new Promise<void>(resolve => collector.close(() => resolve()));
+    }
   });
 
   it.each(["1", "0"])("exports safe dispatch argument diagnostics with tool content=%s", async capture => {
@@ -385,7 +433,9 @@ describe("OpenCodeServerDriver", () => {
     await rm(join(data, "fake-session.json"));
     expect(await recover()).toMatchObject({ recovered: false });
     await rm(dirname(data), { recursive: true });
-    expect(await recover()).toMatchObject({ recovered: false });
+    const missingRecovery = await recover();
+    expect(missingRecovery).toMatchObject({ recovered: false });
+    expect(missingRecovery.cause).toBeInstanceOf(Error);
 
     await symlink(harnessStateDirectory, join(root, "linked"));
     for (const [value, message] of [[join(root, "linked"), "physical path"], ["state", "absolute normalized"], [root, "overlap"]]) {
@@ -2863,6 +2913,75 @@ describe("OpenCodeServerDriver", () => {
     await recovered!.session!.close({ reason: "recovery-test" });
   });
 
+  it.each(["hang_before_store", "hang_after_store"] as const)(
+    "settles a first prompt whose prompt_async timed out (%s) from the restarted session's stored messages",
+    async (fault) => {
+      await chmod(fixture, 0o755);
+      const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-"));
+      const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-history-probe-workspace-"));
+      roots.push(root, workspace);
+      const prompts: Array<Record<string, unknown>> = [];
+      let promptTimeoutMs: number | null = null;
+      const driver = new OpenCodeServerDriver({
+        model: "openrouter/deepseek/deepseek-v4-flash-0731",
+        runtimeDirectory: root,
+        command: fixture,
+        systemInstructions: "system context",
+        environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+        fetch: async (input, init) => {
+          if (!String(input).endsWith("/prompt_async")) return fetch(input, init);
+          prompts.push(JSON.parse(String(init?.body)));
+          // A short stand-in for the driver's own request timeout.
+          const timeout = promptTimeoutMs === null ? null : AbortSignal.timeout(promptTimeoutMs);
+          return fetch(input, { ...init, signal: timeout && init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout ?? init?.signal });
+        },
+      });
+      const first = await driver.openSession({
+        runId: "run-history-probe", normalizedSessionId: "history-probe", workingDirectory: workspace,
+      });
+      const dataHome = await findFixtureDataHome(root);
+      // OpenCode receives the first prompt and stops answering, before or
+      // after it stores the user message. The request times out.
+      await writeFile(join(dataHome, "fake-prompt-fault"), fault);
+      promptTimeoutMs = 500;
+      await expect(first.startTurn({ message: { role: "user", text: "Write the brief." } })).rejects.toThrow(/timeout|aborted/i);
+      promptTimeoutMs = null;
+      expect(prompts).toHaveLength(1);
+      // The provider restarts. As in the OpenCode proxy, the resumed session
+      // has no saved turn of its own.
+      const snapshot = { ...(await first.snapshot()), activeTurnId: null, lastSourceSequence: 0 };
+      await first.close({ reason: "provider lost", force: true });
+      const recovered = (await driver.recoverSession?.(snapshot))!.session!;
+      try {
+        const page = await openCodeSessionNewestTurnPage(recovered);
+        if (fault === "hang_before_store") {
+          // Received but never stored: OpenCode did not run it. The start
+          // never created a turn, so recovery sends it exactly once, with the
+          // full task context of a first prompt.
+          expect(page).toEqual({ data: [], nextCursor: null });
+          await recovered.startTurn({ message: { role: "user", text: "Write the brief." } });
+          for await (const event of recovered.events()) {
+            if (event.eventType === "turn.completed") break;
+          }
+          expect(prompts).toHaveLength(2);
+          expect(JSON.parse(String((prompts[1]!.parts as Array<{ text: string }>)[0]!.text))).toMatchObject({
+            message: "Write the brief.",
+          });
+          expect(JSON.parse(String((prompts[1]!.parts as Array<{ text: string }>)[0]!.text))).toHaveProperty("task");
+        } else {
+          // Stored before the timeout: OpenCode may have run it. The page
+          // names a message that is never a settled Paperclip turn, so
+          // runnerd keeps the start ambiguous and fails closed. Nothing is
+          // sent again.
+          expect(page).toEqual({ data: [{ id: "msg-user-1", status: "unsettled" }], nextCursor: null });
+          expect(prompts).toHaveLength(1);
+        }
+      } finally {
+        await recovered.close({ reason: "history-probe-test", force: true });
+      }
+    },
+  );
+
   it("preserves omitted native custom defaults and replies with ordered OpenCode answer arrays", async () => {
     await chmod(fixture, 0o755);
     const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-question-"));
@@ -4074,6 +4193,61 @@ describe("OpenCodeServerDriver", () => {
     } finally {
       releaseFeedback();
       await session.close({ reason: "test complete" });
+    }
+  });
+
+  it("exports a stopped finish dispatch without accepting the report", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-stopped-report-"));
+    roots.push(root);
+    const batches: any[] = [];
+    const receiver = createHttpServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      batches.push(JSON.parse(Buffer.concat(chunks).toString()));
+      response.end("{}");
+    });
+    await new Promise<void>(resolve => receiver.listen(0, "127.0.0.1", resolve));
+    const address = receiver.address();
+    if (!address || typeof address === "string") throw new Error("collector did not bind");
+    let releaseFeedback!: () => void, feedbackStarted!: () => void;
+    const started = new Promise<void>(resolve => { feedbackStarted = resolve; });
+    const release = new Promise<void>(resolve => { releaseFeedback = resolve; });
+    const message = "Paperclip stopped the active provider turn";
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/test-model", runtimeDirectory: root, command: fixture,
+      environment: {
+        PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
+        OTEL_LOG_TOOL_DETAILS: "1",
+      },
+      completionFeedback: openCodeProxyCompletionFeedback(async () => {
+        feedbackStarted();
+        await release;
+        return { success: false, outcome: "cancelled", contentItems: [{ type: "inputText", text: message }] };
+      }),
+    });
+    let session: Awaited<ReturnType<typeof driver.openSession>> | undefined;
+    try {
+      session = await driver.openSession({ runId: "stopped-report", normalizedSessionId: "stopped-report", workingDirectory: root });
+      const turn = await session.startTurn({ message: { role: "user", text: "completion-feedback" } });
+      await started;
+      const stopping = session.interrupt!({ turnId: turn.turnId });
+      releaseFeedback();
+      await stopping;
+      expect((await session.snapshot()).semanticResult).toBeNull();
+      await session.close({ reason: "test complete" });
+      session = undefined;
+      const spans = batches.flatMap(batch => batch.resourceSpans[0].scopeSpans[0].spans);
+      expect(spans).toContainEqual(expect.objectContaining({
+        name: "tool paperclip_finish", status: { code: 0 },
+        attributes: expect.arrayContaining([{ key: "paperclip.tool.outcome", value: { stringValue: "cancelled" } }]),
+      }));
+    } finally {
+      releaseFeedback();
+      await session?.close({ reason: "test cleanup" });
+      receiver.closeAllConnections();
+      await new Promise<void>(resolve => receiver.close(() => resolve()));
     }
   });
 

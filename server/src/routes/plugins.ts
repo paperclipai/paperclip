@@ -19,6 +19,8 @@
  * @see doc/plugins/PLUGIN_SPEC.md for the full plugin specification
  */
 
+import { assertNotSupportSession, assertSupportSessionMayReadRun } from "../services/cloud-support-session.js";
+import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-constants";
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -674,7 +676,7 @@ export function pluginRoutes(
     }
     assertAuthenticated(req);
     if (req.actor.type !== "board" && req.actor.type !== "agent") {
-      throw forbidden("Board or agent access required");
+      throw forbidden("User or agent access required");
     }
   }
 
@@ -1107,6 +1109,9 @@ export function pluginRoutes(
       res.status(403).json({ error: scopeError });
       return;
     }
+    // A tool runs with the named run's context, so a support session may only
+    // name a run whose content it may read. An agent only ever names its own.
+    if (req.actor.type === "board") await assertSupportSessionMayReadRun(db, req.actor, { id: runContext.runId, companyId: runContext.companyId });
 
     if (req.actor.type === "agent" && toolGatewayDeps) {
       try {
@@ -1828,6 +1833,7 @@ export function pluginRoutes(
    */
   router.get("/plugins/:pluginId/bridge/stream/:channel", async (req, res) => {
     assertBoardOrgAccess(req);
+    assertNotSupportSession(req.actor);
 
     if (!bridgeDeps?.streamBus) {
       res.status(501).json({ error: "Plugin stream bridge is not enabled" });
@@ -1970,7 +1976,10 @@ export function pluginRoutes(
         method: req.method,
         path: requestPath,
         params: match.params,
-        query: normalizeQuery(req.query),
+        // The board page's operator token authenticates the socket; it never reaches plugin code.
+        query: normalizeQuery(Object.fromEntries(
+          Object.entries(req.query).filter(([key]) => key !== LOCAL_OPERATOR_SOCKET_PARAM),
+        ) as typeof req.query),
         body: requestBody,
         actor: {
           actorType: actor.actorType,

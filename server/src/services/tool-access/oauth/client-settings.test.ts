@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { toolConnections } from "@paperclipai/db";
-import { APP_DEFINITIONS, LINKEDIN_CONNECTOR_SCOPES } from "@paperclipai/shared";
+import { APP_DEFINITIONS, BUFFER_CONNECTOR_SCOPES, LINKEDIN_CONNECTOR_SCOPES } from "@paperclipai/shared";
 import {
   configuredOAuthClientForConnection,
   managedConnectorIssuer,
@@ -144,6 +144,13 @@ describe("instance OAuth clients", () => {
   });
 
   it("maps managed connector profiles to their exact provider and OAuth issuer", () => {
+    const buffer = managedConnectorProfile("buffer.mcp");
+    expect(buffer).toEqual({
+      id: "buffer.mcp",
+      provider: "buffer",
+      scopes: BUFFER_CONNECTOR_SCOPES,
+    });
+    expect(managedConnectorIssuer(buffer!.provider)).toBe("https://auth.buffer.com");
     const linkedIn = managedConnectorProfile("linkedin.share");
     expect(linkedIn).toEqual({
       id: "linkedin.share",

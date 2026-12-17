@@ -22,6 +22,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
 import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
@@ -225,7 +226,8 @@ export function errorHandler(
         req,
         !isExpectedMcpConnectionFailure(err)
           && !isOpenRouterCatalogUnavailable(err)
-          && !isExpectedOAuthProviderFailure(err),
+          && !isExpectedOAuthProviderFailure(err)
+          && !isTransientUpgradeReadinessCensusMiss(err),
       );
     }
     const secretSensitiveServerError =
@@ -329,6 +331,19 @@ export function errorHandler(
     return;
   }
 
+  if (isMalformedMultipartBody(rootError, req)) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, contentLength: req.headers["content-length"], reason: rootError.message },
+      "Rejected a malformed multipart request body",
+    );
+    if (!res.headersSent) {
+      res.status(400).json({ error: "Malformed multipart body" });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
   // A route that cancels its work when the response closes (for example a
   // storage read) rejects with AbortError after the client has gone. That
   // rejection is the cancellation, not a server fault. An AbortError while
@@ -425,6 +440,23 @@ function isMultipartClientDisconnect(error: Error, req: Request) {
     MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
     (error as NodeJS.ErrnoException).code === undefined &&
     req.readableAborted === true
+  );
+}
+
+const MALFORMED_MULTIPART_BODY_MESSAGES = new Set([
+  "Unexpected end of form",
+  "Unexpected end of file",
+  "Malformed part header",
+  "Multipart: Boundary not found",
+  "Malformed content type",
+]);
+
+function isMalformedMultipartBody(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MALFORMED_MULTIPART_BODY_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    /^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")
   );
 }
 

@@ -11,7 +11,9 @@ export function createPaperclipMcpServer(config: PaperclipMcpConfig = readConfig
   });
 
   const client = new PaperclipApiClient(config);
-  const tools = createToolDefinitions(client);
+  const tools = createToolDefinitions(client, {
+    enableInteractiveDecisionViews: config.enableInteractiveDecisionViews === true,
+  });
   for (const tool of tools) {
     server.tool(tool.name, tool.description, tool.schema.shape, tool.execute);
   }

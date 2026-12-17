@@ -86,7 +86,7 @@ const SUPERSEDED_REUSABLE_SANDBOX_SCHEMA = "paperclip.reusable-sandbox-lease-sup
  * changed the lease in the meantime wins, and this returns false.
  */
 export async function supersedeReusableSandboxLease(db: Db, lease: Lease, input: {
-  reason: "harness_backup_restored_elsewhere" | "sandbox_disk_full";
+  reason: "harness_backup_restored_elsewhere" | "sandbox_disk_full" | "sandbox_low_space";
   supersededByRunId: string;
   supersededByProviderLeaseId?: string | null;
   manifestSha256?: string;

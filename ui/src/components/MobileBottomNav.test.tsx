@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { queryKeys } from "@/lib/queryKeys";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
+
+const flags = vi.hoisted(() => ({ agentChat: false, coordinator: true }));
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1", selectedCompany: { issuePrefix: "PAP" } }),
@@ -15,11 +19,11 @@ vi.mock("../context/DialogContext", () => ({
 }));
 
 vi.mock("@/hooks/useAgentChatEnabled", () => ({
-  useAgentChatEnabled: () => ({ enabled: false }),
+  useAgentChatEnabled: () => ({ enabled: flags.agentChat }),
 }));
 
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
-  useCoordinatorWorkspaceEnabled: () => ({ enabled: true }),
+  useCoordinatorWorkspaceEnabled: () => ({ enabled: flags.coordinator }),
 }));
 
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({
@@ -45,8 +49,12 @@ vi.mock("@/hooks/useCoordinatorAttentionCount", () => ({
 describe("MobileBottomNav", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
+  let client: QueryClient;
 
   beforeEach(() => {
+    client = new QueryClient();
+    flags.agentChat = false;
+    flags.coordinator = true;
     container = document.createElement("div");
     document.body.appendChild(container);
   });
@@ -54,18 +62,80 @@ describe("MobileBottomNav", () => {
   afterEach(() => {
     flushSync(() => root?.unmount());
     root = null;
+    client.clear();
     container.remove();
   });
 
-  it("anchors the unread badge to the top-right edge so two-digit counts expand outward without covering the icon center", () => {
+  function renderNav() {
     root = createRoot(container);
     flushSync(() => {
       root!.render(
-        <MemoryRouter initialEntries={["/PAP/issues"]}>
-          <MobileBottomNav visible />
-        </MemoryRouter>,
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <MobileBottomNav visible />
+          </MemoryRouter>
+        </QueryClientProvider>,
       );
     });
+  }
+
+  it.each(["coordinator", "classic"])("tracks cached unread conversations on the %s Chat tab", async (workspace) => {
+    flags.coordinator = workspace === "coordinator";
+    flags.agentChat = !flags.coordinator;
+    const key = queryKeys.agentChats.list("company-1", "viewer");
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(key, [
+      { isUnreadForMe: true, unreadMessageCount: 4 },
+      { isUnreadForMe: false, unreadMessageCount: 0 },
+    ]);
+    renderNav();
+
+    const chat = container.querySelector('a[href$="/chats"]')!;
+    const badge = () => chat.querySelector('[data-slot="mobile-nav-badge"]');
+    expect(badge()?.textContent).toBe("1");
+    client.setQueryData(key, Array.from({ length: 103 }, () => ({ isUnreadForMe: true })));
+    await vi.waitFor(() => expect(badge()?.textContent).toBe("99+"));
+    expect(chat.getAttribute("aria-label")).toBe("Chat, 103 unread conversations");
+    client.setQueryData(key, []);
+    await vi.waitFor(() => expect(badge()).toBeNull());
+    expect(chat.getAttribute("aria-label")).toBeNull();
+  });
+
+  it("leaves fetching to the existing navigation when the chat list is missing or stale", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    try {
+      client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+      renderNav();
+      await client.invalidateQueries({ queryKey: queryKeys.agentChats.list("company-1", "viewer") });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it.each(["coordinator", "classic"])("counts a large chat list in one pass in %s navigation", (workspace) => {
+    flags.coordinator = workspace === "coordinator";
+    flags.agentChat = !flags.coordinator;
+    const size = 1_000;
+    let reads = 0;
+    const chats = Array.from({ length: size }, (_, index) => ({
+      get isUnreadForMe() {
+        if (++reads > size) throw new Error("Unread count exceeded one read per conversation");
+        return index % 2 === 0;
+      },
+    }));
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.agentChats.list("company-1", "viewer"), chats);
+
+    renderNav();
+
+    const chat = container.querySelector('a[href$="/chats"]');
+    expect(chat?.getAttribute("aria-label")).toBe("Chat, 500 unread conversations");
+    expect(reads).toBeLessThanOrEqual(size);
+  });
+
+  it("anchors the unread badge to the top-right edge so two-digit counts expand outward without covering the icon center", () => {
+    renderNav();
 
     const badge = container.querySelector('[data-slot="mobile-nav-badge"]');
     expect(badge).not.toBeNull();

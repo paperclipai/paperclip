@@ -106,6 +106,9 @@ const CHAT_ISSUE: Issue = {
 const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   coordinator: false,
+  liveRuns: [] as Array<Record<string, unknown>>,
+  cancelledRunIds: [] as string[],
+  postCommentDelay: null as (() => Promise<void>) | null,
 }));
 
 vi.mock("../context/SidebarContext", () => ({
@@ -184,6 +187,27 @@ vi.mock("../components/task-side-panel", async (importOriginal) => {
   };
 });
 
+vi.mock("../components/MarkdownEditor", async () => {
+  const React = await import("react");
+  const MarkdownEditor = React.forwardRef(function MockMarkdownEditor(
+    props: { value?: string; onChange?: (value: string) => void; readOnly?: boolean },
+    ref: React.ForwardedRef<{ focus: () => void }>,
+  ) {
+    const inputRef = React.useRef<HTMLTextAreaElement>(null);
+    React.useImperativeHandle(ref, () => ({ focus: () => inputRef.current?.focus() }));
+    return (
+      <textarea
+        ref={inputRef}
+        data-testid="mock-markdown-editor"
+        value={props.value ?? ""}
+        readOnly={props.readOnly}
+        onChange={(event) => props.onChange?.(event.target.value)}
+      />
+    );
+  });
+  return { MarkdownEditor };
+});
+
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
   return {
@@ -196,17 +220,57 @@ vi.mock("@/lib/router", async () => {
 
 function installMockFetch() {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const pathname = new URL(rawUrl, "http://localhost").pathname;
+    const method = (init?.method ?? "GET").toUpperCase();
     const json = (data: unknown) =>
       new Response(JSON.stringify(data), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
 
+    if (method === "POST" && /^\/api\/issues\/[^/]+\/comments$/.test(pathname)) {
+      const parsed = typeof init?.body === "string" ? JSON.parse(init.body) as { body?: string; clientRequestId?: string } : {};
+      if (testState.postCommentDelay) await testState.postCommentDelay();
+      return json({
+        id: "33333333-3333-4333-8333-333333333333",
+        companyId: COMPANY_ID,
+        issueId: (testState.issue ?? BASE_ISSUE).id,
+        authorType: "user",
+        authorAgentId: null,
+        authorUserId: "user-1",
+        body: parsed.body ?? "",
+        clientRequestId: parsed.clientRequestId ?? null,
+        presentation: null,
+        metadata: null,
+        createdAt: "2026-12-04T15:00:00Z",
+        updatedAt: "2026-12-04T15:00:00Z",
+      });
+    }
+    if (method === "POST" && /^\/api\/heartbeat-runs\/([^/]+)\/cancel$/.test(pathname)) {
+      const runId = pathname.split("/")[3]!;
+      testState.cancelledRunIds.push(runId);
+      testState.liveRuns = [];
+      return json({
+        id: runId,
+        companyId: COMPANY_ID,
+        agentId: AGENT.id,
+        status: "cancelled",
+        runtimeMode: "legacy",
+        resultJson: { executionCancellation: { state: "acknowledged" } },
+      });
+    }
+    if (/^\/api\/issues\/[^/]+\/live-runs$/.test(pathname)) {
+      return json(testState.liveRuns);
+    }
+
     if (pathname === "/api/auth/get-session") {
-      return json({ session: { userId: "user-1" }, user: { id: "user-1", name: "Riley Board" } });
+      return json({
+        session: { id: "session-1", userId: "user-1" },
+        user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null },
+        sentryDsn: null,
+      });
     }
     if (pathname === "/api/instance/settings/experimental") {
       return json({ enableStreamlinedUi: true, enableAgentChat: true });
@@ -270,6 +334,9 @@ describe("AgentChat desktop side panel toggle", () => {
   beforeEach(() => {
     testState.issue = BASE_ISSUE;
     testState.coordinator = false;
+    testState.liveRuns = [];
+    testState.cancelledRunIds = [];
+    testState.postCommentDelay = null;
     localStorage.clear();
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
@@ -402,5 +469,101 @@ describe("AgentChat desktop side panel toggle", () => {
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
     expect(panelText()).toContain("Tasks created from this conversation will appear here.");
+  });
+
+  it("lets the user stop a just-sent chat message before liveRuns arrives while typing a follow-up draft", async () => {
+    let releaseCommentPost!: () => void;
+    testState.issue = CHAT_ISSUE;
+    testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
+    await renderChat(CHAT_ISSUE);
+    const setEditorValue = async (value: string) => {
+      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      await act(async () => {
+        setter.call(editor, value);
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await setEditorValue("That's so ineffective. It");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    // Optimistic startup is visible before liveRuns returns any run; Stop must already be shown.
+    expect(container.textContent).toContain("Getting ready");
+    await setEditorValue("it's your job");
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    // Clicking Stop awaits the comment save, discovers the newly queued run, and cancels it.
+    await act(async () => {
+      stop!.click();
+    });
+    testState.liveRuns = [{
+      id: "run-booting-1",
+      status: "queued",
+      runtimeMode: "legacy",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      agentId: AGENT.id,
+      agentName: AGENT.name,
+      adapterType: AGENT.adapterType,
+    }];
+    await act(async () => { releaseCommentPost(); });
+    await flush();
+    expect(testState.cancelledRunIds).toEqual(["run-booting-1"]);
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')?.value).toBe("it's your job");
+  });
+
+  it("stops the first message of an unsaved draft agent chat using the persisted issue id rather than chat:<agentId>", async () => {
+    let releaseCommentPost!: () => void;
+    testState.issue = CHAT_ISSUE;
+    testState.postCommentDelay = () => new Promise<void>((resolve) => { releaseCommentPost = resolve; });
+    const requestedUrls: string[] = [];
+    const wrappedFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requestedUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      return wrappedFetch(input, init);
+    }) as typeof fetch;
+
+    // Render an unsaved draft conversation (issue=null => agentChatDraft with id="chat:<agentId>").
+    await renderChat(null);
+    const setEditorValue = async (value: string) => {
+      const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-markdown-editor"]')!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      await act(async () => {
+        setter.call(editor, value);
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    await setEditorValue("Half-finished first message");
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-send"]')!.click();
+    });
+    expect(container.textContent).toContain("Getting ready");
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop).not.toBeNull();
+    await act(async () => {
+      stop!.click();
+    });
+    testState.liveRuns = [{
+      id: "run-draft-booting-1",
+      status: "queued",
+      runtimeMode: "legacy",
+      invocationSource: "assignment",
+      triggerDetail: null,
+      startedAt: null,
+      finishedAt: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      agentId: AGENT.id,
+      agentName: AGENT.name,
+      adapterType: AGENT.adapterType,
+    }];
+    await act(async () => { releaseCommentPost(); });
+    await flush();
+    expect(testState.cancelledRunIds).toEqual(["run-draft-booting-1"]);
+    expect(requestedUrls.some((url) => url.includes(`/api/issues/${CHAT_ISSUE.id}/live-runs`))).toBe(true);
+    expect(requestedUrls.some((url) => url.includes("/api/issues/chat:"))).toBe(false);
   });
 });

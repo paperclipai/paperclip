@@ -92,6 +92,8 @@ export const GIT_SYNC_COMMIT_IDENTITY_ARGS = [
   "user.email=noreply@paperclip.ing",
 ] as const;
 
+const NO_REPOSITORY_MESSAGE = /not a git repository|cannot use bare repository/i;
+
 function shellQuote(value: string) {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
 }
@@ -219,7 +221,7 @@ export async function readGitWorkspaceSnapshot(localDir: string, includeReposito
   // snapshot of a confirmed repository must never fall back to directory sync.
   let insideWorkTree: GitCommandResult;
   try {
-    insideWorkTree = await runLocalGit(localDir, ["rev-parse", "--is-inside-work-tree"], {
+    insideWorkTree = await runLocalGit(localDir, ["-c", "safe.bareRepository=explicit", "rev-parse", "--is-inside-work-tree"], {
       timeout: 10_000,
       maxBuffer: 16 * 1024,
     });
@@ -373,7 +375,7 @@ async function runHardenedReadOnlyGit(
 ): Promise<GitCommandResult> {
   return await runExpensiveWorkspaceGit(
     localDir,
-    ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args],
+    ["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", "--no-optional-locks", ...args],
     operation,
     { timeout: options.timeout, maxBuffer: options.maxBuffer, env: buildHardenedGitEnv() },
   );
@@ -394,11 +396,11 @@ function isNotAGitRepositoryError(error: unknown): boolean {
     const details = "details" in error && error.details && typeof error.details === "object"
       ? error.details as Record<string, unknown> : {};
     return error.code === "workspace_git_scan_failed" && details.exitCode === 128 && details.signal === null &&
-      typeof details.stderr === "string" && /not a git repository/i.test(details.stderr);
+      typeof details.stderr === "string" && NO_REPOSITORY_MESSAGE.test(details.stderr);
   }
   const stderr = error && typeof error === "object" && "stderr" in error ? String((error as { stderr: unknown }).stderr) : "";
   const message = error instanceof Error ? error.message : String(error);
-  return /not a git repository/i.test(stderr) || /not a git repository/i.test(message);
+  return NO_REPOSITORY_MESSAGE.test(stderr) || NO_REPOSITORY_MESSAGE.test(message);
 }
 
 /** Bound on the number of parsed ignored entries `readReferencedSourceGitIgnoredPaths` accepts before it fails closed. */
@@ -676,6 +678,7 @@ export async function withShallowGitWorkspaceClone<T>(
       });
     }
     if (input.snapshot.repositories?.length) {
+      await fs.mkdir(path.join(cloneDir, ".git/info"), { recursive: true });
       await fs.appendFile(path.join(cloneDir, ".git/info/exclude"), `\n/${PROJECT_REPOSITORIES_DIR}/\n`);
     }
     return await fn(cloneDir);
