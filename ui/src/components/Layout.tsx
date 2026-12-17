@@ -278,6 +278,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const defaultMobileDrawerPane: "workspace" | "contextual" =
     hasSecondarySidebar && mobileContextualNav == null ? "contextual" : "workspace";
   const [mobileDrawerPane, setMobileDrawerPane] = useState<"workspace" | "contextual">(defaultMobileDrawerPane);
+  const showMobileContextualSidebar = hasSecondarySidebar && mobileDrawerPane === "contextual";
   const keepsPrimarySidebar = streamlinedUiEnabled && hasSecondarySidebar && (
     isAgentChatRoute
     || shellRoute.builtInContextualSurface === "agent"
@@ -573,9 +574,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               <div className="flex flex-1 min-h-0">
                 {replacesPrimarySidebar ? (
                   <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-                ) : (
+                ) : null}
+                <div
+                  className={replacesPrimarySidebar ? "hidden" : "flex flex-1 min-h-0"}
+                  inert={replacesPrimarySidebar}
+                  aria-hidden={replacesPrimarySidebar || undefined}
+                >
                   <Sidebar>{sidebarSections}</Sidebar>
-                )}
+                </div>
               </div>
               {sidebarOpen ? (
                 <AnnouncementWell health={health} placement="sidebar" />
@@ -747,11 +753,16 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
           ) : null}
           <div className="flex flex-1 min-h-0 overflow-hidden">
             <div className="w-60 shrink-0 overflow-hidden">
-              {hasSecondarySidebar && mobileDrawerPane === "contextual" ? (
+              {showMobileContextualSidebar ? (
                 <SecondarySidebar>{secondarySidebar}</SecondarySidebar>
-              ) : (
+              ) : null}
+              <div
+                className={showMobileContextualSidebar ? "hidden" : "h-full w-full min-h-0"}
+                inert={showMobileContextualSidebar}
+                aria-hidden={showMobileContextualSidebar || undefined}
+              >
                 <Sidebar>{sidebarSections}</Sidebar>
-              )}
+              </div>
             </div>
           </div>
           <SidebarConnectApps paused={!sidebarOpen} />

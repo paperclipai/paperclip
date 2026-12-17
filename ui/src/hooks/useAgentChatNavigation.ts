@@ -18,7 +18,12 @@ import { useAgentChatEnabled } from "./useAgentChatEnabled";
 export function useAgentChatNavigation() {
   const { selectedCompanyId: companyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
-  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const session = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId!),

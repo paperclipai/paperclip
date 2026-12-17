@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
+import { act, useEffect } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
@@ -18,6 +19,8 @@ const mockSidebarState = {
 
 const mockUsePluginSlots = vi.fn();
 const mockHealthGet = vi.fn();
+const mockSidebarMount = vi.fn();
+const mockSidebarUnmount = vi.fn();
 
 vi.mock("../api/health", () => ({
   healthApi: {
@@ -101,11 +104,19 @@ vi.mock("../plugins/slots", () => ({
 }));
 
 vi.mock("./Sidebar", () => ({
-  Sidebar: () => (
-    <nav data-testid="global-workspace-sidebar">
-      <button type="button">Global Workspace Sidebar</button>
-    </nav>
-  ),
+  Sidebar: () => {
+    useEffect(() => {
+      mockSidebarMount();
+      return () => {
+        mockSidebarUnmount();
+      };
+    }, []);
+    return (
+      <nav data-testid="global-workspace-sidebar">
+        <button type="button">Global Workspace Sidebar</button>
+      </nav>
+    );
+  },
 }));
 
 vi.mock("./Sidebar.production", () => ({
@@ -466,4 +477,142 @@ describe("Layout mobile drawer & contextual navigation", () => {
       }
     },
   );
+
+  it("keeps Sidebar mounted and hides it with hidden/inert/aria-hidden across mobile drawer pane and route transitions", async () => {
+    let navigateFn: ReturnType<typeof useNavigate> | null = null;
+    function RouteHarness({ label }: { label: string }) {
+      navigateFn = useNavigate();
+      return <div>{label}</div>;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/PAP/agents/codexcoder/overview"]}>
+            <Routes>
+              <Route path="/:companyPrefix" element={<Layout />}>
+                <Route path="tasks" element={<RouteHarness label="Tasks" />} />
+                <Route path="agents/:agentId/:tab" element={<RouteHarness label="Agent" />} />
+                <Route path="apps/chat/connect" element={<RouteHarness label="Chat Connect" />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const getSidebarWrapper = () =>
+      container.querySelector('[data-testid="global-workspace-sidebar"]')?.parentElement as HTMLDivElement | null;
+
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
+    expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(false);
+
+    // Switch mobile drawer to contextual pane -> Sidebar stays mounted, hidden + inert + aria-hidden
+    const buttons = Array.from(container.querySelectorAll('[data-slot="mobile-drawer-switcher"] button')) as HTMLButtonElement[];
+    flushSync(() => {
+      buttons[1]!.click();
+    });
+    expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(true);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBe("true");
+    expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(true);
+
+    // Switch back to Workspace pane -> Sidebar becomes visible without remounting
+    flushSync(() => {
+      buttons[0]!.click();
+    });
+    expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).toBeNull();
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
+    expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(false);
+
+    // Navigate to a route whose default mobile drawer pane is contextual (/apps/chat/connect)
+    await act(async () => {
+      navigateFn!("/PAP/apps/chat/connect?provider=slack");
+    });
+    expect(container.querySelector('[data-testid="apps-sidebar"]')).not.toBeNull();
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(true);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBe("true");
+
+    // Navigate to a primary route (/tasks) -> Sidebar returns visible with 0 unmounts
+    await act(async () => {
+      navigateFn!("/PAP/tasks");
+    });
+    expect(container.querySelector('[data-testid="apps-sidebar"]')).toBeNull();
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
+  });
+
+  it("keeps Sidebar mounted and hides it with hidden/inert/aria-hidden when desktop contextual sidebar replaces primary sidebar", async () => {
+    mockSidebarState.isMobile = false;
+    mockSidebarState.sidebarOpen = true;
+
+    let navigateFn: ReturnType<typeof useNavigate> | null = null;
+    function RouteHarness({ label }: { label: string }) {
+      navigateFn = useNavigate();
+      return <div>{label}</div>;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+    root = createRoot(container);
+    flushSync(() => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/PAP/tasks"]}>
+            <Routes>
+              <Route path="/:companyPrefix" element={<Layout />}>
+                <Route path="tasks" element={<RouteHarness label="Tasks" />} />
+                <Route path="company/settings" element={<RouteHarness label="Settings" />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const getSidebarWrapper = () =>
+      container.querySelector('[data-testid="global-workspace-sidebar"]')?.parentElement as HTMLDivElement | null;
+
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
+
+    // Navigate to Company Settings (replacesPrimarySidebar === true)
+    await act(async () => {
+      navigateFn!("/PAP/company/settings");
+    });
+    expect(container.querySelector('[data-testid="settings-sidebar"]')).not.toBeNull();
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(true);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBe("true");
+    expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(true);
+
+    // Navigate back to Tasks -> Sidebar visible again with 0 unmounts
+    await act(async () => {
+      navigateFn!("/PAP/tasks");
+    });
+    expect(container.querySelector('[data-testid="settings-sidebar"]')).toBeNull();
+    expect(mockSidebarMount).toHaveBeenCalledTimes(1);
+    expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
+    expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
+    expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(false);
+  });
 });

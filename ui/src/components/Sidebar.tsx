@@ -74,6 +74,8 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const liveRunsQueryKey = queryKeys.liveRuns(selectedCompanyId!);
   const sharedLiveRuns = useSharedPollingQuery({
@@ -92,6 +94,8 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
     queryFn: () => heartbeatsApi.liveRunsForCompany(selectedCompanyId!),
     enabled: sharedLiveRuns.enabled,
     refetchInterval: sharedLiveRuns.refetchInterval,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
   const liveRunCount = (liveRuns ?? []).filter((run) => !isWaitingToStart(run)).length;
