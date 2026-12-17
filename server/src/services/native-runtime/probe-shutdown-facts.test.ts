@@ -28,6 +28,11 @@ describe("readProbeShutdownFacts", () => {
       .toMatchObject({ runnerExited: true, runnerSignal: "SIGKILL" });
   });
 
+  it("reads each field in its own shape", () => {
+    expect(suspend({ commandStatus: "PENDING1", runnerSignal: "secretvalue", failureCode: "Some Text", timings: {} })).toEqual({ step: "suspend", timings: {} });
+    expect(suspend({ runnerNotes: ["turn-end provider restart failed: x"], timings: {} })).toMatchObject({ runnerNotes: ["turn * provider restart failed *"] });
+  });
+
   it("ignores every other Runner message", () => {
     expect(readProbeShutdownFacts("provider stderr: something")).toBeNull();
   });

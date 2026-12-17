@@ -4,7 +4,7 @@ const DIAGNOSTICS = {
   "native_session_settlement_incomplete ": "settle",
 } as const;
 const FLAGS = ["runnerSuspended", "runnerRetained", "providerDrained", "runnerIdentityMatches", "semanticResultsSettled", "retainedEventsDrained", "runnerExited"];
-const LABELS = ["commandStatus", "runnerLifecycle", "proofWindowEnd", "drainStatus", "failureCode", "runnerSignal"];
+const LABELS = ["commandStatus", "runnerLifecycle", "proofWindowEnd", "drainStatus"];
 
 const NOTE_WORDS = new Set((
   "a an and another are as at already be been before by cannot could did does for from has in into is it its may must no not of on or that the to too unexpected unexpectedly was were while with without "
@@ -17,7 +17,7 @@ const NOTE_WORDS = new Set((
   + "task terminal terminated thread timed timeout tool transition transport turn unacknowledged unavailable unknown unreadable unsupported upgrade usage version warm websocket write"
 ).split(" "));
 /** A Runner note can quote a provider, so only words from the fixed list above leave it. Everything else becomes "*". */
-const knownWords = (note: string) => note.split(/[^A-Za-z0-9_'\-]+/).filter(Boolean).slice(0, 60)
+const knownWords = (note: string) => note.split(/[^A-Za-z0-9_-]+/).flatMap(word => /^[A-Za-z]+(?:-[A-Za-z]+)+$/.test(word) ? word.split("-") : word).filter(Boolean).slice(0, 60)
   .map(word => NOTE_WORDS.has(word.toLowerCase()) ? word.toLowerCase() : "*").join(" ").replace(/\*(?: \*)+/g, "*");
 
 /**
@@ -34,7 +34,9 @@ export function readProbeShutdownFacts(message: string): Record<string, unknown>
   const source = { ...value.suspensionState, ...value };
   const facts: Record<string, unknown> = { step: DIAGNOSTICS[prefix] };
   for (const key of FLAGS) if (typeof source[key] === "boolean") facts[key] = source[key];
-  for (const key of LABELS) if (typeof source[key] === "string" && /^[A-Za-z0-9_]{1,80}$/.test(source[key])) facts[key] = source[key];
+  for (const key of LABELS) if (typeof source[key] === "string" && /^[a-z_]{1,40}$/.test(source[key])) facts[key] = source[key];
+  if (/^[a-z]+(?:_[a-z0-9]+)+$/.test(String(source.failureCode)) && source.failureCode.length <= 80) facts.failureCode = source.failureCode;
+  if (/^SIG[A-Z0-9]{1,12}$/.test(String(source.runnerSignal))) facts.runnerSignal = source.runnerSignal;
   if (Number.isSafeInteger(source.connections)) facts.connections = source.connections;
   if (Number.isSafeInteger(source.runnerExitCode)) facts.runnerExitCode = source.runnerExitCode;
   if (Array.isArray(source.runnerNotes)) {
