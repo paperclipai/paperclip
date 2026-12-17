@@ -250,4 +250,22 @@ describe("task titles", () => {
     expect((await request(f, `/issues/${f.issueId}/title`, "PUT", { title: "Stale" })).status).toBe(403);
     expect(await issueService(server.db).getById(f.issueId)).toMatchObject({ title: "Please investigate", titleNeedsGeneration: true });
   });
+
+  it("names the company policy, not the actor class, when a cross-company project denies the write", async () => {
+    const f = await server.fixture();
+    await server.db.update(issues).set({ projectId: f.foreignProjectId }).where(eq(issues.id, f.issueId));
+    const response = await request(f, `/issues/${f.issueId}/title`, "PUT", { title: "Blocked by policy" });
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(403);
+    expect(body.details).toMatchObject({
+      code: "issue_write_policy_restricted",
+      boundary: "Company access policy",
+      reason: "deny_policy_restricted",
+      explanation: "Policy source belongs to a different company.",
+    });
+    expect(body.error).toContain("Policy source belongs to a different company.");
+    expect(body.error).toContain("project this company owns");
+    expect(body.error).not.toMatch(/actor class|actor-class|standard-trust/i);
+    expect(await issueService(server.db).getById(f.issueId)).toMatchObject({ title: "Verify runner API tools" });
+  });
 });
