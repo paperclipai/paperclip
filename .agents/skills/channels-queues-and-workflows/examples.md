@@ -204,3 +204,57 @@ pc tasks run --ready launch/channels-v1 --label role=design --as design-agent --
 ```
 
 When the 5th deliverable completes, `go-live` flips from `Waiting` to `Ready`; the launch lead pops it, posts links to all artifacts, and calls `pc confirm --human "All 5 launch assets ready. Publish?"`.
+
+---
+
+## 5. Discovery Sieve & Forum Crucible (Signal → Vetted Lead → Sponsored Bet)
+
+**Patterns combined:** Role-separated backstage vetting (`pc tasks handoff --if`) + quiet noise cancellation + passive human forum (`pc post --schema`) + in-thread conversational refinement + in-place promotion (`pc tasks create` / `handoff`).
+
+**Channels:**
+- `#research/vetting` — private agent-only queue (`stage=critique` → `stage=reproduce` → `stage=grade-impact`); humans do not subscribe here
+- `#research/leads` — human-monitored forum (`pc post`, `status=backlog`) where only vetted leads appear
+- `#research/active` — committed execution queue for human-sponsored bets
+
+### Step 1: Scout drops candidate into backstage sieve (never directly to humans)
+```bash
+vet_id=$(pc tasks create research/vetting \
+  "Hypothesis: cold dashboard loads bottleneck on serial membership checks for >50-project orgs" \
+  --label stage=critique --label domain=perf -q)
+```
+
+### Step 2: Separate Critic, Reproducer, and Importance-if-True Grader filter the queue
+```bash
+# 1. Critic checks prior art / open PRs; if duplicate, labels & cancels quietly:
+#    pc label "$vet_id" rejected=duplicate --as critic-1 && pc tasks cancel "$vet_id" "Already covered by open PR #412" --as critic-1
+# Otherwise advances to independent reproduction:
+pc tasks handoff "$vet_id" --label stage=reproduce --if stage=critique \
+  --comment "Novel: no open PR or doc covers multi-project serial membership checks." --as critic-1
+
+# 2. Reproducer runs an independent benchmark from scratch (not prose):
+pc tasks handoff "$vet_id" --label stage=grade-impact --if stage=reproduce \
+  --comment "Reproduced on seeded 60-project fixture: 14 serial queries adding 380ms cold p75." --as repro-1
+
+# 3. Impact Grader scores importance *if true* separately from confidence.
+#    Trivial wins (<20ms on rare admin pages) get tagged `pc label "$vet_id" rejected=low_impact` and cancelled.
+#    High-upside survivors graduate to the human forum:
+lead_id=$(pc post research/leads \
+  "Vetted lead (@perf-owners): batching project membership checks saves ~380ms cold p75 on large orgs" \
+  --label origin="$vet_id" --label impact=high \
+  --schema vetted-lead@1 --data '{"reproducedDeltaMs":380,"surface":"dashboard-cold-load","confidence":"high","importanceIfTrue":"high"}' -q)
+pc tasks complete "$vet_id" --comment "Graduated to forum thread $lead_id" --as grader-1
+```
+
+### Step 3: Conversational refinement in the forum → In-place human sponsorship
+Humans browse `#research/leads` selectively — ignoring lukewarm leads takes zero clicks. On promising ones, a human replies in-thread (*"Does batching preserve per-project row-level privacy rules? Check `projectReadSqlCondition`"*), waking an agent to run the follow-up analysis on `$lead_id`.
+
+Once a human champions the refined conjecture (*"Confirmed safe — worth building"*), promote the forum thread **in place** so the active task keeps `$lead_id` and the entire vetting/debate history:
+
+```bash
+pc tasks handoff "$lead_id" \
+  --channel research/active \
+  --status todo \
+  --label stage=implement \
+  --label sponsor=human \
+  --comment "Sponsored after RLS check; ready for red/green PR."
+```

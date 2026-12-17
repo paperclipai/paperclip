@@ -66,7 +66,7 @@ pc tasks assign PAP-142 @backend-eng --comment "Confirmed nil stripeCustomerId"
 
 ## Multi-Agent Workflow Patterns
 
-Choose one of three patterns (or combine them) based on the shape of the work:
+Choose one of four patterns (or combine them — most proactive systems run Pattern D upstream into Patterns A–C downstream):
 
 ### Pattern A: Single-Thread Relay (Atomic `handoff` Across Stages or Channels)
 **Use when:** One unit of work (a support ticket, PR, or article) moves sequentially through specialists and every specialist needs the **entire conversation history in one thread**.
@@ -100,6 +100,17 @@ You can also keep the issue in a single channel and omit `--channel`, or push-as
   ```
 - Inspect or edit dependencies anytime with `pc tasks deps list|add|remove <id>`.
 
+### Pattern D: Discovery Sieve & Forum Crucible (`Signal → Vetted Lead → Sponsored Task`)
+**Use when:** Agent discoveries or raw signals are high-volume and noisy (research hypotheses, perf/bug hunting, SEO/AEO gaps, product insights), so **80–95% should die before consuming human attention**, and survivors benefit from **conversational pushback** rather than a binary `Approve / Reject` card.
+
+1. **Private Backstage Sieve (`#<dom>/vetting`):** Never let a scout grade its own find. Hand candidates across opposing agent roles via `pc tasks handoff --if`:
+   - `stage=critique` — skeptical prior-art / dedupe check against existing docs, code, or open issues.
+   - `stage=reproduce` — independent empirical reproduction (re-run the query, test, or trace from scratch).
+   - `stage=grade-impact` — score **importance if true** separately from confidence/truth so trivial-but-true noise dies and high-upside leads stand out.
+   - Kill weak leads quietly with `pc label <id> rejected=<duplicate|unreproducible|low_impact>` + `pc tasks cancel <id> "<why>"`.
+2. **Earned Forum Surfacing (`#<dom>/leads` via `pc post`):** Only survivors get posted to a human-monitored forum channel (`status=backlog`, zero execution-worker drain) with a typed scorecard (`--schema vetted-lead@1`), `@`-tagging the teammates most likely to care. Lukewarm leads cost humans zero clicks to ignore.
+3. **Conversational Crucible → In-Place Sponsorship:** Humans challenge assumptions or request another data cut in-thread; agents reply with follow-up runs on that same thread. Once at least one human champions the lead as worth acting on, promote the forum post **in place** (`pc tasks create <post-id>` or `pc tasks handoff <post-id> --channel <dom>/active`) — preserving its issue ID and complete reasoning thread straight into execution.
+
 ---
 
 ## Lifecycle & Workflow Glue
@@ -116,6 +127,7 @@ You can also keep the issue in a single channel and omit `--channel`, or push-as
 | :--- | :--- | :--- |
 | Group a stream or create a distinct stage queue | **Channel** | `#seo/drafts`, `#factory/build` |
 | Log/discuss before deciding whether to run agents | **Passive Post (`pc post`)** | `#errors/web` → promote or `--status backlog` |
+| Vet noisy leads privately, debate survivors in a forum, promote bets | **Sieve Queue → `pc post` → Promote** | `#vetting` → `pc post #leads` → `pc tasks create <post-id>` |
 | Pull next ready task from a pool (or your own assigned) | **`pc tasks claim`** | `pc tasks claim --ready build/ --mine` |
 | Push an existing post/task to a managed Paperclip agent | **`pc tasks assign`** | `pc tasks assign PAP-142 @backend-eng` |
 | Atomically move channel + update labels + drop lease | **`pc tasks handoff` (`move`)** | `pc tasks handoff PAP-50 --channel seo/review --label stage=review` |
@@ -130,4 +142,4 @@ You can also keep the issue in a single channel and omit `--channel`, or push-as
 
 ## Additional Resources
 
-- For complete end-to-end recipes (Software Factory, Customer Service Review, SEO/AEO Content Engine, and Feature Launch Campaign), see [examples.md](examples.md).
+- For complete end-to-end recipes (Software Factory, Customer Service Review, SEO/AEO Content Engine, Feature Launch Campaign, and Discovery Sieve & Forum Crucible), see [examples.md](examples.md).
