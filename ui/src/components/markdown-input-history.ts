@@ -25,7 +25,8 @@ export function isAtInputHistoryEdge(editor: HTMLElement, selection: Selection, 
   let first: DOMRect | undefined;
   let last: DOMRect | undefined;
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (!node.textContent || node.parentElement?.closest("[contenteditable]")?.getAttribute("contenteditable") === "false") continue;
+    const owner = node.parentElement?.closest("[contenteditable]");
+    if (!node.textContent || (owner?.getAttribute("contenteditable") === "false" && !owner.matches(".paperclip-mention-chip"))) continue;
     range.selectNodeContents(node);
     for (const line of Array.from(range.getClientRects())) {
       if (line.height === 0) continue;
