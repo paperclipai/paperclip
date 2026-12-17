@@ -72,6 +72,94 @@ describe("useIssueHierarchyContext", () => {
     expect(listCompactSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("canonicalizes large reordered duplicate task lists in linear render work without duplicate refetches", async () => {
+    const distinctCount = 400;
+    const collapsedCount = 200;
+    const listCompactSpy = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([] as never);
+
+    let fieldReads = 0;
+    const maxLinearReads = distinctCount * 12;
+    const makeTrackedTask = (id: string, parentId: string | null): Issue => {
+      const item = { companyId: "company-1" } as Issue;
+      Object.defineProperty(item, "id", {
+        enumerable: true,
+        get() {
+          fieldReads += 1;
+          if (fieldReads > maxLinearReads) {
+            throw new Error(`Hierarchy canonicalization exceeded linear bound (${fieldReads} > ${maxLinearReads})`);
+          }
+          return id;
+        },
+      });
+      Object.defineProperty(item, "parentId", {
+        enumerable: true,
+        get() {
+          fieldReads += 1;
+          if (fieldReads > maxLinearReads) {
+            throw new Error(`Hierarchy canonicalization exceeded linear bound (${fieldReads} > ${maxLinearReads})`);
+          }
+          return parentId;
+        },
+      });
+      return item;
+    };
+
+    const baseMatches = Array.from({ length: distinctCount }, (_, index) =>
+      makeTrackedTask(`issue-${String(index).padStart(4, "0")}`, null),
+    );
+    // Include duplicates and out-of-order entries on first render.
+    const initialMatches = [
+      ...baseMatches.slice(200),
+      ...baseMatches.slice(0, 200),
+      ...baseMatches.slice(0, 50),
+    ];
+    const baseCollapsed = Array.from({ length: collapsedCount }, (_, index) =>
+      `issue-${String(index).padStart(4, "0")}`,
+    );
+    const initialCollapsed = [
+      ...baseCollapsed.slice(100),
+      ...baseCollapsed.slice(0, 100),
+      ...baseCollapsed.slice(0, 25),
+    ];
+
+    function Harness({ matches, collapsedParents }: { matches: Issue[]; collapsedParents: string[] }) {
+      useIssueHierarchyContext("company-1", matches, collapsedParents, true, 500);
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Harness matches={initialMatches} collapsedParents={initialCollapsed} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(listCompactSpy).toHaveBeenCalled();
+    });
+    const callsAfterFirstRender = listCompactSpy.mock.calls.length;
+
+    // Re-render with the exact same IDs in reverse order and without duplicates.
+    const reorderedMatches = [...baseMatches].reverse();
+    const reorderedCollapsed = [...baseCollapsed].reverse();
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Harness matches={reorderedMatches} collapsedParents={reorderedCollapsed} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(listCompactSpy).toHaveBeenCalledTimes(callsAfterFirstRender);
+    expect(fieldReads).toBeGreaterThanOrEqual(distinctCount * 2);
+    expect(fieldReads).toBeLessThanOrEqual(maxLinearReads);
+  });
+
   it("aborts in-flight hierarchy requests and halts subsequent BFS waves on unmount", async () => {
     const signals: AbortSignal[] = [];
     let waveCount = 0;

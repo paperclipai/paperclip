@@ -36,6 +36,38 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw new DOMException("The operation was aborted.", "AbortError");
 }
 
+/** Load ancestor chains breadth-first in bounded batches, halting immediately if aborted. */
+export async function loadIssueHierarchyAncestors(
+  companyId: string,
+  parentIds: readonly string[],
+  readAncestors: (ids: string[], options?: { signal?: AbortSignal }) => Promise<Issue[]>,
+  options?: { signal?: AbortSignal },
+): Promise<Issue[]> {
+  const signal = options?.signal;
+  throwIfAborted(signal);
+  const rows: Issue[] = [];
+  const visited = new Set<string>();
+  let frontier = [...parentIds];
+  while (frontier.length > 0) {
+    throwIfAborted(signal);
+    const next: string[] = [];
+    for (let offset = 0; offset < frontier.length; offset += 100) {
+      throwIfAborted(signal);
+      const ids = frontier.slice(offset, offset + 100);
+      ids.forEach((id) => visited.add(id));
+      const batch = await readAncestors(ids, options);
+      throwIfAborted(signal);
+      for (const issue of batch) {
+        if (issue.companyId !== companyId) continue;
+        rows.push(issue);
+        if (issue.parentId && !visited.has(issue.parentId)) next.push(issue.parentId);
+      }
+    }
+    frontier = [...new Set(next)].filter((id) => !visited.has(id));
+  }
+  return rows;
+}
+
 /** Batch each breadth-first frontier; leaf-heavy lists need one read, not one per task. */
 export async function loadIssueHierarchyChildren(
   companyId: string,
@@ -74,9 +106,7 @@ export async function loadIssueHierarchyChildren(
     for (let start = 0; start < collapsedIds.length; start += 100) {
       throwIfAborted(signal);
       const batch = collapsedIds.slice(start, start + 100);
-      const markers = signal !== undefined
-        ? await readChildren(batch, batch.length, 0, true, { signal })
-        : await readChildren(batch, batch.length, 0, true);
+      const markers = await readChildren(batch, batch.length, 0, true, options);
       throwIfAborted(signal);
       probes += batch.length;
       for (const child of markers) {
@@ -96,9 +126,7 @@ export async function loadIssueHierarchyChildren(
         if (requests >= rowBudget) return { issues: context, hasMore: true };
         requests += 1;
         const limit = Math.min(100, rowBudget - loadedRows);
-        const rows = signal !== undefined
-          ? await readChildren(parentIds, limit, offset, undefined, { signal })
-          : await readChildren(parentIds, limit, offset);
+        const rows = await readChildren(parentIds, limit, offset, undefined, options);
         throwIfAborted(signal);
         for (const child of rows) {
           if (child.companyId !== companyId || fetched.has(child.id)) continue;
