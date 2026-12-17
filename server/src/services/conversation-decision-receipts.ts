@@ -1,7 +1,7 @@
 import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
-import type { AttentionItem, ConversationTaskHandoff, ConversationTaskHandoffPage, DecisionHistoryPage, DecisionHistoryQuery } from "@paperclipai/shared";
+import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { attentionService } from "./attention.js";
@@ -21,6 +21,25 @@ void _assertSinglePendingInteractionStatus;
  * Both the source chat's current audience and every task's current access are
  * checked on every read, including history pagination after a chat reset. */
 export function conversationDecisionReceiptsService(db: Db) {
+  const conversationAccessContextColumns = {
+    id: issues.id,
+    companyId: issues.companyId,
+    identifier: issues.identifier,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId,
+    status: issues.status,
+    originKind: issues.originKind,
+    originId: issues.originId,
+    responsibleUserId: issues.responsibleUserId,
+    executionWorkspaceId: issues.executionWorkspaceId,
+    conversationAgentId: issues.conversationAgentId,
+    conversationUserId: issues.conversationUserId,
+    conversationSessionGeneration: issues.conversationSessionGeneration,
+    conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
+    createdAt: issues.createdAt,
+  };
   type AuthorizedConversation = Pick<
     typeof issues.$inferSelect,
     "id" | "companyId" | "conversationAgentId" | "conversationUserId" | "conversationSessionGeneration" | "conversationBoundaryCommentId" | "createdAt"
@@ -58,7 +77,7 @@ export function conversationDecisionReceiptsService(db: Db) {
     const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
     if (preauthorized) return preauthorized;
     const readable = options.readable ?? await issueReadSqlCondition(db, options.actor);
-    const [conversation] = await db.select().from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
+    const [conversation] = await db.select(conversationAccessContextColumns).from(issues).where(and(eq(issues.id, conversationId), eq(issues.companyId, companyId),
       isNotNull(issues.conversationAgentId), eq(issues.conversationUserId, options.userId), readable));
     if (!conversation) throw notFound("Conversation not found");
     return conversation;
@@ -162,8 +181,20 @@ export function conversationDecisionReceiptsService(db: Db) {
     return { handoffIds, directIds };
   }
   return {
+    /** Narrow conversation lookup for read-access + ownership checks without TOASTed description, displayStatus, or labels. */
+    async getConversationAccessContext(raw: string) {
+      const id = raw.trim();
+      const identifier = normalizeIssueIdentifier(id);
+      if (identifier) {
+        const [row] = await db.select(conversationAccessContextColumns).from(issues).where(eq(issues.identifier, identifier)).limit(1);
+        return row ?? null;
+      }
+      if (!isUuidLike(id)) return null;
+      const [row] = await db.select(conversationAccessContextColumns).from(issues).where(eq(issues.id, id)).limit(1);
+      return row ?? null;
+    },
     async listPendingQuestions(companyId: string, conversationId: string, options: {
-      actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation;
+      actor: AuthorizationActor; userId: string; conversation?: AuthorizedConversation; precomputedReadCondition?: SQL<boolean>;
     }): Promise<AttentionItem[]> {
       const preauthorized = matchedConversation(companyId, conversationId, options.userId, options.conversation);
       // Drive from the partial index issue_thread_interactions_company_pending_created_idx
@@ -182,18 +213,18 @@ export function conversationDecisionReceiptsService(db: Db) {
           ))
           .limit(PENDING_QUESTION_FAST_PATH_LIMIT + 1);
 
-      let readable: SQL;
+      let readable: SQL<boolean>;
       let conversation: AuthorizedConversation;
       let pendingRows: Array<{ issueId: string }>;
 
       if (preauthorized) {
         conversation = preauthorized;
         [readable, pendingRows] = await Promise.all([
-          issueReadSqlCondition(db, options.actor),
+          options.precomputedReadCondition ? Promise.resolve(options.precomputedReadCondition) : issueReadSqlCondition(db, options.actor),
           loadPendingQuestionIssueIds(),
         ]);
       } else {
-        readable = await issueReadSqlCondition(db, options.actor);
+        readable = options.precomputedReadCondition ?? await issueReadSqlCondition(db, options.actor);
         // Start pending-question ID lookup concurrently with conversation access
         // verification; await source() first so unauthorized or missing
         // conversations always fail closed with 404 before any rows are used.
@@ -225,7 +256,11 @@ export function conversationDecisionReceiptsService(db: Db) {
       const taskIds = new Set([...handoffIds, ...directIds].filter((id) => id !== conversationId));
       if (taskIds.size === 0) return [];
 
-      return attentionService(db).taskQuestions(companyId, [...taskIds], options);
+      return attentionService(db).taskQuestions(companyId, [...taskIds], {
+        actor: options.actor,
+        userId: options.userId,
+        precomputedReadCondition: readable,
+      });
     },
     async listCreatedTasks(companyId: string, conversationId: string, options: {
       actor: AuthorizationActor; userId: string; cursor?: string; limit?: number; conversation?: AuthorizedConversation;

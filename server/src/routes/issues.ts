@@ -9133,10 +9133,23 @@ export function issueRoutes(
       return namedByIssue;
     };
 
-    const limitBatch = createChatBootstrapConcurrencyLimiter(concurrency);
+    const limitBatch = createChatBootstrapConcurrencyLimiter(Math.max(concurrency, 9));
     const presencePromise = limitBatch(() =>
       issueRunPresence.presenceForIssues(companyId, readableIssues),
     );
+    const executionProjectionsPromise = presencePromise.then((byIssue) => {
+      const merged = new Map<
+        string,
+        Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
+      >();
+      for (const presence of byIssue.values()) {
+        for (const [runId, projection] of presence.executionProjections) {
+          merged.set(runId, projection);
+        }
+      }
+      return merged;
+    });
+    executionProjectionsPromise.catch(() => {});
     const [
       presenceByIssue,
       { recentCommentsByIssue, inputFactsByIssue },
@@ -9151,24 +9164,13 @@ export function issueRoutes(
       presencePromise,
       limitBatch(readBatchedCommentsAndFacts),
       limitBatch(readBatchedRecentActivity),
-      presencePromise.then((byIssue) => {
-        const merged = new Map<
-          string,
-          Awaited<ReturnType<typeof issueRunPresence.presenceForIssue>>["executionProjections"] extends Map<string, infer V> ? V : never
-        >();
-        for (const presence of byIssue.values()) {
-          for (const [runId, projection] of presence.executionProjections) {
-            merged.set(runId, projection);
-          }
-        }
-        return limitBatch(() =>
-          activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
-            skipLivenessBackfill: true,
-            precomputedExecutionProjections: Promise.resolve(merged),
-            conversationIssueIds,
-          }),
-        );
-      }),
+      limitBatch(() =>
+        activitySvc.runsForIssues(companyId, issueIds, viewerUserId, 2, {
+          skipLivenessBackfill: true,
+          precomputedExecutionProjections: executionProjectionsPromise,
+          conversationIssueIds,
+        }),
+      ),
       limitBatch(() => documentsSvc.getIssueDocumentPayloads(companyId, readableIssues)),
       limitBatch(() => workProductsSvc.listForIssues(companyId, issueIds)),
       limitBatch(() => svc.listAttachmentsForIssues(companyId, issueIds)),
@@ -9182,27 +9184,28 @@ export function issueRoutes(
         ? await interactionsCarryingGoogleWorkspaceAction(db, companyId, allInteractionIds)
         : new Set<string>();
     }
-    const results = new Map<string, Awaited<ReturnType<typeof readChatBootstrapPayload>>>();
-    for (const issue of readableIssues) {
-      const rawInteractions = rawInteractionsByIssue.get(issue.id) ?? [];
-      const filteredInteractions = googleInteractionIds
-        ? rawInteractions.filter((interaction) => !googleInteractionIds!.has(interaction.id))
-        : rawInteractions;
-      const payload = await readChatBootstrapPayload(req, issue, {
-        documentPayload: documentPayloadsByIssue.get(issue.id),
-        workProducts: workProductsByIssue.get(issue.id) ?? [],
-        channelPath: issue.channelId ? (channelPathsByChannelId.get(issue.channelId) ?? null) : null,
-        interactions: filteredInteractions,
-        attachments: (attachmentsByIssue.get(issue.id) ?? []).map(withContentPath),
-        presence: presenceByIssue.get(issue.id),
-        recentComments: recentCommentsByIssue.get(issue.id),
-        commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
-        recentActivity: recentActivityByIssue.get(issue.id) ?? [],
-        recentRuns: recentRunsByIssue.get(issue.id) ?? [],
-      });
-      results.set(issue.id, payload);
-    }
-    return results;
+    const payloadEntries = await Promise.all(
+      readableIssues.map(async (issue) => {
+        const rawInteractions = rawInteractionsByIssue.get(issue.id) ?? [];
+        const filteredInteractions = googleInteractionIds
+          ? rawInteractions.filter((interaction) => !googleInteractionIds!.has(interaction.id))
+          : rawInteractions;
+        const payload = await readChatBootstrapPayload(req, issue, {
+          documentPayload: documentPayloadsByIssue.get(issue.id),
+          workProducts: workProductsByIssue.get(issue.id) ?? [],
+          channelPath: issue.channelId ? (channelPathsByChannelId.get(issue.channelId) ?? null) : null,
+          interactions: filteredInteractions,
+          attachments: (attachmentsByIssue.get(issue.id) ?? []).map(withContentPath),
+          presence: presenceByIssue.get(issue.id),
+          recentComments: recentCommentsByIssue.get(issue.id),
+          commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
+          recentActivity: recentActivityByIssue.get(issue.id) ?? [],
+          recentRuns: recentRunsByIssue.get(issue.id) ?? [],
+        });
+        return [issue.id, payload] as const;
+      }),
+    );
+    return new Map(payloadEntries);
   }
 
   /**
@@ -19726,10 +19729,17 @@ export function issueRoutes(
     },
   );
 
+  const getConversationIssue = (req: Request, id: string) => {
+    const receiptsSvc = conversationDecisionReceiptsService(db);
+    return typeof receiptsSvc.getConversationAccessContext === "function"
+      ? receiptsSvc.getConversationAccessContext(id)
+      : getIssueById(req, id);
+  };
+
   router.get("/issues/:id/chat-handoffs", async (req, res) => {
     assertBoard(req);
     if (!req.actor.userId) throw forbidden("User context required");
-    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Conversation not found");
+    const issue = await getAccessibleResource(req, res, getConversationIssue(req, req.params.id as string), "Conversation not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (!issue.conversationAgentId || issue.conversationUserId !== req.actor.userId) throw notFound("Conversation not found");
@@ -19746,7 +19756,7 @@ export function issueRoutes(
   router.get("/issues/:id/pending-questions", async (req, res) => {
     assertBoard(req);
     if (!req.actor.userId) throw forbidden("User context required");
-    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Conversation not found");
+    const issue = await getAccessibleResource(req, res, getConversationIssue(req, req.params.id as string), "Conversation not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (!issue.conversationAgentId || issue.conversationUserId !== req.actor.userId) {
@@ -19761,7 +19771,7 @@ export function issueRoutes(
   router.get("/issues/:id/decision-receipts", async (req, res) => {
     assertBoard(req);
     if (!req.actor.userId) throw forbidden("User context required");
-    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Conversation not found");
+    const issue = await getAccessibleResource(req, res, getConversationIssue(req, req.params.id as string), "Conversation not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     if (!issue.conversationAgentId || issue.conversationUserId !== req.actor.userId) {

@@ -53,4 +53,21 @@ describe("buildMatchedRunsForIssuesSubquery selectedRunIds pushdown", () => {
     expect(query.sql).not.toMatch(/al\.run_id\s*=\s*any/i);
     expect(query.sql).not.toMatch(/hr2\.id\s*=\s*any/i);
   });
+
+  it("bounds the activity_log arm with index-ordered LIMIT and direct-run created_at cutoff when limitPerIssue is set", () => {
+    for (const validIssueIds of [[ISSUE_ID_A], [ISSUE_ID_A, ISSUE_ID_B]]) {
+      const query = dialect.sqlToQuery(
+        buildMatchedRunsForIssuesSubquery({
+          companyId: COMPANY_ID,
+          validIssueIds,
+          limitPerIssue: 2,
+        }),
+      );
+
+      expect(query.sql).toMatch(/with\s+direct_runs\s+as\s*\(/i);
+      expect(query.sql).toMatch(/direct_bounds\s+as\s*\(/i);
+      expect(query.sql).toMatch(/order\s+by\s+al\.created_at\s+desc\s+limit\s+\d+/i);
+      expect(query.sql).toMatch(/al\.created_at\s*>=\s*\(\s*case\s+when\s+db\.direct_count\s*>=\s*2/i);
+    }
+  });
 });
