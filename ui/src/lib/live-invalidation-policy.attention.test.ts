@@ -1,15 +1,21 @@
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import {
-  isImmediateAttentionActivityEvent,
+  classifyDecisionProjectionActivity,
   resolveTargetChatIdsForDecisionPanels,
-  shouldInvalidateAttentionHistory,
   shouldRefreshAttentionForHeartbeatRun,
 } from "./live-invalidation-policy";
 import { queryKeys } from "./queryKeys";
 
 const COMPANY = "company-1";
 const ACTOR = { userId: "viewer", agentId: null };
+const BOARD_ACTIONS = new Set([
+  "board.task.completed",
+  "board.task.cancelled",
+  "board.task.reopened",
+  "board.task.failed",
+  "board.task.handed_off",
+]);
 
 describe("live-invalidation-policy attention & chat panel helpers", () => {
   it("classifies heartbeat.run.status attention refreshes across failure, tracked item, providerLimit, taskIndex, and unrelated runs", () => {
@@ -46,7 +52,6 @@ describe("live-invalidation-policy attention & chat panel helpers", () => {
       ],
     });
 
-    // Failure/retry statuses always refresh attention.
     for (const status of ["failed", "timed_out", "scheduled_retry"]) {
       expect(
         shouldRefreshAttentionForHeartbeatRun(client, COMPANY, {
@@ -58,7 +63,6 @@ describe("live-invalidation-policy attention & chat panel helpers", () => {
       ).toBe(true);
     }
 
-    // Unrelated running/succeeded/cancelled runs are skipped (including items only in history).
     for (const status of ["running", "succeeded", "cancelled"]) {
       expect(
         shouldRefreshAttentionForHeartbeatRun(client, COMPANY, {
@@ -78,7 +82,6 @@ describe("live-invalidation-policy attention & chat panel helpers", () => {
       ).toBe(false);
     }
 
-    // Matches on tracked issue, taskIndex, failed_run agentId, or providerLimit agentId/runId refresh.
     expect(
       shouldRefreshAttentionForHeartbeatRun(client, COMPANY, {
         runId: "run-2",
@@ -115,84 +118,104 @@ describe("live-invalidation-policy attention & chat panel helpers", () => {
     client.clear();
   });
 
-  it("limits attention/history invalidation to resolution, triage, and close/reopen actions", () => {
-    // Routine background events do NOT invalidate attention/history.
-    expect(shouldInvalidateAttentionHistory({ entityType: "issue", action: "issue.created" })).toBe(false);
-    expect(shouldInvalidateAttentionHistory({ entityType: "issue", action: "issue.updated" })).toBe(false);
+  it("classifies decision-projection activity events in one place for projection, immediacy, history, and session-reset expiry", () => {
+    const client = new QueryClient();
+    const classify = (payload: Record<string, unknown>) =>
+      classifyDecisionProjectionActivity(payload, ACTOR, BOARD_ACTIONS, { queryClient: client, companyId: COMPANY });
+
+    // Background routine issue churn: throttled, no history.
+    expect(classify({ entityType: "issue", action: "issue.created", actorType: "agent", actorId: "agent-1" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: false,
+      includeHistory: false,
+    });
     expect(
-      shouldInvalidateAttentionHistory({
+      classify({
         entityType: "issue",
         action: "issue.updated",
+        actorType: "agent",
+        actorId: "agent-1",
         details: { status: "in_progress", statusFrom: "todo" },
       }),
-    ).toBe(false);
-    expect(
-      shouldInvalidateAttentionHistory({ entityType: "issue", action: "issue.conversation_session_started" }),
-    ).toBe(false);
-    expect(shouldInvalidateAttentionHistory({ entityType: "approval", action: "approval.created" })).toBe(false);
-    expect(
-      shouldInvalidateAttentionHistory({ entityType: "issue", action: "issue.thread_interaction_created" }),
-    ).toBe(false);
+    ).toEqual({ decisionProjectionChanged: true, immediate: false, includeHistory: false });
 
-    // Resolutions, triage, and close/reopen events DO invalidate attention/history.
-    expect(shouldInvalidateAttentionHistory({ entityType: "approval", action: "approval.approved" })).toBe(true);
-    expect(shouldInvalidateAttentionHistory({ entityType: "decision", action: "decision.decided" })).toBe(true);
+    // Issue close/reopen updates history; own user action is immediate.
     expect(
-      shouldInvalidateAttentionHistory({ entityType: "issue", action: "issue.thread_interaction_answered" }),
-    ).toBe(true);
-    expect(shouldInvalidateAttentionHistory({ entityType: "issue", action: "inbox.dismissed" })).toBe(true);
-    expect(shouldInvalidateAttentionHistory({ entityType: "issue", action: "attention.closed" })).toBe(true);
-    expect(shouldInvalidateAttentionHistory({ entityType: "issue", action: "board.task.completed" })).toBe(true);
-    expect(
-      shouldInvalidateAttentionHistory({
+      classify({
         entityType: "issue",
         action: "issue.updated",
+        actorType: "user",
+        actorId: "viewer",
         details: { status: "done" },
       }),
-    ).toBe(true);
+    ).toEqual({ decisionProjectionChanged: true, immediate: true, includeHistory: true });
     expect(
-      shouldInvalidateAttentionHistory({
+      classify({
         entityType: "issue",
         action: "issue.updated",
+        actorType: "agent",
+        actorId: "agent-1",
         details: { reopened: true, status: "in_progress" },
       }),
-    ).toBe(true);
+    ).toEqual({ decisionProjectionChanged: true, immediate: false, includeHistory: true });
+
+    // Approvals, questions, decisions, triage.
+    expect(classify({ entityType: "approval", action: "approval.created", actorType: "agent", actorId: "agent-1" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: true,
+      includeHistory: false,
+    });
+    expect(classify({ entityType: "approval", action: "approval.approved", actorType: "user", actorId: "viewer" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: true,
+      includeHistory: true,
+    });
+    expect(classify({ entityType: "issue", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: true,
+      includeHistory: false,
+    });
+    expect(classify({ entityType: "issue", action: "issue.thread_interaction_answered", actorType: "user", actorId: "viewer" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: true,
+      includeHistory: true,
+    });
+    expect(classify({ entityType: "decision", action: "decision.decided" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: true,
+      includeHistory: true,
+    });
+    expect(classify({ entityType: "issue", action: "inbox.dismissed" })).toEqual({
+      decisionProjectionChanged: true,
+      immediate: true,
+      includeHistory: true,
+    });
+
+    // Conversation session start without expired or cached pending interactions skips attention.
+    expect(
+      classify({ entityType: "issue", entityId: "chat-clean", action: "issue.conversation_session_started" }),
+    ).toEqual({ decisionProjectionChanged: false, immediate: false, includeHistory: false });
+
+    // Conversation session start with explicit expiredInteractionIds refreshes attention + history.
+    expect(
+      classify({
+        entityType: "issue",
+        entityId: "chat-clean",
+        action: "issue.conversation_session_started",
+        details: { expiredInteractionIds: ["int-1"] },
+      }),
+    ).toEqual({ decisionProjectionChanged: true, immediate: true, includeHistory: true });
+
+    // Stripped conversation session start when chat has cached pending questions refreshes attention + history.
+    client.setQueryData(["issues", "pending-questions", "chat-with-q", "viewer"], [{ id: "q-1" }]);
+    expect(
+      classify({ entityType: "issue", entityId: "chat-with-q", action: "issue.conversation_session_started" }),
+    ).toEqual({ decisionProjectionChanged: true, immediate: true, includeHistory: true });
+
+    client.clear();
   });
 
-  it("distinguishes immediate attention activity events from background throttled issue churn", () => {
-    expect(
-      isImmediateAttentionActivityEvent(
-        { entityType: "issue", action: "issue.updated", actorType: "agent", actorId: "agent-1" },
-        ACTOR,
-      ),
-    ).toBe(false);
-    expect(
-      isImmediateAttentionActivityEvent(
-        { entityType: "issue", action: "issue.created", actorType: "agent", actorId: "agent-1" },
-        ACTOR,
-      ),
-    ).toBe(false);
-    expect(
-      isImmediateAttentionActivityEvent(
-        { entityType: "issue", action: "issue.thread_interaction_created", actorType: "agent", actorId: "agent-1" },
-        ACTOR,
-      ),
-    ).toBe(true);
-    expect(
-      isImmediateAttentionActivityEvent(
-        { entityType: "approval", action: "approval.created", actorType: "agent", actorId: "agent-1" },
-        ACTOR,
-      ),
-    ).toBe(true);
-    expect(
-      isImmediateAttentionActivityEvent(
-        { entityType: "issue", action: "issue.updated", actorType: "user", actorId: "viewer" },
-        ACTOR,
-      ),
-    ).toBe(true);
-  });
-
-  it("scopes chat decision-panel targets by cached handoffs/questions/receipts and falls back when unprovable", () => {
+  it("scopes chat decision-panel targets only when owning chat is proven and never lets ordinary task parents suppress fallback", () => {
     const client = new QueryClient();
     client.setQueryData(["issues", "chat-handoffs", "chat-1", "viewer"], {
       pages: [{ items: [{ id: "task-1", identifier: "DEMO-1" }], nextCursor: null }],
@@ -217,13 +240,28 @@ describe("live-invalidation-policy attention & chat panel helpers", () => {
     expect(scopedQuestion.scoped).toBe(true);
     expect([...scopedQuestion.chatIds]).toEqual(["chat-2"]);
 
-    const fallbackUnknown = resolveTargetChatIdsForDecisionPanels(client, {
-      entityType: "issue",
-      entityId: "unknown-new-task",
-      action: "issue.created",
-    });
-    expect(fallbackUnknown.scoped).toBe(false);
-    expect(fallbackUnknown.chatIds.size).toBe(0);
+    // Ordinary non-chat parent in recentSubtaskParentIds or details.parentId MUST NOT suppress fallback!
+    const ordinaryParentFallback = resolveTargetChatIdsForDecisionPanels(
+      client,
+      {
+        entityType: "issue",
+        entityId: "child-first-question",
+        action: "issue.thread_interaction_created",
+        details: { parentId: "ordinary-non-chat-parent" },
+      },
+      ["ordinary-non-chat-parent"],
+    );
+    expect(ordinaryParentFallback.scoped).toBe(false);
+    expect(ordinaryParentFallback.chatIds.size).toBe(0);
+
+    // When the parent IS a cached chat, scoping to that chat works.
+    const chatParentScoped = resolveTargetChatIdsForDecisionPanels(
+      client,
+      { entityType: "issue", entityId: "subtask-of-chat-1", action: "issue.created" },
+      ["chat-1"],
+    );
+    expect(chatParentScoped.scoped).toBe(true);
+    expect([...chatParentScoped.chatIds]).toEqual(["chat-1"]);
 
     client.clear();
   });

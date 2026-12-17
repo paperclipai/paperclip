@@ -9,13 +9,13 @@ import { isLiveReconciledQuery } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
+  classifyDecisionProjectionActivity,
   classifyInboxMineActivityRefresh,
   classifyInboxMineHeartbeatRefresh,
   invalidateVisibleRowDetails,
   isAmbientCompanyQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
-  isImmediateAttentionActivityEvent,
   isInboxMineLocation,
   isInboxMineQueryKey,
   issueListBroadcastExclusions,
@@ -24,7 +24,6 @@ import {
   readRecord,
   readString,
   resolveTargetChatIdsForDecisionPanels,
-  shouldInvalidateAttentionHistory,
   shouldReconcileOnInitialHealthyOpen,
   shouldRefreshAgentsListForHeartbeat,
   shouldRefreshAttentionForHeartbeatRun,
@@ -1386,16 +1385,18 @@ function refreshTaskIndexForActivity(queryClient: QueryClient, companyId: string
 }
 
 const COSTS_INVALIDATION_THROTTLE_MS = 5_000;
-type CostsInvalidationState = {
+const ATTENTION_INVALIDATION_THROTTLE_MS = 5_000;
+
+type ThrottledCompanyState<TFlag> = {
   lastInvalidatedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
   pendingClient: ReturnType<typeof useQueryClient> | null;
+  pendingFlag: TFlag;
   awaitingSettle: boolean;
   generation: number;
 };
-const costsInvalidations = new WeakMap<object, Map<string, CostsInvalidationState>>();
 
-function getCostsInvalidationStoreKey(queryClient: ReturnType<typeof useQueryClient>): object {
+function getQueryClientStoreKey(queryClient: ReturnType<typeof useQueryClient>): object {
   if (typeof queryClient.getQueryCache === "function") {
     const first = queryClient.getQueryCache();
     const second = queryClient.getQueryCache();
@@ -1404,232 +1405,242 @@ function getCostsInvalidationStoreKey(queryClient: ReturnType<typeof useQueryCli
   return queryClient;
 }
 
-function inspectCostsQueries(
-  queryClient: ReturnType<typeof useQueryClient>,
-  companyId: string,
-): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } {
-  if (typeof queryClient.getQueryCache !== "function") {
-    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
-  }
-  const cache = queryClient.getQueryCache();
-  if (!cache || typeof cache.findAll !== "function") {
-    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
-  }
-  const queries = cache.findAll({ queryKey: ["costs", companyId] });
-  let hasFetching = false;
-  const fetchingPromises: Array<Promise<unknown>> = [];
-  let latestUpdatedAt = 0;
-  for (const query of queries) {
-    if (query.state.fetchStatus === "fetching") {
-      hasFetching = true;
-      if (query.promise) {
-        fetchingPromises.push(query.promise);
+function createThrottledCompanyInvalidator<TFlag>(config: {
+  throttleMs: number;
+  initialFlag: TFlag;
+  mergeFlag: (a: TFlag, b: TFlag) => TFlag;
+  queryKeyForCompany: (companyId: string) => readonly unknown[];
+  includeQuery?: (query: { queryKey: readonly unknown[] }, flag: TFlag) => boolean;
+  requireObserversForUpdatedAt?: boolean;
+  invalidate: (client: ReturnType<typeof useQueryClient>, companyId: string, flag: TFlag) => void;
+}) {
+  const store = new WeakMap<object, Map<string, ThrottledCompanyState<TFlag>>>();
+
+  const getOrCreateState = (queryClient: ReturnType<typeof useQueryClient>, companyId: string) => {
+    const storeKey = getQueryClientStoreKey(queryClient);
+    let byCompany = store.get(storeKey);
+    if (!byCompany) {
+      byCompany = new Map();
+      store.set(storeKey, byCompany);
+    }
+    let state = byCompany.get(companyId);
+    if (!state) {
+      state = {
+        lastInvalidatedAt: 0,
+        timer: null,
+        pendingClient: null,
+        pendingFlag: config.initialFlag,
+        awaitingSettle: false,
+        generation: 0,
+      };
+      byCompany.set(companyId, state);
+    }
+    return { byCompany, state };
+  };
+
+  const inspect = (
+    queryClient: ReturnType<typeof useQueryClient>,
+    companyId: string,
+    flag: TFlag,
+  ): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } => {
+    if (typeof queryClient.getQueryCache !== "function") {
+      return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+    }
+    const cache = queryClient.getQueryCache();
+    if (!cache || typeof cache.findAll !== "function") {
+      return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+    }
+    let hasFetching = false;
+    const fetchingPromises: Array<Promise<unknown>> = [];
+    let latestUpdatedAt = 0;
+    for (const query of cache.findAll({ queryKey: config.queryKeyForCompany(companyId) })) {
+      if (config.includeQuery && !config.includeQuery(query, flag)) continue;
+      if (query.state.fetchStatus === "fetching") {
+        hasFetching = true;
+        if (query.promise) fetchingPromises.push(query.promise);
+      }
+      const countsUpdatedAt =
+        !config.requireObserversForUpdatedAt ||
+        typeof query.getObserversCount !== "function" ||
+        query.getObserversCount() > 0;
+      if (countsUpdatedAt && query.state.dataUpdatedAt > latestUpdatedAt) {
+        latestUpdatedAt = query.state.dataUpdatedAt;
       }
     }
-    if (query.state.dataUpdatedAt > latestUpdatedAt) {
-      latestUpdatedAt = query.state.dataUpdatedAt;
-    }
-  }
-  return { hasFetching, fetchingPromises, latestUpdatedAt };
-}
-
-function scheduleCostsInvalidation(
-  queryClient: ReturnType<typeof useQueryClient>,
-  companyId: string,
-) {
-  const storeKey = getCostsInvalidationStoreKey(queryClient);
-  let byCompany = costsInvalidations.get(storeKey);
-  if (!byCompany) {
-    byCompany = new Map();
-    costsInvalidations.set(storeKey, byCompany);
-  }
-  const state = byCompany.get(companyId) ?? {
-    lastInvalidatedAt: 0,
-    timer: null,
-    pendingClient: null,
-    awaitingSettle: false,
-    generation: 0,
+    return { hasFetching, fetchingPromises, latestUpdatedAt };
   };
-  byCompany.set(companyId, state);
 
-  const now = Date.now();
-  const { hasFetching, latestUpdatedAt } = inspectCostsQueries(queryClient, companyId);
-  const lastRefresh = Math.max(latestUpdatedAt, state.lastInvalidatedAt);
-  const remainingMs = hasFetching
-    ? COSTS_INVALIDATION_THROTTLE_MS
-    : Math.max(0, lastRefresh + COSTS_INVALIDATION_THROTTLE_MS - now);
-
-  if (remainingMs === 0 && state.timer === null && !state.awaitingSettle) {
-    state.lastInvalidatedAt = now;
-    queryClient.invalidateQueries(
-      { queryKey: ["costs", companyId] },
-      { cancelRefetch: false },
-    );
-    return;
-  }
-
-  state.pendingClient = queryClient;
-  if (state.timer !== null || state.awaitingSettle) return;
-
-  const flushCostsInvalidation = () => {
-    const clientToInvalidate = state.pendingClient ?? queryClient;
-    const { fetchingPromises } = inspectCostsQueries(clientToInvalidate, companyId);
+  const flushOrAwaitSettle = (
+    byCompany: Map<string, ThrottledCompanyState<TFlag>>,
+    state: ThrottledCompanyState<TFlag>,
+    fallbackClient: ReturnType<typeof useQueryClient>,
+    companyId: string,
+  ) => {
+    const clientToInvalidate = state.pendingClient ?? fallbackClient;
+    const flagOnFlush = state.pendingFlag;
+    const { fetchingPromises } = inspect(clientToInvalidate, companyId, flagOnFlush);
     if (fetchingPromises.length > 0) {
       // Keep the refresh pending until the in-flight request settles so slow
-      // reads are neither cancelled nor allowed to hide newer cost events.
+      // reads are neither cancelled nor allowed to hide newer events.
       state.awaitingSettle = true;
       const gen = state.generation;
       void Promise.allSettled(fetchingPromises).then(() => {
         if (byCompany.get(companyId) !== state || state.generation !== gen) return;
         state.awaitingSettle = false;
         const settledClient = state.pendingClient ?? clientToInvalidate;
+        const settledFlag = state.pendingFlag;
         state.pendingClient = null;
+        state.pendingFlag = config.initialFlag;
         state.lastInvalidatedAt = Date.now();
-        settledClient.invalidateQueries(
-          { queryKey: ["costs", companyId] },
-          { cancelRefetch: false },
-        );
+        config.invalidate(settledClient, companyId, settledFlag);
       });
       return;
     }
     state.pendingClient = null;
+    state.pendingFlag = config.initialFlag;
     state.lastInvalidatedAt = Date.now();
-    clientToInvalidate.invalidateQueries(
-      { queryKey: ["costs", companyId] },
-      { cancelRefetch: false },
-    );
+    config.invalidate(clientToInvalidate, companyId, flagOnFlush);
   };
 
-  state.timer = setTimeout(() => {
-    state.timer = null;
-    flushCostsInvalidation();
-  }, remainingMs);
+  const schedule = (
+    queryClient: ReturnType<typeof useQueryClient>,
+    companyId: string,
+    flag: TFlag = config.initialFlag,
+  ) => {
+    const { byCompany, state } = getOrCreateState(queryClient, companyId);
+    const now = Date.now();
+    const mergedFlag = config.mergeFlag(state.pendingFlag, flag);
+    const { hasFetching, latestUpdatedAt } = inspect(queryClient, companyId, mergedFlag);
+    const lastRefresh = Math.max(latestUpdatedAt, state.lastInvalidatedAt);
+    const remainingMs = hasFetching
+      ? config.throttleMs
+      : Math.max(0, lastRefresh + config.throttleMs - now);
+
+    if (remainingMs === 0 && state.timer === null && !state.awaitingSettle) {
+      state.pendingFlag = config.initialFlag;
+      state.lastInvalidatedAt = now;
+      config.invalidate(queryClient, companyId, mergedFlag);
+      return;
+    }
+
+    state.pendingClient = queryClient;
+    state.pendingFlag = mergedFlag;
+    if (state.timer !== null || state.awaitingSettle) return;
+
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      flushOrAwaitSettle(byCompany, state, queryClient, companyId);
+    }, remainingMs);
+  };
+
+  const invalidateImmediate = (
+    queryClient: ReturnType<typeof useQueryClient>,
+    companyId: string,
+    flag: TFlag = config.initialFlag,
+  ) => {
+    const { byCompany, state } = getOrCreateState(queryClient, companyId);
+    const mergedFlag = config.mergeFlag(state.pendingFlag, flag);
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.pendingClient = queryClient;
+    state.pendingFlag = mergedFlag;
+    const { fetchingPromises } = inspect(queryClient, companyId, mergedFlag);
+    if (fetchingPromises.length > 0) {
+      // Do not drop an in-flight settle follow-up: keep a fresh refetch queued
+      // for as soon as the older in-flight read completes so it cannot hide this event.
+      if (!state.awaitingSettle) {
+        flushOrAwaitSettle(byCompany, state, queryClient, companyId);
+      }
+      return;
+    }
+    state.generation += 1;
+    state.awaitingSettle = false;
+    state.pendingClient = null;
+    state.pendingFlag = config.initialFlag;
+    state.lastInvalidatedAt = Date.now();
+    config.invalidate(queryClient, companyId, mergedFlag);
+  };
+
+  const clear = (queryClient: ReturnType<typeof useQueryClient>, companyId?: string | null) => {
+    const byCompany = store.get(getQueryClientStoreKey(queryClient));
+    if (!byCompany) return;
+    const reset = (state: ThrottledCompanyState<TFlag>) => {
+      state.generation += 1;
+      state.awaitingSettle = false;
+      state.pendingFlag = config.initialFlag;
+      if (state.timer !== null) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      state.pendingClient = null;
+    };
+    if (companyId) {
+      const state = byCompany.get(companyId);
+      if (!state) return;
+      reset(state);
+      byCompany.delete(companyId);
+      return;
+    }
+    for (const state of byCompany.values()) reset(state);
+    byCompany.clear();
+  };
+
+  return { schedule, invalidateImmediate, clear };
+}
+
+function isNonHistoryAttentionQuery(query: { queryKey: readonly unknown[] }): boolean {
+  return query.queryKey[2] !== "history";
+}
+
+const costsInvalidator = createThrottledCompanyInvalidator<boolean>({
+  throttleMs: COSTS_INVALIDATION_THROTTLE_MS,
+  initialFlag: false,
+  mergeFlag: (a, b) => a || b,
+  queryKeyForCompany: (companyId) => ["costs", companyId],
+  invalidate: (client, companyId) => {
+    client.invalidateQueries({ queryKey: ["costs", companyId] }, { cancelRefetch: false });
+  },
+});
+
+const attentionInvalidator = createThrottledCompanyInvalidator<boolean>({
+  throttleMs: ATTENTION_INVALIDATION_THROTTLE_MS,
+  initialFlag: false,
+  mergeFlag: (a, b) => a || b,
+  queryKeyForCompany: (companyId) => queryKeys.attention(companyId),
+  includeQuery: (query, includeHistory) => includeHistory || isNonHistoryAttentionQuery(query),
+  requireObserversForUpdatedAt: true,
+  invalidate: (client, companyId, includeHistory) => {
+    if (includeHistory) {
+      void client.invalidateQueries(
+        { queryKey: queryKeys.attention(companyId) },
+        { cancelRefetch: false },
+      );
+      return;
+    }
+    void client.invalidateQueries(
+      {
+        queryKey: queryKeys.attention(companyId),
+        predicate: isNonHistoryAttentionQuery,
+      },
+      { cancelRefetch: false },
+    );
+  },
+});
+
+function scheduleCostsInvalidation(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+) {
+  costsInvalidator.schedule(queryClient, companyId, false);
 }
 
 function clearPendingCostsInvalidations(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId?: string | null,
 ) {
-  const storeKey = getCostsInvalidationStoreKey(queryClient);
-  const byCompany = costsInvalidations.get(storeKey);
-  if (!byCompany) return;
-  if (companyId) {
-    const state = byCompany.get(companyId);
-    if (!state) return;
-    state.generation += 1;
-    state.awaitingSettle = false;
-    if (state.timer !== null) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    state.pendingClient = null;
-    byCompany.delete(companyId);
-    return;
-  }
-  for (const state of byCompany.values()) {
-    state.generation += 1;
-    state.awaitingSettle = false;
-    if (state.timer !== null) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    state.pendingClient = null;
-  }
-  byCompany.clear();
-}
-
-const ATTENTION_INVALIDATION_THROTTLE_MS = 5_000;
-type AttentionInvalidationState = {
-  lastInvalidatedAt: number;
-  timer: ReturnType<typeof setTimeout> | null;
-  pendingClient: ReturnType<typeof useQueryClient> | null;
-  pendingIncludeHistory: boolean;
-  awaitingSettle: boolean;
-  generation: number;
-};
-const attentionInvalidations = new WeakMap<object, Map<string, AttentionInvalidationState>>();
-
-function isNonHistoryAttentionQuery(query: { queryKey: readonly unknown[] }): boolean {
-  return query.queryKey[2] !== "history";
-}
-
-function invalidateAttentionCache(
-  queryClient: ReturnType<typeof useQueryClient>,
-  companyId: string,
-  includeHistory: boolean,
-) {
-  if (includeHistory) {
-    void queryClient.invalidateQueries(
-      { queryKey: queryKeys.attention(companyId) },
-      { cancelRefetch: false },
-    );
-    return;
-  }
-  void queryClient.invalidateQueries(
-    {
-      queryKey: queryKeys.attention(companyId),
-      predicate: isNonHistoryAttentionQuery,
-    },
-    { cancelRefetch: false },
-  );
-}
-
-function inspectAttentionQueries(
-  queryClient: ReturnType<typeof useQueryClient>,
-  companyId: string,
-  includeHistory: boolean,
-): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } {
-  if (typeof queryClient.getQueryCache !== "function") {
-    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
-  }
-  const cache = queryClient.getQueryCache();
-  if (!cache || typeof cache.findAll !== "function") {
-    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
-  }
-  const queries = cache.findAll({ queryKey: queryKeys.attention(companyId) });
-  let hasFetching = false;
-  const fetchingPromises: Array<Promise<unknown>> = [];
-  let latestUpdatedAt = 0;
-  for (const query of queries) {
-    if (!includeHistory && query.queryKey[2] === "history") continue;
-    if (query.state.fetchStatus === "fetching") {
-      hasFetching = true;
-      if (query.promise) {
-        fetchingPromises.push(query.promise);
-      }
-    }
-    const hasObservers =
-      typeof query.getObserversCount !== "function" || query.getObserversCount() > 0;
-    if (hasObservers && query.state.dataUpdatedAt > latestUpdatedAt) {
-      latestUpdatedAt = query.state.dataUpdatedAt;
-    }
-  }
-  return { hasFetching, fetchingPromises, latestUpdatedAt };
-}
-
-function getOrCreateAttentionInvalidationState(
-  queryClient: ReturnType<typeof useQueryClient>,
-  companyId: string,
-): { byCompany: Map<string, AttentionInvalidationState>; state: AttentionInvalidationState } {
-  const storeKey = getCostsInvalidationStoreKey(queryClient);
-  let byCompany = attentionInvalidations.get(storeKey);
-  if (!byCompany) {
-    byCompany = new Map();
-    attentionInvalidations.set(storeKey, byCompany);
-  }
-  let state = byCompany.get(companyId);
-  if (!state) {
-    state = {
-      lastInvalidatedAt: 0,
-      timer: null,
-      pendingClient: null,
-      pendingIncludeHistory: false,
-      awaitingSettle: false,
-      generation: 0,
-    };
-    byCompany.set(companyId, state);
-  }
-  return { byCompany, state };
+  costsInvalidator.clear(queryClient, companyId);
 }
 
 function invalidateAttentionImmediate(
@@ -1637,18 +1648,7 @@ function invalidateAttentionImmediate(
   companyId: string,
   includeHistory: boolean,
 ) {
-  const { state } = getOrCreateAttentionInvalidationState(queryClient, companyId);
-  const mergedIncludeHistory = includeHistory || state.pendingIncludeHistory;
-  state.generation += 1;
-  state.awaitingSettle = false;
-  state.pendingIncludeHistory = false;
-  if (state.timer !== null) {
-    clearTimeout(state.timer);
-    state.timer = null;
-  }
-  state.pendingClient = null;
-  state.lastInvalidatedAt = Date.now();
-  invalidateAttentionCache(queryClient, companyId, mergedIncludeHistory);
+  attentionInvalidator.invalidateImmediate(queryClient, companyId, includeHistory);
 }
 
 function scheduleAttentionInvalidation(
@@ -1656,101 +1656,14 @@ function scheduleAttentionInvalidation(
   companyId: string,
   options?: { includeHistory?: boolean },
 ) {
-  const includeHistory = options?.includeHistory === true;
-  const { byCompany, state } = getOrCreateAttentionInvalidationState(queryClient, companyId);
-
-  const now = Date.now();
-  const { hasFetching, latestUpdatedAt } = inspectAttentionQueries(
-    queryClient,
-    companyId,
-    includeHistory || state.pendingIncludeHistory,
-  );
-  const lastRefresh = Math.max(latestUpdatedAt, state.lastInvalidatedAt);
-  const remainingMs = hasFetching
-    ? ATTENTION_INVALIDATION_THROTTLE_MS
-    : Math.max(0, lastRefresh + ATTENTION_INVALIDATION_THROTTLE_MS - now);
-
-  if (remainingMs === 0 && state.timer === null && !state.awaitingSettle) {
-    const mergedIncludeHistory = includeHistory || state.pendingIncludeHistory;
-    state.pendingIncludeHistory = false;
-    state.lastInvalidatedAt = now;
-    invalidateAttentionCache(queryClient, companyId, mergedIncludeHistory);
-    return;
-  }
-
-  state.pendingClient = queryClient;
-  state.pendingIncludeHistory = state.pendingIncludeHistory || includeHistory;
-  if (state.timer !== null || state.awaitingSettle) return;
-
-  const flushAttentionInvalidation = () => {
-    const clientToInvalidate = state.pendingClient ?? queryClient;
-    const includeHistoryOnFlush = state.pendingIncludeHistory;
-    const { fetchingPromises } = inspectAttentionQueries(
-      clientToInvalidate,
-      companyId,
-      includeHistoryOnFlush,
-    );
-    if (fetchingPromises.length > 0) {
-      // Keep the refresh pending until the in-flight slow attention read
-      // settles so it is neither cancelled nor allowed to hide newer events.
-      state.awaitingSettle = true;
-      const gen = state.generation;
-      void Promise.allSettled(fetchingPromises).then(() => {
-        if (byCompany.get(companyId) !== state || state.generation !== gen) return;
-        state.awaitingSettle = false;
-        const settledClient = state.pendingClient ?? clientToInvalidate;
-        const settledIncludeHistory = state.pendingIncludeHistory;
-        state.pendingClient = null;
-        state.pendingIncludeHistory = false;
-        state.lastInvalidatedAt = Date.now();
-        invalidateAttentionCache(settledClient, companyId, settledIncludeHistory);
-      });
-      return;
-    }
-    state.pendingClient = null;
-    state.pendingIncludeHistory = false;
-    state.lastInvalidatedAt = Date.now();
-    invalidateAttentionCache(clientToInvalidate, companyId, includeHistoryOnFlush);
-  };
-
-  state.timer = setTimeout(() => {
-    state.timer = null;
-    flushAttentionInvalidation();
-  }, remainingMs);
+  attentionInvalidator.schedule(queryClient, companyId, options?.includeHistory === true);
 }
 
 function clearPendingAttentionInvalidations(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId?: string | null,
 ) {
-  const storeKey = getCostsInvalidationStoreKey(queryClient);
-  const byCompany = attentionInvalidations.get(storeKey);
-  if (!byCompany) return;
-  if (companyId) {
-    const state = byCompany.get(companyId);
-    if (!state) return;
-    state.generation += 1;
-    state.awaitingSettle = false;
-    state.pendingIncludeHistory = false;
-    if (state.timer !== null) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    state.pendingClient = null;
-    byCompany.delete(companyId);
-    return;
-  }
-  for (const state of byCompany.values()) {
-    state.generation += 1;
-    state.awaitingSettle = false;
-    state.pendingIncludeHistory = false;
-    if (state.timer !== null) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    state.pendingClient = null;
-  }
-  byCompany.clear();
+  attentionInvalidator.clear(queryClient, companyId);
 }
 
 function invalidateChatDecisionPanels(
@@ -1758,6 +1671,7 @@ function invalidateChatDecisionPanels(
   payload: Record<string, unknown>,
   subtaskParents?: string[],
 ) {
+  const action = readString(payload.action);
   const { scoped, chatIds } = resolveTargetChatIdsForDecisionPanels(
     queryClient,
     payload,
@@ -1768,16 +1682,50 @@ function invalidateChatDecisionPanels(
     ["issues", "chat-handoffs"],
     ["issues", "pending-questions"],
   ] as const;
-  if (scoped) {
-    const predicate = (query: { queryKey: readonly unknown[] }) =>
-      typeof query.queryKey[2] === "string" && chatIds.has(query.queryKey[2]);
+  const predicate = scoped
+    ? (query: { queryKey: readonly unknown[] }) =>
+        typeof query.queryKey[2] === "string" && chatIds.has(query.queryKey[2])
+    : undefined;
+
+  // Session reset must cancel/restart any in-flight panel read from the old
+  // session so stale rows cannot overwrite the newly reset session.
+  if (action === "issue.conversation_session_started") {
     for (const queryKey of panelPrefixes) {
-      queryClient.invalidateQueries({ queryKey, predicate }, { cancelRefetch: false });
+      const filters = predicate ? { queryKey, predicate } : { queryKey };
+      void queryClient.cancelQueries(filters);
+      queryClient.invalidateQueries(filters);
     }
     return;
   }
-  for (const queryKey of panelPrefixes) {
-    queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+
+  // For non-reset updates, avoid aborting in-flight reads while still ensuring
+  // a follow-up refetch runs if any matching panel read is currently in flight.
+  const cache = typeof queryClient.getQueryCache === "function" ? queryClient.getQueryCache() : null;
+  const fetchingPromises: Array<Promise<unknown>> = [];
+  if (cache && typeof cache.findAll === "function") {
+    for (const queryKey of panelPrefixes) {
+      for (const query of cache.findAll({ queryKey })) {
+        if (predicate && !predicate(query)) continue;
+        if (query.state.fetchStatus === "fetching" && query.promise) {
+          fetchingPromises.push(query.promise);
+        }
+      }
+    }
+  }
+
+  const runInvalidate = () => {
+    for (const queryKey of panelPrefixes) {
+      queryClient.invalidateQueries(
+        predicate ? { queryKey, predicate } : { queryKey },
+        { cancelRefetch: false },
+      );
+    }
+  };
+  runInvalidate();
+  if (fetchingPromises.length > 0) {
+    void Promise.allSettled(fetchingPromises).then(() => {
+      runInvalidate();
+    });
   }
 }
 
@@ -2418,27 +2366,12 @@ function invalidateActivityQueries(
   }
   queryClient.invalidateQueries({ queryKey: queryKeys.dashboard(companyId) });
   queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
-  const decisionProjectionChanged = entityType === "decision" ||
-    // Approvals and join requests are attention cards too: a decision by
-    // another person must leave every open list.
-    entityType === "approval" ||
-    entityType === "join_request" ||
-    // So are budget stops. Signed-in sessions get no `details`, so the
-    // `handledForUserId` check below never sees a budget receipt (PAP-771).
-    entityType === "budget_incident" || entityType === "budget_policy" ||
-    ["inbox.dismissed", "inbox.snoozed", "inbox.restored"].includes(action ?? "") ||
-    // A claim moves a card between people's views (PAP-749), so open pages refetch.
-    action?.startsWith("attention.") ||
-    // A receipt for the person a card was for (PAP-749 plan §6): their For you updates without a reload.
-    typeof details?.handledForUserId === "string" ||
-    action?.startsWith("issue.thread_interaction_") ||
-    action === "issue.status_decision_recorded" ||
-    action === "issue.provider_limit_retry_settled" ||
-    action === "issue.recovery_action_resolved" ||
-    action === "issue.retry_requested" ||
-    (entityType === "issue" &&
-      (["issue.created", "issue.updated", "issue.deleted"].includes(action ?? "") ||
-        (!!action && BOARD_DECISION_PROJECTION_ACTIONS.has(action))));
+  const decisionActivity = classifyDecisionProjectionActivity(
+    payload,
+    currentActor,
+    BOARD_DECISION_PROJECTION_ACTIONS,
+    { queryClient, companyId },
+  );
   const decisionAudienceChanged = action?.startsWith("issue_access_grant.") ||
     action?.startsWith("resource_membership.") ||
     action?.startsWith("company_membership.") ||
@@ -2450,17 +2383,18 @@ function invalidateActivityQueries(
     for (const queryKey of [queryKeys.attention(companyId), ["decisions", companyId, "task-record"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
       void queryClient.resetQueries({ queryKey });
     }
-  } else if (decisionProjectionChanged) {
+  } else if (decisionActivity.decisionProjectionChanged) {
     if (action?.startsWith("issue.thread_interaction_")) {
       invalidateInteractionRecordViews(queryClient, companyId, undefined, {
         cancelAttention: !options?.calmAttention,
       });
     }
-    const includeHistory = shouldInvalidateAttentionHistory(payload);
-    if (isImmediateAttentionActivityEvent(payload, currentActor)) {
-      invalidateAttentionImmediate(queryClient, companyId, includeHistory);
+    if (decisionActivity.immediate) {
+      invalidateAttentionImmediate(queryClient, companyId, decisionActivity.includeHistory);
     } else {
-      scheduleAttentionInvalidation(queryClient, companyId, { includeHistory });
+      scheduleAttentionInvalidation(queryClient, companyId, {
+        includeHistory: decisionActivity.includeHistory,
+      });
     }
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
@@ -3198,15 +3132,14 @@ export const __liveUpdatesTestUtils = {
   isAmbientCompanyQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
-  isImmediateAttentionActivityEvent,
   isInboxMineLocation,
   isInboxMineQueryKey,
   applyAgentStatusToList,
+  classifyDecisionProjectionActivity,
   classifyInboxMineActivityRefresh,
   classifyInboxMineHeartbeatRefresh,
   resolveInboxMineEventUrgency,
   resolveTargetChatIdsForDecisionPanels,
-  shouldInvalidateAttentionHistory,
   shouldReconcileOnInitialHealthyOpen,
   shouldRefreshAgentsListForHeartbeat,
   shouldRefreshAttentionForHeartbeatRun,

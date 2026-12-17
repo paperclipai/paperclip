@@ -501,4 +501,112 @@ describe("LiveUpdatesProvider attention & scoped chat invalidations", () => {
     });
     expect(attentionInvalidations).toHaveLength(0);
   });
+
+  it("never lets an older in-flight attention read hide a newer immediate approval event and cancels in-flight chat panels on session reset", async () => {
+    const feedKey = [...queryKeys.attention(COMPANY), "viewer", "mine", "coordinator", "pending"] as const;
+    const historyKey = [...queryKeys.attention(COMPANY), "history", "recent", "mine"] as const;
+    const handoffsKey = ["issues", "chat-handoffs", "chat-1", "viewer"] as const;
+
+    let resolveSlowFeed!: (value: { items: unknown[] }) => void;
+    const feedRead = vi.fn(() => {
+      if (feedRead.mock.calls.length === 1) {
+        return new Promise<{ items: unknown[] }>((resolve) => {
+          resolveSlowFeed = resolve;
+        });
+      }
+      return Promise.resolve({ items: [{ id: "fresh-after-approval" }] });
+    });
+    const historyRead = vi.fn(async () => ({ items: [] }));
+
+    let handoffAborted = false;
+    let resolveOldHandoffs!: (value: unknown) => void;
+    const handoffsRead = vi.fn(({ signal }: { signal: AbortSignal }) => {
+      if (handoffsRead.mock.calls.length === 1) {
+        signal.addEventListener("abort", () => {
+          handoffAborted = true;
+        });
+        return new Promise((resolve) => {
+          resolveOldHandoffs = resolve;
+        });
+      }
+      return Promise.resolve({ pages: [{ items: [], nextCursor: null }], pageParams: [null] });
+    });
+
+    const unsubFeed = new QueryObserver(client, { queryKey: feedKey, queryFn: feedRead, staleTime: Infinity }).subscribe(() => {});
+    const unsubHistory = new QueryObserver(client, { queryKey: historyKey, queryFn: historyRead, staleTime: Infinity }).subscribe(() => {});
+    const unsubHandoffs = new QueryObserver(client, { queryKey: handoffsKey, queryFn: handoffsRead, staleTime: Infinity }).subscribe(() => {});
+
+    expect(feedRead).toHaveBeenCalledTimes(1);
+    expect(handoffsRead).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(historyRead).toHaveBeenCalledTimes(1);
+
+    const gate = makeGate();
+
+    // Background update enters awaitingSettle while slow feed read is still in flight.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/DEMO/decisions",
+      makeLiveEvent("activity.logged", {
+        entityType: "issue",
+        entityId: "bg-1",
+        action: "issue.updated",
+        actorType: "agent",
+        actorId: "agent-1",
+      }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+    await vi.advanceTimersByTimeAsync(ATTENTION_THROTTLE_MS);
+    expect(feedRead).toHaveBeenCalledTimes(1);
+
+    // Immediate approval arrives while the slow feed read is STILL in flight.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/DEMO/decisions",
+      makeLiveEvent("activity.logged", {
+        entityType: "approval",
+        entityId: "approval-9",
+        action: "approval.approved",
+        actorType: "user",
+        actorId: "viewer",
+      }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+
+    // Now the older slow feed read settles: a fresh follow-up refetch MUST run for both feed and history!
+    resolveSlowFeed({ items: [{ id: "stale-before-approval" }] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(feedRead).toHaveBeenCalledTimes(2);
+    expect(historyRead).toHaveBeenCalledTimes(2);
+    expect(client.getQueryData(feedKey)).toEqual({ items: [{ id: "fresh-after-approval" }] });
+
+    // Session reset during an in-flight chat-handoffs read cancels/restarts it so old-session rows cannot land.
+    __liveUpdatesTestUtils.handleLiveEvent(
+      client,
+      COMPANY,
+      "/DEMO/decisions",
+      makeLiveEvent("activity.logged", {
+        entityType: "issue",
+        entityId: "chat-1",
+        action: "issue.conversation_session_started",
+      }),
+      () => null,
+      gate,
+      ACTOR,
+    );
+    expect(handoffAborted).toBe(true);
+    resolveOldHandoffs({ pages: [{ items: [{ id: "stale-old-session" }], nextCursor: null }], pageParams: [null] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(handoffsRead).toHaveBeenCalledTimes(2);
+
+    unsubFeed();
+    unsubHistory();
+    unsubHandoffs();
+  });
 });
