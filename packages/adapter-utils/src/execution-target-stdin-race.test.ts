@@ -1781,7 +1781,7 @@ describe("deterministic remote process-session wrapper shutdown (PAP-5316)", () 
     async ({ outputToStdout }) => {
       const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-process-session-env-"));
       cleanupDirs.push(rootDir);
-      const bashEnvPath = path.join(rootDir, "bash-env");
+      const bashEnvPath = path.join(rootDir, ".bashrc");
       await writeFile(
         bashEnvPath,
         [
@@ -1793,12 +1793,14 @@ describe("deterministic remote process-session wrapper shutdown (PAP-5316)", () 
         outputToStdout,
         command: "/bin/bash",
         args: [
+          "--norc",
           "-c",
           `${process.execPath} -e 'process.stdout.write(JSON.stringify(process.env))'`,
         ],
         configEnv: { LANGFUSE_PUBLIC_KEY: "synthetic-scoped-public" },
         wrapperEnv: {
           BASH_ENV: bashEnvPath,
+          PAPERCLIP_GITHUB_LAUNCHER_DIR: rootDir,
           LANGFUSE_HOST: "synthetic-ambient-host",
           LANGFUSE_PUBLIC_KEY: "synthetic-ambient-public",
           LANGFUSE_SECRET_KEY: "synthetic-ambient-secret",
@@ -1821,6 +1823,50 @@ describe("deterministic remote process-session wrapper shutdown (PAP-5316)", () 
       expect(childEnv.LANGFUSE_SECRET_KEY).toBeUndefined();
       expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("synthetic-scoped-public");
       expect(childEnv.BASH_ENV).toBeUndefined();
+    },
+  );
+
+  /** covers: AC-3 (spec: SOL-22963 §Deliverable and acceptance) */
+  it.each([
+    { outputToStdout: false, label: "event-file" },
+    { outputToStdout: true, label: "stream" },
+  ])(
+    "AC_3 preserves the controller-managed startup file in the $label process-session script",
+    async ({ outputToStdout }) => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-process-session-managed-env-"));
+      cleanupDirs.push(rootDir);
+      const bashEnvPath = path.join(rootDir, ".bashrc");
+      await writeFile(bashEnvPath, "export PAPERCLIP_SYNTHETIC_MANAGED_STARTUP=ran\n");
+      const wrapper = await startWrapperProcess({
+        outputToStdout,
+        command: "/bin/bash",
+        args: [
+          "--norc",
+          "-c",
+          `${process.execPath} -e 'process.stdout.write(JSON.stringify(process.env))'`,
+        ],
+        configEnv: {
+          PAPERCLIP_GITHUB_LAUNCHER_DIR: rootDir,
+          BASH_ENV: bashEnvPath,
+          LANGFUSE_PUBLIC_KEY: "synthetic-scoped-public",
+        },
+      });
+
+      await Promise.race([
+        wrapper.exited,
+        delay(4_000).then(() => {
+          throw new Error("The process-session wrapper did not exit after inspecting its managed child.");
+        }),
+      ]);
+      const frames = outputToStdout ? wrapper.frames : await wrapper.readEventFiles();
+      const text = frames
+        .filter((frame) => frame.type === "data" && frame.stream === "stdout" && typeof frame.data === "string")
+        .map((frame) => Buffer.from(frame.data as string, "base64").toString("utf8"))
+        .join("");
+      const childEnv = JSON.parse(text) as Record<string, string | undefined>;
+      expect(childEnv.PAPERCLIP_SYNTHETIC_MANAGED_STARTUP).toBe("ran");
+      expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("synthetic-scoped-public");
+      expect(childEnv.BASH_ENV).toBe(bashEnvPath);
     },
   );
 

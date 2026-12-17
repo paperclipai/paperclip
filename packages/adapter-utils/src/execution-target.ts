@@ -3438,15 +3438,19 @@ const childEnv = { ...process.env };
 for (const key of Object.keys(childEnv)) {
   if (key.toUpperCase().startsWith("LANGFUSE_")) delete childEnv[key];
 }
-Object.assign(childEnv, config.env || {});
+const configuredEnv = config.env && typeof config.env === "object" && !Array.isArray(config.env)
+  ? config.env
+  : {};
+Object.assign(childEnv, configuredEnv);
 // Startup-file carriers are ambient code execution, not scoped credentials.
 // Deny them after applying config.env so the final child shell cannot restore
-// a credential that this wrapper removed.
-const managedLauncherDir = typeof childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR === "string"
-  ? childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR.replace(/\\/+$/, "")
+// a credential that this wrapper removed. Only the controller-owned command
+// payload may authorize the managed launcher; matching ambient values do not.
+const managedLauncherDir = typeof configuredEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR === "string"
+  ? configuredEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR.replace(/\\/+$/, "")
   : null;
-const trustedBashEnv = managedLauncherDir && childEnv.BASH_ENV === managedLauncherDir + "/.bashrc"
-  ? childEnv.BASH_ENV
+const trustedBashEnv = managedLauncherDir && configuredEnv.BASH_ENV === managedLauncherDir + "/.bashrc"
+  ? configuredEnv.BASH_ENV
   : null;
 const isolatedChildEnv = { ...childEnv };
 delete isolatedChildEnv.BASH_ENV;
@@ -3546,15 +3550,19 @@ const childEnv = { ...process.env };
 for (const key of Object.keys(childEnv)) {
   if (key.toUpperCase().startsWith("LANGFUSE_")) delete childEnv[key];
 }
-Object.assign(childEnv, config.env || {});
+const configuredEnv = config.env && typeof config.env === "object" && !Array.isArray(config.env)
+  ? config.env
+  : {};
+Object.assign(childEnv, configuredEnv);
 // Startup-file carriers are ambient code execution, not scoped credentials.
 // Deny them after applying config.env so the final child shell cannot restore
-// a credential that this wrapper removed.
-const managedLauncherDir = typeof childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR === "string"
-  ? childEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR.replace(/\\/+$/, "")
+// a credential that this wrapper removed. Only the controller-owned command
+// payload may authorize the managed launcher; matching ambient values do not.
+const managedLauncherDir = typeof configuredEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR === "string"
+  ? configuredEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR.replace(/\\/+$/, "")
   : null;
-const trustedBashEnv = managedLauncherDir && childEnv.BASH_ENV === managedLauncherDir + "/.bashrc"
-  ? childEnv.BASH_ENV
+const trustedBashEnv = managedLauncherDir && configuredEnv.BASH_ENV === managedLauncherDir + "/.bashrc"
+  ? configuredEnv.BASH_ENV
   : null;
 const isolatedChildEnv = { ...childEnv };
 delete isolatedChildEnv.BASH_ENV;

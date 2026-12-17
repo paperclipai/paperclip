@@ -33,6 +33,12 @@ export function sanitizeAgentAmbientEnv(
   for (const key of Object.keys(env)) {
     if (isDeniedAgentAmbientEnvKey(key)) delete env[key];
   }
+  // Ambient shell startup files are executable code. Controller-owned
+  // launchers are restored later from explicit per-command configuration;
+  // inheriting these keys from the Paperclip server process would let a local
+  // workspace shell reintroduce credentials after this sanitizer returns.
+  delete env.BASH_ENV;
+  delete env.ENV;
   return env;
 }
 

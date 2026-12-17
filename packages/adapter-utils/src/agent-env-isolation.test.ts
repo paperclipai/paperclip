@@ -124,6 +124,7 @@ describe("agent ambient environment isolation", () => {
       shell: "sh",
       command: "/bin/bash",
       args: [
+        "--norc",
         "-c",
         `${process.execPath} -e 'process.stdout.write(JSON.stringify(process.env))'`,
       ],
@@ -131,6 +132,19 @@ describe("agent ambient environment isolation", () => {
     });
 
     try {
+      const { stdout: positiveControlStdout } = await execFile(
+        "/bin/bash",
+        ["--norc", "-c", `${process.execPath} -e 'process.stdout.write(JSON.stringify(process.env))'`],
+        {
+          env: {
+            PATH: process.env.PATH,
+            BASH_ENV: bashEnvPath,
+          },
+        },
+      );
+      const positiveControlEnv = JSON.parse(positiveControlStdout) as Record<string, string | undefined>;
+      expect(positiveControlEnv.LANGFUSE_SECRET_KEY).toBe("synthetic-reinjected-secret");
+
       const { stdout } = await execFile("/bin/sh", wrapped.args, {
         env: {
           PATH: process.env.PATH,
@@ -146,6 +160,43 @@ describe("agent ambient environment isolation", () => {
       expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("synthetic-scoped-public");
       expect(childEnv.BASH_ENV).toBeUndefined();
       await expect(readFile(bashEnvPath, "utf8")).resolves.toContain("synthetic-reinjected-host");
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  /** covers: AC-2 (spec: SOL-22963 §Deliverable and acceptance) */
+  it("AC_2 removes ambient startup carriers from a local workspace shell", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-local-shell-startup-"));
+    const bashEnvPath = path.join(rootDir, "bash-env");
+    await writeFile(bashEnvPath, "export LANGFUSE_SECRET_KEY=synthetic-local-reinjected-secret\n");
+
+    try {
+      const command = `${process.execPath} -e 'process.stdout.write(JSON.stringify(process.env))'`;
+      const ambient = {
+        PATH: process.env.PATH,
+        BASH_ENV: bashEnvPath,
+        ENV: path.join(rootDir, "sh-env"),
+        LANGFUSE_PUBLIC_KEY: "synthetic-explicit-public",
+      };
+      const { stdout: positiveControlStdout } = await execFile(
+        "/bin/bash",
+        ["--norc", "-c", command],
+        { env: ambient },
+      );
+      const positiveControlEnv = JSON.parse(positiveControlStdout) as Record<string, string | undefined>;
+      expect(positiveControlEnv.LANGFUSE_SECRET_KEY).toBe("synthetic-local-reinjected-secret");
+
+      const { stdout } = await execFile(
+        "/bin/bash",
+        ["--norc", "-c", command],
+        { env: { ...sanitizeAgentAmbientEnv(ambient), LANGFUSE_PUBLIC_KEY: ambient.LANGFUSE_PUBLIC_KEY } },
+      );
+      const childEnv = JSON.parse(stdout) as Record<string, string | undefined>;
+      expect(childEnv.LANGFUSE_SECRET_KEY).toBeUndefined();
+      expect(childEnv.LANGFUSE_PUBLIC_KEY).toBe("synthetic-explicit-public");
+      expect(childEnv.BASH_ENV).toBeUndefined();
+      expect(childEnv.ENV).toBeUndefined();
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }
