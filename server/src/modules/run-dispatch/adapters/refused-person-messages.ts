@@ -2,7 +2,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, chatActions, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../../database-id-filter.js";
 import { parseObject } from "../../../adapters/utils.js";
-import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
@@ -35,6 +35,7 @@ export async function saveRefusedPersonMessages(tx: Db, run: HeartbeatRun, issue
   )).orderBy(agentWakeupRequests.requestedAt, agentWakeupRequests.id).for("update");
   const [ownWake] = run.wakeupRequestId ? await tx.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id))) : [];
+  const recorded: Array<{ receipt: typeof receipts[number]; payload: Record<string, unknown>; context: Record<string, unknown>; commentId: string; wakeReason: string }> = [];
   for (const receipt of receipts) {
     const { coalescedIntoWakeupRequestId: _joined, ...payload } = parseObject(receipt.payload);
     const context = parseObject(payload._paperclipWakeContext);
@@ -53,8 +54,14 @@ export async function saveRefusedPersonMessages(tx: Db, run: HeartbeatRun, issue
         sql`${chatActions.payload}->>'requestedByActorType' = ${receipt.requestedByActorType}`,
         sql`${chatActions.payload}->>'requestedByActorId' = ${receipt.requestedByActorId}`));
       if (!source) continue;
-    } else if (ownWake?.actor !== "agent" || receipt.requestedByActorType !== "user" || comment.authorType !== "user" ||
+    } else if (receipt.requestedByActorType !== "user" || comment.authorType !== "user" ||
         comment.authorUserId !== receipt.requestedByActorId || !isUserCommentContinuationReason(wakeReason)) continue;
+    recorded.push({ receipt, payload, context, commentId, wakeReason });
+  }
+  const complete = ownWake?.actor === "agent" || Boolean(ownWake) && queuedCommentIdsFromRunContext(run.contextSnapshot)
+    .every(id => recorded.some(message => message.commentId === id));
+  for (const { receipt, payload, context, commentId, wakeReason } of recorded) {
+    if (!complete && !receipt.idempotencyKey?.startsWith("chat-inbound:")) continue;
     if (!(await undeliveredPersonCommentIds(tx, run.companyId, issueId, run.agentId, [commentId])).length) continue;
     await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: receipt.id });
     await tx.update(agentWakeupRequests).set({

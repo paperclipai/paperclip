@@ -5,7 +5,6 @@ import { agents, agentWakeupRequests, chatEndpoints, chatIdentityLinks, companie
   issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { runningProcesses } from "../../adapters/index.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
-import { buildExecutionContinuation } from "../../services/execution-continuation.js";
 import { extractWakeCommentIds, heartbeatService } from "../../services/heartbeat.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
@@ -172,20 +171,29 @@ describeEmbeddedPostgres("a message that a refused run carried after a Stop", ()
     expect((await t.receiptOf(message.id)).status).toBe("coalesced");
   }, 60_000);
 
-  it("starts again with both when a channel message joined the same person's web message", async () => {
+  it.each([["own web message", "linked person"], ["linked person", "own web message"], ["own web message", "unlinked sender"],
+    ["unlinked sender", "own web message"]] as const)("saves both messages of one refused run: %s, then %s", async (...order) => {
     const t = await stoppedTask();
-    await t.stop();
-    const web = await t.send("own web message");
-    const channel = await t.send("linked person");
-    expect((await t.runs()).map(run => extractWakeCommentIds(run.contextSnapshot))).toEqual([[web.id, channel.id]]);
+    await t.stop(new Date(Date.now() - 1_000));
+    const ids: string[] = [];
+    for (const source of order) ids.push((await t.send(source)).id);
+    expect(await t.runs()).toHaveLength(1);
     await t.hold();
     const refused = await t.refuse();
-    await t.resume();
-    const next = (await t.runs()).filter(run => run.id !== refused.id);
-    expect(next).toHaveLength(1);
-    const { messages } = await buildExecutionContinuation({ db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
-      runId: next[0]!.id, context: next[0]!.contextSnapshot!, summary: null, exposeLowTrustRaw: false });
-    expect(messages.map(message => message.id)).toEqual(expect.arrayContaining([web.id, channel.id]));
+    const receipts = await Promise.all(ids.map(t.receiptOf));
+    expect(receipts.map(receipt => [receipt.status, receipt.runId, extractWakeCommentIds(receipt.payload?._paperclipWakeContext as Record<string, unknown>)]))
+      .toEqual(ids.map(id => ["deferred_issue_execution", null, [id]]));
+    const received: string[] = [];
+    for (let turn = 0; turn < 3; turn += 1) {
+      await t.resume();
+      const [next] = (await t.runs()).filter(run => run.id !== refused.id && run.status === "queued");
+      if (!next) break;
+      received.push(...extractWakeCommentIds(next.contextSnapshot));
+      await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
+      await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.runId, next.id));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, t.issueId));
+    }
+    expect(received.sort()).toEqual([...ids].sort());
   }, 60_000);
 
   it.each(["refused", "sent while the task was held"])("keeps an unlinked sender's message waiting like any other, and delivers it once (%s)", async how => {
