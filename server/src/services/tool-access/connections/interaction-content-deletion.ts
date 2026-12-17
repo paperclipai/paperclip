@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, gt, inArray, or, sql, type SQL } from "drizzle-orm";
-import { agentRuntimeState, agentTaskSessions, heartbeatRuns, issueThreadInteractions, type Db } from "@paperclipai/db";
+import {
+  agentRuntimeState,
+  agentTaskSessions,
+  heartbeatRuns,
+  issues,
+  issueThreadInteractions,
+  type Db,
+} from "@paperclipai/db";
+import { requiredQualityReview } from "../../required-quality-review.js";
 import { DELETED_TEXT, withoutFreeText } from "./content-cleaning.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./run-session-reset.js";
 import { settledRunSql } from "./tool-invocation-liveness.js";
@@ -32,11 +40,43 @@ export function runInteractionsRemainSql(runId: SQL, companyId: SQL): SQL {
         or (interaction.resolved_by_run_id = ${runId}
           and interaction.result is not null
           and not coalesce(interaction.result ? ${RUN_CONTENT_DELETED_MARKER}, false))
+        or (interaction.kind = 'request_item_verdicts'
+          and interaction.result is not null
+          and jsonb_typeof(interaction.result->'items') = 'array'
+          and exists (
+            select 1 from jsonb_array_elements(interaction.result->'items') verdict_item
+            where verdict_item->>'resolvedByRunId' = (${runId})::text
+              and verdict_item->>'reason' is not null
+          ))
       ))`;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const UUID_RE = new RegExp(`^${UUID_PATTERN}$`, "i");
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const SERVER_OWNED_CUSTOM_TARGET_KEY_PATTERNS = [
+  /^native_completion_review$/,
+  new RegExp(`^responsibility(?:-area)?-delete:${UUID_PATTERN}$`, "i"),
+  new RegExp(`^tool-action:${UUID_PATTERN}$`, "i"),
+  new RegExp(`^agent:${UUID_PATTERN}:(?:instructions|profile)$`, "i"),
+  new RegExp(`^reflection-coach:(?:agent-(?:instructions|description)|company-skill):${UUID_PATTERN}$`, "i"),
+  new RegExp(`^skill:${UUID_PATTERN}$`, "i"),
+  /^skills:scan-projects$/,
+  /^connection-authorization:[0-9a-f]{64}$/i,
+];
+
+function isServerOwnedCustomTargetKey(key: string): boolean {
+  return SERVER_OWNED_CUSTOM_TARGET_KEY_PATTERNS.some((pattern) => pattern.test(key));
+}
+
+function isServerOwnedCustomTargetRevision(key: unknown, revisionId: string): boolean {
+  if (key === "native_completion_review") return UUID_RE.test(revisionId);
+  if (typeof key === "string" && /^tool-action:/i.test(key)) return SHA256_HEX_RE.test(revisionId);
+  return false;
 }
 
 function redactedRef(prefix: string, raw: string): string {
@@ -46,23 +86,45 @@ function redactedRef(prefix: string, raw: string): string {
   return `${prefix}-${digest}`;
 }
 
-function scrubQualityReviewBinding(value: unknown): unknown {
+function scrubQualityReviewBinding(
+  value: unknown,
+  allowedQualityReviewKeys?: ReadonlySet<string>,
+): unknown {
   if (!isPlainRecord(value)) return value;
+  const preserveKey =
+    typeof value.key === "string"
+    && (allowedQualityReviewKeys === undefined || allowedQualityReviewKeys.has(value.key));
   return {
-    ...(typeof value.key === "string" ? { key: redactedRef("qr", value.key) } : {}),
+    ...(typeof value.key === "string"
+      ? { key: preserveKey ? value.key : redactedRef("qr", value.key) }
+      : {}),
     ...(typeof value.requirementHash === "string" ? { requirementHash: value.requirementHash } : {}),
   };
 }
 
-function scrubInteractionTarget(target: unknown): unknown {
+function scrubInteractionTarget(
+  target: unknown,
+  options: { redactRefs?: boolean } = {},
+): unknown {
   if (!isPlainRecord(target)) return target;
+  const redactRefs = options.redactRefs ?? true;
   return {
     ...target,
     ...(target.type === "custom" && typeof target.key === "string"
-      ? { key: redactedRef("target", target.key) }
+      ? {
+          key:
+            !redactRefs || isServerOwnedCustomTargetKey(target.key)
+              ? target.key
+              : redactedRef("target", target.key),
+        }
       : {}),
     ...(target.type === "custom" && typeof target.revisionId === "string"
-      ? { revisionId: redactedRef("rev", target.revisionId) }
+      ? {
+          revisionId:
+            !redactRefs || isServerOwnedCustomTargetRevision(target.key, target.revisionId)
+              ? target.revisionId
+              : redactedRef("rev", target.revisionId),
+        }
       : {}),
     ...(target.label != null ? { label: DELETED_TEXT } : {}),
     ...(typeof target.href === "string" && /^https?:\/\//i.test(target.href) ? { href: null } : {}),
@@ -88,6 +150,7 @@ export function scrubInteractionPayload(
   kind: string,
   payload: Record<string, unknown>,
   deletedAt: string,
+  options: { allowedQualityReviewKeys?: ReadonlySet<string> } = {},
 ): Record<string, unknown> {
   switch (kind) {
     case "request_decision_view":
@@ -191,7 +254,12 @@ export function scrubInteractionPayload(
                     ...item,
                     ...(typeof item.id === "string" ? { id: redactedRef("item", item.id) } : {}),
                     ...(item.qualityReview !== undefined
-                      ? { qualityReview: scrubQualityReviewBinding(item.qualityReview) }
+                      ? {
+                          qualityReview: scrubQualityReviewBinding(
+                            item.qualityReview,
+                            options.allowedQualityReviewKeys,
+                          ),
+                        }
                       : {}),
                     label: DELETED_TEXT,
                     description: null,
@@ -247,7 +315,12 @@ export function scrubInteractionPayload(
       return {
         ...payload,
         ...(payload.qualityReview !== undefined
-          ? { qualityReview: scrubQualityReviewBinding(payload.qualityReview) }
+          ? {
+              qualityReview: scrubQualityReviewBinding(
+                payload.qualityReview,
+                options.allowedQualityReviewKeys,
+              ),
+            }
           : {}),
         prompt: DELETED_TEXT,
         detailsMarkdown: null,
@@ -394,15 +467,25 @@ export function scrubInteractionResult(
   kind: string,
   result: unknown,
   deletedAt: string,
+  options: {
+    redactRefs?: boolean;
+    scrubAllVerdictReasons?: boolean;
+    taintedVerdictRunIds?: ReadonlySet<string>;
+  } = {},
 ): Record<string, unknown> | null {
   if (!isPlainRecord(result)) return null;
+  const redactRefs = options.redactRefs ?? true;
+  const maybeRedactRef = (prefix: string, raw: string) =>
+    redactRefs ? redactedRef(prefix, raw) : raw;
   switch (kind) {
     case "request_decision_view": {
       const next: Record<string, unknown> = {
         ...result,
         summary: null,
         reason: null,
-        ...(result.staleTarget !== undefined ? { staleTarget: scrubInteractionTarget(result.staleTarget) } : {}),
+        ...(result.staleTarget !== undefined
+          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs }) }
+          : {}),
         [RUN_CONTENT_DELETED_MARKER]: deletedAt,
       };
       delete next.value;
@@ -420,12 +503,12 @@ export function scrubInteractionResult(
                 ? {
                     ...answer,
                     ...(typeof answer.questionId === "string"
-                      ? { questionId: redactedRef("q", answer.questionId) }
+                      ? { questionId: maybeRedactRef("q", answer.questionId) }
                       : {}),
                     ...(Array.isArray(answer.optionIds)
                       ? {
                           optionIds: answer.optionIds.map((optionId) =>
-                            typeof optionId === "string" ? redactedRef("opt", optionId) : optionId,
+                            typeof optionId === "string" ? maybeRedactRef("opt", optionId) : optionId,
                           ),
                         }
                       : {}),
@@ -439,24 +522,31 @@ export function scrubInteractionResult(
       delete next.workLookup;
       return next;
     }
-    case "request_item_verdicts":
+    case "request_item_verdicts": {
+      const scrubAllVerdictReasons = options.scrubAllVerdictReasons ?? true;
       return {
         ...result,
-        reason: null,
-        ...(result.staleTarget !== undefined ? { staleTarget: scrubInteractionTarget(result.staleTarget) } : {}),
+        ...(scrubAllVerdictReasons ? { reason: null } : {}),
+        ...(result.staleTarget !== undefined
+          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs }) }
+          : {}),
         items: Array.isArray(result.items)
-          ? result.items.map((item) =>
-              isPlainRecord(item)
-                ? {
-                    ...item,
-                    ...(typeof item.id === "string" ? { id: redactedRef("item", item.id) } : {}),
-                    reason: null,
-                  }
-                : item,
-            )
+          ? result.items.map((item) => {
+              if (!isPlainRecord(item)) return item;
+              const itemTainted =
+                scrubAllVerdictReasons
+                || (typeof item.resolvedByRunId === "string"
+                  && Boolean(options.taintedVerdictRunIds?.has(item.resolvedByRunId)));
+              return {
+                ...item,
+                ...(typeof item.id === "string" ? { id: maybeRedactRef("item", item.id) } : {}),
+                ...(itemTainted ? { reason: null } : {}),
+              };
+            })
           : result.items,
         [RUN_CONTENT_DELETED_MARKER]: deletedAt,
       };
+    }
     case "suggest_tasks":
       return {
         ...result,
@@ -469,9 +559,9 @@ export function scrubInteractionResult(
                   ? {
                       ...task,
                       ...(typeof task.clientKey === "string"
-                        ? { clientKey: redactedRef("task", task.clientKey) }
+                        ? { clientKey: maybeRedactRef("task", task.clientKey) }
                         : {}),
-                      ...(task.title != null ? { title: DELETED_TEXT } : {}),
+                      ...(redactRefs && task.title != null ? { title: DELETED_TEXT } : {}),
                     }
                   : task,
               ),
@@ -480,7 +570,7 @@ export function scrubInteractionResult(
         ...(Array.isArray(result.skippedClientKeys)
           ? {
               skippedClientKeys: result.skippedClientKeys.map((clientKey) =>
-                typeof clientKey === "string" ? redactedRef("task", clientKey) : clientKey,
+                typeof clientKey === "string" ? maybeRedactRef("task", clientKey) : clientKey,
               ),
             }
           : {}),
@@ -491,11 +581,13 @@ export function scrubInteractionResult(
       return {
         ...result,
         reason: null,
-        ...(result.staleTarget !== undefined ? { staleTarget: scrubInteractionTarget(result.staleTarget) } : {}),
+        ...(result.staleTarget !== undefined
+          ? { staleTarget: scrubInteractionTarget(result.staleTarget, { redactRefs }) }
+          : {}),
         ...(Array.isArray(result.selectedOptionIds)
           ? {
               selectedOptionIds: result.selectedOptionIds.map((optionId) =>
-                typeof optionId === "string" ? redactedRef("opt", optionId) : optionId,
+                typeof optionId === "string" ? maybeRedactRef("opt", optionId) : optionId,
               ),
             }
           : {}),
@@ -598,9 +690,11 @@ async function scrubInteractionsForRunBatch(
 ) {
   if (targetRunIds.length === 0) return;
   const targetSet = new Set(targetRunIds);
+  const runIdsArray = sql`array[${sql.join(targetRunIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
   const interactions = await tx
     .select({
       id: issueThreadInteractions.id,
+      issueId: issueThreadInteractions.issueId,
       kind: issueThreadInteractions.kind,
       sourceRunId: issueThreadInteractions.sourceRunId,
       resolvedByRunId: issueThreadInteractions.resolvedByRunId,
@@ -616,12 +710,60 @@ async function scrubInteractionsForRunBatch(
       or(
         inArray(issueThreadInteractions.sourceRunId, targetRunIds),
         inArray(issueThreadInteractions.resolvedByRunId, targetRunIds),
+        and(
+          eq(issueThreadInteractions.kind, "request_item_verdicts"),
+          sql`${issueThreadInteractions.result} is not null
+            and jsonb_typeof(${issueThreadInteractions.result}->'items') = 'array'
+            and exists (
+              select 1 from jsonb_array_elements(${issueThreadInteractions.result}->'items') verdict_item
+              where verdict_item->>'resolvedByRunId' = any(${runIdsArray})
+            )`,
+        ),
       ),
     ))
     .for("update");
+
+  const qualityIssueIds = [
+    ...new Set(
+      interactions
+        .filter((row) => row.kind === "request_confirmation" || row.kind === "request_item_verdicts")
+        .map((row) => row.issueId),
+    ),
+  ];
+  const qualityKeysByIssueId = new Map<string, Set<string>>();
+  if (qualityIssueIds.length > 0) {
+    const issueRows = await tx
+      .select({ id: issues.id, executionPolicy: issues.executionPolicy })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, qualityIssueIds)));
+    for (const issueRow of issueRows) {
+      let keys = new Set<string>();
+      try {
+        const requirement = requiredQualityReview(issueRow.executionPolicy);
+        if (requirement) {
+          keys = new Set(requirement.deliverables.map((deliverable) => deliverable.key));
+        }
+      } catch {
+        keys = new Set<string>();
+      }
+      qualityKeysByIssueId.set(issueRow.id, keys);
+    }
+  }
+
   for (const interaction of interactions) {
     const sourceTainted = Boolean(interaction.sourceRunId && targetSet.has(interaction.sourceRunId));
     const resolverTainted = Boolean(interaction.resolvedByRunId && targetSet.has(interaction.resolvedByRunId));
+    const taintedVerdictItemHasReason =
+      interaction.kind === "request_item_verdicts"
+      && isPlainRecord(interaction.result)
+      && Array.isArray(interaction.result.items)
+      && interaction.result.items.some(
+        (item) =>
+          isPlainRecord(item)
+          && typeof item.resolvedByRunId === "string"
+          && targetSet.has(item.resolvedByRunId)
+          && item.reason != null,
+      );
     const payloadAlreadyDeleted =
       isPlainRecord(interaction.payload) && typeof interaction.payload[RUN_CONTENT_DELETED_MARKER] === "string";
     const resultAlreadyDeleted =
@@ -633,8 +775,14 @@ async function scrubInteractionsForRunBatch(
         || interaction.summary !== null
         || !payloadAlreadyDeleted
         || !resultAlreadyDeleted);
-    const needsResolverScrub = resolverTainted && !resultAlreadyDeleted;
+    const needsResolverScrub =
+      (resolverTainted && !resultAlreadyDeleted) || taintedVerdictItemHasReason;
     if (!needsSourceScrub && !needsResolverScrub) continue;
+
+    const allowedQualityReviewKeys = qualityKeysByIssueId.get(interaction.issueId) ?? new Set<string>();
+    const redactRefs = sourceTainted || payloadAlreadyDeleted;
+    const shouldScrubResult =
+      interaction.result !== null && (needsSourceScrub || needsResolverScrub);
 
     await tx
       .update(issueThreadInteractions)
@@ -646,15 +794,21 @@ async function scrubInteractionsForRunBatch(
                 interaction.kind,
                 interaction.payload,
                 deletedAt,
+                { allowedQualityReviewKeys },
               ) as unknown as typeof issueThreadInteractions.$inferInsert["payload"],
             }
           : {}),
-        ...((sourceTainted || resolverTainted) && interaction.result !== null
+        ...(shouldScrubResult
           ? {
               result: scrubInteractionResult(
                 interaction.kind,
                 interaction.result,
                 deletedAt,
+                {
+                  redactRefs,
+                  scrubAllVerdictReasons: sourceTainted || resolverTainted,
+                  taintedVerdictRunIds: targetSet,
+                },
               ) as unknown as typeof issueThreadInteractions.$inferInsert["result"],
             }
           : {}),
