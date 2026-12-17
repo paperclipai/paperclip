@@ -196,7 +196,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
       (query) => query.includes('"heartbeat_runs"') && query.includes('"issues"') && /\blimit\s+\$/i.test(query),
     );
     expect(candidateDiscoveryQueries).toHaveLength(1);
-    expect(queries.length).toBeLessThanOrEqual(16);
+    expect(queries.length).toBeLessThanOrEqual(18);
   });
 
   it("preserves per-issue low_trust_review restrictions for agent callers on GET /timeline", async () => {
@@ -519,7 +519,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(result.events).toEqual([expect.objectContaining({ kind: "created", issueId })]);
     const candidateDiscoveryQueries = queries.filter((query) => /\blimit\s+\$/i.test(query));
     expect(candidateDiscoveryQueries).toEqual([]);
-    expect(queries.length).toBeLessThanOrEqual(8);
+    expect(queries.length).toBeLessThanOrEqual(9);
   });
 
   it("uses 3-arm indexed unionAll for contextRunRows and activity_log-driven PK join for activityRunRows without GROUP BY usage_json", async () => {
@@ -659,51 +659,11 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         createdAt: new Date(Date.parse("2026-03-01T00:00:05Z") + index * 30_000),
       })),
       // Historical activity row with null runId
-      {
-        companyId,
-        actorType: "agent",
-        actorId: agentAId,
-        action: "issue.updated",
-        entityType: "issue",
-        entityId: issueId,
-        agentId: agentAId,
-        runId: null,
-        createdAt: new Date("2026-01-15T00:00:00Z"),
-      },
-      // Duplicate in-window activity rows for a long-running run finishing inside [from, to]
-      {
-        companyId,
-        actorType: "agent",
-        actorId: agentAId,
-        action: "issue.updated",
-        entityType: "issue",
-        entityId: issueId,
-        agentId: agentAId,
-        runId: finishedActivityRunId,
-        createdAt: new Date("2026-03-01T01:55:00Z"),
-      },
-      {
-        companyId,
-        actorType: "agent",
-        actorId: agentAId,
-        action: "issue.comment_added",
-        entityType: "issue",
-        entityId: issueId,
-        agentId: agentAId,
-        runId: finishedActivityRunId,
-        createdAt: new Date("2026-03-01T01:56:00Z"),
-      },
-      {
-        companyId,
-        actorType: "agent",
-        actorId: agentAId,
-        action: "issue.updated",
-        entityType: "issue",
-        entityId: issueId,
-        agentId: agentAId,
-        runId: liveActivityRunId,
-        createdAt: new Date("2026-03-01T14:01:00Z"),
-      },
+      { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: null, createdAt: new Date("2026-01-15T00:00:00Z") },
+      // Duplicate pre-window activity rows for a long-running run finishing inside [from, to]
+      { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedActivityRunId, createdAt: new Date("2026-02-20T00:05:00Z") },
+      { companyId, actorType: "agent", actorId: agentAId, action: "issue.comment_added", entityType: "issue", entityId: issueId, agentId: agentAId, runId: finishedActivityRunId, createdAt: new Date("2026-02-20T00:06:00Z") },
+      { companyId, actorType: "agent", actorId: agentAId, action: "issue.updated", entityType: "issue", entityId: issueId, agentId: agentAId, runId: liveActivityRunId, createdAt: new Date("2026-03-01T14:01:00Z") },
     ]);
     await db.execute(sql`analyze heartbeat_runs`);
     await db.execute(sql`analyze activity_log`);
@@ -750,8 +710,14 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
       (entry) =>
         entry.query.includes('"activity_log"')
         && !entry.query.includes('"heartbeat_runs"')
-        && entry.query.includes('"run_id"')
+        && entry.query.includes('"run_id" is not null')
         && /group by/i.test(entry.query),
+    );
+    const straddlingActivityQuery = queries.find(
+      (entry) =>
+        entry.query.includes('"activity_log"')
+        && !entry.query.includes('"heartbeat_runs"')
+        && /"activity_log"\."run_id"\s+in\s*\(/i.test(entry.query),
     );
     const activityRunsPkQuery = queries.find(
       (entry) =>
@@ -762,10 +728,11 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     );
     expect(contextRunsQuery).toBeDefined();
     expect(activityPairsQuery).toBeDefined();
+    expect(straddlingActivityQuery).toBeDefined();
     expect(activityRunsPkQuery).toBeDefined();
     expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
-    // activityRunRows fetches window-bounded deduplicated (run_id, entity_id) from activity_log first,
-    // then PK-fetches heartbeat_runs by id without a second 3-arm scan or GROUP BY usage_json.
+    // activityRunRows fetches window-bounded deduplicated (run_id, entity_id) from activity_log + straddling run links,
+    // then PK-fetches heartbeat_runs by id without a second wide 3-arm scan or GROUP BY usage_json.
     expect(activityPairsQuery!.query).not.toContain("usage_json");
     expect(activityPairsQuery!.query).toMatch(/"activity_log"\."run_id" is not null/i);
     expect(activityPairsQuery!.query).toMatch(/"activity_log"\."entity_id"\s+in\s*\(/i);
@@ -789,9 +756,10 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
         );
       return { nodes, scannedRows };
     };
-    // activityPairsQuery skips all 1,200 historical activity_log rows on issueId outside [from, to].
-    const pairsPlan = await measurePlan(activityPairsQuery!);
-    expect(pairsPlan.scannedRows).toBeLessThan(400);
+    // In-window activity_log lookup skips all 1,200 historical activity_log rows outside [from, to].
+    expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
+    // Straddling-run activity_log lookup uses activity_log_run_id_idx, scanning only the straddling runs' links.
+    expect((await measurePlan(straddlingActivityQuery!)).scannedRows).toBeLessThan(100);
     // activityRunsPkQuery uses heartbeat_runs_pkey, skipping all 1,200 historical runs and all 250 other-issue runs.
     const pkPlan = await measurePlan(activityRunsPkQuery!);
     expect(pkPlan.scannedRows).toBeLessThan(100);

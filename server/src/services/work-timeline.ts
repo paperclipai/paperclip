@@ -587,23 +587,44 @@ export function workTimelineService(db: Db) {
           selectContextRunArm(otherUnfinishedRunArm),
         ),
       async () => {
-        const pairs = await db
-          .select({
-            runId: activityLog.runId,
-            issueId: activityLog.entityId,
-          })
-          .from(activityLog)
-          .where(
-            and(
-              eq(activityLog.companyId, input.companyId),
-              eq(activityLog.entityType, "issue"),
-              isNotNull(activityLog.runId),
-              inArray(activityLog.entityId, readableIssueIds),
-              gte(activityLog.createdAt, from),
-              lte(activityLog.createdAt, to),
-            ),
-          )
-          .groupBy(activityLog.runId, activityLog.entityId);
+        const fromIso = from.toISOString();
+        const startedBeforeWindow = sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) < ${fromIso}::timestamptz`;
+        const [inWindowPairs, straddlingRuns] = await Promise.all([
+          db
+            .select({ runId: activityLog.runId, issueId: activityLog.entityId })
+            .from(activityLog)
+            .where(
+              and(
+                eq(activityLog.companyId, input.companyId),
+                eq(activityLog.entityType, "issue"),
+                isNotNull(activityLog.runId),
+                inArray(activityLog.entityId, readableIssueIds),
+                gte(activityLog.createdAt, from),
+                lte(activityLog.createdAt, to),
+              ),
+            )
+            .groupBy(activityLog.runId, activityLog.entityId),
+          unionAll(
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(finishedRunArm, startedBeforeWindow)),
+            db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(liveRunArm, startedBeforeWindow)),
+          ),
+        ]);
+        const straddlingRunIds = maybeUuidList(straddlingRuns.map((row) => row.runId));
+        const straddlingPairs = straddlingRunIds.length > 0
+          ? await db
+            .select({ runId: activityLog.runId, issueId: activityLog.entityId })
+            .from(activityLog)
+            .where(
+              and(
+                eq(activityLog.companyId, input.companyId),
+                eq(activityLog.entityType, "issue"),
+                inArray(activityLog.runId, straddlingRunIds),
+                inArray(activityLog.entityId, readableIssueIds),
+              ),
+            )
+            .groupBy(activityLog.runId, activityLog.entityId)
+          : [];
+        const pairs = [...inWindowPairs, ...straddlingPairs];
         const runIds = maybeUuidList(pairs.map((pair) => pair.runId ?? ""));
         if (runIds.length === 0) return [];
         const runs = await db
