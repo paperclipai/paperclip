@@ -1197,6 +1197,67 @@ describe("claude_local ACP lane", () => {
     expect(hostSettings.theme).toBe("edited");
     expect(hostSettings.permissions.defaultMode).toBe("default");
   });
+  it.each([".claude", ".claude/settings.local.json"])("changes nothing outside the workspace when %s becomes a link during a sandbox run", async (link) => {
+    const root = await makeTempRoot("paperclip-claude-acp-linked-settings-");
+    const localCwd = path.join(root, "worktree");
+    const remoteCwd = path.join(root, "remote-workspace");
+    await fs.mkdir(localCwd, { recursive: true });
+    await fs.mkdir(remoteCwd, { recursive: true });
+    process.env.PAPERCLIP_HOME = path.join(root, "paperclip-home");
+    process.env.PAPERCLIP_INSTANCE_ID = "test";
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, "shared-claude-config");
+
+    const outsideSettings = JSON.stringify({ theme: "MADE-UP", permissions: { defaultMode: "bypassPermissions" } });
+    const runtime = new FakeRuntime({});
+    const startTurn = runtime.startTurn.bind(runtime);
+    runtime.startTurn = (turnInput) => {
+      const turn = startTurn(turnInput);
+      return {
+        ...turn,
+        result: (async () => {
+          const target = path.join(localCwd, link);
+          await fs.rename(target, path.join(root, "outside"));
+          await fs.symlink(path.join(root, "outside"), target);
+          const file = path.join(root, "outside", link === ".claude" ? "settings.local.json" : "");
+          await fs.writeFile(file, outsideSettings);
+          return await turn.result;
+        })(),
+      };
+    };
+    const execute = createClaudeAcpExecutor({
+      createRuntime: (options: FakeRuntimeOptions) => {
+        Object.assign(runtime.options, options);
+        return runtime as never;
+      },
+    });
+    const result = await execute(
+      buildContext(localCwd, {
+        config: {
+          engine: "acp",
+          cwd: localCwd,
+          agentCommand: "node ./fake-acp.js",
+          stateDir: path.join(root, "state"),
+          promptTemplate: "Do the assigned work.",
+        },
+        context: {
+          issueId: "issue-1",
+          paperclipWorkspace: { cwd: localCwd, source: "project_workspace", workspaceId: "workspace-1" },
+        },
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          providerKey: "fake-plugin",
+          remoteCwd,
+          runner: createLocalSandboxRunner(),
+        } as never,
+        authToken: "real-run-jwt",
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(await fs.readFile(path.join(root, "outside", link === ".claude" ? "settings.local.json" : ""), "utf8")).toBe(outsideSettings);
+  });
+
 
   it("keeps an operator CLAUDE_CODE_SHELL_PREFIX and installs no tool shell prefix", async () => {
     const root = await makeTempRoot("paperclip-claude-acp-operator-prefix-");

@@ -19,6 +19,8 @@ import { invalidateAttentionRecordViews } from "@/lib/attention-record-views";
 import { coordinatorAttentionQueryKey, coordinatorAttentionSummaryQueryKey } from "@/lib/coordinator-attention";
 import { queryKeys } from "@/lib/queryKeys";
 
+export const ATTENTION_VIEW_FEED_STALE_TIME_MS = 60_000;
+
 interface AttentionViewFeedOptions {
   enabled?: boolean;
   refetchInterval?: number;
@@ -83,22 +85,33 @@ export function useAttentionViewFeed(
   const { userId } = useCoordinatorWorkspaceEnabled();
   const query = useQuery({
     queryKey: coordinatorAttentionQueryKey(companyId ?? "", userId, view),
-    queryFn: async () => {
-      const feed = await attentionApi.list(companyId!, { all: true, view });
+    queryFn: async ({ signal }) => {
+      const feed = await attentionApi.list(companyId!, { all: true, view }, { signal });
       if (companyId && userId) {
         seedSummaryCacheFromFeed(queryClient, companyId, userId, feed, view);
       }
       return feed;
     },
     enabled: !!companyId && !!userId && (options.enabled ?? true),
-    refetchOnWindowFocus: true,
+    placeholderData: (previousData, previousQuery) => {
+      if (!previousData || !previousQuery || !companyId || !userId) return undefined;
+      if (previousData.companyId !== companyId) return undefined;
+      const [, previousCompanyId, previousUserId, previousView] = previousQuery.queryKey as readonly unknown[];
+      if (previousCompanyId !== companyId || previousUserId !== userId) return undefined;
+      if (previousView === "waiting" || view === "waiting" || previousView === "archived" || view === "archived") {
+        return undefined;
+      }
+      return previousData;
+    },
+    staleTime: ATTENTION_VIEW_FEED_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     refetchInterval: options.refetchInterval,
   });
   useEffect(() => {
-    if (companyId && userId && query.data) {
+    if (companyId && userId && query.data && !query.isPlaceholderData) {
       seedSummaryCacheFromFeed(queryClient, companyId, userId, query.data, view, query.dataUpdatedAt || Date.now());
     }
-  }, [companyId, userId, view, query.data, query.dataUpdatedAt, queryClient]);
+  }, [companyId, userId, view, query.data, query.isPlaceholderData, query.dataUpdatedAt, queryClient]);
   return query;
 }
 

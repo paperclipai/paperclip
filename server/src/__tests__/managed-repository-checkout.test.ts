@@ -47,6 +47,34 @@ describe("atomic managed repository publication", () => {
     await ensureManagedRepositoriesIgnored(source, { plainTaskDirectory: true });
     expect(await readFile(path.join(source, ".git", "info", "exclude"), "utf8")).toContain("/.paperclip-repositories/");
   });
+  it.each(["info/exclude", "info"])("does not add the ignore rule to a file outside the repository when %s is a link", async (name) => {
+    const { root, source } = await fixture();
+    const outside = path.join(root, "outside");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "exclude"), "other\n");
+    const link = path.join(source, ".git", name);
+    await rm(link, { recursive: true });
+    await symlink(name === "info" ? outside : path.join(outside, "exclude"), link);
+    await expect(ensureManagedRepositoriesIgnored(source)).resolves.toBeUndefined();
+    expect(await readFile(path.join(outside, "exclude"), "utf8")).toBe("other\n");
+    expect(await readdir(outside)).toEqual(["exclude"]);
+  });
+  it("adds the ignore rule once through a link inside the repository, and keeps the other rules", async () => {
+    const { source } = await fixture();
+    const info = path.join(source, ".git", "info");
+    await writeFile(path.join(info, "rules"), "other\n");
+    await rm(path.join(info, "exclude"));
+    await symlink("rules", path.join(info, "exclude"));
+    await ensureManagedRepositoriesIgnored(source);
+    await ensureManagedRepositoriesIgnored(source);
+    expect(await readFile(path.join(info, "rules"), "utf8")).toBe("other\n\n/.paperclip-repositories/\n");
+  });
+  it("creates the ignore rules when the repository has no info folder", async () => {
+    const { source } = await fixture();
+    await rm(path.join(source, ".git", "info"), { recursive: true });
+    await ensureManagedRepositoriesIgnored(source);
+    expect(await readFile(path.join(source, ".git", "info", "exclude"), "utf8")).toContain("/.paperclip-repositories/");
+  });
   it("retains unexpected Git errors for declared plain task directories", async () => {
     const { root, target } = await fixture();
     await mkdir(path.join(target, ".git"), { recursive: true });

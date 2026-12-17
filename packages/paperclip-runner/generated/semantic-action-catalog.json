@@ -861,7 +861,7 @@
       "planning",
       "skill_test"
     ],
-    "description": "Create a typed, durable interaction on the active task.",
+    "description": "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     "effect": "write",
     "inputSchema": {
       "additionalProperties": false,
@@ -893,14 +893,14 @@
           "type": "object"
         },
         "prompt": {
-          "description": "Question or decision prompt.",
+          "description": "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
           "maxLength": 1000,
           "minLength": 1,
           "type": "string"
         },
         "resolverPolicy": {
           "const": "human_only",
-          "description": "Optionally require an authenticated human response."
+          "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions)."
         },
         "targetRevisionId": {
           "description": "Optional bound document revision.",

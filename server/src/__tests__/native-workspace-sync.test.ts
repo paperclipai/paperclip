@@ -2,6 +2,7 @@ import { mkdtemp, readdir, rm, mkdir, writeFile, readFile, appendFile, symlink, 
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.js";
 import {
   directorySnapshotSha256,
   serializeDirectorySnapshot,
@@ -111,6 +112,22 @@ describe("native workspace sync durable metadata", () => {
         remote: { providerLeaseId: "original", remoteCwd: "/workspace" } },
     })).rejects.toThrow(new Error("native_remote_recovery_lease_mismatch: stage=workspace_sync field=provider_lease_id"));
     expect(select).not.toHaveBeenCalled();
+  });
+
+  it("records only a managed folder as the place a new run's results return to", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "sync-folder-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    const restore = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) });
+    const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ id: "folder-run", companyId: "company",
+      agentId: "agent", runnerProfileJson: {} }] }) }) }) };
+    try {
+      await expect(prepareNativeWorkspaceSync({
+        db: db as never, runId: "folder-run", companyId: "company", workspaceId: "workspace",
+        workspaceLocalDir: path.join(home, "elsewhere"), lease: { id: "lease", providerLeaseId: "sandbox" } as never,
+        target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona",
+          sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox" } } as never,
+      })).rejects.toThrow("native_workspace_sync_folder_not_permitted");
+    } finally { restore(); vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); }
   });
 
   it("reads backward-compatible references and the resource disposition", () => {

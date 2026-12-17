@@ -10,6 +10,7 @@ import {
 } from "@/lib/issue-output";
 import { OutputPrimaryCard } from "./OutputPrimaryCard";
 import { OutputRow } from "./OutputRow";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { cn, relativeTime } from "@/lib/utils";
 
 interface IssueOutputSectionProps {
@@ -57,10 +58,11 @@ function OutputMediaPreview({
         />
       ) : (
         <img
-          src={meta.contentPath}
+          src={withArtifactThumbnailSize(meta.contentPath, 256) ?? meta.contentPath}
           alt={filename}
           className="h-full w-full object-cover"
           loading="lazy"
+          decoding="async"
         />
       )}
       <div className="absolute inset-x-0 bottom-0 bg-black/65 px-2 py-1.5 text-left">

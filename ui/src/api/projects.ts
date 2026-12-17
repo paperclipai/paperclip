@@ -27,7 +27,7 @@ export const projectsApi = {
   gitAuthorization: (id: string) => api.get<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization")),
   setGitAuthorization: (id: string, grantId: string | null) => api.put<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization"), { grantId }),
   repositoryOptions: (companyId: string) => api.get<ProjectRepositoryOptions>(`/companies/${companyId}/project-repositories`),
-  setRepositories: (id: string, repositoryIds: string[], gitAuthorizationGrantId?: string) => api.put<Project>(projectPath(id, undefined, "/repositories"), { repositoryIds, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}) }),
+  setRepositories: (id: string, repositoryIds: string[], gitAuthorizationGrantId?: string, defaultRepositoryId?: string) => api.put<Project>(projectPath(id, undefined, "/repositories"), { repositoryIds, ...(gitAuthorizationGrantId ? { gitAuthorizationGrantId } : {}), ...(defaultRepositoryId ? { defaultRepositoryId } : {}) }),
   list: (companyId: string, opts: { includeArchived?: boolean } = {}) => {
     const params = new URLSearchParams();
     if (opts.includeArchived) params.set("includeArchived", "true");

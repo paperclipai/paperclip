@@ -173,10 +173,11 @@ export const heartbeatsApi = {
     ),
   providerTrace: (runId: string) =>
     api.get<ProviderTraceInspection>(`/heartbeat-runs/${runId}/provider-trace`),
-  providerTraceMetadata: (companyId: string, runIds: string[]) => {
+  providerTraceMetadata: (companyId: string, runIds: string[], options?: RequestOptions) => {
     const params = new URLSearchParams({ runIds: runIds.slice(0, 100).join(",") });
     return api.get<ProviderTraceMetadata[]>(
       `/companies/${companyId}/provider-traces?${params.toString()}`,
+      options,
     );
   },
   revealProviderTraceFrame: (runId: string, frameId: number) =>
@@ -256,10 +257,14 @@ export const heartbeatsApi = {
       reason: input.reason ?? null,
       snoozedUntil: input.snoozedUntil ?? null,
     }),
-  liveRunsForIssue: (issueId: string) =>
-    api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
-  activeRunForIssue: (issueId: string) =>
-    api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
+  liveRunsForIssue: (issueId: string, options?: RequestOptions) =>
+    options
+      ? api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`, options)
+      : api.get<LiveRunForIssue[]>(`/issues/${issueId}/live-runs`),
+  activeRunForIssue: (issueId: string, options?: RequestOptions) =>
+    options
+      ? api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`, options)
+      : api.get<ActiveRunForIssue | null>(`/issues/${issueId}/active-run`),
   liveRunsForCompany: (
     companyId: string,
     options?: number | { minCount?: number; limit?: number; distinctTasks?: boolean },

@@ -18,6 +18,7 @@ import { isToolApprovalConnectionError, toolApprovalConnectionRevision, toolAppr
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, mcpSkillsService, verifyMcpSkillFileBytes, verifyMcpSkillFrontmatter, type McpSkillRow } from "./mcp-skills.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
@@ -38,7 +39,7 @@ import { nativeProviderCatalogFor } from "./native-provider-catalogs.js";
 import {
   callGoogleWorkspaceRest, googleWorkspaceCatalogToolTitle, googleWorkspaceMcpErrorDetails, googleWorkspaceMcpPreflightRefusal, googleWorkspaceRestAuditEndpoint,
 } from "./google-workspace-rest-dispatch.js";
-import { currentConnectionToolDefinition } from "./connectors/paperclip-defined-tools.js";
+import { createConnectionToolDefinitionResolver } from "./connectors/paperclip-defined-tools.js";
 import { composeConnectionInstructions } from "./connection-instructions.js";
 import { googleWorkspaceToolTarget, googleWorkspaceGrantedScopes, isGoogleWorkspaceToolGranted, isGoogleWorkspaceUnifiedSlug } from "@paperclipai/shared";
 import { isInsufficientConnectionScope, INSUFFICIENT_CONNECTION_SCOPE_MESSAGE } from "./connection-permission-errors.js";
@@ -2329,44 +2330,67 @@ export function createToolGatewayService(
     connection: typeof toolConnections.$inferSelect;
     application: typeof toolApplications.$inferSelect;
   }>): ToolGatewayDescriptor[] {
-    const baseNames = eligibleRows.map(
-      ({ catalogEntry, connection, application }) => {
-        const toolSlug = slugSegment(catalogEntry.toolName, CONNECTED_TOOL_SLUG_FALLBACK);
-        return `${connectionToolNamespace({
-          connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
-          config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
-        })}:${toolSlug}`;
-      },
-    );
-    const baseNameCounts = baseNames.reduce<Map<string, number>>(
-      (counts, name) => {
-        counts.set(name, (counts.get(name) ?? 0) + 1);
-        return counts;
-      },
-      new Map(),
-    );
+    const connectionMetaById = new Map<string, {
+      namespace: string;
+      exposable: boolean;
+      onDemandTools: boolean;
+      resolveDefinition: ReturnType<typeof createConnectionToolDefinitionResolver>;
+    }>();
+    const getConnectionMeta = (
+      connection: typeof toolConnections.$inferSelect,
+      application: typeof toolApplications.$inferSelect,
+    ) => {
+      let meta = connectionMetaById.get(connection.id);
+      if (!meta) {
+        meta = {
+          namespace: connectionToolNamespace({
+            connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
+            config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
+          }),
+          exposable:
+            connection.transport === "mcp_remote"
+            || connection.transport === "local_stdio"
+            || connection.transport === "plugin"
+            || isBrowserUseConnection(connection)
+            || Boolean(nativeProviderCatalogFor(connection))
+            || Boolean(restConnectorFor(connection)),
+          onDemandTools: readOnDemandToolsEnabled(connection),
+          resolveDefinition: createConnectionToolDefinitionResolver(connection),
+        };
+        connectionMetaById.set(connection.id, meta);
+      }
+      return meta;
+    };
+
+    const baseNames = new Array<string>(eligibleRows.length);
+    const baseNameCounts = new Map<string, number>();
+    for (let index = 0; index < eligibleRows.length; index += 1) {
+      const { catalogEntry, connection, application } = eligibleRows[index]!;
+      const toolSlug = slugSegment(catalogEntry.toolName, CONNECTED_TOOL_SLUG_FALLBACK);
+      const baseName = `${getConnectionMeta(connection, application).namespace}:${toolSlug}`;
+      baseNames[index] = baseName;
+      baseNameCounts.set(baseName, (baseNameCounts.get(baseName) ?? 0) + 1);
+    }
 
     return eligibleRows.map(
       ({ catalogEntry, connection, application }, index) => {
-        if (
-          connection.transport !== "mcp_remote" &&
-          connection.transport !== "local_stdio" && connection.transport !== "plugin" && !isBrowserUseConnection(connection) && !nativeProviderCatalogFor(connection) && !restConnectorFor(connection)
-        ) {
+        const meta = getConnectionMeta(connection, application);
+        if (!meta.exposable) {
           throw new Error(
             `Non-MCP connection ${connection.id} cannot be exposed through the MCP gateway`,
           );
         }
         const baseName = baseNames[index]!;
-        const unboundedGatewayToolName =
-          baseNameCounts.get(baseName)! > 1
-            ? `${baseName}-${shortStableId(catalogEntry.id)}`
-            : baseName;
+        const hasDuplicateBaseName = baseNameCounts.get(baseName)! > 1;
+        const unboundedGatewayToolName = hasDuplicateBaseName
+          ? `${baseName}-${shortStableId(catalogEntry.id)}`
+          : baseName;
         const gatewayToolName = boundedMcpToolName(unboundedGatewayToolName, [
           connection.id, application.id, catalogEntry.toolName,
-          ...(baseNameCounts.get(baseName)! > 1 ? [catalogEntry.id] : []),
+          ...(hasDuplicateBaseName ? [catalogEntry.id] : []),
         ]);
         const applicationKey = application.applicationKey ?? null;
-        const currentDefinition = currentConnectionToolDefinition(connection, catalogEntry.toolName);
+        const currentDefinition = meta.resolveDefinition(catalogEntry.toolName);
         const inputSchema = projectedConnectionToolInputSchema(
           connection,
           currentDefinition?.inputSchema ?? catalogEntry.inputSchema ?? {},
@@ -2376,7 +2400,7 @@ export function createToolGatewayService(
         const annotations = currentDefinition?.annotations ?? catalogEntry.annotations ?? {};
         const description = currentDefinition?.description ?? catalogEntry.description;
         const risk = riskFromCatalogEntry(catalogEntry);
-        const onDemandTools = readOnDemandToolsEnabled(connection);
+        const onDemandTools = meta.onDemandTools;
         const providerMetadata: ConnectedMcpGatewayMetadata = {
           applicationId: application.id,
           applicationKey,
@@ -4203,10 +4227,10 @@ export function createToolGatewayService(
     candidateToolNames?: ReadonlySet<string>,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
-    if (session.agentId) {
-      await measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId));
-    }
-    const [connectionTools, agentTools] = await Promise.all([
+    const [, connectionTools, agentTools] = await Promise.all([
+      session.agentId
+        ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
+        : Promise.resolve(),
       connectionToolsForContext(session),
       toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
@@ -4868,17 +4892,26 @@ export function createToolGatewayService(
     message: string | null,
   ) {
     const now = new Date();
-    await writeToolConnectionHealthChange(db, connection, tx => tx
-      .update(toolConnections)
-      .set({
-        healthStatus: status,
-        healthMessage: message,
-        healthCheckedAt: now,
-        lastHealthAt: now,
-        lastError: status === "ok" ? null : message,
-        updatedAt: now,
-      })
-      .where(eq(toolConnections.id, connection.id)));
+    await writeToolConnectionHealthChange(db, connection, async tx => {
+      const [current] = await tx
+        .select({ healthStatus: toolConnections.healthStatus })
+        .from(toolConnections)
+        .where(eq(toolConnections.id, connection.id))
+        .for("update")
+        .limit(1);
+      const healthStatusChanged = !current || current.healthStatus !== status;
+      return tx
+        .update(toolConnections)
+        .set({
+          ...(healthStatusChanged ? { healthStatus: status } : {}),
+          healthMessage: message,
+          healthCheckedAt: now,
+          lastHealthAt: now,
+          lastError: status === "ok" ? null : message,
+          updatedAt: now,
+        })
+        .where(eq(toolConnections.id, connection.id));
+    });
   }
 
   function grantRefForCredential(
@@ -5086,19 +5119,21 @@ export function createToolGatewayService(
               : {}),
           },
         };
-        const [updated] = await db
-          .update(connectionGrants)
-          .set({
-            providerTenant,
-            updatedAt: new Date(options.now?.() ?? Date.now()),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.status, "active"),
-            ),
-          )
-          .returning();
+        const [updated] = await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          db
+            .update(connectionGrants)
+            .set({
+              providerTenant,
+              updatedAt: new Date(options.now?.() ?? Date.now()),
+            })
+            .where(
+              and(
+                eq(connectionGrants.id, grant.id),
+                eq(connectionGrants.status, "active"),
+              ),
+            )
+            .returning(),
+        );
         if (!updated) {
           throw new ToolGatewayHttpError(
             409,
@@ -5252,26 +5287,33 @@ export function createToolGatewayService(
             502,
           );
         }
-        await db
-          .update(connectionGrants)
-          .set({
-            externalCredential: vercelGrantReference({
-              credential: connection.externalCredential,
-              token,
-              subjectId: grant.externalCredential?.subjectId,
-              verifiedAt: new Date(options.now?.() ?? Date.now()),
-            }),
-            status: "active",
-            revokedAt: null,
-            updatedAt: new Date(options.now?.() ?? Date.now()),
-          })
-          .where(
-            and(
-              eq(connectionGrants.id, grant.id),
-              eq(connectionGrants.companyId, connection.companyId),
-              eq(connectionGrants.connectionId, connection.id),
-            ),
-          );
+        const externalCredential = connection.externalCredential;
+        const updateGrant = () =>
+          db
+            .update(connectionGrants)
+            .set({
+              externalCredential: vercelGrantReference({
+                credential: externalCredential,
+                token,
+                subjectId: grant.externalCredential?.subjectId,
+                verifiedAt: new Date(options.now?.() ?? Date.now()),
+              }),
+              status: "active",
+              revokedAt: null,
+              updatedAt: new Date(options.now?.() ?? Date.now()),
+            })
+            .where(
+              and(
+                eq(connectionGrants.id, grant.id),
+                eq(connectionGrants.companyId, connection.companyId),
+                eq(connectionGrants.connectionId, connection.id),
+              ),
+            );
+        if (grant.status === "active" && grant.revokedAt === null) {
+          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(updateGrant);
+        } else {
+          await updateGrant();
+        }
         return {
           [connection.externalCredential.headerName]:
             `${connection.externalCredential.headerPrefix ?? ""}${token.token}`,
@@ -7616,7 +7658,7 @@ export function createToolGatewayService(
       { agentId: input.agentId },
       // Each provider question is independent: a new one must never expire
       // another that is still waiting, which would read as a decline.
-      { supersedePendingSiblingInteractions: false },
+      { supersedePendingSiblingInteractions: false, allowAgentHumanOnlyQuestion: true },
     );
   }
 
@@ -12312,19 +12354,21 @@ export function createToolGatewayService(
             updatedAt: now,
           })
           .returning();
-        await tx
-          .insert(toolProfileBindings)
-          .values({
-            companyId: input.companyId,
-            profileId: input.body.profileId,
-            targetType: "gateway",
-            targetId: gateway.id,
-            priority: 10,
-            metadata: { source: "named_mcp_gateway" },
-            createdByAgentId: input.actor?.agentId ?? null,
-            createdByUserId: input.actor?.userId ?? null,
-          })
-          .onConflictDoNothing();
+        await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+          tx
+            .insert(toolProfileBindings)
+            .values({
+              companyId: input.companyId,
+              profileId: input.body.profileId,
+              targetType: "gateway",
+              targetId: gateway.id,
+              priority: 10,
+              metadata: { source: "named_mcp_gateway" },
+              createdByAgentId: input.actor?.agentId ?? null,
+              createdByUserId: input.actor?.userId ?? null,
+            })
+            .onConflictDoNothing(),
+        );
         return gateway;
       }));
       await writeAudit({
@@ -12646,6 +12690,41 @@ export function createToolGatewayService(
         },
       }));
       return tools;
+    },
+
+    async validateNamedGatewayToken(input: {
+      gatewayId?: string | null;
+      gatewayPublicId?: string | null;
+      bearerToken: string;
+      expectedAssignmentDigest: string;
+      callerHeaders?: Record<string, string | string[] | undefined>;
+      signal?: AbortSignal;
+    }): Promise<boolean> {
+      input.signal?.throwIfAborted();
+      const session = await measureRunPhase("connectors.discovery.auth", async () => {
+        const resolved = await namedGatewaySessionFromBearer({
+          gatewayId: input.gatewayId ?? null,
+          gatewayPublicId: input.gatewayPublicId ?? null,
+          bearerToken: input.bearerToken,
+          protocolMethod: "tools/list",
+          callerHeaders: input.callerHeaders,
+        });
+        await assertGatewayTokenAction(resolved, "tools/list");
+        return resolved;
+      });
+      const expectedDigest = input.expectedAssignmentDigest?.trim();
+      if (!expectedDigest || !input.gatewayPublicId) {
+        return false;
+      }
+      const [gw] = await db
+        .select({ metadata: toolMcpGateways.metadata })
+        .from(toolMcpGateways)
+        .where(and(
+          eq(toolMcpGateways.companyId, session.companyId),
+          eq(toolMcpGateways.gatewayPublicId, input.gatewayPublicId),
+        ))
+        .limit(1);
+      return gw?.metadata?.nativeRuntimeAssignmentDigest === expectedDigest;
     },
 
     async executeContextForNamedGateway(input: {
@@ -15533,9 +15612,11 @@ export function createToolGatewayService(
           .orderBy(asc(toolMcpGatewayTokens.expiresAt), asc(toolMcpGatewayTokens.id))
           .limit(500);
         if (expiredTokens.length > 0) {
-          await db.delete(toolMcpGatewayTokens)
-            .where(and(inArray(toolMcpGatewayTokens.id, expiredTokens.map((token) => token.id)), lte(toolMcpGatewayTokens.expiresAt, now)))
-            .returning({ id: toolMcpGatewayTokens.id });
+          await withIgnoredAssignedMcpBackgroundRefreshInvalidation(() =>
+            db.delete(toolMcpGatewayTokens)
+              .where(and(inArray(toolMcpGatewayTokens.id, expiredTokens.map((token) => token.id)), lte(toolMcpGatewayTokens.expiresAt, now)))
+              .returning({ id: toolMcpGatewayTokens.id }),
+          );
         }
         const expiredSessions = await db.select({ id: toolGatewaySessions.id })
           .from(toolGatewaySessions)

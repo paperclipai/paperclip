@@ -875,7 +875,7 @@ describe("native runner lifecycle changes before lease acquisition", () => {
     ["a provider with reusable leases", {}, true, true, true],
     ["a provider without reusable leases (E2B, Modal, fake)", {}, false, true, false],
     ["an explicit per-turn agent", { lifecycleMode: "per_turn" }, true, false, false],
-    ["a managed Claude account", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", managed: true }, true, true, true],
+    ["a managed Claude account", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6", managed: true }, true, false, false],
     ["an unmeasured managed Cursor account", { provider: "acpx", acpxAgent: "cursor", model: "cursor-default", managed: true }, true, false, false],
   ] as const)("defaults an inheriting sandbox run to warm only on %s", async (_name, agent, supported, probed, warm) => {
     const environment = { ...makeEnvironment("sandbox"), config: { provider: "daytona", reuseLease: false } };

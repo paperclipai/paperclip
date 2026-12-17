@@ -82,6 +82,11 @@ export interface AgentHireResponse {
   approval: Approval | null;
 }
 
+export interface AgentActivitySummary {
+  count: number;
+  capped: boolean;
+}
+
 export interface AgentPermissionUpdate {
   canCreateAgents: boolean;
   canCreateSkills: boolean;
@@ -119,6 +124,11 @@ export const agentsApi = {
     api.put<{ agentId: string; appearance: import("@paperclipai/shared").AgentAppearance; avatarUrl: string }>(`/companies/${companyId}/agents/${agentId}/avatar`, { imageBase64 }),
   getIdentity: (id: string, companyId?: string) =>
     api.get<AgentPublicIdentity | null>(agentPath(id, companyId, "/identity")),
+  activitySummary: (id: string, params: { since: string; cap?: number }, companyId?: string) => {
+    const search = new URLSearchParams({ since: params.since });
+    if (params.cap !== undefined) search.set("cap", String(params.cap));
+    return api.get<AgentActivitySummary>(agentPath(id, companyId, `/activity-summary?${search.toString()}`));
+  },
   adoptAiConnection: (agentId: string, interactionId: string, connectionId: string, companyId: string) =>
     api.post<ConnectionIntentInteraction>(withCompanyScope(`/agents/${agentId}/connection-intents/${interactionId}/adopt`, companyId), { connectionId }),
 
@@ -184,6 +194,12 @@ export const agentsApi = {
     api.post<AgentInstructionsFileDetail>(agentPath(id, companyId, "/instructions-bundle/restore"), data),
   downloadInstructionsFile: (id: string, relativePath: string, companyId?: string) =>
     `/api${agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&download=true`)}`,
+  rawInstructionsFile: (id: string, relativePath: string, companyId?: string, contentHash?: string | null) =>
+    `/api${agentPath(
+      id,
+      companyId,
+      `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&raw=true${contentHash ? `&v=${encodeURIComponent(contentHash)}` : ""}`,
+    )}`,
   deleteInstructionsFile: (id: string, relativePath: string, companyId?: string, baseHash?: string) =>
     api.delete<AgentInstructionsBundle>(
       agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}${baseHash ? `&baseHash=${baseHash}` : ""}`),

@@ -97,6 +97,7 @@ import {
 import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "../hooks/useCloudHarnessPolicy";
 import {
+  AGENT_ARC_STEP_LABELS,
   AGENT_ARC_WIZARD_STEPS,
   ONBOARDING_STEP_LABELS,
   ONBOARDING_WIZARD_STEPS,
@@ -128,7 +129,15 @@ import {
   useOnboardingAnalytics,
   type OnboardingAnalyticsOutcome,
 } from "@/lib/analytics/onboarding-analytics";
+import { useFeatureFlag } from "@/lib/analytics/use-feature-flag";
 import { ArrowRight, Check, Loader2, Sparkles } from "lucide-react";
+
+/** PostHog Experiment flag key for the onboarding step 2 ("Connect a model") heading copy test. */
+export const ONBOARDING_CONNECT_MODEL_HEADING_FLAG = "onboarding-connect-model-heading";
+
+export function connectModelHeadingForVariant(variant: string): string {
+  return variant === "test" ? "Give your Agent a Brain" : "Connect a model";
+}
 
 // Keep exact step numbers (1, 3, 4, 5) to preserve telemetry WIZARD_STEPS and saved localStorage drafts.
 type Step = 1 | 3 | 4 | 5;
@@ -424,6 +433,29 @@ function OnboardingWizardInner({
   const existingCompanyId = effectiveOnboardingOptions.companyId;
 
   const [step, setStep] = useState<Step>((saved?.step as Step) ?? initialStep);
+  const connectModelHeadingVariant = useFeatureFlag(
+    ONBOARDING_CONNECT_MODEL_HEADING_FLAG,
+    "control",
+    { trackExposure: effectiveOnboardingOpen && step === 4 },
+  );
+  const connectModelHeading = connectModelHeadingForVariant(connectModelHeadingVariant);
+  const onboardingStepLabels = useMemo(
+    () => [
+      ONBOARDING_STEP_LABELS[0],
+      ONBOARDING_STEP_LABELS[1],
+      connectModelHeading,
+      ONBOARDING_STEP_LABELS[3],
+    ] as const,
+    [connectModelHeading],
+  );
+  const agentArcStepLabels = useMemo(
+    () => [
+      AGENT_ARC_STEP_LABELS[0],
+      connectModelHeading,
+      AGENT_ARC_STEP_LABELS[2],
+    ] as const,
+    [connectModelHeading],
+  );
   // The step this run *entered* on, which bounds how far back it can walk.
   // Captured once, when the wizard opens, for the same reason the step itself
   // is: it derives from queries, so a live read would move the floor under a
@@ -2342,7 +2374,7 @@ function OnboardingWizardInner({
                   labels={
                     isFreeInferenceOnboarding
                       ? (["Name your organization", "Create your first agent"] as const)
-                      : ONBOARDING_STEP_LABELS
+                      : onboardingStepLabels
                   }
                   canJumpToStep={(target) => {
                     const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
@@ -2365,6 +2397,7 @@ function OnboardingWizardInner({
               {showsAgentArcStepper && !isFreeInferenceOnboarding && (
                 <Stepper
                   step={agentArcStepFor(step)!}
+                  labels={agentArcStepLabels}
                   canJumpToStep={(target) =>
                     canJumpToOnboardingStep({
                       targetStep: AGENT_ARC_WIZARD_STEPS[target - 1]!,
@@ -2438,7 +2471,7 @@ function OnboardingWizardInner({
                             : step === 3
                               ? "Create your first agent"
                               : step === 4
-                                ? "Connect a model"
+                                ? connectModelHeading
                                 : "Let's get started..."}
                         </motion.span>
                       }

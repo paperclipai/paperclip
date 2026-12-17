@@ -10,6 +10,8 @@ import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
+import { NATIVE_PROBE_CLEANUP_PENDING, isNativeProbeCleanupPending } from "./ai-connection-runtime.js";
+import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
 
@@ -68,7 +70,17 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
       return result.status;
     },
     async runHost(agent) {
-      if (agent.lifecycleState === "verifying") return verify(agent);
+      if (agent.lifecycleState === "verifying") {
+        try { return await verify(agent); }
+        catch (error) {
+          if (!isNativeProbeCleanupPending(error)) throw error;
+          // The test ended before its Runner was seen to stop. That says nothing
+          // about the configuration, so setup continues with growing pauses.
+          logger.warn({ agentId: agent.id, companyId: agent.companyId, attempts: agent.lifecycleOperation?.attempts },
+            "agent verification continues because its last test has not shut down");
+          return { pending: NATIVE_PROBE_CLEANUP_PENDING };
+        }
+      }
       if (["pausing", "terminating", "cleaning_up"].includes(agent.lifecycleState)) {
         const ids = agent.lifecycleState === "pausing" ? [agent.id]
           : [agent.id, ...listInvalidOrgChainDescendantIds(agent.id,

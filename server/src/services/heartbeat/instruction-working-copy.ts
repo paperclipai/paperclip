@@ -134,23 +134,31 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
       try {
         // Missing contract fields on a restored session mean the deployed
         // legacy format. New sessions opt into whole-directory persistence.
-        const priorFileRun = taskSession?.lastRunId
-          ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
-              eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
-          : null;
-        const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
-        const priorFileInput = Object.keys(savedFileInput).length ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
-        const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
         const warmFiles = nativeRuntimeResolution.kind === "native" && (supportsNativeWarmFiles({ ...nativeRuntimeResolution.profile, acpxAgent: parseObject(agent.adapterConfig).acpxAgent }) ||
           (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
           nativeLifecyclePolicy?.mode === "warm";
-        if (warmFiles && taskSessionForRun?.lastRunId) {
-          nativeInstructionReservation = await reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
-            previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
-            observabilityCompatibilityKey: input.observabilityCompatibilityKey,
-            canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
-          });
+        const [priorFileRunResult, reservationResult] = await Promise.allSettled([
+          taskSession?.lastRunId
+            ? db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
+            : Promise.resolve(null),
+          warmFiles && taskSessionForRun?.lastRunId
+            ? reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
+                previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
+                observabilityCompatibilityKey: input.observabilityCompatibilityKey,
+                canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
+              })
+            : Promise.resolve(null),
+        ]);
+        if (reservationResult.status === "fulfilled" && reservationResult.value) {
+          nativeInstructionReservation = reservationResult.value;
         }
+        if (priorFileRunResult.status === "rejected") throw priorFileRunResult.reason;
+        if (reservationResult.status === "rejected") throw reservationResult.reason;
+        const priorFileRun = priorFileRunResult.value;
+        const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
+        const priorFileInput = Object.keys(savedFileInput).length ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
+        const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
         if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopy.kind === "agent_files" && taskSession) {
           releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({
             observabilityCompatibilityKey: input.observabilityCompatibilityKey,
