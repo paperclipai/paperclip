@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { readProbeShutdownFacts } from "./probe-shutdown-facts.js";
 
@@ -30,7 +31,19 @@ describe("readProbeShutdownFacts", () => {
 
   it("reads each field in its own shape", () => {
     expect(suspend({ commandStatus: "PENDING1", runnerSignal: "secretvalue", failureCode: "Some Text", timings: {} })).toEqual({ step: "suspend", timings: {} });
-    expect(suspend({ runnerNotes: ["turn-end provider restart failed: x"], timings: {} })).toMatchObject({ runnerNotes: ["turn * provider restart failed *"] });
+    expect(suspend({ runnerNotes: ["turn-end provider restart failed: x"], timings: {} })).toMatchObject({ runnerNotes: ["turn end provider restart failed *"] });
+  });
+
+  it("reads every note the Runner writes about itself in full", () => {
+    const source = readFileSync(new URL("../../../../packages/paperclip-runner/runner/crates/runner-core/src/durable/runner.rs", import.meta.url), "utf8");
+    const notes = [...source.matchAll(/record_diagnostic\(\s*(?:format!\(\s*)?"([^"]+)"/g)].map(([, note]) => note!.replace(/\{[^}]*\}/g, " ").trim());
+    expect(notes.length).toBeGreaterThan(15);
+    const unread = notes.filter(note => (suspend({ runnerNotes: [note], timings: {} })!.runnerNotes as string[])[0]!.includes("*"));
+    expect(unread).toEqual([]);
+  });
+
+  it("drops a label that is not text", () => {
+    expect(suspend({ failureCode: ["native_runner_failed"], runnerSignal: ["SIGKILL"], timings: {} })).toEqual({ step: "suspend", timings: {} });
   });
 
   it("ignores every other Runner message", () => {
