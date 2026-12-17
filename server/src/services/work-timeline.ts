@@ -250,6 +250,42 @@ function runOverlapsWindow(from: Date, to: Date) {
   );
 }
 
+/**
+ * Pairwise-disjoint 3-arm predicates for heartbeat_runs overlapping [from, to]:
+ * 1. Finished runs (uses heartbeat_runs_company_finished_idx, stopping at finished_at < from)
+ * 2. Live unfinished runs (literal status list matches heartbeat_runs_company_live_ctx_issue_idx
+ *    even under generic prepared plans)
+ * 3. Other unfinished runs created inside [from, to] (uses heartbeat_runs_company_created_at_desc_idx).
+ *    shortcut: intentionally bounds anomalous non-live runs with finished_at IS NULL to
+ *    created_at BETWEEN from AND to so Postgres stays on the created_at index (matching
+ *    collectIssueIds) instead of scanning historical rows for started_at.
+ */
+function overlappingRunArmConditions(companyId: string, from: Date, to: Date): [SQL, SQL, SQL] {
+  const toIso = to.toISOString();
+  return [
+    and(
+      eq(heartbeatRuns.companyId, companyId),
+      isNotNull(heartbeatRuns.finishedAt),
+      gte(heartbeatRuns.finishedAt, from),
+      sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`,
+    )!,
+    and(
+      eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+      isNull(heartbeatRuns.finishedAt),
+      runOverlapsWindow(from, to),
+    )!,
+    and(
+      eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.status} not in ('queued', 'running', 'scheduled_retry')`,
+      isNull(heartbeatRuns.finishedAt),
+      gte(heartbeatRuns.createdAt, from),
+      lte(heartbeatRuns.createdAt, to),
+      runOverlapsWindow(from, to),
+    )!,
+  ];
+}
+
 export function workTimelineService(db: Db) {
   async function filterReadableIssues(
     rows: IssueRow[],
@@ -285,8 +321,8 @@ export function workTimelineService(db: Db) {
     }
 
     const ids = new Set<string>();
-    const toIso = to.toISOString();
     const runContextIssueId = sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
+    const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(input.companyId, from, to);
 
     const filterConditions = [
       eq(issues.companyId, input.companyId),
@@ -321,46 +357,30 @@ export function workTimelineService(db: Db) {
           .limit(MAX_SOURCE_ROWS),
       () =>
         unionAll(
-          // Finished runs overlapping [from, to]: uses heartbeat_runs_company_finished_idx
-          // and stops at finished_at < from without scanning historical runs.
           db
             .select({ issueId: runContextIssueId, createdAt: heartbeatRuns.createdAt })
             .from(heartbeatRuns)
             .where(
               and(
-                eq(heartbeatRuns.companyId, input.companyId),
-                isNotNull(heartbeatRuns.finishedAt),
-                gte(heartbeatRuns.finishedAt, from),
-                sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) <= ${toIso}::timestamptz`,
+                finishedRunArm,
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
               ),
             ),
-          // Live unfinished runs overlapping [from, to]: literal status list matches
-          // heartbeat_runs_company_live_ctx_issue_idx even under generic prepared plans.
           db
             .select({ issueId: runContextIssueId, createdAt: heartbeatRuns.createdAt })
             .from(heartbeatRuns)
             .where(
               and(
-                eq(heartbeatRuns.companyId, input.companyId),
-                sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
-                isNull(heartbeatRuns.finishedAt),
-                runOverlapsWindow(from, to),
+                liveRunArm,
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
               ),
             ),
-          // Any other unfinished runs created inside [from, to]: bounded on created_at index.
           db
             .select({ issueId: runContextIssueId, createdAt: heartbeatRuns.createdAt })
             .from(heartbeatRuns)
             .where(
               and(
-                eq(heartbeatRuns.companyId, input.companyId),
-                sql`${heartbeatRuns.status} not in ('queued', 'running', 'scheduled_retry')`,
-                isNull(heartbeatRuns.finishedAt),
-                gte(heartbeatRuns.createdAt, from),
-                lte(heartbeatRuns.createdAt, to),
-                runOverlapsWindow(from, to),
+                otherUnfinishedRunArm,
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' is not null`,
               ),
             ),
@@ -634,56 +654,71 @@ export function workTimelineService(db: Db) {
       });
     }
 
+    const [finishedRunArm, liveRunArm, otherUnfinishedRunArm] = overlappingRunArmConditions(input.companyId, from, to);
+
+    const selectContextRunArm = (armCondition: SQL) =>
+      db
+        .select({
+          runId: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          status: heartbeatRuns.status,
+          startedAt: heartbeatRuns.startedAt,
+          finishedAt: heartbeatRuns.finishedAt,
+          createdAt: heartbeatRuns.createdAt,
+          retryOfRunId: heartbeatRuns.retryOfRunId,
+          continuationAttempt: heartbeatRuns.continuationAttempt,
+          invocationSource: heartbeatRuns.invocationSource,
+          usageJson: heartbeatRuns.usageJson,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            armCondition,
+            inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, readableIssueIds),
+          ),
+        );
+
+    const selectActivityRunArm = (armCondition: SQL) =>
+      db
+        .select({
+          runId: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          issueId: activityLog.entityId,
+          status: heartbeatRuns.status,
+          startedAt: heartbeatRuns.startedAt,
+          finishedAt: heartbeatRuns.finishedAt,
+          createdAt: heartbeatRuns.createdAt,
+          retryOfRunId: heartbeatRuns.retryOfRunId,
+          continuationAttempt: heartbeatRuns.continuationAttempt,
+          invocationSource: heartbeatRuns.invocationSource,
+          usageJson: heartbeatRuns.usageJson,
+        })
+        .from(activityLog)
+        .innerJoin(heartbeatRuns, eq(activityLog.runId, heartbeatRuns.id))
+        .where(
+          and(
+            eq(activityLog.companyId, input.companyId),
+            eq(activityLog.entityType, "issue"),
+            isNotNull(activityLog.runId),
+            inArray(activityLog.entityId, readableIssueIds),
+            armCondition,
+          ),
+        );
+
     const [contextRunRows, activityRunRows, commentRows, approvalRows, interactionRows, logRows] = await runBounded([
       () =>
-        db
-          .select({
-            runId: heartbeatRuns.id,
-            agentId: heartbeatRuns.agentId,
-            issueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-            status: heartbeatRuns.status,
-            startedAt: heartbeatRuns.startedAt,
-            finishedAt: heartbeatRuns.finishedAt,
-            createdAt: heartbeatRuns.createdAt,
-            retryOfRunId: heartbeatRuns.retryOfRunId,
-            continuationAttempt: heartbeatRuns.continuationAttempt,
-            invocationSource: heartbeatRuns.invocationSource,
-            usageJson: heartbeatRuns.usageJson,
-          })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, input.companyId),
-              runOverlapsWindow(from, to),
-              inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, readableIssueIds),
-            ),
-          ),
+        unionAll(
+          selectContextRunArm(finishedRunArm),
+          selectContextRunArm(liveRunArm),
+          selectContextRunArm(otherUnfinishedRunArm),
+        ),
       () =>
-        db
-          .select({
-            runId: heartbeatRuns.id,
-            agentId: heartbeatRuns.agentId,
-            issueId: activityLog.entityId,
-            status: heartbeatRuns.status,
-            startedAt: heartbeatRuns.startedAt,
-            finishedAt: heartbeatRuns.finishedAt,
-            createdAt: heartbeatRuns.createdAt,
-            retryOfRunId: heartbeatRuns.retryOfRunId,
-            continuationAttempt: heartbeatRuns.continuationAttempt,
-            invocationSource: heartbeatRuns.invocationSource,
-            usageJson: heartbeatRuns.usageJson,
-          })
-          .from(activityLog)
-          .innerJoin(heartbeatRuns, eq(activityLog.runId, heartbeatRuns.id))
-          .where(
-            and(
-              eq(activityLog.companyId, input.companyId),
-              eq(heartbeatRuns.companyId, input.companyId),
-              eq(activityLog.entityType, "issue"),
-              inArray(activityLog.entityId, readableIssueIds),
-              runOverlapsWindow(from, to),
-            ),
-          ),
+        unionAll(
+          selectActivityRunArm(finishedRunArm),
+          selectActivityRunArm(liveRunArm),
+          selectActivityRunArm(otherUnfinishedRunArm),
+        ),
       () =>
         db
           .select({
