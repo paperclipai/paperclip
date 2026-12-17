@@ -21,8 +21,9 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
       connectionId: string,
       companyId?: string,
       actor?: ActorInfo,
+      existingConnection?: typeof toolConnections.$inferSelect,
     ): Promise<ToolCatalogEntry[]> => {
-      const connection = await getConnectionRow(connectionId, companyId);
+      const connection = existingConnection ?? await getConnectionRow(connectionId, companyId);
       let rows = await db
         .select()
         .from(toolCatalogEntries)

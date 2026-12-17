@@ -573,4 +573,84 @@ describe("Browse progressive render and aggregator poll stability", () => {
       expect(connectButton?.disabled).toBe(true);
     });
   });
+
+  it("skips aggregator/apps queries on non-aggregator plugin detail pages like GitHub and Notion", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway(), activeArcadeGateway()],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [
+        getConnectableAppDefinition("github"),
+        getConnectableAppDefinition("notion"),
+        getConnectableAppDefinition("composio"),
+      ].filter(Boolean),
+    } as never);
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Agithub");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(toolsApi.listAggregatorApps).not.toHaveBeenCalled();
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(host);
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Anotion");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    expect(toolsApi.listAggregatorApps).not.toHaveBeenCalled();
+    expect(toolsApi.syncAggregatorApps).not.toHaveBeenCalled();
+  });
+
+  it("still loads aggregator/apps on aggregator gateway and aggregator-backed app detail pages without refetching on window focus", async () => {
+    vi.mocked(toolsApi.listConnections).mockResolvedValue({
+      connections: [activeComposioGateway()],
+    } as never);
+    vi.mocked(toolsApi.listGallery).mockResolvedValue({
+      apps: [getConnectableAppDefinition("composio")].filter(Boolean),
+    } as never);
+    vi.mocked(toolsApi.listAggregatorApps).mockResolvedValue({
+      provider: "composio",
+      apps: [],
+      discovery: { availability: "available", message: null },
+      sync: {
+        status: "ready",
+        coverage: "supported_catalog",
+        checked: 10,
+        total: 10,
+        failed: 0,
+        lastCompletedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+        error: null,
+      },
+    } as AggregatorAppsResponse);
+
+    await renderBrowse("/APP/apps/plugin/gallery%3Acomposio");
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+
+    // Window focus must not refire listAggregatorApps while staleTime has not elapsed
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    root = createRoot(host);
+    vi.mocked(toolsApi.listAggregatorApps).mockClear();
+
+    await renderBrowse("/APP/apps/plugin/aggregator%3Asalesforce");
+    await vi.waitFor(() => {
+      expect(toolsApi.listAggregatorApps).toHaveBeenCalledTimes(1);
+    });
+  });
 });

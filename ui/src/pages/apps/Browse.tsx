@@ -572,9 +572,16 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const applicationsView = useQueryView(applicationsQuery);
   const connectionsView = useQueryView(connectionsQuery);
   const chatEndpointsView = useQueryView(chatEndpointsQuery);
+  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
   const aggregatorGateways = useMemo(() => (connectionsQuery.data?.connections ?? []).filter(connection =>
     isAppAggregator(appConnectionSourceSlug(connection)) && connection.transport === "mcp_remote" &&
     connection.status !== "archived" && !isRetiredComposioConnection(connection)), [connectionsQuery.data]);
+  const shouldLoadAggregatorAccounts =
+    !pluginKey
+    || pluginKey.startsWith("aggregator:")
+    || isAppAggregator(openRowSlug ?? "")
+    || (pluginKey.startsWith("application:")
+      && aggregatorGateways.some((connection) => connection.applicationId === pluginKey.slice("application:".length)));
   const aggregatorAccountQueryConfigs = useMemo(() => aggregatorGateways.map(connection => {
     const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
     const syncKey = [...accountsKey, "sync"] as const;
@@ -593,19 +600,20 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         }
         return data;
       },
-      enabled: identitySettled,
+      enabled: identitySettled && shouldLoadAggregatorAccounts,
       staleTime: AGGREGATOR_ACCOUNTS_POLL_MS,
-      refetchOnWindowFocus: true as const,
+      refetchOnWindowFocus: false as const,
       refetchInterval: aggregatorAccountsRefetchInterval,
     };
-  }), [aggregatorGateways, viewingUserId, identitySettled, queryClient]);
+  }), [aggregatorGateways, viewingUserId, identitySettled, shouldLoadAggregatorAccounts, queryClient]);
   const aggregatorAccountsQueries = useQueries({ queries: aggregatorAccountQueryConfigs });
   const aggregatorSyncReadyMeta = useShallowStableItems(
     aggregatorGateways.map((_, index) => {
       const accountQuery = aggregatorAccountsQueries[index];
       const data = accountQuery?.data;
       const enabled =
-        identitySettled
+        shouldLoadAggregatorAccounts
+        && identitySettled
         && accountQuery?.isSuccess === true
         && data?.discovery.availability === "available"
         && data.sync.status !== "syncing";
@@ -1026,7 +1034,6 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   ]);
 
   // A saved gallery link can outlive its row when a feature or setup method becomes unavailable.
-  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
   const openRow = pluginKey
     ? rows.find((row) => row.key === pluginKey) ?? rows.find((row) => row.slug === openRowSlug)
     : null;
