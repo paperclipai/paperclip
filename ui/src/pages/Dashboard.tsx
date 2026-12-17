@@ -283,7 +283,7 @@ export function Dashboard() {
         return issuesApi.summaries(selectedCompanyId!, recentIds, { signal });
       }
       const [visibleResult, uncoveredResult] = await Promise.allSettled([
-        queryClient.ensureQueryData({
+        queryClient.fetchQuery({
           queryKey: queryKeys.issues.summaryBatch(selectedCompanyId!, accountUserId, visibleAgentIssueIds),
           queryFn: ({ signal: visibleSignal }) =>
             issuesApi.summaries(selectedCompanyId!, visibleAgentIssueIds, { signal: visibleSignal }),
@@ -335,9 +335,22 @@ export function Dashboard() {
 
   const mergedRecentSummaries = useMemo(() => {
     if (recentMatchesVisible) return visibleAgentSummariesQuery.data;
-    if (recentSummariesQuery.data) return recentSummariesQuery.data;
-    return visibleAgentSummariesQuery.data;
-  }, [recentMatchesVisible, recentSummariesQuery.data, visibleAgentSummariesQuery.data]);
+    const recent = recentSummariesQuery.data;
+    const visible = visibleAgentSummariesQuery.data;
+    if (!recent?.length) return visible;
+    if (!visible?.length) return recent;
+    const merged = new Map<string, IssueSummary>();
+    const visibleIsFresher = visibleAgentSummariesQuery.dataUpdatedAt >= recentSummariesQuery.dataUpdatedAt;
+    for (const summary of visibleIsFresher ? recent : visible) merged.set(summary.id, summary);
+    for (const summary of visibleIsFresher ? visible : recent) merged.set(summary.id, summary);
+    return [...merged.values()];
+  }, [
+    recentMatchesVisible,
+    recentSummariesQuery.data,
+    recentSummariesQuery.dataUpdatedAt,
+    visibleAgentSummariesQuery.data,
+    visibleAgentSummariesQuery.dataUpdatedAt,
+  ]);
 
   const recentIssues = useMemo(
     () => withTaskSummaries(recentIndexRows, mergedRecentSummaries),

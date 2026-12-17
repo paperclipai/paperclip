@@ -909,4 +909,54 @@ describe("Dashboard and ActiveAgentsPanel waterfall elimination", () => {
       expect(recentData?.map((s) => s.id).sort()).toEqual([ISSUE_1, ISSUE_2]);
     });
   });
+
+  it("refreshes overlapping recent task summaries with fresh visible summaries after invalidation", async () => {
+    api.dashboardSummary.mockResolvedValue(makeDashboardSummary());
+    api.liveRuns.mockResolvedValue([makeRun("run-1", ISSUE_1, 0)]);
+    api.listCompactIssues.mockResolvedValue([
+      { id: ISSUE_1, identifier: "ACME-101", title: "Overlapping task", status: "in_progress", updatedAt: "2026-04-02T10:04:00.000Z" },
+      { id: ISSUE_2, identifier: "ACME-102", title: "Other recent task", status: "todo", updatedAt: "2026-04-02T10:03:00.000Z" },
+    ] as unknown as CompactIssue[]);
+    let phase = 1;
+    api.issueSummaries.mockImplementation(async (_companyId: string, ids: string[]) =>
+      ids.map((id) => ({
+        id,
+        companyId: COMPANY_ID,
+        identifier: id === ISSUE_1 ? "ACME-101" : "ACME-102",
+        title: id === ISSUE_1 ? "Overlapping task" : "Other recent task",
+        status: "in_progress",
+        displayStatus: phase === 1 ? "in_progress" : "in_review",
+        updatedAt: new Date("2026-04-02T10:00:00.000Z"),
+        externalConversationState: phase === 1 ? null : "waiting",
+      })),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Dashboard />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      const initialRecent = client.getQueryData<IssueSummary[]>(
+        queryKeys.issues.summaryBatch(COMPANY_ID, "user-1", [ISSUE_1, ISSUE_2]),
+      );
+      expect(initialRecent?.find((s) => s.id === ISSUE_1)?.displayStatus).toBe("in_progress");
+    });
+
+    phase = 2;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.issues.summaries(COMPANY_ID) });
+    });
+
+    await vi.waitFor(() => {
+      const refreshedRecent = client.getQueryData<IssueSummary[]>(
+        queryKeys.issues.summaryBatch(COMPANY_ID, "user-1", [ISSUE_1, ISSUE_2]),
+      );
+      expect(refreshedRecent?.find((s) => s.id === ISSUE_1)?.displayStatus).toBe("in_review");
+      expect(refreshedRecent?.find((s) => s.id === ISSUE_1)?.externalConversationState).toBe("waiting");
+    });
+  });
 });
