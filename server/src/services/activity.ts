@@ -483,7 +483,12 @@ export function activityService(db: Db) {
     }
     const exhaustionCandidateRunIds = [...new Set(
       allRuns
-        .filter((run) => run.status === "failed" || run.status === "timed_out" || run.status === "interrupted")
+        .filter((run) =>
+          run.status === "failed"
+          || run.status === "timed_out"
+          || run.status === "interrupted"
+          || run.status === "cancelled",
+        )
         .map((run) => run.runId),
     )];
     const exhaustionRowsQuery = exhaustionCandidateRunIds.length

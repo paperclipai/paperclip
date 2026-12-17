@@ -276,7 +276,7 @@ suite("activity, runs, and context-usage round-trip collapse", () => {
       healthy.statements.filter((s) => /from "heartbeat_run_events"/i.test(s) && /Bounded retry exhausted/i.test(s)),
     ).toHaveLength(0);
 
-    // Failed + retried run with a user wakeup actor: should resolve user name via LEFT JOIN (no standalone user query).
+    // Failed + retried + cancelled runs with a user wakeup actor: should resolve user name via LEFT JOIN (no standalone user query).
     const [retryWake] = await db
       .insert(agentWakeupRequests)
       .values({
@@ -292,15 +292,15 @@ suite("activity, runs, and context-usage round-trip collapse", () => {
       })
       .returning();
 
-    const originalFailedId = randomUUID();
+    const cancelledRunId = randomUUID();
     const retriedTimedOutId = randomUUID();
     await db.insert(heartbeatRuns).values([
       {
-        id: originalFailedId,
+        id: cancelledRunId,
         companyId: f.companyId,
         agentId: f.agentId,
         issueId: failedIssueId,
-        status: "failed",
+        status: "cancelled",
         runtimeMode: "native",
         contextSnapshot: { issueId: failedIssueId },
         createdAt: new Date("2026-11-10T11:05:00.000Z"),
@@ -314,30 +314,45 @@ suite("activity, runs, and context-usage round-trip collapse", () => {
         status: "timed_out",
         runtimeMode: "native",
         invocationSource: "on_demand",
-        retryOfRunId: originalFailedId,
+        retryOfRunId: cancelledRunId,
         wakeupRequestId: retryWake!.id,
         contextSnapshot: { issueId: failedIssueId },
         createdAt: new Date("2026-11-10T11:10:00.000Z"),
         finishedAt: new Date("2026-11-10T11:11:00.000Z"),
       },
     ]);
-    await db.insert(heartbeatRunEvents).values({
-      companyId: f.companyId,
-      agentId: f.agentId,
-      runId: retriedTimedOutId,
-      seq: 1,
-      eventType: "lifecycle",
-      message: "Bounded retry exhausted after 3 scheduled attempts; no further automatic retry will be queued",
-    });
+    await db.insert(heartbeatRunEvents).values([
+      {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        runId: cancelledRunId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 2 scheduled attempts; cancelled run exhausted",
+      },
+      {
+        companyId: f.companyId,
+        agentId: f.agentId,
+        runId: retriedTimedOutId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 3 scheduled attempts; no further automatic retry will be queued",
+      },
+    ]);
 
     const failed = await recordStatements(() =>
       request(app).get(`/api/issues/${failedIssueId}/runs?view=recent`).expect(200),
     );
     expect(failed.result.body).toHaveLength(2);
     const newest = failed.result.body[0];
+    const olderCancelled = failed.result.body[1];
     expect(newest.runId).toBe(retriedTimedOutId);
     expect(newest.retryExhaustedReason).toBe(
       "Bounded retry exhausted after 3 scheduled attempts; no further automatic retry will be queued",
+    );
+    expect(olderCancelled.runId).toBe(cancelledRunId);
+    expect(olderCancelled.retryExhaustedReason).toBe(
+      "Bounded retry exhausted after 2 scheduled attempts; cancelled run exhausted",
     );
     expect(newest.retriedBy).toMatchObject({
       kind: "person",
@@ -434,6 +449,21 @@ suite("activity, runs, and context-usage round-trip collapse", () => {
     );
     expect(directFallback.result).toEqual(directHot.result);
     expect(directFallback.statements).toHaveLength(1);
+
+    // 2b. Fallback path when newest usage event omits `usage` entirely (SQL NULL).
+    await db.insert(heartbeatRunEvents).values({
+      ...base,
+      runId,
+      seq: 4,
+      eventType: "item.completed",
+      payload: prp(runId, "sess-1", "item.completed", { kind: "usage" }),
+      createdAt: new Date("2026-11-10T12:00:04.000Z"),
+    });
+    const directNullUsageFallback = await recordStatements(() =>
+      issueContextUsage(db, f.companyId, { id: issueId, assigneeAgentId: f.agentId }),
+    );
+    expect(directNullUsageFallback.result).toEqual(directHot.result);
+    expect(directNullUsageFallback.statements).toHaveLength(1);
 
     // 3. Route uses lightweight issue read-access lookup (zero issue_labels queries) and returns usage + compaction.
     const app = createApp(f.actor);

@@ -84,9 +84,10 @@ export async function issueContextUsage(
       where exists (
           select 1 from current_usage
           where current_usage.session_id is not null
-            and not (
+            and not coalesce(
               jsonb_typeof(current_usage.usage) = 'object'
-              and current_usage.usage ? 'context'
+              and current_usage.usage ? 'context',
+              false
             )
         )
         and ${heartbeatRunEvents.companyId} = ${companyId}
