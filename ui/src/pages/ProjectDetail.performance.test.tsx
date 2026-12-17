@@ -978,12 +978,20 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     // Each summary's mode is read at most once per pass (linked tasks, then unlinked).
     const MODE_READ_LIMIT = 2 * (SHARED_COUNT + 2);
     let modeReads = 0;
+    // Each summary's id is read at most once to index it and once when selected, so a
+    // per-task scan of the summaries (O(N^2)) trips this bound early.
+    const ID_READ_LIMIT = 2 * (SHARED_COUNT + 2);
+    let idReads = 0;
     const track = <T extends object>(summary: T): T =>
       new Proxy(summary, {
         get(target, prop, receiver) {
           if (prop === "mode") {
             modeReads += 1;
             if (modeReads > MODE_READ_LIMIT) throw new Error(`selection read mode ${modeReads} times`);
+          }
+          if (prop === "id") {
+            idReads += 1;
+            if (idReads > ID_READ_LIMIT) throw new Error(`selection read id ${idReads} times`);
           }
           return Reflect.get(target, prop, receiver);
         },
@@ -1095,8 +1103,11 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     const readsAfterSelection = modeReads;
+    const idReadsAfterSelection = idReads;
     expect(readsAfterSelection).toBeGreaterThanOrEqual(SHARED_COUNT);
     expect(readsAfterSelection).toBeLessThanOrEqual(MODE_READ_LIMIT);
+    expect(idReadsAfterSelection).toBeGreaterThanOrEqual(SHARED_COUNT);
+    expect(idReadsAfterSelection).toBeLessThanOrEqual(ID_READ_LIMIT);
 
     // An unchanged render hits the memo and does not repeat the selection.
     await act(async () => {
@@ -1107,6 +1118,153 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
       );
     });
     expect(modeReads).toBe(readsAfterSelection);
+    expect(idReads).toBe(idReadsAfterSelection);
     expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a Workspaces tab proven on another tab through the issue and detail loads after switching to it", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.pathname = "/ACME/projects/platform-core/configuration";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      {
+        id: "exec-ws-unlinked",
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        name: "worktree-unlinked",
+        status: "active",
+        cwd: "/workspace/wt-unlinked",
+        branchName: "feat/unlinked",
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+    let resolveIssues: (issues: Issue[]) => void = () => {};
+    api.listAllIssues.mockImplementation(() => new Promise<Issue[]>((resolve) => { resolveIssues = resolve; }));
+    api.listExecutionWorkspacesByIds.mockImplementation(() => new Promise<never>(() => {}));
+    const tabLabels = () =>
+      Array.from(container.querySelectorAll("button, [role='tab']")).map((el) => el.textContent?.trim());
+    const renderPage = async () => {
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <ProjectDetail />
+          </QueryClientProvider>,
+        );
+      });
+    };
+
+    await renderPage();
+    await vi.waitFor(() => {
+      expect(tabLabels()).toContain("Workspaces");
+    });
+
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    await renderPage();
+    // Stage 1: the unfiltered issues the selection reads are still loading.
+    await vi.waitFor(() => {
+      expect(api.listAllIssues).toHaveBeenCalled();
+    });
+    expect(api.listExecutionWorkspacesByIds).not.toHaveBeenCalled();
+    expect(tabLabels()).toContain("Workspaces");
+    expect(container.querySelector("[data-navigate]")).toBeNull();
+
+    // Stage 2: issues loaded, the selected full records are still loading.
+    await act(async () => {
+      resolveIssues([]);
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledWith(
+        COMPANY_ID,
+        ["exec-ws-unlinked"],
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+    });
+    expect(tabLabels()).toContain("Workspaces");
+    expect(container.querySelector("[data-navigate]")).toBeNull();
+  });
+
+  it("keeps the selected eligible ids as proof on a cold Workspaces route while the full records load", async () => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      {
+        id: "exec-ws-unlinked",
+        projectWorkspaceId: null,
+        mode: "isolated_workspace",
+        name: "worktree-unlinked",
+        status: "active",
+        cwd: "/workspace/wt-unlinked",
+        branchName: "feat/unlinked",
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+    api.listAllIssues.mockResolvedValue([]);
+    api.listExecutionWorkspacesByIds.mockImplementation(() => new Promise<never>(() => {}));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+    });
+    const tabLabels = Array.from(container.querySelectorAll("button, [role='tab']")).map((el) => el.textContent?.trim());
+    expect(tabLabels).toContain("Workspaces");
+    expect(container.querySelector("[data-navigate]")).toBeNull();
+  });
+
+  it.each([
+    ["shared-only", "shared_workspace", "active"],
+    ["archived-only", "isolated_workspace", "archived"],
+  ] as const)("does not show the Workspaces tab while loading a %s project that will redirect", async (_label, mode, status) => {
+    const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+    route.pathname = "/ACME/projects/platform-core/workspaces";
+    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+    api.getProject.mockResolvedValue(bareProject);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([
+      {
+        id: "exec-ws-hidden",
+        projectWorkspaceId: null,
+        mode,
+        name: "hidden",
+        status,
+        cwd: "/workspace/hidden",
+        branchName: null,
+        lastUsedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+    let resolveIssues: (issues: Issue[]) => void = () => {};
+    api.listAllIssues.mockImplementation(() => new Promise<Issue[]>((resolve) => { resolveIssues = resolve; }));
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+      expect(api.listAllIssues).toHaveBeenCalled();
+    });
+    const pendingLabels = Array.from(container.querySelectorAll("button, [role='tab']")).map((el) => el.textContent?.trim());
+    expect(pendingLabels).not.toContain("Workspaces");
+
+    await act(async () => {
+      resolveIssues([]);
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector("[data-navigate]")?.getAttribute("data-navigate")).toContain("/issues");
+    });
+    expect(api.listExecutionWorkspacesByIds).not.toHaveBeenCalled();
   });
 });

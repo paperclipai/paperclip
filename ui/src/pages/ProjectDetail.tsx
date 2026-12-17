@@ -521,11 +521,30 @@ export function ProjectDetail() {
   });
   // A failed load keeps the tab so its Retry stays reachable.
   const showWorkspacesTab = workspaceTabRoute === "show" || workspaceTabRoute === "error";
-  // The tab bar keeps the tab while requests load once the project already proves it
-  // belongs (primary workspace or loaded summaries), so the selected tab does not vanish.
+  // Remembers the project whose Workspaces tab was last shown, so a later tab switch
+  // keeps it through the issue and detail loads instead of making it vanish.
+  const [workspacesTabShownForProjectId, setWorkspacesTabShownForProjectId] = useState<string | null>(null);
+  const currentProjectId = project?.id ?? null;
+  useEffect(() => {
+    if (!currentProjectId) return;
+    if (workspaceTabRoute === "show") setWorkspacesTabShownForProjectId(currentProjectId);
+    else if (workspaceTabRoute === "redirect") {
+      setWorkspacesTabShownForProjectId((previous) => (previous === currentProjectId ? null : previous));
+    }
+  }, [workspaceTabRoute, currentProjectId]);
+  // While requests load, the tab bar keeps the tab only when the project already proves
+  // it belongs: a primary workspace, built rows, selected eligible ids from discovery, or
+  // an earlier "show" for this project. A raw summary count is not proof, because
+  // shared-only and archived-only projects redirect. Redirect and readiness still use
+  // showWorkspacesTab.
   const showWorkspacesTabInBar =
     showWorkspacesTab ||
-    (workspaceTabRoute === "pending" && isolatedWorkspacesEnabled && (intrinsicWorkspaceTab || workspaceSummaries.length > 0));
+    (workspaceTabRoute === "pending" &&
+      isolatedWorkspacesEnabled &&
+      (intrinsicWorkspaceTab ||
+        workspaceSummaries.length > 0 ||
+        (workspaceTabExecutionWorkspaceIds?.length ?? 0) > 0 ||
+        (currentProjectId !== null && workspacesTabShownForProjectId === currentProjectId)));
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
