@@ -66,6 +66,13 @@ export async function readRepositorySettingsFile(file: string, timeoutMs = 10_00
   return exitCode === 0 ? settings : null;
 }
 
+export async function isRepositorySettingsFileDamaged(file: string, timeoutMs = 30_000, maxBytes = 1024 * 1024): Promise<boolean> {
+  const stats = await fs.lstat(file);
+  if (!stats.isFile() || stats.size > maxBytes) return true;
+  const { exitCode } = await listSettings(file, ["--list"], timeoutMs, 4 * maxBytes);
+  return exitCode !== null && exitCode !== 0;
+}
+
 export async function readRepositoryIncludes(file: string, timeoutMs: number): Promise<string[] | null> {
   const { settings, exitCode } = await listSettings(file, ["--get-regexp", "^include(if\\..*)?\\.path$"], timeoutMs, 64 * 1024 * 1024);
   return exitCode === null ? null : settings.map(({ value }) => value);

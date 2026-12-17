@@ -1,14 +1,14 @@
-import { execFile as execFileCallback, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { withServerGit, ifGitFails } from "@paperclipai/adapter-utils/server-git";
+import { serverGit, serverGitBytes } from "./server-git.js";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { REGENERABLE_WORKSPACE_DIR_NAMES } from "./workspace-compaction.js";
 
-const execFile = promisify(execFileCallback);
 
 export const RESTORE_POINT_PAYLOAD_SCHEMA = "paperclip.git-restore-point-payload.v1";
 export const RESTORE_POINT_PAYLOAD_SCHEMA_V2 = "paperclip.git-restore-point-payload.v2";
@@ -105,16 +105,14 @@ function isolatedEnv(extra: Record<string, string> = {}) {
 }
 
 async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<Buffer> {
-  const child = execFile("git", gitArgs(cwd, args), {
+  const { stdout } = await serverGitBytes(gitArgs(cwd, args), {
     env: isolatedEnv(options.env),
-    encoding: "buffer",
     maxBuffer: options.maxBuffer ?? 64 * 1024 * 1024,
     timeout: 120_000,
     signal: options.signal,
+    input: options.input,
   });
-  if (options.input !== undefined) child.child.stdin?.end(options.input);
-  const { stdout } = await child;
-  return stdout as Buffer;
+  return stdout;
 }
 
 function gitArgs(cwd: string, args: string[]) {
@@ -122,9 +120,16 @@ function gitArgs(cwd: string, args: string[]) {
 }
 
 async function gitPipe(cwd: string, from: string[], to: string[], signal?: AbortSignal) {
-  const options = { env: isolatedEnv(), signal, timeout: 15 * 60_000 };
-  const source = spawn("git", gitArgs(cwd, from), { ...options, stdio: ["ignore", "pipe", "pipe"] });
-  const sink = spawn("git", gitArgs(cwd, to), { ...options, stdio: ["pipe", "ignore", "pipe"] });
+  await withServerGit({ args: gitArgs(cwd, from), env: isolatedEnv() }, (source, sourceEnv) =>
+    withServerGit({ args: gitArgs(cwd, to), env: isolatedEnv() }, (sink, sinkEnv) => startGitPipe({ args: source, env: sourceEnv }, { args: sink, env: sinkEnv }, signal)));
+}
+
+type PreparedGit = { args: string[]; env: NodeJS.ProcessEnv | undefined };
+
+async function startGitPipe(from: PreparedGit, to: PreparedGit, signal?: AbortSignal) {
+  const options = { signal, timeout: 15 * 60_000 };
+  const source = spawn("git", from.args, { ...options, env: from.env, stdio: ["ignore", "pipe", "pipe"] });
+  const sink = spawn("git", to.args, { ...options, env: to.env, stdio: ["pipe", "ignore", "pipe"] });
   source.stdout.pipe(sink.stdin);
   sink.stdin.on("error", () => {});
   const finished = (child: ReturnType<typeof spawn>) => new Promise<void>((resolve, reject) => {
@@ -158,7 +163,7 @@ async function objectsDirectory(cwd: string) {
 
 async function snapshotStore(cwd: string, temporary: string) {
   const store = path.join(temporary, "store.git");
-  await execFile("git", ["init", "-q", "--bare", store], { env: isolatedEnv() });
+  await serverGit(["init", "-q", "--bare", store], { env: isolatedEnv() });
   const repositoryObjects = await objectsDirectory(cwd);
   await fs.writeFile(path.join(store, "objects", "info", "alternates"), `${repositoryObjects}\n`);
   return {
@@ -300,7 +305,7 @@ async function snapshotTrees(cwd: string, env: Record<string, string>, temporary
   const indexCopy = path.join(temporary, "index");
   await copyIndex(cwd, indexCopy);
   const indexTree = await gitText(cwd, ["write-tree"], { env: { ...env, GIT_INDEX_FILE: indexCopy }, signal })
-    .catch(() => { throw new RestorePointSkip("unmerged_index"); });
+    .catch(ifGitFails(() => { throw new RestorePointSkip("unmerged_index"); }));
   const worktreeIndex = path.join(temporary, "worktree-index");
   const worktreeEnv = { ...env, GIT_INDEX_FILE: worktreeIndex };
   await git(cwd, ["read-tree", "HEAD"], { env: worktreeEnv, signal });
@@ -349,7 +354,7 @@ async function existingCommits(cwd: string, commits: readonly string[], signal?:
   const present: string[] = [];
   for (const commit of commits) {
     if (!SHA.test(commit)) continue;
-    if (await git(cwd, ["cat-file", "-e", `${commit}^{commit}`], { signal }).then(() => true, () => false)) present.push(commit);
+    if (await git(cwd, ["cat-file", "-e", `${commit}^{commit}`], { signal }).then(() => true, ifGitFails(() => false))) present.push(commit);
   }
   return present;
 }
@@ -364,9 +369,9 @@ async function presentCommits(cwd: string, commits: readonly string[], signal?: 
 async function unpreservedHistory(cwd: string, head: string, boundary: readonly string[], signal?: AbortSignal, extra: readonly string[] = []) {
   if (new Set(extra).size > MAX_PRESERVED_COMMITS) throw new RestorePointSkip("restore_point_history_too_large");
   const candidates = new Set<string>(await presentCommits(cwd, extra, signal));
-  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(() => "");
+  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => ""));
   for (const line of reflog.split("\n")) if (SHA.test(line)) candidates.add(line);
-  const original = await gitText(cwd, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], { signal }).catch(() => "");
+  const original = await gitText(cwd, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], { signal }).catch(ifGitFails(() => ""));
   if (SHA.test(original)) candidates.add(original);
   candidates.delete(head);
   if (candidates.size === 0) return [];
@@ -431,7 +436,7 @@ export async function captureRestorePoint(input: {
     const preserved = await unpreservedHistory(cwd, snapshot.head, boundary, input.signal, input.preserveCommits);
     const headOnUpstream = await (async () => {
       for (const tip of boundary) {
-        if (await git(cwd, ["merge-base", "--is-ancestor", snapshot.head, tip], { signal: input.signal }).then(() => true, () => false)) return true;
+        if (await git(cwd, ["merge-base", "--is-ancestor", snapshot.head, tip], { signal: input.signal }).then(() => true, ifGitFails(() => false))) return true;
       }
       return false;
     })();
@@ -475,7 +480,7 @@ export async function importRestorePoint(input: { repositoryCwd: string; payload
     const bundlePath = path.join(temporary, "restore.bundle");
     await fs.writeFile(bundlePath, bundle, { mode: 0o600 });
     await git(input.repositoryCwd, ["bundle", "verify", "-q", bundlePath], { signal: input.signal })
-      .catch(() => { throw new RestorePointRestoreFailure("bundle_prerequisites_missing"); });
+      .catch(ifGitFails(() => { throw new RestorePointRestoreFailure("bundle_prerequisites_missing"); }));
     const heads = (await gitText(input.repositoryCwd, ["bundle", "list-heads", bundlePath], { signal: input.signal }))
       .split("\n").filter(Boolean).map((line) => line.split(" "));
     const expected = new Map<string, string>([["refs/restore/head", manifest.head]]);
@@ -489,7 +494,7 @@ export async function importRestorePoint(input: { repositoryCwd: string; payload
     const listed = new Set(heads.map(([, ref]) => ref));
     for (const [ref, commit] of expected) {
       if (listed.has(ref)) continue;
-      const present = await git(input.repositoryCwd, ["cat-file", "-e", `${commit}^{commit}`], { signal: input.signal }).then(() => true, () => false);
+      const present = await git(input.repositoryCwd, ["cat-file", "-e", `${commit}^{commit}`], { signal: input.signal }).then(() => true, ifGitFails(() => false));
       if (!present) throw new RestorePointRestoreFailure("bundle_manifest_mismatch");
     }
     if (listed.size > 0) {
@@ -609,21 +614,21 @@ export async function openRestorePoint(input: {
 
 export async function restorePointHistoryDigest(input: string, signal?: AbortSignal): Promise<string> {
   const cwd = await fs.realpath(input);
-  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(() => "");
-  const original = await gitText(cwd, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], { signal }).catch(() => "");
+  const reflog = await gitText(cwd, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => ""));
+  const original = await gitText(cwd, ["rev-parse", "--verify", "-q", "ORIG_HEAD^{commit}"], { signal }).catch(ifGitFails(() => ""));
   const linked = (await fs.lstat(path.join(cwd, ".git")).catch(() => null))?.isFile() ?? false;
   const nested = linked ? await import("./nested-repository-worktrees.js") : null;
   const scope = nested ? `refs/heads/${await nested.nestedWorktreeBranchPrefix(cwd)}` : "refs/remotes";
   const remotes = await gitText(cwd, ["for-each-ref", ...nested ? [`--count=${nested.OWNED_NESTED_REF_LIMIT + 1}`] : [],
-    "--format=%(objectname) %(refname)", scope], { signal }).catch(() => "");
+    "--format=%(objectname) %(refname)", scope], { signal }).catch(ifGitFails(() => ""));
   const remoteReflogs: string[] = [];
   if (nested) {
     if (remotes.split("\n").filter(Boolean).length > nested.OWNED_NESTED_REF_LIMIT) throw new Error("managed_checkout_local_tip_budget");
     for (const ref of remotes.split("\n").map((line) => line.split(" ")[1]).filter(Boolean)) {
-      remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--format=%H", ref!], { signal }).catch(() => "")).split("\n").filter((line) => SHA.test(line)).map((sha) => `${sha} ${ref}`));
+      remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--format=%H", ref!], { signal }).catch(ifGitFails(() => ""))).split("\n").filter((line) => SHA.test(line)).map((sha) => `${sha} ${ref}`));
     }
   } else {
-    remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--all", "--format=%H %gD"], { signal }).catch(() => ""))
+    remoteReflogs.push(...(await gitText(cwd, ["reflog", "show", "--all", "--format=%H %gD"], { signal }).catch(ifGitFails(() => "")))
       .split("\n").filter((line) => / refs\/remotes\//.test(line)));
   }
   return createHash("sha256").update(JSON.stringify([reflog.split("\n").filter((line) => SHA.test(line)), SHA.test(original) ? original : null,

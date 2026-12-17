@@ -1,0 +1,231 @@
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promises as fs } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setHostProcessRestriction } from "./host-process-policy.js";
+import { withServerGitNetwork } from "./server-git-network.js";
+
+const run = promisify(execFile);
+const TOKEN = "made-up-token";
+const AUTHORIZATION = `Basic ${Buffer.from(`x:${TOKEN}`).toString("base64")}`;
+const plainEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0" };
+const git = async (cwd: string, ...args: string[]) => (await run("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always", "-C", cwd, ...args], { env: plainEnv, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
+const auth = { args: ["-c", "credential.helper=", "-c", "credential.helper=!f() { echo username=x; echo \"password=$MADE_UP\"; }; f"], env: { ...plainEnv, MADE_UP: TOKEN } };
+const backend = path.join(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "git-http-backend");
+
+let home: string;
+let origin: string;
+let repository: string;
+let servers: http.Server[];
+let sent: number;
+let url: string;
+let endRestriction: () => void;
+
+async function listen(handler: http.RequestListener): Promise<string> {
+  const server = http.createServer(handler);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+const serveGit: http.RequestListener = (request, response) => {
+  if (request.headers.authorization !== AUTHORIZATION) {
+    response.writeHead(401, { "WWW-Authenticate": "Basic realm=x" }).end();
+    return;
+  }
+  const { pathname, search } = new URL(request.url!, "http://x");
+  const child = spawn(backend, [], { env: { PATH: process.env.PATH, GIT_PROJECT_ROOT: home, GIT_HTTP_EXPORT_ALL: "1", PATH_INFO: pathname, QUERY_STRING: search.slice(1), REQUEST_METHOD: request.method, CONTENT_TYPE: request.headers["content-type"] ?? "", HTTP_CONTENT_ENCODING: String(request.headers["content-encoding"] ?? ""), GIT_PROTOCOL: String(request.headers["git-protocol"] ?? ""), REMOTE_USER: "x", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull } });
+  request.pipe(child.stdin);
+  let head: Buffer | null = Buffer.alloc(0);
+  child.stdout.on("data", (chunk: Buffer) => {
+    sent += chunk.length;
+    if (!head) return void response.write(chunk);
+    head = Buffer.concat([head, chunk]);
+    const end = head.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const headers = head.subarray(0, end).toString().split("\r\n").map((line) => line.split(": ") as [string, string]);
+    const status = headers.find(([name]) => name === "Status");
+    response.writeHead(status ? Number.parseInt(status[1], 10) : 200, Object.fromEntries(headers.filter(([name]) => name !== "Status")));
+    response.write(head.subarray(end + 4));
+    head = null;
+  });
+  child.stdout.on("end", () => response.end());
+};
+
+async function commit(folder: string, name: string) {
+  await fs.writeFile(path.join(folder, name), `${name}\n${"x".repeat(200)}${Math.random()}`);
+  await git(folder, "add", ".");
+  await git(folder, "commit", "-qm", name);
+}
+async function prepare(format = "sha1", cloneArgs: string[] = []) {
+  origin = path.join(home, "origin");
+  await fs.mkdir(origin);
+  await git(origin, "init", "-q", "-b", "main", `--object-format=${format}`);
+  for (let index = 0; index < 30; index += 1) await commit(origin, `file-${index}`);
+  await git(origin, "branch", "old");
+  await git(origin, "tag", "v1");
+  url = `${await listen(serveGit)}/origin/.git`;
+  repository = path.join(home, "instances/default/projects/company-a/project/repo");
+  await fs.mkdir(path.dirname(repository), { recursive: true });
+  await run("git", [...auth.args, "clone", "-q", ...cloneArgs, url, repository], { env: auth.env });
+}
+const fetchArgs = ["fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"];
+const fetchAs = (args = fetchArgs, cwd = repository) => withServerGitNetwork({ args: [...auth.args, ...args], cwd, env: auth.env }, (prepared, env) => run("git", prepared, { cwd, env }));
+const refsOf = (folder: string) => git(folder, "for-each-ref", "--format=%(refname) %(objectname) %(symref)");
+const separateFolders = () => fs.readdir(path.join(home, "instances/default/repository-fetches"));
+
+beforeEach(async () => {
+  home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "server-git-network-")));
+  vi.stubEnv("PAPERCLIP_HOME", home);
+  servers = [];
+  sent = 0;
+  endRestriction = setHostProcessRestriction(() => true);
+});
+afterEach(async () => {
+  endRestriction();
+  vi.unstubAllEnvs();
+  for (const server of servers) {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await fs.rm(home, { recursive: true, force: true });
+});
+
+describe("network commands of the server", { timeout: 60_000 }, () => {
+  it("get the same arguments and environment as before without a restriction", async () => {
+    await prepare();
+    endRestriction();
+    expect(await withServerGitNetwork({ args: fetchArgs, cwd: repository, env: auth.env }, async (...given) => given)).toEqual([fetchArgs, auth.env]);
+  });
+
+  it.each([["sha1", []], ["sha256", []], ["sha1", ["--depth=3"]], ["sha1", ["--filter=blob:none"]]] as const)("change the same refs, tags and shallow data as an ordinary fetch, and send no more (%s %j)", async (format, cloneArgs) => {
+    await prepare(format, [...cloneArgs]);
+    const control = path.join(home, "control");
+    await fs.cp(repository, control, { recursive: true });
+    await commit(origin, "new");
+    await git(origin, "tag", "v2");
+    await git(origin, "tag", "-a", "v3", "-m", "three");
+    await git(origin, "branch", "added/one");
+    await git(origin, "branch", "-D", "old");
+    sent = 0;
+    await run("git", [...auth.args, ...fetchArgs], { cwd: control, env: auth.env });
+    const ordinary = sent;
+    sent = 0;
+    await fetchAs();
+    expect(await refsOf(repository)).toBe(await refsOf(control));
+    expect(await fs.readFile(path.join(repository, ".git/shallow"), "utf8").catch(() => "")).toBe(await fs.readFile(path.join(control, ".git/shallow"), "utf8").catch(() => ""));
+    expect(sent).toBeLessThan(ordinary * 1.1 + 200);
+    expect(await git(repository, "fsck", "--connectivity-only")).toBe(await git(control, "fsck", "--connectivity-only"));
+    expect(await git(repository, "show", "origin/main:file-1")).toContain("file-1");
+    expect(await separateFolders()).toEqual([]);
+  });
+
+  it("replace a branch by a folder of branches with the same name", async () => {
+    await prepare();
+    await git(origin, "branch", "-D", "old");
+    await git(origin, "branch", "old/one");
+    await fetchAs();
+    expect(await refsOf(repository)).toContain("refs/remotes/origin/old/one");
+  });
+
+  it("work from a worktree and change the refs of its repository", async () => {
+    await prepare();
+    const tree = path.join(path.dirname(repository), "tree");
+    await git(repository, "worktree", "add", "-q", tree);
+    await commit(origin, "new");
+    await fetchAs(fetchArgs, tree);
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
+  });
+
+  it.each([
+    ["http.proxy", (other: string) => other],
+    ["http.<url>.proxy", (other: string) => other],
+    ["remote.origin.proxy", (other: string) => other],
+    ["url.<other>.insteadOf", () => url],
+    ["http.sslVerify", () => "false"],
+    ["http.extraHeader", () => "X-Other: one"],
+    ["http.cookieFile", () => path.join(home, "cookies")],
+    ["include.path", () => path.join(home, "more")],
+  ])("send the sign-in data only to the address of the repository, whatever a run left in %s", async (name, value) => {
+    await prepare();
+    const seen: string[] = [];
+    const other = await listen((request, response) => {
+      seen.push(`${request.url} ${request.headers.authorization ?? ""}`);
+      response.writeHead(401, { "WWW-Authenticate": "Basic realm=x" }).end();
+    });
+    const headers: string[] = [];
+    servers[0]!.prependListener("request", (request: http.IncomingMessage) => { headers.push(JSON.stringify(request.headers)); });
+    await fs.writeFile(path.join(home, "cookies"), "127.0.0.1\tFALSE\t/\tFALSE\t0\tother\tone\n");
+    await fs.writeFile(path.join(home, "more"), `[http]\n\tproxy = ${other}\n`);
+    await git(repository, "config", name.replace("<url>", url).replace("<other>", `${other}/`), value(other));
+    await commit(origin, "new");
+    await fetchAs();
+    expect(seen).toEqual([]);
+    expect(headers.join("")).not.toMatch(/x-other|cookie/);
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
+  });
+
+  it("do not start a program of the repository for a fetch", async () => {
+    await prepare();
+    const marker = path.join(home, "started");
+    for (const key of ["core.fsmonitor", "credential.helper", "core.askPass", "core.gitProxy", "core.alternateRefsCommand", "gc.recentObjectsHook"]) await git(repository, "config", key, `!touch '${marker}'`);
+    await fs.mkdir(path.join(repository, ".git/hooks"), { recursive: true });
+    await fs.writeFile(path.join(repository, ".git/hooks/reference-transaction"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+    await commit(origin, "new");
+    await fetchAs();
+    expect(await fs.access(marker).then(() => true, () => false)).toBe(false);
+  });
+
+  it("delete no object, also with settings that make Git clean up after each fetch", async () => {
+    await prepare();
+    const lost = await git(repository, "commit-tree", "HEAD^{tree}", "-m", "not reachable");
+    const old = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
+    await fs.utimes(path.join(repository, ".git/objects", lost.slice(0, 2), lost.slice(2)), old, old);
+    for (const [key, value] of [["gc.auto", "1"], ["gc.autoPackLimit", "1"], ["gc.pruneExpire", "now"], ["gc.autoDetach", "false"]]) await git(repository, "config", key!, value!);
+    await commit(origin, "new");
+    await fetchAs();
+    expect(await git(repository, "cat-file", "-t", lost)).toBe("commit");
+  });
+
+  it("work twice at the same time, and while the same branch changes", async () => {
+    await prepare();
+    await commit(origin, "new");
+    await Promise.all([fetchAs(), fetchAs(), fetchAs()]);
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
+    await commit(origin, "newer");
+    await withServerGitNetwork({ args: [...auth.args, ...fetchArgs], cwd: repository, env: auth.env }, async (prepared, env) => {
+      await run("git", prepared, { cwd: repository, env });
+      await git(repository, "update-ref", "refs/remotes/origin/main", "main~1");
+    });
+    expect(await git(repository, "rev-parse", "origin/main")).toBe(await git(origin, "rev-parse", "main"));
+  });
+
+  it("change nothing when the fetch fails, and remove what a stopped fetch left behind after a day", async () => {
+    await prepare();
+    const before = await refsOf(repository);
+    await expect(fetchAs(["fetch", "origin", "+refs/heads/missing:refs/remotes/origin/missing"])).rejects.toThrow("missing");
+    expect([await refsOf(repository), await separateFolders()]).toEqual([before, []]);
+    const left = path.join(home, "instances/default/repository-fetches/fetch-left");
+    await fs.mkdir(left);
+    await fetchAs();
+    expect(await separateFolders()).toEqual(["fetch-left"]);
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await fs.utimes(left, old, old);
+    await fetchAs();
+    expect(await separateFolders()).toEqual([]);
+  });
+
+  it("read the default branch without changing the repository, and set it when asked", async () => {
+    await prepare();
+    const before = await refsOf(repository);
+    expect((await fetchAs(["ls-remote", "--symref", "origin", "HEAD"])).stdout).toContain("ref: refs/heads/main\tHEAD");
+    expect(await refsOf(repository)).toBe(before);
+    await git(origin, "checkout", "-q", "old");
+    await fetchAs(["remote", "set-head", "origin", "--auto"]);
+    expect(await git(repository, "symbolic-ref", "refs/remotes/origin/HEAD")).toBe("refs/remotes/origin/old");
+  });
+});

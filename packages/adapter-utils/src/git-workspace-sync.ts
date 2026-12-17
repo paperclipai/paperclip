@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createWorkspaceManifest, workspacePaths, WorkspaceNulParser, type WorkspacePaths } from "./workspace-manifest.js";
+import { throwIfRepositoryUnavailable, withServerGit } from "./server-git.js";
 import { runWorkspaceGitProcess } from "./workspace-git-stream.js";
 import { preserveWorkspaceRestoreErrorDiagnostic, withWorkspaceRestoreGitCommand, type WorkspaceRestoreGitCommand } from "./workspace-restore-diagnostics.js";
 
@@ -113,14 +114,14 @@ export async function runLocalGit(
     env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<GitCommandResult> {
-  return await new Promise<GitCommandResult>((resolve, reject) => {
+  return await withServerGit({ args: ["-C", localDir, ...args], env: options.env }, (prepared, env) => new Promise<GitCommandResult>((resolve, reject) => {
     execFile(
       "git",
-      ["-C", localDir, ...args],
+      prepared,
       {
         timeout: options.timeout ?? 15_000,
         maxBuffer: options.maxBuffer ?? 1024 * 128,
-        env: options.env ?? process.env,
+        env: env ?? process.env,
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -133,7 +134,7 @@ export async function runLocalGit(
         });
       },
     );
-  });
+  }));
 }
 
 async function runExpensiveWorkspaceGit(
@@ -600,7 +601,8 @@ export async function readSanitizedOriginRemoteUrl(localDir: string): Promise<st
       maxBuffer: 16 * 1024,
     });
     return sanitizeGitRemoteUrl(result.stdout.trim());
-  } catch {
+  } catch (error) {
+    throwIfRepositoryUnavailable(error);
     return null;
   }
 }
@@ -1014,11 +1016,12 @@ async function updateLocalGitHead(input: {
   // Git holds HEAD.lock (and the branch lock when attached) until commit/abort,
   // so a checkout cannot redirect the write after this check. --no-deref also
   // prevents a detached write from following a newly attached branch.
-  await withWorkspaceRestoreGitCommand("update_ref", () => new Promise<void>((resolve, reject) => {
+  await withWorkspaceRestoreGitCommand("update_ref", () => withServerGit({ args: ["-C", input.localDir, "update-ref", "--stdin"] }, (args, env) => new Promise<void>((resolve, reject) => {
     let identityError: unknown;
     let prepared = false;
     let output = "";
-    const child = execFile("git", ["-C", input.localDir, "update-ref", "--stdin"], {
+    const child = execFile("git", args, {
+      env: env ?? process.env,
       timeout: 15_000,
       maxBuffer: 64 * 1024,
     }, (error, stdout, stderr) => {
@@ -1058,7 +1061,7 @@ async function updateLocalGitHead(input: {
       "prepare",
       "",
     ].join("\n"));
-  }));
+  })));
 }
 
 export async function integrateImportedGitHead(input: {

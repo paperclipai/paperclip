@@ -1,29 +1,28 @@
+import { ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { serverGit } from "./server-git.js";
 import { PROJECT_REPOSITORIES_DIR } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { deriveRepoNameFromRepoUrl } from "./managed-project-checkout-name.js";
 import { scrubGitCredentialText, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 
-const execFile = promisify(execFileCallback);
 const NESTED_WORKTREE_GIT_TIMEOUT_MS = 10 * 60 * 1000;
 const NESTED_WORKTREE_BRANCH = /^paperclip\/[a-f0-9]{12}\/./;
 export const OWNED_NESTED_REF_LIMIT = 64;
 export const DETACHED_REPOSITORIES_DIR = path.join(".paperclip-runtime", "detached-repositories");
 
 export type LinkedNestedCheckout = { checkout: string; base: string; gitDir: string; admin: string; branchPrefix: string };
-type GitInvocation = { configArgs?: string[]; env?: Record<string, string>; timeout?: number };
+type GitInvocation = { configArgs?: string[]; env?: Record<string, string>; timeout?: number; network?: boolean };
 
 async function git(cwd: string, args: string[], options: GitInvocation = {}) {
-  const result = await execFile("git", [...options.configArgs ?? [], "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-    timeout: options.timeout ?? 60_000, maxBuffer: 16 * 1024 * 1024,
+  const result = await serverGit([...options.configArgs ?? [], "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+    timeout: options.timeout ?? 60_000, maxBuffer: 16 * 1024 * 1024, network: options.network,
     env: { ...sanitizeRuntimeServiceBaseEnv(process.env), GIT_TERMINAL_PROMPT: "0", ...options.env },
   });
   return result.stdout;
@@ -96,9 +95,9 @@ export async function isVerifiedNestedRepositoryBase(base: string, candidates: s
   if (!allowed.includes(real)) return false;
   const storage = await fs.lstat(path.join(real, ".git")).catch(() => null);
   if (!storage?.isDirectory() || storage.isSymbolicLink()) return false;
-  const common = (await git(real, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => "")).trim();
+  const common = (await git(real, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(ifGitFails(() => ""))).trim();
   if (common !== path.join(real, ".git")) return false;
-  return (await git(real, ["config", "--local", "--null", "--get-all", "remote.origin.url"]).catch(() => "")) === `${repoUrl}\0`;
+  return (await git(real, ["config", "--local", "--null", "--get-all", "remote.origin.url"]).catch(ifGitFails(() => ""))) === `${repoUrl}\0`;
 }
 
 export async function readLinkedNestedCheckout(checkout: string, baseCandidates?: string[]): Promise<LinkedNestedCheckout | null> {
@@ -167,7 +166,7 @@ async function checkedOutBranches(base: string) {
 }
 
 async function resolveStartPoint(base: string, repoRef: string | null) {
-  const commit = async (ref: string) => (await git(base, ["rev-parse", "--verify", "-q", `${ref}^{commit}`]).catch(() => "")).trim();
+  const commit = async (ref: string) => (await git(base, ["rev-parse", "--verify", "-q", `${ref}^{commit}`]).catch(ifGitFails(() => ""))).trim();
   const ref = repoRef?.trim().replace(/^refs\/heads\//, "") || null;
   if (ref) {
     if (await commit(`refs/remotes/origin/${ref}`)) return { branch: ref, start: `refs/remotes/origin/${ref}` };
@@ -175,8 +174,8 @@ async function resolveStartPoint(base: string, repoRef: string | null) {
     if (!detached) throw new Error(`Repository ref "${ref}" was not found`);
     return { branch: null, start: detached };
   }
-  const remoteHead = (await git(base, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).catch(() => "")).trim();
-  const fallback = (await git(base, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "")).trim();
+  const remoteHead = (await git(base, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).catch(ifGitFails(() => ""))).trim();
+  const fallback = (await git(base, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(ifGitFails(() => ""))).trim();
   const branch = remoteHead.startsWith("refs/remotes/origin/") ? remoteHead.slice("refs/remotes/origin/".length) : fallback;
   if (branch && await commit(`refs/remotes/origin/${branch}`)) return { branch, start: `refs/remotes/origin/${branch}` };
   return { branch: null, start: await commit("HEAD") };
@@ -197,10 +196,10 @@ export async function addNestedRepositoryWorktree(input: {
   try {
     return await withNestedRepositoryBaseLock(input.base, async () => {
       const auth = input.resolveGitAuth ? await input.resolveGitAuth(input.repoUrl) : null;
-      await git(input.base, ["fetch", "--quiet", "--prune", "--no-write-fetch-head", "origin"], { configArgs: auth?.configArgs,
+      await git(input.base, ["fetch", "--quiet", "--prune", "--no-write-fetch-head", "origin"], { network: true, configArgs: auth?.configArgs,
         env: auth?.env, timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS });
       if (!input.repoRef?.trim()) {
-        await git(input.base, ["remote", "set-head", "origin", "--auto"], { configArgs: auth?.configArgs, env: auth?.env }).catch(() => undefined);
+        await git(input.base, ["remote", "set-head", "origin", "--auto"], { network: true, configArgs: auth?.configArgs, env: auth?.env }).catch(() => undefined);
       }
       const { branch, start } = await resolveStartPoint(input.base, input.repoRef);
       if (!start) throw new Error("Repository has no commit to check out");
@@ -216,7 +215,7 @@ export async function addNestedRepositoryWorktree(input: {
       let owned = `${prefix}${branch}`;
       for (let attempt = 2; held.has(`refs/heads/${owned}`); attempt += 1) owned = `${prefix}r${attempt}/${branch}`;
       await git(input.base, ["check-ref-format", "--branch", owned]);
-      const existing = (await git(input.base, ["rev-parse", "--verify", "-q", `refs/heads/${owned}`]).catch(() => "")).trim();
+      const existing = (await git(input.base, ["rev-parse", "--verify", "-q", `refs/heads/${owned}`]).catch(ifGitFails(() => ""))).trim();
       await git(input.base, existing ? ["worktree", "add", "--quiet", cwd, owned]
         : ["worktree", "add", "--quiet", "--track", "-b", owned, cwd, start],
       { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS });
@@ -224,6 +223,7 @@ export async function addNestedRepositoryWorktree(input: {
     });
   } catch (error) {
     if (error instanceof NestedWorktreeAuthorizationFailure) throw error.cause;
+    throwIfRepositoryUnavailable(error);
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(scrubGitCredentialText(`Failed to prepare managed worktree for "${input.repoUrl}" at "${input.cwd}": ${reason}`));
   }
@@ -244,7 +244,7 @@ export async function restoreNestedRepositoryWorktree(input: {
     if (input.branchName && !input.branchName.startsWith(prefix)) throw new Error("unowned_nested_worktree_branch");
     await removeStaleNestedRegistrations(input.base, cwd);
     const existing = input.branchName
-      ? (await git(input.base, ["rev-parse", "--verify", "-q", `refs/heads/${input.branchName}`]).catch(() => "")).trim() : "";
+      ? (await git(input.base, ["rev-parse", "--verify", "-q", `refs/heads/${input.branchName}`]).catch(ifGitFails(() => ""))).trim() : "";
     if (existing && existing !== input.commit) throw new Error("nested_worktree_branch_moved");
     await git(input.base, ["worktree", "add", "--quiet", "--detach", cwd, input.commit], { timeout: NESTED_WORKTREE_GIT_TIMEOUT_MS });
     try {
@@ -298,7 +298,7 @@ export async function collectNestedRepositoryWorktrees(taskCwd: string): Promise
     for (const name of await fs.readdir(root)) {
       const linked = await readLinkedNestedCheckout(path.join(root, name)).catch(() => null);
       if (!linked) continue;
-      const head = (await git(linked.checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "")).trim();
+      const head = (await git(linked.checkout, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(ifGitFails(() => ""))).trim();
       found.push(isNestedWorktreeBranchName(head) ? { ...linked, branchPrefix: head.split("/").slice(0, 2).join("/") + "/" } : linked);
     }
   }
@@ -341,6 +341,6 @@ export async function moveNestedRepositoryWorktree(base: string, from: string, t
 }
 
 export async function trackNestedWorktreeUpstream(base: string, branchName: string, upstream: string | null) {
-  if (!upstream || !(await git(base, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${upstream}^{commit}`]).catch(() => "")).trim()) return;
+  if (!upstream || !(await git(base, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${upstream}^{commit}`]).catch(ifGitFails(() => ""))).trim()) return;
   await git(base, ["branch", "--quiet", `--set-upstream-to=origin/${upstream}`, branchName]);
 }

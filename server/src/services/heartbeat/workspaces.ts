@@ -1,3 +1,4 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import type { UnusedSavedFolder } from "./unused-saved-settings.js";
@@ -26,8 +27,8 @@ import {
 import fs from "node:fs/promises";
 import path from "node:path";
 import { localRepositoryPath } from "../local-repository-path.js";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { serverGit } from "../server-git.js";
+import { prepareTaskRepository } from "../task-repository-preparation.js";
 import {
   createHash,
   randomUUID,
@@ -101,7 +102,6 @@ import {
   type EffectiveRunConfigSecretManifestEntry,
 } from "../effective-run-config-fingerprints.js";
 
-const execFile = promisify(execFileCallback);
 
 const REPO_ONLY_CWD_SENTINEL = "/__paperclip_repo_only__";
 
@@ -452,6 +452,7 @@ const managedCheckoutMaterializations = new Map<
 >();
 
 export async function ensureManagedProjectWorkspace(input: {
+  db?: Db;
   companyId: string;
   projectId: string;
   repoUrl: string | null;
@@ -465,11 +466,13 @@ export async function ensureManagedProjectWorkspace(input: {
     repoName: deriveRepoNameFromRepoUrl(input.repoUrl),
   });
   let cwd = defaultCwd;
+  await prepareTaskRepository({ ...input, cwd });
   if (input.repoUrl && await fs.stat(path.join(cwd, ".git")).catch(() => null)) {
-    const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
-      .then((result) => result.stdout.trim()).catch(() => null);
+    const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
+      .then((result) => result.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && origin !== input.repoUrl) {
       cwd = `${cwd}-${createHash("sha256").update(input.repoUrl).digest("hex").slice(0, 12)}`;
+      await prepareTaskRepository({ ...input, cwd });
     }
   }
   const inFlight = managedCheckoutMaterializations.get(cwd);
@@ -494,8 +497,8 @@ export async function ensureManagedProjectWorkspace(input: {
   if (input.repoUrl) {
     // A different server process can publish a same-name checkout between the
     // initial origin check and the atomic rename. Never adopt its other repo.
-    const origin = await execFile("git", ["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
-      .then((value) => value.stdout.trim()).catch(() => null);
+    const origin = await serverGit(["-C", cwd, "remote", "get-url", "origin"], { timeout: 10_000 })
+      .then((value) => value.stdout.trim()).catch(ifGitFails(() => null));
     if (origin && origin !== input.repoUrl) {
       if (cwd !== defaultCwd) throw new Error("Managed checkout origin does not match the requested repository");
       return ensureManagedProjectWorkspace(input);
@@ -506,6 +509,7 @@ export async function ensureManagedProjectWorkspace(input: {
 
 /** Keep every distinct project repository inside the task's writable/synced root. */
 export async function prepareProjectRepositoryWorkspaces(input: {
+  db?: Db;
   cwd: string;
   anchorRepoUrl: string | null;
   workspaces: Array<Pick<typeof projectWorkspaces.$inferSelect, "id" | "repoUrl" | "repoRef"> & { cwd?: string | null }>;
@@ -542,6 +546,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
       if (existing) results.push({ workspaceId: workspace.id, cwd, repoUrl, repoRef: workspace.repoRef });
       continue;
     }
+    if (existing && input.sharedBase) await prepareTaskRepository({ db: input.db, companyId: input.sharedBase.companyId, cwd, repoUrl, resolveGitAuth: input.resolveGitAuth });
     const baseCandidates = input.sharedBase ? nestedRepositoryBaseCandidates({ ...input.sharedBase, repoUrl }) : null;
     const linked = existing ? await readLinkedNestedCheckout(cwd, baseCandidates ?? []).catch(() => {
       throw new Error("Invalid project repository checkout path");
@@ -562,7 +567,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
     };
     if (!linked) {
       const shared = input.sharedBase && !existing && !localSource
-        ? await ensureManagedProjectWorkspace({ ...input.sharedBase, repoUrl, resolveGitAuth: input.resolveGitAuth }) : null;
+        ? await ensureManagedProjectWorkspace({ ...input.sharedBase, db: input.db, repoUrl, resolveGitAuth: input.resolveGitAuth }) : null;
       if (shared && !shared.warning && await isVerifiedNestedRepositoryBase(shared.cwd, baseCandidates!, repoUrl)) {
         await addNestedRepositoryWorktree({ base: shared.cwd, cwd, repoUrl, repoRef: workspace.repoRef,
           resolveGitAuth: input.resolveGitAuth, beforeAdd: beforePublish });
@@ -594,6 +599,7 @@ export async function prepareProjectRepositoryWorkspaces(input: {
  * checkout cannot be prepared (for example, a clone failure).
  */
 async function resolveConfiguredOrManagedProjectCwd(input: {
+  db?: Db;
   companyId: string;
   projectId: string;
   cwd: string | null;
@@ -606,6 +612,7 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
   const configuredCwd = await permittedHostFolder(savedCwd, { companyId: input.companyId });
   if (configuredCwd) {
     await retainCurrentWorkspaceSource(configuredCwd);
+    await prepareTaskRepository({ ...input, cwd: configuredCwd, repoUrl });
     return { cwd: configuredCwd, warning: null };
   }
   if (repoUrl && !await repositorySourceAllowed(repoUrl)) {
@@ -615,6 +622,7 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
     return { ...managed, unusedRepository: true, unusedFolder: savedCwd ?? localRepositoryPath(repoUrl) ?? repoUrl };
   }
   const managed = await ensureManagedProjectWorkspace({
+    db: input.db,
     companyId: input.companyId,
     projectId: input.projectId,
     repoUrl,
@@ -660,6 +668,7 @@ function defaultAdditionalProjectWorkspaceDeps(
     resolveConfiguredOrManagedProjectCwd: (input) =>
       resolveConfiguredOrManagedProjectCwd({
         ...input,
+        db,
         prepareLocalSource: input.prepareLocalSource ?? prepareLocalSource,
         resolveGitAuth:
           input.resolveGitAuth ??
@@ -669,6 +678,7 @@ function defaultAdditionalProjectWorkspaceDeps(
     ensureManagedProjectWorkspace: (input) =>
       ensureManagedProjectWorkspace({
         ...input,
+        db,
         prepareLocalSource: input.prepareLocalSource ?? prepareLocalSource,
         resolveGitAuth:
           input.resolveGitAuth ??
@@ -849,22 +859,22 @@ export function fingerprintFinalizeWorkspaceBranchValidation(input: {
 async function hasGitMetadata(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return execFile("git", ["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
+  return serverGit(["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
     .then((result) => result.stdout.trim() === "true")
-    .catch(() => false);
+    .catch(ifGitFails(() => false));
 }
 
 async function isGitCheckout(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return execFile("git", ["rev-parse", "--show-toplevel"], { cwd: normalized })
+  return serverGit(["rev-parse", "--show-toplevel"], { cwd: normalized })
     .then((result) => Boolean(readNonEmptyString(result.stdout)))
-    .catch(() => false);
+    .catch(ifGitFails(() => false));
 }
 
 async function probeGitWorktreeBase(cwd: string) {
   try {
-    const result = await execFile("git", ["rev-parse", "--show-toplevel"], {
+    const result = await serverGit(["rev-parse", "--show-toplevel"], {
       cwd,
       env: { ...process.env, LC_ALL: "C" },
     });
@@ -922,23 +932,22 @@ function sameResolvedPath(
 async function hasGitPushRemote(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  const remoteNames = await execFile("git", ["remote"], { cwd: normalized })
+  const remoteNames = await serverGit(["remote"], { cwd: normalized })
     .then((result) =>
       result.stdout
         .split(/\r?\n/)
         .map((value) => value.trim())
         .filter((value) => value.length > 0),
     )
-    .catch(() => []);
+    .catch(ifGitFails(() => []));
 
   for (const remoteName of remoteNames) {
-    const pushUrl = await execFile(
-      "git",
+    const pushUrl = await serverGit(
       ["remote", "get-url", "--push", remoteName],
       { cwd: normalized },
     )
       .then((result) => readNonEmptyString(result.stdout))
-      .catch(() => null);
+      .catch(ifGitFails(() => null));
     if (pushUrl) return true;
   }
   return false;
@@ -3451,6 +3460,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       managedSourceRoot: resolvePaperclipInstanceRoot(),
       materializeOriginalRepository: workspace.repoUrl && workspace.projectId ? async () => {
         const original = await ensureManagedProjectWorkspace({
+          db,
           companyId: agent.companyId,
           projectId: workspace.projectId!,
           repoUrl: workspace.repoUrl,
@@ -3617,6 +3627,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         let unusedFolder: string | undefined;
         try {
           const resolvedCwd = await resolveConfiguredOrManagedProjectCwd({
+            db,
             companyId: agent.companyId,
             projectId:
               workspaceProjectId ?? resolvedProjectId ?? workspace.projectId,

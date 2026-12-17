@@ -1,9 +1,9 @@
+import { ifGitFails } from "@paperclipai/adapter-utils/server-git";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { execFile as execFileCallback } from "node:child_process";
-import { promisify } from "node:util";
+import { serverGit } from "./server-git.js";
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, projectWorkspaces, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -20,7 +20,6 @@ import { isNestedWorktreeBranchName, isVerifiedNestedRepositoryBase, moveNestedR
 import { assertSafeBaseConfig, assertTransferredItems, historyKey, linkedCheckoutBases, moveTransferItems, presentCommits, returnTransferItems,
   sharedHistoryBoundary, snapshotKey, transferPlan, withWorkspaceMoveLocks, workspaceMoveEligible, workspaceMoveSkip } from "./isolated-repository-rehome.js";
 
-const execFile = promisify(execFileCallback);
 const SHA = /^[0-9a-f]{40}$/;
 const OPEN_STATUSES = ["active", "idle", "in_review"];
 const CHECKOUT_NAME = /^[A-Za-z0-9_-]+-[a-f0-9]{12}$/;
@@ -57,13 +56,12 @@ export type NestedCloneMigrationOptions = {
   dryRun?: boolean; signal?: AbortSignal; hooks?: NestedCloneMigrationHooks; resolveGitAuth?: GitRemoteAuthProvider;
 };
 
-async function git(cwd: string, args: string[], options: { signal?: AbortSignal; input?: string; timeout?: number; auth?: Awaited<ReturnType<GitRemoteAuthProvider>> } = {}) {
-  const child = execFile("git", [...options.auth?.configArgs ?? [], "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-    timeout: options.timeout ?? 120_000, signal: options.signal, maxBuffer: 256 * 1024 * 1024,
+async function git(cwd: string, args: string[], options: { signal?: AbortSignal; input?: string; timeout?: number; network?: boolean; auth?: Awaited<ReturnType<GitRemoteAuthProvider>> } = {}) {
+  const { stdout } = await serverGit([...options.auth?.configArgs ?? [], "-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+    timeout: options.timeout ?? 120_000, signal: options.signal, maxBuffer: 256 * 1024 * 1024, input: options.input, network: options.network,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", ...options.auth?.env },
   });
-  if (options.input !== undefined) child.child.stdin?.end(options.input);
-  return (await child).stdout;
+  return stdout;
 }
 
 const shas = (output: string) => output.split("\n").map(line => line.trim()).filter(line => SHA.test(line));
@@ -209,7 +207,7 @@ async function inspectStandaloneClone(checkout: string, repoUrl: string, base: s
     || (await git(real, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { signal })).trim() !== path.join(real, ".git")) {
     throw new Error("unproven_managed_checkout");
   }
-  if (await git(real, ["config", "--local", "--null", "--get-all", "remote.origin.url"], { signal }).catch(() => "") !== `${repoUrl}\0`) throw new Error("foreign_origin");
+  if (await git(real, ["config", "--local", "--null", "--get-all", "remote.origin.url"], { signal }).catch(ifGitFails(() => "")) !== `${repoUrl}\0`) throw new Error("foreign_origin");
   const keys = (await git(real, ["config", "--local", "--name-only", "--list"], { signal })).split("\n").map(key => key.trim()).filter(Boolean);
   if (keys.some(key => !LOCAL_CONFIG.test(key))) throw new Error("unsupported_local_git_config");
   if ((await git(real, ["worktree", "list", "--porcelain"], { signal })).split("\n").filter(line => line.startsWith("worktree ")).length !== 1) {
@@ -225,18 +223,18 @@ async function inspectStandaloneClone(checkout: string, repoUrl: string, base: s
   if (refs.some(ref => !/^refs\/(heads|tags|remotes\/origin)\//.test(ref))) throw new Error("unsupported_nested_clone_refs");
   if ((await git(real, ["ls-files", "-v"], { signal })).split("\n").some(line => /^[a-zS] /.test(line))) throw new Error("unsupported_index_flags");
   const head = (await git(real, ["rev-parse", "--verify", "HEAD^{commit}"], { signal })).trim();
-  const branch = (await git(real, ["symbolic-ref", "--quiet", "--short", "HEAD"], { signal }).catch(() => "")).trim() || null;
+  const branch = (await git(real, ["symbolic-ref", "--quiet", "--short", "HEAD"], { signal }).catch(ifGitFails(() => ""))).trim() || null;
   return { checkout: real, admin: path.join(real, ".git"), head, branch };
 }
 
 async function onRemote(base: string, commit: string, signal?: AbortSignal) {
-  const missing = await git(base, ["rev-list", "--max-count=1", commit, "--not", "--remotes=origin"], { signal }).catch(() => null);
+  const missing = await git(base, ["rev-list", "--max-count=1", commit, "--not", "--remotes=origin"], { signal }).catch(ifGitFails(() => null));
   return missing !== null && missing.trim() === "";
 }
 
 async function upstreamOf(clone: string, branch: string) {
-  const remote = (await git(clone, ["config", "--local", "--get", `branch.${branch}.remote`]).catch(() => "")).trim();
-  const merge = (await git(clone, ["config", "--local", "--get", `branch.${branch}.merge`]).catch(() => "")).trim();
+  const remote = (await git(clone, ["config", "--local", "--get", `branch.${branch}.remote`]).catch(ifGitFails(() => ""))).trim();
+  const merge = (await git(clone, ["config", "--local", "--get", `branch.${branch}.merge`]).catch(ifGitFails(() => ""))).trim();
   return remote === "origin" && merge.startsWith("refs/heads/") ? merge.slice("refs/heads/".length) : branch;
 }
 
@@ -256,18 +254,18 @@ async function planRefs(clone: { checkout: string; head: string; branch: string 
   }
   const names = new Set<string>();
   for (const { ref } of planned) {
-    await git(base, ["check-ref-format", ref]).catch(() => { throw new Error("unsupported_branch_name"); });
-    if (names.has(ref) || (await git(base, ["rev-parse", "--verify", "-q", ref]).catch(() => "")).trim()) throw new Error("nested_clone_ref_conflict");
+    await git(base, ["check-ref-format", ref]).catch(ifGitFails(() => { throw new Error("unsupported_branch_name"); }));
+    if (names.has(ref) || (await git(base, ["rev-parse", "--verify", "-q", ref]).catch(ifGitFails(() => ""))).trim()) throw new Error("nested_clone_ref_conflict");
     names.add(ref);
   }
   return planned;
 }
 
 async function assertNoBranchOnlyReflogHistory(clone: { checkout: string; admin: string; head: string }, signal?: AbortSignal) {
-  const local = (await git(clone.checkout, ["reflog", "show", "--all", "--format=%H %gD"], { signal }).catch(() => ""))
+  const local = (await git(clone.checkout, ["reflog", "show", "--all", "--format=%H %gD"], { signal }).catch(ifGitFails(() => "")))
     .split("\n").map(line => line.trim().split(" ")).filter(([sha, selector]) => SHA.test(sha ?? "") && /^refs\/(heads|tags)\//.test(selector ?? "")).map(([sha]) => sha!);
   if (local.length === 0) return;
-  const covered = [clone.head, ...shas(await git(clone.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(() => "")),
+  const covered = [clone.head, ...shas(await git(clone.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => ""))),
     ...shas((await fs.readFile(path.join(clone.admin, "ORIG_HEAD"), "utf8").catch(() => ""))),
     ...shas(await git(clone.checkout, ["for-each-ref", "--format=%(objectname)", "refs/heads"], { signal })),
     ...shas(await git(clone.checkout, ["for-each-ref", "--format=%(*objectname)", "refs/tags"], { signal })),
@@ -296,13 +294,13 @@ function cloneLockLocations(checkout: string, branch: string | null): GitExpirat
 
 async function fetchBase(base: string, repoUrl: string, resolveGitAuth: GitRemoteAuthProvider, signal?: AbortSignal) {
   const auth = await resolveGitAuth(repoUrl).catch(() => null);
-  await git(base, ["fetch", "--quiet", "--prune", "--no-write-fetch-head", "origin"], { auth, signal, timeout: FETCH_TIMEOUT_MS }).catch(() => undefined);
+  await git(base, ["fetch", "--quiet", "--prune", "--no-write-fetch-head", "origin"], { auth, network: true, signal, timeout: FETCH_TIMEOUT_MS }).catch(() => undefined);
 }
 
 async function deletePlannedRefs(base: string, refs: PlannedRef[]) {
   const held = (await git(base, ["worktree", "list", "--porcelain"])).split("\n").filter(line => line.startsWith("branch ")).map(line => line.slice(7));
   for (const { ref, commit } of [...refs].reverse()) {
-    if (held.includes(ref) || (await git(base, ["rev-parse", "--verify", "-q", ref]).catch(() => "")).trim() !== commit) continue;
+    if (held.includes(ref) || (await git(base, ["rev-parse", "--verify", "-q", ref]).catch(ifGitFails(() => ""))).trim() !== commit) continue;
     await git(base, ["update-ref", "-d", ref, commit]);
     const branch = ref.slice("refs/heads/".length);
     for (const key of ["remote", "merge"]) await git(base, ["config", "--local", "--unset-all", `branch.${branch}.${key}`]).catch(() => undefined);
@@ -468,7 +466,7 @@ export async function migrateNestedRepositoryClone(db: Db, snapshot: Workspace, 
           const captured = await captureRestorePoint({ cwd: inspected.checkout, upstreamCommits: boundary, signal,
             preserveCommits: await preservedCandidates(inspected.checkout, inspected.head, boundary, planned, signal) });
           const manifest = captured ? await importRestorePoint({ repositoryCwd: base, payload: captured.payload, signal }) : null;
-          const reflog = shas(await git(inspected.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(() => ""));
+          const reflog = shas(await git(inspected.checkout, ["reflog", "show", "--format=%H", "HEAD"], { signal }).catch(ifGitFails(() => "")));
           const original = (await fs.readFile(path.join(inspected.admin, "ORIG_HEAD"), "utf8").catch(() => "")).trim();
           const history = [inspected.head, ...reflog, ...(SHA.test(original) ? [original] : []), ...planned.map(ref => ref.commit)];
           const present = await presentCommits(base, history, signal);
@@ -503,10 +501,10 @@ export async function migrateNestedRepositoryClone(db: Db, snapshot: Workspace, 
           if (await historyKey(inspected.checkout, inspected.admin, signal) !== beforeHistory || await historyKey(staged, admin, signal) !== beforeHistory) {
             throw new Error("history_mismatch");
           }
-          const symbolic = (await git(staged, ["symbolic-ref", "--quiet", "HEAD"], { signal }).catch(() => "")).trim();
+          const symbolic = (await git(staged, ["symbolic-ref", "--quiet", "HEAD"], { signal }).catch(ifGitFails(() => ""))).trim();
           if (symbolic !== (result.branchName ? `refs/heads/${result.branchName}` : "")) throw new Error("branch_identity_changed");
           for (const ref of planned) {
-            if ((await git(base, ["rev-parse", "--verify", "-q", ref.ref], { signal }).catch(() => "")).trim() !== ref.commit) throw new Error("history_not_transferred");
+            if ((await git(base, ["rev-parse", "--verify", "-q", ref.ref], { signal }).catch(ifGitFails(() => ""))).trim() !== ref.commit) throw new Error("history_not_transferred");
           }
           await assertTransferredItems(inspected.checkout, staged, moves, linkedBases);
           const [current] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, row!.id));

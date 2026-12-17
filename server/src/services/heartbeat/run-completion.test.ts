@@ -1,3 +1,4 @@
+import { RepositoryBusyError } from "@paperclipai/adapter-utils/repository-lock";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -2317,6 +2318,21 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "managed_project_auth_check_unavailable" }),
         expect.objectContaining({ phase: "setup", error, projectAuthCheckRetry: scenario === "scheduled" ? "scheduled" : "not_scheduled" }));
     });
+
+  it.each([
+    ["itself", (error: Error) => error],
+    ["the cause of another error", (error: Error) => new Error("setup failed", { cause: error })],
+  ])("schedules a retry by itself when the task's Git repository stays in use and the error is %s", async (_name, wrap) => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    const error = new RepositoryBusyError(20_000);
+    await f.completion.failRunSetup(f.setup(wrap(error)));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "workspace_repository_busy",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(failedPreparationOwnsBoundedRetry(failed)).toBe(true);
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+  });
 
   it.each(["context_changed", "deadline_exceeded"] as const)("keeps a retryable %s provider answer a generic setup failure", async reason => {
     const f = await fixture();

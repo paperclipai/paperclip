@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RepositoryBusyError } from "@paperclipai/adapter-utils/repository-lock";
 import {
   applyRestorePoint,
   captureRestorePoint,
@@ -14,6 +15,13 @@ import {
   RestorePointSkip,
   sealRestorePoint,
 } from "../services/git-restore-point.ts";
+
+const busy = vi.hoisted(() => ({ command: null as string | null }));
+vi.mock("@paperclipai/adapter-utils/server-git", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paperclipai/adapter-utils/server-git")>();
+  return { ...actual, withServerGit: ((input, run, options) => busy.command !== null && input.args.includes(busy.command)
+    ? Promise.reject(new RepositoryBusyError(0)) : actual.withServerGit(input, run, options)) as typeof actual.withServerGit };
+});
 
 const identity = { companyId: "company-1", workspaceId: "workspace-1", restorePointId: "restore-1", generation: 1 };
 
@@ -56,6 +64,7 @@ describe("git restore points", () => {
   });
 
   afterEach(async () => {
+    busy.command = null;
     vi.unstubAllEnvs();
     await fs.rm(root, { recursive: true, force: true });
   });
@@ -170,6 +179,18 @@ describe("git restore points", () => {
     await importRestorePoint({ repositoryCwd: restored, payload: captured!.payload });
     await applyRestorePoint({ cwd: restored, manifest: captured!.manifest });
     expect(await read(restored, "notes.txt")).toBe("changed contents\n");
+  });
+
+  it.each(["reflog", "ORIG_HEAD^{commit}"])("makes no save when the repository is in use while %s is read, because commits would be missing from it", async (command) => {
+    await write(work, "only-in-reflog.txt", "work\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "only in the reflog");
+    git(work, "reset", "-q", "--hard", "HEAD~1");
+    await write(work, "later.txt", "later\n");
+    busy.command = command;
+    await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).rejects.toBeInstanceOf(RepositoryBusyError);
+    busy.command = null;
+    expect(await captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).not.toBeNull();
   });
 
   it("captures a small edit despite a long ordinary history", async () => {

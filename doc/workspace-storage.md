@@ -489,3 +489,32 @@ Database backups contain snapshot receipts, not S3 payloads or encryption keys.
 Disaster recovery requires the database, object store, and original master key.
 Unsaved live sandbox edits remain outside that saved-version guarantee. See
 [setup and explicit local import](workspace-storage.md#experimental-native-remote-workspace-storage).
+
+## Git commands of the server
+
+The server starts Git for task repositories only through `withServerGit`
+(`packages/adapter-utils/src/server-git.ts`) or `serverGit`
+(`server/src/services/server-git.ts`). `server-git-inventory.test.ts` fails when
+a new place starts Git in another way.
+
+Without `enableManagedSandboxOnly` the helper passes the arguments and the
+environment on unchanged. With it, the helper does three things:
+
+- **Settings.** It gives a fixed value to each repository setting that names a
+  program, a proxy, a certificate rule, or another address. It removes settings
+  that it does not know from the server's copy, and the run log names them. The
+  first version of the file stays in `saved-repository-settings` for 30 days.
+- **Lock.** Commands share one lock file for each repository, in
+  `locks/repositories`. A change of the settings file or a repair uses it alone.
+  After 20 seconds the caller gets `workspace_repository_busy`, and the run
+  starts again automatically. Use `ifGitFails` for a fallback value, so that a
+  repository in use never looks like an empty one.
+- **Repair.** Before a run, `prepareTaskRepository` replaces a repository that
+  Git cannot read. Commits come from the old repository first, then from the last
+  save, then from a new clone. If commits of a branch are lost, the work continues
+  on a new branch with the name `<old name>-new-<8 characters>`. The old Git folder
+  moves to `replaced-repositories`. It is removed after 30 days only if everything
+  in it was recovered.
+
+A fetch runs from a separate folder in `repository-fetches` and does not hold the
+lock.

@@ -3,6 +3,7 @@ import { setupCommandFailureResultJson } from "../services/workspace-setup-comma
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1453,6 +1454,23 @@ describe("realizeExecutionWorkspace", () => {
     for (const { authLookup, diagnostic } of results) expect(diagnostic).toEqual({ schemaVersion: 1,
       remoteLookup: "resolved", authLookup, fetch: "failed", fetchExitCode: 128,
       fetchFailureKind: "remote_ref_not_found", refResolution: "failed", refExitCode: 128 });
+  });
+
+  it("names a refused sign-in as the reason when commands run only in the managed sandbox", async () => {
+    const { repoRoot } = await createClonedRepoWithRemote();
+    const refusing = createServer((_request, response) => { response.writeHead(401, { "www-authenticate": "Basic realm=x" }).end(); });
+    await new Promise<void>((resolve) => refusing.listen(0, "127.0.0.1", resolve));
+    await runGit(repoRoot, ["remote", "set-url", "origin", `http://127.0.0.1:${(refusing.address() as { port: number }).port}/repo.git`]);
+    const endSettings = setManagedSandboxFloorSettings({ getExperimental: async () => ({ enableManagedSandboxOnly: true }) } as never);
+    try {
+      const error = await realizeWorktreeForTest(repoRoot, "absent-fixture", async () => ({
+        configArgs: ["-c", "credential.helper=!printf 'username=made-up\\npassword=made-up\\n'"], env: {}, source: "server_env",
+      })).catch((cause) => cause);
+      expect(readUnresolvedWorkspaceBaseRefDiagnostic(error)).toMatchObject({ fetch: "failed", fetchExitCode: 128, fetchFailureKind: "authentication_failed" });
+    } finally {
+      endSettings();
+      await new Promise((resolve) => refusing.close(resolve));
+    }
   });
 
   it.each([

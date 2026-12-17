@@ -1,3 +1,4 @@
+import { withRepositoryNotices, withServerRepositoriesHeld } from "./server-git.js";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { pointWorktreesToRun } from "./worktree-run-paths.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
@@ -326,6 +327,13 @@ const REFERENCED_SOURCE_IGNORE_SCAN_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 
 async function delay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+function repositoryFolders(repositories: NonNullable<GitWorkspaceSnapshot["repositories"]>, parent: string): string[] {
+  return repositories.flatMap((repository) => {
+    const folder = path.join(parent, repository.path);
+    return [folder, ...repositoryFolders(repository.snapshot.repositories ?? [], folder)];
+  });
 }
 
 /**
@@ -2061,7 +2069,9 @@ export async function prepareSandboxManagedRuntime(input: {
       // tasks never share scratch state.
       if (syncWorkspace) {
         outboundTasks.push(() =>
-          withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", async () => {
+          withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", () => withRepositoryNotices(
+            (message) => (input.onNotice ?? restoreSink)?.(message), () => withServerRepositoriesHeld(
+            [input.workspaceLocalDir, ...repositoryFolders(repositories, input.workspaceLocalDir)], async () => {
             // Each repository owns its Git history and merge. The parent baseline also
             // records child files so restart recovery has their original merge inputs.
             for (const repository of repositories) {
@@ -2385,7 +2395,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
               }
             }));
-          }), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
+          }, { retryDelaysMs: input.workspaceRestoreRetryDelaysMs }))), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
         );
       }
 
