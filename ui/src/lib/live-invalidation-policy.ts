@@ -222,6 +222,320 @@ export const TERMINAL_OR_RETRY_RUN_STATUSES = new Set([
   "cancelled",
 ]);
 
+const ATTENTION_FAILURE_OR_RETRY_RUN_STATUSES = new Set([
+  "failed",
+  "timed_out",
+  "scheduled_retry",
+]);
+
+const ATTENTION_TRACKED_RUN_STATUSES = new Set([
+  "running",
+  "succeeded",
+  "cancelled",
+]);
+
+const ATTENTION_HISTORY_CLOSED_STATUSES = new Set([
+  "done",
+  "cancelled",
+]);
+
+const ATTENTION_HISTORY_BOARD_ACTIONS = new Set([
+  "board.task.completed",
+  "board.task.cancelled",
+  "board.task.reopened",
+  "board.task.failed",
+]);
+
+const ATTENTION_TRIAGE_ACTIONS = new Set([
+  "inbox.dismissed",
+  "inbox.snoozed",
+  "inbox.restored",
+]);
+
+const CHAT_DECISION_PANEL_KINDS = [
+  "chat-handoffs",
+  "pending-questions",
+  "decision-receipts",
+] as const;
+
+function attentionItemMatchesHeartbeatRun(
+  item: Record<string, unknown>,
+  issueId: string | null,
+  agentId: string | null,
+  runId: string | null,
+): boolean {
+  const relatedIssue = readRecord(item.relatedIssue);
+  if (
+    issueId &&
+    relatedIssue &&
+    (readString(relatedIssue.id) === issueId || readString(relatedIssue.identifier) === issueId)
+  ) {
+    return true;
+  }
+
+  const subject = readRecord(item.subject);
+  const subjectKind = readString(subject?.kind);
+  const subjectId = readString(subject?.id);
+  const metadata = readRecord(subject?.metadata);
+  if (issueId) {
+    if ((subjectKind === "issue" && subjectId === issueId) || readString(metadata?.issueId) === issueId) {
+      return true;
+    }
+  }
+  if (runId) {
+    if ((subjectKind === "run" && subjectId === runId) || readString(metadata?.runId) === runId) {
+      return true;
+    }
+  }
+
+  const providerLimit = readRecord(item.providerLimit);
+  if (providerLimit) {
+    if (runId && readString(providerLimit.runId) === runId) return true;
+    if (agentId && readString(providerLimit.agentId) === agentId) return true;
+  }
+
+  const sourceKind = readString(item.sourceKind);
+  if (
+    agentId &&
+    (sourceKind === "failed_run" || sourceKind === "agent_error_alert" || subjectKind === "agent")
+  ) {
+    if (subjectId === agentId || readString(metadata?.agentId) === agentId) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Whether a `heartbeat.run.status` event can create or change an active
+ * attention item. Failure/retry statuses can create new `failed_run` /
+ * `providerLimit` cards; `running`/`succeeded`/`cancelled` runs only affect
+ * attention when they match an item already present in cached attention data.
+ */
+export function shouldRefreshAttentionForHeartbeatRun(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  companyId: string,
+  payload: Record<string, unknown>,
+): boolean {
+  const status = readString(payload.status);
+  if (!status) return false;
+  if (ATTENTION_FAILURE_OR_RETRY_RUN_STATUSES.has(status)) return true;
+  if (!ATTENTION_TRACKED_RUN_STATUSES.has(status)) return false;
+
+  const issueId = readString(payload.issueId);
+  const agentId = readString(payload.agentId);
+  const runId = readString(payload.runId);
+  if (!issueId && !agentId && !runId) return false;
+  if (typeof queryClient.getQueriesData !== "function") return false;
+
+  for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: queryKeys.attention(companyId) })) {
+    if (queryKey[2] === "history" || queryKey[3] === "run-history") continue;
+    const record = readRecord(data);
+    if (!record) continue;
+    if (Array.isArray(record.items)) {
+      for (const entry of record.items) {
+        const item = readRecord(entry);
+        if (item && attentionItemMatchesHeartbeatRun(item, issueId, agentId, runId)) {
+          return true;
+        }
+      }
+    }
+    if (issueId && Array.isArray(record.taskIds) && record.taskIds.includes(issueId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isIssueStatusCloseOrReopenDetails(details: Record<string, unknown> | null): boolean {
+  if (!details) return false;
+  if (details.reopened === true) return true;
+  const status = readString(details.status);
+  if (status && ATTENTION_HISTORY_CLOSED_STATUSES.has(status)) return true;
+  const statusFrom = readString(details.statusFrom);
+  if (statusFrom && ATTENTION_HISTORY_CLOSED_STATUSES.has(statusFrom)) return true;
+  const previous = readRecord(details._previous);
+  const previousStatus = readString(previous?.status);
+  if (previousStatus && ATTENTION_HISTORY_CLOSED_STATUSES.has(previousStatus)) return true;
+  return false;
+}
+
+/**
+ * Whether a decision-projection activity event can add or modify a resolved /
+ * triaged entry in `attention/history`. Routine `issue.created`,
+ * `issue.conversation_session_started`, and non-resolution `issue.updated`
+ * events leave `attention/history` untouched.
+ */
+export function shouldInvalidateAttentionHistory(payload: Record<string, unknown>): boolean {
+  const entityType = readString(payload.entityType);
+  const action = readString(payload.action);
+  const details = readRecord(payload.details);
+
+  if (entityType === "decision") return true;
+  if (entityType === "approval") return action !== "approval.created";
+  if (entityType === "join_request") return action !== "join_request.created";
+  if (entityType === "budget_incident") {
+    return action === "budget.incident_resolved" || Boolean(action?.includes("resolved"));
+  }
+  if (action && ATTENTION_TRIAGE_ACTIONS.has(action)) return true;
+  if (action?.startsWith("attention.")) return true;
+  if (typeof details?.handledForUserId === "string") return true;
+  if (
+    action?.startsWith("issue.thread_interaction_") &&
+    action !== "issue.thread_interaction_created" &&
+    action !== "issue.thread_interaction_updated"
+  ) {
+    return true;
+  }
+  if (action === "issue.recovery_action_resolved" || action === "issue.provider_limit_retry_settled") {
+    return true;
+  }
+  if (entityType === "issue") {
+    if (action === "issue.deleted") return true;
+    if (action && ATTENTION_HISTORY_BOARD_ACTIONS.has(action)) return true;
+    if (action === "issue.updated") return isIssueStatusCloseOrReopenDetails(details);
+  }
+  return false;
+}
+
+/**
+ * Whether a decision-projection activity event should invalidate attention
+ * immediately (bypassing the 5-second background throttle): direct user
+ * actions, new/resolved questions, approvals, decisions, join requests,
+ * budget alerts, and attention triage mutations.
+ */
+export function isImmediateAttentionActivityEvent(
+  payload: Record<string, unknown>,
+  currentActor: { userId: string | null; agentId: string | null },
+): boolean {
+  if (isDirectAttentionLiveEvent({ type: "activity.logged", payload }, currentActor)) {
+    return true;
+  }
+  const entityType = readString(payload.entityType);
+  const action = readString(payload.action);
+  const actorType = readString(payload.actorType);
+  const actorId = readString(payload.actorId);
+  const details = readRecord(payload.details);
+
+  if (actorType === "user" && !!currentActor.userId && actorId === currentActor.userId) {
+    return true;
+  }
+  if (
+    entityType === "decision" ||
+    entityType === "approval" ||
+    entityType === "join_request" ||
+    entityType === "budget_incident" ||
+    entityType === "budget_policy"
+  ) {
+    return true;
+  }
+  if (action && ATTENTION_TRIAGE_ACTIONS.has(action)) return true;
+  if (action?.startsWith("attention.")) return true;
+  if (action?.startsWith("issue.thread_interaction_")) return true;
+  if (typeof details?.handledForUserId === "string") return true;
+  return false;
+}
+
+function panelItemsContainIssue(items: unknown[], issueId: string): boolean {
+  for (const entry of items) {
+    const record = readRecord(entry);
+    if (!record) continue;
+    if (
+      readString(record.id) === issueId ||
+      readString(record.identifier) === issueId ||
+      readString(record.issueId) === issueId ||
+      readString(record.issueIdentifier) === issueId
+    ) {
+      return true;
+    }
+    const relatedIssue = readRecord(record.relatedIssue);
+    if (
+      relatedIssue &&
+      (readString(relatedIssue.id) === issueId || readString(relatedIssue.identifier) === issueId)
+    ) {
+      return true;
+    }
+    const subject = readRecord(record.subject);
+    if (subject) {
+      if (readString(subject.id) === issueId) return true;
+      const metadata = readRecord(subject.metadata);
+      if (readString(metadata?.issueId) === issueId) return true;
+    }
+  }
+  return false;
+}
+
+function cachedChatPanelTracksIssue(data: unknown, issueId: string): boolean {
+  if (Array.isArray(data)) {
+    return panelItemsContainIssue(data, issueId);
+  }
+  const record = readRecord(data);
+  if (!record) return false;
+  if (Array.isArray(record.items) && panelItemsContainIssue(record.items, issueId)) {
+    return true;
+  }
+  if (Array.isArray(record.pages)) {
+    for (const page of record.pages) {
+      const pageRecord = readRecord(page);
+      if (pageRecord && Array.isArray(pageRecord.items) && panelItemsContainIssue(pageRecord.items, issueId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Determine whether chat decision-panel invalidations (`chat-handoffs`,
+ * `pending-questions`, `decision-receipts`) can be safely scoped to specific
+ * cached parent chat IDs. Falls back to `{ scoped: false }` whenever the
+ * owning chat cannot be proven (e.g. a brand-new linked task on an
+ * authenticated socket whose `details` were stripped) so parent chats never
+ * miss a child-task handoff question or receipt.
+ */
+export function resolveTargetChatIdsForDecisionPanels(
+  queryClient: Pick<QueryClient, "getQueriesData">,
+  payload: Record<string, unknown>,
+  subtaskParents?: string[],
+): { scoped: boolean; chatIds: Set<string> } {
+  const entityType = readString(payload.entityType);
+  const entityId = readString(payload.entityId);
+  const action = readString(payload.action);
+  const details = readRecord(payload.details);
+  const chatIds = new Set<string>();
+
+  if (action === "issue.conversation_session_started" && entityId) {
+    chatIds.add(entityId);
+    return { scoped: true, chatIds };
+  }
+
+  const conversationIssueId = readString(details?.conversationIssueId);
+  if (conversationIssueId) chatIds.add(conversationIssueId);
+  const parentId = readString(details?.parentId);
+  if (parentId) chatIds.add(parentId);
+  if (subtaskParents) {
+    for (const id of subtaskParents) {
+      if (id) chatIds.add(id);
+    }
+  }
+
+  const candidateIssueId = entityType === "issue" ? entityId : readString(details?.issueId);
+  if (candidateIssueId && typeof queryClient.getQueriesData === "function") {
+    for (const kind of CHAT_DECISION_PANEL_KINDS) {
+      for (const [queryKey, data] of queryClient.getQueriesData({ queryKey: ["issues", kind] })) {
+        const chatIssueId = readString(queryKey[2]);
+        if (!chatIssueId) continue;
+        if (chatIssueId === candidateIssueId || cachedChatPanelTracksIssue(data, candidateIssueId)) {
+          chatIds.add(chatIssueId);
+        }
+      }
+    }
+  }
+
+  return { scoped: chatIds.size > 0, chatIds };
+}
+
 export function readRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return null;

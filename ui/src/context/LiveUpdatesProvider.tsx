@@ -15,6 +15,7 @@ import {
   isAmbientCompanyQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
+  isImmediateAttentionActivityEvent,
   isInboxMineLocation,
   isInboxMineQueryKey,
   issueListBroadcastExclusions,
@@ -22,8 +23,11 @@ import {
   isVisibleRowDetailRelationAction,
   readRecord,
   readString,
+  resolveTargetChatIdsForDecisionPanels,
+  shouldInvalidateAttentionHistory,
   shouldReconcileOnInitialHealthyOpen,
   shouldRefreshAgentsListForHeartbeat,
+  shouldRefreshAttentionForHeartbeatRun,
   shouldRefreshInboxMineForHeartbeat,
   shouldRefreshOnboardingFirstTask,
   shouldRefreshStarPromptDone,
@@ -1534,6 +1538,249 @@ function clearPendingCostsInvalidations(
   byCompany.clear();
 }
 
+const ATTENTION_INVALIDATION_THROTTLE_MS = 5_000;
+type AttentionInvalidationState = {
+  lastInvalidatedAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  pendingClient: ReturnType<typeof useQueryClient> | null;
+  pendingIncludeHistory: boolean;
+  awaitingSettle: boolean;
+  generation: number;
+};
+const attentionInvalidations = new WeakMap<object, Map<string, AttentionInvalidationState>>();
+
+function isNonHistoryAttentionQuery(query: { queryKey: readonly unknown[] }): boolean {
+  return query.queryKey[2] !== "history";
+}
+
+function invalidateAttentionCache(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  includeHistory: boolean,
+) {
+  if (includeHistory) {
+    void queryClient.invalidateQueries(
+      { queryKey: queryKeys.attention(companyId) },
+      { cancelRefetch: false },
+    );
+    return;
+  }
+  void queryClient.invalidateQueries(
+    {
+      queryKey: queryKeys.attention(companyId),
+      predicate: isNonHistoryAttentionQuery,
+    },
+    { cancelRefetch: false },
+  );
+}
+
+function inspectAttentionQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  includeHistory: boolean,
+): { hasFetching: boolean; fetchingPromises: Array<Promise<unknown>>; latestUpdatedAt: number } {
+  if (typeof queryClient.getQueryCache !== "function") {
+    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+  }
+  const cache = queryClient.getQueryCache();
+  if (!cache || typeof cache.findAll !== "function") {
+    return { hasFetching: false, fetchingPromises: [], latestUpdatedAt: 0 };
+  }
+  const queries = cache.findAll({ queryKey: queryKeys.attention(companyId) });
+  let hasFetching = false;
+  const fetchingPromises: Array<Promise<unknown>> = [];
+  let latestUpdatedAt = 0;
+  for (const query of queries) {
+    if (!includeHistory && query.queryKey[2] === "history") continue;
+    if (query.state.fetchStatus === "fetching") {
+      hasFetching = true;
+      if (query.promise) {
+        fetchingPromises.push(query.promise);
+      }
+    }
+    const hasObservers =
+      typeof query.getObserversCount !== "function" || query.getObserversCount() > 0;
+    if (hasObservers && query.state.dataUpdatedAt > latestUpdatedAt) {
+      latestUpdatedAt = query.state.dataUpdatedAt;
+    }
+  }
+  return { hasFetching, fetchingPromises, latestUpdatedAt };
+}
+
+function getOrCreateAttentionInvalidationState(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+): { byCompany: Map<string, AttentionInvalidationState>; state: AttentionInvalidationState } {
+  const storeKey = getCostsInvalidationStoreKey(queryClient);
+  let byCompany = attentionInvalidations.get(storeKey);
+  if (!byCompany) {
+    byCompany = new Map();
+    attentionInvalidations.set(storeKey, byCompany);
+  }
+  let state = byCompany.get(companyId);
+  if (!state) {
+    state = {
+      lastInvalidatedAt: 0,
+      timer: null,
+      pendingClient: null,
+      pendingIncludeHistory: false,
+      awaitingSettle: false,
+      generation: 0,
+    };
+    byCompany.set(companyId, state);
+  }
+  return { byCompany, state };
+}
+
+function invalidateAttentionImmediate(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  includeHistory: boolean,
+) {
+  const { state } = getOrCreateAttentionInvalidationState(queryClient, companyId);
+  const mergedIncludeHistory = includeHistory || state.pendingIncludeHistory;
+  state.generation += 1;
+  state.awaitingSettle = false;
+  state.pendingIncludeHistory = false;
+  if (state.timer !== null) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  state.pendingClient = null;
+  state.lastInvalidatedAt = Date.now();
+  invalidateAttentionCache(queryClient, companyId, mergedIncludeHistory);
+}
+
+function scheduleAttentionInvalidation(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  options?: { includeHistory?: boolean },
+) {
+  const includeHistory = options?.includeHistory === true;
+  const { byCompany, state } = getOrCreateAttentionInvalidationState(queryClient, companyId);
+
+  const now = Date.now();
+  const { hasFetching, latestUpdatedAt } = inspectAttentionQueries(
+    queryClient,
+    companyId,
+    includeHistory || state.pendingIncludeHistory,
+  );
+  const lastRefresh = Math.max(latestUpdatedAt, state.lastInvalidatedAt);
+  const remainingMs = hasFetching
+    ? ATTENTION_INVALIDATION_THROTTLE_MS
+    : Math.max(0, lastRefresh + ATTENTION_INVALIDATION_THROTTLE_MS - now);
+
+  if (remainingMs === 0 && state.timer === null && !state.awaitingSettle) {
+    const mergedIncludeHistory = includeHistory || state.pendingIncludeHistory;
+    state.pendingIncludeHistory = false;
+    state.lastInvalidatedAt = now;
+    invalidateAttentionCache(queryClient, companyId, mergedIncludeHistory);
+    return;
+  }
+
+  state.pendingClient = queryClient;
+  state.pendingIncludeHistory = state.pendingIncludeHistory || includeHistory;
+  if (state.timer !== null || state.awaitingSettle) return;
+
+  const flushAttentionInvalidation = () => {
+    const clientToInvalidate = state.pendingClient ?? queryClient;
+    const includeHistoryOnFlush = state.pendingIncludeHistory;
+    const { fetchingPromises } = inspectAttentionQueries(
+      clientToInvalidate,
+      companyId,
+      includeHistoryOnFlush,
+    );
+    if (fetchingPromises.length > 0) {
+      // Keep the refresh pending until the in-flight slow attention read
+      // settles so it is neither cancelled nor allowed to hide newer events.
+      state.awaitingSettle = true;
+      const gen = state.generation;
+      void Promise.allSettled(fetchingPromises).then(() => {
+        if (byCompany.get(companyId) !== state || state.generation !== gen) return;
+        state.awaitingSettle = false;
+        const settledClient = state.pendingClient ?? clientToInvalidate;
+        const settledIncludeHistory = state.pendingIncludeHistory;
+        state.pendingClient = null;
+        state.pendingIncludeHistory = false;
+        state.lastInvalidatedAt = Date.now();
+        invalidateAttentionCache(settledClient, companyId, settledIncludeHistory);
+      });
+      return;
+    }
+    state.pendingClient = null;
+    state.pendingIncludeHistory = false;
+    state.lastInvalidatedAt = Date.now();
+    invalidateAttentionCache(clientToInvalidate, companyId, includeHistoryOnFlush);
+  };
+
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    flushAttentionInvalidation();
+  }, remainingMs);
+}
+
+function clearPendingAttentionInvalidations(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId?: string | null,
+) {
+  const storeKey = getCostsInvalidationStoreKey(queryClient);
+  const byCompany = attentionInvalidations.get(storeKey);
+  if (!byCompany) return;
+  if (companyId) {
+    const state = byCompany.get(companyId);
+    if (!state) return;
+    state.generation += 1;
+    state.awaitingSettle = false;
+    state.pendingIncludeHistory = false;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.pendingClient = null;
+    byCompany.delete(companyId);
+    return;
+  }
+  for (const state of byCompany.values()) {
+    state.generation += 1;
+    state.awaitingSettle = false;
+    state.pendingIncludeHistory = false;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.pendingClient = null;
+  }
+  byCompany.clear();
+}
+
+function invalidateChatDecisionPanels(
+  queryClient: ReturnType<typeof useQueryClient>,
+  payload: Record<string, unknown>,
+  subtaskParents?: string[],
+) {
+  const { scoped, chatIds } = resolveTargetChatIdsForDecisionPanels(
+    queryClient,
+    payload,
+    subtaskParents,
+  );
+  const panelPrefixes = [
+    ["issues", "decision-receipts"],
+    ["issues", "chat-handoffs"],
+    ["issues", "pending-questions"],
+  ] as const;
+  if (scoped) {
+    const predicate = (query: { queryKey: readonly unknown[] }) =>
+      typeof query.queryKey[2] === "string" && chatIds.has(query.queryKey[2]);
+    for (const queryKey of panelPrefixes) {
+      queryClient.invalidateQueries({ queryKey, predicate }, { cancelRefetch: false });
+    }
+    return;
+  }
+  for (const queryKey of panelPrefixes) {
+    queryClient.invalidateQueries({ queryKey }, { cancelRefetch: false });
+  }
+}
+
 const ISSUE_DOCUMENT_ACTIVITY_ACTIONS = new Set([
   "issue.document_created",
   "issue.document_updated",
@@ -2189,7 +2436,6 @@ function invalidateActivityQueries(
     action === "issue.provider_limit_retry_settled" ||
     action === "issue.recovery_action_resolved" ||
     action === "issue.retry_requested" ||
-    action === "issue.conversation_session_started" ||
     (entityType === "issue" &&
       (["issue.created", "issue.updated", "issue.deleted"].includes(action ?? "") ||
         (!!action && BOARD_DECISION_PROJECTION_ACTIONS.has(action))));
@@ -2210,16 +2456,21 @@ function invalidateActivityQueries(
         cancelAttention: !options?.calmAttention,
       });
     }
-    queryClient.invalidateQueries({ queryKey: queryKeys.attention(companyId) }, { cancelRefetch: false });
+    const includeHistory = shouldInvalidateAttentionHistory(payload);
+    if (isImmediateAttentionActivityEvent(payload, currentActor)) {
+      invalidateAttentionImmediate(queryClient, companyId, includeHistory);
+    } else {
+      scheduleAttentionInvalidation(queryClient, companyId, { includeHistory });
+    }
     queryClient.invalidateQueries({ queryKey: ["decisions", companyId] });
     queryClient.invalidateQueries({ queryKey: queryKeys.decisionQueues.list(companyId) });
     const chatTaskPanelsUnchanged = payload.chatTaskPanelsUnchanged === true && entityType === "issue" &&
       (action === "issue.updated" || action === "issue.status_decision_recorded");
     if (!chatTaskPanelsUnchanged) {
-      queryClient.invalidateQueries({ queryKey: ["issues", "decision-receipts"] });
-      queryClient.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] });
-      queryClient.invalidateQueries({ queryKey: ["issues", "pending-questions"] });
+      invalidateChatDecisionPanels(queryClient, payload, subtaskParents);
     }
+  } else if (action === "issue.conversation_session_started") {
+    invalidateChatDecisionPanels(queryClient, payload, subtaskParents);
   }
   const ownActorActivity =
     (actorType === "user" &&
@@ -2784,14 +3035,8 @@ function handleLiveEvent(
     markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
-      if (!unchangedActiveStatus && ["scheduled_retry", "running", "succeeded", "failed", "timed_out", "cancelled"].includes(runStatus)) {
-        void queryClient.invalidateQueries(
-          {
-            queryKey: queryKeys.attention(expectedCompanyId),
-            predicate: (query) => query.queryKey[2] !== "history",
-          },
-          { cancelRefetch: false },
-        );
+      if (!unchangedActiveStatus && shouldRefreshAttentionForHeartbeatRun(queryClient, expectedCompanyId, payload)) {
+        scheduleAttentionInvalidation(queryClient, expectedCompanyId, { includeHistory: false });
       }
       if (TERMINAL_OR_RETRY_RUN_STATUSES.has(runStatus)) {
         const issueId = readString(payload.issueId);
@@ -2953,18 +3198,24 @@ export const __liveUpdatesTestUtils = {
   isAmbientCompanyQueryKey,
   isAttentionSurfaceLocation,
   isDirectAttentionLiveEvent,
+  isImmediateAttentionActivityEvent,
   isInboxMineLocation,
   isInboxMineQueryKey,
   applyAgentStatusToList,
   classifyInboxMineActivityRefresh,
   classifyInboxMineHeartbeatRefresh,
   resolveInboxMineEventUrgency,
+  resolveTargetChatIdsForDecisionPanels,
+  shouldInvalidateAttentionHistory,
   shouldReconcileOnInitialHealthyOpen,
   shouldRefreshAgentsListForHeartbeat,
+  shouldRefreshAttentionForHeartbeatRun,
   shouldRefreshInboxMineForHeartbeat,
   MENTION_POOL_REFRESH_WINDOW_MS,
   TASK_INDEX_REFRESH_WINDOW_MS,
+  ATTENTION_INVALIDATION_THROTTLE_MS,
   COSTS_INVALIDATION_THROTTLE_MS,
+  clearPendingAttentionInvalidations,
   clearPendingCostsInvalidations,
   buildActivityToast,
   applyRunLifecycleToCompanyLiveRuns,
@@ -3080,6 +3331,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   useEffect(
     () => () => {
       invalidationBatcher.dispose();
+      clearPendingAttentionInvalidations(queryClient, liveCompanyId);
       clearPendingCostsInvalidations(queryClient, liveCompanyId);
     },
     [invalidationBatcher, queryClient, liveCompanyId],
@@ -3113,6 +3365,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       wasHidden.current = true;
       hasNeededSocketRecovery.current = true;
       invalidationBatcher.dispose();
+      clearPendingAttentionInvalidations(queryClient, liveCompanyId);
       clearPendingCostsInvalidations(queryClient, liveCompanyId);
       return;
     }
@@ -3305,6 +3558,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(connectTimer);
       clearReconnect();
       stopPolling();
+      clearPendingAttentionInvalidations(queryClient, liveCompanyId);
       clearPendingCostsInvalidations(queryClient, liveCompanyId);
       const activeSocket = socket;
       socket = null;
