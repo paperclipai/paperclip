@@ -395,6 +395,43 @@ describe("aiProviderPluginService catalog cache & managed-connection fast path",
     expect((await svc.listProviders())[0]?.available).toBe(false);
   });
 
+  it("does not cache stale catalog responses that resolve after an in-flight onConfigApplied invalidation", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "test.inflight-config-race";
+    const pendingBeforeConfig = deferred<AiProviderCatalogResult>();
+    let rpcCount = 0;
+
+    const wm = makeWorkerManager({
+      call: async () => {
+        rpcCount += 1;
+        if (rpcCount === 1) return pendingBeforeConfig.promise;
+        return makeCatalog("post-config");
+      },
+    });
+    wm.setRunning(pluginId, true);
+    const { db } = makeFakeDb([
+      { id: pluginId, pluginKey, status: "ready", manifestJson: makeManifest(pluginKey) },
+    ]);
+    const svc = aiProviderPluginService(db, wm.manager);
+
+    // Start fetch before configuration changes
+    const staleRequest = svc.listProviders();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(wm.callSpy).toHaveBeenCalledTimes(1);
+
+    // Config changes while the first catalog RPC is still pending (same worker handle)
+    wm.emitConfigApplied();
+
+    // The older RPC now resolves with pre-config models; it must not populate the cache
+    pendingBeforeConfig.resolve(makeCatalog("pre-config"));
+    expect((await staleRequest)[0]?.defaultModel).toBe("pre-config");
+
+    // Next read must fetch fresh post-config catalog rather than returning cached pre-config result
+    const afterConfig = await svc.listProviders();
+    expect(afterConfig[0]?.defaultModel).toBe("post-config");
+    expect(wm.callSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("evicts oldest catalog entries when maxEntries is exceeded", async () => {
     const pluginA = randomUUID();
     const pluginB = randomUUID();

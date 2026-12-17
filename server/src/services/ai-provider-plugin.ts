@@ -60,6 +60,7 @@ type CatalogCacheEntry =
 interface WorkerManagerCatalogCache {
   entries: Map<string, CatalogCacheEntry>;
   inFlight: Map<string, Promise<AiProviderCatalogResult>>;
+  generation: number;
 }
 
 interface ManagedProvisionedEntry extends AiProviderPluginManagedConnection {
@@ -86,16 +87,19 @@ function getWorkerCatalogCache(workerManager: PluginWorkerManager): WorkerManage
     cache = {
       entries: new Map(),
       inFlight: new Map(),
+      generation: 0,
     };
     workerCatalogCaches.set(workerManager, cache);
     if (typeof workerManager.onConfigApplied === "function") {
       workerManager.onConfigApplied(() => {
+        cache!.generation += 1;
         cache!.entries.clear();
         cache!.inFlight.clear();
       });
     }
     if (typeof workerManager.onWorkerReady === "function") {
       workerManager.onWorkerReady((pluginId) => {
+        cache!.generation += 1;
         cache!.entries.delete(pluginId);
         cache!.inFlight.delete(pluginId);
       });
@@ -108,6 +112,7 @@ export function invalidateAiProviderCatalogCache(workerManager: PluginWorkerMana
   if (!workerManager) return;
   const cache = workerCatalogCaches.get(workerManager);
   if (!cache) return;
+  cache.generation += 1;
   if (pluginId) {
     cache.entries.delete(pluginId);
     cache.inFlight.delete(pluginId);
@@ -231,6 +236,11 @@ export function aiProviderPluginService(
     workerHandle: unknown,
     staleFallback?: Extract<CatalogCacheEntry, { kind: "available" }>,
   ): Promise<AiProviderCatalogResult> {
+    const startGeneration = cache.generation;
+    const canPersistResult = () =>
+      cache.generation === startGeneration
+      && Boolean(workerManager?.isRunning(pluginId))
+      && currentWorkerHandle(pluginId) === workerHandle;
     const task = (async (): Promise<AiProviderCatalogResult> => {
       try {
         const raw = await withTimeout(
@@ -239,8 +249,6 @@ export function aiProviderPluginService(
           "Timed out loading AI provider catalog",
         );
         const parsed = aiProviderCatalogResultSchema.safeParse(raw);
-        const stillSameWorker =
-          Boolean(workerManager?.isRunning(pluginId)) && currentWorkerHandle(pluginId) === workerHandle;
         if (!parsed.success) {
           logger.warn({ pluginId }, "AI provider plugin returned an invalid catalog payload");
           const fallback: AiProviderCatalogResult = {
@@ -248,7 +256,7 @@ export function aiProviderPluginService(
             reason: "The AI provider returned an invalid catalog.",
             models: [],
           };
-          if (stillSameWorker) {
+          if (canPersistResult()) {
             const nowMs = catalogNow();
             if (staleFallback && nowMs - staleFallback.fetchedAtMs < catalogStaleTtlMs) {
               staleFallback.nextRetryAtMs = nowMs + catalogFailureBackoffMs;
@@ -263,7 +271,7 @@ export function aiProviderPluginService(
           }
           return fallback;
         }
-        if (stillSameWorker) {
+        if (canPersistResult()) {
           if (parsed.data.available) {
             setBoundedEntry(
               cache.entries,
@@ -288,9 +296,7 @@ export function aiProviderPluginService(
           reason: "The AI provider is temporarily unavailable.",
           models: [],
         };
-        const stillSameWorker =
-          Boolean(workerManager?.isRunning(pluginId)) && currentWorkerHandle(pluginId) === workerHandle;
-        if (stillSameWorker) {
+        if (canPersistResult()) {
           const nowMs = catalogNow();
           if (staleFallback && nowMs - staleFallback.fetchedAtMs < catalogStaleTtlMs) {
             staleFallback.nextRetryAtMs = nowMs + catalogFailureBackoffMs;
