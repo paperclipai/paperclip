@@ -8443,6 +8443,7 @@ async function verifyStagedAttachmentRestart(input: {
   db: Db; execution: NativeExecutionInput; restartRecovery?: NativeRestartRecoveryClaim;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
+  toolRefreshOnResume?: boolean;
 }, expected?: NativeStagedAttachmentRecovery,
 check: NativeStagedAttachmentCheck = "restart_proof"): Promise<NativeStagedAttachmentRecovery | null> {
   const root = scopedRunnerdStateRoot(input.execution);
@@ -8475,10 +8476,15 @@ check: NativeStagedAttachmentCheck = "restart_proof"): Promise<NativeStagedAttac
   if (!current || current.status !== "running") runRefusals.push("run_not_running");
   if (!header) runRefusals.push("checkpoint_header_missing");
   if (!current || current.status !== "running" || !header) return deny(runRefusals);
+  const persistedToolRefreshOnResume = record(current.runnerProfileJson).nativeToolRefreshOnResume === true;
+  const toolRefreshOnResume =
+    input.toolRefreshOnResume === undefined
+      ? persistedToolRefreshOnResume
+      : input.toolRefreshOnResume && persistedToolRefreshOnResume;
   const verified = await resolveNativeStagedAttachmentRecovery({ db: input.db, currentRun: current, header,
     expectedTarget: staged.targetIdentity,
-    matchesExecution: (previous, execution) => nativeSessionScopeKey(previous) === nativeSessionScopeKey(execution) &&
-      nativeSessionConfigDigest(previous, "remote") === nativeSessionConfigDigest(execution, "remote"),
+    toolRefreshOnResume,
+    matchesExecution: (previous, execution) => matchesStagedAttachmentExecution(previous, execution, toolRefreshOnResume),
   });
   if (!verified) return deny(["recovery_unresolved"]);
   const executionSha256 = nativeSha256(input.execution);
@@ -8638,6 +8644,32 @@ function matchesRemoteWarmExecution(
   return toolRefreshOnResume === true && "runtimeContext" in previous && "runtimeContext" in current &&
     nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
     nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext }, "remote") === currentDigest;
+}
+
+function matchesStagedAttachmentExecution(
+  previous: NativeExecutionInput,
+  current: NativeExecutionInput,
+  toolRefreshOnResume?: boolean,
+): boolean {
+  if (matchesRemoteWarmExecution(previous, current, toolRefreshOnResume)) return true;
+  // Managed remote workspaces (executionWorkspaceId !== runId) get a new
+  // per-sandbox remoteCwd when a follow-up resumes on a newly created sandbox.
+  // Continuity is already scoped to executionWorkspaceId by nativeSessionScopeKey
+  // and rebindNativeSessionCheckpoint, and target.remoteCwd is bound separately
+  // to the claimed sandbox lease.
+  const managedSameWorkspace =
+    previous.binding.executionWorkspaceId !== previous.binding.runId &&
+    current.binding.executionWorkspaceId !== current.binding.runId &&
+    previous.binding.executionWorkspaceId === current.binding.executionWorkspaceId &&
+    typeof previous.workspace.cwd === "string" &&
+    typeof current.workspace.cwd === "string" &&
+    previous.workspace.cwd !== current.workspace.cwd;
+  if (!managedSameWorkspace) return false;
+  return matchesRemoteWarmExecution(
+    { ...previous, workspace: { ...previous.workspace, cwd: current.workspace.cwd } } as NativeExecutionInput,
+    current,
+    toolRefreshOnResume,
+  );
 }
 
 export function nativeControllerMigrationDescriptor(execution: NativeExecutionInput, recordedToolContractFingerprint: unknown) {
@@ -19456,7 +19488,9 @@ async function createRunnerdBackendWithinSessionClaim(
   const recoveryUsage = input.onAccountingEvent && recoveryUsageIdentity
     ? createNativeRecoveryUsageDelivery({
         db: input.db, execution: input.execution, sourceIdentity: { ...recoveryUsageIdentity },
-        matchesExecution: previous => input.remoteWarmRecovery
+        matchesExecution: previous => stagedRecovery
+          ? matchesStagedAttachmentExecution(previous, input.execution, stagedRecovery.toolRefreshOnResume)
+          : input.remoteWarmRecovery
           ? matchesRemoteWarmExecution(previous, input.execution, input.toolRefreshOnResume)
           : nativeSessionScopeKey(previous) === nativeSessionScopeKey(input.execution) &&
             nativeSessionConfigDigest(previous, target.kind) === nativeSessionConfigDigest(input.execution, target.kind),
