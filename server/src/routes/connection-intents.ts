@@ -58,8 +58,7 @@ export function runtimeConnectionIntentRoutes(db: Db) {
     }));
   });
 
-  router.get("/mcp/runtime-tools", async (req, res) => {
-    await service.validate(runtimeClaims(req));
+  router.get("/mcp/runtime-tools", (_req, res) => {
     res.set("Allow", "POST").status(405).end();
   });
 
