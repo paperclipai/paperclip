@@ -4,7 +4,7 @@ import { withFreshAuthorizationReads } from "../services/authorization-read-scop
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
-import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import { aiConnectionMetadataSchema, aiConnectionRouterPluginKey, aiProviderPluginSlug, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -367,6 +367,41 @@ export function toolAccessRoutes(
   const policySvc = toolAccessPolicyService(db);
   const connectionIntents = connectionIntentService(db);
   const aiProviderPlugins = aiProviderPluginService(db, options.pluginWorkerManager);
+  function isHiddenManagedAiConnection(
+    connection: { connectionPurpose?: string | null; config?: unknown },
+    hiddenKeys: ReadonlySet<string>,
+    hiddenSlugs: ReadonlySet<string>,
+  ): boolean {
+    if (hiddenKeys.size === 0 && hiddenSlugs.size === 0) return false;
+    if (connection.connectionPurpose !== "ai") return false;
+    const rawConfig = connection.config;
+    if (!rawConfig || typeof rawConfig !== "object") return false;
+    const config = rawConfig as Record<string, unknown>;
+    const sourceTemplateKey = config.sourceTemplateKey;
+    if (typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey)) {
+      return true;
+    }
+    const aiMeta = aiConnectionMetadataSchema.safeParse(config.ai);
+    return Boolean(
+      aiMeta.success
+      && aiMeta.data.routing?.kind === "plugin"
+      && aiMeta.data.routing.pluginKey
+      && hiddenKeys.has(aiMeta.data.routing.pluginKey),
+    );
+  }
+  function isHiddenManagedAiApplication(
+    application: { applicationKey?: string | null; metadata?: Record<string, unknown> | null },
+    hiddenSlugs: ReadonlySet<string>,
+  ): boolean {
+    if (hiddenSlugs.size === 0) return false;
+    if (typeof application.applicationKey === "string") {
+      for (const slug of hiddenSlugs) {
+        if (application.applicationKey === `app-gallery:${slug}`) return true;
+      }
+    }
+    const sourceTemplateKey = application.metadata?.sourceTemplateKey;
+    return typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey);
+  }
 
   async function isConnectionIntent(interactionId: string | null | undefined) {
     if (!interactionId) return false;
@@ -2103,8 +2138,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.listAppsNeedingAttention(companyId);
-    const apps = await filterConnectionManagementRows(db, req, "connections:read", result.apps, row => ({ connectionId: row.connection.id }));
+    const [result, hiddenKeys] = await Promise.all([
+      svc.listAppsNeedingAttention(companyId),
+      aiProviderPlugins.hiddenPluginKeys(),
+    ]);
+    const hiddenSlugs = new Set(Array.from(hiddenKeys, aiProviderPluginSlug));
+    const filteredApps = result.apps.filter(
+      (row) => !isHiddenManagedAiConnection(row.connection, hiddenKeys, hiddenSlugs),
+    );
+    const apps = await filterConnectionManagementRows(db, req, "connections:read", filteredApps, row => ({ connectionId: row.connection.id }));
     res.json({ ...result, apps, totals: {
       connections: apps.length, health: apps.filter(app => app.healthNeedsAttention).length,
       quarantinedCatalogEntries: apps.reduce((sum, app) => sum + app.quarantinedCatalogEntryCount, 0),
@@ -2179,7 +2221,13 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json({ applications: await svc.listApplications(companyId) });
+    const [applications, hiddenSlugs] = await Promise.all([
+      svc.listApplications(companyId),
+      aiProviderPlugins.hiddenPluginSlugs(),
+    ]);
+    res.json({
+      applications: applications.filter((application) => !isHiddenManagedAiApplication(application, hiddenSlugs)),
+    });
   });
 
   router.post("/companies/:companyId/tools/applications", managementGuard("connections:configure", "POST /companies/:companyId/tools/applications", { personal: true }), validate(createToolApplicationSchema), async (req, res) => {
@@ -2246,14 +2294,21 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Unsupported connections view");
     }
     const permissionsView = rawView === "permissions";
-    const [{ connections, total }, canManageConnections] = await Promise.all([
+    const [{ connections, total }, canManageConnections, hiddenKeys] = await Promise.all([
       permissionsView
         ? svc.listConnectionsPermissionsWithTotal(companyId)
         : svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
       isToolConnectionManagerQuiet(req, companyId),
+      aiProviderPlugins.hiddenPluginKeys(),
     ]);
+    const hiddenSlugs = new Set(Array.from(hiddenKeys, aiProviderPluginSlug));
+    const unhiddenManagedConnections = connections.filter(
+      (connection) => !isHiddenManagedAiConnection(connection, hiddenKeys, hiddenSlugs),
+    );
+    const hiddenManagedAiCount = connections.length - unhiddenManagedConnections.length;
+    const effectiveTotal = Math.max(0, total - hiddenManagedAiCount);
     let visible = filterVisibleToolConnections<ToolConnection | ToolConnectionPermissionsView>(
-      connections,
+      unhiddenManagedConnections,
       { userId: connectionRequestUserId(req), canManageConnections },
     );
     if (req.actor.type === "agent") {
@@ -2278,7 +2333,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // person's draft, or a connector whose plugin is unavailable. A board
     // reader that must know every source (the session replay privacy check)
     // treats any hidden row as unknown.
-    res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
+    res.json({ connections: visible, hiddenCount: Math.max(0, effectiveTotal - visible.length) });
   });
 
   router.post("/companies/:companyId/tools/connections", managementGuard("connections:configure", "POST /companies/:companyId/tools/connections", { personal: true }), validate(createToolConnectionSchema), async (req, res) => {

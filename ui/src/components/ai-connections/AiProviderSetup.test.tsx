@@ -124,3 +124,60 @@ it("renders plugin provider logoUrl and darkLogoUrl via AppLogo when provided an
     darkLogoUrl: "/brands/apps/paperclip-dark.svg",
   }));
 });
+
+it("hides managed-harness plugins with hideFromPlugins from manual provider setup", async () => {
+  listAiConnectionsMock.mockResolvedValue({
+    currentUserId: "user-1",
+    canManageConnections: true,
+    connections: [],
+    pluginProviders: [
+      {
+        pluginKey: "fixture.hidden-managed-ai",
+        slug: "ai-provider-hidden",
+        name: "Hidden Managed AI",
+        description: "Auto-enabled harness",
+        protocol: "chat",
+        logoUrl: "/brands/apps/paperclip.svg",
+        darkLogoUrl: "/brands/apps/paperclip-dark.svg",
+        harnesses: ["opencode_local"],
+        managedHarness: {
+          baseHarness: "opencode_local",
+          label: "Hidden Managed AI",
+          hideFromPlugins: true,
+          hideModelSelector: true,
+          autoEnable: true,
+        },
+        available: true,
+        models: [{ id: "default", label: "Default" }],
+      },
+      {
+        pluginKey: "fixture.visible-ai",
+        slug: "ai-provider-visible",
+        name: "Visible AI",
+        description: "Visible plugin provider",
+        protocol: "chat",
+        available: true,
+        models: [{ id: "default", label: "Default" }],
+      },
+    ],
+  });
+
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  flushSync(() => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <AiProviderSetup
+          companyId="company-1"
+          onCancel={vi.fn()}
+          onComplete={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("Visible AI");
+  });
+  expect(container.textContent).not.toContain("Hidden Managed AI");
+});

@@ -141,8 +141,8 @@ export function AiConnectionField({
   };
   const client = useQueryClient();
   const accounts = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId),
+    queryKey: agentId ? ["ai-connections", companyId, agentId] : ["ai-connections", companyId],
+    queryFn: () => aiConnectionsApi.list(companyId, agentId),
     enabled: Boolean(provider),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
