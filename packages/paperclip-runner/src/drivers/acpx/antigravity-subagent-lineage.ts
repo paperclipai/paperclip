@@ -153,15 +153,26 @@ function isInvokeSubagentEvent(event: AcpRuntimeEventShape): boolean {
   return detailName === "invoke_subagent" || rawName === "invoke_subagent" || INVOKE_SUBAGENT_TITLE.test(title);
 }
 
+export interface AntigravitySubagentLineageTracker<
+  T extends AcpRuntimeEventShape & AntigravitySwarmEventAnnotation = AcpRuntimeEventShape & AntigravitySwarmEventAnnotation,
+> {
+  (event: T): T & AcpxSubagentAnnotations;
+  /**
+   * Settle any still-running swarm helpers when the turn completes cleanly
+   * without explicit `swarm(action: "kill" | "remove" | "stop")` calls.
+   */
+  settle(): Array<AcpRuntimeEventShape & AcpxSubagentAnnotations>;
+}
+
 export function createAntigravitySubagentLineageTracker<
   T extends AcpRuntimeEventShape & AntigravitySwarmEventAnnotation,
->(): (event: T) => T & AcpxSubagentAnnotations {
+>(): AntigravitySubagentLineageTracker<T> {
   const invokeSubagents = new Map<string, AcpxSubagentIdentity>();
   const swarmSubagents = new Map<string, { helperKey: string; identity: AcpxSubagentIdentity }>();
   const activeSwarmHelpers = new Map<string, string>();
   const pendingStopCalls = new Map<string, string>();
 
-  return (event) => {
+  const track = (event: T): T & AcpxSubagentAnnotations => {
     if (event.type !== "tool_call" || typeof event.toolCallId !== "string" || !event.toolCallId) {
       return event;
     }
@@ -263,4 +274,30 @@ export function createAntigravitySubagentLineageTracker<
 
     return event;
   };
+
+  track.settle = (): Array<AcpRuntimeEventShape & AcpxSubagentAnnotations> => {
+    const settledEvents: Array<AcpRuntimeEventShape & AcpxSubagentAnnotations> = [];
+    for (const [helperKey, spawnToolCallId] of activeSwarmHelpers) {
+      const tracked = swarmSubagents.get(spawnToolCallId);
+      if (!tracked || tracked.identity.state !== "running") continue;
+      const settled: AcpxSubagentIdentity = {
+        ...tracked.identity,
+        delegationId: spawnToolCallId,
+        state: "completed",
+      };
+      remember(swarmSubagents, spawnToolCallId, { helperKey, identity: settled });
+      settledEvents.push({
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: spawnToolCallId,
+        status: "completed",
+        paperclipSubagent: settled,
+      });
+    }
+    activeSwarmHelpers.clear();
+    pendingStopCalls.clear();
+    return settledEvents;
+  };
+
+  return track;
 }

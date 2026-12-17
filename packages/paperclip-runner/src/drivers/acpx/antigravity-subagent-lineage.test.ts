@@ -12,10 +12,15 @@ import { antigravitySwarmEvent } from "./antigravity-swarm-presentation.js";
 function pipeline() {
   const normalize = createAcpxToolEventNormalizer<AcpRuntimeEventShape>({ now: () => 0 });
   const track = createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>();
-  return (event: AcpRuntimeEventShape | null) => {
+  const map = (event: AcpRuntimeEventShape | null) => {
     if (!event) return [];
     return canonicalProviderEventsFromAcpxRuntimeEvent(track(normalize(event)), "fallback", "turn-1");
   };
+  map.settle = () =>
+    track.settle().flatMap((event) =>
+      canonicalProviderEventsFromAcpxRuntimeEvent(event, "fallback", "turn-1"),
+    );
+  return map;
 }
 
 function valid(event: ReturnType<typeof canonicalProviderEventsFromAcpxRuntimeEvent>[number]) {
@@ -280,7 +285,17 @@ describe("Antigravity subagent lineage", () => {
       workspace,
     ) as AcpRuntimeEventShape;
     const settled1 = map(kill1Done);
+    expect(settled1).toHaveLength(2);
     expect(settled1[0]).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "call_17402020189403988128",
+      payload: {
+        schema: "paperclip.tool.execution.v1",
+        executionId: "call_17402020189403988128",
+        status: "completed",
+      },
+    });
+    expect(settled1[1]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call_6951987720773953676",
       payload: {
@@ -300,6 +315,7 @@ describe("Antigravity subagent lineage", () => {
       },
     });
     expect(valid(settled1[0]!).ok).toBe(true);
+    expect(valid(settled1[1]!).ok).toBe(true);
 
     // Kill helper-2: completed-only frame (as observed in live capture t2) settles helper-2 immediately.
     const kill2Done = antigravitySwarmEvent(
@@ -316,7 +332,12 @@ describe("Antigravity subagent lineage", () => {
       workspace,
     ) as AcpRuntimeEventShape;
     const settled2 = map(kill2Done);
+    expect(settled2).toHaveLength(2);
     expect(settled2[0]).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "call_17402020189403988397",
+    });
+    expect(settled2[1]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call_6951987720773951545",
       payload: {
@@ -325,7 +346,75 @@ describe("Antigravity subagent lineage", () => {
         children: [{ childId: "call_6951987720773951545", role: "helper-2", status: "completed" }],
       },
     });
-    expect(valid(settled2[0]!).ok).toBe(true);
+    expect(valid(settled2[1]!).ok).toBe(true);
+  });
+
+  it("settles active swarm helpers on clean turn completion when no explicit stop call was emitted", () => {
+    const workspace = "/tmp/paperclip-subagent-test/ws-agy-swarm-t1";
+    const map = pipeline();
+
+    for (const [id, name, file] of [
+      ["call_11897542078721140029", "helper-1", "alpha.txt"],
+      ["call_11897542078721140648", "helper-2", "beta.txt"],
+    ] as const) {
+      map(
+        antigravitySwarmEvent(
+          {
+            sessionUpdate: "tool_call",
+            toolCallId: id,
+            name: "swarm",
+            args: { action: "add", name, brief: `Read ${file} in ${workspace}.` },
+            rawInput: { action: "add", name, brief: `Read ${file} in ${workspace}.` },
+            status: "in_progress",
+            kind: "other",
+            title: "Run swarm",
+          },
+          workspace,
+        ) as AcpRuntimeEventShape,
+      );
+      map(
+        antigravitySwarmEvent(
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: id,
+            name: "swarm",
+            args: { action: "add", name, brief: `Read ${file} in ${workspace}.` },
+            rawInput: { action: "add", name, brief: `Read ${file} in ${workspace}.` },
+            status: "completed",
+            kind: "other",
+            title: "Run swarm",
+          },
+          workspace,
+        ) as AcpRuntimeEventShape,
+      );
+    }
+
+    const settled = map.settle();
+    expect(settled).toHaveLength(2);
+    expect(settled[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call_11897542078721140029",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_11897542078721140029",
+        status: "completed",
+        children: [{ childId: "call_11897542078721140029", role: "helper-1", status: "completed" }],
+      },
+    });
+    expect(settled[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call_11897542078721140648",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_11897542078721140648",
+        status: "completed",
+        children: [{ childId: "call_11897542078721140648", role: "helper-2", status: "completed" }],
+      },
+    });
+    expect(valid(settled[0]!).ok).toBe(true);
+    expect(valid(settled[1]!).ok).toBe(true);
+    // Settling again is idempotent.
+    expect(map.settle()).toEqual([]);
   });
 
   it("marks a failed swarm add as failed and leaves non-delegation swarm tools as tool.execution.*", () => {

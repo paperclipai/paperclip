@@ -783,11 +783,31 @@ function createRuntimeEventStep(
   // Subagent lineage reads the bounded `_meta`, `rawInput`, and Antigravity
   // swarm annotations before they are dropped at this boundary. Only display
   // data leaves: a schema-checked delegation rich event and any child parent id.
+  const antigravitySubagents = initializedAgent === "antigravity"
+    ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
+    : null;
   const trackSubagents = initializedAgent === "claude"
     ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
-    : initializedAgent === "antigravity"
-      ? createAntigravitySubagentLineageTracker<AcpRuntimeEventShape>()
-      : null;
+    : antigravitySubagents;
+  const emitDelegationRichEvents = (
+    lineageEvent: AcpRuntimeEventShape & { paperclipSubagent?: { delegationId?: string } },
+    fallbackToolCallId: string,
+  ): void => {
+    if (!lineageEvent.paperclipSubagent) return;
+    // Rust names the tool call (and each child's parentItemId) with
+    // acpx_opaque_item_id; the delegation must use the same identity.
+    const delegationId = acpxOpaqueToolItemId(String(lineageEvent.paperclipSubagent.delegationId ?? fallbackToolCallId));
+    for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineageEvent, `${currentTurnId}:subagent`, currentTurnId)) {
+      if (mapped.payload.schema !== "paperclip.delegation.v1") continue;
+      const rich = withDelegationIdentity(mapped, delegationId);
+      try {
+        validateAcpxRichEvent(rich);
+        emit("runtime.rich_event", { ...rich }, currentTurnId);
+      } catch {
+        // Display-only lineage must never fail the provider turn.
+      }
+    }
+  };
   const projectToolEvent = acpxProfileActivity(openParams?.agent ?? initializedAgent).createToolEventProjection?.()
     ?? ((event: AcpRuntimeEvent) => event);
   const accept = (raw: AcpRuntimeEvent): void => {
@@ -823,21 +843,21 @@ function createRuntimeEventStep(
     if (lineage?.paperclipParentToolCallId) sanitized.parentToolCallId = lineage.paperclipParentToolCallId;
     emit("runtime.event", sanitized, currentTurnId);
     if (lineage?.paperclipSubagent) {
-      // Rust names the tool call (and each child's parentItemId) with
-      // acpx_opaque_item_id; the delegation must use the same identity.
-      const delegationId = acpxOpaqueToolItemId(String(lineage.paperclipSubagent.delegationId ?? sanitized.toolCallId));
-      for (const mapped of canonicalProviderEventsFromAcpxRuntimeEvent(lineage, `${currentTurnId}:subagent`, currentTurnId)) {
-        const rich = withDelegationIdentity(mapped, delegationId);
-        try {
-          validateAcpxRichEvent(rich);
-          emit("runtime.rich_event", { ...rich }, currentTurnId);
-        } catch {
-          // Display-only lineage must never fail the provider turn.
-        }
-      }
+      emitDelegationRichEvents(lineage, String(sanitized.toolCallId));
     }
   };
-  return { accept, settle: () => { piMessages?.settle(); kimiMessages?.settle(); } };
+  return {
+    accept,
+    settle: () => {
+      piMessages?.settle();
+      kimiMessages?.settle();
+      if (antigravitySubagents) {
+        for (const settled of antigravitySubagents.settle()) {
+          emitDelegationRichEvents(settled, String(settled.toolCallId ?? ""));
+        }
+      }
+    },
+  };
 }
 
 /** Turns whose native plan approval was declined after capturing the proposal. */

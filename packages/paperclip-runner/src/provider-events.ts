@@ -1677,7 +1677,12 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
   if (event.type === "tool_call") {
     const status = canonicalStatus(event.status, "running");
     const subagent = (event as AcpxSubagentAnnotations).paperclipSubagent;
-    if (subagent) return [acpxSubagentDelegationEvent(event, subagent, status, itemId)];
+    const settlesSeparateDelegation =
+      subagent?.delegationId !== undefined &&
+      safeId(subagent.delegationId, itemId) !== itemId;
+    if (subagent && !settlesSeparateDelegation) {
+      return [acpxSubagentDelegationEvent(event, subagent, status, itemId)];
+    }
     const parentToolCallId = (event as AcpxSubagentAnnotations).paperclipParentToolCallId;
     const output =
       typeof event.rawOutput === "string"
@@ -1735,17 +1740,22 @@ export function canonicalProviderEventsFromAcpxRuntimeEvent(
       ...(fileChanges ? { fileChanges } : {}),
     };
     const terminal = status !== "running";
-    return [
-      {
-        eventType: terminal
-          ? "tool.execution.completed"
-          : event.tag === "tool_call"
-            ? "tool.execution.started"
-            : "tool.execution.progressed",
-        payload,
-        itemId,
-      },
-    ];
+    const toolExecutionEvent: CanonicalProviderEvent = {
+      eventType: terminal
+        ? "tool.execution.completed"
+        : event.tag === "tool_call"
+          ? "tool.execution.started"
+          : "tool.execution.progressed",
+      payload,
+      itemId,
+    };
+    if (subagent && settlesSeparateDelegation) {
+      return [
+        toolExecutionEvent,
+        acpxSubagentDelegationEvent(event, subagent, status, itemId),
+      ];
+    }
+    return [toolExecutionEvent];
   }
   const claudeHook = claudeHookCanonicalEvent(event);
   if (claudeHook) return [claudeHook];
