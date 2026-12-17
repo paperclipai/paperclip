@@ -34,6 +34,7 @@ export function ApprovalCard({
   detailLink,
   isPending = false,
   pendingAction = null,
+  actionError = null,
 }: {
   approval: Approval;
   requesterAgent: Agent | null;
@@ -43,6 +44,7 @@ export function ApprovalCard({
   detailLink?: string;
   isPending?: boolean;
   pendingAction?: "approve" | "reject" | null;
+  actionError?: string | null;
 }) {
   const payload = approval.payload as Record<string, unknown> | null;
   const Icon = typeIcon[approval.type] ?? defaultTypeIcon;
@@ -151,6 +153,11 @@ export function ApprovalCard({
           ) : null}
         </div>
       ) : null}
+      {actionError && (
+        <p ref={(el) => el?.focus()} tabIndex={-1} role="alert" className="mt-3 text-sm text-destructive">
+          {actionError}
+        </p>
+      )}
     </Card>
   );
 }

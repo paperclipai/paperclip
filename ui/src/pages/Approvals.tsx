@@ -27,7 +27,7 @@ export function Approvals() {
   const location = useLocation();
   const pathSegment = location.pathname.split("/").pop() ?? "pending";
   const statusFilter: StatusFilter = pathSegment === "all" ? "all" : "pending";
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Approvals" }]);
@@ -49,24 +49,26 @@ export function Approvals() {
 
   const approveMutation = useMutation({
     mutationFn: (id: string) => approvalsApi.approve(id),
+    onMutate: () => setActionError(null),
     onSuccess: (_approval, id) => {
       setActionError(null);
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId!) });
       navigate(`/approvals/${id}?resolved=approved`);
     },
-    onError: (err) => {
-      setActionError(describeError(err, { action: "approve this request" }).body);
+    onError: (err, id) => {
+      setActionError({ id, message: describeError(err, { action: "approve this request" }).body });
     },
   });
 
   const rejectMutation = useMutation({
     mutationFn: (id: string) => approvalsApi.reject(id),
+    onMutate: () => setActionError(null),
     onSuccess: () => {
       setActionError(null);
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId!) });
     },
-    onError: (err) => {
-      setActionError(describeError(err, { action: "reject this request" }).body);
+    onError: (err, id) => {
+      setActionError({ id, message: describeError(err, { action: "reject this request" }).body });
     },
   });
 
@@ -123,8 +125,6 @@ export function Approvals() {
         </Tabs>
       </div>
 
-      {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
-
       {filtered.length === 0 && (
         <div className="flex flex-col items-center justify-center py-16 text-center">
           <ShieldCheck className="h-8 w-8 text-muted-foreground/30 mb-3" />
@@ -145,6 +145,7 @@ export function Approvals() {
               onReject={() => rejectMutation.mutate(approval.id)}
               detailLink={`/approvals/${approval.id}`}
               isPending={approveMutation.isPending || rejectMutation.isPending}
+              actionError={actionError?.id === approval.id ? actionError.message : null}
               pendingAction={
                 approveMutation.isPending ? "approve" : rejectMutation.isPending ? "reject" : null
               }
