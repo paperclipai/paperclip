@@ -333,4 +333,137 @@ describeEmbeddedPostgres("enrichIssueSnippets optimization and parity", () => {
     expect(result.snippets[0]?.label).toBe("Release Guide");
     expect(result.href).toContain("#document-deploy-doc");
   });
+
+  it("falls back to full body when a >1,024-char Markdown link URL crosses the left window boundary", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 6, "Clipped link boundary task");
+
+    const urlPadding = "a".repeat(1200);
+    const trailingProse = "regular prose context ".repeat(160);
+    const longDocBody = `Leading intro before link. [label](https://example.com/${urlPadding}/clipped_url_token) ${trailingProse}Visible clipped_url_token occurrence in prose.`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Clipped Link Doc",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "clipped-link",
+    });
+
+    const queryText = "clipped_url_token";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Clipped Link Doc",
+      `Clipped Link Doc ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+  });
+
+  it("falls back to full body when a >1,024-char whitespace and heading prefix collapses to <= 80 visible chars before the match", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 7, "Collapsed prefix task");
+
+    const visibleLead = "Important earlier paragraph context that must appear in the 80-char prefix window before the collapsed spacing. ";
+    const collapsedPrefix = `${"   \n###   ".repeat(140)}Short `;
+    const trailing = " trailing prose words ".repeat(160);
+    const longDocBody = `${visibleLead}${collapsedPrefix}collapsed_prefix_token found here.${trailing}`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "Collapsed Prefix Doc",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "collapsed-prefix",
+    });
+
+    const queryText = "collapsed_prefix_token";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "Collapsed Prefix Doc",
+      `Collapsed Prefix Doc ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+  });
+
+  it("falls back to full body when a title-matched >4,096-char body collapses to < 240 visible chars inside the first 3,072 raw chars", async () => {
+    const company = await seedCompany();
+    const issueId = await seedIssue(company.id, company.issuePrefix, 8, "Title match collapse task");
+
+    const heavyMarkdownLinks = `[x](https://example.com/${"p".repeat(150)}) `.repeat(24);
+    const laterVisibleText = "Real readable summary text appearing after heavy markdown link syntax so the 240-character snippet stays full and accurate. ".repeat(10);
+    const longDocBody = `${heavyMarkdownLinks}${laterVisibleText}`;
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId: company.id,
+      title: "TitleMatchCollapseSpec",
+      format: "markdown",
+      latestBody: longDocBody,
+      latestRevisionNumber: 1,
+    });
+    await db.insert(issueDocuments).values({
+      id: randomUUID(),
+      companyId: company.id,
+      issueId,
+      documentId: docId,
+      key: "title-collapse",
+    });
+
+    const queryText = "titlematchcollapsespec";
+    const parsedSearch = parseTaskSearch(queryText);
+    const response = await svc.search(
+      company.id,
+      companySearchQuerySchema.parse({ q: queryText, scope: "all" }),
+    );
+    expect(response.results).toHaveLength(1);
+    const result = response.results[0]!;
+    const terms = matchTerms(parsedSearch.normalizedQuery, parsedSearch.tokens);
+    const expectedSnippet = createSnippet(
+      "document",
+      "TitleMatchCollapseSpec",
+      `TitleMatchCollapseSpec ${longDocBody}`,
+      terms,
+    );
+
+    expect(result.snippet).toBe(expectedSnippet?.text ?? null);
+    expect(result.snippets[0]).toEqual(expectedSnippet);
+  });
 });

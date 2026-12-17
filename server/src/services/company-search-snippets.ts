@@ -8,6 +8,7 @@ import {
 } from "./task-search.js";
 
 const SNIPPET_MAX_CHARS = 240;
+const SNIPPET_PREFIX_CHARS = 80;
 const SNIPPET_SQL_RAW_LIMIT = 4096;
 const SNIPPET_SQL_BEFORE_CHARS = 1024;
 const SNIPPET_SQL_WINDOW_CHARS = 3072;
@@ -137,32 +138,6 @@ function sqlFirstMatchPos(col: SQL, lowerTerms: string[]): SQL {
   return sql`COALESCE(LEAST(${sql.join(positions, sql`, `)}), 1)`;
 }
 
-function sqlBoundedSnippetExpr(bodyCol: SQL, lowerTerms: string[], titleMatchExpr?: SQL): SQL {
-  const effectiveBody = sql`
-    CASE
-      WHEN strpos(${bodyCol}, ${"```"}) > 0 THEN regexp_replace(${bodyCol}, ${"```.*?```"}, ' ', 'gs')
-      ELSE ${bodyCol}
-    END
-  `;
-  const rawMatchPos = sqlFirstMatchPos(sql`prepared.text_body`, lowerTerms);
-  const matchPosExpr = titleMatchExpr
-    ? sql`CASE WHEN ${titleMatchExpr} THEN 1 ELSE ${rawMatchPos} END`
-    : rawMatchPos;
-  return sql`
-    CASE
-      WHEN ${bodyCol} IS NULL OR char_length(${bodyCol}) <= ${SNIPPET_SQL_RAW_LIMIT} THEN ${bodyCol}
-      ELSE (
-        SELECT substr(
-          prepared.text_body,
-          GREATEST(1, ${matchPosExpr} - ${SNIPPET_SQL_BEFORE_CHARS}),
-          ${SNIPPET_SQL_WINDOW_CHARS}
-        )
-        FROM (SELECT ${effectiveBody} AS text_body) prepared
-      )
-    END
-  `;
-}
-
 function sqlPreviewImageUrlExpr(bodyCol: SQL): SQL {
   return sql`
     CASE
@@ -194,6 +169,72 @@ function sqlRankCoverageExpr(
   )})::int`;
 }
 
+function hasClippedMarkdownBoundary(
+  rawWindow: string,
+  truncatedLeft: boolean,
+  truncatedRight: boolean,
+): boolean {
+  if (truncatedLeft) {
+    const firstCloseLink = rawWindow.indexOf("](");
+    const firstOpenBracket = rawWindow.indexOf("[");
+    if (firstCloseLink >= 0 && (firstOpenBracket < 0 || firstCloseLink < firstOpenBracket)) {
+      return true;
+    }
+    const firstCloseParen = rawWindow.indexOf(")");
+    const firstOpenParen = rawWindow.indexOf("(");
+    if (firstCloseParen >= 0 && (firstOpenParen < 0 || firstCloseParen < firstOpenParen)) {
+      return true;
+    }
+    if (rawWindow.includes("```")) return true;
+  }
+  if (truncatedRight) {
+    const lastOpenBracket = rawWindow.lastIndexOf("[");
+    const lastCloseParen = rawWindow.lastIndexOf(")");
+    if (lastOpenBracket >= 0 && lastOpenBracket > lastCloseParen) {
+      return true;
+    }
+    const lastCloseLink = rawWindow.lastIndexOf("](");
+    if (lastCloseLink >= 0 && lastCloseLink > lastCloseParen) {
+      return true;
+    }
+    if (rawWindow.includes("```")) return true;
+  }
+  return false;
+}
+
+function needsFullBodyFallback(
+  rawWindow: string | null,
+  combinedSource: string | null,
+  truncatedLeft: boolean,
+  truncatedRight: boolean,
+  lowerTerms: string[],
+): boolean {
+  if (!truncatedLeft && !truncatedRight) return false;
+  if (!rawWindow) return false;
+  if (hasClippedMarkdownBoundary(rawWindow, truncatedLeft, truncatedRight)) {
+    return true;
+  }
+  const cleaned = plainText(combinedSource);
+  const firstVisibleMatch = findFirstMatchIndex(cleaned, lowerTerms);
+  if (firstVisibleMatch < 0) return true;
+  if (truncatedLeft) {
+    const bodyCleaned = combinedSource === rawWindow ? cleaned : plainText(rawWindow);
+    const firstBodyMatch = combinedSource === rawWindow
+      ? firstVisibleMatch
+      : findFirstMatchIndex(bodyCleaned, lowerTerms);
+    if (firstBodyMatch <= SNIPPET_PREFIX_CHARS) {
+      return true;
+    }
+  }
+  if (truncatedRight) {
+    const windowStart = Math.max(0, firstVisibleMatch - SNIPPET_PREFIX_CHARS);
+    if (cleaned.length - windowStart <= SNIPPET_MAX_CHARS) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildSnippetWinnerQuery(spec: {
   distinctOn: SQL;
   winnerColumns: SQL;
@@ -201,16 +242,22 @@ function buildSnippetWinnerQuery(spec: {
   whereClause: SQL;
   orderByClause: SQL;
   outerColumns: SQL;
-  bodyCol: SQL;
+  winnerBodyCol: SQL;
+  boundedBodyCol: SQL;
   coverageTextExpr: SQL;
   snippetAlias: string;
-  truncatedAlias: string;
+  truncatedLeftAlias: string;
+  truncatedRightAlias: string;
   coverageAlias: string;
   previewImageAlias: string;
   tokens: string[];
   lowerTerms: string[];
   titleMatchExpr?: SQL;
 }): SQL {
+  const rawMatchPos = sqlFirstMatchPos(sql`prepared._text_body`, spec.lowerTerms);
+  const matchPosExpr = spec.titleMatchExpr
+    ? sql`CASE WHEN ${spec.titleMatchExpr} THEN 1 ELSE ${rawMatchPos} END`
+    : rawMatchPos;
   return sql`
     WITH winner AS (
       SELECT DISTINCT ON (${spec.distinctOn})
@@ -218,14 +265,37 @@ function buildSnippetWinnerQuery(spec: {
       FROM ${spec.fromClause}
       WHERE ${spec.whereClause}
       ORDER BY ${spec.orderByClause}
+    ),
+    prepared AS (
+      SELECT
+        winner.*,
+        CASE
+          WHEN ${spec.winnerBodyCol} IS NULL OR char_length(${spec.winnerBodyCol}) <= ${SNIPPET_SQL_RAW_LIMIT} THEN NULL
+          WHEN strpos(${spec.winnerBodyCol}, ${"```"}) > 0 THEN regexp_replace(${spec.winnerBodyCol}, ${"```.*?```"}, ' ', 'gs')
+          ELSE ${spec.winnerBodyCol}
+        END AS _text_body
+      FROM winner
+    ),
+    bounded AS (
+      SELECT
+        prepared.*,
+        CASE
+          WHEN prepared._text_body IS NULL THEN 1
+          ELSE GREATEST(1, ${matchPosExpr} - ${SNIPPET_SQL_BEFORE_CHARS})
+        END AS _slice_start
+      FROM prepared
     )
     SELECT
       ${spec.outerColumns},
-      ${sqlBoundedSnippetExpr(spec.bodyCol, spec.lowerTerms, spec.titleMatchExpr)} AS ${sql.identifier(spec.snippetAlias)},
-      (${spec.bodyCol} IS NOT NULL AND char_length(${spec.bodyCol}) > ${SNIPPET_SQL_RAW_LIMIT}) AS ${sql.identifier(spec.truncatedAlias)},
+      CASE
+        WHEN bounded._text_body IS NULL THEN ${spec.boundedBodyCol}
+        ELSE substr(bounded._text_body, bounded._slice_start, ${SNIPPET_SQL_WINDOW_CHARS})
+      END AS ${sql.identifier(spec.snippetAlias)},
+      (bounded._text_body IS NOT NULL AND bounded._slice_start > 1) AS ${sql.identifier(spec.truncatedLeftAlias)},
+      (bounded._text_body IS NOT NULL AND bounded._slice_start + ${SNIPPET_SQL_WINDOW_CHARS} - 1 < char_length(bounded._text_body)) AS ${sql.identifier(spec.truncatedRightAlias)},
       ${sqlSubstringCoverageExpr(spec.coverageTextExpr, spec.tokens)} AS ${sql.identifier(spec.coverageAlias)},
-      ${sqlPreviewImageUrlExpr(spec.bodyCol)} AS ${sql.identifier(spec.previewImageAlias)}
-    FROM winner
+      ${sqlPreviewImageUrlExpr(spec.boundedBodyCol)} AS ${sql.identifier(spec.previewImageAlias)}
+    FROM bounded
   `;
 }
 
@@ -270,11 +340,13 @@ export function buildCommentSnippetQuery(
       AND ${taskSearchFieldMatch(sql`search_comments.body`, taskSearch)}
     `,
     orderByClause,
-    outerColumns: sql`winner."issueId", winner."commentId"`,
-    bodyCol: sql`winner.body`,
-    coverageTextExpr: sql`coalesce(winner.body, '')`,
+    outerColumns: sql`bounded."issueId", bounded."commentId"`,
+    winnerBodyCol: sql`winner.body`,
+    boundedBodyCol: sql`bounded.body`,
+    coverageTextExpr: sql`coalesce(bounded.body, '')`,
     snippetAlias: "commentSnippet",
-    truncatedAlias: "commentSnippetTruncated",
+    truncatedLeftAlias: "commentSnippetTruncatedLeft",
+    truncatedRightAlias: "commentSnippetTruncatedRight",
     coverageAlias: "commentTokenCoverage",
     previewImageAlias: "commentPreviewImageUrl",
     tokens: taskSearch.tokens,
@@ -313,7 +385,7 @@ export function buildDocumentSnippetQuery(
       `;
   const titleMatchExpr = lowerTerms.length === 0
     ? sql`false`
-    : sql`(${sql.join(lowerTerms.map((term) => sql`strpos(lower(coalesce(winner.title, '')), ${term}) > 0`), sql` OR `)})`;
+    : sql`(${sql.join(lowerTerms.map((term) => sql`strpos(lower(coalesce(prepared.title, '')), ${term}) > 0`), sql` OR `)})`;
 
   return buildSnippetWinnerQuery({
     distinctOn: sql`search_issue_documents.issue_id`,
@@ -341,11 +413,13 @@ export function buildDocumentSnippetQuery(
       )
     `,
     orderByClause,
-    outerColumns: sql`winner."issueId", winner."documentId", winner."documentKey", winner."documentTitle"`,
-    bodyCol: sql`winner.latest_body`,
-    coverageTextExpr: sql`coalesce(winner.title, '') || ' ' || coalesce(winner.latest_body, '')`,
+    outerColumns: sql`bounded."issueId", bounded."documentId", bounded."documentKey", bounded."documentTitle"`,
+    winnerBodyCol: sql`winner.latest_body`,
+    boundedBodyCol: sql`bounded.latest_body`,
+    coverageTextExpr: sql`coalesce(bounded.title, '') || ' ' || coalesce(bounded.latest_body, '')`,
     snippetAlias: "documentSnippet",
-    truncatedAlias: "documentSnippetTruncated",
+    truncatedLeftAlias: "documentSnippetTruncatedLeft",
+    truncatedRightAlias: "documentSnippetTruncatedRight",
     coverageAlias: "documentTokenCoverage",
     previewImageAlias: "documentPreviewImageUrl",
     tokens: taskSearch.tokens,
@@ -382,7 +456,8 @@ export async function enrichIssueSnippets(
           issueId: string;
           commentId: string | null;
           commentSnippet: string | null;
-          commentSnippetTruncated: boolean;
+          commentSnippetTruncatedLeft: boolean;
+          commentSnippetTruncatedRight: boolean;
           commentTokenCoverage: number | null;
           commentPreviewImageUrl: string | null;
         }>>)
@@ -394,7 +469,8 @@ export async function enrichIssueSnippets(
           documentKey: string | null;
           documentTitle: string | null;
           documentSnippet: string | null;
-          documentSnippetTruncated: boolean;
+          documentSnippetTruncatedLeft: boolean;
+          documentSnippetTruncatedRight: boolean;
           documentTokenCoverage: number | null;
           documentPreviewImageUrl: string | null;
         }>>)
@@ -402,13 +478,27 @@ export async function enrichIssueSnippets(
   ]);
 
   const fallbackCommentIds = commentRows
-    .filter((row) => row.commentSnippetTruncated && row.commentId && findFirstMatchIndex(plainText(row.commentSnippet), lowerTerms) < 0)
+    .filter((row) =>
+      row.commentId
+      && needsFullBodyFallback(
+        row.commentSnippet,
+        row.commentSnippet,
+        row.commentSnippetTruncatedLeft,
+        row.commentSnippetTruncatedRight,
+        lowerTerms,
+      ),
+    )
     .map((row) => row.commentId!);
   const fallbackDocumentIds = documentRows
     .filter((row) =>
-      row.documentSnippetTruncated
-      && row.documentId
-      && findFirstMatchIndex(plainText([row.documentTitle, row.documentSnippet].filter(Boolean).join(" ")), lowerTerms) < 0,
+      row.documentId
+      && needsFullBodyFallback(
+        row.documentSnippet,
+        [row.documentTitle, row.documentSnippet].filter(Boolean).join(" "),
+        row.documentSnippetTruncatedLeft,
+        row.documentSnippetTruncatedRight,
+        lowerTerms,
+      ),
     )
     .map((row) => row.documentId!);
 
