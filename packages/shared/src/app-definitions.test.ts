@@ -6213,13 +6213,21 @@ it("exposes Lovable in the app store with hosted MCP OAuth (CIMD/DCR + customer 
   });
 });
 
-it("exposes Greptile in the app store with hosted MCP OAuth (DCR) and org API key methods, reviewed tools, and Ask-first write/destructive defaults", () => {
+it("exposes Greptile in the app store with a default REST API v1 review method, hosted MCP OAuth (DCR) and API key methods, reviewed tools, and Ask-first write/destructive defaults", () => {
   const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "greptile");
   expect(app).toBeDefined();
   expect(app!.branding?.logoUrl).toBe("/brands/apps/greptile.svg");
-  expect(app!.docsUrl).toBe("https://www.greptile.com/docs/mcp/overview");
-  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth", "mcp-api-key"]);
+  expect(app!.docsUrl).toBe("https://www.greptile.com/docs/api-reference/run-a-review");
+  expect(app!.methods.map((method) => method.key)).toEqual(["rest-api-key", "mcp-oauth", "mcp-api-key"]);
   expect(app!.methods[0]).toMatchObject({
+    key: "rest-api-key",
+    transport: "rest_api",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    defaults: { serverUrl: "https://api.greptile.com/v1" },
+    keyPlacement: { location: "header", name: "Authorization", prefix: "Bearer " },
+  });
+  expect(app!.methods[1]).toMatchObject({
     key: "mcp-oauth",
     transport: "mcp_remote",
     auth: "oauth",
@@ -6231,7 +6239,7 @@ it("exposes Greptile in the app store with hosted MCP OAuth (DCR) and org API ke
       scopesHint: ["read", "write", "offline_access"],
     },
   });
-  expect(app!.methods[1]).toMatchObject({
+  expect(app!.methods[2]).toMatchObject({
     key: "mcp-api-key",
     transport: "mcp_remote",
     auth: "api_key",
@@ -6243,11 +6251,19 @@ it("exposes Greptile in the app store with hosted MCP OAuth (DCR) and org API ke
     quarantineNewEntries: true,
     unlisted: "write",
   });
-  expect(app!.reviewedTools?.read).toHaveLength(24);
+  expect(app!.reviewedTools?.read).toHaveLength(30);
   expect(app!.reviewedTools?.read).toEqual(
-    expect.arrayContaining(["get_me", "list_repositories", "list_findings", "search_knowledge_base"]),
+    expect.arrayContaining([
+      "get_me",
+      "list_repositories",
+      "list_findings",
+      "search_knowledge_base",
+      "greptile_whoami",
+      "greptile_get_code_review",
+      "greptile_list_findings",
+    ]),
   );
-  expect(app!.reviewedTools?.write).toEqual(["create_custom_rule", "create_invitation"]);
+  expect(app!.reviewedTools?.write).toEqual(["create_custom_rule", "create_invitation", "greptile_create_code_review"]);
   expect(app!.reviewedTools?.destructive).toEqual(
     expect.arrayContaining(["create_code_review", "update_review_settings", "delete_custom_rule"]),
   );

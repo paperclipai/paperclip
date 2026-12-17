@@ -3078,6 +3078,24 @@
     },
     {
       "app": "greptile",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Run Greptile code reviews through Paperclip's reviewed Greptile REST API v1 adapter (https://api.greptile.com/v1): read API key details, list and get repositories, list and get code reviews, and list findings (read); create a code review of a unified diff, two pushed commits, or an open merge request, optionally posting it on the merge request (write). 7 reviewed actions: 6 read, 1 write.",
+      "evidence": [
+        "https://www.greptile.com/docs/api-reference/run-a-review",
+        "https://www.greptile.com/docs/api-reference/authentication",
+        "https://www.greptile.com/docs/api-reference/v1/code-reviews/create-a-code-review",
+        "https://www.greptile.com/docs/api-reference/v1/findings/list-findings"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: GET https://api.greptile.com/v1/whoami without credentials returned 401; request shapes follow Greptile's public OpenAPI v1 spec and are covered by adapter unit tests; no Greptile API key is in the vault for a live read or review)",
+      "keyPermissions": "Organization admins create API keys in Greptile under Settings -> API Keys (/settings/api-keys). Keys receive the ADMIN role for that organization. Creating a review requires Member or Admin; reading reviews and findings requires Viewer or higher."
+    },
+    {
+      "app": "greptile",
       "method": "mcp-oauth",
       "auth": "oauth",
       "policy": "explicit",

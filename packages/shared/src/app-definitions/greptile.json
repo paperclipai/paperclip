@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "greptile",
   "name": "Greptile",
-  "description": "Read Greptile code reviews, findings, review comments, custom rules, and repository knowledge bases, and request reviews or manage review rules through Greptile's official MCP server.",
+  "description": "Run Greptile AI code reviews on diffs, commits, or merge requests and read their findings, plus Greptile review comments, custom rules, and repository knowledge bases.",
   "categories": [
     "developer"
   ],
@@ -12,12 +12,14 @@
     "darkLogoUrl": "/brands/apps/greptile-dark.svg"
   },
   "urlPatterns": [
+    "https://api.greptile.com/v1",
+    "https://api.greptile.com/v1/*",
     "https://api.greptile.com/mcp",
     "https://api.greptile.com/*",
     "https://app.greptile.com/*",
     "https://www.greptile.com/*"
   ],
-  "docsUrl": "https://www.greptile.com/docs/mcp/overview",
+  "docsUrl": "https://www.greptile.com/docs/api-reference/run-a-review",
   "redirectConstraints": "https-or-loopback-http",
   "agentInstructions": {
     "id": "greptile-default-v1",
@@ -36,6 +38,12 @@
       "get_merge_request",
       "get_repository",
       "get_review_settings",
+      "greptile_get_code_review",
+      "greptile_get_repository",
+      "greptile_list_code_reviews",
+      "greptile_list_findings",
+      "greptile_list_repositories",
+      "greptile_whoami",
       "list_analytics_filter_options",
       "list_analytics_findings",
       "list_code_reviews",
@@ -55,7 +63,8 @@
     ],
     "write": [
       "create_custom_rule",
-      "create_invitation"
+      "create_invitation",
+      "greptile_create_code_review"
     ],
     "destructive": [
       "create_code_review",
@@ -68,6 +77,51 @@
     "quarantineNewEntries": true
   },
   "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use the Greptile API",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Run Greptile code reviews on diffs, pushed commits, or open merge requests and read their findings through Greptile's REST API v1 with an organization API key.",
+      "defaults": {
+        "serverUrl": "https://api.greptile.com/v1"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Greptile API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your Greptile API key",
+          "helperMd": "Organization admins create API keys in Greptile under Settings -> API Keys (/settings/api-keys). Keys receive the ADMIN role for that organization. Creating a review requires Member or Admin; reading reviews and findings requires Viewer or higher."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "In Greptile, open **Settings -> API Keys**, create a key with an expiry, and paste it here. Paperclip stores the key in the encrypted vault and sends it as an `Authorization: Bearer` header to `https://api.greptile.com/v1`. Agents get 7 reviewed actions: find repositories, start a code review, check its status, and read reviews and findings.",
+      "warnings": [
+        "The Greptile API is in beta. Greptile can change routes and fields before general availability.",
+        "Greptile API keys created in the dashboard have the ADMIN role for their organization, and reviews are attributed to the admin who created the key.",
+        "Each code review uses Greptile review credits or seats. A new review of the same head commit can cancel a running review, and post: true publishes the review on the merge request."
+      ],
+      "consoleLinks": {
+        "docs": "https://www.greptile.com/docs/api-reference/run-a-review",
+        "keys": "https://app.greptile.com/settings/api-keys"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Run reviews",
+        "description": "Find repositories, start Greptile code reviews on diffs, commits, or merge requests, and read review results and findings."
+      }
+    },
     {
       "key": "mcp-oauth",
       "label": "Sign in with Greptile",
