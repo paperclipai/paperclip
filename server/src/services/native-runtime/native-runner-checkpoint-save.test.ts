@@ -1,12 +1,27 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { agents, checkpointDb, closeCheckpointDb, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints,
   subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
+import {
+  insertMigratedNativeRunnerCheckpoint,
+  loadNativeRunnerCheckpoint,
+  loadNativeRunnerCheckpointHeader,
+  loadNativeUnclaimedBootstrapCheckpoint,
+  nativeRunnerCheckpointRemoteBootstrapProof,
+  nativeRunnerCheckpointWriter,
+  nativeRunnerNeverAuthenticated,
+  registerNativeRunnerCheckpoint,
+  restoreNativeRunnerCheckpoint,
+} from "./native-runner-checkpoint.js";
+import { compactSettledNativeRunnerCheckpoints } from "./native-runner-checkpoint-compaction.js";
 import { nativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
-import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
+import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import { DurablePrpControlPlane, inspectUnclaimedBootstrapCheckpoint, safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
 
@@ -374,5 +389,263 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(String(retired)).toBe("Error: native_runner_checkpoint_retired");
     expect((retired as { code?: unknown }).code).toBe("native_runner_checkpoint_retired");
     expect(safeErrorCauseCode(retired)).toBe("native_runner_checkpoint_retired");
+  });
+
+  it("compresses checkpoint parts before encryption, keeps header inline (< 1 KB), and round-trips previous-release uncompressed 4-part checkpoints across mid-run cutover and settled compaction", async () => {
+    const roots: string[] = [];
+    const tempDir = () => {
+      const dir = mkdtempSync(resolve(tmpdir(), "checkpoint-compress-"));
+      roots.push(dir);
+      return dir;
+    };
+    const runnerVersion = "0.3.0";
+    const runnerDigest = `sha256:${"a".repeat(64)}`;
+    const largeTemplate = {
+      provider: { kind: "codex", command: "codex", instructions: "system-instruction-line\n".repeat(7_500) },
+      authorizedTools: Object.fromEntries(Array.from({ length: 40 }, (_, idx) => [
+        `tool_${idx}`,
+        { description: "repetitive schema parameter description ".repeat(25), type: "object" },
+      ])),
+    };
+
+    try {
+      const live = await fixture(new Date(Date.now() + 3_600_000));
+      const liveSessionId = randomUUID();
+      const liveRunnerId = `runner-${randomUUID()}`;
+      const liveIdentity = {
+        runnerInstanceId: liveRunnerId,
+        environmentLeaseId: `lease-${live.runId}`,
+        runId: live.runId,
+        normalizedSessionId: liveSessionId,
+        turnId: `turn-${live.runId}`,
+        itemId: `item-${live.runId}`,
+      };
+      const liveCore = new DurablePrpControlPlane({
+        stateDirectory: resolve(tempDir(), "control-plane"),
+        identity: liveIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      liveCore.persistRunAttachTemplate(largeTemplate);
+      liveCore.queueCommand("run.prepare", largeTemplate);
+      liveCore.queueCommand("session.open", { reuse: "same_session" });
+      await registerNativeRunnerCheckpoint({
+        db,
+        binding: { companyId: live.companyId, issueId: live.issueId, runId: live.runId },
+        bootId: live.bootId,
+        authority: liveCore,
+      });
+
+      const columnSizes = await db.execute<{ part: string; bytes: number }>(sql`
+        select part, pg_column_size(material)::int as bytes
+        from native_runner_checkpoints
+        where run_id = ${live.runId}::uuid
+        order by part`);
+      const sizeByPart = new Map(columnSizes.map(row => [row.part, row.bytes]));
+      expect([...sizeByPart.keys()]).toEqual(["command:1", "command:2", "cursor", "header", "run-attach-template"]);
+      expect(sizeByPart.get("header")!).toBeLessThan(1_000);
+      expect(sizeByPart.get("cursor")!).toBeLessThan(500);
+      const rawTemplateBytes = Buffer.byteLength(JSON.stringify(largeTemplate), "utf8");
+      expect(rawTemplateBytes).toBeGreaterThan(180_000);
+      expect(sizeByPart.get("run-attach-template")!).toBeLessThan(rawTemplateBytes / 5);
+      expect(sizeByPart.get("command:1")!).toBeLessThan(rawTemplateBytes / 5);
+
+      const binding = { companyId: live.companyId, issueId: live.issueId, runId: live.runId };
+      expect(await loadNativeUnclaimedBootstrapCheckpoint(db, binding, liveIdentity)).toEqual(
+        liveCore.unclaimedBootstrapCheckpoint(),
+      );
+      expect(await nativeRunnerNeverAuthenticated(db, binding, liveIdentity)).toBe(true);
+      expect(await nativeRunnerCheckpointRemoteBootstrapProof(db, binding, {
+        runnerInstanceId: liveRunnerId,
+        normalizedSessionId: liveSessionId,
+      })).toBe("bootstrap_incomplete");
+      const loadedHeader = await loadNativeRunnerCheckpointHeader(db, binding);
+      expect(loadedHeader).not.toBeNull();
+      const loadedLive = await loadNativeRunnerCheckpoint(db, binding);
+      expect([...loadedLive!.records].sort()).toEqual([...liveCore.unclaimedBootstrapCheckpoint() ? (await loadNativeRunnerCheckpoint(db, binding))!.records : []].sort());
+      await liveCore.stop();
+
+      const legacy = await fixture(new Date(Date.now() + 3_600_000));
+      const legacySessionId = randomUUID();
+      const legacyRunnerId = `runner-${randomUUID()}`;
+      const legacyIdentity = {
+        runnerInstanceId: legacyRunnerId,
+        environmentLeaseId: `lease-${legacy.runId}`,
+        runId: legacy.runId,
+        normalizedSessionId: legacySessionId,
+        turnId: `turn-${legacy.runId}`,
+        itemId: `item-${legacy.runId}`,
+      };
+      const seedCore = new DurablePrpControlPlane({
+        stateDirectory: resolve(tempDir(), "control-plane"),
+        identity: legacyIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      let capturedSeed!: Parameters<typeof live.write>[0];
+      seedCore.setCheckpointPersistence(async cp => { capturedSeed = cp; });
+      seedCore.persistRunAttachTemplate(largeTemplate);
+      seedCore.queueCommand("run.prepare", largeTemplate);
+      seedCore.queueCommand("session.open", { reuse: "same_session" });
+      await seedCore.flushCheckpoint();
+      await seedCore.stop();
+
+      const legacyFourParts = new Map(capturedSeed.records);
+      legacyFourParts.delete("run-attach-template");
+      const parsedHeader = JSON.parse(legacyFourParts.get("header")!) as {
+        hasRunAttachTemplatePart?: boolean;
+        state: Record<string, unknown>;
+      };
+      delete parsedHeader.hasRunAttachTemplatePart;
+      parsedHeader.state.runAttachTemplate = largeTemplate;
+      legacyFourParts.set("header", JSON.stringify(parsedHeader));
+      expect(legacyFourParts.size).toBe(4);
+
+      const plainCipher = createLocalEncryptedCipher("write");
+      const seedLegacyRows = async (target: { companyId: string; issueId: string; runId: string }) => {
+        await db.insert(nativeRunnerCheckpoints).values([...legacyFourParts].map(([part, contents]) => ({
+          companyId: target.companyId,
+          issueId: target.issueId,
+          runId: target.runId,
+          part,
+          material: plainCipher.encrypt(JSON.stringify({
+            companyId: target.companyId,
+            issueId: target.issueId,
+            runId: target.runId,
+            part,
+            contents,
+          })),
+        })));
+      };
+      const legacyBinding = { companyId: legacy.companyId, issueId: legacy.issueId, runId: legacy.runId };
+      await seedLegacyRows(legacyBinding);
+
+      expect(await loadNativeUnclaimedBootstrapCheckpoint(db, legacyBinding, legacyIdentity)).toEqual(
+        inspectUnclaimedBootstrapCheckpoint(capturedSeed.records, legacyIdentity),
+      );
+      expect(await nativeRunnerNeverAuthenticated(db, legacyBinding, legacyIdentity)).toBe(true);
+      expect(await nativeRunnerCheckpointRemoteBootstrapProof(db, legacyBinding, {
+        runnerInstanceId: legacyRunnerId,
+        normalizedSessionId: legacySessionId,
+      })).toBe("bootstrap_incomplete");
+
+      const restoreRoot = tempDir();
+      const restoredCheckpoint = await restoreNativeRunnerCheckpoint(db, legacyBinding, restoreRoot, legacySessionId);
+      expect(restoredCheckpoint).not.toBeNull();
+      const resumedCore = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoreRoot, "control-plane"),
+        identity: legacyIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      await registerNativeRunnerCheckpoint({
+        db,
+        binding: legacyBinding,
+        bootId: legacy.bootId,
+        authority: resumedCore,
+      });
+      resumedCore.queueCommand("turn.start", { prompt: "post-cutover turn" });
+      await resumedCore.flushCheckpoint();
+      await resumedCore.stop();
+
+      const upgradedSizes = await db.execute<{ part: string; bytes: number }>(sql`
+        select part, pg_column_size(material)::int as bytes
+        from native_runner_checkpoints
+        where run_id = ${legacy.runId}::uuid
+        order by part`);
+      const upgradedMap = new Map(upgradedSizes.map(row => [row.part, row.bytes]));
+      expect(upgradedMap.has("run-attach-template")).toBe(true);
+      expect(upgradedMap.has("command:3")).toBe(true);
+      expect(upgradedMap.get("header")!).toBeLessThan(1_000);
+
+      const settled = await fixture(new Date(Date.now() - 60_000));
+      const settledSessionId = randomUUID();
+      const settledIdentity = {
+        runnerInstanceId: `runner-${randomUUID()}`,
+        environmentLeaseId: `lease-${settled.runId}`,
+        runId: settled.runId,
+        normalizedSessionId: settledSessionId,
+        turnId: `turn-${settled.runId}`,
+        itemId: `item-${settled.runId}`,
+      };
+      const settledSeed = new DurablePrpControlPlane({
+        stateDirectory: resolve(tempDir(), "control-plane"),
+        identity: settledIdentity,
+        expectedRunnerVersion: runnerVersion,
+        expectedRunnerDigest: runnerDigest,
+      });
+      let settledCp!: Parameters<typeof live.write>[0];
+      settledSeed.setCheckpointPersistence(async cp => { settledCp = cp; });
+      settledSeed.persistRunAttachTemplate(largeTemplate);
+      settledSeed.queueCommand("run.prepare", largeTemplate);
+      settledSeed.queueCommand("session.open", { reuse: "same_session" });
+      await settledSeed.flushCheckpoint();
+      await settledSeed.stop();
+
+      const settledLegacyMap = new Map(settledCp.records);
+      settledLegacyMap.delete("run-attach-template");
+      const settledHeader = JSON.parse(settledLegacyMap.get("header")!) as {
+        hasRunAttachTemplatePart?: boolean;
+        state: Record<string, unknown>;
+      };
+      delete settledHeader.hasRunAttachTemplatePart;
+      settledHeader.state.runAttachTemplate = largeTemplate;
+      settledLegacyMap.set("header", JSON.stringify(settledHeader));
+      await db.insert(nativeRunnerCheckpoints).values([...settledLegacyMap].map(([part, contents]) => ({
+        companyId: settled.companyId,
+        issueId: settled.issueId,
+        runId: settled.runId,
+        part,
+        material: plainCipher.encrypt(JSON.stringify({
+          companyId: settled.companyId,
+          issueId: settled.issueId,
+          runId: settled.runId,
+          part,
+          contents,
+        })),
+      })));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, settled.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null, recoveryState: null })
+        .where(eq(nativeRunFinalizations.runId, settled.runId));
+
+      const settledBinding = { companyId: settled.companyId, issueId: settled.issueId, runId: settled.runId };
+      const beforeCompaction = await loadNativeRunnerCheckpoint(db, settledBinding);
+      const [beforeBytesRow] = await db.execute<{ total: number; headerBytes: number }>(sql`
+        select sum(pg_column_size(material))::int as total,
+          max(case when part = 'header' then pg_column_size(material)::int else 0 end) as "headerBytes"
+        from native_runner_checkpoints where run_id = ${settled.runId}::uuid`);
+      expect(beforeBytesRow!.headerBytes).toBeGreaterThan(180_000);
+
+      const compaction = await compactSettledNativeRunnerCheckpoints(db, { maxRuns: 50 });
+      expect(compaction.compactedRuns).toBeGreaterThanOrEqual(1);
+      expect(compaction.afterBytes).toBeLessThan(compaction.beforeBytes / 5);
+
+      const [afterBytesRow] = await db.execute<{ total: number; headerBytes: number }>(sql`
+        select sum(pg_column_size(material))::int as total,
+          max(case when part = 'header' then pg_column_size(material)::int else 0 end) as "headerBytes"
+        from native_runner_checkpoints where run_id = ${settled.runId}::uuid`);
+      expect(afterBytesRow!.headerBytes).toBeLessThan(1_000);
+      expect(afterBytesRow!.total).toBeLessThan(beforeBytesRow!.total / 5);
+
+      const afterCompaction = await loadNativeRunnerCheckpoint(db, settledBinding);
+      expect([...afterCompaction!.records].sort()).toEqual([...beforeCompaction!.records].sort());
+
+      const secondPass = await compactSettledNativeRunnerCheckpoints(db, { maxRuns: 50 });
+      expect(secondPass.compactedRuns).toBe(0);
+
+      const migratedTarget = await fixture(new Date(Date.now() + 3_600_000));
+      await db.transaction(async tx => {
+        await insertMigratedNativeRunnerCheckpoint(
+          tx,
+          { companyId: migratedTarget.companyId, issueId: migratedTarget.issueId, runId: migratedTarget.runId },
+          { ...settledCp, runId: migratedTarget.runId },
+        );
+      });
+      const [migratedBytes] = await db.execute<{ total: number }>(sql`
+        select sum(pg_column_size(material))::int as total from native_runner_checkpoints where run_id = ${migratedTarget.runId}::uuid`);
+      expect(migratedBytes!.total).toBeLessThan(beforeBytesRow!.total / 5);
+    } finally {
+      for (const dir of roots) rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

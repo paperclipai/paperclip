@@ -2,6 +2,7 @@ import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retir
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { and, eq, exists, gt, isNotNull, isNull, lte, inArray, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkpointDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, primeDatabaseWorkTransactionId, type Db } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, inspectUnauthenticatedBootstrapCheckpoint, inspectUnclaimedBootstrapCheckpoint, decodeDurablePrpCheckpoint, nativeRunnerCheckpointError, type DurablePrpCheckpoint, type DurablePrpControlPlane, type DurableRecoveryIdentity, type NativeRunnerCheckpointErrorCode } from "../../vendor/paperclip-runner/index.js";
@@ -19,13 +20,48 @@ export const NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES = 1024 * 1024;
 export const NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES = 8 * 1024 * 1024;
 export type NativeRunnerCheckpointOwner = Binding & { bootId: string; leaseOwner: string; generation: number; authorityRunId: string };
 export type NativeRunnerCheckpointFenceOwner = Omit<NativeRunnerCheckpointOwner, "leaseOwner"> & { leaseOwner: string | null };
-function encryptParts(binding: Binding, records: ReadonlyMap<string, string>) {
+
+const CHECKPOINT_DEFLATE_MAGIC = Buffer.from([0x50, 0x43, 0x5a, 0x01]);
+const MIN_CHECKPOINT_DEFLATE_BYTES = 128;
+const MAX_CHECKPOINT_PART_PLAINTEXT_BYTES = 32 * 1024 * 1024;
+
+function encodeCheckpointEnvelopeBytes(envelopeJson: string): Buffer {
+  const plain = Buffer.from(envelopeJson, "utf8");
+  if (plain.length < MIN_CHECKPOINT_DEFLATE_BYTES) return plain;
+  const deflated = deflateRawSync(plain);
+  if (deflated.length + CHECKPOINT_DEFLATE_MAGIC.length >= plain.length) return plain;
+  return Buffer.concat([CHECKPOINT_DEFLATE_MAGIC, deflated]);
+}
+
+function decodeCheckpointEnvelopeBytes(raw: Buffer): string {
+  if (raw.length > CHECKPOINT_DEFLATE_MAGIC.length
+    && raw[0] === CHECKPOINT_DEFLATE_MAGIC[0]
+    && raw[1] === CHECKPOINT_DEFLATE_MAGIC[1]
+    && raw[2] === CHECKPOINT_DEFLATE_MAGIC[2]
+    && raw[3] === CHECKPOINT_DEFLATE_MAGIC[3]) {
+    return inflateRawSync(raw.subarray(CHECKPOINT_DEFLATE_MAGIC.length), {
+      maxOutputLength: MAX_CHECKPOINT_PART_PLAINTEXT_BYTES,
+    }).toString("utf8");
+  }
+  return raw.toString("utf8");
+}
+
+export function encryptNativeRunnerCheckpointParts(binding: Binding, records: ReadonlyMap<string, string>) {
   if (!records.size) return [];
   const cipher = createLocalEncryptedCipher("write");
   return [...records].map(([part, contents]) => ({
-    companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part,
-    material: cipher.encrypt(JSON.stringify({ companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part, contents })),
+    companyId: binding.companyId,
+    issueId: binding.issueId,
+    runId: binding.runId,
+    part,
+    material: cipher.encryptBytes(encodeCheckpointEnvelopeBytes(
+      JSON.stringify({ companyId: binding.companyId, issueId: binding.issueId, runId: binding.runId, part, contents }),
+    )),
   }));
+}
+
+function encryptParts(binding: Binding, records: ReadonlyMap<string, string>) {
+  return encryptNativeRunnerCheckpointParts(binding, records);
 }
 
 export async function insertMigratedNativeRunnerCheckpoint(tx: CheckpointTransaction, binding: Binding, checkpoint: DurablePrpCheckpoint) {
@@ -45,14 +81,23 @@ export async function insertMigratedNativeRunnerCheckpoint(tx: CheckpointTransac
   if (batch.length) await tx.insert(nativeRunnerCheckpoints).values(batch);
 }
 
-function decryptPart(cipher: ReturnType<typeof createLocalEncryptedCipher>, binding: Binding,
-  part: string, material: Record<string, unknown>): string {
-  const envelope = JSON.parse(cipher.decrypt(material));
+export function decryptNativeRunnerCheckpointPart(
+  cipher: ReturnType<typeof createLocalEncryptedCipher>,
+  binding: Binding,
+  part: string,
+  material: Record<string, unknown>,
+): string {
+  const envelope = JSON.parse(decodeCheckpointEnvelopeBytes(cipher.decryptBytes(material)));
   if (envelope.companyId !== binding.companyId || envelope.issueId !== binding.issueId
     || envelope.runId !== binding.runId || envelope.part !== part || typeof envelope.contents !== "string") {
     throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
   }
   return envelope.contents;
+}
+
+function decryptPart(cipher: ReturnType<typeof createLocalEncryptedCipher>, binding: Binding,
+  part: string, material: Record<string, unknown>): string {
+  return decryptNativeRunnerCheckpointPart(cipher, binding, part, material);
 }
 
 type CheckpointTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -472,8 +517,9 @@ export async function loadNativeUnclaimedBootstrapCheckpoint(
     if (binding.runId !== identity.runId) return null;
     const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
-      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(5);
-    if (rows.length !== 4 || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
+      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(6);
+    const expectedRows = 4 + (rows.some(row => row.part === "run-attach-template") ? 1 : 0);
+    if (rows.length !== expectedRows || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
       > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return null;
     const cipher = createLocalEncryptedCipher("read");
     const records = new Map(rows.map(row => [row.part, decryptPart(cipher, binding, row.part, row.material)] as const));
@@ -489,8 +535,9 @@ export async function nativeRunnerNeverAuthenticated(
     if (binding.runId !== identity.runId) return false;
     const rows = await db.select().from(nativeRunnerCheckpoints).where(and(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
-      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 3);
-    if (rows.length < 4 || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2
+      eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 4);
+    const extraParts = rows.some(row => row.part === "run-attach-template") ? 1 : 0;
+    if (rows.length < 4 + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
       || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
         > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
     const cipher = createLocalEncryptedCipher("read");
@@ -499,7 +546,7 @@ export async function nativeRunnerNeverAuthenticated(
   } catch { return false; }
 }
 
-const BOOTSTRAP_CHECKPOINT_PARTS = new Set(["header", "cursor"]);
+const BOOTSTRAP_CHECKPOINT_PARTS = new Set(["header", "cursor", "run-attach-template"]);
 const MAX_BOOTSTRAP_CHECKPOINT_COMMANDS = 8;
 /** Session-open events are few; a longer journal is never a bootstrap. */
 const MAX_BOOTSTRAP_CHECKPOINT_EVENTS = 16;
@@ -554,10 +601,12 @@ export async function nativeRunnerCheckpointRemoteBootstrapEvidence(
     };
     const header = read("header");
     const cursor = read("cursor");
+    const attachTemplate = read("run-attach-template");
     if (header?.schema !== "paperclip.runner.controller-checkpoint.v2" || !cursor
       || cursor.commandCount !== commandParts.length) return null;
     const state: Record<string, unknown> = {
       ...(header.state as Record<string, unknown>),
+      ...(attachTemplate !== undefined ? { runAttachTemplate: attachTemplate } : {}),
       ackedSourceSeq: cursor.ackedSourceSeq,
       commands: commandParts.map(part => Number(part.slice("command:".length))).sort((a, b) => a - b)
         .map(seq => read(`command:${seq}`)),

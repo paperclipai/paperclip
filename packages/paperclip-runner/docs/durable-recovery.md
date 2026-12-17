@@ -471,8 +471,9 @@ Credential pruning cannot remove this history. Older controllers reject v2 state
 current controllers can still restore v1 state without granting it this proof.
 Checkpoint decoding and external persistence never add missing origin history.
 
-`inspectUnclaimedBootstrapCheckpoint` validates the complete four-part bootstrap
-journal and exact identity. Only pending `run.prepare` and `session.open` commands
+`inspectUnclaimedBootstrapCheckpoint` validates the complete bootstrap
+journal (`header`, `cursor`, optional `run-attach-template`, and the two
+bootstrap commands) and exact identity. Only pending `run.prepare` and `session.open` commands
 are allowed. Any credential issuance, connection, command delivery, event, warm
 transition or unsupported history prevents the proof. Its fingerprint lets an
 embedding owner recheck the exact revision under its execution fence. The proof

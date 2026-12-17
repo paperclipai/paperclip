@@ -8,6 +8,8 @@ import {
   DurablePrpControlPlane,
   decodeDurablePrpCheckpoint,
   durableRecoveryInternals,
+  inspectUnclaimedBootstrapCheckpoint,
+  inspectUnclaimedBootstrapState,
   type DurablePrpCheckpoint,
   type DurablePrpControlPlaneStore,
 } from "./durable-prp-control-plane.js";
@@ -344,6 +346,114 @@ it("keeps incremental flushCheckpoint byte-identical to full capture across stre
     }, true);
     await core.flushCheckpoint();
     assertMatchesFresh(persisted.at(-1)!, persisted.at(-2)!, true);
+  } finally {
+    await core.stop();
+  }
+});
+
+it("splits runAttachTemplate out of header so header updates stay inline and do not rewrite the template", async () => {
+  const root = temporaryRoot();
+  const options = {
+    stateDirectory: resolve(root, "control-plane"),
+    identity,
+    expectedRunnerVersion: runnerVersion,
+    expectedRunnerDigest: runnerDigest,
+  };
+  const core = new DurablePrpControlPlane(options);
+  const working = core.store as DurablePrpControlPlaneStore & {
+    commit(candidate: CoreState, checkpointRequired?: boolean): void;
+  };
+  const saved: DurablePrpCheckpoint[] = [];
+  core.setCheckpointPersistence(async checkpoint => { saved.push(checkpoint); });
+  let restored: DurablePrpControlPlane | undefined;
+  try {
+    const largeTemplate = {
+      provider: { kind: "codex", instructions: "prompt-line\n".repeat(15_000) },
+      authorizedTools: { search: { description: "tool-schema ".repeat(500) } },
+    };
+    core.persistRunAttachTemplate(largeTemplate);
+    core.queueCommand("run.prepare", largeTemplate, "cmd-prepare");
+    core.queueCommand("session.open", { reuse: "same_session" }, "cmd-open");
+    await core.flushCheckpoint();
+
+    const initial = saved.at(-1)!;
+    expect(initial.records.has("run-attach-template")).toBe(true);
+    expect(Buffer.byteLength(initial.records.get("header")!, "utf8")).toBeLessThan(2_048);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    working.commit({
+      ...working.state,
+      connectionCount: 1,
+      lastLeaseId: "lease-1",
+      lastLeaseExpiresAt: "2099-01-01T00:00:00.000Z",
+      commandDeliveryCounts: { "cmd-prepare": 1 },
+    }, true);
+    await core.flushCheckpoint();
+
+    const templateStringifies = stringifySpy.mock.calls.filter(([value]) => value === working.state.runAttachTemplate);
+    stringifySpy.mockRestore();
+    expect(templateStringifies).toHaveLength(0);
+
+    const delta = saved.at(-1)!;
+    expect(delta.reset).toBe(false);
+    expect([...delta.changedRecords.keys()]).toEqual(["header"]);
+    expect(Buffer.byteLength(delta.changedRecords.get("header")!, "utf8")).toBeLessThan(2_048);
+
+    const truncated = new Map(delta.records);
+    truncated.delete("run-attach-template");
+    expect(() => decodeDurablePrpCheckpoint(truncated)).toThrow("native_runner_checkpoint_incomplete");
+
+    await core.stop();
+    rmSync(options.stateDirectory, { recursive: true });
+    decodeDurablePrpCheckpoint(new Map(delta.records)).restoreSessionDirectory(root);
+    restored = new DurablePrpControlPlane(options);
+    expect(restored.store.state.runAttachTemplate).toEqual(largeTemplate);
+  } finally {
+    await restored?.stop();
+    await core.stop();
+  }
+});
+
+it("decodes previous-release inline runAttachTemplate headers and preserves unclaimed bootstrap fingerprints across upgrade", async () => {
+  const root = temporaryRoot();
+  const core = new DurablePrpControlPlane({
+    stateDirectory: resolve(root, "control-plane"),
+    identity,
+    expectedRunnerVersion: runnerVersion,
+    expectedRunnerDigest: runnerDigest,
+  });
+  let checkpoint!: DurablePrpCheckpoint;
+  core.setCheckpointPersistence(async value => { checkpoint = value; });
+  try {
+    const template = { provider: { provider: "codex", command: "fixture" }, authorizedTools: {} };
+    core.persistRunAttachTemplate(template);
+    core.queueCommand("run.prepare", template);
+    core.queueCommand("session.open", { reuse: "same_session" });
+    await core.flushCheckpoint();
+
+    const legacyRecords = new Map(checkpoint.records);
+    legacyRecords.delete("run-attach-template");
+    const legacyHeader = JSON.parse(legacyRecords.get("header")!) as {
+      hasRunAttachTemplatePart?: boolean;
+      state: Record<string, unknown>;
+    };
+    delete legacyHeader.hasRunAttachTemplatePart;
+    legacyHeader.state.runAttachTemplate = template;
+    legacyRecords.set("header", JSON.stringify(legacyHeader));
+
+    expect(legacyRecords.size).toBe(4);
+    const decoded = decodeDurablePrpCheckpoint(legacyRecords);
+    expect(decoded.records.has("run-attach-template")).toBe(true);
+
+    const projection = resolve(root, "projection");
+    checkpoint.restoreSessionDirectory(projection);
+    const localJson = JSON.stringify(decoded.records.has("header") ? core.store.state : null);
+    const legacyProof = inspectUnclaimedBootstrapCheckpoint(legacyRecords, identity);
+    const newProof = inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity);
+    const localProof = inspectUnclaimedBootstrapState(localJson, identity, { version: runnerVersion, digest: runnerDigest });
+    expect(legacyProof).not.toBeNull();
+    expect(legacyProof).toEqual(newProof);
+    expect(localProof).toEqual(newProof);
   } finally {
     await core.stop();
   }
