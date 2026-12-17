@@ -3161,8 +3161,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       // Rule 2). The instigator step walks the parent chain, so batch the
       // per-issue context lookup across every item rather than per source.
       const dedupedItems = [...deduped.values()];
-      // Summary retention/triage flags only depend on (sourceKind, subject.id),
-      // so prefetch them concurrently with audience resolution and retry chains.
       const summaryEnrichmentPromise = dedupedItems.length > 0
         ? enrichAttentionItemsForSummary(readDb, companyId, dedupedItems, now)
         : Promise.resolve(dedupedItems);
@@ -3185,9 +3183,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           companyId,
           audienceContextIssueIds,
         );
-        // When no personal dismissal targets a provider-limit obligation,
-        // retry-chain hydration only reads runIds and mutates episode/attempts,
-        // so it can overlap with audience context resolution.
         const earlyRetryChainsPromise = !hasProviderLimitDismissal && hasRetryChainItems
           ? attachProviderRetryChains(readDb, companyId, dedupedItems, EMPTY_DISMISSAL_MAP)
           : Promise.resolve(new Map<string, string>());
@@ -3278,10 +3273,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       let eagerBlockedWorkCountsPromise: Promise<Map<string, number>> | null = null;
 
       const visibleItems = await timing.time("enrichment", async (setEnrichAttrs) => {
-        // Overlay prefetched archived + active-snooze flags across the full
-        // company snapshot so `viewCounts`, `waitingCount`, and `nextSnoozeAt`
-        // stay identical across every view without running queue materialization
-        // or `decision_retention` write-sync on off-view cards.
         const summaryItems = applySummaryEnrichmentFlags(collectedItems, await summaryEnrichmentPromise);
         // Rule 11: evidence shows and hides with its lead, so archiving, snoozing
         // or filtering the one card never leaves part of the obligation behind.
@@ -3340,9 +3331,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           return viewMatchedItems;
         }
 
-        // Overlap queue/triage materialization, retention sync (which only reads
-        // sourceKind/subject.id/activityAt), and—when no queue filter can drop
-        // blockers—terminal blocked-work counts in one bounded wave.
         if (!summaryOnly && !queueKey) {
           const eagerTerminalBlockerIds = viewMatchedItems.flatMap((item) =>
             item.sourceKind === "blocker_attention" && terminalBlockerStateByDedupKey.has(item.dedupKey)
@@ -3359,12 +3347,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
         const [{ queueRows, triageRows, materialized }, retentionBySource] = await Promise.all([
           materializeAndReadQueueAndTriage(db, readDb, companyId, viewMatchedItems),
-          decisionRetentionService(db).syncItems(companyId, viewMatchedItems),
+          decisionRetentionService(readDb).syncItems(companyId, viewMatchedItems),
         ]);
         setEnrichAttrs({ "attention.read.queue_materialized": materialized });
         // Defer agent-name presentation hydration to the final visible page.
         const enrichedCandidates = await enrichAttentionItems(
-          db,
+          readDb,
           companyId,
           viewMatchedItems,
           now,

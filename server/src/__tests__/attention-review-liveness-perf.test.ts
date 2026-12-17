@@ -818,17 +818,89 @@ describeAttentionEmbeddedPostgres("attention review_liveness and failed_runs que
     expect(sharedSql).toContain("_shared_undelivered_tool_deliveries as materialized");
     expect(sharedSql).toContain("_shared_delivered_tool_request_ids as materialized");
 
-    const consolidatedIdx = queries.findIndex((q) => q.includes("_undelivered_tool_deliveries as materialized"));
+    const consolidatedIdx = queries.findIndex(
+      (q) => q.includes("_bundle") && q.includes("_undelivered_tool_deliveries as materialized"),
+    );
     expect(consolidatedIdx).toBeGreaterThanOrEqual(0);
+    const consolidatedSql = queries[consolidatedIdx]!;
+    expect(consolidatedSql).toContain("tool_action_requests.issue_id = any(");
 
-    // Run EXPLAIN (ANALYZE, FORMAT JSON) on the exact shared liveness query to
-    // verify the materialized CTEs return 0 rows and prevent join scans.
-    const explainRows = await db.$client.unsafe(
+    type PlanNode = {
+      "Node Type"?: string;
+      "CTE Name"?: string;
+      "Relation Name"?: string;
+      "Subplan Name"?: string;
+      "Actual Rows"?: number;
+      "Actual Loops"?: number;
+      Plans?: PlanNode[];
+    };
+    const collectPlanNodes = (root: PlanNode): PlanNode[] => {
+      const nodes: PlanNode[] = [root];
+      for (const child of root.Plans ?? []) nodes.push(...collectPlanNodes(child));
+      return nodes;
+    };
+    const extractRootPlan = (rows: unknown): PlanNode => {
+      const first = (rows as Array<{ "QUERY PLAN": Array<{ Plan: PlanNode }> }>)[0];
+      return first!["QUERY PLAN"][0]!.Plan;
+    };
+
+    const sharedExplain = await db.$client.unsafe(
       `EXPLAIN (ANALYZE, FORMAT JSON) ${sharedSql}`,
       capturedParams[sharedIdx] as never[],
     );
-    const planJson = JSON.stringify(explainRows);
-    expect(planJson).toContain("_shared_undelivered_tool_deliveries");
-    expect(planJson).toContain("_shared_delivered_tool_request_ids");
+    const sharedNodes = collectPlanNodes(extractRootPlan(sharedExplain));
+    const sharedUndeliveredScan = sharedNodes.find(
+      (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_shared_undelivered_tool_deliveries",
+    );
+    const sharedDeliveredScan = sharedNodes.find(
+      (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_shared_delivered_tool_request_ids",
+    );
+    expect(sharedUndeliveredScan?.["Actual Rows"]).toBe(0);
+    expect(sharedDeliveredScan?.["Actual Rows"]).toBe(0);
+
+    const assertZeroExecutionsInSubplanForCte = (nodes: PlanNode[], cteName: string, relations: string[]) => {
+      const subplan = nodes.find(
+        (n) =>
+          typeof n["Subplan Name"] === "string" &&
+          collectPlanNodes(n).some((c) => c["Node Type"] === "CTE Scan" && c["CTE Name"] === cteName),
+      );
+      expect(subplan).toBeTruthy();
+      const subplanNodes = collectPlanNodes(subplan!);
+      for (const rel of relations) {
+        const relScans = subplanNodes.filter((n) => n["Relation Name"] === rel);
+        for (const scan of relScans) {
+          expect(scan["Actual Loops"] ?? 0).toBe(0);
+        }
+      }
+    };
+
+    assertZeroExecutionsInSubplanForCte(sharedNodes, "_shared_undelivered_tool_deliveries", [
+      "tool_action_requests",
+      "issue_thread_interactions",
+      "issues",
+      "agents",
+    ]);
+    assertZeroExecutionsInSubplanForCte(sharedNodes, "_shared_delivered_tool_request_ids", [
+      "tool_action_deliveries",
+      "tool_action_requests",
+      "issue_thread_interactions",
+      "issues",
+      "agents",
+    ]);
+
+    const consolidatedExplain = await db.$client.unsafe(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${consolidatedSql}`,
+      capturedParams[consolidatedIdx] as never[],
+    );
+    const consolidatedNodes = collectPlanNodes(extractRootPlan(consolidatedExplain));
+    const consolidatedUndeliveredScan = consolidatedNodes.find(
+      (n) => n["Node Type"] === "CTE Scan" && n["CTE Name"] === "_undelivered_tool_deliveries",
+    );
+    expect(consolidatedUndeliveredScan?.["Actual Rows"]).toBe(0);
+    assertZeroExecutionsInSubplanForCte(consolidatedNodes, "_undelivered_tool_deliveries", [
+      "issue_thread_interactions",
+      "issues",
+      "agents",
+    ]);
   });
 });

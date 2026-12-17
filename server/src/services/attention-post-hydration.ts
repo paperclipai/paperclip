@@ -290,9 +290,6 @@ export async function loadAttentionPresentationBundle(params: {
     else missingAgentIds.push(agentId);
   }
 
-  // Support sessions must never receive Google Workspace tool previews;
-  // withhold `item.interaction` on Google review cards so they match
-  // `withoutGoogleReviewsForSupportSession` on `/issues/:id/interactions`.
   const supportSession = isCloudSupportSession(actor);
   const contextByIssueIdPromise =
     pageContextIssueIds.length > 0

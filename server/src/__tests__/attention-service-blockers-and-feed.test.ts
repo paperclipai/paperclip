@@ -1291,7 +1291,6 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     const ownerUserId = "owner-user-pow";
     const now = Date.parse("2026-07-24T12:00:00.000Z");
 
-    // Two terminal blockers with different downstream blocked-work weights (2 vs 1).
     const heavyBlockerId = await insertIssue({
       companyId,
       identifier: "POW-1",
@@ -1317,7 +1316,6 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       { companyId, issueId: lightBlockerId, relatedIssueId: depC, type: "blocks" },
     ]);
 
-    // A snoozed blocker that should be excluded from mine viewCounts and visible items.
     const snoozedBlockerId = await insertIssue({
       companyId,
       identifier: "POW-6",
@@ -1335,8 +1333,6 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       setByUserId: ownerUserId,
     });
 
-    // Seed a custom queue containing only the light blocker to verify the
-    // queue-filtered fallback overlap between blocked_work_counts and presentation.
     const [queue] = await db
       .insert(decisionQueues)
       .values({
@@ -1357,7 +1353,6 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       addedByUserId: ownerUserId,
     });
 
-    // Seed a pending confirmation interaction on an issue to exercise presentation hydration.
     const questionIssueId = await insertIssue({
       companyId,
       identifier: "POW-7",
@@ -1412,7 +1407,6 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
     expect(interactionItem?.originAgentName).toBeTruthy();
     expect(interactionItem?.interaction?.id).toBe(interactionId);
 
-    // Queue-filtered list with terminal blocker exercises the fallback overlap path.
     const queueTiming = createAttentionReadTiming();
     const queueFeed = await svc.list(companyId, {
       userId: ownerUserId,
