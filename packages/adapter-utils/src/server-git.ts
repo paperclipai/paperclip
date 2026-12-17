@@ -306,7 +306,7 @@ function spend(budget: CheckBudget | undefined): void {
 type CheckedFolder = { stamp: string; count: number; folders: string[] };
 const checkedFolders = new Map<string, Map<string, CheckedFolder>>();
 
-async function checkFolder(repository: ServerRepository, folder: string, known: CheckedFolder | undefined, limit: number, budget?: CheckBudget): Promise<CheckedFolder> {
+async function checkFolder(repository: ServerRepository, folder: string, known: CheckedFolder | undefined, total: { count: number }, budget?: CheckBudget): Promise<CheckedFolder> {
   spend(budget);
   const stats = await fs.lstat(folder, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
@@ -314,7 +314,10 @@ async function checkFolder(repository: ServerRepository, folder: string, known: 
   });
   if (!stats) return { stamp: "", count: 0, folders: [] };
   const stamp = stampOf(stats);
-  if (known?.stamp === stamp) return known;
+  if (known?.stamp === stamp) {
+    total.count += known.count;
+    return known;
+  }
   const found: CheckedFolder = { stamp: BigInt(Date.now()) * 1_000_000n - stats.mtimeNs < 2_000_000_000n ? "" : stamp, count: 0, folders: [] };
   await withOpenFolder(async () => {
     const entries = await fs.opendir(folder, { bufferSize: 1024 }).catch((error: NodeJS.ErrnoException) => {
@@ -322,7 +325,8 @@ async function checkFolder(repository: ServerRepository, folder: string, known: 
       throw error;
     });
     for await (const entry of entries) {
-      if ((found.count += 1) > limit) throw new RepositoryUnreadableError(repository, "size");
+      found.count += 1;
+      if ((total.count += 1) > LINK_CHECK_LIMITS.entries) throw new RepositoryUnreadableError(repository, "size");
       spend(budget);
       const full = path.join(folder, entry.name);
       if (entry.isSymbolicLink()) {
@@ -340,12 +344,11 @@ async function assertOwnLinks(repository: ServerRepository, start: string, budge
   const known = checkedFolders.get(start);
   const checked = new Map<string, CheckedFolder>();
   const seen = new Set([start]);
-  let count = 0;
+  const total = { count: 0 };
   for (let folders = [start]; folders.length > 0;) {
-    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), LINK_CHECK_LIMITS.entries - count, budget)));
+    const found = await Promise.all(folders.map((folder) => checkFolder(repository, folder, known?.get(folder), total, budget)));
     folders.forEach((folder, index) => checked.set(folder, found[index]!));
-    for (const { count: more } of found) count += more;
-    if (count > LINK_CHECK_LIMITS.entries) throw new RepositoryUnreadableError(repository, "size");
+    if (total.count > LINK_CHECK_LIMITS.entries) throw new RepositoryUnreadableError(repository, "size");
     folders = found.flatMap((folder) => folder.folders).filter((folder) => !seen.has(folder) && seen.add(folder));
   }
   checkedFolders.delete(start);

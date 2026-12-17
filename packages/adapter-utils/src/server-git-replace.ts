@@ -409,7 +409,7 @@ async function finishReplacements(cwd: string | null): Promise<void> {
 }
 
 export async function finishServerReplacements(cwd: string | null = null): Promise<void> {
-  if (await hostProcessesRestricted()) await finishReplacements(cwd);
+  await finishReplacements(cwd);
 }
 
 export async function prepareServerRepository(source: ServerRepositorySource): Promise<void> {

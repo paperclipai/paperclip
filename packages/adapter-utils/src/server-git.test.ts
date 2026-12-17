@@ -716,6 +716,26 @@ describe("a repository that a command reaches from a task", () => {
     }
   });
 
+  it("has one limit for all its folders together, because they are read at the same time", async () => {
+    const opendir = fs.opendir.bind(fs);
+    let read = 0;
+    const large = Array.from({ length: 20 }, (_, index) => path.join(repository, `.git/made-${index}`));
+    for (const folder of large) await fs.mkdir(folder);
+    const spy = vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
+      if (!large.includes(String(args[0]))) return await opendir(...args);
+      return (async function* () { for (let count = 0; count < 900; count += 1) { read += 1; yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; } })() as unknown as Awaited<ReturnType<typeof opendir>>;
+    });
+    const usual = { ...LINK_CHECK_LIMITS };
+    LINK_CHECK_LIMITS.entries = 1_000;
+    try {
+      await expect(server(repository, "status")).rejects.toThrow("too many entries to check");
+      expect(read).toBeLessThan(1_100);
+    } finally {
+      Object.assign(LINK_CHECK_LIMITS, usual);
+      spy.mockRestore();
+    }
+  });
+
   it("is used with the settings of 20,000 branches", async () => {
     const branches = Array.from({ length: 20_000 }, (_, count) => `[branch "team/some-long-name-of-a-branch-${count}"]\n\tremote = origin\n\tmerge = refs/heads/team/some-long-name-of-a-branch-${count}\n`).join("");
     await fs.appendFile(path.join(repository, ".git/config"), branches);

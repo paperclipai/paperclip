@@ -87,6 +87,14 @@ it("nothing is read or changed without the restriction", async () => {
   expect(await stateOf(project)).toBe(before);
 });
 
+it("nothing is made or locked on an instance that never had the restriction", async () => {
+  endRestriction();
+  const before = (await fs.readdir(instance(), { recursive: true })).sort();
+  await finishServerReplacements();
+  await finishServerReplacements(project);
+  expect((await fs.readdir(instance(), { recursive: true })).sort()).toEqual(before);
+});
+
 describe("a repository that Git cannot use", () => {
   const problems: Array<[name: string, damage: () => Promise<unknown>, reason: string]> = [
     ["a newer format", () => useNewFormat(), "newer than Paperclip's Git"],
@@ -592,6 +600,19 @@ describe("a repository that Git cannot use", () => {
       await stop();
       await finishServerReplacements();
       expect(await server(project, "rev-parse", "main")).toBe(local);
+    });
+
+    it("the start of the server completes it, and removes it after its time, also when the restriction has ended", async () => {
+      await stop();
+      endRestriction();
+      await finishServerReplacements();
+      expect(await git(project, "rev-parse", "main")).toBe(local);
+      const [old] = await oldFolders();
+      const folder = path.dirname(old!);
+      const [time, id] = path.basename(folder).split("-");
+      await fs.rename(folder, path.join(path.dirname(folder), `${Number(time) - (REPLACED_REPOSITORY_DAYS + 1) * 24 * 60 * 60 * 1000}-${id}`));
+      await finishServerReplacements(project);
+      expect(await oldFolders()).toEqual([]);
     });
 
     it("another task does not wait for it or fail because of it", async () => {
