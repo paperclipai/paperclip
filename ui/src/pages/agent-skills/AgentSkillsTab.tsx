@@ -4,8 +4,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, ChevronDown, Loader2, Search, Store, X } from "lucide-react";
-import type { Agent, AgentDesiredSkillEntry } from "@paperclipai/shared";
+import type { Agent, AgentDesiredSkillEntry, CompanySkillListItem } from "@paperclipai/shared";
 import { agentsApi } from "../../api/agents";
+import { api } from "../../api/client";
 import { describeError, errorCodes } from "../../api/errors";
 import { companySkillsApi } from "../../api/companySkills";
 import { experimentalSettingsQueryOptions } from "../records/records-queries";
@@ -20,6 +21,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { PageSkeleton } from "../../components/PageSkeleton";
 import { InlineBanner } from "../../components/InlineBanner";
+import { QueryErrorState, useQueryView } from "../../components/QueryView";
 import {
   applyAgentSkillSnapshot,
   isReadOnlyUnmanagedSkillEntry,
@@ -84,6 +86,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   const [versionPins, setVersionPins] = useState<Record<string, string>>({});
   const versionPinsRef = useRef<Record<string, string>>({});
   const [search, setSearch] = useState("");
+  const trimmedSearch = search.trim();
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  useEffect(() => {
+    if (!trimmedSearch) {
+      setDebouncedSearch("");
+      return;
+    }
+    const timeout = window.setTimeout(() => setDebouncedSearch(trimmedSearch), 150);
+    return () => window.clearTimeout(timeout);
+  }, [trimmedSearch]);
   const [detectedOpen, setDetectedOpen] = useState(false);
   const lastSavedSkillsRef = useRef<string[]>([]);
   const hasHydratedSkillSnapshotRef = useRef(false);
@@ -101,12 +113,39 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
   );
 
   const { data: companySkills } = useQuery({
-    queryKey: queryKeys.companySkills.list(companyId ?? ""),
-    queryFn: ({ signal }) => companySkillsApi.list(companyId!, { signal }),
+    queryKey: [...queryKeys.companySkills.list(companyId ?? ""), "list"],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(companyId!)}/skills?view=list`,
+        { signal },
+      ),
     enabled: Boolean(companyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+
+  const serverSearchQuery = useQuery({
+    queryKey: [
+      ...queryKeys.companySkills.list(companyId ?? ""),
+      "list",
+      "search",
+      debouncedSearch,
+    ],
+    queryFn: ({ signal }) =>
+      api.get<CompanySkillListItem[]>(
+        `/companies/${encodeURIComponent(companyId!)}/skills?view=list&q=${encodeURIComponent(debouncedSearch)}`,
+        { signal },
+      ),
+    enabled: Boolean(companyId && debouncedSearch),
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const serverSearchView = useQueryView(serverSearchQuery);
+
+  const serverMatchedSkillKeys = useMemo(
+    () => new Set((serverSearchQuery.data ?? []).map((skill) => skill.key)),
+    [serverSearchQuery.data],
+  );
 
   // Beta skills experimental flag — gates the per-agent release picker entirely.
   const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
@@ -310,8 +349,24 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
     [companySkillByKey, skillDraft],
   );
 
-  const filteredEnabled = useMemo(() => filterAgentSkills(enabledRows, search), [enabledRows, search]);
-  const filteredAvailable = useMemo(() => filterAgentSkills(availableRows, search), [availableRows, search]);
+  const filteredEnabled = useMemo(() => {
+    const localMatches = filterAgentSkills(enabledRows, search);
+    if (!debouncedSearch || serverMatchedSkillKeys.size === 0) return localMatches;
+    const seen = new Set(localMatches.map((row) => row.key));
+    return [
+      ...localMatches,
+      ...enabledRows.filter((row) => !seen.has(row.key) && serverMatchedSkillKeys.has(row.key)),
+    ];
+  }, [debouncedSearch, enabledRows, search, serverMatchedSkillKeys]);
+  const filteredAvailable = useMemo(() => {
+    const localMatches = filterAgentSkills(availableRows, search);
+    if (!debouncedSearch || serverMatchedSkillKeys.size === 0) return localMatches;
+    const seen = new Set(localMatches.map((row) => row.key));
+    return [
+      ...localMatches,
+      ...availableRows.filter((row) => !seen.has(row.key) && serverMatchedSkillKeys.has(row.key)),
+    ];
+  }, [availableRows, debouncedSearch, search, serverMatchedSkillKeys]);
   const filteredDetected = useMemo(() => filterAgentSkills(detectedRows, search), [detectedRows, search]);
 
   const applicationLabel = useMemo(() => {
@@ -474,6 +529,16 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
             </Button>
           </div>
         </div>
+
+        {debouncedSearch && trimmedSearch === debouncedSearch && serverSearchView.kind === "error" ? (
+          <QueryErrorState
+            size="inline"
+            error={serverSearchQuery.error}
+            action="search full skill descriptions"
+            onRetry={serverSearchView.retry}
+            retrying={serverSearchView.isFetching}
+          />
+        ) : null}
 
         {syncSkills.isError ? ( // query-error-ok: syncSkills is a save mutation result; copy rendered from the mutation error below
           syncLimitExceeded ? (
